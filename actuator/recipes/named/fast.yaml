@@ -1,0 +1,12 @@
+about: The shortest training, a first try (20 steps, a starting point, not tuned); on an NVIDIA GPU, Liger's kernels and padding-free batching too.
+# The levers as in balanced.yaml, plus Liger and padding-free batching, each written
+# only where it runs here; switch one off with --no-padding-free, --no-use-liger-kernel and
+# so on. On the actuator engine SFT has both by default where they run, and keeps its length;
+# on the trl engine padding-free batching without packing applies no length (TRL's own route).
+budget:
+  steps: 20
+training:
+  padding_free: true
+  use_liger_kernel: true
+  expandable_segments: true
+  use_vllm: true

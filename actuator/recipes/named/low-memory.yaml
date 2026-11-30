@@ -1,0 +1,8 @@
+about: Less GPU memory, so a larger model fits on one NVIDIA GPU; with any length.
+# No training.activation_offloading: on Qwen/Qwen2.5-7B-Instruct SFT (TRL 1.14.2, one
+# RTX 3090, three runs each) it saved 110 MiB of GPU memory under LoRA and none under nf4,
+# and below TRL 1.14.0 the run refuses it.
+quantization: nf4
+training:
+  optim: paged_adamw_8bit
+  use_liger_kernel: true

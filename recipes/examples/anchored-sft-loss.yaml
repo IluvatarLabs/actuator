@@ -1,0 +1,73 @@
+# Fine-tune under a capability anchor that steers on the model's own loss, as a recipe.
+#
+#   actuator run recipes/examples/anchored-sft-loss.yaml
+#
+# SFT on guard-sft.yaml's data, gate and guardrail, with another model, engine, learning
+# rate and length, on a LoRA adapter and with a preservation loop: the model's own
+# next-token loss on the gsm8k-mini probes (`probe.loss`, in nats) is measured at every
+# step from one forward over the probes, and a bounded feedback loop (`law: pi`) raises
+# `anchor.lambda`, which pulls the model back toward the original, when that loss climbs
+# above its target, which the run sets, before the loop steers, from the loss it
+# measures over the first steps. The original is the same model with its adapter
+# switched off, so the anchor needs `lora:` and keeps no second copy of the weights.
+#
+# For SFT and a reading of what the model can still do on held probes, active control
+# is admitted: fine-tuning can wear that capability down while the model's drift from
+# the original levels off, and the anchor trades against it. Active still needs the
+# sensor qualified on this model, so the controller ships at `guard`, as in
+# anchored-dpo-loss.yaml. The way up: a qualification-sampling run on this model pairs
+# the loss reading with the gsm8k-mini score at a declared cadence and writes
+# `qualification-samples.json`, which the gate re-runs, bound to this model.
+#
+# No gains are declared: gains are measured on the model they steer, never carried
+# over from another run. The run first measures how the knob moves this loss (extra
+# short training passes, the knob stepped within its bounds), computes the gains from
+# that, and uses them only if that measurement passes its checks. On this model it can
+# fail to: when neither how strongly nor how fast the loss responds to the knob is
+# resolved, the gate refuses to identify gains and the run ends there, before training
+# (about three minutes in on one NVIDIA RTX PRO 6000): exit 2
+# and one sentence, which the run folder keeps, with the reason and the last check's
+# reading, in `refused.txt`, beside the measurement's audit under `calibration/`. Nothing
+# is trained or exported, and there is no receipt. The model
+# is Qwen2.5-0.5B-Instruct, whose loss moves when it trains, and the run is 480 steps so
+# that each level is asked of the knob for 30 steps, 20 of which it takes to cross its
+# bounds (it moves at most a twentieth of them a step).
+#
+# The ship-gate is on `format-invariants`, as in guard-sft.yaml.
+run:
+  id: anchored-sft-loss
+  seed: 0
+
+model: Qwen/Qwen2.5-0.5B-Instruct@7ae557604adf67be50417f59c2c2f167def9a775
+
+transform:
+  kind: sft
+  dataset: examples/data/tiny-sft.jsonl
+  backend: trl
+
+training:
+  engine: actuator                 # Actuator's own engine, as `actuator train` writes on NVIDIA
+  learning_rate: 2.0e-4            # what `actuator train` writes for SFT on a LoRA adapter
+
+lora: {}                           # every default; the anchor compares against the adapter off
+
+budget:
+  steps: 480
+
+preserve:
+  - probe: gsm8k-mini
+    setpoint: within 3% of reference
+    sensor: probe.loss             # the reading the loop steers on
+  - probe: format-invariants
+    setpoint: no-regression        # feeds the ship-gate
+
+controllers:
+  anchor:
+    law: pi                        # off | shadow | guard | active below
+    mode: guard
+    bounds: [0.0, 2.0]             # bounds, never operating points
+
+guardrails: [nan_halt]
+
+compute: local
+report: examples/out/anchored-sft-loss/

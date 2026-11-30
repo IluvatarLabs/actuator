@@ -1,0 +1,17 @@
+# A 32-question lm-eval task read from a local file, so the search proof over an lm_eval
+# objective runs offline and quickly (tests/search/test_search_tiny.py). Pass this
+# directory as `include_path`, lm-eval's own `--include_path`.
+task: tiny_choice
+dataset_path: json
+dataset_kwargs:
+  data_files:
+    test: tests/eval/tasks/tiny_choice.jsonl
+test_split: test
+output_type: multiple_choice
+doc_to_text: "Question: {{question}}\nAnswer:"
+doc_to_choice: "{{choices}}"
+doc_to_target: answer
+metric_list:
+  - metric: acc
+    aggregation: mean
+    higher_is_better: true

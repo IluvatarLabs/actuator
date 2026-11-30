@@ -1,0 +1,45 @@
+{
+  "models": [
+    {
+      "id": "Qwen/Qwen2.5-7B-Instruct",
+      "revision": "a09a35458c702b33eeacc393d103063234e8bc28",
+      "parameters": 7615616512,
+      "hardware": ["cuda"],
+      "note": "Not measured by a train run yet: estimate until measured."
+    },
+    {
+      "id": "unsloth/gemma-4-E2B-it",
+      "revision": "d36bdd3855c82a6a1a23f7c459b749f5724ae75d",
+      "parameters": 5123178051,
+      "hardware": ["cuda"],
+      "note": "Not measured by a train run yet: estimate until measured."
+    },
+    {
+      "id": "unsloth/Qwen3.5-4B",
+      "revision": "3764fa359b9082ea5a1e4a5e3ac3aaf6e9671636",
+      "parameters": 4659865088,
+      "hardware": ["cuda"],
+      "note": "Not measured by a train run yet: estimate until measured."
+    },
+    {
+      "id": "Qwen/Qwen2.5-1.5B-Instruct",
+      "revision": "989aa7980e4cf806f80c7fef2b1adb7bc71aa306",
+      "parameters": 1543714304,
+      "hardware": ["mps", "cuda"],
+      "measured_on": "Apple M5 Pro, 48 GB, through PyTorch on its GPU (TRL on MPS, float32; LoRA r 32, batch 8, length 1024), with text examples",
+      "steps": 20,
+      "wall_s": 65.3,
+      "peak_memory_gib": 14.33
+    },
+    {
+      "id": "Qwen/Qwen2.5-0.5B-Instruct",
+      "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+      "parameters": 494032768,
+      "hardware": ["cpu", "mps", "cuda"],
+      "measured_on": "Apple M5 Pro, 48 GB, through PyTorch on its GPU (TRL on MPS, float32; LoRA r 32, batch 8, length 1024), with text examples",
+      "steps": 20,
+      "wall_s": 34.4,
+      "peak_memory_gib": 5.46
+    }
+  ]
+}

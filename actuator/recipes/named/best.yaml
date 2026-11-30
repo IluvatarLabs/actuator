@@ -1,0 +1,8 @@
+about: The longest training; three passes over your rows (Unsloth's guide 1-3 epochs), keeping the checkpoint that scores best on your development rows; it takes the most time.
+# The levers as in balanced.yaml, each written only where it runs here.
+budget:
+  epochs: 3
+training:
+  select_best: true
+  expandable_segments: true
+  use_vllm: true

@@ -1,0 +1,731 @@
+"""The two words the CLI needs: refusal, or defect; and :func:`plain_error`, the plain
+sentence for a library failure the user can fix.
+
+**Stdlib only.** That is load-bearing: ``actuator/cli/_main.py``, the stock measurement
+process and the mlx engine's child processes import this eagerly without breaching the
+torch-free wall.
+
+---
+
+**Why a marker class instead of a tuple of builtins.** The CLI has to answer one
+question — *did Actuator refuse, or did Actuator break?* — because the answer is
+the exit code, and CI reads the exit code. Inferring the answer from the
+exception's **builtin base**:
+
+    _USER_ERRORS = (ValueError, KeyError, FileNotFoundError, FlowError)
+
+is not a classification but a guess, and it is wrong in **both** directions at
+once:
+
+* Under that tuple, an internal ``KeyError`` (a bug in ``build_receipt``, say)
+  is printed as a refusal and returns **2** — a defect wearing a refusal's exit
+  code. ``actuator/cli/__init__.py`` says the opposite must happen, because a
+  defect rendered as a polite refusal is indistinguishable from a rule working,
+  which is the confusion this whole repo exists to remove.
+* ``PreflightError`` is a ``RuntimeError``, so the tuple does **not** catch it —
+  and a preflight refusal is the most operator-actionable event this tool
+  produces.
+
+Most refusal classes happen to derive from ``ValueError``, which is what makes
+the guess look like it works. The property that actually matters —
+*can the operator act on this?* — is orthogonal to what the raise site happened to
+subclass, so it gets its own axis. **Membership is declared at the raise site and
+never inferred.**
+
+Both markers derive from ``Exception`` only. Most marked classes also carry a
+builtin base beside the marker (``class CompileError(ActuatorRefusal,
+ValueError)``), so an ``except ValueError`` catches them and pydantic absorbs
+validator raises.
+
+---
+
+**THE RULE, for exceptions that cannot carry a marker: mark at the boundary wrap.**
+
+``actuator/core`` may not import this module. ``tests/test_import_purity.py``
+forbids core from importing any other actuator package — *"the dependency arrow
+points inward"* — and this is another package however stdlib it is. So
+``SetpointResolutionError``, ``SetpointAlreadyResolvedError``, ``WiringError``,
+``BudgetMismatchError`` and ``AmbiguousRollbackKeyError`` are **structurally
+unmarkable**, and an unmarked exception is a defect by the paragraph above. Left
+alone, every one of them becomes a crash the operator cannot act on.
+
+``loader.py`` catches these five (``_CORE_REFUSALS``) and re-raises them as
+``RecipeError`` — a marked refusal — at the contract boundary. That is the
+pattern, and it is the **stated rule** rather than one site's local choice:
+
+    a raise site that cannot carry a marker must be wrapped into one at the
+    boundary that owns the operation it fails — and the wrap is part of the
+    feature, not cleanup.
+
+**"The boundary that owns the operation", not "the first boundary that can".**
+``loader.py`` wraps core exceptions at *assembly*: stage construction, where the
+setpoint and rollback families fire, and graph wiring, where ``WiringError`` does.
+It does **not** wrap the same classes raised during ``advance()``, and must not:
+the wrap carries a message, and attaching *"the declared graph is not
+assemblable"* to a runtime failure would be a false statement about what went
+wrong. A crash with an honest traceback beats a refusal with a wrong reason. So a
+runtime core raise is still a defect by the rule above, and that is the correct
+verdict rather than an omission — the operator cannot act on it either.
+
+Two refusals the marker decides:
+
+* ``PreflightError`` is a ``RuntimeError``, so a CLI that infers refusals from
+  builtin bases makes **a genuine preflight refusal exit 1 with a traceback**.
+* ``SeamError``/``SeamVersionError`` are raised from ``check_seams()``, which
+  ``TRLHost.__init__`` calls on the ``actuator run`` path. Unmarked, they take the
+  crash branch: *"INTERNAL ERROR … this run's verdict is UNKNOWN"* at exit 3, over
+  the most operator-actionable message in the repo — a pinned trainer version the
+  operator can change. The adapter tier **can** import this module, so they carry
+  the marker at the class and need no boundary wrap.
+
+---
+
+**The refusal's record, for a program that acts on it.** A sentence names the fix for a
+person; a program (the web app, a script) cannot press a button by parsing English. So a
+refusal also carries one stable code per cause, the facts its sentence names, and the
+remedies it offers, from closed sets (:data:`CODES`, :data:`REMEDIES`): Unsloth Studio
+returns an ``error_code`` with each failure, and Microsoft's error-message guidance is one
+code per cause. :func:`refusal_record` is that record as JSON, and the CLI writes it to the
+file the environment variable :data:`REFUSAL_FILE` names (:func:`write_refusal`), the
+output-file-in-the-environment convention (GitHub Actions' ``GITHUB_OUTPUT``), so the
+terminal text stays exactly as it is. The code of a library failure comes from the mapping
+that writes its sentence (:func:`plain_error`), one place, so the two never disagree.
+"""
+
+from __future__ import annotations
+
+import errno
+import json
+import os
+import sys
+import traceback
+import urllib.parse
+from collections.abc import Iterable, Mapping
+from typing import Any
+
+__all__ = [
+    "CODES",
+    "OUTPUT_LAYER",
+    "REFUSAL_FILE",
+    "REMEDIES",
+    "ActuatorDefect",
+    "ActuatorRefusal",
+    "own_refusal_file",
+    "plain_error",
+    "refusal_record",
+    "relay_refusal",
+    "write_refusal",
+]
+
+CODES = (
+    "out_of_memory",
+    "gated_model",
+    "hub_denied",
+    "hub_unreachable",
+    "offline_missing",
+    "disk_full",
+    "columns_unknown",
+    "reward_needed",
+    "no_chat_template",
+    "export_tools_missing",
+    "ollama_missing",
+    "refused",
+)
+"""Every code a refusal's record carries, one per cause: the GPU or this Mac out of memory, a
+gated model, the Hub refusing access (private, gated or a wrong name), the Hub out of reach,
+offline mode with something not downloaded, a full disk, rows whose columns name no format
+Actuator reads, prompt-only rows with nothing to score their answers, a model with no chat
+template, the export's tools not installed, Ollama not installed; ``refused`` for any other."""
+
+REMEDIES = ("recipe", "set", "choose", "command")
+"""The closed set of remedies, each a one-key object: ``{"recipe": NAME}`` (a named recipe to
+apply), ``{"set": {KEY: VALUE}}`` (recipe keys to set), ``{"choose": "model" | "data" |
+"reward"}`` (pick another), ``{"command": "..."}`` (a command to run)."""
+
+REFUSAL_FILE = "ACTUATOR_REFUSAL_FILE"
+"""The environment variable naming the file the CLI writes a refusal's record to
+(:func:`write_refusal`); unset, nothing is written."""
+
+SCHEMA = "actuator.refusal/v1"
+
+
+class ActuatorRefusal(Exception):
+    """Actuator declined, and the operator can act on it.
+
+    A malformed recipe, a capability the backend does not declare, a report
+    directory that already holds a record, a probe pack whose bytes do not match
+    its manifest. Rendered as one line naming the recipe key that caused it, exit
+    ``2``, never a traceback.
+
+    The test of membership is not "is this an error we anticipated" but **"is
+    there something the operator can do about it"**. A message that says the
+    compiler and the builder disagree fails that test no matter how carefully it
+    is written, and belongs to :class:`ActuatorDefect`.
+
+    ``code`` (one of :data:`CODES`; ``None`` is ``refused``), ``facts`` (what the message
+    names, as JSON values) and ``remedies`` (from :data:`REMEDIES`) are declared at the raise
+    site, as membership is, and read by :func:`refusal_record`; the message is unchanged by
+    them.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str | None = None,
+        facts: Mapping[str, Any] | None = None,
+        remedies: Iterable[Mapping[str, Any]] = (),
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.facts = dict(facts or {})
+        self.remedies = tuple(dict(remedy) for remedy in remedies)
+
+
+class ActuatorDefect(Exception):
+    """Actuator is broken, and this run's verdict is unknown.
+
+    Raised where a guard upstream should already have made the condition
+    impossible — so reaching it means two layers of this codebase disagree with
+    each other. The operator is not the audience; they cannot fix it and must not
+    be told their recipe was refused.
+
+    Exit ``3`` exactly (``4`` is a completed-but-indeterminate workflow, not a
+    defect), and the **traceback is printed**, because that is the only output
+    that helps the person who can fix it. Anything not marked as either kind is
+    treated as a defect: an unclassified exception is a defect by definition,
+    since nothing has claimed the operator could act on it.
+    """
+
+
+_LOOPBACK = frozenset({"localhost", "127.0.0.1", "0.0.0.0", "::1"})
+_TRUE = frozenset({"1", "ON", "YES", "TRUE"})
+"""huggingface_hub's ``ENV_VARS_TRUE_VALUES`` (``constants.py:12``, 1.27.0)."""
+
+_APPLE_OUT_OF_MEMORY = (
+    "MPS backend out of memory",  # torch's MPS allocator, a plain RuntimeError (MPSAllocator.mm)
+    "[malloc] Unable to allocate",  # mlx 0.32.4 backend/metal/allocator.cpp:156
+    "[metal::malloc] Attempting to allocate",  # the same file, :116-120: one buffer too large
+    # mlx's command-buffer failure (backend/metal/device.cpp:566) with Metal's out-of-memory
+    # description, as mlx-lm users report it (ml-explore/mlx-lm issues 854, 1047, 1390).
+    "kIOGPUCommandBufferCallbackErrorOutOfMemory",
+)
+
+
+def plain_error(exc: BaseException, *, subject: str | None = None) -> str | None:
+    """One plain sentence with the next action for a failure the user can fix, or ``None``,
+    which keeps the crash path.
+
+    Out of memory, a gated or private model, the network, a full disk, a CUDA too old for
+    FlashInfer, token rows vLLM has no place for, LoRA on an output layer TRL refuses it on, a model
+    transformers cannot read, no C compiler for Triton: each
+    matched by its library's own class or its own fixed text, on the exception and what it was
+    raised from (transformers re-raises the Hub's errors as ``OSError(...) from e``,
+    ``utils/hub.py:466-531``, 5.15.0). A class is read
+    from ``sys.modules``, never imported: one whose module is not loaded cannot have been raised
+    in this process, and this module stays stdlib only. One sentence for every caller
+    (``actuator train`` and ``run``, the stock measurement process, the mlx engine's child
+    processes, the web app's jobs), so each setting is named both ways: the ``actuator train``
+    flag first, then its recipe key, which every caller can set (each flag checked against
+    ``actuator train --help``).
+
+    ``subject`` is what the caller was fetching ("the dataset owner/name", "the model
+    owner/name@revision"), named where the library cannot name the repository: huggingface_hub
+    fills an error's ``repo_id`` only from its ``/api/`` routes, not from a file's ``resolve``
+    route, where a gated file and a missing repository first answer. Without either, the
+    sentence says "the model"."""
+    found = _diagnosis(exc, subject)
+    return None if found is None else found[1]
+
+
+def refusal_record(exc: BaseException) -> dict[str, Any]:
+    """The refusal's record, ``{"schema": "actuator.refusal/v1", "code", "message", "facts",
+    "remedies"}``: for an :class:`ActuatorRefusal`, its own message and what its raise site
+    declared (``refused`` where it declared no code); for a failure :func:`plain_error` names,
+    that sentence with the code, facts and remedies of the same mapping. Anything else has no
+    plain sentence, so no record: :class:`TypeError`, a caller's defect."""
+    if isinstance(exc, ActuatorRefusal):
+        code, message, facts, remedies = exc.code or "refused", str(exc), exc.facts, exc.remedies
+    else:
+        found = _diagnosis(exc, None)
+        if found is None:
+            raise TypeError(
+                f"{type(exc).__name__} is neither a refusal nor a failure plain_error names"
+            )
+        code, message, facts, remedies = found
+    return {
+        "schema": SCHEMA,
+        "code": code,
+        "message": message,
+        "facts": dict(facts),
+        "remedies": [dict(remedy) for remedy in remedies],
+    }
+
+
+_OWNED: list[str] = []
+"""The file this process owns (:func:`own_refusal_file`), once it has claimed it."""
+_CHILD = ".child"
+"""The suffix of the file the commands this one starts write their records to."""
+
+
+def own_refusal_file() -> None:
+    """Make this process the owner of the file :data:`REFUSAL_FILE` names, so the file says why
+    *this* command ended and nothing else: a record left from before is removed, and the
+    commands this one starts (a training stage, ``run --live``'s run, a search's trials, a
+    workflow's stages) write theirs to ``<file>.child`` instead, which inherits the variable.
+    That one becomes this command's record only through :func:`relay_refusal`, where this
+    command ends because that child refused; a child's refusal it goes on past (a pruned
+    trial) is never what the file says, nor one left by a command stopped by a signal, which
+    writes nothing. The CLI's ``main`` calls it as each command starts, outside a training
+    stage, whose processes write to the file their launcher gave them; a call where this
+    process already owns the variable's file changes nothing."""
+    path = os.environ.get(REFUSAL_FILE)
+    if _OWNED and path == _OWNED[0] + _CHILD:
+        return
+    _OWNED.clear()
+    if not path:
+        return
+    for left in (path, path + _CHILD):
+        try:
+            os.unlink(left)
+        except FileNotFoundError:
+            pass
+        except OSError as problem:  # said, as a record that cannot be written is
+            print(
+                f"actuator: could not remove {left}, a record left from before "
+                f"({problem.strerror or problem}); it does not say why this command ends.",
+                file=sys.stderr,
+            )
+    _OWNED.append(path)
+    os.environ[REFUSAL_FILE] = path + _CHILD
+
+
+def relay_refusal() -> None:
+    """This command ends because the command it started refused: that child's record
+    (``<file>.child``, :func:`own_refusal_file`) becomes this one's. Nothing, where the child
+    wrote none."""
+    if _OWNED and os.path.exists(_OWNED[0] + _CHILD):
+        os.replace(_OWNED[0] + _CHILD, _OWNED[0])
+
+
+def write_refusal(exc: BaseException) -> None:
+    """:func:`refusal_record` of ``exc``, as JSON, to this process's file: the one it owns
+    (:func:`own_refusal_file`), else the one :data:`REFUSAL_FILE` names (a training stage's
+    process, given ``<file>.child`` by the process that launched it); nothing when neither is
+    set. Written beside it and renamed into place, so a reader never sees half a record. A
+    file that cannot be written is said on stderr, under the refusal it would have recorded,
+    and never raised over it."""
+    path = _OWNED[0] if _OWNED else os.environ.get(REFUSAL_FILE)
+    if not path:
+        return
+    staged = f"{path}.{os.getpid()}.tmp"
+    try:
+        with open(staged, "w", encoding="utf-8") as stream:
+            stream.write(json.dumps(refusal_record(exc), indent=2) + "\n")
+        os.replace(staged, path)
+    except OSError as problem:
+        print(
+            f"actuator: could not write the refusal's record to {path} "
+            f"({problem.strerror or problem}); the refusal above stands.",
+            file=sys.stderr,
+        )
+
+
+def _diagnosis(
+    exc: BaseException, subject: str | None
+) -> tuple[str, str, dict[str, Any], tuple[dict[str, Any], ...]] | None:
+    """``(code, sentence, facts, remedies)`` for a failure the user can fix, else ``None``: the
+    one mapping behind :func:`plain_error`'s sentence and :func:`refusal_record`'s code.
+    ``facts`` are what the sentence names that the exception carries (the device, the
+    repository, the variable, the file); ``remedies`` the actions the sentence names that
+    :data:`REMEDIES` can express."""
+    chain = _causes(exc)
+    cuda = _loaded("torch", "OutOfMemoryError")  # CUDA's; torch 2.13 cuda/__init__.py:484
+    if any(isinstance(e, cuda) for e in chain):
+        return (
+            "out_of_memory",
+            (
+                "This ran out of GPU memory. Run it again with a smaller model (`--model`, or "
+                "`model` in the recipe), the low-memory recipe (`--low-memory`; `actuator recipes` "
+                "lists the keys it sets), shorter examples (`--max-length`, or `training.max_length` "
+                "in the recipe) or a smaller batch (`--per-device-train-batch-size`, or "
+                "`training.per_device_train_batch_size` in the recipe); if it ran out while the "
+                "model was being measured, measure fewer rows at a time (`--eval-batch-size`, or "
+                "`evaluation.batch_size` in the recipe)."
+            ),
+            {"device": "cuda"},
+            ({"choose": "model"}, {"recipe": "low-memory"}),
+        )
+    if any(
+        isinstance(e, RuntimeError) and any(text in str(e) for text in _APPLE_OUT_OF_MEMORY)
+        for e in chain
+    ):
+        return (
+            "out_of_memory",
+            (
+                "This ran out of this Mac's memory. Run it again with a smaller model (`--model`, or "
+                "`model` in the recipe), shorter examples (`--max-length`, or `training.max_length` "
+                "in the recipe) or a smaller batch (`--per-device-train-batch-size`, or "
+                "`training.per_device_train_batch_size` in the recipe); if it ran out while the "
+                "model was being measured, measure fewer rows at a time (`--eval-batch-size`, or "
+                "`evaluation.batch_size` in the recipe)."
+            ),
+            {"device": "mps"},
+            ({"choose": "model"},),
+        )
+    hub = "huggingface_hub.errors"
+    login = ({"command": "hf auth login"},)
+    invalid = _first(chain, _loaded(hub, "HFValidationError"))
+    if invalid is not None:  # the library's own check of a name, bare or inside transformers'
+        rule = str(invalid).removesuffix(" Use `repo_type` argument if needed.")  # its API's
+        return (
+            "refused",
+            f"The Hugging Face Hub's own check refuses this name, and no folder on this computer "
+            f'has it: "{rule}" Give a folder\'s full path, or the name the Hub shows (owner/name, '
+            f"optionally @revision).",
+            {},
+            (),
+        )
+    gated = _first(chain, _loaded(hub, "GatedRepoError"))
+    if gated is not None:
+        repo = getattr(gated, "repo_id", None)
+        return (
+            "gated_model",
+            (
+                f"The Hugging Face Hub keeps {repo or subject or 'the model'} gated: request access "
+                f"on its page there, then run `hf auth login`, and run again."
+            ),
+            {"repo_id": repo} if repo else {},
+            login,
+        )
+    refused = _first(chain, _loaded(hub, "RepositoryNotFoundError")) or next(
+        (
+            e
+            for e in chain
+            if isinstance(e, _loaded(hub, "HfHubHTTPError"))
+            and getattr(getattr(e, "response", None), "status_code", None) in (401, 403)
+        ),
+        None,
+    )
+    if refused is not None:
+        repo = getattr(refused, "repo_id", None)
+        return (
+            "hub_denied",
+            (
+                f"The Hugging Face Hub would not give access to {repo or subject or 'the model'}: it "
+                f"is private or gated, or its name is wrong. Check the name; if it is private or "
+                f"gated, request access on its page on the Hub, then run `hf auth login`, and run "
+                f"again."
+            ),
+            {"repo_id": repo} if repo else {},
+            login,
+        )
+    unreachable = _loaded(hub, "OfflineModeIsEnabled", "LocalEntryNotFoundError")
+    transport = (  # what the Hub's clients raise when the network fails
+        *_loaded("httpx", "TransportError"),
+        *_loaded("requests.exceptions", "ConnectionError", "Timeout"),
+    )
+    if any(
+        isinstance(e, unreachable) or (isinstance(e, transport) and not _local(e)) or _xet_cut(e)
+        or (type(e) is ConnectionError and str(e).startswith("Couldn't reach "))  # datasets', alone
+        for e in chain
+    ):
+        # huggingface_hub's own rule, which transformers reads (5.15.0 utils/hub.py imports
+        # its is_offline_mode): HF_HUB_OFFLINE, else TRANSFORMERS_OFFLINE (1.32.0
+        # constants.py:194; 1.27.0 :203).
+        which = "HF_HUB_OFFLINE" if os.environ.get("HF_HUB_OFFLINE") else "TRANSFORMERS_OFFLINE"
+        if os.environ.get(which, "").upper() in _TRUE:
+            return (
+                "offline_missing",
+                (
+                    f"Offline mode is on ({which}), and something this run needs is not "
+                    f"downloaded on this computer. Connect to the internet, unset {which}, and run "
+                    f"again."
+                ),
+                {"variable": which},
+                (),
+            )
+        return (
+            "hub_unreachable",
+            (
+                "Actuator could not reach the Hugging Face Hub to download what this run needs. "
+                "Check the internet connection and run again; if the model and data are already "
+                "downloaded, set HF_HUB_OFFLINE=1 to run without a connection."
+            ),
+            {},
+            (),
+        )
+    full = next((e for e in chain if _disk_full(e)), None)
+    if full is not None:
+        written = getattr(full, "filename", None)
+        where = f" (writing {written})" if written else ""
+        return (
+            "disk_full",
+            (
+                f"The disk is full{where}. Free some space, or move what fills it to a larger disk: "
+                f"downloaded models are kept under HF_HOME, and each run writes its trained model "
+                f"into its own report directory (--out). Then run again."
+            ),
+            {"file": str(written)} if written else {},
+            (),
+        )
+    too_old = next((asked for e in chain if (asked := _flashinfer_cuda(e)) is not None), None)
+    if too_old is not None:
+        needs, version, found = too_old
+        return (
+            "refused",
+            (
+                f"FlashInfer, whose kernels vLLM runs this model with, says {needs}, and the CUDA "
+                f"it found is {version}, from {found}. Set CUDA_HOME to the folder of a CUDA "
+                f"toolkit that meets this (the folder that holds its bin/nvcc), then run again."
+            ),
+            {"variable": "CUDA_HOME"},
+            (),
+        )
+    if any(_vllm_rows(e) for e in chain):
+        return (
+            "refused",
+            (
+                "vLLM cannot be given the token rows this run's LoRA trains: its copy of the model "
+                "has no place for them. Switch vLLM off (`--no-use-vllm`, or `training.use_vllm: "
+                "false` in the recipe), or remove `lora_args.trainable_token_indices`, then run "
+                "again."
+            ),
+            {},
+            (),
+        )
+    refusal = next((said for e in chain if (said := _adapter_refused(e)) is not None), None)
+    if refusal is not None:
+        return "refused", refusal, {}, ()
+    unread = next((said for e in chain if (said := _unreadable(e, subject)) is not None), None)
+    if unread is not None:
+        return "refused", unread, {}, ()
+    if any(type(e) is RuntimeError and "Failed to find C compiler" in str(e) for e in chain):
+        return "refused", _NO_COMPILER, {}, ()
+    return None
+
+
+_NO_COMPILER = (
+    "Triton, which builds kernels this model runs on the GPU, needs a C compiler and found none (gcc "
+    "or clang). Install one (`sudo apt install gcc` on Debian and Ubuntu, `sudo dnf install gcc` on "
+    "Fedora), then run again."
+)
+"""Triton 3.7.1's fixed text for no C compiler (``runtime/build.py:32-33``, a builtin
+``RuntimeError``): ``CC``, else gcc, else clang (``:26-30``), asked only where the launcher it
+builds is not already in its cache (``:80-84``)."""
+
+
+_RUST_DISK_FULL = f"(os error {errno.ENOSPC})"
+"""How Rust prints an operating-system error (``{detail} (os error {code})``, Rust 1.85.0
+``library/std/src/io/error.rs:1036-1038``): safetensors 0.8.0's save failure reaches Python as
+``SafetensorError("Error while serializing: I/O error: …")`` with no ``errno``
+(``bindings/python/src/lib.rs:258``; ``safetensors/src/tensor.rs:80``), the class transformers'
+``save_pretrained`` meets when the trained model is written; hf_xet's download failure reaches
+it as a builtin ``RuntimeError`` (:func:`_xet_cut`), with the same text where the disk filled."""
+
+_XET_TRANSPORT = ("error sending request", "request or response body error")
+"""The fixed texts of reqwest, the HTTP client hf_xet 1.6.0 downloads a model's files with (both
+are in its built library), for a request that never got its answer (a connection refused or
+reset, a name that did not resolve, a timeout) and for a body whose transfer broke off: the
+network's failures. hf_xet re-raises a failed transfer as a builtin ``RuntimeError`` carrying
+that text, after its own (``CAS Client Error: Request middleware error: …``), and the request's
+signed address."""
+
+
+def _xet_cut(error: BaseException) -> bool:
+    """A model download the network cut, as hf_xet reports it: a builtin ``RuntimeError`` holding
+    one of reqwest's transport texts (:data:`_XET_TRANSPORT`), raised while hf_xet is loaded. Its
+    signed address never reaches the sentence: the network's sentence names no address."""
+    return (
+        type(error) is RuntimeError
+        and "hf_xet" in sys.modules
+        and any(text in str(error) for text in _XET_TRANSPORT)
+    )
+
+
+def _disk_full(error: BaseException) -> bool:
+    """A full disk, as Python reports it (``errno``) or as safetensors' save and hf_xet's
+    download do (Rust's text, :data:`_RUST_DISK_FULL`)."""
+    if isinstance(error, OSError) and error.errno == errno.ENOSPC:
+        return True
+    saved = _loaded("safetensors", "SafetensorError")
+    written = isinstance(error, saved) or (type(error) is RuntimeError and "hf_xet" in sys.modules)
+    return written and _RUST_DISK_FULL in str(error)
+
+
+_FLASHINFER_NO_CARD = (
+    "FlashInfer requires GPUs with sm75 or higher",
+    "No supported CUDA architectures found for major versions",
+)
+"""FlashInfer 0.6.18.post1's two texts for a kernel it has no GPU to build for
+(``jit/core.py:109``, ``compilation_context.py:124-126``), both a builtin ``RuntimeError``. A GPU
+it refused as it loaded, for the CUDA it found, is missing from its list like one that is too
+old, and neither text says which (``compilation_context.py:103-108`` only logs it)."""
+
+
+def _flashinfer_cuda(error: BaseException) -> tuple[str, str, str] | None:
+    """What FlashInfer says this computer's GPU needs, the CUDA version it found and where from,
+    or ``None``: not its failure, not the CUDA's (a GPU that is too old), or a list of GPUs the
+    user gave it. Each answer is its own loaded function's: the rule it refused the GPU by
+    (``CompilationContext._normalize_cuda_arch``), and the version and folder it compared
+    (``jit/cpp_ext.py:47-87``: the ``nvcc`` of ``CUDA_HOME``, ``CUDA_PATH``, the first on
+    ``PATH``, else ``/usr/local/cuda``; with none there, PyTorch's version). Where it cannot be
+    asked, nothing is named, and the crash path shows the failure itself."""
+    context = sys.modules.get("flashinfer.compilation_context")
+    cuda, torch = sys.modules.get("flashinfer.jit.cpp_ext"), sys.modules.get("torch")
+    if (
+        type(error) is not RuntimeError
+        or not any(text in str(error) for text in _FLASHINFER_NO_CARD)
+        or context is None
+        or cuda is None
+        or torch is None
+        or "FLASHINFER_CUDA_ARCH_LIST" in os.environ  # read in place of asking the GPUs
+    ):
+        return None
+    try:
+        version, nvcc = cuda.get_cuda_version(), os.path.join(cuda.get_cuda_path(), "bin/nvcc")
+        for device in range(torch.cuda.device_count()):
+            gpu = torch.cuda.get_device_capability(device)
+            try:
+                context.CompilationContext._normalize_cuda_arch(*gpu)
+            except RuntimeError as refusal:
+                found = nvcc if os.path.exists(nvcc) else "PyTorch's own build"
+                return str(refusal), str(version), found
+    except Exception:  # noqa: BLE001 - it cannot be asked: the failure itself is shown
+        return None
+    return None
+
+
+def _vllm_rows(error: BaseException) -> bool:
+    """vLLM given a weight of the layer PEFT trains token rows in (``token_adapter``), which its
+    copy of the model does not have: a builtin ``ValueError`` (vLLM 0.30.0
+    ``model_executor/models/utils.py:411-417``), raised while vLLM is loaded."""
+    return (
+        type(error) is ValueError
+        and "vllm" in sys.modules
+        and "There is no module or parameter named" in str(error)
+        and "token_adapter" in str(error)
+    )
+
+
+OUTPUT_LAYER = (
+    "LoRA cannot train the output layer (`lm_head` on most models) beside {beside}. Leave the "
+    "layer, and the input embeddings where they share its weight, out of `--lora-targets` "
+    "(`lora.targets` in the recipe) and `lora_args.target_parameters`; or, where they do not "
+    "share it, {way}. Then run again."
+)
+"""The sentence for LoRA on an output layer that the run's loss does not call: where TRL refuses it
+(:data:`_ADAPTER_REFUSALS`), and where only Liger's loss for SFT reads the layer
+(``adapters/trl/methods.embedding_layers_problem``)."""
+_ADAPTER_REFUSALS = {
+    "`loss_type='chunked_nll'` is not supported when `lm_head` is wrapped by a PEFT adapter": (
+        OUTPUT_LAYER.format(
+            beside="SFT's `loss_type: chunked_nll`, its default",
+            way="choose `loss_type: nll` (`--trainer-args`, or `trainer_args` in the recipe)",
+        )
+    ),
+    "`use_liger_kernel=True` is incompatible with applying a PEFT adapter to `lm_head`": (
+        OUTPUT_LAYER.format(
+            beside="`use_liger_kernel`",
+            way="switch that off (`--no-use-liger-kernel`, or `training.use_liger_kernel: false` "
+            "in the recipe)",
+        )
+    ),
+    "`cast_lm_head_to_fp32=True` is not supported when the lm_head carries a PEFT adapter": (
+        OUTPUT_LAYER.format(
+            beside="`cast_lm_head_to_fp32`",
+            way="take that out of `--trainer-args` (`trainer_args` in the recipe)",
+        )
+    ),
+}
+"""The fixed texts by which TRL 1.14.2 refuses, as it builds a trainer, LoRA on the output layer,
+which ``lora.targets`` named or PEFT's ``ensure_weight_tying`` added, each with its sentence: under
+SFT's ``chunked_nll`` (``sft_trainer.py:1355-1360``), under ``use_liger_kernel``
+(``dpo_trainer.py:837-842``, ``grpo_trainer.py:826-830``) and under GRPO's
+``cast_lm_head_to_fp32`` (``grpo_trainer.py:1010-1014``)."""
+
+
+def _adapter_refused(error: BaseException) -> str | None:
+    """The sentence for TRL's refusal of LoRA on the output layer (:data:`_ADAPTER_REFUSALS`), a
+    builtin ``ValueError`` raised while TRL is loaded; ``None`` for anything else."""
+    if type(error) is not ValueError or "trl" not in sys.modules:
+        return None
+    return next((said for text, said in _ADAPTER_REFUSALS.items() if text in str(error)), None)
+
+
+_UNREADABLE = {
+    "Should have a `model_type` key in its config.json": (
+        "{model} is not a model transformers can load: it holds no config.json, or one that names no "
+        "model_type (a repository of GGUF files or a diffusers model, for one). Name the original "
+        "model instead."
+    ),
+    "but Transformers does not recognize this architecture": (
+        "transformers {version} does not know `{word}`, the model type of {model}: the model may be "
+        "newer than that version. Choose another model."
+    ),
+    "must be executed to correctly load the model": (
+        "{model} loads with code of its own. Actuator runs such code only for the model it trains, on "
+        "any engine but mlx, and only where `--model-args` (`model_args` in the recipe) sets "
+        "`trust_remote_code: true`. Read that code before you allow it, or choose another model."
+    ),
+    "for this kind of AutoModel: RewardModel": "transformers has no classifier of its own for {model}, "
+    "and a reward model's own code is not used. Choose another model.",
+    "for this kind of AutoModel": "transformers has no language model class of its own for {model}. "
+    "Choose another model.",
+    "is not a valid JSON file": "{model}'s config file is not valid JSON. Fix it or choose another model.",
+}
+"""The fixed texts by which transformers 5.15.1 refuses to read a model's ``config.json``, each with
+its sentence: none, or no ``model_type`` in it (``configuration_auto.py:433``), one it does not know
+(``:421``), one only the model's own code reads (``dynamic_module_utils.py:735-792``), one it has no
+class of the kind asked for (``auto_factory.py:405``), and a file that is not JSON, an ``OSError``
+(``configuration_utils.py:838``)."""
+
+
+def _unreadable(error: BaseException, subject: str | None) -> str | None:
+    """The sentence for a model transformers cannot read (:data:`_UNREADABLE`), a builtin
+    ``ValueError`` or ``OSError`` raised while transformers is loaded; ``None`` for anything else.
+    The model is ``subject``, else what transformers' load was given: not every one of its texts
+    names it."""
+    transformers, text = sys.modules.get("transformers"), str(error)
+    text = text if type(error) in (ValueError, OSError) else ""
+    said = next((said for part, said in _UNREADABLE.items() if part in text), None)
+    if transformers is None or said is None:
+        return None
+    frames = [frame.f_locals for frame, _ in traceback.walk_tb(error.__traceback__)]
+    given = ("pretrained_model_name_or_path", "path_or_repo_id")
+    model = subject or next((str(f[key]) for f in frames for key in given if key in f), "this model")
+    return said.format(model=model, version=transformers.__version__, word=(text + "``").split("`")[1])
+
+
+def _causes(exc: BaseException) -> list[BaseException]:
+    """``exc`` and what it was raised from or while handling, as a traceback shows them."""
+    chain: list[BaseException] = []
+    current: BaseException | None = exc
+    while current is not None and all(current is not seen for seen in chain):
+        chain.append(current)
+        current = current.__cause__ or (
+            None if current.__suppress_context__ else current.__context__
+        )
+    return chain
+
+
+def _loaded(module: str, *names: str) -> tuple[type, ...]:
+    """The named classes of ``module`` if it is loaded, else none."""
+    found = sys.modules.get(module)
+    classes = (getattr(found, name, None) for name in names) if found is not None else ()
+    return tuple(c for c in classes if isinstance(c, type))
+
+
+def _first(chain: list[BaseException], classes: tuple[type, ...]) -> BaseException | None:
+    return next((e for e in chain if isinstance(e, classes)), None)
+
+
+def _local(error: BaseException) -> bool:
+    """Whether a connection error was on its way to this computer: TRL's vLLM client reaches
+    its server with requests (``trl/generation/vllm_client.py``), and the Hub's advice does not
+    fit a local server that stopped."""
+    try:
+        url = str(error.request.url)  # httpx raises RuntimeError when no request was recorded
+    except (AttributeError, RuntimeError):
+        return False
+    return urllib.parse.urlsplit(url).hostname in _LOOPBACK

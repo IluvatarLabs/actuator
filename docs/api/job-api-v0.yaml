@@ -1,0 +1,1338 @@
+# The Job API v0 as `actuator serve` answers it (actuator/server/api.py, jobs.py), for the
+# web app (actuator/ui/static/app.js) and any other client. `check` in
+# tests/server/test_contract.py, called there and in tests/server/test_job_api.py, compares
+# each route's live answer with this file: its status, and in its schema only `type`, `enum`,
+# `properties`, `required`, `additionalProperties: false` and `items` (following `$ref`).
+# Every other keyword (`oneOf`, `anyOf`, `allOf`, `format`, `const`, a schema-valued
+# `additionalProperties`) is ignored, and request bodies and descriptions are for the reader.
+# A change to the API is an edit of this file.
+openapi: 3.1.0
+info:
+  title: Actuator Job API
+  version: v0
+  description: >-
+    Single-user and local: `actuator serve` binds a loopback address (127.0.0.1:8765 by
+    default), answers only requests addressed to a loopback name, and refuses a POST or a
+    DELETE from another origin. A job is one subprocess of the installed CLI; the server owns
+    no training, evaluation or acceptance logic (it also serves a run's progress rows and
+    phases, a finished run's verdict word as `actuator explain --json` gives it, a refused
+    job's refusal record and a run's recipe, the data preview and the data step's list of a
+    Hub dataset's configurations and splits, the train preview (`actuator train --dry-run
+    --json`) and this computer's report (`actuator doctor --json`), chat on a model kept
+    loaded and its comparison with the model a run started from (`actuator chat --compare`);
+    stop and keep, resume (`actuator resume`, as a job), removing a finished job, an RL run's
+    logged answers, and, each through huggingface_hub's own functions, Hub model and dataset
+    search, the Hugging Face token (sign in and out) and the downloaded models). Documents
+    other writers own are referenced by their identifier and passed through
+    as read; non-finite numbers in any answer are sent as null. `GET /` and
+    `GET /static/{path}` serve the web app's files and are not part of this contract, except
+    that they need the token too and are sent with `Cache-Control: no-cache`, so an upgraded
+    server's page is never shown from an old copy. Every answer carries
+    `Content-Security-Policy: default-src 'self'; img-src 'self' data: blob:` and
+    `X-Frame-Options: DENY`. Every request carries the token the server made when it
+    started (Jupyter Server's layout): `actuator serve` writes it, with `url`, `port` and
+    `pid`, to `serve-<pid>.json` in a per-user runtime directory created 0700 on this
+    computer's disk (macOS `~/Library/Application Support/Actuator/runtime`, elsewhere
+    `${XDG_DATA_HOME:-~/.local/share}/actuator/runtime`), beside `serve-<pid>-open.html`, the
+    page that opens the server in a browser; both are 0600 (refused on a disk that does not
+    keep the mode) and removed when it stops. It also prints the address with the token,
+    `http://127.0.0.1:<port>/?token=<token>`, on one start-up line of its own. A program sends
+    the token as `Authorization: Bearer <token>`; a browser's first visit to `/?token=<token>`
+    is answered 303 to `/` with the cookie `actuator-token-<port>` (HttpOnly, SameSite=Lax,
+    Path=/), which carries it from then on. Without it every route answers 401.
+servers:
+  - url: http://127.0.0.1:8765
+security:
+  - bearer: []
+  - cookie: []
+paths:
+  /v0/version:
+    get:
+      summary: The package version, the API version, and the identifiers of the documents the routes return.
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '200':
+          description: >-
+            `documents`: actuator.receipt/v1, actuator.workflow-qualification.v1,
+            actuator.search/v1, actuator.brief/v1 and actuator.refusal/v1.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [actuator, api, documents]
+                additionalProperties: false
+                properties:
+                  actuator: {type: string}
+                  api: {type: string, enum: [v0]}
+                  documents: {type: array, items: {type: string}}
+  /v0/jobs:
+    get:
+      summary: Every job this server's root holds, newest first.
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '200':
+          description: The jobs, including those a previous server on this root recorded.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [jobs]
+                additionalProperties: false
+                properties:
+                  jobs: {type: array, items: {$ref: '#/components/schemas/JobSummary'}}
+    post:
+      summary: Create a job; it runs when one of the server's `--max-jobs` workers is free.
+      description: >-
+        One request shape per `kind`. Keys a kind does not read are ignored. A body that is
+        not a JSON object is refused (400); a value of another type than stated may be a 500
+        `defect`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/SourceJob'
+                - $ref: '#/components/schemas/TrainJob'
+                - $ref: '#/components/schemas/ExportJob'
+                - $ref: '#/components/schemas/ResumeJob'
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '201':
+          description: The job, queued.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/JobSummary'}
+        '400':
+          description: >-
+            Refused, with the reason: a body that is not a JSON object, an unknown kind, a missing
+            source (or more than one, for the kinds that take several), a source the server
+            cannot read, a `source_name`, `mode`, `recipe`, `overrides`, `columns`,
+            `more_sources` or `mix_weights` entry a train job does not take, a switch
+            (`fsdp_offload`, `verbose`, `full_finetuning`, `imatrix`, `export_anyway`) that is
+            not true or false, an `out` inside
+            the server's jobs folder `<root>` (the folder itself or anything under it), or a
+            resume's `job` that is no job here or has not ended. Every other value is checked
+            by the command, whose refusal ends the job with exit code 2 and, where the command
+            names the refusal, its record (GET /v0/jobs/{id}/documents, `refusal`): a resume of
+            a run that finished
+            (stopped and kept included) or holds no checkpoint is refused that way, by `actuator
+            resume`.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /v0/jobs/{id}:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get:
+      summary: One job.
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '200':
+          description: The job.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/JobSummary'}
+        '404': {$ref: '#/components/responses/NoJob'}
+    delete:
+      summary: Remove a finished job and its folder; no request body.
+      description: >-
+        Deletes the job's folder `<root>/<id>`: its record, its log, a pasted source and, when
+        its report is the server's own (`<root>/<id>/report`), its report. A report folder the
+        job was given (`out`, so `<out>/<id>`) is not inside it and is kept: an `out` inside
+        `<root>` is refused when the job is created. The job is then no longer listed, here or
+        by a server started later. From a terminal, the same is deleting that folder. Refused
+        while any job is queued or running, since a run may read files in another run's folder
+        that the server cannot see. The folder is first renamed to `<root>/.removing-<id>`, in
+        one step, as the job is unlisted, then deleted. The rename guarantees that the folder is
+        never at its name partly deleted and that a job created after it finds nothing there; a
+        request that reads two of the job's files can still find the folder gone between them.
+        A renamed folder that cannot be fully deleted is answered with a 400 (the job is no
+        longer listed); it, and one left by a removal a crash interrupted, is deleted when the
+        server next starts and is never listed.
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '204':
+          description: Removed, the folder deleted. No body.
+        '400':
+          description: "Refused, with the reason: a folder that could not be renamed to be deleted (the job stays listed), or a record whose id is not one this server makes, whose folder it did not name. Or the job was removed from the list but its folder, renamed to `<root>/.removing-<id>`, could not be fully deleted: the sentence names the folder and the reason and says the server tries again when it next starts."
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '404': {$ref: '#/components/responses/NoJob'}
+        '409':
+          description: "Refused while any job is queued or running: runs are removed while nothing is queued or running, since a run may read files in another run's folder (a resume reads the run it resumes, a run trained again from another reads that one's split, a resume of a resume reads the first run's split). Let them end, or cancel them (POST /v0/jobs/{id}/cancel), then remove."
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /v0/jobs/{id}/log:
+    parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/After'}]
+    get:
+      summary: The job's combined stdout and stderr, from line `after` on.
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '400': {$ref: '#/components/responses/BadAfter'}
+        '200':
+          description: >-
+            Each line as a terminal shows it (the text after its last carriage return); a
+            last line still being written is held back until it ends or the job finishes.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [lines, next]
+                additionalProperties: false
+                properties:
+                  lines: {type: array, items: {type: string}}
+                  next: {type: integer, description: "The lines so far; the next read's `after`."}
+        '404': {$ref: '#/components/responses/NoJob'}
+  /v0/jobs/{id}/events:
+    parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/After'}]
+    get:
+      summary: The records of the job's audit log (`<report>/audit.jsonl`), from record `after` on.
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '400': {$ref: '#/components/responses/BadAfter'}
+        '200':
+          description: No records while the report has no audit log.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [events, next]
+                additionalProperties: false
+                properties:
+                  events:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                      description: One audit record as read_audit_log (actuator/contract/records.py) reads it.
+                  next: {type: integer, description: "The records so far; the next read's `after`."}
+        '404': {$ref: '#/components/responses/NoJob'}
+  /v0/jobs/{id}/stop:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    post:
+      summary: "Stop and keep: ask a running train, recipe or resume job's run to stop at the end of a step and keep its model (`actuator stop <report>`); no request body."
+      description: >-
+        Writes `<report>/stop` (actuator/cli/launch.py `request_stop`, the one `actuator stop`
+        calls). The run looks for it every second and ends training when the step under way
+        then ends, saves the model and judges it as a finished run is judged, so the job ends
+        with its receipt; this answers at once, with
+        `stop_requested` true. A run on the mlx engine never reads that file, so it is refused
+        (`trains_to_end`): stop and keep works on the actuator, TRL and Unsloth engines.
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '200':
+          description: The job, still running, asked to stop.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/JobSummary'}
+        '400':
+          description: "Refused: a job of another kind, one not running, one whose run has not started or has already finished, or one whose run trains on the mlx engine, which trains to its end."
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '404': {$ref: '#/components/responses/NoJob'}
+  /v0/jobs/{id}/completions:
+    parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/After'}]
+    get:
+      summary: The rows of the run's `<report>/completions.jsonl`, the answers TRL logged while an RL run trained, with their rewards, from row `after` on.
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '400': {$ref: '#/components/responses/BadAfter'}
+        '200':
+          description: >-
+            Passed through as written by the training (adapters/trl); a last row still being
+            written is held back until it is complete. No rows for a run that logs none.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rows, next]
+                additionalProperties: false
+                properties:
+                  rows: {type: array, items: {type: object, additionalProperties: true}}
+                  next: {type: integer, description: "The rows so far; the next read's `after`."}
+        '404': {$ref: '#/components/responses/NoJob'}
+  /v0/jobs/{id}/metrics:
+    parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/After'}]
+    get:
+      summary: The rows of the run's progress file (`<report>/metrics.jsonl`), from row `after` on.
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '400': {$ref: '#/components/responses/BadAfter'}
+        '200':
+          description: >-
+            One row per trainer log event, written by the progress writer
+            (actuator/adapters/trl/progress.py `ProgressCallback`, or the mlx engine) and passed
+            through as written; a key is null when its event lacks it. A last row still being
+            written is held back until it is complete. No rows before training starts, and for a
+            job that writes no progress file.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rows, next]
+                additionalProperties: false
+                properties:
+                  rows:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                      properties:
+                        step: {type: integer}
+                        max_steps: {type: [integer, 'null']}
+                        epoch: {type: [number, 'null']}
+                        loss: {type: [number, 'null']}
+                        learning_rate: {type: [number, 'null']}
+                        grad_norm: {type: [number, 'null']}
+                        tokens_per_second: {type: [number, 'null']}
+                        elapsed_s: {type: [number, 'null']}
+                        eta_s: {type: [number, 'null']}
+                        memory_gib: {type: [number, 'null']}
+                        eval_loss: {type: [number, 'null']}
+                        reward: {type: [number, 'null']}
+                        extra:
+                          type: object
+                          additionalProperties: true
+                          description: "Every other number the trainer logged at that event, by TRL's own name."
+                  next: {type: integer, description: "The rows so far; the next read's `after`."}
+        '404': {$ref: '#/components/responses/NoJob'}
+  /v0/jobs/{id}/phases:
+    parameters: [{$ref: '#/components/parameters/Id'}, {$ref: '#/components/parameters/After'}]
+    get:
+      summary: The rows of the run's `<report>/phases.jsonl`, one as each of its stages starts and ends, from row `after` on; paged as the metrics are.
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '400': {$ref: '#/components/responses/BadAfter'}
+        '200':
+          description: >-
+            Passed through as the run writes them (actuator/recipes/flows.py), at the stage
+            boundaries it records; a last row still being written is held back until it is
+            complete. No rows before the run starts, and for a job that writes none.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rows, next]
+                additionalProperties: false
+                properties:
+                  rows:
+                    type: array
+                    items:
+                      type: object
+                      required: [phase, state, at, bytes_done, bytes_total]
+                      additionalProperties: false
+                      properties:
+                        phase: {type: string, enum: [download, measure_original, train, measure_trained, save, export]}
+                        state: {type: string, enum: [started, done]}
+                        at: {type: string, description: "ISO 8601, UTC."}
+                        bytes_done: {type: [integer, 'null'], description: "On a download row, the bytes downloaded so far, as huggingface_hub reports them (at most one progress row a second); null on every other row."}
+                        bytes_total: {type: [integer, 'null'], description: "On a download row, the bytes the download takes; null on every other row."}
+                  next: {type: integer, description: "The rows so far; the next read's `after`."}
+        '404': {$ref: '#/components/responses/NoJob'}
+  /v0/jobs/{id}/documents:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get:
+      summary: The documents the job's report holds, its refusal record and its recipe, each null when absent.
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '200':
+          description: All five null for a job whose process never wrote its report.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [receipt, qualification, search, refusal, recipe]
+                additionalProperties: false
+                properties:
+                  recipe:
+                    type: [string, 'null']
+                    description: >-
+                      The text of the run's `<report>/recipe.yaml`, as written: the recipe
+                      `actuator train` (or `actuator resume`) writes into its run folder, with the
+                      comments that say why each value was chosen. Null where there is none (a
+                      job that has not got that far, and every kind but train and resume).
+                  refusal:
+                    $ref: '#/components/schemas/Refusal'
+                    description: >-
+                      What the job's command wrote to `ACTUATOR_REFUSAL_FILE`, which the server
+                      sets to `<root>/<id>/refusal.json` for every job: the record of the refusal
+                      or failure it ended on, when it names one. Served only for a job whose
+                      process ended with a non-zero `exit_code`; null for every other job (a job
+                      that succeeded, one still queued or running, one that never ran or was
+                      lost) and for a non-zero exit with no record, whose reason is not known
+                      (its log says what happened).
+                  receipt:
+                    type: [object, 'null']
+                    description: >-
+                      actuator.receipt/v1 (actuator/audit/receipt.py) as read_receipt reads it,
+                      with `integrity_problems` added by this route.
+                    required: [integrity_problems]
+                    additionalProperties: true
+                    properties:
+                      integrity_problems:
+                        type: array
+                        items: {type: string}
+                        description: verify_receipt's problems, the ones explain prints as MISMATCH; empty when the evidence verifies.
+                  qualification:
+                    type: [object, 'null']
+                    additionalProperties: true
+                    description: actuator.workflow-qualification.v1 (actuator/recipes/workflow.py) as explain_workflow_dir reads it.
+                  search:
+                    type: [object, 'null']
+                    additionalProperties: true
+                    description: actuator.search/v1 (actuator/search/document.py) as read_search reads it.
+        '400':
+          description: >-
+            Refused by a document's reader, with its reason: a receipt.json or search.json
+            that declares another schema, a qualification.json, search.json or refusal.json
+            that is not a readable JSON object, or a malformed qualification or search.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+        '404': {$ref: '#/components/responses/NoJob'}
+  /v0/jobs/{id}/explain:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    get:
+      summary: "`actuator explain` on the job's report, run twice: as text and with --json."
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '200':
+          description: For a report not written yet, explain's own refusal (exit code 2).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [exit_code, lines, document]
+                additionalProperties: false
+                properties:
+                  exit_code: {type: integer, description: "The text run's exit code (docs/usage.md, Exit codes)."}
+                  lines: {type: array, items: {type: string}, description: "The text run's stdout, then its stderr."}
+                  document:
+                    type: [object, 'null']
+                    additionalProperties: true
+                    description: >-
+                      What `explain --json` printed: actuator.brief/v1 (actuator/audit/narrate.py)
+                      for a receipt, else the qualification or search document, each with its
+                      `plain` sentences; null when it printed no JSON object.
+        '404': {$ref: '#/components/responses/NoJob'}
+  /v0/jobs/{id}/cancel:
+    parameters: [{$ref: '#/components/parameters/Id'}]
+    post:
+      summary: Cancel a job; no request body.
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '200':
+          description: >-
+            The job once it has finished: a queued one dropped (exit_code null), a running
+            one's process group stopped (exit_code the negative signal number), each with
+            `cancelled` true; a job whose process had already exited, unchanged.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/JobSummary'}
+        '404': {$ref: '#/components/responses/NoJob'}
+  /v0/models:
+    get:
+      summary: The base models the web app offers (actuator/ui/models.json, as committed), this machine, and the model `actuator train` picks for it.
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '200':
+          description: >-
+            The committed list, in its committed order, with this machine and its default
+            model as actuator/recipes/hardware.py decides them (`detect`, `default_model`), the
+            one rule `actuator train` applies with no `--model`. With no rows read there is no
+            recipe yet, so `default` is the pick for LoRA SFT at train's defaults, sized for the
+            card a one-process train job trains on (`processes=1`: the first visible card, the
+            one `train` pins); a train job sent without `model` is picked for by the same rule
+            for the recipe it writes, whose method and settings can change the pick.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [models, device, gpu_memory_gib, default]
+                additionalProperties: false
+                properties:
+                  device:
+                    type: string
+                    enum: [cuda, mps, cpu]
+                    description: "This machine's device class (`Machine.kind`)."
+                  gpu_memory_gib:
+                    type: array
+                    items: {type: number}
+                    description: "Each visible GPU's total memory in GiB (`Machine.gpu_memory_gib`); empty where there is none to read."
+                  default:
+                    type: object
+                    required: [id, revision, reason]
+                    additionalProperties: false
+                    description: "The entry `actuator train` picks for this machine (`default_model`), and why, in plain words."
+                    properties:
+                      id: {type: [string, 'null'], description: "null when the list names no model for this machine's class; `reason` then says so."}
+                      revision: {type: [string, 'null']}
+                      reason: {type: string}
+                  models:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, revision, parameters, hardware]
+                      additionalProperties: false
+                      properties:
+                        id: {type: string, description: "A Hugging Face model id."}
+                        revision: {type: string, description: "The commit it is pinned to."}
+                        parameters: {type: integer}
+                        hardware: {type: array, items: {type: string, enum: [cuda, mps, cpu]}, description: "The device classes it suits."}
+                        note: {type: string, description: "For an entry with no measured run: why there is none."}
+                        measured_on: {type: string, description: "The machine one train run of it was measured on; the three keys after it come with it."}
+                        steps: {type: integer}
+                        wall_s: {type: number}
+                        peak_memory_gib: {type: number}
+  /v0/models/memory:
+    get:
+      summary: Per model of GET /v0/models, or the one model `id` at `revision` names, the peak memory a train job's defaults are estimated to take (actuator/recipes/memory.py).
+      parameters:
+        - {name: id, in: query, required: false, schema: {type: string}, description: "A Hub model id (a model the Hub search found); with `revision`, only that model is estimated."}
+        - {name: revision, in: query, required: false, schema: {type: string}, description: "The commit of `id`, required with it."}
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '200':
+          description: Each entry has `gib` and `basis`, or `absent` saying why there is no estimate.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [models]
+                additionalProperties: false
+                properties:
+                  models:
+                    type: array
+                    items:
+                      type: object
+                      required: [id]
+                      additionalProperties: false
+                      properties:
+                        id: {type: string}
+                        gib: {type: number}
+                        basis: {type: string, description: "What the estimate is for."}
+                        absent: {type: string, description: "Why there is no estimate, in plain words."}
+        '400':
+          description: "Refused, the reason named: `id` without `revision`, an `@` in `id` or in `revision`, or an `id` the Hugging Face Hub's own check refuses (a space in it, say). Where the name is not read, on Apple Silicon's GPU or without huggingface_hub, the model is `absent` instead (200)."
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /v0/export/types:
+    get:
+      summary: "The GGUF types `actuator export --gguf --quant` takes, each with Actuator's note where it has one, and export's default (actuator/actuators/quantize.py `GGUF_TYPES`, `GGUF_NOTES`, `GGUF_DEFAULT`)."
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '200':
+          description: "In the order `llama-quantize` lists them. A label is Actuator's one-line note on the type and is empty for a type that has none; `llama-quantize --help` gives llama.cpp's own size and quality figures for every type."
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [default, gguf]
+                additionalProperties: false
+                properties:
+                  default: {type: string}
+                  gguf:
+                    type: array
+                    items:
+                      type: object
+                      required: [type, label]
+                      additionalProperties: false
+                      properties:
+                        type: {type: string}
+                        label: {type: string}
+  /v0/hub/models:
+    get:
+      summary: "Hub model search (`hf models ls --search TEXT`): huggingface_hub's list_models, the models tagged text-generation or image-text-to-text (one that reads images) whose name holds `search`, most downloaded first, twenty at most."
+      parameters:
+        - {name: search, in: query, required: true, schema: {type: string}, description: "Words in the model's name."}
+        - {name: filter, in: query, required: false, schema: {type: string}, description: "A tag the models carry, as list_models' `filter` takes it (`safetensors`: the repository holds safetensors files); absent, models are listed whatever their tags."}
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '200':
+          description: >-
+            Each model with its current commit (to pin as a train job's `model`, id@revision),
+            whether the Hub gates it, and its size from the parameters its safetensors files
+            hold, which the page compares with the free disk (GET /v0/cache) before anything is
+            downloaded.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [models]
+                additionalProperties: false
+                properties:
+                  models:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, revision, downloads, likes, gated, parameters, size_bytes]
+                      additionalProperties: false
+                      properties:
+                        id: {type: string}
+                        revision: {type: [string, 'null'], description: "The current commit (`sha`)."}
+                        downloads: {type: [integer, 'null']}
+                        likes: {type: [integer, 'null']}
+                        gated: {type: boolean, description: "Access must be requested on the model's page, and a token saved (/v0/hub/token)."}
+                        parameters: {type: [integer, 'null'], description: "Its safetensors files' parameter count; null where the Hub lists none."}
+                        size_bytes: {type: [integer, 'null'], description: "Those parameters' bytes, about what downloading it takes; null where unknown."}
+        '400':
+          description: "Refused: no `search`, huggingface_hub not installed, or the Hub could not be reached (in plain words)."
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /v0/hub/datasets:
+    get:
+      summary: "Hub dataset search (`hf datasets ls --search TEXT`): huggingface_hub's list_datasets, datasets whose name holds `search`, most downloaded first, twenty at most; as GET /v0/hub/models searches models."
+      parameters:
+        - {name: search, in: query, required: true, schema: {type: string}, description: "Words in the dataset's name."}
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '200':
+          description: >-
+            Each dataset with its current commit (to pin as a train job's `source_hub`,
+            owner/name@revision, after GET /v0/hub/datasets/parts names its configuration and
+            split) and whether the Hub gates it.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [datasets]
+                additionalProperties: false
+                properties:
+                  datasets:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, revision, downloads, likes, gated]
+                      additionalProperties: false
+                      properties:
+                        id: {type: string}
+                        revision: {type: [string, 'null'], description: "The current commit (`sha`)."}
+                        downloads: {type: [integer, 'null']}
+                        likes: {type: [integer, 'null']}
+                        gated: {type: boolean, description: "Access must be requested on the dataset's page, and a token saved (/v0/hub/token)."}
+        '400':
+          description: "Refused: no `search`, huggingface_hub not installed, or the Hub could not be reached (in plain words)."
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /v0/hub/datasets/parts:
+    get:
+      summary: "A Hub dataset's configurations and each one's splits, as the data step lists them (actuator/data/rows.py `dataset_parts`), which a train job names as `source_hub`: owner/name/config/split@revision."
+      description: >-
+        The data step's own list (from datasets' get_dataset_config_names and
+        get_dataset_split_names), its rows not downloaded, with the access check `actuator
+        train` makes before it reads a Hub dataset and the same plain refusals.
+      parameters:
+        - {name: id, in: query, required: true, schema: {type: string}, description: "The dataset, owner/name."}
+        - {name: revision, in: query, required: false, schema: {type: string}, description: "The commit to read (a search's `revision`); absent, the dataset's default branch."}
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '200':
+          description: "In the dataset's order. A dataset that declares no configurations has the one datasets reads it by (usually `default`)."
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [configs]
+                additionalProperties: false
+                properties:
+                  configs:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, splits]
+                      additionalProperties: false
+                      properties:
+                        name: {type: string}
+                        splits: {type: array, items: {type: string}}
+        '400':
+          description: "Refused: no `id`; or the data step's refusal, in the words `actuator train` uses for the same dataset (gated, private or missing, the Hub not reached, a library not installed)."
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /v0/hub/token:
+    get:
+      summary: "Whether a Hugging Face token is saved on this computer, and whose (`hf auth whoami`); the token itself is never sent."
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '200':
+          description: "`name` is null when no token is saved, or when the Hub cannot be asked or no longer takes it."
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HubToken'}
+    post:
+      summary: "Save a Hugging Face token (`hf auth login`: huggingface_hub's login, which checks it with the Hub first); every job on this computer then reads it."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token: {type: string, description: "An access token from https://huggingface.co/settings/tokens."}
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '200':
+          description: The token saved, as GET answers.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/HubToken'}
+        '400':
+          description: "Refused: no token, a token the Hub does not take, or the Hub could not be reached."
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+    delete:
+      summary: "Sign out (`hf auth logout`: huggingface_hub's logout), which deletes every token saved on this computer and the Hub's entry in git's credential helper; no request body."
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '204':
+          description: "No token remains (GET /v0/hub/token then says `saved` false), including when none was saved. No body."
+        '400':
+          description: "Refused, in huggingface_hub's words, when a token is still found after the saved ones are deleted: HF_TOKEN set in this server's environment (clear it and start the server again), a Colab secret, or a token file that could not be deleted; or huggingface_hub not installed."
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /v0/cache:
+    get:
+      summary: "The downloaded models (`hf cache ls`: huggingface_hub's scan_cache_dir), largest first, and the free space where downloads and jobs are written (shutil.disk_usage)."
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '200':
+          description: The Hugging Face cache's models; none when nothing has been downloaded.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Cache'}
+        '400':
+          description: "Refused: huggingface_hub not installed."
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /v0/cache/delete:
+    post:
+      summary: "Remove a downloaded model, every revision of it (`hf cache rm model/<id>`: scan_cache_dir's delete_revisions)."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [id]
+              properties:
+                id: {type: string, description: "The downloaded model, owner/name, as GET /v0/cache lists it."}
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '200':
+          description: The cache after the removal, as GET /v0/cache answers.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Cache'}
+        '400':
+          description: "Refused: no id, a model not downloaded, or a job queued or running (it may be reading one)."
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /v0/recipes:
+    get:
+      summary: The named recipes a train job's `mode` and `recipe` take, and the recipe keys its `overrides` take (actuator/recipes/named).
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '200':
+          description: From the recipe files and the recipe schema's fields.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [default, recipes, keys]
+                additionalProperties: false
+                properties:
+                  default: {type: string, description: "The recipe that sets the step budget when a train job names none that does."}
+                  recipes:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, about, sets, length]
+                      additionalProperties: false
+                      properties:
+                        name: {type: string}
+                        about: {type: string}
+                        sets: {type: object, additionalProperties: true, description: "The recipe keys it sets, and their values."}
+                        length: {type: boolean, description: "Whether it sets the step budget, so is a `mode`."}
+                  keys:
+                    type: array
+                    items:
+                      type: object
+                      required: [key, schema, flag]
+                      additionalProperties: false
+                      properties:
+                        key: {type: string}
+                        schema: {type: object, additionalProperties: true, description: "The key's JSON Schema from its pydantic field, with its description."}
+                        flag: {type: string, description: "The key's `actuator train` flag (actuator/recipes/named `flag`), which a refusal may name."}
+  /v0/data/preview:
+    post:
+      summary: What the data step reads in a train job's rows, before anything trains (actuator/data/rows.py `preview`).
+      description: >-
+        The rows as a train job would name them: `source`, a file on this computer or a Hub
+        dataset id (owner/name, or owner/name@revision); or `source_text` with its
+        `source_name`, read as a train job saves them. `columns` is the mapping a train job
+        carries. Nothing is written beside the rows and no job is made.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              oneOf: [{required: [source]}, {required: [source_text]}]
+              properties:
+                source: {type: string, description: "A data file this server can read (.jsonl, .json, .csv, .parquet or .txt), or a Hub dataset id."}
+                source_text: {type: string, description: "The rows themselves."}
+                source_name: {type: string, description: "The pasted file's name, of which only the name is kept: it ends in .jsonl (the default), .json, .csv or .txt; another is refused."}
+                columns:
+                  type: object
+                  additionalProperties: {type: string}
+                  description: "A column of the file -> the name it is read as: one of the answer's `targets` (rows.TARGETS), or the column's own name. A mapping reads exactly the columns it names; every other column is not read."
+                goal:
+                  type: string
+                  description: "A train job's `goal` (auto, sft, preference, distill or reward), passed to `preview` as its `method`, so the rows are read by that goal's fields as the job will read them; absent, the default order."
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '200':
+          description: >-
+            The data step's preview, passed through as returned: the shape it read (null when
+            it cannot tell which column holds what), the methods that train on that shape, the
+            file's own column names, the row count, how many rows carry images, and the first
+            rows as they will be read. A value JSON has no type for (a Hub dataset's date or
+            bytes column, in the raw rows shown when the shape is null) is sent as its text, as
+            the data step records Hub rows.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [shape, methods, columns, rows, images, sample, unused_columns, targets, read]
+                additionalProperties: true
+                properties:
+                  shape: {type: [string, 'null']}
+                  methods: {type: array, items: {type: string}}
+                  columns: {type: array, items: {type: string}}
+                  rows: {type: integer}
+                  images: {type: integer, description: "How many of the rows carry images; 0 for rows of text."}
+                  sample: {type: array, items: {type: object, additionalProperties: true}, description: "The first rows as they will be read, without their images: each leaves out its `images` and `image` columns."}
+                  unused_columns: {type: array, items: {type: string}, description: "The file's columns that are not part of what the trainer trains on (every one when `shape` is null), as split.json records them; a reward may still read them."}
+                  targets: {type: array, items: {type: string}, description: "Every name a mapping may give a column (rows.TARGETS), in the data step's order."}
+                  read:
+                    type: object
+                    additionalProperties: {type: string}
+                    description: "What the data step read: each field (a `targets` name) -> the file's column it read as that field; empty when no format reads the file. The web app's mapping starts from it."
+        '400':
+          description: "Refused, in the data step's words: rows it cannot read, a mapping it cannot apply, a Hub dataset it cannot load, or a `source_name` with another suffix."
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /v0/train/preview:
+    post:
+      summary: "What a train job would run, before anything trains: `actuator train ... --dry-run --json` on the body a train job of POST /v0/jobs takes, run as a subprocess."
+      description: >-
+        The command runs with exactly the flags POST /v0/jobs builds for the same body (its
+        `kind` and `out` are not read). A dry run writes the data split its recipe names under
+        its `--out`, so that folder, and pasted rows saved as a train job saves them, are in a
+        temporary folder removed before this answers: the paths in the answer name that folder
+        and no longer exist. Nothing is queued and no job is made. A Hub dataset is downloaded
+        as `actuator train` would download it. A body that is not a JSON object is refused
+        (400), as for POST /v0/jobs.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/TrainJob'}
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '200':
+          description: >-
+            The one object the dry run printed (actuator/cli/_main.py), passed through: the
+            command exited 0 with `refused` null, or 2 with `refused` the record of what
+            `actuator train` refuses, each check it makes before anything is spent.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [recipe, command, out, estimate, refused, settings, split]
+                additionalProperties: false
+                properties:
+                  recipe: {type: string, description: "The recipe `actuator train` would write to OUT/recipe.yaml, as text, with its comments."}
+                  settings:
+                    type: array
+                    description: "Every key `actuator train` set, its value and the reason it set it (the reasons it writes beside them in the recipe)."
+                    items:
+                      type: object
+                      required: [key, value, why]
+                      additionalProperties: false
+                      properties:
+                        key: {type: string}
+                        value: {description: "Of the key's own type."}
+                        why: {type: string}
+                  split:
+                    type: [object, 'null']
+                    description: "The row counts of the split the dry run wrote; null where it wrote none."
+                    required: [train, dev, unseen]
+                    additionalProperties: false
+                    properties:
+                      train: {type: integer}
+                      dev: {type: integer}
+                      unseen: {type: integer}
+                  command: {type: string, description: "The command that runs that recipe, as one line."}
+                  out: {type: string, description: "The dry run's `--out` (the temporary folder, removed)."}
+                  estimate:
+                    type: [object, 'null']
+                    description: "The memory estimate (actuator/recipes/memory.py), with each speed or memory setting's peak; null where there is none."
+                    required: [peak_gib, basis, toggles]
+                    additionalProperties: false
+                    properties:
+                      peak_gib: {type: number}
+                      basis: {type: string, description: "What the estimate is for."}
+                      toggles:
+                        type: array
+                        description: "The rows the memory estimate prints in `actuator train --verbose` (memory.toggles): each setting, its value and the peak with it."
+                        items:
+                          type: object
+                          required: [key, value, peak_gib]
+                          additionalProperties: false
+                          properties:
+                            key: {type: string, description: "A recipe key (GET /v0/recipes, `keys`)."}
+                            value: {description: "Its value, of the key's own type."}
+                            peak_gib: {type: number}
+                  refused: {$ref: '#/components/schemas/Refusal'}
+        '400':
+          description: >-
+            Refused before the dry run began, with the reason: the server's own checks of the
+            body as POST /v0/jobs makes them, or the last line `actuator train` printed when it
+            stopped without its object (argparse's sentence for a value it does not take, such as
+            a `goal` it has no name for).
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /v0/doctor:
+    get:
+      summary: "This computer as `actuator doctor --json` reports it, run as a subprocess: its object as printed."
+      description: >-
+        The command runs with `ACTUATOR_HOME`, the CLI's own variable for the runs folder, set to
+        the folder this server serves (its `--root`, or the default it resolved), so the report's
+        `home` and the free space of its root are this server's.
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '200':
+          description: >-
+            `actuator doctor --json`'s report (actuator/cli/_main.py), passed through as printed:
+            Actuator's, Python's and the libraries' versions, the device and its GPUs, which engines and tools
+            are ready here and what each lacks, the Hugging Face cache, token and offline mode,
+            free disk space, and each listed model's fit on this computer and whether its pinned
+            revision's weights are downloaded (`models`, each with `downloaded`).
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: true}
+        '400':
+          description: "Refused by the command before it printed its report, with the last line it printed."
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+  /v0/chat:
+    get:
+      summary: What a chat turn may carry for a model directory, before any turn.
+      description: >-
+        Whether the model reads images: its directory holds a saved processor
+        (actuator/adapters/loading.py `holds_processor`), as Actuator's export of a run on rows
+        with images does and a text export does not. Whether its chat template takes the
+        thinking switch, and the setting its run trained with (actuator/adapters/inference/chat.py
+        `thinking_of`). No model is loaded.
+      parameters:
+        - {name: artifact, in: query, required: true, schema: {type: string}, description: "A model directory (a run's export, or any save_pretrained directory)."}
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '200':
+          description: "`images`: a turn to this model may carry an image (POST /v0/chat). `thinking`: whether a turn may set `thinking`, and what the model answers with when it does not."
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [images, thinking]
+                additionalProperties: false
+                properties:
+                  images: {type: boolean}
+                  thinking:
+                    type: object
+                    required: [offered, trained]
+                    additionalProperties: false
+                    properties:
+                      offered: {type: boolean, description: "The model's chat template reads the variable `enable_thinking`, so a turn's `thinking` reaches it."}
+                      trained: {type: [boolean, 'null'], description: "The run's `training.enable_thinking`, when the directory is a run's export whose run recorded one; else null (the chat template's own default)."}
+        '400':
+          description: "Refused: no `artifact`, an artifact that is not a model directory (no config.json), or a folder that holds no model chat can load (its configuration, tokenizer or processor cannot be read), named in the reason."
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+    post:
+      summary: One turn with a model directory on the server's ChatServer for it (actuator/adapters/inference/chat.py), its answer returned unchanged; the conversation lives in the client.
+      description: >-
+        The model is loaded on the first turn that names it and kept loaded for the next ones,
+        one model at a time: a turn naming another model stops the first one. A turn that fails
+        stops it too; so does a job starting, which may need its memory (the job's log says so
+        in its first line); and the server stops it when it shuts down. A turn is refused while
+        any job is queued or running, so no model loads beside a job that may need all of the
+        GPU's memory. With `compare`, the turn is answered by `actuator chat <artifact> --compare
+        --json` run as a subprocess, that command's own code path: it reads the model the run
+        started from in the run's receipt (beside `artifact`, a run's export-native), and loads
+        it and `artifact` in its process at once, as the terminal's compare does. So the loaded
+        model is stopped first, the memory holds those two and no third, and the process ends
+        with the turn; the next turn without `compare` loads the model again. Both models load
+        on every compared turn. Turns, compared or not, are one at a time, and a job does not
+        start while models load.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [artifact, messages]
+              properties:
+                artifact: {type: string, description: "A model directory with a chat template (a run's export, or any save_pretrained directory)."}
+                temperature: {type: number, description: "`actuator chat --temperature`: 0 gives the most likely reply; above 0 the reply is sampled at that temperature; below 0, refused. Absent or null: the model's own sampling (its generation config). Passed to ChatServer.reply."}
+                max_tokens: {type: integer, description: "`actuator chat --max-tokens`: the longest reply, in tokens, 1 or more. Absent or null: the model's own longest reply (its generation config's, no shorter than transformers serve's own floor). For a model that declares a length and no rotary parameters (GPT-2, OPT and the like), either is cut to what the conversation leaves of that length. Passed to ChatServer.reply."}
+                thinking: {type: [boolean, 'null'], description: "`actuator chat --thinking` (true) or `--no-thinking` (false): whether the model thinks before it answers, for a model whose chat template takes it (GET /v0/chat, `thinking.offered`). Absent or null: the setting its run trained with, else the chat template's own default. Passed to ChatServer.reply, and with `compare` to the command as its flag."}
+                compare: {type: boolean, description: "`actuator chat --compare`: also ask the model the run started from, and return its reply as `original_reply`. Absent, null or false: one reply, as without it. The two models answer as `actuator chat --compare` answers them, greedily by default, so the two replies differ only by the model; `temperature`, `max_tokens` and `thinking` are given to it as its flags. A turn carrying an image is not compared (the command shows a model a picture from a file, not from a message)."}
+                original_messages:
+                  type: array
+                  description: >-
+                    Read only with `compare`: the original model's own conversation, oldest first,
+                    ending with the same user turn, which it answers instead of `messages` (the
+                    command's `compared_messages`), as the terminal's compare keeps one
+                    conversation per model. Absent or null: it answers `messages`. Items as in
+                    `messages`; none may carry an image.
+                  items: {type: object}
+                messages:
+                  type: array
+                  description: The conversation so far, oldest first, ending with the user's turn.
+                  items:
+                    type: object
+                    required: [role, content]
+                    properties:
+                      role: {type: string}
+                      content:
+                        description: >-
+                          The turn's text; or, for a model that reads images (GET /v0/chat), a
+                          list of parts in the OpenAI chat format, which the model server
+                          (transformers serve) gives the model's processor: an image as
+                          `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}`,
+                          the file's bytes as a data: URL, and the words as
+                          `{"type": "text", "text": "..."}`.
+                        oneOf:
+                          - {type: string}
+                          - type: array
+                            items:
+                              type: object
+                              required: [type]
+                              properties:
+                                type: {type: string, enum: [text, image_url]}
+                                text: {type: string}
+                                image_url:
+                                  type: object
+                                  required: [url]
+                                  properties:
+                                    url: {type: string}
+      responses:
+        '401': {$ref: '#/components/responses/Unauthorized'}
+        '200':
+          description: "The model's reply, in the answer shape of Ollama's /api/chat; with `compare`, also the original model's reply to the same messages, as `actuator chat --compare --json` gives both."
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [message]
+                additionalProperties: false
+                properties:
+                  message:
+                    type: object
+                    required: [role, content]
+                    additionalProperties: true
+                    properties:
+                      role: {type: string, enum: [assistant]}
+                      content: {type: string}
+                  original_reply: {type: string, description: "Present only with `compare`: the reply of the model the run started from (the command's `compared.message.content`)."}
+        '400':
+          description: "Refused: a body that is not a JSON object, no `artifact` or no `messages` (refused before any model is loaded), an artifact that is not a model directory (no config.json) or holds no model chat can load (its configuration, tokenizer or processor cannot be read; refused before any model is loaded, so a loaded model stays loaded), an image for a model that reads text only, a job queued or running, a `temperature` that is not a number of 0 or more or a `max_tokens` that is not a whole number of 1 or more (refused in `actuator chat`'s words before any model is loaded or asked, so a loaded model stays loaded), a `thinking` that is not true or false, or one given for a model whose chat template has no thinking switch (GET /v0/chat, `thinking.offered` false; refused in `actuator chat`'s words before any model is loaded or asked, so a loaded model stays loaded), a conversation that fills the length of a model that declares one and no rotary parameters (refused before the model is asked, so it stays loaded; a turn with `compare` stops the loaded model first), a `compare` that is not true or false, or comes with an image in `messages` or `original_messages`, or the chat server's own refusal, with its reason (with `compare`, the last line `actuator chat` printed, such as its sentence for a model with no receipt beside it to name the original)."
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+components:
+  parameters:
+    Id: {name: id, in: path, required: true, schema: {type: string}, description: "The job's id."}
+    After:
+      name: after
+      in: query
+      required: false
+      schema: {type: integer, default: 0}
+      description: The `next` of the previous read; 0 reads from the start. Anything but a whole number, 0 or more, is refused (400).
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      description: "The token in serve-<pid>.json in the runtime directory and on the start-up line, made per start of the server (secrets.token_urlsafe(32))."
+    cookie:
+      type: apiKey
+      in: cookie
+      name: actuator-token-8765
+      description: "The same token as the cookie `actuator-token-<port>` (8765 by default), set by the first visit to `/?token=<token>`."
+  responses:
+    NoJob:
+      description: No job with this id.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    BadAfter:
+      description: "`after` is not a row number (a whole number, 0 or more): `refused`, with the reason."
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Unauthorized:
+      description: "No token, or not this server's: `unauthorized`, with `WWW-Authenticate: Bearer`. Its reason gives the way in to the one asking: to a browser (a request for the web app's page or files, or one carrying the server's cookie, as the web app's own requests do), the address with the token the server printed when it started and its open file; to a program, `Authorization: Bearer <token>` and the runtime file that holds the token (`serve-<pid>.json`)."
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+  schemas:
+    Refusal:
+      description: >-
+        actuator.refusal/v1 (actuator/errors.py `refusal_record`), passed through as the CLI
+        wrote it, or null where there is none: why a command refused or failed, as a code, its
+        plain sentence (what the terminal printed), the facts it rests on, and the fixes it
+        offers, each one of `{"recipe": NAME}` (run again with that named recipe), `{"set":
+        {KEY: VALUE}}` (set those recipe keys), `{"choose": "model" | "data" | "reward"}`
+        (choose another) and `{"command": "..."}` (run that command).
+      type: [object, 'null']
+      required: [schema, code, message, facts, remedies]
+      additionalProperties: false
+      properties:
+        schema: {type: string, enum: [actuator.refusal/v1]}
+        code:
+          type: string
+          enum: [out_of_memory, gated_model, hub_denied, hub_unreachable, offline_missing, disk_full, columns_unknown, reward_needed, no_chat_template, export_tools_missing, ollama_missing, refused]
+          description: "One per cause the CLI tells apart; `refused` for any other refusal."
+        message: {type: string}
+        facts: {type: object, additionalProperties: true}
+        remedies:
+          type: array
+          items:
+            type: object
+            oneOf:
+              - {required: [recipe], properties: {recipe: {type: string}}}
+              - {required: [set], properties: {set: {type: object, additionalProperties: true}}}
+              - {required: [choose], properties: {choose: {type: string, enum: [model, data, reward]}}}
+              - {required: [command], properties: {command: {type: string}}}
+    HubToken:
+      type: object
+      required: [saved, name]
+      additionalProperties: false
+      properties:
+        saved: {type: boolean, description: "A token is saved (huggingface_hub's get_token: HF_TOKEN, else the token file)."}
+        name: {type: [string, 'null'], description: "The account the Hub says it belongs to (whoami)."}
+    Cache:
+      type: object
+      required: [cache, size_bytes, models, disks]
+      additionalProperties: false
+      properties:
+        cache: {type: string, description: "The Hugging Face cache folder (HF_HUB_CACHE)."}
+        size_bytes: {type: integer, description: "The cache's size on disk."}
+        models:
+          type: array
+          items:
+            type: object
+            required: [id, size_bytes, revisions, downloaded]
+            additionalProperties: false
+            properties:
+              id: {type: string}
+              size_bytes: {type: integer}
+              revisions: {type: array, items: {type: string}, description: "The cached commits, newest first; one pins a train job's model as id@revision."}
+              downloaded: {type: array, items: {type: string}, description: "Those of `revisions` that hold all the model's weight files, newest first, so the model is on this computer and ready to load at that commit (huggingface_hub's try_to_load_from_cache of the checkpoint's index and each file it lists, the test behind each listed model's `downloaded` in GET /v0/doctor); empty when only other files are cached, such as a config.json or a download that stopped part way."}
+        disks:
+          type: object
+          required: [downloads, jobs]
+          additionalProperties: false
+          properties:
+            downloads: {$ref: '#/components/schemas/Disk'}
+            jobs: {$ref: '#/components/schemas/Disk'}
+    Disk:
+      type: object
+      required: [path, free_bytes, total_bytes]
+      additionalProperties: false
+      properties:
+        path: {type: string}
+        free_bytes: {type: integer}
+        total_bytes: {type: integer}
+    Error:
+      description: >-
+        Every refusal and failure of a GET, a POST or a DELETE (any other method gets
+        http.server's own 501, as HTML): 400 `refused` (the reason named; every route that
+        reads a body refuses one that is not a JSON object), 401 `unauthorized`
+        (no token, or not this server's), 403 `refused` (a request
+        not addressed to a loopback name, or a POST or DELETE from another origin), 404
+        `not_found` (no such job or route), 409 `refused` (removing a job while any job is
+        queued or running), 500 `defect` (a fault in the server, a request value of another
+        type than stated or an answer JSON cannot hold included; the traceback is on the
+        server's stderr). A job whose command exited 2 or 3 is a finished job with that exit
+        code, not an error.
+      type: object
+      required: [error]
+      additionalProperties: false
+      properties:
+        error:
+          type: object
+          required: [code, reason]
+          additionalProperties: false
+          properties:
+            code: {type: string, enum: [refused, unauthorized, not_found, defect]}
+            reason: {type: string}
+    JobSummary:
+      description: "A job as the server records it, in `<root>/<id>/job.json`, with `outcome`, which is read from its run on each request and never recorded."
+      type: object
+      required: [id, kind, status, exit_code, cancelled, report, source, command, created_at, started_at, finished_at, request, outcome]
+      additionalProperties: false
+      properties:
+        request:
+          type: [object, 'null']
+          additionalProperties: true
+          description: >-
+            The body POST /v0/jobs accepted for this job, as given, without `source_text` (a
+            pasted body is the file `source` names): the inputs a later job can start from again.
+            Null for a job whose record was made without it.
+        outcome:
+          type: [string, 'null']
+          enum: [better, same, worse, too_few, no_change, nothing_compared, null]
+          description: >-
+            The run's verdict as one word, as `actuator explain --json` gives it (its brief's
+            `heldout.outcome`, actuator/audit/narrate.py `heldout_outcome`, read from the receipt
+            alone): better, same, worse, too_few (too few examples to tell), no_change or
+            nothing_compared. Null for a job not finished, a job with no receipt, a receipt with
+            no held-out check, and a receipt this build cannot read (GET
+            /v0/jobs/{id}/documents refuses that one with the reason). It does not say whether
+            the record still verifies: that is the documents route's `integrity_problems`.
+        id: {type: string, description: "A uuid4."}
+        kind: {type: string, enum: [recipe, workflow, search, train, generate, export, resume]}
+        status: {type: string, enum: [queued, running, finished]}
+        exit_code:
+          type: [integer, 'null']
+          description: >-
+            The command's exit code (docs/usage.md, Exit codes), or the negative signal number
+            that stopped a cancelled one; null until it exits, and for a job that never ran or
+            was lost.
+        cancelled: {type: boolean}
+        lost: {type: boolean, description: "Present, as true, only for a job a previous server left queued or running: its outcome is unknown."}
+        stop_requested: {type: boolean, description: "Present, as true, only for a job asked to stop and keep its model (POST /v0/jobs/{id}/stop). A record without it reads as false."}
+        trains_to_end: {type: boolean, description: "Present, as true, only while a running train, recipe or resume job's run trains on the mlx engine (its `<report>/recipe.yaml` names `training.engine: mlx`), which cannot stop early: it is not offered stop and keep, and POST /v0/jobs/{id}/stop refuses it. Read from the run, not recorded."}
+        report: {type: string, description: "The report directory the server chose: `<out>/<id>`, or `<root>/<id>/report`."}
+        source: {type: string, description: "What the job ran: the request's file, the pasted text saved under `<root>/<id>/`, a train job's Hub dataset id, or an export's model directory."}
+        command: {type: array, items: {type: string}, description: "The argv the job runs."}
+        created_at: {type: string, description: "ISO 8601, UTC."}
+        started_at: {type: [string, 'null']}
+        finished_at: {type: [string, 'null']}
+    SourceJob:
+      description: >-
+        A recipe (`actuator run`), a workflow (`actuator run-workflow`, its report the
+        server's), a search (`actuator search`) or a generation spec (`actuator data
+        generate`): its YAML by path or as text, exactly one of the two.
+      type: object
+      required: [kind]
+      oneOf: [{required: [source_path]}, {required: [source_text]}]
+      properties:
+        kind: {type: string, enum: [recipe, workflow, search, generate]}
+        source_path: {type: string, description: "A file the server can read."}
+        source_text: {type: string, description: "The YAML itself, saved as `<root>/<id>/source.yaml`."}
+        documents: {type: string, description: "A generate job only: `actuator data generate --documents PATH`, one path this server can read, a PDF, Word, Markdown or text document or a folder of them, whose text the rows are written from (the spec then names no prompts). Checked by the command, which needs the documents extra."}
+        out: {type: [string, 'null'], description: "The job's report is `<out>/<id>`; null or absent, `<root>/<id>/report`. A folder inside the jobs folder `<root>` (the folder itself or anything under it, however it is spelled) is refused: a report given `out` lives outside it, so `<root>/<id>` holds only what the server makes."}
+    TrainJob:
+      description: >-
+        `actuator train --data <source>` with the flags below (every option `actuator train` has but
+        `--out`, which the server chooses, and `--dry-run` and `--json`, which run nothing:
+        POST /v0/train/preview runs them on this same body): its rows by path, as text or as a
+        Hub dataset id, exactly one of the three, then any further datasets to mix in. Every
+        recipe key, the engine (`training.engine`) and the vLLM mode (`training.vllm_mode`)
+        among them, is an `overrides` entry. Each value is checked by `actuator train`.
+      type: object
+      required: [kind]
+      oneOf: [{required: [source_path]}, {required: [source_text]}, {required: [source_hub]}]
+      properties:
+        kind: {type: string, enum: [train]}
+        source_path: {type: string, description: "A data file the server can read (for `actuator train --data`: .jsonl, .json, .csv, .parquet or .txt)."}
+        source_text: {type: string, description: "The rows themselves, saved as `<root>/<id>/source<suffix>`."}
+        source_hub: {type: string, description: "A Hub dataset id, owner/name or owner/name@revision, passed to `--data` as typed; train downloads, splits and checks it like a file."}
+        source_name: {type: string, description: "The pasted file's name, of which only the suffix is kept: .jsonl (the default), .json, .csv or .txt; another is refused."}
+        columns:
+          type: object
+          additionalProperties: {type: string}
+          description: >-
+            `--columns SRC=DST,...`: a column of the file -> the name it is read as, one of the
+            preview's `targets` (rows.TARGETS) or the column's own name, checked by `actuator
+            train`. A mapping reads exactly the columns it names; every other column is not
+            read. A name holding a comma or an equals sign is refused.
+        model: {type: string, description: "`--model`: owner/name@revision, or a model directory. Absent, `actuator train` picks the model for this machine and the recipe it writes (actuator/recipes/hardware.py `default_model`, the rule GET /v0/models shows)."}
+        goal: {type: string, description: "`--goal`: auto (the CLI's default) or one of the goals `actuator train --help` lists, checked by `actuator train` (distill needs `teacher`)."}
+        reward: {type: string, description: "`--reward`: how a prompt-only row's answers are scored: a probe pack, trl:NAME, or FILE.py:FUNCTION, comma-separated, each with an optional =WEIGHT."}
+        teacher: {type: string, description: "`--teacher`: the frozen teacher model, for the distill goal."}
+        eval: {type: string, description: "`--eval`: what the trained model is judged on against the original (heldout, the default; a probe pack; or lm-eval:TASK)."}
+        gpus: {type: integer, description: "`--gpus N`: the GPUs to train on (default 1)."}
+        fsdp_offload: {type: boolean, description: "`--fsdp-offload`: with gpus above 1, the GPUs share the model and keep its parameters in CPU memory."}
+        full_finetuning: {type: boolean, description: "`--full-finetuning`: train every weight of the model instead of a LoRA adapter (absent or false: a LoRA adapter, the default). `actuator train` refuses what it cannot combine with it, such as 4-bit training."}
+        verbose: {type: boolean, description: "`--verbose`: the job's log holds every detail instead of the short account (the recipe with the reason for each setting, the memory estimate, a line as each stage ends, the libraries' warnings)."}
+        dev: {type: number, description: "`--dev F`: the fraction of rows held out for development."}
+        unseen: {type: number, description: "`--unseen F`: the fraction of rows held out unseen, which the trained model is judged on."}
+        more_sources:
+          type: array
+          items: {type: string}
+          description: "Further datasets to mix in, each another `--data`: a file this server can read or a Hub dataset id."
+        mix_weights:
+          type: array
+          items: {type: number}
+          description: "`--mix-weights W1,W2,...`: each dataset's share of the mixture, in order, the first source first."
+        mode: {type: string, description: "`--<name>`: a named recipe that sets the step budget (GET /v0/recipes, `length` true); another is refused."}
+        recipe: {type: string, description: "`--recipe=<name>`: one named recipe (GET /v0/recipes); another is refused, as is a second one that sets the step budget."}
+        overrides:
+          type: object
+          description: "Recipe keys (GET /v0/recipes, `keys`) and their values, each checked by its field and passed as its flag; a bad key or value is refused."
+        out: {type: [string, 'null'], description: "The job's report is `<out>/<id>`; null or absent, `<root>/<id>/report`. A folder inside the jobs folder `<root>` (the folder itself or anything under it, however it is spelled) is refused: a report given `out` lives outside it, so `<root>/<id>` holds only what the server makes."}
+    ExportJob:
+      description: >-
+        `actuator export <artifact> --gguf` with the flags below: GGUF files and an Ollama Modelfile, written into the job's `report`
+        folder (its `--out`), then `ollama create` when `ollama` names one and Ollama is
+        installed. Each value is checked by `actuator export`.
+      type: object
+      required: [kind, artifact]
+      properties:
+        kind: {type: string, enum: [export]}
+        artifact: {type: string, description: "A model directory the server can read (a run's export, at its receipt's `export.path`; or, with `export_anyway`, the model a blocked run kept)."}
+        quant: {type: string, description: "`--quant`: one llama-quantize type, or several comma-separated (q8_0,q5_k_m); absent, the CLI's default (q4_k_m)."}
+        imatrix: {type: boolean, description: "`--imatrix`: quantize with an importance matrix computed from the run's own training rows."}
+        export_anyway: {type: boolean, description: "`--export-anyway`: export the model a run kept when its verdict held the export back (the gate blocked it). Absent or false: `actuator export` refuses that model, and the job ends with exit code 2 and the refusal's record."}
+        ollama: {type: string, description: "`--ollama NAME`: the name `ollama create` gives the model."}
+        converter: {type: string, description: "`--converter`: llama.cpp's convert_hf_to_gguf.py, or the command that runs it, in place of the toolchain the installer placed."}
+        out: {type: [string, 'null'], description: "The job's report is `<out>/<id>`; null or absent, `<root>/<id>/report`. A folder inside the jobs folder `<root>` (the folder itself or anything under it, however it is spelled) is refused: a report given `out` lives outside it, so `<root>/<id>` holds only what the server makes."}
+    ResumeJob:
+      description: >-
+        `actuator resume <run> --out <report>`: train on from where an earlier job's run stopped,
+        its recipe as it ran from its last checkpoint, into a new run folder, the job's own
+        report (the earlier run is only read). `<run>` is the report of the job `job` names,
+        which must have ended. Whether that run can be resumed is `actuator resume`'s to say: a
+        run interrupted after a checkpoint (cancelled, failed, lost, the computer slept) can be;
+        one that finished with its receipt, as a run stopped and kept does, or that holds no
+        checkpoint or no recipe.yaml, is refused by it, and the new job ends with exit code 2 and
+        that refusal's record. It runs on as many GPUs as wrote the checkpoint. The server looks
+        up the job `job` names and lists the new job in one step, so a removal of that job
+        (DELETE /v0/jobs/{id}) either comes first, and this request is refused (no such job), or
+        comes after, and the removal is refused (a job is queued).
+      type: object
+      required: [kind, job]
+      properties:
+        kind: {type: string, enum: [resume]}
+        job: {type: string, description: "The id of the earlier job, ended, whose run to resume."}
+        out: {type: [string, 'null'], description: "The job's report is `<out>/<id>`; null or absent, `<root>/<id>/report`. A folder inside the jobs folder `<root>` (the folder itself or anything under it, however it is spelled) is refused: a report given `out` lives outside it, so `<root>/<id>` holds only what the server makes."}

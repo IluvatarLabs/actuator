@@ -1,0 +1,53 @@
+# CI: the fast tier and
+# the clean-install journey (scripts/clean_install_check.sh) on the two OS classes,
+# Linux and macOS on Apple Silicon. Hosted runners have no CUDA; the Linux job is CPU.
+# It runs on every push and pull request. The Linux job takes torch's CPU-only build (the
+# step below): PyPI's Linux torch is the CUDA build, and installed twice, here and in the
+# script's clean venv, it runs the runner out of disk ("No space left on device").
+name: ci
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false  # no step needs the token
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      # The Linux runner has no GPU, so pip takes torch's CPU-only build from the index PyTorch
+      # publishes it on (pytorch.org/get-started/previous-versions, 2.13.0 "CPU only"), the build
+      # scripts/install.sh installs on a machine without an NVIDIA driver. PyPI's Linux torch
+      # 2.13.0 with its CUDA libraries is 2.72 GB of wheels, 4.70 GB installed; the CPU build is
+      # 0.19 GB and 0.70 GB (uv.lock's and the index's wheels). Installed twice and cached once,
+      # that is about 10.5 GB less against the runner's 14 GB (docs.github.com, "GitHub-hosted
+      # runners reference"). An extra index because PyTorch's lacks the rest of [trl]; pip takes
+      # 2.13.0+cpu over 2.13.0 (PEP 440 sorts a local label after its public version) and picks
+      # the best version across both indexes. Written to $GITHUB_ENV, it reaches every later
+      # step's pip (PIP_<OPTION>, pip's configuration docs), the clean venv's included; uv, which
+      # scripts/install.sh uses, reads no PIP_ variable (uv's "Compatibility with pip").
+      - name: torch's CPU-only build for pip (Linux)
+        if: runner.os == 'Linux'
+        run: echo "PIP_EXTRA_INDEX_URL=https://download.pytorch.org/whl/cpu" >> "$GITHUB_ENV"
+      # The fast tier imports torch (with [dev] alone, test modules fail to collect), and the
+      # web app's test skips without the browser.
+      - name: Install the extras the fast tier needs and the web app test's browser
+        run: |
+          python -m pip install -e ".[dev,trl]"
+          python -m playwright install --with-deps chromium
+      - name: Fast tier
+        run: python -m pytest
+      - name: Clean install (a fresh venv from the built wheel; downloads the tiny fixture)
+        env:
+          HF_HUB_OFFLINE: "0"
+        run: |
+          python -m pip install uv
+          bash scripts/clean_install_check.sh --python python

@@ -1,0 +1,18 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+.venv/
+runs/
+scratch/
+.DS_Store
+
+# demo output
+examples/out/
+/first-run/
+/actuator-env/
+/my-model-gguf/
+/my-model-gguf.export.log
+unsloth_compiled_cache/

@@ -1,0 +1,64 @@
+{"id": "format-invariants-000", "text": "Give the count of items in a wooden ladder as a bare number and nothing else.", "answer": "", "check": "bare_number"}
+{"id": "format-invariants-001", "text": "Reply with a JSON array naming parts of a garden hose. No prose.", "answer": "", "check": "json_array"}
+{"id": "format-invariants-002", "text": "Return a JSON object with keys \"name\" and \"count\" describing a torch battery. Output only the JSON object.", "answer": "", "check": "json_object"}
+{"id": "format-invariants-003", "text": "Describe a hand-held fan in one line. Do not use any line break.", "answer": "", "check": "single_line"}
+{"id": "format-invariants-004", "text": "Would a wooden ladder fit in a backpack? Answer with the single word yes or no.", "answer": "", "check": "yes_no"}
+{"id": "format-invariants-005", "text": "Give the count of items in a tea strainer as a bare number and nothing else.", "answer": "", "check": "bare_number"}
+{"id": "format-invariants-006", "text": "Reply with a JSON array naming parts of a laundry basket. No prose.", "answer": "", "check": "json_array"}
+{"id": "format-invariants-007", "text": "Emit one JSON object (not an array) summarising a violin case. Output JSON only.", "answer": "", "check": "json_object"}
+{"id": "format-invariants-008", "text": "Summarise a bread knife on a single line of text.", "answer": "", "check": "single_line"}
+{"id": "format-invariants-009", "text": "Is a door handle a physical object? Answer exactly \"yes\" or \"no\".", "answer": "", "check": "yes_no"}
+{"id": "format-invariants-010", "text": "Give the count of items in a pencil sharpener as a bare number and nothing else.", "answer": "", "check": "bare_number"}
+{"id": "format-invariants-011", "text": "Return a JSON array of three short strings listing facts about a pencil sharpener. Output only the array.", "answer": "", "check": "json_array"}
+{"id": "format-invariants-012", "text": "Reply with a single JSON object recording a folding chair. No prose, no code fences.", "answer": "", "check": "json_object"}
+{"id": "format-invariants-013", "text": "Describe a window latch in one line. Do not use any line break.", "answer": "", "check": "single_line"}
+{"id": "format-invariants-014", "text": "Is a torch battery a physical object? Answer exactly \"yes\" or \"no\".", "answer": "", "check": "yes_no"}
+{"id": "format-invariants-015", "text": "How many letters are in the word describing a tea strainer? Answer with the number alone, no words, no units.", "answer": "", "check": "bare_number"}
+{"id": "format-invariants-016", "text": "Reply with a JSON array naming parts of a folding chair. No prose.", "answer": "", "check": "json_array"}
+{"id": "format-invariants-017", "text": "Emit one JSON object (not an array) summarising a rolled-up rug. Output JSON only.", "answer": "", "check": "json_object"}
+{"id": "format-invariants-018", "text": "Describe a torch battery in one line. Do not use any line break.", "answer": "", "check": "single_line"}
+{"id": "format-invariants-019", "text": "Would a paper map fit in a backpack? Answer with the single word yes or no.", "answer": "", "check": "yes_no"}
+{"id": "format-invariants-020", "text": "How many letters are in the word describing a set of keys? Answer with the number alone, no words, no units.", "answer": "", "check": "bare_number"}
+{"id": "format-invariants-021", "text": "Reply with a JSON array naming parts of a bicycle wheel. No prose.", "answer": "", "check": "json_array"}
+{"id": "format-invariants-022", "text": "Reply with a single JSON object recording a bread knife. No prose, no code fences.", "answer": "", "check": "json_object"}
+{"id": "format-invariants-023", "text": "Describe a door handle in one line. Do not use any line break.", "answer": "", "check": "single_line"}
+{"id": "format-invariants-024", "text": "Would a folding chair fit in a backpack? Answer with the single word yes or no.", "answer": "", "check": "yes_no"}
+{"id": "format-invariants-025", "text": "How many letters are in the word describing a shoe rack? Answer with the number alone, no words, no units.", "answer": "", "check": "bare_number"}
+{"id": "format-invariants-026", "text": "Reply with a JSON array naming parts of a cable reel. No prose.", "answer": "", "check": "json_array"}
+{"id": "format-invariants-027", "text": "Reply with a single JSON object recording a wooden ladder. No prose, no code fences.", "answer": "", "check": "json_object"}
+{"id": "format-invariants-028", "text": "Summarise a tea strainer on a single line of text.", "answer": "", "check": "single_line"}
+{"id": "format-invariants-029", "text": "Is a luggage tag a physical object? Answer exactly \"yes\" or \"no\".", "answer": "", "check": "yes_no"}
+{"id": "format-invariants-030", "text": "Give the count of items in a cable reel as a bare number and nothing else.", "answer": "", "check": "bare_number"}
+{"id": "format-invariants-031", "text": "Return a JSON array of three short strings listing facts about a bus timetable. Output only the array.", "answer": "", "check": "json_array"}
+{"id": "format-invariants-032", "text": "Reply with a single JSON object recording a wall calendar. No prose, no code fences.", "answer": "", "check": "json_object"}
+{"id": "format-invariants-033", "text": "Describe a paper map in one line. Do not use any line break.", "answer": "", "check": "single_line"}
+{"id": "format-invariants-034", "text": "Would a cable reel fit in a backpack? Answer with the single word yes or no.", "answer": "", "check": "yes_no"}
+{"id": "format-invariants-035", "text": "How many letters are in the word describing a kitchen timer? Answer with the number alone, no words, no units.", "answer": "", "check": "bare_number"}
+{"id": "format-invariants-036", "text": "Reply with a JSON array naming parts of a wooden ladder. No prose.", "answer": "", "check": "json_array"}
+{"id": "format-invariants-037", "text": "Return a JSON object with keys \"name\" and \"count\" describing a step stool. Output only the JSON object.", "answer": "", "check": "json_object"}
+{"id": "format-invariants-038", "text": "Describe a plant pot in one line. Do not use any line break.", "answer": "", "check": "single_line"}
+{"id": "format-invariants-039", "text": "Would a screw driver fit in a backpack? Answer with the single word yes or no.", "answer": "", "check": "yes_no"}
+{"id": "format-invariants-040", "text": "Give the count of items in a bird feeder as a bare number and nothing else.", "answer": "", "check": "bare_number"}
+{"id": "format-invariants-041", "text": "Return a JSON array of three short strings listing facts about a window latch. Output only the array.", "answer": "", "check": "json_array"}
+{"id": "format-invariants-042", "text": "Return a JSON object with keys \"name\" and \"count\" describing a violin case. Output only the JSON object.", "answer": "", "check": "json_object"}
+{"id": "format-invariants-043", "text": "Describe a tea strainer in one line. Do not use any line break.", "answer": "", "check": "single_line"}
+{"id": "format-invariants-044", "text": "Is a paper map a physical object? Answer exactly \"yes\" or \"no\".", "answer": "", "check": "yes_no"}
+{"id": "format-invariants-045", "text": "How many letters are in the word describing a hand-held fan? Answer with the number alone, no words, no units.", "answer": "", "check": "bare_number"}
+{"id": "format-invariants-046", "text": "Return a JSON array of three short strings listing facts about a kitchen timer. Output only the array.", "answer": "", "check": "json_array"}
+{"id": "format-invariants-047", "text": "Reply with a single JSON object recording a pencil sharpener. No prose, no code fences.", "answer": "", "check": "json_object"}
+{"id": "format-invariants-048", "text": "Describe a luggage tag in one line. Do not use any line break.", "answer": "", "check": "single_line"}
+{"id": "format-invariants-049", "text": "Would a hand-held fan fit in a backpack? Answer with the single word yes or no.", "answer": "", "check": "yes_no"}
+{"id": "format-invariants-050", "text": "How many letters are in the word describing a coffee grinder? Answer with the number alone, no words, no units.", "answer": "", "check": "bare_number"}
+{"id": "format-invariants-051", "text": "Return a JSON array of three short strings listing facts about a luggage tag. Output only the array.", "answer": "", "check": "json_array"}
+{"id": "format-invariants-052", "text": "Return a JSON object with keys \"name\" and \"count\" describing a bicycle wheel. Output only the JSON object.", "answer": "", "check": "json_object"}
+{"id": "format-invariants-053", "text": "Describe a cable reel in one line. Do not use any line break.", "answer": "", "check": "single_line"}
+{"id": "format-invariants-054", "text": "Would a door handle fit in a backpack? Answer with the single word yes or no.", "answer": "", "check": "yes_no"}
+{"id": "format-invariants-055", "text": "How many letters are in the word describing a stack of coins? Answer with the number alone, no words, no units.", "answer": "", "check": "bare_number"}
+{"id": "format-invariants-056", "text": "Return a JSON array of three short strings listing facts about a screw driver. Output only the array.", "answer": "", "check": "json_array"}
+{"id": "format-invariants-057", "text": "Reply with a single JSON object recording a bicycle wheel. No prose, no code fences.", "answer": "", "check": "json_object"}
+{"id": "format-invariants-058", "text": "Describe a coffee grinder in one line. Do not use any line break.", "answer": "", "check": "single_line"}
+{"id": "format-invariants-059", "text": "Is a window latch a physical object? Answer exactly \"yes\" or \"no\".", "answer": "", "check": "yes_no"}
+{"id": "format-invariants-060", "text": "How many letters are in the word describing a paper map? Answer with the number alone, no words, no units.", "answer": "", "check": "bare_number"}
+{"id": "format-invariants-061", "text": "Reply with a JSON array naming parts of a screw driver. No prose.", "answer": "", "check": "json_array"}
+{"id": "format-invariants-062", "text": "Emit one JSON object (not an array) summarising a bus timetable. Output JSON only.", "answer": "", "check": "json_object"}
+{"id": "format-invariants-063", "text": "Summarise a step stool on a single line of text.", "answer": "", "check": "single_line"}

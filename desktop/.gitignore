@@ -1,0 +1,4 @@
+node_modules/
+dist/
+# what build.sh puts in the app for its first start, rebuilt each time
+core/

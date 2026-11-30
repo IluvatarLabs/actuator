@@ -1,0 +1,31 @@
+# KTO through TRL's own KTOTrainer, put under contract like any appliance run.
+#
+#   actuator run recipes/examples/kto-tiny.yaml
+#
+# KTO learns from completions labelled desirable or undesirable: rows of
+# {prompt, completion, label}. Preference pairs {prompt, chosen, rejected} are accepted
+# too: Actuator unpairs them with TRL's own function (chosen desirable, rejected
+# undesirable) and shuffles them by run.seed, so a batch mixes both labels. This example
+# reuses the DPO pairs. The frozen reference is the pinned model below.
+run:
+  id: kto-tiny
+  seed: 0
+
+model: trl-internal-testing/tiny-Qwen2ForCausalLM-2.5@4b10ebee6e13a2669155516652960f50984399fd
+
+transform:
+  kind: kto
+  dataset: examples/data/tiny-dpo.jsonl
+  backend: trl
+
+budget:
+  steps: 12
+
+preserve:
+  - probe: format-invariants
+    setpoint: no-regression        # feeds the ship-gate
+
+guardrails: [nan_halt]
+
+compute: local
+report: examples/out/kto-tiny/

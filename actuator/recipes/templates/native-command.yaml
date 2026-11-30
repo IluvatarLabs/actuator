@@ -1,0 +1,103 @@
+# Ready-to-edit workflow: invoke a native trainer AND its native evaluator.
+#
+# The coordinator starts one local process per operation, in the host's own
+# environment. Substitution is by exact argv token (no shell expansion): the
+# runner receives {input_model} {input_tokenizer} {result} and optionally
+# {stage_dir}; the evaluator receives {reference_model} {reference_tokenizer}
+# {candidate_model} {candidate_tokenizer} {result}. Each process must write its
+# manifest to {result}; the actuator.native-run/v1 and
+# actuator.native-evaluation/v1 schemas are documented in
+# docs/native-workflows.md.
+#
+# Every sha256 below is a placeholder. Fill in the real paths, then resolve
+# every placeholder pin in one step:
+#   actuator lock this-file.yaml --out this-file.locked.yaml
+# Lock resolves placeholder digests only; a digest you already filled in is
+# left untouched. To compute one pin by hand instead — two kinds of pin, two
+# recipes:
+#   model/tokenizer DIRECTORIES (the reference block below):
+#     python -c "from actuator.actuators.export import inspect_artifact; print(inspect_artifact('PATH').digest)"
+#   single FILES (entrypoints, configs, data, workloads):
+#     python -c "from actuator.audit.evidence import digest_file; print(digest_file('PATH'))"
+# The directory digest covers the ordered relative file names and bytes; it is
+# not a hash of the directory path, and digest_file refuses a directory.
+# Relative paths resolve against this file's directory.
+
+version: 1
+id: my-native-workflow
+report: qualification
+budget_seconds: 86400.0
+
+reference:
+  # The original model and its tokenizer. Every evaluation compares against
+  # these, never against a moving per-stage reference.
+  model:
+    path: /models/original
+    sha256: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+  tokenizer:
+    path: /models/original-tokenizer
+    sha256: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+
+stages:
+  - id: native-train
+    input: original
+    # `preservation` additionally requires at least one change_* bound in the
+    # acceptance below, so a stage cannot claim preservation without a rule
+    # relative to the original.
+    require: [runtime, preservation]
+    native:
+      host: my-native-trainer
+      run:
+        command:
+          # Absolute path to the interpreter or program in the HOST's own
+          # environment — a different venv or conda env is expected here.
+          executable: /usr/bin/python3
+          entrypoint:
+            path: /project/train_entry.py
+            sha256: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+          argv:
+            - "--input-model"
+            - "{input_model}"
+            - "--input-tokenizer"
+            - "{input_tokenizer}"
+            - "--stage-dir"
+            - "{stage_dir}"
+            - "--result"
+            - "{result}"
+          cwd: /project
+          env: {} # non-secret settings only; the process inherits the host env
+      config:
+        - path: /project/train-config.yaml
+          sha256: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+      data: [] # optional pinned data manifests, each {path, sha256}
+      evaluate:
+        operation:
+          command:
+            executable: /usr/bin/python3
+            entrypoint:
+              path: /project/evaluate_entry.py
+              sha256: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+            argv:
+              - "--reference-model"
+              - "{reference_model}"
+              - "--reference-tokenizer"
+              - "{reference_tokenizer}"
+              - "--candidate-model"
+              - "{candidate_model}"
+              - "--candidate-tokenizer"
+              - "{candidate_tokenizer}"
+              - "--result"
+              - "{result}"
+            cwd: /project
+            env: {}
+        workload:
+          # The pinned rubric / task manifest / evaluation config: the exact
+          # comparison contract, frozen before the evaluator runs.
+          - path: /project/eval-workload.json
+            sha256: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+        acceptance:
+          # change = candidate - original. Loss-like metrics preserve with
+          # change_maximum; score-like metrics with change_minimum. The
+          # evaluated model cannot choose its own pass criteria.
+          task_score:
+            change_minimum: 0.0

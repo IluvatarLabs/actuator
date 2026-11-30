@@ -1,0 +1,68 @@
+# Align under a capability anchor that steers on the model's own loss, as a recipe.
+#
+#   actuator run recipes/examples/anchored-dpo-loss.yaml
+#
+# DPO with a preservation loop, on anchored-dpo.yaml's data, gate and guardrail, with
+# another model, learning rate and length and no declared gains. The loop reads the
+# model's own next-token loss on the gsm8k-mini probes (`probe.loss`, in nats) in place of
+# hidden-state drift. The loss is measured at every step from the same forward over the
+# probes, and a bounded feedback loop (`law: pi`) raises `anchor.lambda`, which pulls the
+# model back toward the original, when that loss climbs above its target, which the run
+# sets, before the loop steers, from the loss it measures over the first steps.
+#
+# For DPO and a reading of what the model can still do on held probes, active control
+# is admitted: preference training can wear that capability down, and the anchor trades
+# against it. Active still needs the sensor qualified on this model, so the controller
+# ships at `guard`, as in anchored-dpo.yaml. The way up: a qualification-sampling run on
+# this model pairs the loss reading with the gsm8k-mini score at a declared cadence and
+# writes `qualification-samples.json`, which the gate re-runs, bound to this model.
+#
+# No gains are declared: anchored-dpo.yaml's were chosen for the drift reading's scale,
+# and a loss in nats responds to `anchor.lambda` differently. The run first measures how
+# the knob moves this loss (extra short training passes, the knob stepped within its
+# bounds), computes the gains from that, and uses them only if that measurement passes
+# its checks; the receipt then says where the gains came from. When it does not pass, the
+# run stops there, before training: exit 2 and one sentence, which the run folder keeps,
+# with the reason and the last check's reading, in `refused.txt`, beside the
+# measurement's audit under `calibration/`. Nothing is trained or exported, and there is
+# no receipt. That measurement needs a model whose loss moves when it trains, hence
+# Qwen2.5-0.5B-Instruct, and 480 steps, so that each level is asked of the knob for 30
+# steps, 20 of which it takes to cross its bounds (it moves at most a twentieth of them a
+# step). On one NVIDIA RTX PRO 6000 the original's scores take about 23 seconds and the
+# passes that measure the knob's effect about two minutes.
+#
+# The ship-gate is on `format-invariants`, as in anchored-dpo.yaml.
+run:
+  id: anchored-dpo-loss
+  seed: 0
+
+model: Qwen/Qwen2.5-0.5B-Instruct@7ae557604adf67be50417f59c2c2f167def9a775
+
+transform:
+  kind: dpo
+  dataset: examples/data/tiny-dpo.jsonl
+  backend: trl
+
+training:
+  learning_rate: 5.0e-6           # full weights; the loss moves within the knob's measurement
+
+budget:
+  steps: 480
+
+preserve:
+  - probe: gsm8k-mini
+    setpoint: within 3% of reference
+    sensor: probe.loss             # the reading the loop steers on
+  - probe: format-invariants
+    setpoint: no-regression        # feeds the ship-gate
+
+controllers:
+  anchor:
+    law: pi                        # off | shadow | guard | active below
+    mode: guard
+    bounds: [0.0, 2.0]             # bounds, never operating points
+
+guardrails: [nan_halt]
+
+compute: local
+report: examples/out/anchored-dpo-loss/

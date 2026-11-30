@@ -1,0 +1,44 @@
+# The documentation site, rendered from
+# the pages the repository already has, never from copies of them. docs_dir is the
+# repository root, so a relative link between two of these pages resolves on the
+# site as it does in the repository; exclude_docs keeps every other file out.
+#
+#   mkdocs build -f docs/site/mkdocs.yml -d <a directory outside the repository>
+#
+# MkDocs refuses a site_dir inside docs_dir, hence -d. Offline: the built-in theme
+# and search, no plugin. It is not published anywhere. View the build
+# served, not opened from disk (its directory URLs, `page/`, need a server):
+#   python -m http.server -d <that directory>
+site_name: Actuator
+docs_dir: ../..
+# Site-only text, in the footer of every page (the front page included): the theme
+# prints `copyright` there. Not in README.md, whose links do resolve in the repository.
+copyright: >-
+  Links from these pages to other repository files (documents not in this site's
+  navigation, source code, recipes, tests) do not resolve on this site; read those
+  files in the repository.
+theme:
+  name: mkdocs
+  highlightjs: false  # the theme's only third-party request (cdnjs); code stays unhighlighted
+nav:
+  - Home: README.md
+  - Usage: docs/usage.md
+  - Native workflows: docs/native-workflows.md
+  - Integration: docs/integration.md
+  - Examples: examples/README.md
+# Every repository file is out except the pages above; the
+# last lines keep the theme's own assets (its css, img, js, webfonts and the search
+# index), which MkDocs filters through the same patterns. A nav page needs its `!`
+# line: without it the page is excluded and `mkdocs build --strict` still passes.
+exclude_docs: |
+  *
+  !/README.md
+  !/docs/usage.md
+  !/docs/native-workflows.md
+  !/docs/integration.md
+  !/examples/README.md
+  !/css/**
+  !/img/**
+  !/js/**
+  !/webfonts/**
+  !/search/**

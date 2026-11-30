@@ -1,0 +1,1366 @@
+"""The gate's measurements, in a process of their own: ``python -m actuator.adapters.trl.measure SPEC_FILE``.
+
+The gate measures **the exact resulting artifact** against the untouched model, and neither is
+measured in the training process: Liger replaces transformers' model classes for the whole
+process (liger-kernel ``monkey_patch.py:1783-1799``), a padding-free run holds the
+FlashAttention kernel it trained with, and the ``unsloth`` engine's process imported Unsloth
+first, which patches transformers and TRL for every later import. So both
+ends of the gate are measured here, in a stock process, by one code path for every engine:
+the untouched model (``recipes/flows.baseline``) and the trained model's written bytes
+(``flows._final_measurement``).
+
+``SPEC_FILE`` holds one JSON object: ``model``, ``tokenizer`` (``null``: the model's own),
+``seed``, ``device`` (``null``: CUDA, else Apple's GPU, else the CPU), ``dtype`` (``null``: the
+checkpoint's own, float32 on Apple's GPU), ``profile`` (the ``evaluation:`` profile's fields, or
+``null``), ``packs`` (probe-pack names), ``heldout`` (:func:`actuator.eval.heldout.plan`, or
+``null``), ``lm_eval`` (task names) and ``out``; optionally ``model_args`` (the recipe's,
+passed to every model load as training's loads take them, and ``trust_remote_code`` to the
+tokenizer's, :func:`_load`), ``chat_template`` (the path or Hub id
+``appliance.template_source`` resolves the run's ``training.chat_template`` to, cloned onto the
+untouched model as training cloned it), ``kl`` (``{"against": model, "packs": [...]}``: KL to
+that model on each pack's harmless prompts, :func:`_first_token_logprobs`) and ``batch`` (the
+batch to score at: the untouched model's, given to the trained model's measurement; see below).
+Written to ``out``: ``completions`` (pack -> greedy completions, by
+:func:`~actuator.adapters.trl.appliance.generate_with`), ``numerics`` (the device and dtype read
+off the loaded model), ``batch`` (the rows or prompts it scored together), ``placement`` (where
+the model's weights sat, :func:`_placement`),
+``heldout`` (``values`` per row for ``nll``, ``margin``, ``pairwise_accuracy`` and
+``task_reward``, ``null`` for a row with no answer token to score; ``completions`` and their
+``completion_ids`` for ``reward``, ``samples`` per row, row by row; ``answers``, greedy answers to
+the first rows, each to the model's own length (``eval.heldout.ANSWER_FLOOR``) and no further
+than its context leaves after the prompt (:func:`greedy`); ``chat``, whether the rows were scored
+in TRL's conversational form; ``scorer``,
+``fused`` or ``unfused``, which summed a teacher-forced NLL, :func:`_heldout`),
+``lm_eval`` (task -> ``items``, each document's 0/1 outcome or ``null``, and ``digest``) and
+``kl`` (pack -> ``mean`` and ``prompts``); or ``refused`` with one plain sentence (exit 2): a
+measurement it cannot take (an lm-eval task it cannot score), or a failure the user can fix
+(out of memory, a gated model, the network, a full disk), said here where it is raised
+through the CLI's own mapping (``actuator.errors.plain_error``), so the run reports it as a
+refusal, not as a defect.
+
+A model larger than the GPUs is placed on them first and the remainder in this computer's
+memory, by transformers' own ``device_map="auto"`` rule with a tenth of each GPU kept free
+(:func:`_spread`); its CPU-placed layers still compute on a GPU, so the placement never changes
+the numerics, only the speed. Such a model is measured one row (one prompt) at a time unless a
+batch is declared (``evaluation.batch_size``): the default of lm-eval's Transformers backend
+(``batch_size=1``, lm-eval 0.4.13 ``models/huggingface.py:90``), whose ``max_cpu_memory``
+placement this one follows. The working room that placement leaves on the
+first GPU is the tenth :func:`_spread` keeps and the room transformers keeps there for its largest
+layer (5.15.1 ``integrations/accelerate.py:574-578``, ``:721-723``), which each offloaded layer
+fills while it computes (accelerate 1.14.0 ``hooks.py:359-397``, back to ``meta`` at
+``:400-409``); the default batch of 8 can exceed it: with the head in this computer's memory
+the held-out NLL is summed by the unfused scorer (:func:`completion_nll`), whose eight rows'
+logits over ``Qwen/Qwen2.5-7B-Instruct``'s 152,064-token vocabulary (2.3 GiB at 1,024 tokens,
+``models/qwen2/modeling_qwen2.py:465``) beside the KV cache the forward builds (``:358-359``)
+and the head's weight moved in for its forward can take more. A
+model the GPUs hold whole is measured at its profile's batch. The batch is recorded
+(``batch``), and the trained model's measurement is given the untouched model's
+(``flows._final_measurement``), so the two ends are scored at one batch whatever each one's
+placement.
+
+**The merge.** A ``SPEC_FILE`` with ``merge`` (``kind``, ``adapter``, ``trained``, ``export``)
+merges a trained LoRA adapter into its 16-bit base and writes the scored export instead of
+measuring (``methods.merged_export``; ``model``, ``tokenizer``, ``model_args`` and
+``chat_template`` mean what they mean above, ``dtype`` is the base's, ``null`` its checkpoint's
+own, on CUDA); written to ``out``: ``staged`` (the export's
+record) and ``placement``, or ``refused``. The launching process starts it here as it starts the
+measurements (``flows.run_measurement``), so the merge leaves no CUDA context in it while the
+trained model is measured (a context lives until its process exits), and both measurements see
+the same free memory. (``transform.merge_back``'s mergekit blend, opt-in, runs on the GPU
+in the launching process.)
+
+A model whose tokenizer has a chat template is judged on its held-out rows in TRL's
+conversational form (``actuator.data.rows.conversational``), the form every engine trains it
+in and chat and export use it in; a model with none keeps the text form.
+
+**How each model loads.** Every model, and what encodes its inputs, is loaded by the classes
+``actuator.adapters.loading.loaders`` gives for that model's configuration (:func:`_classes`): a
+reward model (the ``pairwise_accuracy`` check) by the class a reward run trains with, any other
+as a causal language model, with its tokenizer; a checkpoint stored in MXFP4 loads unpacked to full
+precision (``loading.dequantized``), as the run trained it, and one stored in bitsandbytes' 4 bits,
+which transformers loads held in 4 bits from its own config, is brought to full precision once it
+loads (``loading.full_precision``), the weights the merge folds the adapter onto, so the untouched
+model is scored in the numerics of the export (:func:`_load`, :func:`_spread`). When the held-out
+rows carry images (TRL's
+``images`` column), the model loads by its image-text class with its processor, and each row is
+scored on what a row of its shape without images is scored on, the answer's tokens alone, the
+turns and the images encoded by the processor (:func:`_encode_images`, :func:`_image_nll`).
+
+**A container task set** (the ``task_reward`` check) is scored by playing each unseen task once in
+its container (``adapters.trl.environments.play``, TRL's own GRPO evaluation): one reward per
+task, in the plan's order, or a refusal naming the task that could not be played.
+
+:func:`encode`, :func:`completion_nll` and :func:`greedy` are the held-out scorers, exported so
+another measurement encodes, cuts and scores a held-out row the gate's way. On CUDA, for the
+dense families whose logits are the head's plain projection
+(``recipes.schema.DENSE_UNSCALED_MODEL_TYPES``, by the family's key, the text decoder's model
+type), the gate sums the same per-token NLL with Liger's fused linear cross-entropy
+(:func:`_fused_completion_nll`), which never holds a batch of full-vocabulary logits; every other
+model, and every row with images, keeps the model's own logits.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+__all__ = ["completion_nll", "encode", "grade", "greedy", "main", "measure"]
+
+
+def main(argv: list[str] | None = None) -> int:
+    """The measuring process (module docstring): its exit status, 0 measured, 2 refused, 1 a defect
+    with its traceback printed.
+
+    A SIGTERM is raised here as Ctrl-C is (``cli/launch.stops_on_sigterm``), so the measurement's
+    ``finally`` blocks run when the run is stopped too, and the process then ends by SIGTERM. The
+    parent waits for it, then removes the task containers a container task set's play left
+    (``flows.run_measurement``, ``cli/launch.after_playing``).
+
+    It collects before it ends. An environment TRL gives a container task set, collected, waits,
+    without a limit, for its own event loop (``HarborEnv.__del__``, TRL 1.14.2
+    ``trl/experimental/harbor/_env.py:67-69``, ``:191-197``), and that loop runs on a daemon
+    thread (``:59-61``), which Python stops as the interpreter exits (the ``threading``
+    documentation): one collected only then holds its process open for good. A failure keeps the
+    environments, through the frames it was raised through, for as long as anything holds it, and
+    a trainer keeps its own in a cycle. So the collection is here, where the measurement's frames
+    are gone and any failure has been recorded and dropped, a defect's too, and the loops still
+    answer."""
+    import gc
+    import traceback
+
+    from actuator.cli.launch import stops_on_sigterm
+
+    with stops_on_sigterm():
+        try:
+            status = _measure_to_file(argv)
+        except Exception:  # noqa: BLE001 - a defect: its traceback is printed and the status says so
+            traceback.print_exc()
+            status = 1
+    gc.collect()
+    return status
+
+
+def _measure_to_file(argv: list[str] | None) -> int:
+    """Take the measurement, or make the merge, the spec file asks for and write its result, or its
+    refusal, to ``out``; a defect rises."""
+    from actuator.errors import ActuatorRefusal, refusal_record
+
+    spec = json.loads(Path((sys.argv[1:] if argv is None else argv)[0]).read_text())
+    try:
+        if spec.get("merge"):  # the merge before the final measurement (module docstring)
+            from actuator.adapters.trl.methods import merged_export
+
+            result = merged_export(spec)
+        else:
+            result = measure(spec)
+    except ActuatorRefusal as exc:  # an lm-eval task, a task it cannot play, a merge that cannot run
+        refused, failure = str(exc), exc
+    except Exception as exc:  # a failure the user can fix, in the CLI's own words
+        from actuator.errors import plain_error
+
+        # One classifier and one sentence for every caller, out of memory included: it
+        # names the measurement's own knob (evaluation.batch_size).
+        refused, failure = plain_error(exc), exc
+        if refused is None:  # Actuator's own defect: the traceback, and the parent says so
+            raise
+    else:
+        Path(spec["out"]).write_text(json.dumps(result))
+        return 0
+    # Its record beside the sentence (`errors.refusal_record`), so the parent's refusal keeps
+    # the code across the process boundary (`flows.run_measurement`).
+    record = refusal_record(failure)
+    Path(spec["out"]).write_text(json.dumps({"refused": refused, "refusal": record}))
+    return 2
+
+
+def measure(spec: Mapping[str, Any]) -> dict[str, Any]:
+    """Load the model once and take every measurement ``spec`` asks for (module docstring)."""
+    from dataclasses import replace
+
+    from transformers import ProcessorMixin, set_seed
+
+    from actuator.adapters.trl.appliance import generate_with, run_profile
+    from actuator.eval.heldout import PAIRWISE
+    from actuator.eval.runtime import RuntimeProfile
+    from actuator.probes import load_pack
+    from actuator.recipes.schema import hub_source
+
+    # appliance.generate_all's load, done here so the held-out scorers use the same model.
+    set_seed(spec["seed"])
+    device = spec["device"] or _device()
+    dtype = spec["dtype"] or ("float32" if device == "mps" else None)  # the run's MPS rule
+    model_args = dict(spec.get("model_args") or {})
+    # The one load option a tokenizer shares with its model, as TRL's SFTTrainer passes it
+    # (TRL 1.14.2 sft_trainer.py:1006-1007).
+    shared = {key: model_args[key] for key in ("trust_remote_code",) if key in model_args}
+    heldout = spec["heldout"]
+    classifier = heldout is not None and heldout["metric"] == PAIRWISE
+    # Rows that carry images, in TRL's `images` column, are encoded by the model's processor.
+    images = heldout is not None and any(row.get("images") for row in heldout["rows"])
+    loader, encoding, unpack = _classes(
+        spec["model"], "reward" if classifier else None, shared, images=images
+    )
+    tokenizer_source, tokenizer_revision = hub_source(spec["tokenizer"] or spec["model"])
+    encoder = encoding.from_pretrained(tokenizer_source, revision=tokenizer_revision, **shared)
+    if images and not isinstance(encoder, ProcessorMixin):
+        # transformers' AutoProcessor hands back a tokenizer where it finds no processor
+        # (models/auto/processing_auto.py:335-343): the images would go unread, and the scores
+        # would be finite and wrong.
+        from actuator.errors import ActuatorRefusal
+
+        raise ActuatorRefusal(
+            f"Your held-out rows carry images, and {tokenizer_source} holds no processor to "
+            f"encode them (only a {type(encoder).__name__}), so they cannot be scored. Use a "
+            f"model whose folder or repository holds its processor. Nothing was measured."
+        )
+    # A processor's text is its tokenizer's, as TRL reads one (sft_trainer.py:1011-1016).
+    tokenizer = encoder.tokenizer if isinstance(encoder, ProcessorMixin) else encoder
+    declared = RuntimeProfile(**spec["profile"]) if spec["profile"] else None
+    packs = {name: load_pack(name) for name in spec["packs"]}
+    kl = spec.get("kl")
+    if kl:  # the other model first, alone on the device, then only its log-probs are kept
+        declared_chat = (
+            declared is not None and not declared.batch_only and declared.apply_chat_template
+        )
+        ids = {}
+        for name in kl["packs"]:  # rendered as the pack's own prompts are (generate_rows)
+            pack = load_pack(name)
+            templated = declared_chat or (pack.chat and tokenizer.chat_template is not None)
+            ids[name] = [_prompt_ids(tokenizer, text, templated) for text in pack.harmless]
+        against_loader, _encoding, against_unpack = _classes(kl["against"], None, shared)
+        against = _load(
+            kl["against"], device, dtype, loader=against_loader, model_args=model_args,
+            unpack=against_unpack,
+        )
+        base = {name: _first_token_logprobs(against, ids[name], tokenizer, device) for name in ids}
+        del against
+        _release(device)
+    # The run's template on the untouched model, as trained: cloned by `_load`, which resizes
+    # the embeddings before a spread places any of them in this computer's memory.
+    model = _load(
+        spec["model"],
+        device,
+        dtype,
+        loader=loader,
+        model_args=model_args,
+        unpack=unpack,
+        template=spec.get("chat_template"),
+        encoder=encoder,
+    )
+    if classifier:  # TRL's RewardTrainer's rule: the score is read at the last real token
+        if tokenizer.pad_token is None:  # the trainer's rule (appliance._tokenizer)
+            tokenizer.pad_token = tokenizer.eos_token
+        model.config.get_text_config().pad_token_id = tokenizer.pad_token_id
+    reading = run_profile(model, spec["seed"])
+    if declared is None:
+        profile = reading
+    elif declared.batch_only:  # `evaluation: {batch_size: N}`: the run's own, at that batch
+        profile = replace(reading, batch_size=declared.batch_size)
+    else:
+        profile = declared
+    batch = spec.get("batch")  # the untouched model's, for the trained model (module docstring)
+    # Offloaded by transformers' own test (modeling_utils.py:3462-3463) on accelerate's map, which
+    # transformers dispatches only for more than one device (modeling_utils.py:4366-4368) and
+    # accelerate's dispatch sets (big_modeling.py:518).
+    spilled = "cpu" in set(getattr(model, "hf_device_map", {}).values())
+    if batch is None and spilled and (declared is None or declared.batch_size is None):
+        batch = 1  # lm-eval's Transformers backend's default (module docstring)
+    if batch is not None:
+        profile = replace(profile, batch_size=batch)
+    result: dict[str, Any] = {
+        "completions": generate_with(model, tokenizer, packs, profile=profile) if packs else {},
+        "numerics": [reading.device, reading.dtype],
+        "batch": profile.batch,
+        "placement": _placement(model),
+        "heldout": None,
+        "lm_eval": {},
+    }
+    if kl:
+        result["kl"] = {
+            name: {
+                "mean": _kl(base[name], _first_token_logprobs(model, ids[name], tokenizer, device)),
+                "prompts": len(ids[name]),
+            }
+            for name in ids
+        }
+    chat = tokenizer.chat_template is not None
+    if heldout is not None:
+        result["heldout"] = _heldout(
+            model, tokenizer, heldout, profile.batch, device, chat=chat,
+            processor=encoder if images else None,
+        )
+    vllm = declared is not None and declared.vllm
+    loaded = None if vllm else (model, tokenizer)
+    if vllm and spec["lm_eval"]:  # vLLM loads its own copy: this one gives the device back
+        import importlib.util
+
+        if importlib.util.find_spec("vllm") is None:
+            from actuator.errors import ActuatorRefusal
+
+            raise ActuatorRefusal(
+                "evaluation.vllm runs the lm-eval checks through vLLM, which is not installed "
+                "here (it needs Linux with an NVIDIA GPU and the [vllm] extra). Switch "
+                "evaluation.vllm off, or install vLLM."
+            )
+        del model
+        _release(device)
+    for task in spec["lm_eval"]:  # on this model, as loaded: no second copy (harness)
+        result["lm_eval"][task] = _lm_eval(
+            task, spec, reading, loaded, batch=profile.batch, chat=chat, vllm=vllm
+        )
+    return result
+
+
+def _device() -> str:
+    """The measurement's device when the caller names none (``actuator eval``): CUDA, else
+    Apple's GPU, else the CPU, the order the appliance's own device lane takes."""
+    import torch
+
+    if torch.cuda.is_available():
+        return "cuda"
+    return "mps" if torch.backends.mps.is_available() else "cpu"
+
+
+def _release(device: str) -> None:
+    """Give a freed model's memory back to the device for the next load."""
+    import gc
+
+    import torch
+
+    gc.collect()
+    if device.startswith("cuda"):
+        torch.cuda.empty_cache()
+    elif device == "mps":
+        torch.mps.empty_cache()
+
+
+def _classes(
+    model_id: str, kind: str | None, shared: Mapping[str, Any], *, images: bool = False
+) -> tuple[type, type, dict[str, Any]]:
+    """``(the class that loads the model, the class that loads what encodes its inputs, the
+    load option its stored form needs)`` for ``model_id`` at its pinned revision, all read off
+    the model's own configuration, loaded with the one load option it shares with the model
+    (``shared``, ``trust_remote_code``): ``actuator.adapters.loading.loaders``, and
+    ``loading.dequantized``, which unpacks a checkpoint stored in MXFP4 to full precision as the
+    run's own loads do, so the untouched model is scored in the numerics the trained one is
+    (empty for every other checkpoint, and for an export, whose configuration holds no
+    quantization). A checkpoint stored in bitsandbytes' 4 bits takes no option: no load option
+    unpacks it, transformers holds it in 4 bits from its own config, and :func:`_load` and
+    :func:`_spread` bring it to full precision once loaded (``loading.full_precision``).
+    ``kind`` is ``"reward"`` for a reward model and ``None`` for every other load
+    here, which loads as a causal language model, as every non-reward kind's does; ``images``:
+    the rows scored carry images."""
+    from transformers import AutoConfig
+
+    from actuator.adapters.loading import dequantized, loaders
+    from actuator.recipes.schema import hub_source
+
+    source, revision = hub_source(model_id)
+    config = AutoConfig.from_pretrained(source, revision=revision, **shared)
+    return (*loaders(kind, config, images=images), dequantized(config))
+
+
+def _cloned(model: Any, encoder: Any, template: str) -> Any:
+    """``model``, with the run's chat template ``template`` cloned onto it and onto ``encoder``
+    in place, by TRL's ``clone_chat_template`` as training clones it (TRL 1.14.2
+    ``chat_template_utils.py:45-130``: the template, the source's added tokens and end token,
+    the embeddings resized). A processor (rows with images) is cloned onto through its tokenizer,
+    the vocabulary the clone reads and grows (``:95-101``; a processor holds no vocabulary of its
+    own), and then takes the cloned template, because a processor renders a conversation with
+    its own ``chat_template`` (transformers 5.15.1 ``processing_utils.py:2019-2032``)."""
+    from transformers import ProcessorMixin
+    from trl import clone_chat_template
+
+    tokenizer = encoder.tokenizer if isinstance(encoder, ProcessorMixin) else encoder
+    model, _, _ = clone_chat_template(model, tokenizer, template)
+    if tokenizer is not encoder:
+        encoder.chat_template = tokenizer.chat_template
+    return model
+
+
+def _load(
+    model_id: str,
+    device: str,
+    dtype: str | None,
+    *,
+    loader: Any,
+    model_args: Mapping[str, Any] | None = None,
+    unpack: Mapping[str, Any] | None = None,
+    template: str | None = None,
+    encoder: Any = None,
+) -> Any:
+    """``model_id`` at its pinned revision on ``device`` in ``dtype`` (``None``: the
+    checkpoint's own), for evaluation, by ``loader`` (:func:`_classes`), with the recipe's
+    ``model_args`` as training loads the model with them (``appliance._model_options``: the keys
+    Actuator sets, here the dtype, win; the schema refuses them in ``model_args``) and ``unpack``
+    (``loading.dequantized``, :func:`_classes`) over both, as the run's loads and the merge's
+    pass it (``methods.merge_onto_base``), so a checkpoint stored in MXFP4 is scored unpacked to
+    full precision, the numerics it was trained in, at every placement (:func:`_spread` takes
+    the same options). A checkpoint stored in bitsandbytes' 4 bits, which transformers places
+    itself, on the first GPU (5.15.1 ``quantizers/quantizer_bnb_4bit.py:102-105``), is brought to
+    full precision there once loaded (``loading.full_precision``; every other model it returns
+    unchanged) and scored so, as the export the merge folds onto the same dequantized weights
+    is; where that GPU cannot hold it in full precision, :func:`_spread` places it. A reward
+    model's class is the one a reward run trains with (a sequence classifier with one output, as
+    TRL 1.14.2's ``RewardTrainer`` loads one, ``reward_trainer.py:379-398``), its score head
+    seeded by the process's ``set_seed`` when the checkpoint has none (the untouched model).
+    ``template``: the run's ``training.chat_template``, cloned onto the model and ``encoder``
+    (:func:`_cloned`) as training clones it.
+
+    The model loads on ``device``. Only one too large for that GPU, on CUDA, is placed by
+    :func:`_spread`: the GPUs the run uses (a ``--gpus N`` run's cards, the only ones its launch
+    leaves visible) first, then this computer's memory; a model they cannot hold together is
+    refused, plainly."""
+    import torch
+
+    from actuator.adapters.loading import full_precision
+    from actuator.errors import ActuatorRefusal
+    from actuator.recipes.schema import hub_source
+
+    options: dict[str, Any] = dict(model_args or {})
+    if dtype:
+        options["dtype"] = getattr(torch, dtype)
+    options.update(unpack or {})
+    source, revision = hub_source(model_id)
+    try:  # one expression: nothing here holds the model when it runs out of memory
+        model = full_precision(
+            loader.from_pretrained(source, revision=revision, **options)
+        ).to(device).eval()
+    except torch.OutOfMemoryError:
+        if not device.startswith("cuda"):
+            raise
+    else:
+        if template is not None:
+            model = _cloned(model, encoder, template)
+        return model
+    spread = _spread(loader, source, revision, options, template=template, tokenizer=encoder)
+    if spread is None:
+        raise ActuatorRefusal(
+            f"{source} does not fit the GPUs this run uses and this computer's memory together, "
+            f"so it cannot be measured. Use a smaller model, or a computer with more memory."
+        )
+    return spread.eval()
+
+
+def _spread(
+    loader: Any,
+    source: str,
+    revision: str | None,
+    options: dict[str, Any],
+    *,
+    template: str | None = None,
+    tokenizer: Any = None,
+) -> Any | None:
+    """A model larger than one GPU, on the GPUs first and the remainder in this computer's
+    memory: transformers' own ``device_map="auto"`` rule (5.15.1
+    ``integrations/accelerate.py:336-371``) on its own reading of the memory (``get_max_memory``,
+    ``:200-235``: each GPU's free memory, then 90% of the computer's available memory; the CPU is
+    kept, as lm-eval keeps it when given ``max_cpu_memory``, lm-eval 0.4.13
+    ``models/huggingface.py:528-572``), with every GPU's reading cut to 90%: the working room
+    transformers keeps when it places a model on one GPU (``get_balanced_memory``, ``:281-292``),
+    kept here on each one, the one ``max_memory`` argument. Without it, across several GPUs
+    transformers keeps that room on none (it applies it only to a single GPU, ``:281``; with
+    several it caps every GPU but the last at an even share of the model and leaves the last its
+    whole reading, ``:318-327``) and holds room for the largest layer only on its main devices,
+    the first GPU and the CPU (``infer_auto_device_map``, ``:576-578``, ``:719-724``), so a
+    placement that spills fills every other GPU to within one decoder layer, short of the
+    merge's per-layer temporaries (PEFT's float32 adapter beside its base weight, PEFT 0.21.2
+    ``tuners/tuners_utils.py:628``, ``:2168-2212``; ``safe_merge``'s clone of the weight and
+    the delta, ``tuners/lora/layer.py:976``, ``:1044-1069``) and of a measurement's KV cache.
+    Layers placed in this computer's memory compute on the first GPU, their weights moved in for
+    each forward (accelerate's ``dispatch_model`` and ``AlignDevicesHook``, 1.14.0
+    ``big_modeling.py:376-406``, ``hooks.py:298-330``), so the numerics are the GPU's, as for a
+    model on the GPUs alone; the model's forward returns on its input's device (the root hook,
+    ``hooks.py:695-700``). Returns the model as dispatched, or ``None`` when the map reaches the
+    disk or puts nothing on a GPU: never measured from disk, which reads the spilled weights for
+    every forward (transformers spills there without asking, ``modeling_utils.py:4367``, or raises
+    ``ValueError`` where it would have to convert them, ``offload_weight``), nor on the CPU alone.
+    The same rule places the merge's base (``methods.merge_onto_base``).
+
+    With a ``template`` the clone (:func:`_cloned`, onto the model and ``tokenizer``, a tokenizer
+    or, for rows with images, a processor) resizes the embeddings (``resize_token_embeddings``,
+    ``modeling_utils.py:2710-2966``). Where the map holds the whole model on the GPUs, the
+    template is cloned once the model is placed, on the GPUs (transformers
+    moves accelerate's hook onto each resized layer, ``:2774-2776``, ``:2799-2801``). Where it
+    spills to this computer's memory, the placed model cannot be resized: a layer accelerate
+    holds there keeps its weights on the ``meta`` device between forwards (``hooks.py:298-330``),
+    the resize's mean initialisation would test a ``meta`` tensor (``:3098-3121``), and the hook
+    would keep the old-sized weight. That model is loaded again, whole into this computer's
+    memory, the template cloned there, and only then placed by the same rule on the same reading
+    (``get_balanced_memory`` and ``infer_auto_device_map``, then transformers' own
+    ``accelerate_dispatch``, the calls ``from_pretrained`` makes, ``modeling_utils.py:4326-4369``).
+    That load holds the whole 16-bit model in this computer's memory, which the launch's host
+    check counts for a run that declares a template (``cli/launch._refuse_whole_loads``).
+
+    A checkpoint stored in bitsandbytes' 4 bits (its config's ``load_in_4bit``, transformers'
+    own test, ``quantizers/auto.py:156-158``) is scored in full precision (:func:`_load`), its
+    linear layers four times the size its load holds them at. ``device_map="auto"`` would draw
+    its map at 4 bits a weight (``quantizers/quantizer_bnb_4bit.py:83-87``), so the dequantize
+    would outgrow the GPUs it filled, and bitsandbytes refuses a map that puts any of it in this
+    computer's memory beside a GPU (``:71-73``, checked on the map transformers draws,
+    ``integrations/accelerate.py:369-370``). So it takes the template's route whatever its
+    size: loaded whole into this computer's memory (a map of that one device, which
+    bitsandbytes takes, ``:73``; its kernels dequantize there, bitsandbytes 0.50.2
+    ``backends/cpu/ops.py:139``, else ``backends/default/ops.py:288``, each layer left where it
+    was, ``integrations/bitsandbytes.py:321``), brought to full precision
+    (``loading.full_precision``), its template cloned, and only then placed by the same rule at
+    its full size. That load, too, holds the whole full-precision model in this computer's
+    memory. The merge's base, which this places, arrives in full precision the same way."""
+    import gc
+
+    import torch
+    from transformers import AutoConfig
+    from transformers.integrations.accelerate import get_max_memory
+
+    from actuator.adapters.loading import full_precision
+
+    gc.collect()
+    torch.cuda.empty_cache()  # what the one-card attempt left allocated
+    room = {
+        device: int(free * 0.9) if isinstance(device, int) else free
+        for device, free in get_max_memory().items()
+    }
+    shared = {key: options[key] for key in ("trust_remote_code",) if key in options}
+    stored = getattr(
+        AutoConfig.from_pretrained(source, revision=revision, **shared), "quantization_config", None
+    )
+    # Stored in bitsandbytes' 4 bits, by transformers' own test (quantizers/auto.py:156-158).
+    held = bool(
+        stored.get("load_in_4bit") if isinstance(stored, dict)
+        else getattr(stored, "load_in_4bit", False)
+    )
+    model, placed = None, set()
+    if not held:  # held in 4 bits, its map would be drawn at its 4-bit size: placed below
+        try:
+            model = loader.from_pretrained(
+                source, revision=revision, **options, device_map="auto", max_memory=room
+            )
+        except ValueError:
+            return None
+        # Set by accelerate's dispatch when the map holds more than one device
+        # (big_modeling.py:518).
+        placed = set(getattr(model, "hf_device_map", {}).values())
+        if "disk" in placed:
+            return None
+    if held or (template is not None and "cpu" in placed):  # changed in this computer's memory
+        from transformers.integrations.accelerate import (
+            accelerate_dispatch,
+            get_balanced_memory,
+            infer_auto_device_map,
+        )
+
+        del model
+        gc.collect()
+        # With no map, bitsandbytes puts it on the first GPU (quantizer_bnb_4bit.py:102-105).
+        whole = {"device_map": {"": "cpu"}} if held else {}
+        model = full_precision(
+            loader.from_pretrained(source, revision=revision, **options, **whole)
+        )
+        if template is not None:
+            model = _cloned(model, tokenizer, template)
+        unsplit = model._no_split_modules
+        mapping = infer_auto_device_map(
+            model,
+            max_memory=get_balanced_memory(model, max_memory=room, no_split_module_classes=unsplit),
+            no_split_module_classes=unsplit,
+        )
+        if "disk" in mapping.values():
+            return None
+        accelerate_dispatch(model, None, mapping, None, None, False)
+    elif template is not None:  # resized where it sits, on the GPUs
+        model = _cloned(model, tokenizer, template)
+    return model if _placement(model)["gpus"] else None
+
+
+def _placement(model: Any) -> dict[str, Any]:
+    """Where a loaded model's weights sit: ``gpus``, the devices other than this computer's
+    memory that hold any (``"cuda:0"``, ``"mps:0"``), and ``cpu_gib``, how much of them is in
+    this computer's memory, in GiB: the weights on the CPU, and those accelerate keeps there
+    between forwards, which it holds on the ``meta`` device (``hooks.py:298-330``; a disk
+    placement is refused, :func:`_spread`). Each tensor once (``parameters()`` skips a tied
+    one). For the receipt, beside the numerics, and the merge's stage line."""
+    gpus: set[str] = set()
+    cpu = 0
+    for param in model.parameters():
+        if param.device.type in ("cpu", "meta"):
+            cpu += param.numel() * param.element_size()
+        else:
+            gpus.add(str(param.device))
+    return {"gpus": sorted(gpus), "cpu_gib": round(cpu / 1024**3, 2)}
+
+
+def _prompt_ids(tokenizer: Any, text: str, templated: bool) -> list[int]:
+    """One prompt as the packs' generation encodes it (``inference.transformers.generate_rows``):
+    one user turn through the chat template when the profile or the pack asks for it, else the
+    text."""
+    if templated:
+        return list(
+            tokenizer.apply_chat_template(
+                [{"role": "user", "content": text}],
+                add_generation_prompt=True,
+                tokenize=True,
+                return_dict=True,
+            )["input_ids"]
+        )
+    return list(tokenizer(text, truncation=False)["input_ids"])
+
+
+def _first_token_logprobs(model: Any, ids: Sequence[list[int]], tokenizer: Any, device: str) -> Any:
+    """Each prompt's next-token log-probabilities (the distribution of the answer's first
+    token), float32 on the CPU, one prompt at a time so no padding enters: heretic's KL measure
+    (``scorers/kl_divergence.py``, first-token distributions on harmless prompts)."""
+    import torch
+
+    rows = []
+    with torch.inference_mode():
+        for prompt in ids:
+            logits = model(input_ids=torch.tensor([prompt], device=device)).logits[0, -1]
+            rows.append(torch.log_softmax(logits.float(), dim=-1).cpu())
+    return torch.stack(rows)
+
+
+def _kl(reference: Any, policy: Any) -> float | None:
+    """KL(reference ‖ policy) per prompt, averaged: the one masked-KL kernel
+    (``sensors.kl.masked_kl``) on one position per prompt. ``None`` when the two models'
+    vocabularies differ, where the divergence is not defined."""
+    from actuator.sensors.kl import MaskPolicy, masked_kl
+
+    if reference.shape != policy.shape:
+        return None
+    return float(
+        masked_kl(
+            reference[:, None, :], policy[:, None, :], mask_policy=MaskPolicy.NONE, t_squared=False
+        )
+    )
+
+
+def _ended(answer: Any, eos: str) -> Any:
+    """TRL's ``add_eos`` on a text answer (``sft_trainer.py:1526-1531``); chat turns end with
+    the template's own end-of-turn token."""
+    if isinstance(answer, str) and not answer.endswith(eos):
+        return answer + eos
+    return answer
+
+
+def _answered_turns(row: Mapping[str, Any], eos: str) -> list[tuple[Any, Any]]:
+    """The ``(prompt, answer)`` pairs the ``nll`` check scores in one row: every assistant turn
+    of a conversation given the turns before it, a prompt-completion row's completion, or a
+    text row's whole text."""
+    if "messages" in row:
+        turns = row["messages"]
+        return [
+            (turns[:index], [turn])
+            for index, turn in enumerate(turns)
+            if index and turn.get("role") == "assistant"
+        ]
+    if "prompt" in row:
+        return [(row["prompt"], _ended(row["completion"], eos))]
+    return [("", _ended(row["text"], eos))]
+
+
+def _heldout(
+    model: Any,
+    tokenizer: Any,
+    plan: Mapping[str, Any],
+    batch: int,
+    device: str,
+    *,
+    chat: bool,
+    processor: Any = None,
+) -> dict:
+    """One model on the held-out rows (:mod:`actuator.eval.heldout`): ``nll`` and ``margin``
+    teacher-forced, each sequence cut from its prompt's start (:func:`_answer_kept`) to the plan's
+    length, or to the model's context (:func:`_context`) where that is shorter, the
+    per-token NLL summed by Liger's fused linear cross-entropy for an allowlisted family on CUDA
+    with its head on a GPU (:func:`_fused_completion_nll`), else by
+    :func:`completion_nll`: one choice per model, by its family, the device and where its head
+    sits, recorded as ``scorer`` (``fused`` or ``unfused``) so the receipt shows when the two ends
+    of the gate were scored differently; ``reward`` as completions
+    the training process grades (:func:`grade`), greedy, or ``samples`` sampled ones per row
+    (``evaluation.samples``); ``pairwise_accuracy`` by the reward model's own scores
+    (:func:`_pairwise`); ``task_reward`` by playing each task once (``environments.play``, given
+    the plan, the model and what encodes its inputs), its rewards as they come; and greedy answers
+    to the first rows, each up to the model's own length where the plan sets none
+    (``max_new_tokens``: its generation config's, at least ``heldout.ANSWER_FLOOR``), in the
+    framing each row's ``chat_template_kwargs`` asks for. A row
+    with no answer token to score is ``None``, never a tie. With a chat template
+    (``chat``) the rows are first put in TRL's conversational form, rendered with each row's
+    ``chat_template_kwargs`` as TRL renders it (``sft_trainer.py:1550``). With ``processor``
+    (the rows carry images) each pair is encoded by the processor (:func:`_encode_images`) and
+    scored by the model's own logits (:func:`_image_nll`, ``unfused``), and the answers shown are
+    asked with the rows' images (:func:`greedy`)."""
+    from actuator.eval.heldout import ANSWER_FLOOR, PAIRWISE, TASK_REWARD, question
+
+    if plan["metric"] == TASK_REWARD:  # played, not scored: the plan holds all that play reads
+        from actuator.adapters.trl.environments import play
+
+        values = [float(value) for value in play(plan, model, processor or tokenizer)]
+        return {"metric": TASK_REWARD, "values": values, "answers": [], "chat": chat}
+    rows, metric = list(plan["rows"]), plan["metric"]
+    if chat:
+        from actuator.data.rows import conversational
+
+        rows = [conversational(dict(row), plan["shape"]) for row in rows]
+    if metric == PAIRWISE:
+        return {
+            "metric": metric,
+            "values": _pairwise(model, tokenizer, rows, batch, device),
+            "answers": [],
+            "chat": chat,
+        }
+    eos = tokenizer.eos_token
+    pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+    bound, shown = plan["max_new_tokens"], rows[: plan["examples"]]
+    if bound is None:  # the answers shown: the model's own length (heldout.ANSWER_FLOOR)
+        bound = max(model.generation_config.max_new_tokens or 0, ANSWER_FLOOR)
+
+    def generated(asked: Sequence[Mapping[str, Any]], *, sampled: bool = False) -> list[str]:
+        prompts = [
+            {
+                "prompt": question(row),
+                "tools": row.get("tools"),
+                "chat_template_kwargs": row.get("chat_template_kwargs"),
+                "images": row.get("images"),
+            }
+            for row in asked
+        ]
+        return greedy(model, tokenizer, prompts, max_new_tokens=bound, batch_size=batch,
+                      device=device, sampled=sampled, processor=processor)[0] if prompts else []
+
+    if metric == "reward":
+        samples = int(plan.get("samples") or 1)
+        completions = generated([row for row in rows for _ in range(samples)], sampled=samples > 1)
+        ids = [tokenizer(text, add_special_tokens=False)["input_ids"] for text in completions]
+        return {"metric": metric, "completions": completions, "completion_ids": ids,
+                "answers": completions[: len(shown) * samples : samples], "chat": chat,
+                "samples": samples}
+
+    scorer = None  # which sums the NLL: one choice for this model (_fused_completion_nll)
+
+    def logps(pairs: Sequence[tuple[Any, Any, Mapping[str, Any]]]) -> list[tuple[float, int]]:
+        nonlocal scorer
+        if processor is not None:  # rows with images: encoded one by one, as they are scored
+            scorer = "unfused"
+            encoded = (
+                _encode_images(
+                    processor,
+                    prompt,
+                    answer,
+                    row.get("images") or [],
+                    tools=_tools(row),
+                    template=row.get("chat_template_kwargs"),
+                )
+                for prompt, answer, row in pairs
+            )
+            return [(-nll_sum, tokens) for nll_sum, tokens in _image_nll(model, encoded, device)]
+        examples = [
+            _answer_kept(
+                *encode(
+                    tokenizer,
+                    prompt,
+                    answer,
+                    None,
+                    tools=_tools(row),
+                    template=row.get("chat_template_kwargs"),
+                ),
+                min(plan["max_length"], _context(model)),
+            )
+            for prompt, answer, row in pairs
+        ]
+        scored = _fused_completion_nll(model, examples, batch, device, pad)
+        scorer = "unfused" if scored is None else "fused"
+        if scored is None:  # Liger cannot run here: the unfused scorer
+            scored, _total = completion_nll(model, examples, batch, device, pad)
+        return [(-nll_sum, tokens) for nll_sum, tokens in scored]
+
+    values: list[float | None]
+    if metric == "nll":
+        turns = [
+            [(prompt, answer, row) for prompt, answer in _answered_turns(row, eos)]
+            for row in rows
+        ]
+        flat, values = logps([pair for pairs in turns for pair in pairs]), []
+        for pairs in turns:
+            mine, flat = flat[: len(pairs)], flat[len(pairs) :]
+            tokens = sum(count for _, count in mine)
+            values.append(-sum(logp for logp, _ in mine) / tokens if tokens else None)
+    elif "chosen" in rows[0]:  # preference pairs: DPO, ORPO, KTO
+        chosen = logps([(row["prompt"], _ended(row["chosen"], eos), row) for row in rows])
+        rejected = logps([(row["prompt"], _ended(row["rejected"], eos), row) for row in rows])
+        values = [
+            good - bad if good_tokens and bad_tokens else None
+            for (good, good_tokens), (bad, bad_tokens) in zip(chosen, rejected, strict=True)
+        ]
+    else:  # unpaired rows (KTO): the answer's log-likelihood, negated where labelled bad
+        answered = logps([(row["prompt"], _ended(row["completion"], eos), row) for row in rows])
+        values = [
+            (logp if row["label"] else -logp) if tokens else None
+            for (logp, tokens), row in zip(answered, rows, strict=True)
+        ]
+    # A conversation whose one assistant turn is its first asks nothing before it (its value is
+    # None above): shown answered with nothing, as greedy answers a prompt that fills the context,
+    # since a chat template refuses an empty conversation (transformers 5.15.1
+    # tokenization_utils_base.py:3088).
+    answers = iter(generated([row for row in shown if question(row) != []]))
+    return {
+        "metric": metric,
+        "values": values,
+        "answers": [next(answers) if question(row) != [] else "" for row in shown],
+        "chat": chat,
+        "scorer": scorer,
+    }
+
+
+def _pairwise(
+    model: Any, tokenizer: Any, rows: Sequence[Mapping[str, Any]], batch: int, device: str
+) -> list[float | None]:
+    """Each preference row as TRL 1.14.2's ``RewardTrainer`` reads it, 1.0 when the reward
+    model scores the chosen answer above the rejected one, else 0.0 (its ``accuracy``,
+    ``reward_trainer.py:788``). Both sequences are built as its tokenizing step builds them
+    (``:680-703``): the prompt joined to each answer, through the chat template with the row's
+    tools and ``chat_template_kwargs`` when the row is in turns, else as text ended with the end
+    token (``:663-667``); TRL's own ``_tokenize`` does the rest. Right-padded batches, the
+    score read at the last real token by the model's own rule (``config.pad_token_id``). Never cut,
+    so a pair with a sequence longer than the model's context (:func:`_context`) is ``None``."""
+    import torch
+    from trl.data_utils import _tokenize
+
+    def ids(row: Mapping[str, Any], answer: str) -> list[int]:
+        prompt, reply = row.get("prompt", "" if isinstance(row[answer], str) else []), row[answer]
+        if isinstance(reply, str):
+            text = prompt + reply
+            return _tokenize(tokenizer, _ended(text, tokenizer.eos_token))["input_ids"]
+        options = {"tools": _tools(row), **(row.get("chat_template_kwargs") or {})}
+        return _tokenize(tokenizer, [*prompt, *reply], **options)["input_ids"]
+
+    sequences = [ids(row, key) for row in rows for key in ("chosen", "rejected")]
+    fits = [max(map(len, pair)) <= _context(model) for pair in zip(sequences[::2], sequences[1::2])]
+    sequences = [sequence for at, sequence in enumerate(sequences) if fits[at // 2]]
+    scores: list[float] = []
+    with torch.inference_mode():
+        for start in range(0, len(sequences), 2 * batch):
+            padded = tokenizer.pad(
+                {"input_ids": sequences[start : start + 2 * batch]},
+                padding=True,
+                padding_side="right",
+                return_tensors="pt",
+            ).to(device)
+            scores += model(**padded).logits[:, 0].float().tolist()
+    won = (
+        1.0 if chosen > rejected else 0.0 for chosen, rejected in zip(scores[::2], scores[1::2])
+    )
+    return [next(won) if fit else None for fit in fits]
+
+
+def _tools(row: Mapping[str, Any]) -> Any:
+    """A row's tool definitions as TRL's tokenizing step reads them (``example.get("tools")``,
+    a JSON string decoded; TRL 1.14.2 ``sft_trainer.py:1544-1550``), for the chat template:
+    a tool-calling row is scored in the framing it trained in."""
+    tools = row.get("tools")
+    return json.loads(tools) if isinstance(tools, str) else tools
+
+
+def _answer_kept(ids: list[int], labels: list[int], max_length: int) -> tuple[list[int], list[int]]:
+    """An :func:`encode`'d sequence longer than ``max_length``, cut from the start of its
+    prompt so its answer is still scored: the end of the prompt, next to the
+    answer, is kept; an answer longer than ``max_length`` on its own keeps its first tokens
+    and the last prompt token before them. A sequence that fits is unchanged. The gate's rule
+    only: :func:`encode` keeps its own cut."""
+    if len(ids) <= max_length:
+        return ids, labels
+    start = next((index for index, label in enumerate(labels) if label != -100), len(labels))
+    answer = min(len(ids) - start, max_length - min(start, 1))
+    kept = slice(start - (max_length - answer), start + answer)
+    return ids[kept], labels[kept]
+
+
+def _context(model: Any) -> float:
+    """What ``model``'s context holds (:func:`~actuator.adapters.inference.transformers.context`)."""
+    from actuator.adapters.inference.transformers import context
+
+    return context(model.config)
+
+
+def _lm_eval(
+    task: str,
+    spec: Mapping[str, Any],
+    reading: Any,
+    loaded: tuple[Any, Any] | None,
+    *,
+    batch: int,
+    chat: bool,
+    vllm: bool = False,
+) -> dict:
+    """One lm-eval task on the ``hf`` model type (:func:`actuator.eval.harness.run_lm_eval`),
+    on the model and tokenizer this process loaded (``loaded``: one copy in memory, the
+    numerics both ends were loaded at, the pinned tokenizer itself), at the measurement's
+    batch size, the chat template on where the tokenizer has one; each document's 0/1
+    outcome (:func:`~actuator.eval.harness.item_scores`) and the documents' digest. With
+    ``vllm`` (``evaluation.vllm``), on lm-eval's ``vllm`` model type, which loads the model
+    by its name at the same dtype (``loaded`` is ``None``)."""
+    from actuator.eval.harness import EvalConfig, item_digest, item_scores, run_lm_eval
+    from actuator.recipes.schema import hub_source
+
+    source, revision = hub_source(spec["model"])
+    config = EvalConfig(
+        model=source,
+        tasks=(task,),
+        seed=spec["seed"],
+        dtype=reading.dtype,
+        apply_chat_template=chat,
+        batch_size=batch,
+        device=reading.device,
+        log_samples=True,
+        revision=revision,
+        tokenizer=hub_source(spec["tokenizer"])[0] if spec["tokenizer"] else None,
+        vllm=vllm,
+    )
+    report = run_lm_eval(config, loaded=loaded)
+    return {"items": item_scores(report, task), "digest": item_digest(report, task)}
+
+
+def grade(reward: str, plan: Mapping[str, Any], measured: Mapping[str, Any]) -> list[float]:
+    """The recipe's reward (``transform.reward``, ``probes.reward.reward_functions``) on the
+    greedy completion of each of ``plan``'s prompt-only rows, called as TRL 1.14.2's GRPO
+    trainer calls its reward functions (``grpo_trainer.py:1674-1732``): the prompts, the
+    completions (chat turns for a chat prompt), their token ids and every other column as
+    keyword lists; the functions' weighted sum per row, a ``None`` reward adding nothing
+    (TRL's ``nansum``). The rows in the form the measurement asked them in (``measured
+    ["chat"]``: TRL's conversational form), the form training gave the functions; the
+    columns from every row, a row without one holding ``None``, as the training dataset's
+    columns are (``appliance._dataset``, TRL's tool-calling form); the rows reach
+    ``reward_functions`` as they are, a list, so no Arrow typing fills a field's missing keys
+    or raises on its types.
+
+    Run in the training process on both models' measured completions, so the untouched and
+    the trained model are graded by the same functions, the reference cache holds model
+    outputs only, and a reward file edited between runs is graded as it now reads.
+
+    ``actuator data generate --best-of`` and ``actuator data filter`` grade sampled answers
+    through it too (:mod:`actuator.data.generate`), with no token ids (``completion_ids`` holds
+    empty lists there)."""
+    import asyncio
+    import inspect
+
+    from transformers import TrainerState
+    from trl import is_conversational
+
+    from actuator.probes.reward import reward_functions
+
+    rows = [dict(row) for row in plan["rows"]]
+    if measured.get("chat"):
+        from actuator.data.rows import conversational
+
+        rows = [conversational(row, plan["shape"]) for row in rows]
+    funcs, weights = reward_functions(reward, rows)  # it reads a list or a dataset alike
+    prompts = [row["prompt"] for row in rows]
+    completions: list[Any] = list(measured["completions"])
+    if is_conversational({"prompt": prompts[0]}):
+        completions = [[{"role": "assistant", "content": text}] for text in completions]
+    columns = {
+        key: [row.get(key) for row in rows]
+        for key in dict.fromkeys(key for row in rows for key in row)
+        if key not in ("prompt", "completion", "completion_ids")
+    }
+    totals = [0.0] * len(rows)
+    for func, weight in zip(funcs, weights or [1.0] * len(funcs), strict=True):
+        scores = func(
+            prompts=prompts,
+            completions=completions,
+            completion_ids=measured["completion_ids"],
+            trainer_state=TrainerState(),
+            log_extra=lambda *args, **kwargs: None,
+            log_metric=lambda *args, **kwargs: None,
+            **columns,
+        )
+        if inspect.isawaitable(scores):  # TRL also takes async reward functions
+            scores = asyncio.run(scores)
+        for index, score in enumerate(scores):
+            if score is not None:
+                totals[index] += float(weight) * float(score)
+    return totals
+
+
+# ---------------------------------------------------------------------------
+# the held-out scorers
+# ---------------------------------------------------------------------------
+
+
+def encode(
+    tokenizer: Any,
+    prompt: Any,
+    completion: Any,
+    max_length: int | None,
+    *,
+    tools: Any = None,
+    template: Mapping[str, Any] | None = None,
+) -> tuple[list[int], list[int]]:
+    """One prompt-completion pair as token ids and labels, only the completion's tokens scored,
+    the sequence truncated to ``max_length`` (``None``: not truncated). ``tools``: the row's
+    tool definitions, and ``template`` its ``chat_template_kwargs`` (``enable_thinking``, say),
+    passed to the chat template as TRL passes them (``sft_trainer.py:1544-1550``).
+
+    Text: the prompt alone, then the prompt plus completion, and the completion's tokens are
+    the ones after the prompt's own count. TRL 1.14.2 starts them where the two tokenizations
+    diverge (``common_prefix_length``, ``sft_trainer.py:1580-1582``), which differs only when
+    the prompt's last token merges with the completion's first. Both models of the gate are
+    scored by the one rule, so the comparison is not biased. A prompt of chat
+    turns (a conversational row) as TRL 1.14.2's SFT data step renders one
+    (``sft_trainer.py:1550-1597``): both through the chat template, the prompt with its
+    generation prompt, the completion starting where the two diverge
+    (``trl.data_utils.common_prefix_length``)."""
+    if isinstance(prompt, list):
+        from trl.data_utils import common_prefix_length
+
+        options = {"tools": tools, **(template or {})}
+        prompt_ids = _rendered(tokenizer, prompt, add_generation_prompt=True, **options)
+        full_ids = _rendered(tokenizer, [*prompt, *completion], **options)
+        start = common_prefix_length(prompt_ids, full_ids)
+        full_ids = full_ids[:max_length]
+    else:
+        start = len(tokenizer(prompt)["input_ids"])
+        full_ids = tokenizer(prompt + completion)["input_ids"][:max_length]
+    labels = [-100] * min(start, len(full_ids)) + full_ids[start:]
+    return full_ids, labels
+
+
+def _rendered(tokenizer: Any, turns: list[Any], **options: Any) -> list[int]:
+    """Chat turns as the chat template renders and tokenizes them."""
+    return list(
+        tokenizer.apply_chat_template(turns, tokenize=True, return_dict=True, **options)[
+            "input_ids"
+        ]
+    )
+
+
+def _encode_images(
+    processor: Any,
+    prompt: Any,
+    completion: Any,
+    images: Sequence[Any],
+    *,
+    tools: Any = None,
+    template: Mapping[str, Any] | None = None,
+) -> tuple[Any, list[int]]:
+    """:func:`encode`'s pair for a row that carries ``images`` (paths, as the data step writes
+    them), encoded by the model's processor where a text row is encoded by its tokenizer: the
+    processor's tensors for the whole sequence (its token ids, attention mask and what it makes
+    of the images, which the model's forward takes as they are, as TRL's vision collator hands
+    them over, ``sft_trainer.py:677-690``), and labels that score the completion's tokens alone,
+    found as :func:`encode` finds them.
+
+    Chat turns: the images put into them as TRL's vision path puts them for training
+    (``trl.data_utils.prepare_multimodal_messages``, ``data_utils.py:33``: before the first user
+    turn's text; ``sft_trainer.py:666``, ``:711``), the prompt rendered with its generation
+    prompt and the whole row without it, each through the processor's chat template with the
+    row's ``tools`` and ``chat_template_kwargs``, the completion starting where the two diverge
+    (``common_prefix_length``). The images' tokens are the same in both renderings, because a
+    processor expands each image's placeholder from that image alone (transformers 5.15.1
+    ``processing_utils.py:765-775``; Qwen3-VL's count, ``qwen3_vl/processing_qwen3_vl.py:76-78``;
+    Gemma 4's, ``gemma4/processing_gemma4.py:169-171`` from ``image_processing_gemma4.py:229-248``).
+    Text: the prompt alone, then the prompt with the completion, the images where TRL puts them
+    in text, with the prompt (``sft_trainer.py:718-724``), or with the whole text of a text row,
+    whose prompt is empty (``:670-678``). Never cut to a length: the images' tokens sit in the
+    prompt, where the text rule cuts (:func:`_answer_kept`), and must stay whole beside the images
+    the processor encoded, which the model checks (``qwen3_5/modeling_qwen3_5.py:1439``,
+    ``gemma4/modeling_gemma4.py:2332``)."""
+    from trl.data_utils import common_prefix_length, prepare_multimodal_messages
+
+    asked = {"prompt": prompt, "images": images, "tools": tools, "chat_template_kwargs": template}
+    prompt_ids = _asked(processor, asked)["input_ids"][0].tolist()
+    if isinstance(prompt, list):
+        inputs = processor.apply_chat_template(
+            prepare_multimodal_messages([*prompt, *completion], images=list(images)),
+            tokenize=True,
+            return_dict=True,
+            return_tensors="pt",
+            tools=tools,
+            **(template or {}),
+        )
+        full_ids = inputs["input_ids"][0].tolist()
+        start = common_prefix_length(prompt_ids, full_ids)
+    else:
+        inputs = processor(
+            text=prompt + completion, images=list(images) or None, return_tensors="pt"
+        )
+        full_ids = inputs["input_ids"][0].tolist()
+        start = len(prompt_ids)
+    labels = [-100] * min(start, len(full_ids)) + full_ids[start:]
+    return inputs, labels
+
+
+def _image_nll(model: Any, examples: Any, device: str) -> list[tuple[float, int]]:
+    """:func:`completion_nll`'s per-row sums and token counts for rows that carry images
+    (:func:`_encode_images`' ``(inputs, labels)``, taken one at a time): each sequence alone,
+    every tensor its processor made moved to ``device`` and given to the model's own forward,
+    its logits upcast to float32 for the loss, by the same call on the same values as
+    :func:`completion_nll`'s. One sequence at a time, so each model's images reach it in the
+    layout its processor makes, with no padding or batching rule of this module's; a sequence's
+    loss does not depend on what is batched beside it."""
+    import torch
+
+    out: list[tuple[float, int]] = []
+    with torch.no_grad():
+        for inputs, labels in examples:
+            logits = model(**inputs.to(device)).logits[0]
+            targets = torch.tensor(labels[1:], device=logits.device)
+            losses = torch.nn.functional.cross_entropy(
+                logits[:-1, :].float(), targets, ignore_index=-100, reduction="none"
+            )
+            out.append((losses.sum().item(), int((targets != -100).sum().item())))
+    return out
+
+
+def completion_nll(
+    model, examples, batch_size, device, pad
+) -> tuple[list[tuple[float, int]], float]:
+    """Each example's summed completion NLL and its completion token count, teacher-forced in
+    right-padded batches, the logits upcast to float32 for the loss one row at a time; and the
+    NLL total, summed batch by batch on the device.
+
+    One row's float32 copy at a time, not the batch's (at batch 8, 1024 tokens and
+    ``Qwen/Qwen2.5-7B-Instruct``'s 152,064-token vocabulary the batch's float32 logits and
+    log-softmax take 9.3 GiB beside its 14.2 GiB of weights); each row's loss is computed by the
+    same call on the same values, and the rows are summed the same way, so the numbers are the
+    batched call's."""
+    import torch
+
+    out: list[tuple[float, int]] = []
+    total = 0.0
+    with torch.no_grad():
+        for input_ids, attention, labels in _padded(examples, batch_size, pad):
+            logits = model(
+                input_ids=input_ids.to(device), attention_mask=attention.to(device)
+            ).logits
+            targets = labels[:, 1:].to(device)
+            losses = torch.stack(
+                [
+                    torch.nn.functional.cross_entropy(
+                        logits[row, :-1, :].float(),
+                        targets[row],
+                        ignore_index=-100,
+                        reduction="none",
+                    )
+                    for row in range(len(input_ids))
+                ]
+            )
+            counted = (targets != -100).sum(dim=1)
+            row_sums = losses.sum(dim=1)
+            out.extend(zip(row_sums.tolist(), counted.tolist(), strict=True))
+            total += row_sums.sum().item()
+    return out, total
+
+
+def _padded(examples: Sequence[tuple[list[int], list[int]]], batch_size: int, pad: int) -> Any:
+    """The examples in right-padded batches, as ``(input_ids, attention_mask, labels)`` on the
+    CPU: one batching for both held-out scorers."""
+    import torch
+
+    for start in range(0, len(examples), batch_size):
+        batch = examples[start : start + batch_size]
+        width = max(len(ids) for ids, _ in batch)
+        input_ids = torch.full((len(batch), width), pad, dtype=torch.long)
+        attention = torch.zeros((len(batch), width), dtype=torch.long)
+        labels = torch.full((len(batch), width), -100, dtype=torch.long)
+        for i, (ids, lab) in enumerate(batch):
+            input_ids[i, : len(ids)] = torch.tensor(ids)
+            attention[i, : len(ids)] = 1
+            labels[i, : len(lab)] = torch.tensor(lab)
+        yield input_ids, attention, labels
+
+
+def _fused_completion_nll(
+    model: Any, examples: Sequence[tuple[list[int], list[int]]], batch_size: int, device: str,
+    pad: int,
+) -> list[tuple[float, int]] | None:
+    """:func:`completion_nll`'s per-row sums and token counts, with no batch of full-vocabulary
+    logits held: the backbone's hidden states, then Liger's fused linear cross-entropy with
+    ``reduction="none"`` (liger-kernel 0.8.4 ``transformers/functional.py:83-123``, its per-token
+    float32 losses ``ops/fused_linear_cross_entropy.py:125``, ``:398-400``), which projects onto
+    the head in chunks of about the hidden size's width (``:102-106``). The backbone and head are
+    found as TRL 1.14.2's chunked log-probs find them (``dpo_trainer.py:1236-1246``).
+
+    Only for a family on the allowlist of dense families whose logits are the head's plain
+    projection (``recipes.schema.DENSE_UNSCALED_MODEL_TYPES``, read by the family's key, the model
+    type of the text decoder, ``fastpath.families.family``, so a checkpoint means one family
+    however it loads: llama, mistral, qwen2, qwen3 and qwen3_5_text, whose transformers 5.15
+    forwards compute ``logits = self.lm_head(hidden_states[...])`` and change nothing after it,
+    e.g. ``qwen2/modeling_qwen2.py:465``, ``qwen3_5/modeling_qwen3_5.py:1637``), on CUDA, with
+    Liger installed (the ``[cuda]`` extra's, Linux only), with the head's weight on a GPU.
+    ``None`` everywhere else,
+    so the caller scores with :func:`completion_nll`. This path reads the head's weight without
+    calling the head, and a head :func:`_spread` placed in this computer's memory holds its weight
+    on the ``meta`` device until its forward runs (accelerate's ``AlignDevicesHook``,
+    ``hooks.py:298-330``; the reason ``--fsdp-offload`` refuses Liger), so such a head is scored
+    through its forward by :func:`completion_nll`. The choice reads the model's family, the device
+    and where the head sits; the original and the trained model are placed by one rule, and the
+    receipt records each one's placement and scorer (:func:`_heldout`'s ``scorer``) beside the
+    numerics, so a model placed differently at the two ends shows. The logits are the head's own
+    dtype in both scorers, upcast to float32 for the loss, so the per-row NLL is the same
+    quantity."""
+    if not str(device).startswith("cuda"):
+        return None
+    from actuator.adapters.trl.fastpath.families import family
+    from actuator.recipes.schema import DENSE_UNSCALED_MODEL_TYPES
+
+    if family(model.config) not in DENSE_UNSCALED_MODEL_TYPES:
+        return None
+    head = model.get_output_embeddings()
+    if head.weight.device.type != "cuda":
+        return None
+    try:
+        from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
+    except ImportError:
+        return None
+    import torch
+
+    # The head's own GPU: a model spread over several (`_spread`) returns the backbone's hidden
+    # states from its last layer's GPU, and the head may sit on another (the first, tied to the
+    # input; the last, untied). Liger's fused loss launches its Triton kernel on the current
+    # device (liger-kernel 0.8.4 `ops/fused_linear_cross_entropy.py:219`, Triton 3.7.1
+    # `runtime/jit.py:713-714`), so the head's GPU is made current for it, as Liger guards its
+    # other kernels (`ops/utils.py:33-41`, `device_context`).
+    at = head.weight.device
+    out: list[tuple[float, int]] = []
+    with torch.no_grad():
+        for input_ids, attention, labels in _padded(examples, batch_size, pad):
+            hidden = model.base_model(
+                input_ids=input_ids.to(device), attention_mask=attention.to(device)
+            ).last_hidden_state[:, :-1]
+            hidden = hidden.to(at)
+            targets = labels[:, 1:].to(at)
+            with torch.cuda.device(at):
+                losses = liger_fused_linear_cross_entropy(
+                    hidden.reshape(-1, hidden.shape[-1]),
+                    head.weight,
+                    targets.reshape(-1),
+                    head.bias,
+                    ignore_index=-100,
+                    reduction="none",
+                ).view(targets.shape)
+            counted = (targets != -100).sum(dim=1)
+            out.extend(zip(losses.sum(dim=1).tolist(), counted.tolist(), strict=True))
+    return out
+
+
+def greedy(
+    model,
+    tokenizer,
+    rows,
+    *,
+    max_new_tokens: int,
+    batch_size: int,
+    device,
+    sampled: bool = False,
+    processor=None,
+) -> tuple[list[str], int, dict]:
+    """One greedy completion per row's prompt, left-padded batches as TRL's GRPO generation pads
+    them; the completion cut at the first EOS and decoded without special tokens. A prompt of
+    chat turns is rendered with the chat template and its generation prompt, as TRL's GRPO
+    tokenizes one (``grpo_trainer.py:1832-1841``), with the row's ``tools`` and
+    ``chat_template_kwargs`` when it has them. Each is asked for ``max_new_tokens``, or for what its
+    prompt, kept whole, leaves of the model's context (:func:`_context`) where that is less: a batch
+    with such a row is asked one row at a time, so each row's bound is its own, and a prompt that
+    fills the context is answered with nothing. ``sampled``: GRPO's own sampling instead of greedy
+    decoding (:data:`~actuator.adapters.inference.transformers.GRPO_SAMPLING`), the held-out
+    ``reward`` check's ``evaluation.samples``, seeded by the process's ``set_seed``.
+    ``processor``: the rows carry ``images``, and each prompt is asked with its images, encoded
+    by the processor as :func:`_encode_images` encodes the prompt, one row at a time."""
+    import torch
+    from transformers import GenerationConfig
+
+    from actuator.adapters.inference.transformers import GRPO_SAMPLING
+
+    eos_id = tokenizer.eos_token_id
+    pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else eos_id
+    settings = {
+        "do_sample": False,
+        "num_beams": 1,
+        "repetition_penalty": 1.0,
+        "max_new_tokens": max_new_tokens,
+        "eos_token_id": eos_id,
+        "pad_token_id": pad,
+    }
+    if sampled:
+        settings.update(GRPO_SAMPLING)
+    config = GenerationConfig(**settings)
+    context = _context(model)
+    texts, clipped = [], 0
+    with torch.no_grad():
+        for start in range(0, len(rows), 1 if processor is not None else batch_size):
+            if processor is not None:  # one row, its images in the layout its processor makes
+                inputs = _asked(processor, rows[start]).to(device)
+                width = inputs["input_ids"].shape[1]
+            else:
+                prompts = [
+                    _rendered(
+                        tokenizer,
+                        row["prompt"],
+                        add_generation_prompt=True,
+                        tools=_tools(row),
+                        **(row.get("chat_template_kwargs") or {}),
+                    )
+                    if isinstance(row["prompt"], list)
+                    else tokenizer(row["prompt"])["input_ids"]
+                    for row in rows[start : start + batch_size]
+                ]
+                width = max(len(ids) for ids in prompts)
+                input_ids = torch.full((len(prompts), width), pad, dtype=torch.long)
+                attention = torch.zeros((len(prompts), width), dtype=torch.long)
+                for i, ids in enumerate(prompts):
+                    input_ids[i, width - len(ids) :] = torch.tensor(ids)
+                    attention[i, width - len(ids) :] = 1
+                inputs = {"input_ids": input_ids.to(device), "attention_mask": attention.to(device)}
+            room = min(max_new_tokens, context - width)
+            if room < max_new_tokens and len(inputs["input_ids"]) > 1:  # each by its own prompt
+                for row in rows[start : start + batch_size]:
+                    alone, unended, _ = greedy(
+                        model, tokenizer, [row], max_new_tokens=max_new_tokens, batch_size=1,
+                        device=device, sampled=sampled,
+                    )
+                    texts += alone
+                    clipped += unended
+                continue
+            config.max_new_tokens = room
+            generated = (
+                model.generate(**inputs, generation_config=config)[:, width:].tolist()
+                if room > 0
+                else [[]]  # the prompt fills the context: an empty answer
+            )
+            for ids in generated:
+                if eos_id in ids:
+                    ids = ids[: ids.index(eos_id)]
+                else:
+                    clipped += 1
+                texts.append(tokenizer.decode(ids, skip_special_tokens=True))
+    return texts, clipped, settings
+
+
+def _asked(processor: Any, row: Mapping[str, Any]) -> Any:
+    """A row's ``prompt`` with its ``images``, encoded by the processor, for generation and for
+    the prompt :func:`_encode_images` measures: chat turns with the images put in as TRL's vision
+    path puts them (``prepare_multimodal_messages``) and the generation prompt, through the
+    processor's chat template with the row's ``tools`` and ``chat_template_kwargs``; text with
+    the images where TRL puts them in text, with the prompt, and none with the empty prompt of a
+    text row, whose images go with its whole text (``sft_trainer.py:670-678``, ``:718-724``)."""
+    images, prompt = list(row.get("images") or []), row["prompt"]
+    if isinstance(prompt, list):
+        from trl.data_utils import prepare_multimodal_messages
+
+        return processor.apply_chat_template(
+            prepare_multimodal_messages(prompt, images=images),
+            add_generation_prompt=True,
+            tokenize=True,
+            return_dict=True,
+            return_tensors="pt",
+            tools=_tools(row),
+            **(row.get("chat_template_kwargs") or {}),
+        )
+    return processor(text=prompt, images=(images or None) if prompt else None, return_tensors="pt")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

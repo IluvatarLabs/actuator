@@ -1,0 +1,66 @@
+# Align under a capability anchor, as a recipe.
+#
+#   actuator run recipes/examples/anchored-dpo.yaml
+#
+# DPO with a preservation loop: hidden-state drift on the gsm8k-mini probes is the
+# reading the loop steers on, measured at every step, and a bounded feedback loop
+# (`law: pi`) raises `anchor.lambda` when drift climbs above its target, which the run
+# sets, before the loop steers, from the drift it measures over the first steps.
+#
+# The controller ships at `guard`, not `active`, and that is not caution — it is
+# the sensor-qualification rule. `probe.drift/mse` has not passed the correlation
+# gate on this model, and an unqualified sensor may not authorize steering. Declaring
+# a qualification to make the demo actuate would pass an unverified sensor off as
+# qualified. The honest way up the ladder: a qualification-sampling run on this model
+# pairs the drift reading with the gsm8k-mini score at a declared cadence and writes
+# `qualification-samples.json`, which the gate re-runs on first differences,
+# bound to this plant — samples from any other model are refused.
+#
+# If `gsm8k-mini` scores zero on the original model, the receipt reports that property
+# as UNMEASURABLE — a reference of zero cannot show a regression, and saying
+# "preserved" about it would be a claim the measurement does not support. The ship-gate
+# is on `format-invariants`: a reference with room to fall below the tolerance can show
+# a significant regression, so the gate can certify against it. One receipt can carry
+# both outcomes: the tool reports what each probe can and cannot establish.
+run:
+  id: anchored-dpo
+  seed: 0
+
+model: trl-internal-testing/tiny-Qwen2ForCausalLM-2.5@4b10ebee6e13a2669155516652960f50984399fd
+
+transform:
+  kind: dpo
+  dataset: examples/data/tiny-dpo.jsonl
+  backend: trl
+
+budget:
+  steps: 12
+
+preserve:
+  - probe: gsm8k-mini
+    setpoint: within 3% of reference
+    sensor: probe.drift/mse        # the reading the loop steers on
+  - probe: format-invariants
+    setpoint: no-regression        # feeds the ship-gate
+
+controllers:
+  anchor:
+    law: pi                        # off | shadow | guard | active below
+    mode: guard
+    bounds: [0.0, 2.0]             # bounds, never operating points
+    # DECLARED override, and the receipt prints them as "operator-supplied". A loop
+    # declared without gains, with bounds starting at 0, first measures how its knob
+    # moves the reading (extra short training passes, the knob stepped within its
+    # bounds), computes its gains from that, and uses them only if that measurement
+    # passes its checks. This fixture declares
+    # explicit gains, as `examples/anchored_dpo.py` does, so its short CPU
+    # demonstration skips the extra identification passes. They are a
+    # starting point for THIS fixture, not tuning to carry to another plant.
+    gains:
+      k_p: 40.0
+      k_i: 2.0
+
+guardrails: [nan_halt]
+
+compute: local
+report: examples/out/anchored-dpo/

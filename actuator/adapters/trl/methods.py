@@ -1,0 +1,1735 @@
+"""KTO, ORPO, GRPO, reward models and on-policy distillation for the appliance, and LoRA:
+TRL's own trainers, built from a recipe.
+
+Nothing here is a training algorithm. Each builder hands TRL's trainer the model,
+tokenizer, dataset, development rows, output directory and step budget that
+:func:`actuator.adapters.trl.appliance.build_trainer` already prepared (the model loaded as
+:func:`model_class` says), with the
+recipe's resolved training settings (``ApplianceRecipe.trainer_settings``: ``training:``,
+else the appliance's fixture values) and, when ``lora:`` is declared, PEFT's
+``LoraConfig`` through TRL's own ``peft_config`` (:func:`peft_config_for`; ``lora:`` and every
+``lora_args`` key, :func:`lora_kwargs`). A coefficient
+the recipe does not declare is TRL's own default (``beta`` 0.1 on KTO and ORPO, 0.0 on
+GRPO).
+
+**A reward model** (``transform.kind: reward``) is TRL's ``RewardTrainer`` on preference
+pairs: a sequence classifier with one output, the reward (:func:`model_class`). Trained, it is
+merged and exported like any run, and ``rm:<its directory>`` rewards GRPO with it
+(:func:`model_reward`). **On-policy distillation** (``distill`` with
+``training.distill_on_policy``) is TRL's ``DistillationTrainer``: the student writes the
+answers, with vLLM when ``training.use_vllm`` is on, and learns the teacher's next-token
+distribution on them; the off-policy tier is ``appliance._distill``.
+
+**ORPO's pairs are bounded to ``max_length``** before its trainer is built
+(:func:`pairs_within`, the stand-in for fixes TRL 1.14.2 lacks), and the receipt counts the
+pairs cut and left out.
+
+**KTO gets its reference model explicitly**, as ``_dpo`` does, unless LoRA trains it
+(``lora:``, on any engine): KTOTrainer's automatic reference (``kto_trainer.py:922-938``)
+reloads the policy's ``config._name_or_path``, which would load the Hub's ``main`` rather than
+the revision the recipe pins. Under LoRA TRL loads nothing: on the trl and actuator engines it
+applies the adapter itself and scores the reference with the adapter disabled (``:1348-1352``);
+on the unsloth engine the model arrives with its adapter (no ``peft_config``,
+:func:`peft_config_for`), and TRL references a frozen copy of that freshly initialised adapter
+(``:705-733``), as DPO's does (``dpo_trainer.py:654-680``).
+
+**A LoRA run trained under FSDP2 or on a 4-bit base is merged after its training stage**, in a
+process of its own that the launching process starts (:func:`merged_export`): the stage writes
+the adapter and what the merge reads off the trained model (:func:`trained_config`) and exits,
+and the base is loaded on the run's GPUs first and the remainder in this computer's memory
+(:func:`merge_onto_base`). So the final export of a LoRA run under FSDP2 does not gather the
+whole model into host memory (``appliance.gather_adapter``), and a 4-bit run's merge does not
+reload it whole there; four loads still hold the whole model in host memory: FSDP2's own load
+of an unquantized base, a zeroed copy on every process but the first (TRL's ``fsdp2.yaml``,
+``fsdp_cpu_ram_efficient_loading``; transformers 5.15.1 ``modeling_utils.py:4744-4751``), each
+checkpoint a LoRA run under FSDP2 saves
+(``training.select_best``, ``training.save_steps``: transformers' ``Trainer.save_model`` gathers
+the whole model to the writer's CPU, 5.15.1 ``trainer.py:3093``, ``:3815-3818``),
+``--fsdp-offload``, whose ``CPUOffloadPolicy`` keeps every rank's shard in host
+memory while it trains (torch 2.13 ``fsdp/_fully_shard/_fsdp_api.py:183-189``), and a merge base
+with a cloned chat template whose placement spills past the GPUs (``measure._spread`` resizes it
+whole in host memory before placing it). A one-process
+16-bit run merges its live model on its GPU (:func:`merge_lora`).
+
+**GRPO is rewarded by ``transform.reward``** (:mod:`actuator.probes.reward`): probe
+packs' deterministic rubrics, TRL's reward functions and the user's own, weighted through
+TRL's ``reward_weights``. **It generates with vLLM** when
+``training.use_vllm`` is on, in TRL's colocate mode (vLLM inside the training process, on
+its GPUs), server mode (``trl vllm-serve`` on a GPU of its own, which the launcher
+starts), or ``async``: the same server, with the next batch generated in the background while
+the current one trains (``async_grpo.PrefetchGRPOTrainer``, a drop-in for TRL's trainer, which
+relies on TRL's own correction for the weights being a step behind); :func:`vllm_unavailable`
+says why a machine cannot. Each prompt gets TRL's
+default ``num_generations`` answers unless ``trainer_args`` sets it, whatever the batch;
+:func:`group_size_problem` says, before anything is spent, when a step's answers would not
+fill whole groups. The tools it may call and the environment it acts in come from the user's
+own files (``transform.tools``, ``transform.environment``), or the environment is a container
+task set, whose tasks are its dataset and whose tests are its reward
+(``transform.environment: harbor:...``; :mod:`actuator.adapters.trl.environments`). With
+``training.select_best`` it scores the development rows (or tasks) each epoch and keeps the
+checkpoint with the highest mean reward (:func:`best_metric`).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import difflib
+import functools
+import inspect
+import itertools
+import json
+import logging
+import os
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from actuator.errors import ActuatorDefect
+from actuator.recipes.schema import ApplianceRecipe, hub_source
+
+logger = logging.getLogger(__name__)
+
+__all__ = [
+    "HF_WEIGHTS",
+    "LOADER_FILES",
+    "best_metric",
+    "build_method_trainer",
+    "drop_page_cache",
+    "embedding_layers_problem",
+    "group_size_problem",
+    "lora_args_problem",
+    "lora_kwargs",
+    "merge_lora",
+    "merge_onto_base",
+    "merged_export",
+    "model_class",
+    "model_reward",
+    "name_as_recipe",
+    "names_embeddings",
+    "pairs_within",
+    "peft_config_for",
+    "pinned_snapshot",
+    "refuse_new_tokens",
+    "source_binding",
+    "template_tokens_problem",
+    "trained_config",
+    "trl_reward",
+    "vllm_unavailable",
+    "vllm_weights_unavailable",
+]
+
+LOADER_FILES = (
+    "*.json",
+    "*.py",
+    "tokenizer.model",
+    "*.tiktoken",
+    "tiktoken.model",
+    "*.txt",
+    "*.jsonl",
+    "*.jinja",
+)
+"""The config and tokenizer files a model loader reads beside the weights: mlx-lm's own
+``DEFAULT_ALLOW_PATTERNS`` (mlx-lm 0.32.2 ``mlx_lm/utils.py:250-260``) less its weight files,
+which each loader names for itself (:func:`pinned_snapshot`)."""
+
+HF_WEIGHTS = ("model*.safetensors", "pytorch_model*.bin")
+"""A transformers checkpoint's weights, as transformers names them and their shards
+(``SAFE_WEIGHTS_NAME``, ``WEIGHTS_NAME``, transformers 5.15 ``utils/__init__.py:279-282``):
+safetensors first, then ``.bin``, the two forms vLLM's loader takes, in its order (vLLM 0.30.0
+``model_executor/model_loader/default_loader.py:167``). For vLLM and TRL's reloads by name; a
+repository's other copies of the weights (``consolidated.safetensors``, a Llama repository's
+``original/*.pth``) stay on the Hub."""
+
+
+def pinned_snapshot(
+    model: str, weights: Sequence[str], *, on_bytes: Callable[[int, int], None] | None = None
+) -> Path:
+    """The model's files at its pinned revision as a local directory, for the loaders that take
+    no revision or drop it: mlx-lm (``lora.py:347-351``), Unsloth's vLLM route
+    and TRL's reloads by name (:func:`_name_by_snapshot`), and the run's
+    download step (``flows.download``). A local path is returned as it is. A Hub id's snapshot is
+    the Hub cache's, with the :data:`LOADER_FILES` and the caller's ``weights`` that are missing
+    fetched (``huggingface_hub.snapshot_download``, 1.27.0 and the lock's 1.32.0
+    ``_snapshot_download.py``); ``weights`` are tried in order and the first the snapshot holds is
+    used, as vLLM tries its own (``model_loader/weight_utils.py:533-550``). Offline, only the
+    cache is read (``local_files_only``): ``snapshot_download`` does not follow offline mode
+    itself for a commit-hash revision, which skips the cache-only branch (1.32.0 ``:269-273``,
+    ``:310``) and lists the repository's files when no listing is cached (``:393-405``).
+
+    The folder ``snapshot_download`` returns is not the Hub's listing when the Hub could not be
+    asked (an unpinned revision falls back to the cached folder as it is, ``:283-300``,
+    ``:310-340``, ``:566-571``), so when it holds none of ``weights`` the Hub's own answer
+    decides: ``HfApi().model_info`` at that revision, whose ``siblings`` are the files the
+    revision holds (``hf_api.py:3250-3322``, parsed at ``:1068-1090``; by name,
+    ``RepoSibling.rfilename``, ``:749-758``, their metadata left out by default, ``:3278-3280``),
+    matched by the library's own pattern rule (``utils/_paths.py:67-170``, the one
+    ``snapshot_download`` filters with). A failure of that call is the fetch's, left to the
+    download step's one rule (``flows.download``): ``errors.plain_error`` names its offline
+    (``OfflineModeIsEnabled``, ``utils/_http.py:283-285``), network (httpx's ``TransportError``)
+    and access errors (``RepositoryNotFoundError`` and ``GatedRepoError``, ``:858``,
+    ``:903-923``). Then: the Hub lists the weights and the copy here lacks them, so the download
+    did not complete; or the Hub lists ``.bin`` weights only and the caller reads safetensors
+    only (the mlx engine); or the revision holds no weights a loader reads (a repository of GGUF
+    files, for one). Each is one plain refusal.
+
+    ``on_bytes(done, total)``: called with the bytes written so far and the bytes to write, as
+    ``snapshot_download`` reports them (:func:`_byte_bars`), for a caller that shows them
+    (``flows.download``); ``None``, the library's own bars alone."""
+    from huggingface_hub import HfApi, is_offline_mode, snapshot_download
+    from huggingface_hub.utils import filter_repo_objects
+
+    from actuator.recipes.flows import FlowError
+
+    source, revision = hub_source(model)
+    local = Path(source).expanduser()
+    if local.exists():
+        return local
+    bars = None if on_bytes is None else _byte_bars(on_bytes)
+    if not weights:
+        return Path(
+            snapshot_download(
+                source,
+                revision=revision,
+                allow_patterns=list(LOADER_FILES),
+                local_files_only=is_offline_mode(),
+                tqdm_class=bars,
+            )
+        )
+    for pattern in weights:
+        folder = Path(
+            snapshot_download(
+                source,
+                revision=revision,
+                allow_patterns=[*LOADER_FILES, pattern],
+                local_files_only=is_offline_mode(),
+                tqdm_class=bars,
+            )
+        )
+        if any(folder.glob(pattern)):
+            return folder
+    info = HfApi().model_info(source, revision=revision)  # its failure is the fetch's: not caught
+    listed = [sibling.rfilename for sibling in info.siblings or ()]
+
+    def holds(patterns: Sequence[str]) -> bool:
+        matched = filter_repo_objects(items=listed, allow_patterns=list(patterns))
+        return next(matched, None) is not None
+
+    files = " or ".join(weights)
+    if holds(weights):
+        raise FlowError(
+            f"The download of {model} did not complete: the Hub lists its weights ({files} "
+            f"files), and this computer's copy does not hold them. Check the network and the free "
+            f"disk, then run again. Nothing was run."
+        )
+    if holds(("pytorch_model*.bin",)) and "pytorch_model*.bin" not in weights:
+        raise FlowError(
+            f"{model} keeps its weights as .bin files (pytorch_model*.bin), and the Mac engine "
+            f"(training.engine: mlx) reads safetensors weights only. Train it on the TRL engine, "
+            f"which reads them: training.engine: trl in the recipe, or actuator train --engine "
+            f"trl. Nothing was run."
+        )
+    raise FlowError(
+        f"{model} holds no transformers weights ({files} files) at that revision, so there is "
+        f"no model to load: a repository of GGUF files, for one, is for llama.cpp and Ollama. "
+        f"Name the original model's repository instead (a GGUF repository's page usually names "
+        f"the model it was converted from). Nothing was run."
+    )
+
+
+def _byte_bars(on_bytes: Callable[[int, int], None]) -> Any:
+    """The progress bar class :func:`pinned_snapshot` hands ``snapshot_download``, which calls
+    ``on_bytes(done, total)`` as the bytes arrive. huggingface_hub 1.32.0 makes two byte bars of
+    it per snapshot (``_snapshot_download.py:437-463``), and each file's download adds its size
+    to them and advances the one named ``huggingface_hub.snapshot_download`` by the bytes written,
+    over HTTP and Xet alike (``:465-505``): ``done`` and ``total`` are those, summed over this
+    call's snapshots. The library's own class, subclassed, so it draws exactly what it drew
+    (``utils/tqdm.py:233-244``, ``:337-343``: a bar on a terminal, none in a log); the bar
+    ``hf_thread_map`` makes for the file count has no name and is not counted. tqdm keeps no
+    count on a bar it does not draw (``tqdm/std.py:990-999``, and ``update``'s early return), so
+    this one counts there itself."""
+    from huggingface_hub.utils import tqdm as hub_tqdm
+
+    written: list[Any] = []  # the bytes-written bar of each snapshot
+
+    class Bars(hub_tqdm):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self.written = kwargs.get("name") == "huggingface_hub.snapshot_download"
+            super().__init__(*args, **kwargs)
+            if self.written:
+                written.append(self)
+
+        def update(self, n: float | None = 1) -> bool | None:
+            shown = super().update(n)
+            if self.disable:
+                self.n += n or 0
+            if self.written:
+                on_bytes(
+                    sum(int(bar.n) for bar in written), sum(int(bar.total or 0) for bar in written)
+                )
+            return shown
+
+    return Bars
+
+
+def source_binding(spec: str, weights: Sequence[str]) -> dict[str, str]:
+    """Bind one declared model/tokenizer/template/teacher source to preparation's bytes.
+
+    Hub locations reuse :func:`pinned_snapshot` and carry its resolved commit as both the
+    identity and the effective load revision. Existing local locations keep the operator's
+    path as the load location and use the export boundary's existing byte identity. This is
+    deliberately a small record, not another artifact format: the caller carries it across the
+    training-stage process boundary so no rank re-downloads or re-hashes the original.
+
+    ``weights`` is empty for a tokenizer or chat-template source, where only
+    :data:`LOADER_FILES` are needed. A local file uses the evidence layer's existing file
+    digest; a directory uses :func:`actuator.actuators.export.inspect_artifact`, whose digest
+    already binds relative names and bytes.
+    """
+    source, revision = hub_source(spec)
+    local = Path(source).expanduser()
+    if local.exists():
+        from actuator.actuators.export import inspect_artifact
+        from actuator.audit.evidence import digest_file
+
+        resolved = local.resolve()
+        identity = digest_file(resolved) if resolved.is_file() else inspect_artifact(resolved).digest
+        return {
+            "declared": spec,
+            "effective": spec,
+            "identity": identity,
+            "kind": "local",
+            "path": str(resolved),
+        }
+
+    snapshot = pinned_snapshot(spec, weights)
+    commit = snapshot.name
+    # Keep an already content-pinned Hub spelling intact. A branch, tag or unpinned id becomes
+    # the exact commit preparation resolved, so every later loader in this run asks for the
+    # same bytes even if the mutable ref moves between the reference and training stages.
+    effective = spec if revision == commit and len(commit) == 40 else f"{source}@{commit}"
+    return {
+        "declared": spec,
+        "effective": effective,
+        "identity": f"hub:{source}@{commit}",
+        "kind": "hub",
+        "revision": commit,
+    }
+
+
+_LORA_OWNED = {
+    "r": "lora.r",
+    "lora_alpha": "lora.alpha",
+    "lora_dropout": "lora.dropout",
+    "target_modules": "lora.targets",
+    "task_type": "transform.kind (the method decides what the adapter's model predicts)",
+}
+"""PEFT ``LoraConfig`` fields a recipe already sets, each with the key that sets it: ``lora:``'s
+four, and the task type, which :func:`peft_config_for` takes from the method."""
+
+
+def lora_kwargs(recipe: ApplianceRecipe) -> dict[str, Any]:
+    """PEFT ``LoraConfig``'s keyword arguments for the recipe's adapter: ``lora:``'s rank, alpha,
+    dropout and targets, then every ``lora_args`` key as written (DoRA, rsLoRA, an
+    initialisation, ``modules_to_save``, rank patterns: any field of the installed PEFT's
+    ``LoraConfig``, :func:`lora_args_problem`). Empty without ``lora:``. Used for PEFT's
+    ``LoraConfig`` on the TRL engine (:func:`peft_config_for`) and for Unsloth's
+    ``get_peft_model`` on the unsloth engine (``unsloth.load``), so both engines train the
+    adapter the recipe declares."""
+    lora = recipe.lora
+    if lora is None:
+        return {}
+    return {
+        "r": lora.r,
+        "lora_alpha": lora.alpha,
+        "lora_dropout": lora.dropout,
+        "target_modules": lora.targets if isinstance(lora.targets, str) else list(lora.targets),
+        **recipe.lora_args,
+    }
+
+
+def lora_args_problem(recipe: ApplianceRecipe) -> str | None:
+    """Why ``lora_args`` cannot reach PEFT's ``LoraConfig`` as written, or ``None``. Asked before
+    anything is spent (``appliance._refuse_unavailable_levers``).
+
+    ``lora_args`` without ``lora:`` (no adapter to configure); a key the recipe already sets
+    (:data:`_LORA_OWNED`), naming the key that sets it; a name the installed PEFT's
+    ``LoraConfig`` does not have (``dataclasses.fields``, PEFT 0.21.2 ``tuners/lora/config.py``),
+    with the closest names it does (``difflib.get_close_matches``, as ``trainer_args`` is
+    checked, ``recipes.compile.trainer_args_problem``); then PEFT's own checks of the values
+    and their combinations, by building the config (its ``__post_init__``), which loads no
+    model. Each part reads as ``trainer_args_problem``'s do; the caller ends the sentence."""
+    if not recipe.lora_args:
+        return None
+    if recipe.lora is None:
+        return (
+            "lora_args configures a LoRA adapter, and this recipe trains none (it has no "
+            "lora:). Add lora: {} to train one, or remove lora_args"
+        )
+    from peft import LoraConfig
+
+    known = {field.name for field in dataclasses.fields(LoraConfig)}
+    problems = []
+    for key in recipe.lora_args:
+        if key in _LORA_OWNED:
+            problems.append(
+                f"lora_args.{key}: set by {_LORA_OWNED[key]}; set it there (each setting has "
+                f"one home in a recipe)"
+            )
+        elif key not in known:
+            close = difflib.get_close_matches(key, sorted(known), n=3)
+            hint = f"; did you mean {' or '.join(close)}?" if close else ""
+            problems.append(f"lora_args.{key}: PEFT's LoraConfig has no setting of that name{hint}")
+    if problems:
+        return "; ".join(problems)
+    try:
+        _lora_config(recipe)
+    except (TypeError, ValueError) as exc:
+        return f"lora_args: PEFT refuses these settings: {exc}"
+    return None
+
+
+PARAMETRIZED = r".*\.parametrizations\..*"
+"""PEFT ``exclude_modules`` (a pattern PEFT matches whole against each module's name, 0.21.2
+``tuners/tuners_utils.py:2350-2353``) for the modules torch adds to a parametrized weight:
+``<module>.parametrizations.<weight>`` and its steps. A model whose expert weights are held in 4
+bits (``appliance._experts_in_4bit``) has them, and PEFT matches a target by its name's last part
+(``:2376``), so ``down_proj`` would take ``experts.parametrizations.down_proj`` for a layer to
+adapt and refuse it as unsupported (``tuners/lora/model.py:556-560``). Axolotl leaves the same
+names out of PEFT's matching for the same pass; this is PEFT's own setting for it."""
+
+
+_OWN_SETUP = ("modules_to_save", "trainable_token_indices", "target_parameters")
+"""The ``lora_args`` keys by which a recipe decides itself what trains beside a cloned template
+(:func:`names_embeddings`)."""
+
+
+_EVERY_WEIGHT = "train every weight (--full-finetuning, or a recipe without lora:)"
+"""Full fine-tuning, as the sentences that offer it name it."""
+
+
+def names_embeddings(model: Any, recipe: ApplianceRecipe) -> bool:
+    """Whether the recipe's own adapter decides what trains beside a cloned chat template, so a
+    template that brings new tokens is not refused (:func:`template_tokens_problem`) and the
+    user's PEFT setup runs exactly as written:
+    1. its ``lora_args`` has any of the keys ``modules_to_save``, ``trainable_token_indices`` or
+       ``target_parameters`` (:data:`_OWN_SETUP`), with any value: the layers that train are the
+       ones the user names, Axolotl's convention where tokens are added (``modules_to_save:
+       [embed_tokens, lm_head]``); which modules PEFT then wraps is PEFT's own matching, not
+       restated here;
+    2. otherwise, ``lora.targets`` names ``model``'s input or output embedding layer (found by
+       identity, on the names PEFT matches: ``model`` unwrapped), by PEFT 0.21.2's own
+       ``check_target_module_exists`` (``tuners/tuners_utils.py:2337``), where an excluded module
+       is not a match (``:2350-2364``); ``all-linear`` never takes either layer (an embedding is
+       no linear layer, and the output layer is left out, ``:2464-2469``). LoRA on that layer
+       trains every row."""
+    if any(key in recipe.lora_args for key in _OWN_SETUP):
+        return True
+    from peft.tuners.tuners_utils import check_target_module_exists
+
+    config = _lora_config(recipe)
+    layers = (model.get_input_embeddings(), model.get_output_embeddings())
+    names = [name for name, module in model.named_modules() if any(module is x for x in layers)]
+    return any(check_target_module_exists(config, name) for name in names)
+
+
+def _template_tokens(recipe: ApplianceRecipe) -> tuple[list[str], int]:
+    """What cloning ``training.chat_template`` does to the vocabulary, read from the two tokenizers
+    alone, before the model loads: the tokens it brings that the run's tokenizer lacks, by TRL's
+    own test (``clone_chat_template``, ``chat_template_utils.py:98-100``), and the rows it gives
+    the embeddings, rounded up to the multiple in TRL's own signature (``:110-116``). The filler
+    tokens that name the rounding's rows (``:118-128``) are not among the first: they are never in
+    the data, so nothing needs to train them. No token and no rows without the setting."""
+    from transformers import AutoTokenizer
+    from trl import clone_chat_template
+
+    from actuator.adapters.trl.appliance import _tokenizer, template_source
+
+    source = template_source(recipe)
+    if source is None:
+        return [], 0
+    vocabulary = _tokenizer(recipe, images=False).vocab
+    new = [
+        token.content
+        for token in AutoTokenizer.from_pretrained(source).added_tokens_decoder.values()
+        if token.content not in vocabulary
+    ]
+    rows = len(vocabulary) + len(new)
+    multiple = inspect.signature(clone_chat_template).parameters["resize_to_multiple_of"].default
+    return new, rows if multiple is None else -(-rows // multiple) * multiple
+
+
+def _layer_names(model: Any) -> list[str]:
+    """The names of ``model``'s input and output embedding layers, in that order, as
+    ``modules_to_save`` takes them (a module name's last part), found by identity; a reward model
+    has no output layer."""
+    names = {id(module): name for name, module in model.named_modules()}
+    layers = (model.get_input_embeddings(), model.get_output_embeddings())
+    return [names[id(layer)].rpartition(".")[2] for layer in layers if layer is not None]
+
+
+def template_tokens_problem(recipe: ApplianceRecipe, model: Any = None) -> str | None:
+    """Why this LoRA run cannot learn the tokens its chat template brings, or ``None``: without
+    LoRA or ``training.chat_template``, where the template brings no new token
+    (:func:`_template_tokens`), and where the recipe's own adapter decides what trains
+    (:func:`names_embeddings`). An adapter's layers do not reach the new tokens' rows, which stay
+    as the clone's mean resize drew them, the template's end token among them, so the model could
+    not learn to stop. Axolotl's rule for tokens added beside an adapter: the user names the
+    embedding layers to train (``modules_to_save``), or the run is refused.
+
+    Asked twice: before anything is spent, where every answer comes but one, and as the model
+    loads (``model``), since whether an explicit ``lora.targets`` list names an embedding layer
+    is the model's own module names' to say. The caller ends the sentence."""
+    if recipe.lora is None or recipe.trainer_settings.chat_template is None:
+        return None
+    if any(key in recipe.lora_args for key in _OWN_SETUP):
+        return None
+    if model is None and recipe.lora.targets != "all-linear":
+        return None  # the loaded model's to say
+    if model is not None and names_embeddings(model, recipe):
+        return None
+    new, _ = _template_tokens(recipe)
+    if not new:
+        return None
+    if model is not None:
+        layers = f"lora_args.modules_to_save: [{', '.join(_layer_names(model))}]"
+    elif recipe.transform.kind == "reward":  # its head is the score, which trains already
+        layers = (
+            "the input embedding layer in lora_args.modules_to_save ([embed_tokens] on most models)"
+        )
+    else:
+        layers = (
+            "the input and output embedding layers in lora_args.modules_to_save ([embed_tokens, "
+            "lm_head] on most models)"
+        )
+    settings = recipe.trainer_settings
+    whole = recipe.quantization is None and settings.engine != "unsloth"  # each trains LoRA alone
+    every = f" {_EVERY_WEIGHT}," if whole else ""
+    return (
+        f"training.chat_template: the template of {settings.chat_template} brings "
+        f"{len(new)} token{'' if len(new) == 1 else 's'} that {recipe.model} does not have "
+        f"({new[0]!r}{', for one' if len(new) > 1 else ''}), and a LoRA adapter does not train "
+        f"them. Train the model's embeddings whole beside the adapter, with {layers},{every} or "
+        f"use the chat (instruct) version of the model."
+    )
+
+
+def refuse_new_tokens(recipe: ApplianceRecipe, model: Any) -> None:
+    """:func:`template_tokens_problem` as ``model`` loads, before the template is cloned onto it
+    (``appliance._load_model``, ``unsloth.load``): the one refusal that needs its module names."""
+    problem = template_tokens_problem(recipe, model)
+    if problem:
+        from actuator.recipes.flows import FlowError
+
+        raise FlowError(f"{problem} Nothing was trained.")
+
+
+def _liger_loss(model: Any, args: Any) -> bool:
+    """Whether Liger's loss takes ``model``'s forward over as it trains: Liger's own switch for the
+    model's type, ``fused_linear_cross_entropy``, as its patch for that type defaults it. The patch
+    itself comes in ``Trainer.train`` (transformers 5.15.1 ``trainer.py:1391-1392``), after the
+    trainer is built. On for every type that has the switch (liger-kernel 0.8.4
+    ``monkey_patch.py:261`` Llama, ``:1755`` Qwen2) but Granite's (``:186``, ``:233-234``), whose
+    forward stays its own."""
+    if not args.use_liger_kernel:
+        return False
+    from liger_kernel.transformers.monkey_patch import MODEL_TYPE_TO_APPLY_LIGER_FN
+
+    patch = inspect.signature(MODEL_TYPE_TO_APPLY_LIGER_FN[model.config.model_type])
+    return patch.parameters["fused_linear_cross_entropy"].default
+
+
+def embedding_layers_problem(recipe: ApplianceRecipe, trainer: Any) -> str | None:
+    """Why the adapter on ``trainer``'s model would not train its embedding layers as it was set,
+    or not export what it trained, or ``None``. Read from the model PEFT built, never by a name:
+    the parts PEFT put on each layer, outermost first (``BaseTunerLayer`` is LoRA,
+    ``ModulesToSaveWrapper`` a layer trained whole, ``TrainableTokensWrapper`` token rows), and
+    the layer under them. A reward model has no output layer. What PEFT or TRL refuses as it
+    builds the trainer never reaches here (``appliance.build_trainer``, ``errors.plain_error``).
+    The caller ends the sentence.
+
+    1. One weight under both layers, neither trained whole: a merge writes each layer's parts into
+       it, so the export is the model that trained only where both layers add the same. Rows PEFT
+       ties do (one token adapter under both). LoRA does not (``ensure_weight_tying`` ties no
+       LoRA), nor do rows of one layer, or different rows of each.
+    2. One weight under both layers, where the run cannot hold two. FSDP2: accelerate ties the
+       model again as it prepares it, which PEFT's wrapper refuses (1.15.0
+       ``utils/fsdp_utils.py:846-848``), and torch refuses one parameter in two of its groups.
+       vLLM: its copy of the model keeps one, so a layer trained apart from it is raised on,
+       skipped, or answered with as both (0.30.0 ``model_executor/models/utils.py:453-473``); layers
+       ``ensure_weight_tying`` trains as one are sent as one and run. The unsloth engine builds
+       vLLM itself, and its weight sync was not read.
+    3. LoRA on the output layer under SFT with Liger's loss (:func:`_liger_loss`), which takes the
+       layer's weight and never calls it (0.8.2 ``transformers/model/qwen2.py:96-110``), so the
+       adapter there would never train, as TRL says of its own route (``dpo_trainer.py:829-842``).
+       TRL refuses the same of its own losses, and has no refusal for Liger's.
+    4. Token rows PEFT's layer cannot run as the run needs: over another part of the adapter
+       (``tuners/trainable_tokens/layer.py:250-274``, at the first step); on an output layer with
+       a bias, which its forward leaves out; or under a loss that takes that layer's bias, which
+       it does not give (``utils/other.py:870-884``): SFT's ``chunked_nll``
+       (``sft_trainer.py:319-320``), the route DPO and GRPO take with ``use_liger_kernel``
+       (``dpo_trainer.py:1256-1257``, ``grpo_trainer.py:1459-1460``) and GRPO's
+       ``cast_lm_head_to_fp32`` (``:1019-1025``), but not on the unsloth engine, whose own losses
+       were not read."""
+    from peft.tuners.tuners_utils import BaseTunerLayer
+    from peft.utils import AuxiliaryTrainingWrapper, ModulesToSaveWrapper, TrainableTokensWrapper
+    from transformers.integrations import is_fsdp_enabled
+
+    from actuator.errors import OUTPUT_LAYER
+
+    model = trainer.model.get_base_model()
+    both = (model.get_input_embeddings(), model.get_output_embeddings())
+    layers = [layer for layer in both if layer is not None]
+    parts: list[list[Any]] = []
+    under = []
+    for layer in layers:
+        found = []
+        while isinstance(layer, (BaseTunerLayer, AuxiliaryTrainingWrapper)):
+            found.append(layer)
+            wrapper = isinstance(layer, AuxiliaryTrainingWrapper)
+            layer = layer.original_module if wrapper else layer.base_layer
+        parts.append(found)
+        under.append(layer)
+    if not any(parts):  # a run whose adapter touches neither layer
+        return None
+
+    def has(found: Iterable[Any], kind: type) -> bool:
+        return any(isinstance(part, kind) for part in found)
+
+    def adds(found: list[Any]) -> set[int]:
+        """What a merge writes for a layer's parts; rows PEFT ties are one token adapter."""
+        rows = [getattr(part, "token_adapter", part) for part in found]
+        return {id(getattr(row, "tied_adapter", None) or row) for row in rows}
+
+    names, settings, args = _layer_names(model), recipe.trainer_settings, trainer.args
+    out, own = list(itertools.chain(*parts[1:])), settings.engine != "unsloth"
+    whole = f"lora_args.modules_to_save: [{', '.join(names)}]"
+    shared = " and ".join(names) + " share one weight in this model, and"
+    if under[0] is not under[-1] and under[0].weight is under[-1].weight:
+        fsdp, vllm = is_fsdp_enabled(), own and settings.use_vllm
+        kept = has(itertools.chain(*parts), ModulesToSaveWrapper)
+        if not kept and adds(parts[0]) != adds(parts[1]):
+            return (
+                f"lora: {shared} the adapter does not train both alike, so merging it would change "
+                f"both, and the export would not be the model that trained. Leave both out of "
+                f"lora.targets and lora_args, or "
+                f"{_EVERY_WEIGHT if fsdp or vllm else f'train both whole with {whole}'}."
+            )
+        apart = vllm and layers[0].weight is not layers[1].weight
+        cannot = [
+            ("a run that splits the model across its GPUs (FSDP2)", "train on one GPU", fsdp),
+            ("vLLM's copy of the model", "switch training.use_vllm off (--no-use-vllm)", apart),
+        ]
+        here = [(who, way) for who, way, holds in cannot if holds]
+        if here:
+            who, way = (" and ".join(column) for column in zip(*here, strict=True))
+            return (
+                f"lora_args: {shared} {who} cannot hold two weights, so they cannot train apart here. "
+                f"Use a model whose two layers do not share one, {_EVERY_WEIGHT}, or {way}."
+            )
+    if recipe.transform.kind == "sft" and has(out, BaseTunerLayer) and _liger_loss(model, args):
+        return OUTPUT_LAYER.format(
+            beside="SFT's `use_liger_kernel`, whose loss never calls it",
+            way="switch that off (`--no-use-liger-kernel`, or `training.use_liger_kernel: false` "
+            "in the recipe) and choose `loss_type: nll` (`--trainer-args`, or `trainer_args`)",
+        )
+    chunked = getattr(args, "loss_type", None) == "chunked_nll"
+    own_route = getattr(trainer, "use_liger_kernel", False)
+    cast = getattr(args, "cast_lm_head_to_fp32", False)
+    takes_bias = own and (chunked or own_route or cast)
+    has_bias = getattr(under[-1], "bias", None) is not None
+    if any(has(found[:-1], TrainableTokensWrapper) for found in parts):
+        why = "runs over no layer the adapter trains another way too"
+    elif has(out, TrainableTokensWrapper) and (has_bias or takes_bias):
+        why = "leaves out the output layer's bias, which the model or this run's loss takes"
+    else:
+        return None
+    return (
+        f"lora_args.trainable_token_indices: PEFT's layer for token rows, which it puts on both "
+        f"layers where they share one weight, {why}. Remove it; {whole} trains whole layers "
+        f"instead."
+    )
+
+
+def peft_config_for(recipe: ApplianceRecipe, model: Any = None) -> Any:
+    """PEFT's ``LoraConfig`` for the recipe's adapter (:func:`_lora_config`); ``None`` without
+    ``lora:``, and on the unsloth engine, whose loader has already applied the adapter
+    (``FastLanguageModel.get_peft_model``), so every builder hands its trainer a PEFT model
+    and no ``peft_config``. The loaded ``model``, where given: one whose expert weights are held
+    in 4 bits gets :data:`PARAMETRIZED` as its ``exclude_modules`` where ``lora_args`` sets none
+    (set on every other model, PEFT would warn that it excluded nothing, ``:1088-1093``)."""
+    if recipe.lora is None or recipe.trainer_settings.engine == "unsloth":
+        return None
+    config = _lora_config(recipe)
+    if model is not None and config.exclude_modules is None:
+        from actuator.adapters.trl.appliance import experts_held
+
+        if experts_held(model)[0]:
+            config.exclude_modules = PARAMETRIZED
+    return config
+
+
+def _lora_config(recipe: ApplianceRecipe) -> Any:
+    """``LoraConfig(**lora_kwargs(recipe))`` with the method's task type: ``SEQ_CLS`` for a
+    reward model, which makes PEFT train and save the new reward head beside the adapter
+    (``modules_to_save`` gains ``classifier`` and ``score``, PEFT 0.21.2
+    ``peft_model.py:1830-1836``); ``CAUSAL_LM`` otherwise."""
+    try:
+        from peft import LoraConfig
+    except ImportError:
+        from actuator.recipes.flows import FlowError
+
+        raise FlowError(
+            "lora: training an adapter needs PEFT, which is not installed; it comes with "
+            "the trl extra: pip install 'actuator[trl]'. Nothing was trained."
+        ) from None
+
+    task = "SEQ_CLS" if recipe.transform.kind == "reward" else "CAUSAL_LM"
+    return LoraConfig(**lora_kwargs(recipe), task_type=task)
+
+
+def model_class(kind: str) -> type:
+    """The transformers class a run of ``transform.kind`` loads its model with:
+    :func:`_reward_model` for ``reward``, the causal language model otherwise. Asked by
+    ``actuator.adapters.loading.loaders``, the one choice every load makes (a reward model's
+    head there)."""
+    if kind == "reward":
+        return _reward_model()
+    from transformers import AutoModelForCausalLM
+
+    return AutoModelForCausalLM
+
+
+@functools.cache
+def _reward_model() -> type:
+    """``AutoModelForSequenceClassification`` loading one output, the reward
+    (``num_labels=1``), as TRL loads a reward model by name, both to train one
+    (``reward_trainer.py:394``) and to reward GRPO with one (``grpo_trainer.py:540-542``);
+    ``RewardTrainer`` refuses any other head (``reward_trainer.py:412-417``). A ``num_labels``
+    the caller passes is kept."""
+    from transformers import AutoModelForSequenceClassification
+
+    class RewardModel(AutoModelForSequenceClassification):
+        @classmethod
+        def from_pretrained(cls, *args: Any, **kwargs: Any) -> Any:
+            return super().from_pretrained(*args, **{"num_labels": 1, **kwargs})
+
+    return RewardModel
+
+
+_SPECIAL_TOKENS = ("bos_token_id", "eos_token_id", "pad_token_id")
+
+
+def trained_config(model: Any) -> dict[str, Any]:
+    """What :func:`merge_onto_base` reads off the trained model, as JSON, for the merge's own
+    process (:func:`merged_export`) once the training stage has exited: the special-token ids, which
+    transformers aligns with the tokenizer at train start on the trained model only
+    (trainer_utils.py:1172, trainer.py:1407), and the generation config, as the text
+    ``generation_config.json`` would hold (``GenerationConfig.save_pretrained`` writes
+    ``to_json_string(use_diff=True, keys_to_pop=["compile_config"])``, 5.15.1
+    ``generation/configuration_utils.py:872-919``), ``None`` for a model that does not generate
+    (a reward model, ``modeling_utils.py:1357``). ``model`` is the trained PEFT model. Carried in
+    the stage's record (``flows.TRAINED_FILE``), not beside the adapter: ``export --adapter``
+    copies ``adapter/`` whole (``actuators/quantize.adapter``), so a file added there would
+    change that export."""
+    trained = model.get_base_model()
+    generation = trained.generation_config if trained.can_generate() else None
+    return {
+        **{name: getattr(trained.config, name, None) for name in _SPECIAL_TOKENS},
+        "generation_config": None
+        if generation is None
+        else json.loads(generation.to_json_string(keys_to_pop=["compile_config"])),
+    }
+
+
+def merge_onto_base(spec: Mapping[str, Any]) -> Any:
+    """The adapter the training stage wrote merged into the base loaded as an unquantized run
+    loads it, ``(model, tokenizer)``: one rule for a 4-bit run's merge and a sharded run's, made
+    in the merge's own process once the stage has exited (:func:`merged_export`). ``spec`` is
+    that process's (``measure``'s module docstring): the run's ``model``, ``tokenizer``,
+    ``model_args`` and ``chat_template`` (``appliance.template_source``'s path or id), as the
+    measurement takes them, ``dtype`` (``appliance._model_options``' dtype for a LoRA run: the
+    declared one, else the checkpoint's own), and under ``merge`` the run's ``kind``, the
+    ``adapter`` directory (the run's ``adapter/``: PEFT's ``save_pretrained`` with the run's
+    tokenizer) and ``trained``, the stage's :func:`trained_config`: the export carries the
+    trained model's special tokens and generation config, as a 16-bit, one-process run's does.
+    An adapter key that does not land is refused: merged without it, the export would be the
+    untouched base.
+
+    **The base's placement** is the measurement's (``measure._spread``): the run's GPUs first,
+    the remainder in this computer's memory, never the disk, a tenth of each GPU kept for the
+    merge's temporaries, in place of reading it whole into host memory (``disable_mmap``, which
+    would hold the whole base in host memory for every merge). The merge runs no forward,
+    so accelerate's hooks are taken off once it is placed (``remove_hook_from_submodules``, which
+    puts each tensor accelerate held for this computer's memory back there, accelerate 1.14.0
+    ``hooks.py:433-440``), as PEFT's own loader takes them off a base placed partly in this
+    computer's memory before it adds an adapter (PEFT 0.21.2 ``peft_model.py:550-553``): every
+    layer then holds real tensors where it was placed, and PEFT puts each layer's adapter beside
+    its base weight (``tuners_utils.py:2149-2212``) and merges it there. The stale
+    ``hf_device_map`` goes with the hooks, so transformers writes the merged model as the plain
+    model it now is (``modeling_utils.py:3460-3468``, ``:3497-3498``), and a base unpacked from
+    MXFP4 drops the weight conversions its load kept (``loading.unquantized``). Once merged, the
+    base's and the adapter's files leave the page cache before the export is written, where they and
+    the export would not fit in memory together (:func:`drop_page_cache`).
+
+    **The merge base is the 16-bit checkpoint**, in the dtype an unquantized LoRA run loads it in
+    (``appliance._model_options``; a checkpoint stored in MXFP4 unpacked to full precision as the
+    run's load unpacked it, ``loading.dequantized``), for a 4-bit run too. A checkpoint stored in
+    bitsandbytes 4-bit has no 16-bit weights: it loads 4-bit from its own config, into this
+    computer's memory, and is dequantized there by transformers' own route before it is placed
+    (``measure._spread``, ``loading.full_precision``), the base the untouched model was scored on,
+    as Axolotl merges such a base. Either way the artifact scored
+    and exported is a
+    full-precision model, scored in the numerics the untouched model was; PEFT's merge into
+    bitsandbytes' layers would re-quantize the sum, and transformers refuses to cast a
+    bitsandbytes model to the scoring dtype. Unsloth's public
+    merged save (``save_pretrained_merged``) takes the same route: it folds the adapter into
+    the original 16-bit weights, not into the 4-bit layers it trained on. Axolotl's default
+    ``memory_efficient`` merge instead quantizes and
+    dequantizes the base for a QLoRA adapter (``cli/merge_lora.py:37``, ``:134-142``;
+    ``cli/utils/lora_merge.py:442``).
+
+    The base loads as the run's model class (``loading.loaders`` for the run's ``kind``, and, where
+    the run's model was synced to vLLM, ``merge["vllm"]``, ``appliance.synced_to_vllm``, the class
+    its checkpoint declares, so the adapter's keys are the base's); a reward
+    model's adapter is rebuilt as PEFT rebuilds a saved one, through the class its task type maps
+    to (``PeftModel.from_pretrained``, PEFT 0.21.2 ``peft_model.py:584-599``), which wraps the
+    reward head so its trained weights land. A run on rows with images saved its processor
+    beside its adapter (the training stage saves the run's tokenizer there, and on such rows that
+    is the processor, ``appliance.build_trainer``), so ``loading.holds_processor`` on the adapter
+    folder says it: the base then loads as the image-text class, read off the base's
+    configuration, and the processor is what is returned, so the export holds it as a
+    one-process run's does.
+
+    Under ``training.chat_template`` the base gets the template as the trained model got it at
+    its load (``appliance._load_model``): TRL's ``clone_chat_template`` from
+    ``appliance.template_source`` (the pinned revision's files; TRL takes no revision,
+    ``chat_template_utils.py:91-92``) with the run's tokenizer, which resizes the embeddings to
+    the trained vocabulary (``:110-133``), where ``measure._spread`` says (after placing the base
+    on the GPUs, before placing it where it spills). The tokenizer is loaded as the measurement
+    of the untouched model loads it for the same clone (``measure.measure``): the resize reads
+    only its vocabulary (``len(tokenizer.vocab)``, ``:114``), which ``appliance._tokenizer``'s
+    two further steps leave as it is (an end token made the pad token adds none; the template
+    it sets, the clone sets again, ``:95``). What trained is what the recipe's own adapter names,
+    in the adapter's own state (an embedding layer trained whole among it, :func:`names_embeddings`);
+    a row the clone added that nothing trained, its padding for one, is drawn again here by the
+    same resize as at training, at the old rows' mean with the covariance scaled by 1e-9
+    (transformers 5.15.1 ``modeling_utils.py:3098-3121``), so no untrained layer is saved. The
+    tokenizer returned is the trained one, as the stage saved it beside the adapter."""
+    import torch
+    from accelerate.hooks import remove_hook_from_submodules
+    from peft import (
+        MODEL_TYPE_TO_PEFT_MODEL_MAPPING,
+        PeftConfig,
+        PeftModel,
+        set_peft_model_state_dict,
+    )
+    from peft.utils import SAFETENSORS_WEIGHTS_NAME, TrainableTokensWrapper, load_peft_weights
+    from transformers import AutoConfig, GenerationConfig
+
+    from actuator.adapters.loading import dequantized, holds_processor, loaders, unquantized
+    from actuator.adapters.trl.measure import _spread
+    from actuator.recipes.flows import FlowError
+
+    merge = spec["merge"]
+    saved, trained = Path(merge["adapter"]), merge["trained"]
+    # The one load option a tokenizer shares with its model (appliance._tokenizer).
+    shared = {key: value for key, value in spec["model_args"].items() if key == "trust_remote_code"}
+    options = dict(spec["model_args"])  # the dtype, which Actuator sets, wins (_model_options)
+    if spec["dtype"]:
+        options["dtype"] = getattr(torch, spec["dtype"])
+    source, revision = hub_source(spec["model"])
+    config = AutoConfig.from_pretrained(source, revision=revision, **shared)
+    unpack = dequantized(config)  # a base stored in MXFP4, unpacked as the run loaded it
+    options.update(unpack)
+    loader, encoder = loaders(
+        merge["kind"], config, images=holds_processor(saved), declared=merge["vllm"]
+    )
+    template, tokenizer = spec["chat_template"], None
+    if template is not None:  # a text run's (the setting is refused beside rows with images)
+        tokenizer_source, tokenizer_revision = hub_source(spec["tokenizer"] or spec["model"])
+        tokenizer = encoder.from_pretrained(tokenizer_source, revision=tokenizer_revision, **shared)
+    base = _spread(loader, source, revision, options, template=template, tokenizer=tokenizer)
+    if base is None:
+        raise FlowError(
+            f"{spec['model']} in 16 bits does not fit the GPUs this run uses and this computer's "
+            f"memory together. Run on a computer with more memory; the adapter is kept in "
+            f"adapter/. Nothing was exported."
+        )
+    remove_hook_from_submodules(base)
+    base.__dict__.pop("hf_device_map", None)
+    if unpack:  # saved as the plain model, not under the unpacking's keys
+        base = unquantized(base)
+    # A base stored in bitsandbytes 4-bit arrives in full precision: _spread dequantizes it in
+    # this computer's memory before placing it (loading.full_precision).
+    for name in _SPECIAL_TOKENS:
+        setattr(base.config, name, trained[name])
+    if base.can_generate():  # a reward model has no generation config (modeling_utils.py:1357)
+        base.generation_config = GenerationConfig.from_dict(trained["generation_config"])
+    config = PeftConfig.from_pretrained(str(saved))
+    rebuild = (
+        MODEL_TYPE_TO_PEFT_MODEL_MAPPING["SEQ_CLS"] if config.task_type == "SEQ_CLS" else PeftModel
+    )
+    adapted = rebuild(base, config)
+    loaded = set_peft_model_state_dict(adapted, load_peft_weights(str(saved), device="cpu"))
+    # Non-strict by design (peft/utils/save_and_load.py:649); a trained key that did not land is
+    # dropped: PEFT's own definition of a missing one (peft_model.py:1521-1539), and the layers
+    # trained whole and the token rows the recipe's lora_args names. An output layer tied to the
+    # input embeddings holds the input's rows under a second name (PEFT registers the one delta
+    # under both layers, tuners/trainable_tokens/layer.py:66-69), which no saved key fills, so
+    # that name is not missing.
+    tied = tuple(
+        f"{name}.token_adapter."
+        for name, module in adapted.named_modules()
+        if isinstance(module, TrainableTokensWrapper)
+        and module.token_adapter.tied_adapter is not None
+    )
+    weights = ("lora_", "trainable_tokens_delta", "modules_to_save")  # what training changed
+    dropped = [
+        k for k in loaded.missing_keys if any(w in k for w in weights) and not k.startswith(tied)
+    ] + list(loaded.unexpected_keys)
+    if dropped:
+        raise ActuatorDefect(
+            f"the trained LoRA adapter did not load onto the unquantized base for the merge: "
+            f"{len(dropped)} key(s) dropped, first {dropped[:3]}"
+        )
+    merged = _merged(adapted)
+    drop_page_cache(spec["model"], spec["model_args"], saved / SAFETENSORS_WEIGHTS_NAME)
+    return merged, encoder.from_pretrained(str(saved), **shared)
+
+
+def drop_page_cache(model: str, model_args: Mapping[str, Any], adapter: Path | None = None) -> None:
+    """The page cache of the files a scored export's process has read for the last time, given
+    back before it writes the export: the base's weights and, where one was read, the adapter's.
+    Both writers call it: the training stage (``flows.steer_and_guard``) and the merge's process
+    (:func:`merge_onto_base`). The base's files are :data:`HF_WEIGHTS` in its folder: a local
+    one, or the Hub-cache snapshot holding its ``config.json``, found by huggingface_hub's
+    cache-only ``try_to_load_from_cache`` with ``model_args``' ``cache_dir``, as the load found
+    them. Each file gets ``posix_fadvise(POSIX_FADV_DONTNEED)``, as vLLM
+    (``drop_checkpoint_cache``, ``model_executor/model_loader/weight_utils.py:896-927`` at
+    9c778e9) and SGLang ("used to avoid CPU OOM in RL", ``srt/model_loader/
+    weight_utils.py:1128-1142`` at b234b5c) release a checkpoint once its weights are copied
+    out. The kernel drops only clean pages no mapping holds (SGLang's notes,
+    ``multimodal_gen/test/server/ascend/conftest.py:68-69``, ``srt/models/
+    qwen4_exp_ple_table.py:152-153``): a later reader gets the same bytes, from disk.
+    transformers, safetensors and huggingface_hub never release what they read, so without the
+    call the base's pages stay beside the export's written ones. The export's pages stay: its
+    hash reads them back at once and the
+    final measurement loads them next.
+
+    **Only when they would not fit together.** The drop exists because the process's own pages
+    and the base's, read beside the export being written, can push its memory to where reclaim
+    has to act, and reclaim under pressure is systemd-oomd's kill condition on Ubuntu. Where the
+    base's files and the export fit in the memory reclaim
+    acts on (:func:`_fit_together`), nothing is dropped, so the next run on this base reads it
+    warm, as Unsloth's does (it drops no page cache); otherwise everything above is dropped.
+
+    Advice only, so it never fails the export: without the call (macOS, Windows) nothing is
+    done; a base folder the lookup does not find is skipped; an error of the lookup or of a
+    file is named in a warning, and those pages stay."""
+    advise = getattr(os, "posix_fadvise", None)
+    if advise is None:
+        return
+    from huggingface_hub import try_to_load_from_cache
+
+    base: list[Path] = []
+    try:
+        source, revision = hub_source(model)
+        folder: Path | None = Path(source).expanduser()
+        if not folder.is_dir():  # a Hub id (hub_source returns an existing local path as it is)
+            config = try_to_load_from_cache(
+                source, "config.json", cache_dir=model_args.get("cache_dir"), revision=revision
+            )
+            folder = Path(config).parent if isinstance(config, str) else None
+        if folder is not None:
+            base = [path for pattern in HF_WEIGHTS for path in folder.glob(pattern)]
+    except (OSError, ValueError) as exc:  # ValueError: the lookup's own (HFValidationError)
+        logger.warning("the files of %s keep their page cache: %s", model, exc)
+    if base and _fit_together(base):
+        return
+    for path in ([] if adapter is None else [adapter]) + base:
+        try:
+            with path.open("rb") as stream:
+                advise(stream.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+        except OSError as exc:
+            logger.warning("%s keeps its page cache: %s", path, exc)
+
+
+def _fit_together(base: Sequence[Path]) -> bool:
+    """Whether the base's weight files ``base`` and the export written from them fit, together,
+    in the memory reclaim acts on (:func:`_reclaimable_room`); ``False`` where either side
+    cannot be read, so the pages are dropped.
+
+    The base's side is its files' bytes, the most of it the page cache can hold. The export's is
+    bounded from above without its model: every weight in 32 bits, the widest dtype a scored
+    export is written in, over the weights the checkpoint's safetensors headers list, each
+    header read without the tensors' data by huggingface_hub's own reader
+    (``parse_local_safetensors_file_metadata``, its weights counted by dtype, huggingface_hub
+    1.32.0 ``hf_api.py:15180-15229``, ``utils/_safetensors.py:64-70``). A byte of an 8-bit
+    unsigned tensor, the storage of a packed 4-bit form (bitsandbytes 4-bit, MXFP4),
+    counts as two weights. A ``.bin`` checkpoint has no header to read, so it is not bounded."""
+    from huggingface_hub import parse_local_safetensors_file_metadata
+    from huggingface_hub.errors import SafetensorsParsingError
+
+    room = _reclaimable_room()
+    if room is None:
+        return False
+    weights = 0
+    try:
+        for path in base:
+            if path.suffix != ".safetensors":
+                return False
+            counts = parse_local_safetensors_file_metadata(path).parameter_count
+            weights += sum(n * (2 if dtype == "U8" else 1) for dtype, n in counts.items())
+        stored = sum(path.stat().st_size for path in base)
+    except (OSError, SafetensorsParsingError) as exc:
+        logger.warning("the base's size could not be read, so its page cache is dropped: %s", exc)
+        return False
+    return stored + 4 * weights <= room
+
+
+def _reclaimable_room() -> int | None:
+    """The bytes the kernel can give this process's pages before reclaim has to act (the scope's
+    own memory, its page cache and the rest), not this computer's total: ``MemAvailable``
+    (``/proc/meminfo``, the kernel's own estimate of memory
+    available without swapping, free memory and the page cache it can drop), and, under a cgroup
+    v2 limit on this process's group or a group above it (``memory.max``, or ``memory.high``,
+    where the kernel starts reclaiming), that limit less what the group holds that is not page
+    cache (``memory.current`` less ``memory.stat``'s ``file``), the smaller of the two. ``None``
+    where ``/proc/meminfo`` or a limited group's counters cannot be read."""
+    try:
+        fields = dict(
+            line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines()
+        )
+        room = int(fields["MemAvailable"].split()[0]) * 1024
+    except (OSError, KeyError, ValueError):
+        return None
+    try:  # cgroup v2: the one line "0::<path>"
+        lines = Path("/proc/self/cgroup").read_text().splitlines()
+        group = next(line[3:] for line in lines if line.startswith("0::"))
+    except (OSError, StopIteration):
+        return room
+    root = Path("/sys/fs/cgroup")
+    folder = root / group.strip("/")
+    while True:
+        try:
+            values = [
+                (folder / name).read_text().strip()
+                for name in ("memory.max", "memory.high")
+                if (folder / name).is_file()  # the root group has neither
+            ]
+            limits = [int(value) for value in values if value != "max"]
+            if limits:
+                held = int((folder / "memory.current").read_text())
+                stat = dict(line.split() for line in (folder / "memory.stat").read_text().splitlines())
+                room = min(room, min(limits) - held + int(stat["file"]))
+        except (OSError, KeyError, ValueError):
+            return None
+        if folder == root or root not in folder.parents:
+            return room
+        folder = folder.parent
+
+
+def merged_export(spec: Mapping[str, Any]) -> dict[str, Any]:
+    """The merge's process (``python -m actuator.adapters.trl.measure`` with a ``merge`` spec,
+    which ``flows.after_training`` starts through ``flows.run_measurement``, the measurements' own
+    mechanism, once the training stage has exited): :func:`merge_onto_base`'s model written to
+    ``spec["merge"]["export"]`` by the backend-native exporter with its 5 GB shards
+    (``flows.save_model_and_tokenizer`` through ``export_backend_native``, the bytes and identity
+    a one-process run's scored export has). Returns, as JSON, ``staged`` (the export's
+    ``ExportArtifact.as_dict()``) and ``placement``, where the base sat while it merged
+    (``measure._placement``). Its GPU memory, CUDA context included, goes when the process
+    exits, before the final measurement starts."""
+    from actuator.actuators.export import export_backend_native
+    from actuator.adapters.trl.measure import _placement
+    from actuator.recipes.flows import save_model_and_tokenizer
+
+    model, tokenizer = merge_onto_base(spec)
+    exported = export_backend_native(
+        (model, tokenizer), Path(spec["merge"]["export"]), exporter=save_model_and_tokenizer
+    )
+    return {"staged": exported.as_dict(), "placement": _placement(model)}
+
+
+def _merged(model: Any) -> Any:
+    """PEFT's merge with its own check kept (``safe_merge=True``: each merged weight is tested
+    with ``torch.isfinite`` before it is written, PEFT 0.21.2 ``tuners/lora/layer.py:984-987``).
+    The ``ValueError`` it raises for a weight that is not a number means training diverged; it
+    is refused in a plain sentence (exit 2: in the training stage, through the launched writer's
+    ``refused.txt``; in the merge's process, :func:`merged_export`, as its ``refused``, which the
+    launching process prints), never left to end as an internal error. Nothing is exported: the
+    merge comes before the final measurement."""
+    from actuator.recipes.flows import FlowError
+
+    try:
+        return model.merge_and_unload(safe_merge=True)
+    except ValueError as exc:
+        if not str(exc).startswith("NaNs detected in the merged"):
+            raise
+        raise FlowError(
+            "Training diverged: the trained weights hold NaN or inf (values that are not "
+            "numbers), so nothing was exported. Run it again with a lower "
+            "training.learning_rate."
+        ) from None
+
+
+def merge_lora(model: Any) -> Any:
+    """A one-process 16-bit run's trained adapter merged into the weights it adapted, on the
+    GPU it trained on (PEFT's ``merge_and_unload``, :func:`_merged`). A 4-bit run's and a sharded
+    run's are merged after the training stage (:func:`merged_export`), by the same rule.
+
+    Called once training ends and before the final measurement, so the ship-gate scores
+    and the export writes one model. Merging after scoring is not the same artifact: float
+    rounding between ``W·x + s·B·(A·x)`` and ``(W + s·B·A)·x``, amplified by near-tied logits,
+    can change the merged export's greedy completions from the scored adapter model's, where
+    a full-weight export reproduces its scored completions exactly.
+    """
+    from accelerate.utils.memory import clear_device_cache
+
+    clear_device_cache()  # training's free blocks are in pieces: the merge's are mapped afresh
+    return _merged(model)
+
+
+def build_method_trainer(
+    recipe: ApplianceRecipe,
+    model: Any,
+    tokenizer: Any,
+    dataset: Any,
+    output_dir: str,
+    budget: int,
+    *,
+    eval_dataset: Any = None,
+) -> Any:
+    """TRL's trainer for ``transform.kind`` in ``kto | orpo | grpo | reward``, and for
+    ``distill`` with ``training.distill_on_policy``. ``trainer_args`` reach each config through
+    :func:`actuator.adapters.trl.appliance.trainer_arguments`. ``eval_dataset``: the
+    development rows ``training.select_best`` scores each epoch (``appliance.dev_dataset_for``),
+    else ``None``, passed to every trainer as ``_sft`` and ``_dpo`` pass theirs; on GRPO they
+    are scored by the run's reward (:func:`best_metric`)."""
+    from actuator.adapters.trl.appliance import trainer_arguments
+
+    settings = recipe.trainer_settings
+    common = {
+        **trainer_arguments(recipe, output_dir, budget),
+        **({"beta": settings.beta} if settings.beta is not None else {}),
+    }
+    peft_config = peft_config_for(recipe, model)
+    kind = recipe.transform.kind
+    if kind == "kto":
+        from trl import KTOConfig, KTOTrainer
+
+        from actuator.adapters.loading import loaders
+
+        if {"chosen", "rejected"} <= set(dataset.column_names):
+            from trl.data_utils import unpair_preference_dataset
+
+            # TRL's unpairing emits each batch as all its chosen rows, then all its
+            # rejected ones, and the kto loss reads in order: shuffled, a batch mixes the
+            # two labels. Unpaired here, TRL skips its own pass.
+            dataset = unpair_preference_dataset(dataset).shuffle(seed=recipe.run.seed)
+        reference = None
+        # Full fine-tuning only: under LoRA TRL references the adapter-disabled policy, or on the
+        # unsloth engine (no peft_config) a frozen copy of its fresh adapter, and loads nothing
+        # (kto_trainer.py:705-733, :922-928), as _dpo decides (appliance._dpo).
+        if recipe.lora is None:
+            from actuator.adapters.trl.appliance import (
+                _dequantized,
+                _model_options,
+                template_source,
+            )
+
+            source, revision = hub_source(recipe.model)
+            # The policy's class: KTO trains text rows (loaders refuses it beside images).
+            reference = loaders("kto", None)[0].from_pretrained(
+                source, revision=revision, **_model_options(recipe), **_dequantized(recipe)
+            )
+            template = template_source(recipe)
+            if template is not None:  # the policy's vocabulary, which the clone resized
+                from trl import clone_chat_template
+
+                reference, _, _ = clone_chat_template(reference, tokenizer, template)
+        return KTOTrainer(
+            model=model,
+            ref_model=reference,
+            args=KTOConfig(max_length=settings.max_length, **common),
+            train_dataset=dataset,
+            eval_dataset=eval_dataset,
+            processing_class=tokenizer,
+            peft_config=peft_config,
+        )
+    if kind == "orpo":
+        from trl.experimental.orpo import ORPOConfig, ORPOTrainer
+
+        config = ORPOConfig(max_length=settings.max_length, **common)
+        # TRL 1.14.2's own length when none is set (orpo_trainer.py:297-304).
+        limit = 512 if config.max_length is None else config.max_length
+        pairs = len(dataset)
+        # Pinned-version stand-in for TRL #6588 and #7913: remove when the pin carries both.
+        dataset, shortened, dropped = pairs_within(
+            dataset, tokenizer, limit, config.dataset_num_proc
+        )
+        if eval_dataset is not None:
+            eval_dataset = pairs_within(eval_dataset, tokenizer, limit, config.dataset_num_proc)[0]
+        trainer = ORPOTrainer(
+            model=model,
+            args=config,
+            train_dataset=dataset,
+            eval_dataset=eval_dataset,
+            processing_class=tokenizer,
+            peft_config=peft_config,
+        )
+        trainer.actuator_pairs = {"pairs_shortened": shortened, "pairs_dropped": dropped}
+        if (shortened or dropped) and trainer.accelerator.is_main_process:
+            print(
+                f"ORPO trains on pairs that fit training.max_length ({limit} tokens): {shortened} "
+                f"of the {pairs} pairs had an answer shortened to fit, and {dropped} were left "
+                f"out because their prompt alone fills it.",
+                flush=True,
+            )
+        return trainer
+    if kind == "grpo":
+        from trl import GRPOConfig, GRPOTrainer
+
+        from actuator.adapters.trl.environments import train_tasks, trainer_kwargs, trains_on_tasks
+        from actuator.probes.reward import reward_functions
+
+        arguments = {
+            **common,
+            "max_completion_length": settings.max_length,
+            **_vllm_arguments(recipe),
+        }
+        extra = trainer_kwargs(recipe, tokenizer)
+        if trains_on_tasks(recipe):
+            # A container task set: one spec's dataset, environment and reward, as TRL documents
+            # them (trl/experimental/harbor/_spec.py:15-37); the tasks' tests are the reward.
+            spec, eval_dataset = train_tasks(recipe)
+            dataset, funcs = spec.train_dataset, spec.reward_funcs
+            extra["environment_factory"] = spec.environment_factory
+        else:
+            # The group arithmetic was refused before anything was spent (group_size_problem).
+            funcs, weights = reward_functions(str(recipe.transform.reward), dataset, training=True)
+            if weights is not None:
+                arguments["reward_weights"] = weights
+        colocated = settings.use_vllm and settings.vllm_mode not in ("server", "async")
+        reference = recipe.lora is None and (settings.beta or 0.0) > 0
+        if settings.engine != "unsloth" and (colocated or reference):
+            # TRL reloads the policy by name only here; Unsloth's own vLLM loads the pinned
+            # snapshot itself (unsloth.load).
+            _name_by_snapshot(recipe, model)
+        trainer_class = GRPOTrainer
+        if settings.vllm_mode == "async":
+            # TRL's trainer, the next batch generated from the server while this one trains.
+            from actuator.adapters.trl.async_grpo import PrefetchGRPOTrainer as trainer_class
+        return trainer_class(
+            model=model,
+            reward_funcs=funcs,
+            args=GRPOConfig(**arguments),
+            train_dataset=dataset,
+            eval_dataset=eval_dataset,
+            processing_class=tokenizer,
+            peft_config=peft_config,
+            **extra,
+        )
+    if kind == "reward":
+        # TRL 1.14.2's RewardTrainer (reward_trainer.py:334-353): the Bradley-Terry loss on
+        # preference pairs, the model the sequence classifier `model_class` loaded. RewardConfig
+        # drops a pair longer than max_length rather than truncating it (reward_config.py:143-149).
+        from trl import RewardConfig, RewardTrainer
+
+        return RewardTrainer(
+            model=model,
+            args=RewardConfig(max_length=settings.max_length, **common),
+            train_dataset=dataset,
+            eval_dataset=eval_dataset,
+            processing_class=tokenizer,
+            peft_config=peft_config,
+        )
+    if kind == "distill":
+        # On-policy: TRL 1.14.2's DistillationTrainer (distillation_trainer.py:396-410). The
+        # student samples each prompt's answer, with vLLM when use_vllm is on, and learns the
+        # teacher's next-token distribution on it under the generalized JSD (`beta`: 0 forward
+        # KL, 1 reverse KL, TRL's default 1; distillation_config.py:354-361).
+        # transform.temperature is TRL's `temperature`, which both samples and softens the two
+        # distributions (:245-250). The teacher loads at its pinned revision as the off-policy
+        # tier loads it (appliance._distill); its vocabulary was checked against the student's
+        # before anything was spent (appliance.refuse_unavailable), as TRL checks it
+        # (distillation_trainer.py:731-749).
+        from trl import DistillationConfig, DistillationTrainer
+
+        from actuator.adapters.loading import loaders
+
+        teacher_source, teacher_revision = hub_source(str(recipe.transform.teacher_model))
+        teacher = loaders("distill", None)[0].from_pretrained(
+            teacher_source, revision=teacher_revision
+        )
+        arguments = {
+            **common,
+            "max_completion_length": settings.max_length,
+            "temperature": float(recipe.transform.temperature),
+            **_vllm_arguments(recipe),
+        }
+        if settings.use_vllm and settings.vllm_mode not in ("server", "async"):
+            _name_by_snapshot(recipe, model)  # colocated vLLM loads the student by name
+        return DistillationTrainer(
+            model=model,
+            teacher_model=teacher,
+            args=DistillationConfig(**arguments),
+            train_dataset=dataset,
+            eval_dataset=eval_dataset,
+            processing_class=tokenizer,
+            peft_config=peft_config,
+        )
+    raise ActuatorDefect(f"build_method_trainer was called for transform.kind {kind!r}")
+
+
+def pairs_within(
+    dataset: Any, tokenizer: Any, limit: int, num_proc: int | None = None
+) -> tuple[Any, int, int]:
+    """``dataset``'s preference pairs bounded to ``limit`` tokens for ORPO's trainer, with how
+    many pairs had an answer shortened and how many were left out.
+
+    The pinned-version stand-in for TRL #6588 (each answer cut to the room its own prompt leaves)
+    and #7913 (a pair left with no answer token is dropped: all its labels would be masked and
+    the loss NaN), released in TRL 1.15.0 and 1.17.0; remove it once the TRL pin carries both.
+    TRL 1.14.2's ORPO never cuts the prompt and cuts each answer by the longer answer's length
+    (``orpo_trainer.py:534-538``), so a long prompt leaves a row its whole prompt plus up to
+    ``max_length`` answer tokens.
+
+    The rows are first put in the text form the trainer makes of them (TRL's own
+    ``maybe_extract_prompt`` and ``maybe_apply_chat_template``, as ``orpo_trainer.py:355-361``
+    calls them, which then leave them as they are) and counted with the run's tokenizer as the
+    trainer counts them (``add_special_tokens=False``), with a token to spare for each the
+    trainer may add or move: a BOS before the prompt where the tokenizer has one, the EOS after
+    each answer, and a prompt token merged into the answer at the seam
+    (``build_tokenized_answer``). So no pair reaches TRL's cut. An answer is cut at a token,
+    decoded and counted again until it fits, since a cut text can tokenize longer. A dataset
+    whose every pair would be left out is refused."""
+    from trl.data_utils import maybe_apply_chat_template, maybe_extract_prompt
+
+    from actuator.recipes.flows import FlowError
+
+    spare = 2 + (tokenizer.bos_token_id is not None)
+
+    def tokens(text: str) -> int:
+        return len(tokenizer(text, add_special_tokens=False)["input_ids"]) + spare
+
+    def fit(row: dict[str, Any]) -> dict[str, Any]:
+        out: dict[str, Any] = {"__shortened": False, "__dropped": False}
+        for key in ("chosen", "rejected"):
+            answer = row[key]
+            over = tokens(row["prompt"] + answer) - limit
+            if over <= 0:
+                continue
+            ids = tokenizer(answer, add_special_tokens=False)["input_ids"]
+            while over > 0 and ids:
+                ids = ids[:-over]
+                answer = tokenizer.decode(ids)
+                over = tokens(row["prompt"] + answer) - limit
+            out[key], out["__shortened"] = answer, True
+            out["__dropped"] = out["__dropped"] or not ids
+        return out
+
+    pairs = len(dataset)
+    dataset = dataset.map(maybe_extract_prompt, num_proc=num_proc)
+    dataset = dataset.map(
+        maybe_apply_chat_template, fn_kwargs={"processing_class": tokenizer}, num_proc=num_proc
+    )
+    dataset = dataset.map(fit, num_proc=num_proc)
+    marks = list(zip(dataset["__shortened"], dataset["__dropped"], strict=True))
+    dropped = sum(left_out for _, left_out in marks)
+    if dropped == pairs:
+        raise FlowError(
+            f"Every one of the {pairs} pairs has a prompt that fills training.max_length "
+            f"({limit} tokens) by itself, so ORPO would have no answer to learn from. Raise "
+            f"training.max_length, or use pairs with shorter prompts. Nothing was trained."
+        )
+    shortened = sum(cut and not left_out for cut, left_out in marks)
+    kept = dataset.filter(lambda row: not row["__dropped"], num_proc=num_proc)
+    return kept.remove_columns(["__shortened", "__dropped"]), shortened, dropped
+
+
+def _vllm_arguments(recipe: ApplianceRecipe) -> dict[str, Any]:
+    """The generation settings GRPO's and on-policy distillation's configs share, TRL's same
+    field names on both (``grpo_config.py:582-634``, ``distillation_config.py:296-353``).
+
+    In colocate mode TRL's own memory share and sleep mode apply unless ``trainer_args`` sets
+    them. In server mode the launcher binds ``trl vllm-serve`` to loopback at TRL's default
+    port (dev-mode vLLM on 0.0.0.0 exposes its development routes), so the client's host,
+    TRL's ``vllm_server_host`` (default 0.0.0.0, ``grpo_config.py:627-630``), is 127.0.0.1
+    unless ``trainer_args`` sets it. ``async`` is that server mode for TRL's config, which knows
+    ``server`` and ``colocate`` only (``generation/vllm_generation.py:300-366``): the same
+    server, which the launcher starts the same way, and the overlap is the trainer's
+    (``async_grpo.PrefetchGRPOTrainer``, which :func:`build_method_trainer` builds for it)."""
+    settings = recipe.trainer_settings
+    if not settings.use_vllm:
+        return {}
+    arguments: dict[str, Any] = {"use_vllm": True}
+    served = settings.vllm_mode in ("server", "async")
+    if settings.vllm_mode is not None:
+        arguments["vllm_mode"] = "server" if served else settings.vllm_mode
+    if served:
+        arguments["vllm_server_host"] = recipe.trainer_args.get("vllm_server_host", "127.0.0.1")
+    return arguments
+
+
+def best_metric(kind: str) -> str:
+    """The development-row score ``training.select_best`` keeps the best checkpoint by
+    (transformers' ``metric_for_best_model``): on GRPO the mean reward of the answers sampled
+    to the development prompts, ``eval_reward`` (TRL 1.14.2 records ``reward``,
+    ``grpo_trainer.py:2894``, and its ``log`` adds it to the evaluation's metrics with the
+    ``eval_`` prefix, in place, ``:3385-3390``, the dict transformers reads the best metric
+    from, ``trainer.py:2642``, ``:3158-3164``); on every other method the development loss,
+    ``eval_loss``. transformers' own rule then fits each: higher is better unless the name
+    ends in ``loss`` (``training_args.py:1545-1546``)."""
+    return "eval_reward" if kind == "grpo" else "eval_loss"
+
+
+def vllm_unavailable(recipe: ApplianceRecipe | None = None) -> str | None:
+    """Why GRPO or on-policy distillation cannot generate with vLLM here, or ``None``.
+
+    Without a recipe, this machine's facts: vLLM is not installed (``find_spec``; nothing
+    is imported), its version is outside the range TRL supports (TRL's own check,
+    ``trl/import_utils.py:97-111``, which only warns), or torch sees no CUDA device. With a
+    recipe that does not switch ``training.use_vllm`` on, ``None``; with one that does,
+    those facts and the recipe's own: vLLM on a method that samples no answers (only GRPO and
+    on-policy distillation do); server mode, or ``async``, which generates from the same
+    server, with fewer than two visible GPUs, since the launcher starts ``trl vllm-serve`` on
+    the last and trains on the others. Either beside the unsloth engine is that engine's own
+    refusal (``unsloth.unsloth_unavailable``), asked wherever the engine is.
+    """
+    import importlib.util
+
+    server = False
+    if recipe is not None:
+        settings = recipe.trainer_settings
+        if not settings.use_vllm:
+            return None
+        kind = recipe.transform.kind
+        if kind != "grpo" and not (kind == "distill" and settings.distill_on_policy):
+            return (
+                f"training.use_vllm: vLLM generates the answers GRPO and on-policy "
+                f"distillation (training.distill_on_policy) sample, and this recipe trains "
+                f"{kind!r}, which samples none. Switch it off."
+            )
+        server = settings.vllm_mode in ("server", "async")
+    if importlib.util.find_spec("vllm") is None:
+        return (
+            "vLLM is not installed here. It runs on Linux with an NVIDIA GPU: install it there "
+            "with pip install 'actuator[vllm]', or switch training.use_vllm off and transformers "
+            "generates the answers."
+        )
+    import warnings
+
+    from trl.import_utils import is_vllm_available
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        is_vllm_available()
+    outside = [str(warning.message) for warning in caught if "vLLM" in str(warning.message)]
+    if outside:
+        return f"{outside[0]} pip install 'actuator[vllm]' installs the version TRL supports."
+    import torch
+
+    if not torch.cuda.is_available():
+        return (
+            "torch sees no CUDA device here, and vLLM generates on NVIDIA GPUs. Switch "
+            "training.use_vllm off, and transformers generates the answers."
+        )
+    gpus = torch.cuda.device_count()
+    if server and gpus < 2:
+        return (
+            f"training.vllm_mode: {recipe.trainer_settings.vllm_mode} runs vLLM on a GPU of its "
+            f"own and trains on the others, and this machine shows {gpus}. Use vllm_mode: "
+            f"colocate, which shares one."
+        )
+    return None
+
+
+def vllm_weights_unavailable(recipe: ApplianceRecipe) -> str | None:
+    """Why vLLM cannot be given the weights this run trains, before anything is spent, or ``None``
+    (and ``None`` without vLLM, and on the unsloth engine, which builds vLLM itself
+    (``unsloth.load``) and whose weight sync was not read here).
+
+    TRL's weight sync, in every mode, sends each parameter, the adapter merged into it, under the
+    name vLLM's copy of the checkpoint holds (``vllm_generation.py:435-470``), and vLLM loads it
+    into that copy:
+
+    - Token rows the user's ``lora_args.trainable_token_indices`` trains: for PEFT TRL strips
+      ``.base_layer``, ``original_module`` and ``modules_to_save.default.`` and skips names
+      holding the LoRA prefix, so a layer PEFT wraps as trainable tokens leaves as
+      ``embed_tokens.token_adapter.weight``, which vLLM refuses by name (vLLM 0.30.0
+      ``model_executor/models/utils.py:395-417``). No later TRL read (1.15.0, 1.16.0, 1.17.0,
+      1.18.2) carries those rows otherwise.
+    - A matrix of another size: cloning a chat template resizes the embeddings
+      (:func:`_template_tokens`), however the model trains, and vLLM's copy keeps the rows the
+      checkpoint's config declares, which its loader requires of a weight it is given
+      (``model_executor/layers/vocab_parallel_embedding.py:503``). A template whose clone leaves
+      the size as it was runs.
+
+    A tied model whose embedding layers train apart is the third, which the model PEFT built says
+    (:func:`embedding_layers_problem`)."""
+    settings = recipe.trainer_settings
+    if not settings.use_vllm or settings.engine == "unsloth":
+        return None
+    if recipe.lora is not None and recipe.lora_args.get("trainable_token_indices"):
+        cause = (
+            "lora_args.trainable_token_indices trains token rows, and TRL sends them under a name "
+            "vLLM's copy of the model does not have"
+        )
+        other = "remove lora_args.trainable_token_indices"
+    elif settings.chat_template is not None:
+        from transformers import AutoConfig
+
+        _, rows = _template_tokens(recipe)
+        source, revision = hub_source(recipe.model)
+        shared = {k: v for k, v in recipe.model_args.items() if k == "trust_remote_code"}
+        config = AutoConfig.from_pretrained(source, revision=revision, **shared)
+        size = config.get_text_config().vocab_size
+        if rows == size:
+            return None
+        cause = (
+            f"training.chat_template resizes the model's embeddings to {rows} rows, and vLLM's "
+            f"copy of the model keeps the checkpoint's {size}, so it cannot take them"
+        )
+        other = "train a model that has its own chat template and remove training.chat_template"
+    else:
+        return None
+    return (
+        f"training.use_vllm: {cause}. Switch training.use_vllm off (--no-use-vllm), and "
+        f"transformers generates the answers, or {other}."
+    )
+
+
+def trl_reward(name: str) -> Any:
+    """TRL's reward function ``trl.rewards.<name>`` for
+    :func:`actuator.probes.reward.reward_functions` (the probes package imports no TRL),
+    reading text completions too.
+
+    TRL's rewards read each completion as a message list (``completion[0]["content"]``,
+    ``trl/rewards/accuracy_rewards.py:67``, ``format_rewards.py:48``), which TRL passes for
+    conversational prompts only; for text prompts it passes the text
+    (``grpo_trainer.py:2297-2309``). A text completion is handed over as the one assistant
+    message TRL makes of a conversational one (``:2308``), so the reward reads both row
+    formats; ``functools.wraps`` keeps the name TRL logs it under.
+    """
+    import functools
+
+    import trl.rewards
+
+    func = getattr(trl.rewards, name)
+
+    @functools.wraps(func)
+    def reward(completions: list[Any], **kwargs: Any) -> list[float | None]:
+        messages = [
+            [{"role": "assistant", "content": c}] if isinstance(c, str) else c for c in completions
+        ]
+        return func(messages, **kwargs)
+
+    return reward
+
+
+def model_reward(spec: str, *, training: bool = False) -> Any:
+    """A reward model (``rm:<id>@<revision>``, or ``rm:<directory>``, such as a reward run's
+    ``export-native``) as a GRPO reward function, for
+    :func:`actuator.probes.reward.reward_functions`: the sequence classifier at the pinned
+    revision (:func:`model_class`) and its tokenizer, scoring each prompt and completion
+    exactly as TRL 1.14.2 scores a reward model it is given (``grpo_trainer.py:1700-1715``):
+    conversational rows through the reward model's chat template (TRL's
+    ``apply_chat_template``), text rows joined, padded on the right without added special
+    tokens, the first logit as the reward, under ``inference_mode``; its pad token is the end
+    of sequence where it names none, written into its config (``:571-586``).
+
+    A function rather than the model itself, because the gate grades the held-out answers with
+    the same reward functions outside any trainer (``measure.grade``) and calls each with TRL's
+    reward-function signature; so training and the gate score with one rule. The model moves
+    to the device the run computes on (accelerate's ``PartialState``, the trainer's
+    ``accelerator.device``, as TRL places a reward model, ``:1169-1176``) at its first call.
+    For a trainer (``training``: the GRPO builder, whose trainer calls it every step) it stays
+    there, as TRL keeps a reward model it is given. Otherwise (the held-out reward score, which
+    the launching process runs before the training stage starts) each call gives the device
+    back once it has scored: the model's copy there is dropped, moved back to the CPU, and its
+    memory freed as the measurement frees a model's (``measure._release``: ``gc``, then the
+    device's ``empty_cache``), so the launching process holds no reward model on the GPU while
+    the training stage trains. Logged under the repository's name, as TRL names a reward model
+    (``:543-544``)."""
+    import torch
+    from accelerate import PartialState
+    from trl.data_utils import apply_chat_template, is_conversational
+
+    from actuator.adapters.loading import loaders
+
+    source, revision = hub_source(spec)
+    models, tokenizers = loaders("reward", None)  # a reward model scores text
+    model = models.from_pretrained(source, revision=revision).eval()
+    tokenizer = tokenizers.from_pretrained(source, revision=revision)
+    if tokenizer.pad_token_id is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    model.config.get_text_config().pad_token_id = tokenizer.pad_token_id
+
+    def reward(prompts: list[Any], completions: list[Any], **_: Any) -> list[float]:
+        if is_conversational({"prompt": prompts[0]}):
+            texts = [
+                apply_chat_template({"messages": p + c}, tokenizer)["text"]
+                for p, c in zip(prompts, completions, strict=True)
+            ]
+        else:
+            texts = [p + c for p, c in zip(prompts, completions, strict=True)]
+        device = PartialState().device
+        if model.device != device:
+            model.to(device)
+        inputs = tokenizer(
+            text=texts,
+            return_tensors="pt",
+            padding=True,
+            padding_side="right",
+            add_special_tokens=False,
+        ).to(device)
+        with torch.inference_mode():
+            scores = model(**inputs).logits[:, 0].float().tolist()
+        if not training:
+            from actuator.adapters.trl.measure import _release
+
+            del inputs
+            model.to("cpu")
+            _release(str(device))
+        return scores
+
+    reward.__name__ = Path(source).name or source
+    return reward
+
+
+def group_size_problem(recipe: ApplianceRecipe, processes: int) -> str | None:
+    """Why a GRPO step on ``processes`` processes would not sample whole groups of answers, or
+    ``None`` (and ``None`` for every other method). Asked before anything is spent: by the
+    launcher with ``--gpus`` as the count, by the run with its own.
+
+    TRL 1.14.2's own rules for one step's answers (``GRPOConfig.__post_init__``,
+    ``grpo_config.py:1083-1128``), each refused here rather than raised from inside the config,
+    which is built after the untouched model was measured: ``trainer_args`` may set
+    ``generation_batch_size`` or ``steps_per_generation``, not both (``:1100-1103``); a
+    ``generation_batch_size`` is whole global batches (per-device batch × processes,
+    ``:1088-1097``); otherwise a step samples per-device batch × processes × steps per
+    generation, the gradient accumulation unless set (``:1085-1087``, ``:1098-1099``); TRL
+    samples ``num_generations`` answers to each prompt (8 unless ``trainer_args`` sets it,
+    ``:479-485``), at least 2 (``:1124-1128``), and the answers a step samples are whole groups
+    of them (``:1116-1122``); with ``training.select_best``, an evaluation batch holds whole
+    groups too (``:1105-1114``). Each sentence names the numbers and the key that fixes them, and
+    ends as a refusal before spending does (its caller, ``flows.refuse_before_spending``, raises
+    it as it is)."""
+    if recipe.transform.kind != "grpo":
+        return None
+    import math
+
+    from trl import GRPOConfig
+
+    settings, extra = recipe.trainer_settings, recipe.trainer_args
+    group = extra.get("num_generations", GRPOConfig.num_generations)
+    per_device = settings.per_device_train_batch_size
+    generation, steps = extra.get("generation_batch_size"), extra.get("steps_per_generation")
+    if generation is not None and steps is not None:
+        return (
+            "trainer_args sets both generation_batch_size and steps_per_generation, two ways of "
+            "saying how many answers one step samples, and TRL takes one of them. Keep one. "
+            "Nothing was run."
+        )
+    if group < 2:
+        return (
+            f"trainer_args.num_generations is {group}: GRPO compares at least 2 answers to each "
+            f"prompt to learn which is better. Set it to 2 or more. Nothing was run."
+        )
+    if settings.select_best:
+        # TRL's rule for the development rows (grpo_config.py:1105-1114): an evaluation batch
+        # holds whole groups of num_generations_eval answers, else num_generations.
+        scored = extra.get("num_generations_eval") or group
+        per_eval = extra.get("per_device_eval_batch_size", GRPOConfig.per_device_eval_batch_size)
+        if per_eval * processes % scored:
+            return (
+                f"training.select_best scores {scored} answers to each development prompt "
+                f"(TRL's num_generations_eval, else num_generations), so one evaluation batch "
+                f"must hold whole groups of {scored}, and this run evaluates {per_eval * processes} "
+                f"at a time ({per_eval} per device × {processes} process(es)). Set trainer_args: "
+                f"{{per_device_eval_batch_size: N}} with N × {processes} a multiple of {scored}. "
+                f"Nothing was run."
+            )
+    whole = per_device * processes
+    if generation is not None:
+        if generation % whole == 0 and generation % group == 0:
+            return None
+        return (
+            f"trainer_args.generation_batch_size is {generation}, and the answers one step samples "
+            f"must be whole batches of {whole} ({per_device} per device × {processes} "
+            f"process(es)) and whole groups of {group} (TRL's num_generations). Set it to a "
+            f"multiple of {math.lcm(whole, group)}. Nothing was run."
+        )
+    steps, per = (
+        (steps, "steps_per_generation")
+        if steps is not None
+        else (settings.gradient_accumulation_steps, "gradient accumulation steps")
+    )
+    batch = whole * steps
+    if batch % group == 0:
+        return None
+    other = (
+        f", or trainer_args: {{num_generations: N}} with N at least 2 that divides {batch}"
+        if batch >= 2
+        else ""
+    )
+    return (
+        f"GRPO compares {group} answers to each prompt (TRL's num_generations), so the answers "
+        f"one step samples must be a multiple of {group}, and this run samples {batch} "
+        f"({per_device} per device × {processes} process(es) × {steps} {per}). Set "
+        f"training.per_device_train_batch_size to {group}{other}. Nothing was run."
+    )
+
+
+def _name_by_snapshot(recipe: ApplianceRecipe, model: Any) -> None:
+    """Name the model by its pinned snapshot (:func:`pinned_snapshot`), so that TRL's reloads
+    by name load the pinned bytes.
+
+    TRL reloads a GRPO policy by name twice: colocated vLLM is built on
+    ``model.name_or_path`` with no revision (``trl/generation/vllm_generation.py:347-361``),
+    and a full-weight run's reference, when ``beta`` is above 0, on
+    ``config._name_or_path`` (``grpo_trainer.py:986-995``). For a Hub model transformers
+    sets both to the repo id without its revision (``modeling_utils.py:4279``, ``:1339``),
+    so each would load the Hub's ``main``, not the revision the recipe pins. The snapshot is
+    the Hub cache's directory for that revision, where transformers already put the files it
+    loaded (:data:`HF_WEIGHTS`, what vLLM and transformers load). Asked only where TRL reloads
+    by name (server mode's vLLM loads the revision the launcher passes it). TRL reloads in its
+    trainer's constructor, after PEFT has recorded the folder as the adapter's base
+    (``grpo_trainer.py:460``, ``distillation_trainer.py:591``; peft 0.21.2
+    ``mapping_func.py:139-142``), so once the trainer is built :func:`name_as_recipe` names the
+    model and its adapter as the recipe does. transformers leaves the name out of a saved
+    model's ``config.json`` (``configuration_utils.py:1058-1059``).
+    """
+    snapshot = str(pinned_snapshot(recipe.model, HF_WEIGHTS))
+    model.config.name_or_path = snapshot
+    model.name_or_path = snapshot
+
+
+def name_as_recipe(recipe: ApplianceRecipe, model: Any) -> None:
+    """Name the built trainer's ``model`` as the recipe names it (on the actuator, trl and unsloth
+    engines; the mlx engine builds no trainer and keeps no adapter): the name transformers gives a
+    model loaded by the recipe's location (a Hub model's repository id
+    without its revision, transformers 5.15.1 ``modeling_utils.py:4279``, ``:1339``; a local
+    folder as written), set on the model, its config and every adapter PEFT holds on it. Called
+    by ``appliance.build_trainer`` once the method's trainer exists.
+
+    Two loads name the model by its pinned snapshot folder, so that the pinned bytes are the ones
+    loaded: :func:`_name_by_snapshot`, for TRL's reloads by name, which are done once the trainer
+    exists (TRL 1.14.2: colocated vLLM, ``generation/vllm_generation.py:287``, ``:347-361``, built
+    at ``trainer/grpo_trainer.py:1080`` and ``trainer/distillation_trainer.py:827``; a
+    full-weight reference, ``grpo_trainer.py:995``), and ``unsloth.load``, whose vLLM loads that
+    folder in Unsloth's loader. PEFT records the model's name as the adapter's base where the
+    adapter is applied (peft 0.21.2 ``mapping_func.py:139-142``) and writes it to
+    ``adapter_config.json``, and the card it writes beside an adapter takes ``base_model:`` and a
+    ``base_model:adapter:`` tag from the names set here (``peft_model.py:1697-1698``,
+    ``:1731-1734``). So every adapter the run saves (its checkpoints, ``adapter/``, the sharded
+    save's ``adapter_config.json``) names its base as the recipe does, never by a folder of the
+    Hub cache. PEFT's save would read the name back to ask the Hub whether the vocabulary was
+    resized (``utils/save_and_load.py:298-332``); every save the run makes is told to write no
+    embedding layer whole instead (``appliance.build_trainer``)."""
+    name, _ = hub_source(recipe.model)
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    base.config.name_or_path = name
+    base.name_or_path = name
+    for adapter in getattr(model, "peft_config", {}).values():
+        adapter.base_model_name_or_path = name

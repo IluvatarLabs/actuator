@@ -1,0 +1,26 @@
+# `actuator search` over recipes/examples/guard-sft.yaml (needs the [search] extra):
+#   HF_HUB_OFFLINE=1 actuator search recipes/searches/search-guard-sft.yaml --out examples/out/search-guard-sft
+#   actuator explain examples/out/search-guard-sft
+# Each trial is the base recipe with a sampled budget.steps, run as an ordinary `actuator run`.
+# splits.seed divides the format-invariants items into dev (ranks the trials) and unseen
+# (read once, for the chosen run and the base recipe's own run, compared item by item).
+# Budget: 3 trials, the best 1 re-run with 2 more seeds: at most six runs with the base.
+# A configuration already run, the base recipe's own included, costs no run: its record answers.
+# run.seed is not a dimension: seeds are noise, and the re-seeds measure it.
+version: 1
+base: recipes/examples/guard-sft.yaml
+
+space:
+  budget.steps: {choices: [5, 20, 60]}
+
+objective:
+  probe: format-invariants        # fraction of items in the declared output shape
+
+budget:
+  trials: 3                       # required: no default trial count
+  finalists: 1
+  reseeds: 2
+
+splits:
+  seed: 0
+  dev_fraction: 0.5
