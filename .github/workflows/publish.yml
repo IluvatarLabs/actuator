@@ -1,0 +1,107 @@
+# Optional PyPI Trusted Publisher (OIDC) build and publish workflow.
+# On release publication, the workflow stays idle until repository variable
+# ENABLE_PYPI_PUBLISH is explicitly set to 'true' (after registering the PyPI package
+# and Trusted Publisher). Manual workflow_dispatch runs default to a dry-run build and
+# wheel verification unless publish=true is selected.
+name: publish
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish built distributions to PyPI via Trusted Publisher (leave false for dry-run verification)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || vars.ENABLE_PYPI_PUBLISH == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - uses: astral-sh/setup-uv@v5
+
+      - name: Build wheel and sdist
+        run: uv build --out-dir dist
+
+      - name: Verify wheel contents
+        run: |
+          python - <<'PY'
+          import pathlib
+          import zipfile
+
+          dist = pathlib.Path("dist")
+          wheels = sorted(dist.glob("*.whl"))
+          sdists = sorted(dist.glob("*.tar.gz"))
+          assert len(wheels) == 1, f"expected 1 wheel, found {wheels}"
+          assert len(sdists) == 1, f"expected 1 sdist, found {sdists}"
+
+          with zipfile.ZipFile(wheels[0]) as archive:
+              names = set(archive.namelist())
+
+          assert "actuator/recipes/catalog_data/index.json" in names, "missing catalog_data/index.json"
+          catalog_yamls = [
+              n for n in names if n.startswith("actuator/recipes/catalog_data/") and n.endswith(".yaml")
+          ]
+          assert len(catalog_yamls) >= 30, f"expected 30+ catalog YAMLs, found {len(catalog_yamls)}"
+
+          assert "actuator/ui/static/index.html" in names, "missing actuator/ui/static/index.html"
+          static_assets = [n for n in names if n.startswith("actuator/ui/static/assets/")]
+          assert static_assets, "missing compiled assets under actuator/ui/static/assets/"
+
+          web_sources = [n for n in names if n.startswith("actuator/ui/web/")]
+          assert not web_sources, f"wheel must exclude actuator/ui/web/: {web_sources[:5]}"
+
+          for required in (
+              "actuator/__init__.py",
+              "actuator/cli/agent_docs.py",
+              "actuator/control/__init__.py",
+              "actuator/server/api.py",
+          ):
+              assert required in names, f"wheel missing {required}"
+
+          print(f"Verified {wheels[0].name}: {len(names)} entries, {len(catalog_yamls)} catalog recipes")
+          print(f"Verified {sdists[0].name}")
+          PY
+
+      - name: Upload built distributions
+        uses: actions/upload-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish to PyPI
+    needs: build
+    if: (github.event_name == 'release' && vars.ENABLE_PYPI_PUBLISH == 'true') || (github.event_name == 'workflow_dispatch' && inputs.publish == true)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/p/actuator
+    permissions:
+      id-token: write
+    steps:
+      - name: Download built distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Publish distributions to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1

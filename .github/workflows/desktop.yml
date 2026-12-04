@@ -1,0 +1,201 @@
+# Cross-platform Tauri 2 desktop installers for macOS (Apple Silicon), Windows, and Linux.
+# Runs on version tags (v*) to attach installers to the GitHub Release, or manually via
+# workflow_dispatch (defaulting to a dry-run build that only uploads workflow artifacts).
+name: desktop
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Attach built installers to a GitHub Release (leave false for dry-run artifact builds)"
+        type: boolean
+        required: false
+        default: false
+      tag:
+        description: "Release tag to attach to when release=true on a branch (defaults to v<version>)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    name: Build (${{ matrix.artifact_suffix }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - artifact_suffix: macos-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            tauri_args: --target aarch64-apple-darwin --bundles dmg,app
+          - artifact_suffix: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            tauri_args: --target x86_64-pc-windows-msvc --bundles nsis
+          - artifact_suffix: linux-x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            tauri_args: --target x86_64-unknown-linux-gnu --bundles appimage,deb
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: actuator/ui/web/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+
+      - name: Install Linux Tauri system libraries
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Build Studio web frontend
+        working-directory: actuator/ui/web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Install Tauri CLI
+        working-directory: desktop
+        run: npm install
+
+      - name: Run Rust unit tests
+        working-directory: desktop/src-tauri
+        run: cargo test --lib
+
+      # Omitting tagName/releaseName keeps tauri-action in build-only mode so dry-run
+      # workflow_dispatch runs never touch GitHub Releases and matrix jobs never race
+      # to create the same release.
+      - name: Build Tauri 2 bundles
+        uses: tauri-apps/tauri-action@v0
+        with:
+          projectPath: desktop
+          tauriScript: npm run tauri
+          args: ${{ matrix.tauri_args }}
+
+      - name: Collect and verify installers
+        shell: bash
+        env:
+          TARGET_OS: ${{ matrix.os }}
+          TARGET_TRIPLE: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          mkdir -p desktop-dist
+          BUNDLE_DIR="desktop/src-tauri/target/${TARGET_TRIPLE}/release/bundle"
+          VERSION="$(node -p "require('./desktop/src-tauri/tauri.conf.json').version")"
+
+          case "$TARGET_OS" in
+            macos-latest)
+              cp "$BUNDLE_DIR"/dmg/*.dmg desktop-dist/
+              tar -C "$BUNDLE_DIR/macos" -czf "desktop-dist/Actuator_${VERSION}_aarch64.app.tar.gz" "Actuator.app"
+              ls -1 desktop-dist/*.dmg desktop-dist/*.app.tar.gz >/dev/null
+              ;;
+            windows-latest)
+              cp "$BUNDLE_DIR"/nsis/*.exe desktop-dist/
+              ls -1 desktop-dist/*.exe >/dev/null
+              ;;
+            ubuntu-22.04)
+              cp "$BUNDLE_DIR"/appimage/*.AppImage desktop-dist/
+              cp "$BUNDLE_DIR"/deb/*.deb desktop-dist/
+              ls -1 desktop-dist/*.AppImage desktop-dist/*.deb >/dev/null
+              ;;
+            *)
+              echo "Unexpected runner OS: $TARGET_OS" >&2
+              exit 1
+              ;;
+          esac
+
+          ls -lh desktop-dist/
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: actuator-desktop-${{ matrix.artifact_suffix }}
+          path: desktop-dist/*
+          if-no-files-found: error
+
+  release:
+    name: Attach installers to GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release == true)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Download built installers
+        uses: actions/download-artifact@v4
+        with:
+          pattern: actuator-desktop-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum * > checksums-sha256.txt
+          cat checksums-sha256.txt
+
+      - name: Upload installers to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            TAG="$GITHUB_REF_NAME"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            VERSION="$(python3 -c 'import json; print(json.load(open("desktop/src-tauri/tauri.conf.json"))["version"])')"
+            TAG="v${VERSION}"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          elif [ -f "docs/releases/${TAG}.md" ]; then
+            gh release create "$TAG" release-assets/* \
+              --target "$GITHUB_SHA" \
+              --title "Actuator ${TAG}" \
+              --notes-file "docs/releases/${TAG}.md" \
+              --draft
+          else
+            gh release create "$TAG" release-assets/* \
+              --target "$GITHUB_SHA" \
+              --title "Actuator ${TAG}" \
+              --generate-notes \
+              --draft
+          fi

@@ -1,6 +1,7 @@
 //! Managed local FastAPI backend process, first-launch engine bootstrapper, and token handshake.
 
 use serde::Serialize;
+use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -39,7 +40,25 @@ pub struct BackendManager {
     inner: Arc<Mutex<ManagedProcess>>,
 }
 
+impl Default for BackendManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BackendManager {
+    fn command(program: impl AsRef<OsStr>) -> Command {
+        #[allow(unused_mut)]
+        let mut cmd = Command::new(program);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd
+    }
+
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(ManagedProcess {
@@ -104,7 +123,7 @@ impl BackendManager {
     }
 
     fn python_has_actuator(python: &Path) -> bool {
-        Command::new(python)
+        Self::command(python)
             .args([
                 "-c",
                 "import actuator.server.api, fastapi, uvicorn, multipart",
@@ -153,7 +172,7 @@ impl BackendManager {
         std::fs::create_dir_all(&data_dir)
             .map_err(|e| format!("could not create app data dir: {e}"))?;
 
-        let has_uv = Command::new("uv")
+        let has_uv = Self::command("uv")
             .arg("--version")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -163,7 +182,7 @@ impl BackendManager {
 
         if has_uv {
             Self::emit_progress(app, "bootstrap", "Creating isolated Python runtime via uv...", 0.4);
-            let status = Command::new("uv")
+            let status = Self::command("uv")
                 .args(["venv", "--python", "3.12"])
                 .arg(&managed_env)
                 .status()
@@ -177,7 +196,7 @@ impl BackendManager {
                 "Installing Actuator server and Documents reader (markitdown)...",
                 0.65,
             );
-            let install = Command::new("uv")
+            let install = Self::command("uv")
                 .args([
                     "pip",
                     "install",
@@ -193,7 +212,7 @@ impl BackendManager {
         } else {
             let base_py = if cfg!(target_os = "windows") { "python" } else { "python3" };
             Self::emit_progress(app, "bootstrap", "Creating isolated Python environment...", 0.4);
-            let venv = Command::new(base_py)
+            let venv = Self::command(base_py)
                 .args(["-m", "venv"])
                 .arg(&managed_env)
                 .status()
@@ -207,7 +226,7 @@ impl BackendManager {
                 "Installing Actuator server and Documents reader (markitdown)...",
                 0.65,
             );
-            let pip = Command::new(&managed_python)
+            let pip = Self::command(&managed_python)
                 .args(["-m", "pip", "install", "actuator[app,documents]"])
                 .status()
                 .map_err(|e| format!("failed to run pip install: {e}"))?;
@@ -238,7 +257,7 @@ impl BackendManager {
         let base_url = format!("http://127.0.0.1:{port}");
 
         Self::emit_progress(app, "starting", "Starting local Actuator backend...", 0.9);
-        let child = Command::new(&python)
+        let child = Self::command(&python)
             .args([
                 "-m",
                 "actuator.cli",
@@ -415,6 +434,36 @@ impl BackendManager {
         if let Some(mut child) = child {
             Self::terminate_child(&mut child, Duration::from_secs(5));
         }
+    }
+}
+
+#[cfg(test)]
+mod common_tests {
+    use super::*;
+
+    #[test]
+    fn env_python_path_matches_platform_layout() {
+        let env_dir = Path::new("managed-env");
+        let python = BackendManager::env_python_path(env_dir);
+        #[cfg(target_os = "windows")]
+        assert_eq!(python, env_dir.join("Scripts").join("python.exe"));
+        #[cfg(not(target_os = "windows"))]
+        assert_eq!(python, env_dir.join("bin").join("python"));
+    }
+
+    #[test]
+    fn pick_free_port_returns_nonzero_port() {
+        let port = BackendManager::pick_free_port().expect("allocate loopback port");
+        assert!(port > 0);
+    }
+
+    #[test]
+    fn new_backend_starts_not_ready() {
+        let info = BackendManager::new().info();
+        assert!(!info.ready);
+        assert!(!info.bootstrapped);
+        assert_eq!(info.port, 0);
+        assert!(info.error.is_none());
     }
 }
 

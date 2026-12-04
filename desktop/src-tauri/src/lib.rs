@@ -191,7 +191,7 @@ pub fn run() {
                     return;
                 }
                 if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.eval(&format!(
+                    let _ = win.eval(format!(
                         "window.dispatchEvent(new CustomEvent('actuator:menu', {{ detail: '{id}' }}));"
                     ));
                 }

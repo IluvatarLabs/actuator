@@ -1,11 +1,18 @@
 //! Cross-platform idle-sleep inhibition while training or export jobs are active.
 
+#[cfg(not(target_os = "windows"))]
 use std::process::{Child, Command, Stdio};
 
 pub struct SleepGuard {
     active: bool,
     #[cfg(not(target_os = "windows"))]
     helper: Option<Child>,
+}
+
+impl Default for SleepGuard {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SleepGuard {
@@ -86,5 +93,18 @@ impl SleepGuard {
 impl Drop for SleepGuard {
     fn drop(&mut self) {
         self.set_active(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sleep_guard_starts_inactive_and_disabling_is_idempotent() {
+        let mut guard = SleepGuard::new();
+        assert!(!guard.active);
+        guard.set_active(false);
+        assert!(!guard.active);
     }
 }
