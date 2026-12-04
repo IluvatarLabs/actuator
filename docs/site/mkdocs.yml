@@ -6,8 +6,10 @@
 #   mkdocs build -f docs/site/mkdocs.yml -d <a directory outside the repository>
 #
 # MkDocs refuses a site_dir inside docs_dir, hence -d. Offline: the built-in theme
-# and search, no plugin. It is not published anywhere. View the build
-# served, not opened from disk (its directory URLs, `page/`, need a server):
+# and search, no plugin. This repository publishes no documentation site itself: the
+# Iluvatar Labs website serves a copy of these pages, without the README front page,
+# under https://iluvatarlabs.com/actuator/ (see .github/workflows/docs.yml). View a local
+# build served, not opened from disk (its directory URLs, `page/`, need a server):
 #   python -m http.server -d <that directory>
 site_name: Actuator
 docs_dir: ../..
