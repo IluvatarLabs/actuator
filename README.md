@@ -113,6 +113,35 @@ Verdict: IMPROVED (advisory pass)
 
 ---
 
+## Measured Benchmarks (`v0.2.0`)
+
+Measured on a single **NVIDIA RTX PRO 6000 (96 GB)** against **Unsloth `2026.11.9`** at `64 steps` with matched hyperparameters, datasets (`Alpaca` / `UltraFeedback`), and adapted LoRA layer counts (medians across 3 seeds unless noted; single GPU process; `<2%` VRAM deltas counted as ties):
+
+| Workload | Unsloth `2026.11.9` (Wall / Step / VRAM) | Actuator `--no-eval` (Wall / Step / VRAM) | Actuator `--eval fast` (with 200-row Verdict + EOS check) |
+| --- | --- | --- | --- |
+| **`unsloth/Qwen3-4B-Base` QLoRA** (3 seeds, 252 layers) | 178.0s / 0.692s / 4,306 MiB | **129.8s (-27.1%)** / **0.608s (-12.1%)** / **3,944 MiB (-8.4%)** | 184.9s / **0.606s (-12.5%)** / **4,030 MiB (-6.4%)** |
+| **`unsloth/Llama-3.1-8B` QLoRA** (3 seeds, 224 layers) | 231.2s / 0.711s / 7,388 MiB | **204.3s (-11.6%)** / 0.703s (tie) / **7,146 MiB (-3.3%)** | 241.2s (+10.0s) / 0.700s (tie) / **7,184 MiB (-2.8%)** |
+| **`unsloth/Qwen3-4B-Base` LoRA** (3 seeds, 252 layers) | 180.7s / 0.619s / 9,408 MiB | 206.2s\* / **0.514s (-16.9%)** / 9,230 MiB (tie) | **169.1s (-6.4%)** / **0.536s (-13.4%)** / 9,430 MiB (tie) |
+| **`unsloth/gpt-oss-20b-BF16` LoRA** (1 seed, 144 layers) | 533.1s / 1.569s / 43,990 MiB | **511.7s (-4.0%)** / **1.090s (-30.5%)** / 44,238 MiB (tie) | 567.9s (+34.8s) / **1.025s (-34.6%)** / 44,162 MiB (tie) |
+| **`Qwen/Qwen2.5-7B-Instruct` DPO** (3 seeds, 196 layers) | 394.1s / **2.960s** / 16,830 MiB | **370.1s (-6.1%)** / 3.354s (+13.3%) / 16,764 MiB (tie) | 574.6s (+180.5s) / 3.966s / 17,132 MiB (tie) |
+
+\* *`Qwen3-4B` LoRA `--no-eval` warm low-load seed finished in 126.9s (-19.7%); two seeds saw cold compile or host CPU contention. `Qwen2.5-7B` DPO steady step and `--eval fast` overhead are open optimization targets.*
+
+### Closed-Loop Catastrophic Forgetting Protection (`Qwen/Qwen2.5-7B-Instruct` LoRA SFT)
+
+Fine-tuning `Qwen/Qwen2.5-7B-Instruct` on `Alpaca` (64 steps, default LoRA SFT) improves held-out Alpaca NLL (`1.2424 → 0.9690`) but drops full **541-prompt `lm-eval 0.4.13` `ifeval`** accuracy by **-8.13 points** (`0.7172 → 0.6359`, paired `p = 1.55e-5`). Actuator's optional ML-native live-batch **Adaptive KL** runs in the same process with zero calibration runs and zero external replay data:
+
+| Configuration | Flags | Held-out Alpaca-256 NLL | 541-Prompt `ifeval` | Change vs. Uncontrolled (Paired `p`) | Peak VRAM |
+| --- | --- | ---: | ---: | --- | ---: |
+| **Untouched Base** | *(none)* | 1.2424 | **0.7172** (388/541) | baseline | — |
+| **Uncontrolled SFT** | *(none)* | **0.9690** | 0.6359 (344/541) | -8.13 pts vs. base (`p = 1.55e-5`) | 16,602 MiB |
+| **Balanced Adaptive KL** | `--preserve-kl 0.1 --adaptive-kl 0.15` | **0.9740** (98.2% gain kept) | **0.6784** (367/541) | **+4.25 pts** (`p = 0.0032`) | 20,982 MiB |
+| **Tight Adaptive KL** | `--preserve-kl 0.2 --adaptive-kl 0.05` | **1.0462** (256/256 rows improved) | **0.7153** (387/541) | **+7.95 pts** (`p = 5.69e-6`; `p = 1.000` vs. base) | 20,982 MiB |
+
+See full tables and caveats in [docs/releases/v0.2.0.md](docs/releases/v0.2.0.md).
+
+---
+
 ## Everything in One Post-Training Stack
 
 - **Model-Agnostic Engine:** Discovers decoder layers, norms, and Gemma-style logit softcapping directly from module traits and `config.json`. Runs across Llama, Qwen3, Qwen3.5, Gemma 4, Mistral, MoE, and Vision architectures without family whitelists — and lets you swap `--engine unsloth`, `trl`, or `mlx` with one flag.
