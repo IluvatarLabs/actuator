@@ -3,7 +3,7 @@
 # including native mlx_lm held-out scoring (no float32 PyTorch fallback).
 #
 # Install MLX extra:
-#   pip install "actuator[mlx]"
+#   pip install "actuator[mlx] @ git+https://github.com/IluvatarLabs/actuator.git"
 # Run:
 #   actuator run recipes/catalog/sft/apple-silicon-mlx-qwen3-4b.yaml
 

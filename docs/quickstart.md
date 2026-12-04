@@ -12,19 +12,19 @@ Pick the install path that matches your machine:
 
 ```bash
 # Linux / WSL2 with an NVIDIA GPU (CUDA 12.x or 13.x, SM 7.5 Turing and newer)
-pip install "actuator[cuda]"
+pip install "actuator[cuda] @ git+https://github.com/IluvatarLabs/actuator.git"
 
 # Apple Silicon Mac (Apple M1 / Apple M2 / Apple M3 / Apple M4, native MLX)
-pip install "actuator[mlx]"
+pip install "actuator[mlx] @ git+https://github.com/IluvatarLabs/actuator.git"
 
 # CPU-only or lightweight validation / receipt inspection
-pip install actuator
+pip install "actuator @ git+https://github.com/IluvatarLabs/actuator.git"
 ```
 
 Using `uv`:
 
 ```bash
-uv tool install "actuator[cuda]"
+uv tool install "actuator[cuda] @ git+https://github.com/IluvatarLabs/actuator.git"
 ```
 
 Add optional features anytime without rebuilding your environment:

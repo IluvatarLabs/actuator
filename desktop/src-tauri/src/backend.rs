@@ -111,6 +111,19 @@ impl BackendManager {
         );
     }
 
+    fn install_spec() -> String {
+        if let Ok(explicit) = std::env::var("ACTUATOR_INSTALL_SPEC") {
+            let trimmed = explicit.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        format!(
+            "actuator[app,documents] @ https://github.com/IluvatarLabs/actuator/archive/refs/tags/v{}.tar.gz",
+            env!("CARGO_PKG_VERSION")
+        )
+    }
+
     fn env_python_path(env_dir: &Path) -> PathBuf {
         #[cfg(target_os = "windows")]
         {
@@ -180,6 +193,7 @@ impl BackendManager {
             .map(|s| s.success())
             .unwrap_or(false);
 
+        let install_spec = Self::install_spec();
         if has_uv {
             Self::emit_progress(app, "bootstrap", "Creating isolated Python runtime via uv...", 0.4);
             let status = Self::command("uv")
@@ -202,12 +216,12 @@ impl BackendManager {
                     "install",
                     "--python",
                     &managed_python.to_string_lossy(),
-                    "actuator[app,documents]",
+                    &install_spec,
                 ])
                 .status()
                 .map_err(|e| format!("failed to install actuator extras: {e}"))?;
             if !install.success() {
-                return Err("Could not install actuator[app,documents] into managed environment".into());
+                return Err(format!("Could not install {install_spec} into managed environment"));
             }
         } else {
             let base_py = if cfg!(target_os = "windows") { "python" } else { "python3" };
@@ -227,11 +241,11 @@ impl BackendManager {
                 0.65,
             );
             let pip = Self::command(&managed_python)
-                .args(["-m", "pip", "install", "actuator[app,documents]"])
+                .args(["-m", "pip", "install", &install_spec])
                 .status()
                 .map_err(|e| format!("failed to run pip install: {e}"))?;
             if !pip.success() {
-                return Err("pip install actuator[app,documents] did not succeed".into());
+                return Err(format!("pip install {install_spec} did not succeed"));
             }
         }
 
@@ -440,6 +454,15 @@ impl BackendManager {
 #[cfg(test)]
 mod common_tests {
     use super::*;
+
+    #[test]
+    fn install_spec_targets_github_release_tarball() {
+        let spec = BackendManager::install_spec();
+        if std::env::var("ACTUATOR_INSTALL_SPEC").is_err() {
+            assert!(spec.starts_with("actuator[app,documents] @ https://github.com/IluvatarLabs/actuator/archive/refs/tags/v"));
+            assert!(spec.ends_with(".tar.gz"));
+        }
+    }
 
     #[test]
     fn env_python_path_matches_platform_layout() {

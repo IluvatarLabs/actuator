@@ -5,7 +5,7 @@ Train reasoning, coding, and multi-turn tool-using models on **one GPU with 4-bi
 Install the RL extra first:
 
 ```bash
-pip install "actuator[cuda,rl]"
+pip install "actuator[cuda,rl] @ git+https://github.com/IluvatarLabs/actuator.git"
 ```
 
 ---
@@ -42,12 +42,12 @@ Start training agents immediately without writing environment glue or provisioni
 
 | Environment | Description |
 | --- | --- |
-| `env:gsm8k` | Grade-school math reasoning verified with `math-verify` |
+| `env:math-verify` | Exact symbolic and numeric math reasoning verified with `math-verify` |
 | `env:python-exec` | Sandboxed Python code execution against hidden unit tests |
-| `env:tool-calling` | Multi-turn structured JSON schema & function-calling tasks |
-| `env:sql` | SQLite query generation verified against real query results |
-| `env:bash-file` | Safe isolated file-manipulation and shell reasoning tasks |
-| `env:format-constraints` | Strict structural and constraint-following adherence |
+| `env:json-schema` | Strict JSON validity and recursive JSON Schema conformance |
+| `env:tool-call` | Multi-turn calculator, search, and KV-store function calling |
+| `env:sql-exec` | In-memory SQLite query generation verified against real query results |
+| `env:format-follow` | Verifiable structural and instruction-following constraints (IFEval-style) |
 
 Run any built-in environment directly:
 
@@ -76,7 +76,7 @@ See [rl/grpo-verifiers-env.yaml](../recipes/catalog/rl/grpo-verifiers-env.yaml).
 Train software-engineering agents inside real Docker containers rewarded by each task's own test suite:
 
 ```bash
-pip install "actuator[cuda,rl,harbor]"
+pip install "actuator[cuda,rl,harbor] @ git+https://github.com/IluvatarLabs/actuator.git"
 actuator train harbor:terminal-bench-sample --model Qwen/Qwen3-8B --gpus 2 --out runs/harbor-agent
 ```
 

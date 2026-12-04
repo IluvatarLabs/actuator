@@ -3,7 +3,7 @@
 # zero-advantage group filtering for minimal single-GPU VRAM.
 #
 # Install RL extra:
-#   pip install "actuator[cuda,rl]"
+#   pip install "actuator[cuda,rl] @ git+https://github.com/IluvatarLabs/actuator.git"
 # Run:
 #   actuator run recipes/catalog/rl/grpo-qwen3-4b-math-1gpu.yaml
 

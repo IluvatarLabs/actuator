@@ -1,6 +1,6 @@
 # Harbor Docker Container Coding-Agent RL
 # Runs each coding task inside an isolated Docker container and rewards passing tests.
-# Requires Docker and the harbor extra: pip install "actuator[cuda,rl,harbor]"
+# Requires Docker and the harbor extra: pip install "actuator[cuda,rl,harbor] @ git+https://github.com/IluvatarLabs/actuator.git"
 #
 # Run:
 #   actuator run recipes/catalog/rl/grpo-harbor-coding-agent.yaml --gpus 2

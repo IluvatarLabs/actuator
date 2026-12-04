@@ -6,11 +6,11 @@ Train models on your own files, PDFs, or datasets without opening a terminal —
 
 ## 1. Actuator Desktop App (Windows, macOS, Linux)
 
-Actuator Desktop is a lightweight (~25 MB) native **Tauri 2** application bundling the complete React + TypeScript interface and PDF/DOCX document extraction out of the box:
+Actuator Desktop is a lightweight native **Tauri 2** application bundling the complete React + TypeScript interface and first-launch PDF/DOCX document extraction out of the box (download from [GitHub Releases](https://github.com/IluvatarLabs/actuator/releases/latest)):
 
-- **Windows:** `.exe` installer (uses local NVIDIA GPU / WSL2 or connects to a remote GPU server)
-- **macOS (Apple Silicon):** `.dmg` universal/arm64 installer (native Apple Silicon MLX training + remote GPU attach)
-- **Linux:** `.AppImage` and `.deb` packages
+- **Windows:** `.exe` NSIS installer (~1.8 MB; uses local NVIDIA GPU / WSL2 or connects to a remote GPU server)
+- **macOS (Apple Silicon):** `.dmg` installer (~4.0 MB; native Apple Silicon MLX training + remote GPU attach)
+- **Linux:** `.deb` (~3.2 MB) and portable `.AppImage` packages
 
 ### Native Desktop Features
 
@@ -25,7 +25,7 @@ Actuator Desktop is a lightweight (~25 MB) native **Tauri 2** application bundli
 Prefer running from an existing Python install or on a headless GPU box?
 
 ```bash
-pip install "actuator[app]"
+pip install "actuator[app] @ git+https://github.com/IluvatarLabs/actuator.git"
 actuator ui
 ```
 

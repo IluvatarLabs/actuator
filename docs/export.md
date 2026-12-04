@@ -30,7 +30,7 @@ ollama run my-model:q4_k_m
 ### vLLM (`llm-compressor`)
 
 ```bash
-pip install "actuator[vllm-export]"
+pip install "actuator[vllm-export] @ git+https://github.com/IluvatarLabs/actuator.git"
 
 # FP8 dynamic quantization (Ada / Hopper / Blackwell GPUs)
 actuator export runs/my-run/export-native --vllm FP8_DYNAMIC --out runs/my-run-fp8
@@ -89,7 +89,7 @@ actuator push runs/my-run/export-native --repo your-username/my-model
 Actuator runs your `mergekit` YAML unchanged, writes the merged checkpoint to `DIR/model`, and automatically judges the merge against **every input parent model** (on `format-invariants` by default, or on your own `--data` rows):
 
 ```bash
-pip install "actuator[merge]"
+pip install "actuator[merge] @ git+https://github.com/IluvatarLabs/actuator.git"
 
 actuator merge recipes/catalog/transform/merge-slerp-qwen3-8b.yaml \
   --out runs/my-slerp-merge \
@@ -107,7 +107,7 @@ Ready-to-edit SLERP and TIES configs ship in [recipes/catalog/transform/](../rec
 Remove over-refusals with `heretic` and get an honest side-by-side Verdict showing refusal-rate drop, KL divergence from the original model, and whether format-following or your `--data` task accuracy degraded:
 
 ```bash
-pip install "actuator[heretic]"
+pip install "actuator[heretic] @ git+https://github.com/IluvatarLabs/actuator.git"
 
 actuator abliterate Qwen/Qwen3-8B --out runs/qwen3-8b-abliterated --data my-eval.jsonl
 actuator explain runs/qwen3-8b-abliterated/against-1 --plain
