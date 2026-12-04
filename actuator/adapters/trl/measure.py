@@ -763,16 +763,41 @@ def _heldout(
         ]
         if not prompts:
             return [], []
-        texts, eos_flags, _settings = _greedy_detailed(
-            model,
-            tokenizer,
-            prompts,
-            max_new_tokens=bound,
-            batch_size=batch,
-            device=device,
-            sampled=sampled,
-            processor=processor,
+        # Small greedy inspection sets (e.g. 5 side-by-side examples with default batch 4) are
+        # memory-bandwidth bound during decode; batching all <=8 prompts into a single pass nearly
+        # halves wall-clock generation time with identical greedy tokens and EOS flags.
+        gen_batch = (
+            len(prompts)
+            if processor is None and not sampled and batch >= 4 and batch < len(prompts) <= 8
+            else batch
         )
+        import torch
+
+        try:
+            texts, eos_flags, _settings = _greedy_detailed(
+                model,
+                tokenizer,
+                prompts,
+                max_new_tokens=bound,
+                batch_size=gen_batch,
+                device=device,
+                sampled=sampled,
+                processor=processor,
+            )
+        except torch.cuda.OutOfMemoryError:
+            if gen_batch <= batch:
+                raise
+            torch.cuda.empty_cache()
+            texts, eos_flags, _settings = _greedy_detailed(
+                model,
+                tokenizer,
+                prompts,
+                max_new_tokens=bound,
+                batch_size=batch,
+                device=device,
+                sampled=sampled,
+                processor=processor,
+            )
         return texts, eos_flags
 
     if metric == "reward":
@@ -840,8 +865,15 @@ def _heldout(
             tokens = sum(count for _, count in mine)
             values.append(-sum(logp for logp, _ in mine) / tokens if tokens else None)
     elif "chosen" in rows[0]:  # preference pairs: DPO, ORPO, KTO
-        chosen = logps([(row["prompt"], _ended(row["chosen"], eos), row) for row in rows])
-        rejected = logps([(row["prompt"], _ended(row["rejected"], eos), row) for row in rows])
+        # Score chosen and rejected in one length-sorted pass to minimize padding waste.
+        both = logps(
+            [
+                *[(row["prompt"], _ended(row["chosen"], eos), row) for row in rows],
+                *[(row["prompt"], _ended(row["rejected"], eos), row) for row in rows],
+            ]
+        )
+        mid = len(rows)
+        chosen, rejected = both[:mid], both[mid:]
         values = [
             good - bad if good_tokens and bad_tokens else None
             for (good, good_tokens), (bad, bad_tokens) in zip(chosen, rejected, strict=True)
@@ -1311,50 +1343,147 @@ def _fused_nll_parts(model: Any) -> tuple[Any, Any] | None:
     return backbone, head
 
 
+_TRITON_NLL_PROBED: dict[tuple[Any, Any, int], bool] = {}
+"""Cached per-``(device, dtype, vocab)`` probe result for Actuator's Triton ``fused_token_nll``."""
+
+
+def _import_liger_ce() -> Any:
+    try:
+        from liger_kernel.transformers.functional import (
+            liger_fused_linear_cross_entropy,
+        )
+
+        return liger_fused_linear_cross_entropy
+    except ImportError:
+        return None
+
+
 def _fused_completion_nll(
     model: Any, examples: Sequence[tuple[list[int], list[int]]], batch_size: int, device: str,
     pad: int,
 ) -> list[tuple[float, int]] | None:
-    """:func:`completion_nll`'s per-row sums and token counts using Liger's fused linear
-    cross-entropy when CUDA, Liger, and trait checks (:func:`_fused_nll_parts`) permit it;
-    otherwise returns ``None`` so the caller uses :func:`completion_nll`."""
+    """:func:`completion_nll`'s per-row sums and token counts using Actuator's single-pass no-grad
+    Triton linear cross-entropy on CUDA (or Liger's fused linear cross-entropy as fallback) when
+    trait checks (:func:`_fused_nll_parts`) permit it; otherwise returns ``None`` so the caller
+    uses :func:`completion_nll`.
+
+    Compacts scored completion tokens (``target != -100``) before the output-head projection so
+    prompt and padding tokens never hit the vocabulary matmul, and length-sorts multi-batch inputs
+    to minimize right-padding waste while returning scores in the original row order."""
     if not str(device).startswith("cuda"):
         return None
     parts = _fused_nll_parts(model)
     if parts is None:
         return None
     backbone, head = parts
-    try:
-        from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
-    except ImportError:
-        return None
+    import importlib.util
+
     import torch
 
+    from actuator.adapters.trl.fastpath.attention import _HOST_RIGHT_PADDED
+
     at = head.weight.device
+    probe_key = (at, head.weight.dtype, int(head.weight.size(0)))
+    use_triton = (
+        at.type == "cuda"
+        and getattr(head, "bias", None) is None
+        and importlib.util.find_spec("triton") is not None
+    )
+    fp_loss: Any = None
+    if use_triton:
+        from actuator.adapters.trl.fastpath import loss as fp_loss
+
+        probed = _TRITON_NLL_PROBED.get(probe_key)
+        if probed is None:
+            probed = fp_loss._trial(head.weight.dtype, head.weight.size(0), at) is None
+            _TRITON_NLL_PROBED[probe_key] = probed
+        use_triton = probed
+    liger_fn: Any = None
+    if not use_triton:
+        liger_fn = _import_liger_ce()
+        if liger_fn is None:
+            return None
+
     no_cache = _no_cache_kwargs(backbone)
-    out: list[tuple[float, int]] = []
+
+    # Length-sort multi-batch scoring to tighten right-padding buckets; restore original order.
+    if len(examples) > batch_size:
+        order = sorted(range(len(examples)), key=lambda i: len(examples[i][0]), reverse=True)
+        ordered = [examples[i] for i in order]
+    else:
+        order = None
+        ordered = examples
+
+    scored: list[tuple[float, int]] = []
     with torch.no_grad():
-        for input_ids, attention, labels in _padded(examples, batch_size, pad):
+        for input_ids, attention, labels in _padded(ordered, batch_size, pad):
+            dev_ids = input_ids.to(device)
+            dev_attn = attention.to(device)
+            if isinstance(dev_attn, torch.Tensor):
+                setattr(dev_attn, _HOST_RIGHT_PADDED, (True, dev_attn._version))
             backbone_out = backbone(
-                input_ids=input_ids.to(device), attention_mask=attention.to(device), **no_cache
+                input_ids=dev_ids, attention_mask=dev_attn, **no_cache
             )
             last_hidden = getattr(backbone_out, "last_hidden_state", None)
             if last_hidden is None:
                 return None
             hidden = last_hidden[:, :-1].to(device=at, dtype=head.weight.dtype)
             targets = labels[:, 1:].to(at)
+            kept = targets != -100
+            flat_kept = kept.reshape(-1)
+            idx = torch.nonzero(flat_kept, as_tuple=False).squeeze(1)
+            counted = kept.sum(dim=1)
+            if idx.numel() == 0:
+                scored.extend((0.0, 0) for _ in range(targets.size(0)))
+                continue
+            hidden_kept = hidden.reshape(-1, hidden.shape[-1]).index_select(0, idx)
+            targets_kept = targets.reshape(-1).index_select(0, idx)
             with torch.cuda.device(at):
-                losses = liger_fused_linear_cross_entropy(
-                    hidden.reshape(-1, hidden.shape[-1]),
-                    head.weight,
-                    targets.reshape(-1),
-                    head.bias,
-                    ignore_index=-100,
-                    reduction="none",
-                ).view(targets.shape)
-            counted = (targets != -100).sum(dim=1)
-            out.extend(zip(losses.sum(dim=1).tolist(), counted.tolist(), strict=True))
-    return out
+                if use_triton:
+                    try:
+                        token_losses = fp_loss.fused_token_nll(
+                            hidden_kept, head.weight, targets_kept
+                        )
+                    except torch.cuda.OutOfMemoryError:
+                        raise
+                    except Exception:  # noqa: BLE001
+                        _TRITON_NLL_PROBED[probe_key] = False
+                        use_triton = False
+                        liger_fn = _import_liger_ce()
+                        if liger_fn is None:
+                            return None
+                        token_losses = liger_fn(
+                            hidden_kept,
+                            head.weight,
+                            targets_kept,
+                            head.bias,
+                            ignore_index=-100,
+                            reduction="none",
+                        )
+                else:
+                    token_losses = liger_fn(
+                        hidden_kept,
+                        head.weight,
+                        targets_kept,
+                        head.bias,
+                        ignore_index=-100,
+                        reduction="none",
+                    )
+            token_losses_f32 = token_losses.float()
+            row_sums = (
+                token_losses_f32.new_zeros(flat_kept.shape)
+                .index_copy(0, idx, token_losses_f32)
+                .view(targets.shape)
+                .sum(dim=1)
+            )
+            scored.extend(zip(row_sums.tolist(), counted.tolist(), strict=True))
+
+    if order is None:
+        return scored
+    restored: list[tuple[float, int]] = [(0.0, 0)] * len(examples)
+    for pos, orig_idx in enumerate(order):
+        restored[orig_idx] = scored[pos]
+    return restored
 
 
 def _eos_token_ids(model: Any, tokenizer: Any) -> set[int]:
@@ -1580,6 +1709,8 @@ def _eval_context(model: Any, *, use_adapter: bool) -> Iterator[None]:
                     pass
             if hasattr(model, "train") and callable(model.train):
                 model.train(was_training)
+            if torch.cuda.is_available() and torch.cuda.is_initialized():
+                torch.cuda.empty_cache()
 
 
 def _infer_shape(rows: Sequence[Mapping[str, Any]]) -> str:

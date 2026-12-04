@@ -97,7 +97,7 @@ export function ModelsView({
       </div>
 
       {/* Curated Catalog Table */}
-      <section className="panel">
+      <section className="panel panel-flush">
         <div className="table-scroll">
           <table className="data-table">
             <thead>

@@ -84,7 +84,7 @@ distillation, merging, and refusal removal with paired before/after Verdict.
   `env:math-verify`, `env:python-exec`, `env:json-schema`, `env:tool-call`, `env:sql-exec`, `env:format-follow`.
 - External environments:
   - `vf:<name>`: Prime Intellect `verifiers`-compatible single/multi-turn environments.
-  - `harbor:<dataset>`: Docker-sandboxed Harbor coding-agent task sets (`pip install "actuator[harbor]"`).
+  - `harbor:<dataset>`: Docker-sandboxed Harbor coding-agent task sets (`pip install "actuator-train[harbor]"`).
 - Rewards (`--reward`, composable via `name1=0.7,name2=0.3`):
   - `trl:accuracy_reward` (`math-verify`), `format-invariants`
   - `judge:<model>` (async OpenAI-compatible LLM-as-a-judge; reads `OPENAI_BASE_URL` / `OPENAI_API_KEY`)

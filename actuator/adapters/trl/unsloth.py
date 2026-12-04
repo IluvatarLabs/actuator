@@ -83,8 +83,8 @@ def unsloth_unavailable(recipe: Any = None) -> str | None:
     config (``FastLanguageModel`` sends an unknown type to ``FastModel``)."""
     if importlib.util.find_spec("unsloth") is None:
         return (
-            "Unsloth is not installed here. Install it with: pip install 'actuator[unsloth]' "
-            "(or uv pip install 'actuator[unsloth]', or update your environment in place with "
+            "Unsloth is not installed here. Install it with: pip install 'actuator-train[unsloth]' "
+            "(or uv pip install 'actuator-train[unsloth]', or update your environment in place with "
             f"sh scripts/install.sh --source . --with-unsloth); {_NEXT}."
         )
     import torch

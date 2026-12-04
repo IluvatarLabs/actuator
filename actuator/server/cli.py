@@ -95,22 +95,38 @@ def run(args: argparse.Namespace) -> int:
         return EXIT_REFUSED
 
     root = (home() if args.root is None else Path(args.root)).expanduser()
+    desktop_managed = os.environ.get("ACTUATOR_DESKTOP_MANAGED") == "1"
+    _prune_stale_runtime_files(runtime_dir())
     try:
         store = JobStore(root, max_jobs=args.max_jobs)
     except RootInUse:
         running = _running(root.resolve())
         if running is None:
-            raise
-        info, opener = running
-        print(
-            f"{name}: {info['url']} is already serving the jobs in {info['root']} "
-            f"(process {info['pid']}), so no second server was started.",
-            flush=True,
-        )
-        _addresses(name, opener, f"{info['url']}?{urlencode({'token': info['token']})}")
-        if args.open:
-            _browse(name, opener, info["url"])
-        return EXIT_OK
+            # A previously exiting server may still be releasing its flock; retry once cleanly.
+            import time
+
+            time.sleep(0.25)
+            try:
+                store = JobStore(root, max_jobs=args.max_jobs)
+            except RootInUse:
+                running = _running(root.resolve())
+                if running is None:
+                    raise
+            else:
+                running = None
+        if running is not None:
+            info, opener = running
+            print(
+                f"{name}: {info['url']} is already serving the jobs in {info['root']} "
+                f"(process {info['pid']}), so no second server was started.",
+                flush=True,
+            )
+            if desktop_managed:
+                return EXIT_REFUSED
+            _addresses(name, opener, f"{info['url']}?{urlencode({'token': info['token']})}")
+            if args.open:
+                _browse(name, opener, info["url"])
+            return EXIT_OK
 
     explicit_token = getattr(args, "token", None) or os.environ.get("ACTUATOR_SERVER_TOKEN")
     try:
@@ -144,6 +160,11 @@ def run(args: argparse.Namespace) -> int:
     opener = runtime / f"serve-{os.getpid()}-open.html"
     try:
         runtime.mkdir(parents=True, mode=0o700, exist_ok=True)
+        if os.name == "posix":
+            try:
+                os.chmod(runtime, 0o700)
+            except OSError:
+                pass
         record = {
             "url": url,
             "bind": f"{host}:{port}",
@@ -163,7 +184,8 @@ def run(args: argparse.Namespace) -> int:
                 f"{name}: remote attach enabled on {host}:{port}; keep the bearer token private.",
                 flush=True,
             )
-        _addresses(name, opener, first)
+        if not desktop_managed:
+            _addresses(name, opener, first)
         if args.open:
             threading.Thread(target=_browse, args=(name, opener, url), daemon=True).start()
         server.serve_forever()
@@ -229,17 +251,64 @@ def _open_first(page: str) -> bool:
     return not in_terminal and browser.open(page)
 
 
-def _running(root: Path) -> tuple[dict, Path] | None:
-    import json
+def _pid_alive(pid: int) -> bool:
+    """Return True if process ``pid`` exists (even if owned by another user)."""
     import os
 
-    for path in sorted(runtime_dir().glob("serve-*.json")):
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _prune_stale_runtime_files(runtime: Path | None = None) -> int:
+    """Remove leftover ``serve-<pid>.json`` / ``-open.html`` files whose PID is dead."""
+    import json
+
+    directory = runtime if runtime is not None else runtime_dir()
+    if not directory.is_dir():
+        return 0
+    removed = 0
+    for path in sorted(directory.glob("serve-*.json")):
+        stale = False
+        pid: int | None = None
         try:
             info = json.loads(path.read_text(encoding="utf-8"))
             pid = int(info["pid"])
-            os.kill(pid, 0)
-        except PermissionError:
-            pass
+            if not _pid_alive(pid):
+                stale = True
+        except (OSError, ValueError, KeyError, TypeError):
+            stale = True
+        if stale:
+            path.unlink(missing_ok=True)
+            removed += 1
+            if pid is not None:
+                path.with_name(f"serve-{pid}-open.html").unlink(missing_ok=True)
+    # Also prune orphaned opener HTML files whose PID is no longer alive.
+    for opener in sorted(directory.glob("serve-*-open.html")):
+        stem = opener.name.removeprefix("serve-").removesuffix("-open.html")
+        if stem.isdecimal() and not _pid_alive(int(stem)):
+            opener.unlink(missing_ok=True)
+            removed += 1
+    return removed
+
+
+def _running(root: Path) -> tuple[dict, Path] | None:
+    import json
+
+    directory = runtime_dir()
+    _prune_stale_runtime_files(directory)
+    for path in sorted(directory.glob("serve-*.json")):
+        try:
+            info = json.loads(path.read_text(encoding="utf-8"))
+            pid = int(info["pid"])
+            if not _pid_alive(pid):
+                continue
         except (OSError, ValueError, KeyError, TypeError):
             continue
         if info.get("root") == str(root) and {"url", "token"} <= set(info):

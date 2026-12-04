@@ -141,7 +141,7 @@ import torch
 
 from actuator.errors import ActuatorDefect
 
-__all__ = ["install"]
+__all__ = ["fused_token_nll", "install"]
 
 _ROW_BYTES = 1024
 """Bytes of logits per vocabulary entry one chunk may hold: 512 positions of 16-bit logits or 256
@@ -408,29 +408,72 @@ def _install_dpo(trainer: Any) -> dict[str, Any]:
 class _FusedDPO:
     """The override :func:`_install_dpo` puts in front of a ``DPOTrainer``'s class."""
 
+    _actuator_fused_dpo = True
+
     def _get_per_token_logps_and_entropies(
-        self: Any, model: Any, model_kwargs: Any, input_ids: Any, completion_mask: Any
+        self: Any,
+        model: Any,
+        model_kwargs: Any,
+        input_ids: Any,
+        completion_mask: Any,
+        *,
+        compute_entropy: bool = True,
     ) -> tuple[Any, Any, Any]:
         causal = _causal(self.accelerator.unwrap_model(model))
         with self.accelerator.autocast():
             outputs = causal.base_model(**model_kwargs)
         kept = completion_mask[:, 1:].bool()
-        hidden = outputs.last_hidden_state[:, :-1][kept]
-        targets = input_ids[:, 1:][kept]
         softcap = _softcap_of(causal)
+        if torch.is_grad_enabled():
+            hidden = outputs.last_hidden_state[:, :-1][kept]
+            targets = input_ids[:, 1:][kept]
+            with self.accelerator.autocast():
+                logps, entropies = _token_logps(
+                    hidden,
+                    _output_head(causal).weight,
+                    targets,
+                    softcap=softcap,
+                    compute_entropy=compute_entropy,
+                )
+            per_token_logps = logps.new_zeros(kept.shape).masked_scatter(kept, logps)
+            per_token_entropies = (
+                None
+                if entropies is None
+                else entropies.new_zeros(kept.shape).masked_scatter(kept, entropies)
+            )
+            return per_token_logps, per_token_entropies, outputs
+        flat_kept = kept.reshape(-1)
+        idx = torch.nonzero(flat_kept, as_tuple=False).squeeze(1)
+        last_hidden = outputs.last_hidden_state[:, :-1]
+        hidden = last_hidden.reshape(-1, last_hidden.size(-1)).index_select(0, idx)
+        targets = input_ids[:, 1:].reshape(-1).index_select(0, idx)
         with self.accelerator.autocast():
             logps, entropies = _token_logps(
-                hidden, _output_head(causal).weight, targets, softcap=softcap
+                hidden,
+                _output_head(causal).weight,
+                targets,
+                softcap=softcap,
+                compute_entropy=compute_entropy,
             )
-        per_token_logps = logps.new_zeros(kept.shape).masked_scatter(kept, logps)
-        per_token_entropies = entropies.new_zeros(kept.shape).masked_scatter(kept, entropies)
+        per_token_logps = logps.new_zeros(flat_kept.shape).index_copy_(0, idx, logps).view(kept.shape)
+        if entropies is None:
+            per_token_entropies = None
+        else:
+            per_token_entropies = (
+                entropies.new_zeros(flat_kept.shape).index_copy_(0, idx, entropies).view(kept.shape)
+            )
         return per_token_logps, per_token_entropies, outputs
 
 
 def _token_logps(
-    hidden: Any, weight: Any, targets: Any, *, softcap: float = 0.0
+    hidden: Any,
+    weight: Any,
+    targets: Any,
+    *,
+    softcap: float = 0.0,
+    compute_entropy: bool = True,
 ) -> tuple[Any, Any]:
-    """Per-token log-probabilities and entropies through the chunked Triton kernel."""
+    """Per-token log-probabilities and (optionally) entropies through the chunked Triton kernel."""
     device = hidden.device.type
     on = torch.is_autocast_enabled(device)
     dtype = torch.get_autocast_dtype(device) if on else hidden.dtype
@@ -444,8 +487,64 @@ def _token_logps(
         True,
         need,
         float(softcap),
+        bool(compute_entropy),
     )
     return -losses, entropies
+
+
+def fused_token_nll(
+    hidden: Any,
+    weight: Any,
+    targets: Any,
+    *,
+    softcap: float = 0.0,
+) -> Any:
+    """Single-pass no-grad per-token NLL (float32) via the chunked Triton kernel.
+
+    Skips gradient writes, entropy computation, and full-vocabulary logit materialization.
+    Caller must supply CUDA ``hidden`` ``[positions, H]``, 2-D ``weight`` ``[V, H]`` with
+    matching dtype (or convertible via ``to(hidden.dtype)``), and 1-D ``targets`` ``[positions]``.
+    """
+    global _KERNEL
+    positions = hidden.size(0)
+    if positions == 0:
+        return torch.empty((0,), dtype=torch.float32, device=hidden.device)
+    if _KERNEL is None:
+        _KERNEL = _build_kernel()
+    full_weight = weight.full_tensor() if hasattr(weight, "full_tensor") else weight
+    vocab = full_weight.size(0)
+    w = full_weight if full_weight.dtype == hidden.dtype else full_weight.to(hidden.dtype)
+    rows = max(1, _ROW_BYTES // hidden.dtype.itemsize)
+    chunks = -(-positions // rows)
+    size = -(-positions // chunks)
+    targets_c = targets.contiguous()
+    per_row = torch.empty((1, positions), dtype=torch.float32, device=hidden.device)
+    inverse = torch.ones((), dtype=torch.float32, device=hidden.device)
+    do_softcap = softcap > 0.0
+    cap_val = float(softcap) if do_softcap else 1.0
+    kernel = _KERNEL
+    with torch.no_grad(), torch.cuda.device(hidden.device):
+        for start in range(0, positions, size):
+            end = min(start + size, positions)
+            logits = torch.mm(hidden[start:end], w.t())
+            kernel[(end - start,)](
+                logits,
+                targets_c,
+                inverse,
+                per_row,
+                start,
+                positions,
+                logits.stride(0),
+                vocab,
+                cap_val,
+                DO_SOFTCAP=do_softcap,
+                COMPUTE_GRAD=False,
+                COMPUTE_ENTROPY=False,
+                BLOCK=_BLOCK,
+                num_warps=8,
+            )
+            del logits
+    return per_row[0]
 
 
 def _loss(
@@ -475,6 +574,7 @@ def _loss(
         False,
         True,
         float(softcap),
+        True,
     )
     return loss, sums[2], sums[1], counted
 
@@ -494,12 +594,16 @@ class _FusedCrossEntropy(torch.autograd.Function):
         per_token: bool,
         need: bool,
         softcap: float = 0.0,
+        compute_entropy: bool = True,
     ) -> Any:
         full_weight = weight.full_tensor() if hasattr(weight, "full_tensor") else weight
         positions, vocab = hidden.size(0), full_weight.size(0)
         w = full_weight.to(hidden.dtype)
         gradient = torch.empty_like(hidden) if need else None
-        per_row = torch.empty((3, positions), dtype=torch.float32, device=hidden.device)
+        nll_only = per_token and not need and not compute_entropy
+        per_row = torch.empty(
+            (1 if nll_only else 3, positions), dtype=torch.float32, device=hidden.device
+        )
         inverse = divisor.to(torch.float32).reciprocal()
         chunks = -(-positions // rows)
         size = -(-positions // chunks) if chunks else 1
@@ -521,6 +625,8 @@ class _FusedCrossEntropy(torch.autograd.Function):
                     vocab,
                     cap_val,
                     DO_SOFTCAP=do_softcap,
+                    COMPUTE_GRAD=need,
+                    COMPUTE_ENTROPY=compute_entropy,
                     BLOCK=_BLOCK,
                     num_warps=8,
                 )
@@ -531,6 +637,8 @@ class _FusedCrossEntropy(torch.autograd.Function):
         if need:
             ctx.save_for_backward(gradient)
         if per_token:
+            if not compute_entropy:
+                return (per_row[0] if nll_only else per_row[0].clone()), None
             losses, entropies = per_row[0].clone(), per_row[1].clone()
             ctx.mark_non_differentiable(entropies)
             return losses, entropies
@@ -545,7 +653,7 @@ class _FusedCrossEntropy(torch.autograd.Function):
             scaled = (gradient * grad.unsqueeze(1)).to(gradient.dtype)
         else:
             scaled = gradient * grad
-        return scaled, None, None, None, None, None, None, None
+        return scaled, None, None, None, None, None, None, None, None
 
 
 def _trial(dtype: Any, vocab: int, device: Any, *, softcap: float = 0.0) -> str | None:
@@ -570,6 +678,8 @@ def _trial(dtype: Any, vocab: int, device: Any, *, softcap: float = 0.0) -> str 
                 vocab,
                 cap_val,
                 DO_SOFTCAP=do_softcap,
+                COMPUTE_GRAD=True,
+                COMPUTE_ENTROPY=True,
                 BLOCK=_BLOCK,
                 num_warps=8,
             )
@@ -581,7 +691,8 @@ def _trial(dtype: Any, vocab: int, device: Any, *, softcap: float = 0.0) -> str 
 
 
 def _build_kernel() -> Any:
-    """The Triton row kernel with optional compile-time ``final_logit_softcapping``."""
+    """The Triton row kernel with optional compile-time ``final_logit_softcapping`` and
+    single-pass no-grad / no-entropy fast path."""
     import triton
     import triton.language as tl
     from triton.language.extra import libdevice
@@ -598,6 +709,8 @@ def _build_kernel() -> Any:
         vocab,
         softcap,
         DO_SOFTCAP: tl.constexpr,
+        COMPUTE_GRAD: tl.constexpr,
+        COMPUTE_ENTROPY: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
@@ -606,12 +719,16 @@ def _build_kernel() -> Any:
         target = tl.load(targets + position)
         columns = tl.arange(0, BLOCK)
         if target == -100:
-            for start in range(0, vocab, BLOCK):
-                at = start + columns
-                tl.store(base + at, tl.zeros([BLOCK], logits.dtype.element_ty), mask=at < vocab)
+            if COMPUTE_GRAD:
+                for start in range(0, vocab, BLOCK):
+                    at = start + columns
+                    tl.store(
+                        base + at, tl.zeros([BLOCK], logits.dtype.element_ty), mask=at < vocab
+                    )
             tl.store(out + position, 0.0)
-            tl.store(out + count + position, 0.0)
-            tl.store(out + 2 * count + position, 0.0)
+            if COMPUTE_GRAD or COMPUTE_ENTROPY:
+                tl.store(out + count + position, 0.0)
+                tl.store(out + 2 * count + position, 0.0)
         else:
             largest = float("-inf")
             total = 0.0
@@ -624,35 +741,41 @@ def _build_kernel() -> Any:
                     z = tl.where(inside, softcap * libdevice.tanh(raw / softcap), float("-inf"))
                 else:
                     z = tl.where(inside, raw, float("-inf"))
-                block_largest, block_best = tl.max(z, 0, return_indices=True)
+                if COMPUTE_GRAD or COMPUTE_ENTROPY:
+                    block_largest, block_best = tl.max(z, 0, return_indices=True)
+                    best = tl.where(block_largest > largest, start + block_best, best)
+                else:
+                    block_largest = tl.max(z, 0)
                 grown = tl.maximum(largest, block_largest)
                 total = total * tl.exp(largest - grown) + tl.sum(tl.exp(z - grown), 0)
-                best = tl.where(block_largest > largest, start + block_best, best)
                 largest = grown
             lse = largest + tl.log(total)
             picked = tl.load(base + target).to(tl.float32)
             if DO_SOFTCAP:
                 picked = softcap * libdevice.tanh(picked / softcap)
-            scale = tl.load(inverse)
-            entropy = 0.0
-            for start in range(0, vocab, BLOCK):
-                at = start + columns
-                inside = at < vocab
-                raw = tl.load(base + at, mask=inside, other=0.0).to(tl.float32)
-                if DO_SOFTCAP:
-                    t = libdevice.tanh(raw / softcap)
-                    z = softcap * t
-                    d_cap = 1.0 - t * t
-                else:
-                    z = raw
-                    d_cap = 1.0
-                log_p = z - lse
-                p = tl.exp(log_p)
-                entropy += tl.sum(tl.where(inside, p * log_p, 0.0), 0)
-                g = tl.where(at == target, p - 1.0, p) * d_cap * scale
-                tl.store(base + at, g.to(logits.dtype.element_ty), mask=inside)
             tl.store(out + position, lse - picked)
-            tl.store(out + count + position, -entropy)
-            tl.store(out + 2 * count + position, (best == target).to(tl.float32))
+            if COMPUTE_GRAD or COMPUTE_ENTROPY:
+                scale = tl.load(inverse)
+                entropy = 0.0
+                for start in range(0, vocab, BLOCK):
+                    at = start + columns
+                    inside = at < vocab
+                    raw = tl.load(base + at, mask=inside, other=0.0).to(tl.float32)
+                    if DO_SOFTCAP:
+                        t = libdevice.tanh(raw / softcap)
+                        z = softcap * t
+                        d_cap = 1.0 - t * t
+                    else:
+                        z = raw
+                        d_cap = 1.0
+                    log_p = z - lse
+                    p = tl.exp(log_p)
+                    if COMPUTE_ENTROPY:
+                        entropy += tl.sum(tl.where(inside, p * log_p, 0.0), 0)
+                    if COMPUTE_GRAD:
+                        g = tl.where(at == target, p - 1.0, p) * d_cap * scale
+                        tl.store(base + at, g.to(logits.dtype.element_ty), mask=inside)
+                tl.store(out + count + position, -entropy)
+                tl.store(out + 2 * count + position, (best == target).to(tl.float32))
 
     return cross_entropy_rows

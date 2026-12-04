@@ -28,6 +28,9 @@ def test_pyproject_declares_clean_v2_extras_and_no_stale_entry_points() -> None:
     project = data["project"]
     extras = project["optional-dependencies"]
 
+    assert project["name"] == "actuator-train"
+    assert project["version"] == "0.2.1"
+
     for name in ("app", "unsloth", "documents", "merge", "heretic", "vllm-export", "rl", "cuda", "mlx", "track", "dev"):
         assert name in extras, f"missing expected optional extra [{name}] in pyproject.toml"
 
@@ -53,6 +56,7 @@ def test_a_wheel_builds_and_carries_all_package_data(tmp_path: Path) -> None:
     builder = WheelBuilder(str(REPO))
     built = list(builder.build(directory=str(tmp_path), versions=["standard"]))
     assert len(built) == 1, built
+    assert Path(built[0]).name.startswith("actuator_train-0.2.1-"), built[0]
     with zipfile.ZipFile(built[0]) as archive:
         names = set(archive.namelist())
 

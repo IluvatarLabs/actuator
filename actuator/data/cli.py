@@ -133,7 +133,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="PATH",
         help=(
             "a PDF, Word, Markdown or text document, or a folder of them, whose text the rows "
-            "are written from (needs the documents extra: pip install 'actuator[documents]')"
+            "are written from (needs the documents extra: pip install 'actuator-train[documents]')"
         ),
     )
     make.add_argument(
@@ -248,7 +248,7 @@ def _show_tokens(rows: Validated, model: str, method: str | None) -> None:
     except ModuleNotFoundError as exc:
         raise DataRefusal(
             f"--model lays the rows out with the model's tokenizer, which needs the [trl] extra "
-            f'({exc.name} is not installed): pip install "actuator[trl]"'
+            f'({exc.name} is not installed): pip install "actuator-train[trl]"'
         ) from exc
     shown = masked_tokens(rows.rows[0], rows.shape, load_tokenizer(model), method)
     for key, what in (("tokens", "chosen answer"), ("rejected_tokens", "rejected answer")):

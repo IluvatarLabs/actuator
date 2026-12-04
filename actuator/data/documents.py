@@ -47,7 +47,7 @@ def texts(path: str | Path) -> list[str]:
     except ImportError:
         raise DataRefusal(
             "reading documents needs markitdown, which comes with the documents extra: pip "
-            "install 'actuator[documents]'"
+            "install 'actuator-train[documents]'"
         ) from None
     reader = MarkItDown()
     out = []

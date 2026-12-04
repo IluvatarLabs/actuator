@@ -452,7 +452,7 @@ def test_unsloth_unavailable_points_to_pip_extra_without_rm_rf(monkeypatch) -> N
     monkeypatch.setattr(importlib.util, "find_spec", lambda _name: None)
     msg = unsloth.unsloth_unavailable()
     assert msg is not None
-    assert "actuator[unsloth]" in msg
+    assert "actuator-train[unsloth]" in msg
     assert "deleting actuator-env" not in msg
     assert "rm -rf" not in msg
 

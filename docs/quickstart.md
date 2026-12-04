@@ -12,20 +12,22 @@ Pick the install path that matches your machine:
 
 ```bash
 # Linux / WSL2 with an NVIDIA GPU (CUDA 12.x or 13.x, SM 7.5 Turing and newer)
-pip install "actuator[cuda] @ git+https://github.com/IluvatarLabs/actuator.git"
+pip install "actuator-train[cuda] @ git+https://github.com/IluvatarLabs/actuator.git"
 
 # Apple Silicon Mac (Apple M1 / Apple M2 / Apple M3 / Apple M4, native MLX)
-pip install "actuator[mlx] @ git+https://github.com/IluvatarLabs/actuator.git"
+pip install "actuator-train[mlx] @ git+https://github.com/IluvatarLabs/actuator.git"
 
 # CPU-only or lightweight validation / receipt inspection
-pip install "actuator @ git+https://github.com/IluvatarLabs/actuator.git"
+pip install "actuator-train @ git+https://github.com/IluvatarLabs/actuator.git"
 ```
 
 Using `uv`:
 
 ```bash
-uv tool install "actuator[cuda] @ git+https://github.com/IluvatarLabs/actuator.git"
+uv tool install "actuator-train[cuda] @ git+https://github.com/IluvatarLabs/actuator.git"
 ```
+
+> **PyPI note (`v0.2.1`+):** Actuator's PyPI package name is `actuator-train` (the CLI command remains `actuator` and Python imports remain `import actuator`). Once `v0.2.1` is published to PyPI, `pip install "actuator-train[cuda]"` and `pip install "actuator-train[mlx]"` also work directly.
 
 Add optional features anytime without rebuilding your environment:
 

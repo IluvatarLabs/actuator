@@ -302,7 +302,7 @@ def mlx_unavailable(recipe: ApplianceRecipe | None = None) -> str | None:
     if importlib.util.find_spec("mlx_lm") is None:
         return (
             "The Mac engine (training.engine: mlx) needs mlx-lm, which is not installed. "
-            "Install it with: pip install 'actuator[mlx]'"
+            "Install it with: pip install 'actuator-train[mlx]'"
         )
     if recipe is None:
         return None
@@ -310,7 +310,7 @@ def mlx_unavailable(recipe: ApplianceRecipe | None = None) -> str | None:
     if kind in LORA_KINDS and importlib.util.find_spec("mlx_lm_lora") is None:
         return (
             "The Mac engine (training.engine: mlx) trains DPO, ORPO and GRPO with mlx-lm-lora, "
-            "which is not installed. Install it with: pip install 'actuator[mlx]'"
+            "which is not installed. Install it with: pip install 'actuator-train[mlx]'"
         )
     experts = _experts(recipe.model)
     if experts is not None:

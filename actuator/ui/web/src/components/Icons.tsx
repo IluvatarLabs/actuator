@@ -213,3 +213,63 @@ export function IconEdit({ size = 14, ...rest }: IconProps) {
     </svg>
   );
 }
+
+export function IconSearch({ size = 15, ...rest }: IconProps) {
+  return (
+    <svg {...base(size)} {...rest}>
+      <circle cx="9" cy="9" r="5.5" />
+      <path d="M 13.2 13.2 L 16.8 16.8" />
+    </svg>
+  );
+}
+
+export function IconSliders({ size = 15, ...rest }: IconProps) {
+  return (
+    <svg {...base(size)} {...rest}>
+      <path d="M 3.5 6 h 13 M 3.5 14 h 13" />
+      <circle cx="7.5" cy="6" r="2" fill="var(--surface, #fff)" />
+      <circle cx="12.5" cy="14" r="2" fill="var(--surface, #fff)" />
+    </svg>
+  );
+}
+
+export function IconChevronRight({ size = 14, ...rest }: IconProps) {
+  return (
+    <svg {...base(size)} {...rest}>
+      <path d="M 7.5 5 L 12.5 10 L 7.5 15" />
+    </svg>
+  );
+}
+
+export function IconX({ size = 14, ...rest }: IconProps) {
+  return (
+    <svg {...base(size)} {...rest}>
+      <path d="M 5 5 L 15 15 M 15 5 L 5 15" />
+    </svg>
+  );
+}
+
+export function IconArrowUp({ size = 15, ...rest }: IconProps) {
+  return (
+    <svg {...base(size)} {...rest}>
+      <path d="M 10 15.5 V 4.5 M 5.5 9 L 10 4.5 L 14.5 9" />
+    </svg>
+  );
+}
+
+export function IconCpu({ size = 14, ...rest }: IconProps) {
+  return (
+    <svg {...base(size)} {...rest}>
+      <rect x="5" y="5" width="10" height="10" rx="1.8" />
+      <path d="M 8 2.5 v 2.5 M 12 2.5 v 2.5 M 8 15 v 2.5 M 12 15 v 2.5 M 2.5 8 h 2.5 M 2.5 12 h 2.5 M 15 8 h 2.5 M 15 12 h 2.5" />
+    </svg>
+  );
+}
+
+export function IconRotateCcw({ size = 14, ...rest }: IconProps) {
+  return (
+    <svg {...base(size)} {...rest}>
+      <path d="M 4.5 10 a 5.5 5.5 0 1 0 1.4 -3.7 M 4.5 4 v 2.8 h 2.8" />
+    </svg>
+  );
+}

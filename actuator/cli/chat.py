@@ -264,7 +264,7 @@ def _loading(model: str) -> Iterator[None]:
     except ModuleNotFoundError as exc:
         raise ActuatorRefusal(
             f"actuator chat needs the [trl] extra ({exc.name} is not installed): "
-            f'pip install "actuator[trl]"'
+            f'pip install "actuator-train[trl]"'
         ) from exc
     except OSError as exc:
         raise ActuatorRefusal(f"{model} cannot be loaded for chat: {exc}") from exc

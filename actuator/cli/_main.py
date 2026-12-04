@@ -357,11 +357,19 @@ def build_parser() -> argparse.ArgumentParser:
     parser = _Parser(
         prog="actuator",
         formatter_class=_GroupedHelpFormatter,
-        usage="actuator [-h] COMMAND ...",
+        usage="actuator [-h] [-V] COMMAND ...",
         description=(
             "Fine-tune a language model on your own data, on your own machine, and find out "
             "whether it got better."
         ),
+    )
+    import actuator
+
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"%(prog)s {actuator.__version__}",
     )
     help_of = dict(COMMANDS)
     sub = parser.add_subparsers(
@@ -2045,7 +2053,7 @@ def _cmd_resume(args: Any) -> int:
 
 def _unsloth_unavailable() -> str | None:
     if importlib.util.find_spec("torch") is None or importlib.util.find_spec("trl") is None:
-        return "the trl extra is not installed here: pip install 'actuator[trl,unsloth]'"
+        return "the trl extra is not installed here: pip install 'actuator-train[trl,unsloth]'"
     from actuator.adapters.trl.unsloth import unsloth_unavailable
 
     return unsloth_unavailable()
@@ -2053,7 +2061,7 @@ def _unsloth_unavailable() -> str | None:
 
 def _vllm_unavailable() -> str | None:
     if importlib.util.find_spec("torch") is None or importlib.util.find_spec("trl") is None:
-        return "the trl extra is not installed here: pip install 'actuator[trl,rl]'"
+        return "the trl extra is not installed here: pip install 'actuator-train[trl,rl]'"
     from actuator.adapters.trl.methods import vllm_unavailable
 
     return vllm_unavailable()
@@ -2110,7 +2118,7 @@ def _cuda_levers_unavailable(
     *, liger: bool, bitsandbytes: bool, model: str, padding_free: bool = False, **shared: Any
 ) -> str | None:
     if importlib.util.find_spec("torch") is None or importlib.util.find_spec("trl") is None:
-        return "the trl extra is not installed here: pip install 'actuator[trl,cuda]'"
+        return "the trl extra is not installed here: pip install 'actuator-train[trl,cuda]'"
     from actuator.adapters.trl.appliance import cuda_levers_unavailable
 
     return cuda_levers_unavailable(
@@ -2451,10 +2459,13 @@ def _doctor() -> dict[str, Any]:
     from actuator.recipes import hardware
 
     def version(name: str) -> str | None:
-        try:
-            return importlib.metadata.version(name)
-        except importlib.metadata.PackageNotFoundError:
-            return None
+        names = ("actuator-train", "actuator") if name == "actuator" else (name,)
+        for dist_name in names:
+            try:
+                return importlib.metadata.version(dist_name)
+            except importlib.metadata.PackageNotFoundError:
+                continue
+        return None
 
     def disk(path: Path) -> dict[str, Any]:
         where = path.expanduser()
@@ -2471,7 +2482,7 @@ def _doctor() -> dict[str, Any]:
     trl_missing = (
         None
         if importlib.util.find_spec("torch") and importlib.util.find_spec("trl")
-        else "the trl extra is not installed here: pip install 'actuator[trl]'"
+        else "the trl extra is not installed here: pip install 'actuator-train[trl]'"
     )
     beside = Path(sys.prefix)
     hub: dict[str, Any] = {"installed": importlib.util.find_spec("huggingface_hub") is not None}

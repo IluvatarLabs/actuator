@@ -110,6 +110,11 @@ OPTIONS: dict[str, dict[str, Any]] = {
         "unseen": "--unseen",
         "engine": "--engine",
         "export": "--export",
+        "preserve_kl": "--preserve-kl",
+        "adaptive_kl": "--adaptive-kl",
+        "adaptive_entropy": "--adaptive-entropy",
+        "replay_mix": "--replay-mix",
+        "judge": "--judge",
     },
     "export": {
         "converter": "--converter",
@@ -123,10 +128,8 @@ OPTIONS: dict[str, dict[str, Any]] = {
     },
     "generate": {
         "documents": "--documents",
-        "model": "--model",
-        "backend": "--backend",
-        "endpoint": "--endpoint",
-        "count": "--count",
+        "best_of": "--best-of",
+        "reward": "--reward",
     },
     "push": {
         "repo": "--repo",
@@ -175,6 +178,11 @@ SWITCHES: dict[str, dict[str, str]] = {
         "no_eval": "--no-eval",
         "verify_export": "--verify-export",
         "strict_gate": "--strict-gate",
+        "early_stop": "--early-stop",
+        "canary": "--canary",
+    },
+    "generate": {
+        "pairs": "--pairs",
     },
     "export": {
         "imatrix": "--imatrix",
@@ -280,6 +288,227 @@ def columns_flag(columns: Any) -> str:
     return "--columns=" + ",".join(f"{key}={value}" for key, value in columns.items())
 
 
+_CONTROL_KEYS = frozenset(
+    {"preserve_kl", "adaptive_kl", "adaptive_entropy", "replay_mix", "early_stop", "safety"}
+)
+_GENERATE_BODY_KEYS = frozenset(
+    {
+        "kind",
+        "project",
+        "again_from",
+        "out",
+        "documents",
+        "source_path",
+        "source_text",
+        "source_name",
+        "backend",
+        "model",
+        "endpoint",
+        "max_new_tokens",
+        "count",
+        "max_examples",
+        "samples",
+        "seed",
+        "best_of",
+        "reward",
+        "pairs",
+    }
+)
+_GENERATE_SPEC_KEYS = frozenset(
+    {"backend", "model", "endpoint", "prompts", "samples", "seed", "max_new_tokens"}
+)
+_GENERATE_COUNT_ALIASES = frozenset({"count", "max_examples"})
+DEFAULT_GENERATE_MAX_NEW_TOKENS = 512
+
+
+def _validate_positive_int(name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ActuatorRefusal(f"{name} must be a positive integer, not {value!r}")
+    return value
+
+
+def _train_control_options(body: dict[str, Any]) -> list[str]:
+    """Translate an optional nested ``control`` mapping into ``actuator train`` CLI flags."""
+    raw = body.get("control")
+    if raw is None:
+        return []
+    if not isinstance(raw, dict):
+        raise ActuatorRefusal("control must be a JSON object of control settings")
+    unknown = sorted(set(raw) - _CONTROL_KEYS)
+    if unknown:
+        raise ActuatorRefusal(
+            f"Unknown control key(s) {unknown}; accepted keys are {sorted(_CONTROL_KEYS)}"
+        )
+
+    flags: list[str] = []
+
+    def _num(key: str, val: Any, nested_keys: tuple[str, ...]) -> float | None:
+        if val is None or val is False:
+            return None
+        if isinstance(val, dict):
+            for nk in nested_keys:
+                if nk in val and val[nk] is not None:
+                    val = val[nk]
+                    break
+            else:
+                raise ActuatorRefusal(f"control.{key} needs a numeric value")
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            raise ActuatorRefusal(f"control.{key} must be a number, not {val!r}")
+        return float(val)
+
+    if body.get("preserve_kl") is None and "preserve_kl" in raw:
+        val = _num("preserve_kl", raw["preserve_kl"], ("kl_coef", "beta"))
+        if val is not None:
+            flags += ["--preserve-kl", str(val)]
+
+    if body.get("adaptive_kl") is None and "adaptive_kl" in raw:
+        val = _num("adaptive_kl", raw["adaptive_kl"], ("target",))
+        if val is not None:
+            flags += ["--adaptive-kl", str(val)]
+
+    if body.get("adaptive_entropy") is None and "adaptive_entropy" in raw:
+        val = _num("adaptive_entropy", raw["adaptive_entropy"], ("target", "floor"))
+        if val is not None:
+            flags += ["--adaptive-entropy", str(val)]
+
+    if body.get("replay_mix") is None and raw.get("replay_mix") is not None:
+        rm = raw["replay_mix"]
+        if isinstance(rm, dict):
+            ds = rm.get("dataset") or rm.get("replay_dataset") or rm.get("path")
+            ratio = rm.get("ratio") or rm.get("replay_ratio")
+            if not isinstance(ds, str) or not ds.strip() or ratio is None:
+                raise ActuatorRefusal(
+                    "control.replay_mix needs 'PATH:RATIO' (e.g. 'general.jsonl:0.1')"
+                )
+            rm = f"{ds.strip()}:{ratio}"
+        if not isinstance(rm, str) or not rm.strip():
+            raise ActuatorRefusal(
+                "control.replay_mix must be a 'PATH:RATIO' string (e.g. 'general.jsonl:0.1')"
+            )
+        flags += ["--replay-mix", rm.strip()]
+
+    if not body.get("early_stop") and "early_stop" in raw:
+        es = raw["early_stop"]
+        if isinstance(es, dict):
+            flags.append("--early-stop")
+        elif isinstance(es, bool):
+            if es:
+                flags.append("--early-stop")
+        elif es is not None:
+            raise ActuatorRefusal(f"control.early_stop must be true or false, not {es!r}")
+
+    if "safety" in raw and raw["safety"] is not None:
+        safety = raw["safety"]
+        if not isinstance(safety, (bool, dict)):
+            raise ActuatorRefusal(f"control.safety must be true, false, or an object, not {safety!r}")
+
+    return flags
+
+
+def _normalize_generate_request(
+    body: dict[str, Any], folder: Path
+) -> tuple[str, str | None]:
+    """Validate and normalize a ``generate`` job into ``(spec_path, spec_yaml_text)``."""
+    import yaml
+
+    from actuator.recipes.data import GenerateSpec
+    from actuator.recipes.schema import _problems
+
+    unknown_body = sorted(set(body) - _GENERATE_BODY_KEYS)
+    if unknown_body:
+        raise ActuatorRefusal(
+            f"Unknown generate field(s) {unknown_body}; accepted fields are "
+            f"{sorted(_GENERATE_BODY_KEYS - {'kind'})}"
+        )
+
+    docs_val = body.get("documents")
+    if docs_val is not None:
+        docs_path = Path(str(docs_val)).expanduser()
+        if not docs_path.exists():
+            raise ActuatorRefusal(f"documents {docs_val!r} is not a path this server can read")
+
+    for alias in _GENERATE_COUNT_ALIASES:
+        if body.get(alias) is not None:
+            _validate_positive_int(alias, body[alias])
+
+    path = body.get("source_path")
+    raw_text = body.get("source_text")
+    if path is not None and raw_text is not None:
+        raise ActuatorRefusal("give at most one of source_path and source_text")
+
+    if path is not None:
+        resolved = Path(str(path))
+        if not resolved.is_file():
+            raise ActuatorRefusal(f"source_path {path!r} is not a file this server can read")
+        return str(resolved.resolve()), None
+
+    if raw_text is not None:
+        if not isinstance(raw_text, str):
+            raise ActuatorRefusal("source_text must be a YAML string")
+        try:
+            parsed = yaml.safe_load(raw_text)
+        except yaml.YAMLError as exc:
+            raise ActuatorRefusal(f"Invalid generation spec YAML: {exc}") from None
+        if not isinstance(parsed, dict):
+            raise ActuatorRefusal("generation spec must be a YAML mapping (key: value object)")
+        spec_dict = dict(parsed)
+        unknown_spec = sorted(set(spec_dict) - _GENERATE_SPEC_KEYS - _GENERATE_COUNT_ALIASES)
+        if unknown_spec:
+            raise ActuatorRefusal(
+                f"Unknown generation spec key(s) {unknown_spec}; accepted keys are "
+                f"{sorted(_GENERATE_SPEC_KEYS | _GENERATE_COUNT_ALIASES)}"
+            )
+        for alias in _GENERATE_COUNT_ALIASES:
+            if alias in spec_dict:
+                val = spec_dict.pop(alias)
+                if val is not None:
+                    _validate_positive_int(alias, val)
+        if spec_dict.get("max_new_tokens") is None:
+            spec_dict["max_new_tokens"] = (
+                body.get("max_new_tokens")
+                if body.get("max_new_tokens") is not None
+                else DEFAULT_GENERATE_MAX_NEW_TOKENS
+            )
+    else:
+        if docs_val is None:
+            raise ActuatorRefusal(
+                "give source_path, source_text, or documents (with model) to generate examples"
+            )
+        model = body.get("model")
+        if not isinstance(model, str) or not model.strip():
+            raise ActuatorRefusal("give model, the local Ollama or transformers model to generate examples")
+        spec_dict = {
+            "backend": body.get("backend") or "ollama",
+            "model": model.strip(),
+            "max_new_tokens": (
+                body.get("max_new_tokens")
+                if body.get("max_new_tokens") is not None
+                else DEFAULT_GENERATE_MAX_NEW_TOKENS
+            ),
+        }
+        if body.get("endpoint") is not None:
+            spec_dict["endpoint"] = body["endpoint"]
+        if body.get("samples") is not None:
+            spec_dict["samples"] = body["samples"]
+        if body.get("seed") is not None:
+            spec_dict["seed"] = body["seed"]
+
+    try:
+        validated = GenerateSpec(**spec_dict)
+    except ValueError as exc:
+        if hasattr(exc, "errors"):
+            problems = "; ".join(f"{p.path}: {p.message}" for p in _problems(exc))  # type: ignore[arg-type]
+        else:
+            problems = str(exc)
+        raise ActuatorRefusal(f"Invalid generation spec: {problems}") from None
+
+    dump_data = validated.model_dump(mode="json")
+    if not dump_data.get("prompts"):
+        dump_data.pop("prompts", None)
+    rendered = yaml.safe_dump(dump_data, sort_keys=False)
+    return str(folder / "source.yaml"), rendered
+
+
 def _train_options(body: dict[str, Any]) -> list[str]:
     options: list[str] = []
     more, weights = body.get("more_sources"), body.get("mix_weights")
@@ -334,13 +563,8 @@ def job_request(
             candidate = Path(raw).expanduser()
             source = str(candidate.resolve()) if candidate.exists() else raw
         text: str | None = None
-    elif kind == "generate" and body.get("documents") is not None and not body.get("source_path") and not body.get("source_text"):
-        # Direct documents-to-examples job without requiring a hand-written YAML spec.
-        docs_path = Path(str(body["documents"])).expanduser()
-        if not docs_path.exists():
-            raise ActuatorRefusal(f"documents {body['documents']!r} is not a path this server can read")
-        source = None
-        text = None
+    elif kind == "generate":
+        source, text = _normalize_generate_request(body, folder)
     else:
         path = body.get("source_path")
         text = body.get("source_text")
@@ -395,6 +619,7 @@ def job_request(
         if body.get("columns"):
             options.append(columns_flag(body["columns"]))
         options += _train_options(body)
+        options += _train_control_options(body)
 
     return source, text, options
 
@@ -564,8 +789,9 @@ class JobStore:
     def __init__(self, root: str | Path, *, max_jobs: int = 1) -> None:
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
-        self._root_lock = open(self.root / LOCK_NAME, "a")  # noqa: SIM115 - held until close()
+        lock_path = self.root / LOCK_NAME
         if fcntl is not None:
+            self._root_lock = open(lock_path, "a+")  # noqa: SIM115 - held until close()
             try:
                 fcntl.flock(self._root_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
@@ -574,6 +800,29 @@ class JobStore:
                     f"{self.root} is in use by another `actuator serve`; stop that server, or "
                     "pass another --root"
                 ) from None
+            with suppress(OSError):
+                self._root_lock.seek(0)
+                self._root_lock.truncate()
+                self._root_lock.write(f"{os.getpid()}\n")
+                self._root_lock.flush()
+        else:
+            # Windows fallback: detect live PID in lockfile and overwrite stale dead-PID lockfiles.
+            if lock_path.is_file():
+                with suppress(OSError, ValueError):
+                    existing_pid = int(lock_path.read_text(encoding="utf-8").strip())
+                    if existing_pid > 0 and existing_pid != os.getpid():
+                        try:
+                            os.kill(existing_pid, 0)
+                        except OSError:
+                            pass
+                        else:
+                            raise RootInUse(
+                                f"{self.root} is in use by another `actuator serve` "
+                                f"(pid {existing_pid}); stop that server, or pass another --root"
+                            )
+            self._root_lock = open(lock_path, "w", encoding="utf-8")  # noqa: SIM115
+            self._root_lock.write(f"{os.getpid()}\n")
+            self._root_lock.flush()
 
         self.admission_lock = threading.RLock()
         self._lock = threading.Lock()

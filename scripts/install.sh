@@ -30,8 +30,8 @@
 set -eu
 
 # --source is required: Actuator installs from a clone of
-# https://github.com/IluvatarLabs/actuator, a wheel or a wheel's URL, and no package index
-# carries it by name (PyPI's `actuator` is another project), so there is no default.
+# https://github.com/IluvatarLabs/actuator, a wheel, or a wheel's URL (its PyPI distribution
+# name is `actuator-train`; `actuator` on PyPI is an unrelated project), so there is no default.
 SOURCE=
 # The pinned uv release (github.com/astral-sh/uv/releases); its versioned
 # installer verifies the binary's sha256 where sha256sum is present.
@@ -469,10 +469,10 @@ main() {
   if [ -n "$VLLM_INDEX" ]; then
     run "$DIR/bin/uv" pip install --python "$DIR/bin/python" "--torch-backend=$TAG" \
       --extra-index-url "$VLLM_INDEX" --index-strategy unsafe-best-match \
-      -c "$DIR/constraints.txt" "actuator[$EXTRAS] @ $SOURCE"
+      -c "$DIR/constraints.txt" "actuator-train[$EXTRAS] @ $SOURCE"
   else
     run "$DIR/bin/uv" pip install --python "$DIR/bin/python" ${TAG:+"--torch-backend=$TAG"} \
-      -c "$DIR/constraints.txt" "actuator[$EXTRAS] @ $SOURCE"
+      -c "$DIR/constraints.txt" "actuator-train[$EXTRAS] @ $SOURCE"
   fi
 
   [ -z "$EXTRA" ] || say step "3/$STEPS: the tools beside Actuator: $EXTRA"

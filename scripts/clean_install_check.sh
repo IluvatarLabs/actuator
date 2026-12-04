@@ -160,14 +160,15 @@ step "$PY" -m venv "$VENV"
 # checkout venv. tests/test_packaging.py drives the same backend in-process.
 step "$VENV/bin/python" -m pip wheel "$REPO" --no-deps -w "$TMP/dist"
 [ "$FAILED" -eq 0 ] || finish
-WHEEL="$(ls "$TMP"/dist/actuator-*.whl)"
+WHEEL="$(ls "$TMP"/dist/actuator_train-*.whl)"
 step "$VENV/bin/python" -m pip install "${WHEEL}[trl,search,app,docs]"
 [ "$FAILED" -eq 0 ] || finish
 # The journey: independent commands, each recorded.
+step "$VENV/bin/actuator" --version
 step "$VENV/bin/actuator" --help
 step "$VENV/bin/actuator" recipes list
 step "$VENV/bin/actuator" agent-docs
-step "$VENV/bin/python" -c "import actuator; assert actuator.__version__ == '0.2.0'; from actuator.control import ControlConfig; print('ok')"
+step "$VENV/bin/python" -c "import actuator; assert actuator.__version__ == '0.2.1'; from actuator.control import ControlConfig; print('ok')"
 step "$VENV/bin/actuator" validate recipes/examples/guard-sft.yaml
 step "$VENV/bin/actuator" run recipes/examples/guard-sft.yaml --out "$TMP/run"
 step "$VENV/bin/actuator" train --model "$MODEL" --data example:tiny-sft --fast --export merged --out "$TMP/train"

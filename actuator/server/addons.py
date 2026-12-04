@@ -10,17 +10,21 @@ from __future__ import annotations
 import asyncio
 import importlib.metadata
 import importlib.util
+import platform
 import shutil
 import subprocess
 import sys
 import threading
 import uuid
+from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from actuator.errors import ActuatorRefusal
 from actuator.server.jobs import EventBus, _now
+
+_IS_APPLE_SILICON = sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64")
 
 
 @dataclass(frozen=True)
@@ -44,6 +48,32 @@ ADDON_CATALOG: tuple[AddonSpec, ...] = (
         modules=("markitdown",),
         packages=("markitdown[docx,pdf]>=0.1.9,<0.2",),
         bundled_desktop=True,
+    ),
+    AddonSpec(
+        name="mlx",
+        title="Apple Silicon MLX Trainer",
+        description="Native Apple Silicon training and evaluation via mlx-lm and mlx-lm-lora.",
+        category="Engines",
+        modules=("mlx_lm", "mlx_lm_lora"),
+        packages=("mlx-lm", "mlx-lm-lora"),
+        bundled_desktop=_IS_APPLE_SILICON,
+    ),
+    AddonSpec(
+        name="cuda",
+        title="NVIDIA CUDA Fast-Path",
+        description="PyTorch, Transformers, TRL, PEFT, bitsandbytes 4-bit QLoRA, and datasets for NVIDIA GPUs.",
+        category="Engines",
+        modules=("torch", "transformers", "trl", "peft", "bitsandbytes", "datasets"),
+        packages=("torch", "transformers", "trl", "peft", "bitsandbytes", "datasets"),
+    ),
+    AddonSpec(
+        name="trl",
+        title="PyTorch / TRL Trainer",
+        description="Core PyTorch, Transformers, TRL, PEFT, and datasets training engine (CUDA, MPS, or CPU).",
+        category="Engines",
+        modules=("torch", "transformers", "trl", "peft", "datasets"),
+        packages=("torch", "transformers", "trl", "peft", "datasets"),
+        bundled_desktop=not _IS_APPLE_SILICON,
     ),
     AddonSpec(
         name="merge",
@@ -188,6 +218,16 @@ class AddonManager:
         if self._command_builder is not None:
             return list(self._command_builder(spec))
         uv = shutil.which("uv")
+        if uv is None:
+            for candidate in (
+                Path.home() / ".local" / "bin" / "uv",
+                Path.home() / ".cargo" / "bin" / "uv",
+                Path("/opt/homebrew/bin/uv"),
+                Path("/usr/local/bin/uv"),
+            ):
+                if candidate.is_file():
+                    uv = str(candidate)
+                    break
         if uv:
             return [uv, "pip", "install", "--python", sys.executable, *spec.packages]
         return [sys.executable, "-m", "pip", "install", *spec.packages]
@@ -292,11 +332,12 @@ class AddonManager:
         with self._lock:
             return self._installs.get(name)
 
-    async def stream_install(self, name: str):
+    async def stream_install(self, name: str, *, shutdown_signal: Any | None = None):
         """Async generator of SSE dicts for an add-on install."""
         if name not in ADDONS_BY_NAME:
             raise ActuatorRefusal(f"Unknown add-on {name!r}")
         sub = self._events.subscribe()
+        stop_sub = shutdown_signal.subscribe() if shutdown_signal is not None else None
         try:
             rec = self.get_record(name)
             sent = 0
@@ -321,12 +362,40 @@ class AddonManager:
                     yield {"event": "done", "data": {"addon": name, "status": "installed"}}
                     return
             _, queue = sub
+            stop_ev = stop_sub[1] if stop_sub is not None else None
             while True:
-                try:
-                    msg = await asyncio.wait_for(queue.get(), timeout=15.0)
-                except asyncio.TimeoutError:
-                    yield {"event": "ping", "data": {"addon": name}}
-                    continue
+                if shutdown_signal is not None and shutdown_signal.is_set:
+                    return
+                if stop_ev is not None:
+                    get_task = asyncio.create_task(queue.get())
+                    stop_task = asyncio.create_task(stop_ev.wait())
+                    try:
+                        done, pending = await asyncio.wait(
+                            (get_task, stop_task),
+                            timeout=15.0,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for task in pending:
+                            task.cancel()
+                            with suppress(asyncio.CancelledError):
+                                await task
+                        if not done:
+                            yield {"event": "ping", "data": {"addon": name}}
+                            continue
+                        if stop_task in done:
+                            return
+                        msg = get_task.result()
+                    except asyncio.CancelledError:
+                        for task in (get_task, stop_task):
+                            if not task.done():
+                                task.cancel()
+                        raise
+                else:
+                    try:
+                        msg = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    except asyncio.TimeoutError:
+                        yield {"event": "ping", "data": {"addon": name}}
+                        continue
                 if msg.get("addon") != name:
                     continue
                 if msg["type"] == "addon.log":
@@ -336,3 +405,5 @@ class AddonManager:
                     return
         finally:
             self._events.unsubscribe(sub)
+            if shutdown_signal is not None and stop_sub is not None:
+                shutdown_signal.unsubscribe(stop_sub)

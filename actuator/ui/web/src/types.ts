@@ -1,8 +1,21 @@
 export type Stage = "setup" | "training" | "results" | "chat" | "export";
 export type LibraryPage = "models" | "addons" | "server";
 export type ActiveSurface =
-  | { kind: "project"; project: string; jobId: string | null; stage: Stage; compare?: boolean }
+  | {
+      kind: "project";
+      project: string;
+      jobId: string | null;
+      stage: Stage;
+      overview?: boolean;
+      compare?: boolean;
+    }
   | { kind: "library"; page: LibraryPage };
+
+export interface BootstrapState {
+  stage: string;
+  message: string;
+  progress: number;
+}
 
 export type ThemePreference = "system" | "light" | "dark";
 
@@ -27,10 +40,23 @@ export interface JobSummary {
   request: Record<string, unknown> | null;
   project?: string;
   outcome?: string | null;
+  verified?: boolean | null;
+  heldout?: Record<string, unknown> | null;
+  generation_sanity?: Record<string, unknown> | null;
+  integrity_problems?: string[] | null;
   lost?: boolean;
   stop_requested?: boolean;
   trains_to_end?: boolean;
   again_from?: string | null;
+}
+
+export interface LiveRunProgress {
+  jobId: string;
+  step: number | null;
+  maxSteps: number | null;
+  loss: number | null;
+  progress: number | null;
+  etaSeconds: number | null;
 }
 
 export interface ProjectExample {
@@ -48,6 +74,10 @@ export interface ProjectSummary {
   active: boolean;
   latest_job_id: string;
   latest_finished: string | null;
+  latest_outcome?: string | null;
+  latest_verified?: boolean | null;
+  latest_heldout?: Record<string, unknown> | null;
+  latest_generation_sanity?: Record<string, unknown> | null;
   updated_at: string;
   examples: ProjectExample[];
 }
@@ -167,8 +197,16 @@ export interface ValidateResponse {
   refused: RefusalRecord | null;
 }
 
+export interface RecipeKeySchema {
+  type?: string;
+  anyOf?: { type?: string; enum?: unknown[] }[];
+  enum?: unknown[];
+  default?: unknown;
+  description?: string;
+}
+
 export interface RecipeListing {
-  recipes: { name: string; about?: string; values?: Record<string, unknown> }[];
+  recipes: { name: string; about?: string; sets?: Record<string, unknown>; values?: Record<string, unknown> }[];
   keys: {
     key: string;
     flag?: string;
@@ -176,6 +214,7 @@ export interface RecipeListing {
     description?: string;
     enum?: unknown[];
     default?: unknown;
+    schema?: RecipeKeySchema;
   }[];
 }
 
@@ -225,6 +264,8 @@ export interface JobDocuments {
   search: Record<string, unknown> | null;
   refusal: RefusalRecord | null;
   recipe: string | null;
+  verified?: boolean | null;
+  outcome?: string | null;
 }
 
 export interface ExplainResponse {
@@ -263,6 +304,8 @@ export interface DoctorReport {
 export interface ChatMessage {
   role: "system" | "user" | "assistant";
   content: string;
+  tokensPerSec?: number;
+  elapsedSec?: number;
 }
 
 export interface CompareTurn {
@@ -272,7 +315,15 @@ export interface CompareTurn {
   trained: string;
   streaming?: boolean;
   instantToggle?: boolean;
+  tokensPerSec?: number;
+  elapsedSec?: number;
   error?: string;
+}
+
+export interface ChatSessionState {
+  singleHistory: ChatMessage[];
+  compareTurns: CompareTurn[];
+  compareMode: boolean;
 }
 
 export interface QaPair {
@@ -296,9 +347,13 @@ export interface SetupDraft {
   docLocalModel: string;
   docBackend: "ollama" | "transformers";
   docEndpoint: string;
-  docCount: number;
+  docMaxTokens: number;
+  docSamples: number;
   model: string;
-  goal: "auto" | "sft" | "preference" | "distill" | "reward";
+  goal: "auto" | "sft" | "preference" | "grpo" | "distill" | "reward";
+  teacherModel: string;
+  rlEnvironment: string;
+  rlReward: string;
   preset: "fast" | "balanced" | "best" | "low-memory";
   evalMode: "fast" | "strict" | "none";
   engine: "actuator" | "unsloth" | "trl" | "mlx";
@@ -307,8 +362,10 @@ export interface SetupDraft {
   rollingCheckpoints: boolean;
   controlSafetyGuard: boolean;
   controlPreserveKl: string;
+  controlReplayDataset: string;
   controlReplayMix: string;
   controlAdaptiveKl: boolean;
+  controlAdaptiveKlTarget: string;
   controlEarlyStop: boolean;
   overrides: Record<string, unknown>;
   againFrom: string | null;

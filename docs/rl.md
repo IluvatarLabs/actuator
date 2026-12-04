@@ -5,7 +5,7 @@ Train reasoning, coding, and multi-turn tool-using models on **one GPU with 4-bi
 Install the RL extra first:
 
 ```bash
-pip install "actuator[cuda,rl] @ git+https://github.com/IluvatarLabs/actuator.git"
+pip install "actuator-train[cuda,rl] @ git+https://github.com/IluvatarLabs/actuator.git"
 ```
 
 ---
@@ -76,7 +76,7 @@ See [rl/grpo-verifiers-env.yaml](../recipes/catalog/rl/grpo-verifiers-env.yaml).
 Train software-engineering agents inside real Docker containers rewarded by each task's own test suite:
 
 ```bash
-pip install "actuator[cuda,rl,harbor] @ git+https://github.com/IluvatarLabs/actuator.git"
+pip install "actuator-train[cuda,rl,harbor] @ git+https://github.com/IluvatarLabs/actuator.git"
 actuator train harbor:terminal-bench-sample --model Qwen/Qwen3-8B --gpus 2 --out runs/harbor-agent
 ```
 

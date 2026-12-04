@@ -155,6 +155,71 @@ def test_dpo_log_probabilities_loss_and_gradient_match_trl(dtype):
     assert (ours[3].float() - expected).abs().max() <= bound
 
 
+def test_fused_token_nll_and_dpo_no_entropy_match_reference():
+    """Single-pass no-grad Triton CE (used for DPO ref pass & fast in-process eval) matches
+    PyTorch cross_entropy and returns None entropy."""
+    torch.manual_seed(3)
+    head = (0.5 * torch.randn(VOCAB, WIDTH, device="cuda")).to(torch.bfloat16)
+    hidden = torch.randn(700, WIDTH, device="cuda", dtype=torch.bfloat16)
+    targets = torch.randint(VOCAB, (700,), device="cuda")
+
+    got = loss.fused_token_nll(hidden, head, targets)
+    want = torch.nn.functional.cross_entropy((hidden @ head.t()).float(), targets, reduction="none")
+    torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+
+    # Also verify _FusedDPO(..., compute_entropy=False) under no_grad matches full DPO logps.
+    from transformers import Qwen2Config
+
+    length = PROMPT + max(ANSWERS)
+    hid_dpo = torch.randn(2, length, WIDTH, device="cuda", dtype=torch.bfloat16)
+    ids = torch.randint(VOCAB, (2, length), device="cuda")
+    completion = torch.zeros_like(ids)
+    attention = torch.zeros_like(ids)
+    for row, answer in enumerate(ANSWERS):
+        completion[row, PROMPT : PROMPT + answer] = 1
+        attention[row, : PROMPT + answer] = 1
+
+    class Stack(torch.nn.Module):
+        def forward(self, **_):
+            return SimpleNamespace(last_hidden_state=hid_dpo)
+
+    class Causal(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = Qwen2Config(vocab_size=VOCAB, hidden_size=WIDTH)
+            self.base_model = Stack()
+            self.lm_head = torch.nn.Linear(WIDTH, VOCAB, bias=False, device="cuda", dtype=head.dtype)
+            self.lm_head.weight.data.copy_(head)
+            self.lm_head.weight.requires_grad_(False)
+
+        def get_output_embeddings(self):
+            return self.lm_head
+
+    trainer = SimpleNamespace(
+        accelerator=SimpleNamespace(unwrap_model=lambda m, **_: m, autocast=nullcontext),
+        _is_vlm=False,
+    )
+    kwargs = {"input_ids": ids, "attention_mask": attention, "use_cache": False}
+    with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+        lp_fast, ent_fast, _ = loss._FusedDPO._get_per_token_logps_and_entropies(
+            trainer, Causal(), kwargs, ids, completion, compute_entropy=False
+        )
+        lp_ref, _, _ = DPOTrainer._get_per_token_logps_and_entropies(
+            trainer, Causal(), kwargs, ids, completion
+        )
+    assert ent_fast is None
+    torch.testing.assert_close(lp_fast.sum(dim=1), lp_ref.sum(dim=1), rtol=1e-5, atol=0)
+
+    # Also verify per_token=True with need=True and compute_entropy=False returns None entropy
+    # while computing exact logps and gradients.
+    leaf = hidden.clone().requires_grad_()
+    logps_grad, ent_grad = loss._token_logps(leaf, head, targets, compute_entropy=False)
+    assert ent_grad is None
+    torch.testing.assert_close(-logps_grad.detach(), want, rtol=1e-5, atol=1e-5)
+    logps_grad.sum().backward()
+    assert leaf.grad is not None and torch.isfinite(leaf.grad).all()
+
+
 def _dpo(method, hidden, head, ids, completion, attention):
     """``method`` as a ``DPOTrainer`` calls it, on a causal model whose decoder stack returns
     ``hidden`` (a fresh leaf) and whose head is ``head``, frozen, under the trainer's bfloat16

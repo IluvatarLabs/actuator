@@ -1,7 +1,7 @@
 {
   "name": "actuator-desktop",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Actuator Studio cross-platform desktop application (Tauri 2)",
   "scripts": {
     "tauri": "tauri",

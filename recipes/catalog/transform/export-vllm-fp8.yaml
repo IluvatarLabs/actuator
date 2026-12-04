@@ -2,7 +2,7 @@
 # Produces a compressed-tensors checkpoint ready for `vllm serve`.
 #
 # Install vLLM export extra:
-#   pip install "actuator[vllm-export] @ git+https://github.com/IluvatarLabs/actuator.git"
+#   pip install "actuator-train[vllm-export] @ git+https://github.com/IluvatarLabs/actuator.git"
 # Run FP8_DYNAMIC (Ada / Hopper / Blackwell GPUs):
 #   actuator export runs/qwen3-8b-lora/export-native --vllm FP8_DYNAMIC --out runs/qwen3-8b-fp8
 # Or W4A16 (works on RTX 3090 / 24 GB L4 / older CUDA GPUs):

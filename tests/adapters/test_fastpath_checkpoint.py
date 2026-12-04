@@ -81,3 +81,5 @@ def test_regions_under_the_engines_checkpoint_train_on_their_own_masks():
     running = report["running"]
     assert running["replays"] == running["down_skipped"] == 4
     assert after["offloaded"] - before["offloaded"] == 3  # every layer input but the last
+    staging = checkpoint._staging(ids.device)
+    assert all(buf is not None for buf in staging.buffers)  # both alternating staging slots reused

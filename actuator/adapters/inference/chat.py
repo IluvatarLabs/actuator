@@ -496,7 +496,7 @@ class ChatServer:
         if not is_serve_available():
             raise ActuatorRefusal(
                 "chat needs the packages transformers serve runs on (fastapi, uvicorn, openai), "
-                'which the [trl] extra installs: pip install "actuator[trl]"'
+                'which the [trl] extra installs: pip install "actuator-train[trl]"'
             )
         logging.set_verbosity_error()
         encoder = _encoder(model)  # what the model server renders with

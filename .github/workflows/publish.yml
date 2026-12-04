@@ -49,6 +49,8 @@ jobs:
           sdists = sorted(dist.glob("*.tar.gz"))
           assert len(wheels) == 1, f"expected 1 wheel, found {wheels}"
           assert len(sdists) == 1, f"expected 1 sdist, found {sdists}"
+          assert wheels[0].name.startswith("actuator_train-"), f"unexpected wheel name: {wheels[0].name}"
+          assert sdists[0].name.startswith("actuator_train-"), f"unexpected sdist name: {sdists[0].name}"
 
           with zipfile.ZipFile(wheels[0]) as archive:
               names = set(archive.namelist())
@@ -93,7 +95,7 @@ jobs:
     timeout-minutes: 10
     environment:
       name: pypi
-      url: https://pypi.org/p/actuator
+      url: https://pypi.org/p/actuator-train
     permissions:
       id-token: write
     steps:

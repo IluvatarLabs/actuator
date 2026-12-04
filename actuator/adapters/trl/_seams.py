@@ -126,7 +126,7 @@ def _check_structure() -> None:
     except ImportError as exc:  # pragma: no cover
         raise SeamError(
             f"The TRL adapter needs the training libraries installed: pip install "
-            f"'actuator[cuda]' or 'actuator[trl]' ({exc})"
+            f"'actuator-train[cuda]' or 'actuator-train[trl]' ({exc})"
         ) from exc
 
     if not hasattr(TrainerCallback, "on_step_end"):

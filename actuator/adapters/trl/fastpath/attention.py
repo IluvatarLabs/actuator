@@ -211,6 +211,12 @@ _HOST_POSITIONS = "_actuator_host_positions"
 """The attribute a batch's position ids carry on the device: the CPU tensor they were copied from
 (:func:`_carry_host_positions`)."""
 
+_HOST_RIGHT_PADDED = "_actuator_host_right_padded"
+"""The attribute a moved 2-D integer/bool ``attention_mask`` carries on the device: a
+``(right_padded, version)`` tuple where ``right_padded`` is ``True`` when the CPU mask was strictly
+right-padded (no real token follows a padding token) and ``version`` is ``mask._version`` when
+stamped, avoiding a device-to-host ``.any()`` synchronization while catching in-place mutations."""
+
 
 def register() -> str:
     """Register :func:`attention_forward` in transformers' ``AttentionInterface`` and transformers'
@@ -364,7 +370,7 @@ def install(model: Any, args: Any) -> dict[str, Any]:
     varlen_why_not = unavailable() or _kernel_problem(stack)
     if varlen_why_not is None:
         attend, varlen_why_not = _entry(language_model, args)
-    if attend is not None:
+    if attend is not None or stack not in _HOOKED:
         _carry_host_positions()
     if stack not in _HOOKED:
         stack.register_forward_pre_hook(partial(_plan, attend=attend), with_kwargs=True)
@@ -475,7 +481,7 @@ def _plan(stack: Any, args: tuple, kwargs: dict[str, Any], *, attend: Any) -> An
     DPO log-probabilities, ``dpo_trainer.py:1239``), so a positional call is left alone."""
     import torch
 
-    if args or not stack.training:
+    if args:
         return None
     if kwargs.get("past_key_values") is not None or kwargs.get("use_cache") is not False:
         return None
@@ -490,6 +496,14 @@ def _plan(stack: Any, args: tuple, kwargs: dict[str, Any], *, attend: Any) -> An
     mask = kwargs.get("attention_mask")
     positions = kwargs.get("position_ids")
     packed = None
+    if not stack.training:
+        # In eval/no-grad teacher-forced NLL scoring (use_cache=False, no KV cache), a strictly
+        # right-padded 2-D mask is mathematically identical to unmasked causal attention for every
+        # real token (no real token can attend past itself to trailing right-padding), so routing
+        # it to FlashAttention causal avoids building a 4-D boolean mask. Left-padded generation
+        # always fails both use_cache=False and the right-padding check below.
+        if mask is None or positions is not None:
+            return None
     if mask is None and positions is not None:
         if attend is None or rows != 1 or tokens.device.type != "cuda":
             return None
@@ -499,13 +513,22 @@ def _plan(stack: Any, args: tuple, kwargs: dict[str, Any], *, attend: Any) -> An
         if packed is None:
             return None
     elif mask is not None:
-        if not isinstance(mask, torch.Tensor) or mask.dim() != 2:
+        if not isinstance(mask, torch.Tensor) or mask.dim() != 2 or mask.is_floating_point():
             return None
         if tuple(mask.shape) != (rows, length):
             return None
-        real = mask.bool()
-        if bool((real[:, 1:] & ~real[:, :-1]).any()):
+        stamped = getattr(mask, _HOST_RIGHT_PADDED, None)
+        right_padded: bool | None = None
+        if isinstance(stamped, tuple) and len(stamped) == 2:
+            flag, ver = stamped
+            if getattr(mask, "_version", None) == ver:
+                right_padded = flag
+        if right_padded is False:
             return None
+        if right_padded is None:
+            real = mask.bool()
+            if bool((real[:, 1:] & ~real[:, :-1]).any()):
+                return None
     routed = dict(kwargs)
     routed["attention_mask"] = torch.ones((rows, length), dtype=torch.bool, device=tokens.device)
     if isinstance(packed, tuple):
@@ -583,12 +606,31 @@ def _carry_host_positions() -> None:
     @functools.wraps(original)
     def send_to_device(tensor: Any, *args: Any, **kwargs: Any) -> Any:
         # Taken before the move: a BatchEncoding moves its own tensors in place.
-        host = tensor.get("position_ids") if isinstance(tensor, Mapping) else None
+        host_pos = tensor.get("position_ids") if isinstance(tensor, Mapping) else None
+        host_mask = tensor.get("attention_mask") if isinstance(tensor, Mapping) else None
+        right_padded: bool | None = None
+        if (
+            isinstance(host_mask, torch.Tensor)
+            and host_mask.device.type == "cpu"
+            and host_mask.dim() == 2
+            and not host_mask.is_floating_point()
+        ):
+            real = host_mask.bool()
+            right_padded = not bool((real[:, 1:] & ~real[:, :-1]).any())
         moved = original(tensor, *args, **kwargs)
-        if isinstance(host, torch.Tensor) and host.device.type == "cpu" and isinstance(moved, Mapping):
-            after = moved.get("position_ids")
-            if isinstance(after, torch.Tensor) and after.device.type != "cpu":
-                setattr(after, _HOST_POSITIONS, host)
+        if isinstance(moved, Mapping):
+            if isinstance(host_pos, torch.Tensor) and host_pos.device.type == "cpu":
+                after_pos = moved.get("position_ids")
+                if isinstance(after_pos, torch.Tensor) and after_pos.device.type != "cpu":
+                    setattr(after_pos, _HOST_POSITIONS, host_pos)
+            if right_padded is not None:
+                after_mask = moved.get("attention_mask")
+                if (
+                    isinstance(after_mask, torch.Tensor)
+                    and after_mask.device.type != "cpu"
+                    and not after_mask.is_floating_point()
+                ):
+                    setattr(after_mask, _HOST_RIGHT_PADDED, (right_padded, after_mask._version))
         return moved
 
     send_to_device._actuator_carries_positions = True  # type: ignore[attr-defined]

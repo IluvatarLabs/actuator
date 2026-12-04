@@ -6,7 +6,7 @@ Every capability in the Desktop App and CLI is also available as a clean Python 
 
 ## 1. Python SDK (`actuator.train`, `actuator.run`, ...)
 
-The Python SDK invokes the exact same recipe builder and single-process training + Verdict pipeline as the CLI:
+Install the `actuator-train` distribution (with `[cuda]` or `[mlx]`) and import `actuator` directly. The Python SDK invokes the exact same recipe builder and single-process training + Verdict pipeline as the CLI:
 
 ```python
 import actuator

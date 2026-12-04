@@ -71,7 +71,7 @@ except Exception:
     print(
         "actuator: Unsloth failed to import (the error above), so the unsloth engine cannot "
         "train here; nothing was trained and this run's verdict is unknown. Install or repair "
-        "Unsloth with: pip install 'actuator[unsloth]', or train on Actuator's own engine "
+        "Unsloth with: pip install 'actuator-train[unsloth]', or train on Actuator's own engine "
         "(training.engine: actuator).",
         file=sys.stderr,
     )
@@ -911,7 +911,7 @@ def _accelerate_config(
     ):
         raise ActuatorRefusal(
             "--gpus needs the trl extra (accelerate and TRL's launch configs): pip install "
-            "'actuator[trl,cuda]'. Nothing was run."
+            "'actuator-train[trl,cuda]'. Nothing was run."
         )
     configs = Path(next(iter(trl.submodule_search_locations))) / "accelerate_configs"
     count = len(cards)

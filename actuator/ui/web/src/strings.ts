@@ -7,7 +7,7 @@ export const REFUSAL_COPY: Record<string, { title: string; body: string }> = {
   },
   gated_model: {
     title: "This model requires Hugging Face access",
-    body: "The model repository is gated on Hugging Face. Request access on its model card, sign in under Server & Hardware, and try again.",
+    body: "The model repository is gated on Hugging Face. Request access on its model card, sign in under Hardware & Remote, and try again.",
   },
   hub_denied: {
     title: "Hugging Face declined access",
@@ -31,7 +31,7 @@ export const REFUSAL_COPY: Record<string, { title: string; body: string }> = {
   },
   reward_needed: {
     title: "Prompt-only examples need a reward",
-    body: "These rows contain prompts without answers. Configure a verifier or LLM judge reward in Inspector, or generate answers first.",
+    body: "These rows contain prompts without answers. Select a reward verifier or built-in RL environment below, or generate answers first.",
   },
   no_chat_template: {
     title: "Base model has no chat template",
@@ -58,6 +58,14 @@ export const OUTCOME_META: Record<
   better: { label: "Improved on held-out examples", short: "Improved", tone: "good" },
   same: { label: "About the same as baseline", short: "No clear lift", tone: "warn" },
   worse: { label: "Regressed compared to baseline", short: "Regressed", tone: "bad" },
+  generation_warning: {
+    label: "Generation warning — looping or broken endings",
+    short: "Gen warning",
+    tone: "warn",
+  },
+  unverified: { label: "Record does not verify", short: "Unverified", tone: "bad" },
+  failed: { label: "Run failed", short: "Failed", tone: "bad" },
+  cancelled: { label: "Run stopped", short: "Stopped", tone: "neutral" },
   too_few: { label: "Too few held-out examples to call", short: "Too few rows", tone: "warn" },
   no_change: { label: "No measurable change", short: "Unchanged", tone: "neutral" },
   nothing_compared: { label: "No held-out examples scored", short: "Not scored", tone: "neutral" },
@@ -113,16 +121,32 @@ export const TARGET_LABELS: Record<string, string> = {
 export const GOAL_OPTIONS = [
   { id: "auto", label: "Auto-detect", detail: "Match method to your dataset shape" },
   { id: "sft", label: "Learn answers (SFT)", detail: "Supervised fine-tuning on examples" },
-  { id: "preference", label: "Prefer better answers", detail: "DPO / preference alignment" },
-  { id: "reward", label: "Score & verify (RL)", detail: "GRPO with verifier or judge" },
-  { id: "distill", label: "Distill from teacher", detail: "Transfer from a larger model" },
+  { id: "preference", label: "Prefer better answers (DPO)", detail: "Preference alignment on chosen/rejected pairs" },
+  { id: "grpo", label: "RL / Verifier (GRPO)", detail: "Reinforcement learning with an environment or reward" },
+  { id: "distill", label: "Distill from teacher", detail: "Transfer behavior from a larger teacher model" },
+  { id: "reward", label: "Reward model", detail: "Train a preference scorer on chosen/rejected pairs" },
+] as const;
+
+export const BUILTIN_RL_ENVIRONMENTS = [
+  { spec: "env:math-verify", label: "Math Verify (env:math-verify)", detail: "Exact symbolic & numeric math equivalence" },
+  { spec: "env:python-exec", label: "Python Exec (env:python-exec)", detail: "Sandboxed Python execution & unit tests" },
+  { spec: "env:tool-call", label: "Tool Call (env:tool-call)", detail: "Multi-turn calculator, search & KV tool use" },
+  { spec: "env:sql-exec", label: "SQL Exec (env:sql-exec)", detail: "In-memory SQLite query equivalence" },
+  { spec: "env:json-schema", label: "JSON Schema (env:json-schema)", detail: "Strict JSON & schema conformance" },
+  { spec: "env:format-follow", label: "Format Follow (env:format-follow)", detail: "Verifiable instruction-following constraints" },
+] as const;
+
+export const BUILTIN_RL_REWARDS = [
+  { spec: "trl:accuracy_reward", label: "TRL Accuracy Reward", detail: "Checks final answer against reference solution" },
+  { spec: "format-invariants", label: "Format Invariants", detail: "Verifies structured output constraints" },
+  { spec: "judge:openai/gpt-4o-mini", label: "LLM Judge (gpt-4o-mini)", detail: "Rubric-based model grading" },
 ] as const;
 
 export const PRESET_OPTIONS = [
-  { id: "fast", label: "Fast", detail: "Quick sanity pass (~20 steps)" },
-  { id: "balanced", label: "Balanced", detail: "Coherent quality defaults (recommended)" },
-  { id: "best", label: "Best", detail: "Thorough schedule + checkpoint selection" },
-  { id: "low-memory", label: "Low Memory", detail: "4-bit QLoRA + gradient checkpointing" },
+  { id: "fast", label: "Fast", detail: "Quick 20-step sanity pass" },
+  { id: "balanced", label: "Balanced", detail: "1 epoch with coherent quality defaults (recommended)" },
+  { id: "best", label: "Best", detail: "Multi-epoch schedule + best dev checkpoint selection" },
+  { id: "low-memory", label: "Low Memory", detail: "4-bit QLoRA + paged optimizer for smaller GPUs" },
 ] as const;
 
 export function describeRefusal(refusal: RefusalRecord): { title: string; body: string } {

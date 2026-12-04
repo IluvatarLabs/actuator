@@ -826,8 +826,10 @@ def __getattr__(name: str) -> Any:
     if name == "__version__":
         import importlib.metadata
 
-        try:
-            return importlib.metadata.version("actuator")
-        except importlib.metadata.PackageNotFoundError:
-            return "0.2.0"
+        for dist_name in ("actuator-train", "actuator"):
+            try:
+                return importlib.metadata.version(dist_name)
+            except importlib.metadata.PackageNotFoundError:
+                continue
+        return "0.2.1"
     raise AttributeError(f"module 'actuator' has no attribute {name!r}")

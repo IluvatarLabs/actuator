@@ -533,7 +533,7 @@ def push(args: Any) -> int:
             raise
         raise ActuatorRefusal(
             f"actuator push needs the [trl] extra ({exc.name} is not installed): "
-            f'pip install "actuator[trl]"'
+            f'pip install "actuator-train[trl]"'
         ) from exc
     print(f"  pushed to {url}")
     return 0

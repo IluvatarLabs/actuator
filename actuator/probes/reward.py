@@ -147,7 +147,7 @@ def spec_problem(spec: str) -> str | None:
             if name in _NEEDS_MATH_VERIFY and importlib.util.find_spec("math_verify") is None:
                 return (
                     f"transform.reward: trl:{name} checks answers with math-verify, which "
-                    f"is not installed here. Install it with pip install 'actuator[trl]', "
+                    f"is not installed here. Install it with pip install 'actuator-train[trl]', "
                     f"or reward with a probe pack."
                 )
             continue

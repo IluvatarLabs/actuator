@@ -1010,7 +1010,7 @@ def _engine(
         if why:  # on Apple Silicon (`apple`), the one reason it gives is mlx-lm not installed
             comments.append(f"{key}: not mlx: {why}")
             warned.append(
-                f"{_OFF_MLX}mlx-lm is not installed here; pip install 'actuator[mlx]' installs it"
+                f"{_OFF_MLX}mlx-lm is not installed here; pip install 'actuator-train[mlx]' installs it"
             )
             return None
         comments.append(f"{key}=mlx: {_MLX_WHY}")

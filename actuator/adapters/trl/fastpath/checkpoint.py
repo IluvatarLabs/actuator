@@ -61,6 +61,7 @@ import torch
 __all__ = [
     "OffloadedCheckpoint",
     "checkpoint",
+    "clear_staging",
     "counts",
     "forwarding",
     "install",
@@ -92,6 +93,9 @@ _POOL: list[torch.Tensor] = []
 
 _STREAMS: dict[int, Any] = {}
 """The copy stream of each CUDA device."""
+
+_STAGING: dict[int, _DeviceStaging] = {}
+"""Per-device double-buffered GPU staging slots and sync events for checkpoint reload."""
 
 _COUNTS = {"offloaded": 0, "replayed": 0, "torch_checkpoint": 0}
 
@@ -233,57 +237,129 @@ class OffloadedCheckpoint(torch.autograd.Function):
         inputs = list(ctx.inputs)
         for i, tensor in zip(ctx.indices, ctx.saved_tensors):
             inputs[i] = tensor
-        offloaded = ctx.host is not None
+        host = ctx.host
+        ctx.host = None
+        offloaded = host is not None
+        staging_release: tuple[_DeviceStaging, int, torch.device] | None = None
         if offloaded:
-            inputs[0], ctx.host = ctx.host.read_back(), None
-        with torch.random.fork_rng(
-            devices=ctx.devices, enabled=ctx.preserve, device_type="cuda"
-        ):
-            if ctx.preserve:
-                torch.set_rng_state(ctx.cpu_state)
-                for device, state in zip(ctx.devices, ctx.device_states):
-                    torch.cuda.set_rng_state(state, device)
-            detached = []
-            for i, value in enumerate(inputs):
-                if isinstance(value, torch.Tensor):
-                    # The input read back required a gradient when it was copied out.
-                    wants = True if i == 0 and offloaded else value.requires_grad
-                    value = value.detach().requires_grad_(wants)
-                detached.append(value)
-            previous = replaying()
-            _STATE.layer = ctx.layer
-            try:
-                with (
-                    torch.enable_grad(),
-                    torch.amp.autocast("cuda", **ctx.device_autocast),
-                    torch.amp.autocast("cpu", **ctx.cpu_autocast),
-                ):
-                    outputs = ctx.run(*detached)
-            finally:
-                _STATE.layer = previous
-        _COUNTS["replayed"] += 1
-        if isinstance(outputs, torch.Tensor):
-            outputs = (outputs,)
-        pairs = [
-            (output, grad)
-            for output, grad in zip(outputs, grads)
-            if isinstance(output, torch.Tensor) and output.requires_grad
-        ]
-        if not pairs:
-            raise RuntimeError("none of output has requires_grad=True, this checkpoint() is not necessary")
-        torch.autograd.backward([p[0] for p in pairs], [p[1] for p in pairs])
-        return (None, None, None) + tuple(
-            value.grad if isinstance(value, torch.Tensor) else None for value in detached
-        )
+            inputs[0], staging_release = host.read_back_staged()
+        try:
+            with torch.random.fork_rng(
+                devices=ctx.devices, enabled=ctx.preserve, device_type="cuda"
+            ):
+                if ctx.preserve:
+                    torch.set_rng_state(ctx.cpu_state)
+                    for device, state in zip(ctx.devices, ctx.device_states):
+                        torch.cuda.set_rng_state(state, device)
+                detached = []
+                for i, value in enumerate(inputs):
+                    if isinstance(value, torch.Tensor):
+                        # The input read back required a gradient when it was copied out.
+                        wants = True if i == 0 and offloaded else value.requires_grad
+                        value = value.detach().requires_grad_(wants)
+                    detached.append(value)
+                previous = replaying()
+                _STATE.layer = ctx.layer
+                try:
+                    with (
+                        torch.enable_grad(),
+                        torch.amp.autocast("cuda", **ctx.device_autocast),
+                        torch.amp.autocast("cpu", **ctx.cpu_autocast),
+                    ):
+                        outputs = ctx.run(*detached)
+                finally:
+                    _STATE.layer = previous
+            _COUNTS["replayed"] += 1
+            if isinstance(outputs, torch.Tensor):
+                outputs = (outputs,)
+            pairs = [
+                (output, grad)
+                for output, grad in zip(outputs, grads)
+                if isinstance(output, torch.Tensor) and output.requires_grad
+            ]
+            if not pairs:
+                raise RuntimeError(
+                    "none of output has requires_grad=True, this checkpoint() is not necessary"
+                )
+            torch.autograd.backward([p[0] for p in pairs], [p[1] for p in pairs])
+            return (None, None, None) + tuple(
+                value.grad if isinstance(value, torch.Tensor) else None for value in detached
+            )
+        finally:
+            if staging_release is not None:
+                staging, slot, dev = staging_release
+                staging.compute_done[slot].record(torch.cuda.current_stream(dev))
+                staging.in_use[slot] = False
+
+
+class _DeviceStaging:
+    """Two alternating GPU staging buffers and CUDA events for zero-alloc H2D checkpoint reload."""
+
+    def __init__(self, device_index: int) -> None:
+        self.device_index = device_index
+        self.buffers: list[torch.Tensor | None] = [None, None]
+        self.copy_done: list[Any] = [torch.cuda.Event(), torch.cuda.Event()]
+        self.compute_done: list[Any] = [torch.cuda.Event(), torch.cuda.Event()]
+        self.in_use: list[bool] = [False, False]
+        self.next_slot = 0
+
+    def take_slot(self) -> int:
+        slot = self.next_slot
+        self.next_slot = slot ^ 1
+        return slot
+
+    def ensure_slot(
+        self, slot: int, nbytes: int, device: torch.device, main: Any, stream: Any
+    ) -> torch.Tensor:
+        buf = self.buffers[slot]
+        if buf is None or buf.numel() < nbytes:
+            if buf is not None:
+                buf.record_stream(main)
+                buf.record_stream(stream)
+                self.buffers[slot] = None
+                del buf
+            buf = torch.empty(nbytes + nbytes // 4, dtype=torch.uint8, device=device)
+            # Ensure copy_stream waits for any prior main-stream user of the recycled block.
+            stream.wait_stream(main)
+            self.buffers[slot] = buf
+        return buf
+
+    def view(
+        self, slot: int, nbytes: int, dtype: torch.dtype, shape: torch.Size
+    ) -> torch.Tensor:
+        buf = self.buffers[slot]
+        assert buf is not None
+        return buf[:nbytes].view(dtype).view(shape)
+
+
+def clear_staging() -> None:
+    """Release all cached per-device GPU staging buffers (e.g. when ``train()`` exits)."""
+    for index, staging in list(_STAGING.items()):
+        stream = _STREAMS.get(index)
+        for i, buf in enumerate(staging.buffers):
+            if buf is not None:
+                if stream is not None and buf.is_cuda:
+                    buf.record_stream(stream)
+                staging.buffers[i] = None
+    _STAGING.clear()
+
+
+def _staging(device: torch.device) -> _DeviceStaging:
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    entry = _STAGING.get(index)
+    if entry is None:
+        entry = _STAGING[index] = _DeviceStaging(index)
+    return entry
 
 
 class _Host:
     """One layer input in pinned host memory, from its copy out to its read back."""
 
     def __init__(self, x: torch.Tensor) -> None:
-        self.buffer = None
+        self.buffer: torch.Tensor | None = None
         self.shape, self.dtype, self.device = x.shape, x.dtype, x.device
         self.nbytes = x.numel() * x.element_size()
+        self.slot = _staging(x.device).take_slot()
         self.buffer = _take(self.nbytes)
         stream = _stream(x.device)
         stream.wait_stream(torch.cuda.current_stream(x.device))
@@ -292,10 +368,37 @@ class _Host:
         _COUNTS["offloaded"] += 1
 
     def _view(self) -> torch.Tensor:
+        assert self.buffer is not None
         return self.buffer[: self.nbytes].view(self.dtype).view(self.shape)
 
+    def read_back_staged(
+        self,
+    ) -> tuple[torch.Tensor, tuple[_DeviceStaging, int, torch.device] | None]:
+        """Reload the offloaded input into its alternating GPU staging slot (reusing buffers across
+        layers and waiting only on the prior backward that used that same slot). Falls back to a
+        fresh allocation if the slot is already in use by a nested checkpoint backward."""
+        staging = _staging(self.device)
+        if staging.in_use[self.slot]:
+            return self.read_back(), None
+        staging.in_use[self.slot] = True
+        try:
+            main = torch.cuda.current_stream(self.device)
+            stream = _stream(self.device)
+            stream.wait_event(staging.compute_done[self.slot])
+            staging.ensure_slot(self.slot, self.nbytes, self.device, main, stream)
+            with torch.cuda.stream(stream):
+                x = staging.view(self.slot, self.nbytes, self.dtype, self.shape)
+                x.copy_(self._view(), non_blocking=True)
+                staging.copy_done[self.slot].record(stream)
+            main.wait_event(staging.copy_done[self.slot])
+            self.release()
+            return x, (staging, self.slot, self.device)
+        except BaseException:
+            staging.in_use[self.slot] = False
+            raise
+
     def read_back(self) -> torch.Tensor:
-        """The input on its device, in a tensor the layer's stream may read now."""
+        """The input on its device, in a freshly allocated tensor."""
         stream = _stream(self.device)
         with torch.cuda.stream(stream):
             x = torch.empty(self.shape, dtype=self.dtype, device=self.device)

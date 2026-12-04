@@ -42,16 +42,18 @@ Download the lightweight native **Actuator Desktop** installer (`.exe` for Windo
 
 ```bash
 # NVIDIA GPU (Linux / WSL2)
-pip install "actuator[cuda] @ git+https://github.com/IluvatarLabs/actuator.git"
+pip install "actuator-train[cuda] @ git+https://github.com/IluvatarLabs/actuator.git"
 
 # Apple Silicon Mac (native MLX training + evaluation)
-pip install "actuator[mlx] @ git+https://github.com/IluvatarLabs/actuator.git"
+pip install "actuator-train[mlx] @ git+https://github.com/IluvatarLabs/actuator.git"
 
 # Or install isolated as a CLI tool with uv
-uv tool install "actuator[cuda] @ git+https://github.com/IluvatarLabs/actuator.git"
+uv tool install "actuator-train[cuda] @ git+https://github.com/IluvatarLabs/actuator.git"
 ```
 
-Add optional capabilities anytime without reinstalling your environment (append extras inside `actuator[...]`): `[rl]` (vLLM + agentic RL), `[documents]` (PDF/DOCX to Q&A), `[unsloth]` (Unsloth engine), `[merge]` (mergekit), `[heretic]` (refusal removal), `[vllm-export]` (FP8 / W4A16), `[app]` (Web UI). Prefer a guided hardware-detected install? Run `sh scripts/install.sh`.
+> **PyPI note (`v0.2.1`+):** Actuator's PyPI distribution name is `actuator-train` (the CLI stays `actuator` and the Python import stays `import actuator`). Once `v0.2.1` is published to PyPI, `pip install "actuator-train[cuda]"` and `pip install "actuator-train[mlx]"` also work directly without the `@ git+...` suffix.
+
+Add optional capabilities anytime without reinstalling your environment (append extras inside `actuator-train[...]`): `[rl]` (vLLM + agentic RL), `[documents]` (PDF/DOCX to Q&A), `[unsloth]` (Unsloth engine), `[merge]` (mergekit), `[heretic]` (refusal removal), `[vllm-export]` (FP8 / W4A16), `[app]` (Web UI). Prefer a guided hardware-detected install? Run `sh scripts/install.sh`.
 
 ---
 

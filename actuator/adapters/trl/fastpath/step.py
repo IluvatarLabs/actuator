@@ -83,8 +83,10 @@ carries any of this, and a resumed run is built and installed afresh.
 
 from __future__ import annotations
 
+import contextlib
 import gc
 import warnings
+from collections.abc import Iterator, Sequence
 from typing import Any
 
 from actuator.errors import ActuatorDefect
@@ -128,14 +130,17 @@ class _Walks:
         self.seen = -1
         self.modules: tuple[Any, ...] = ()
         self.parameters: tuple[Any, ...] = ()
+        self.adapter_model: Any = None
+        self.adapter_seen = -1
+        self.adapter_layers: tuple[Any, ...] = ()
+        self.ckpt_bypass: tuple[Any, int, bool] | None = None
         self.counted: tuple[Any, int, int | None] | None = None
         self.attached: Any = None
         self.methods: tuple[Any, ...] = ()
         self.frozen = False
         self.pending: list[list[tuple[str, Any]]] = []
-        """``SFTTrainer``'s metrics not read yet: per micro-batch, ``(key, tensor)`` in the order
-        TRL records them, at most four scalars. They are read at every log row, and Actuator's
-        trainers log every ten optimizer steps."""
+        """Trainer metrics not read yet: per micro-batch, ``(key, tensor)`` in the order TRL
+        records them. They are read at every log row (and before evaluation)."""
 
     def of(self, model: Any) -> _Walks:
         """``model``'s modules and parameters as flat tuples, in ``modules()``' and
@@ -145,6 +150,84 @@ class _Walks:
             self.modules = tuple(model.modules())
             self.parameters = tuple(model.parameters())
         return self
+
+    def adapters_of(self, model: Any) -> tuple[Any, ...]:
+        """Flat tuple of PEFT adapter/auxiliary-training wrapper layers on ``model``, cached until a
+        module or parameter registration invalidates it."""
+        if model is not self.adapter_model or self.adapter_seen != _REGISTERED[0]:
+            try:
+                from peft.tuners.tuners_utils import BaseTunerLayer
+                from peft.utils import other as peft_other
+
+                aux_cls = getattr(
+                    peft_other,
+                    "AuxiliaryTrainingWrapper",
+                    getattr(peft_other, "ModulesToSaveWrapper", None),
+                )
+                types: tuple[type, ...] = (
+                    (BaseTunerLayer, aux_cls) if aux_cls is not None else (BaseTunerLayer,)
+                )
+            except ImportError:
+                types = ()
+            modules = self.of(model).modules if model is self.model else model.modules()
+            self.adapter_model, self.adapter_seen = model, _REGISTERED[0]
+            self.adapter_layers = tuple(
+                m for m in modules if isinstance(m, types) and hasattr(m, "_disable_adapters")
+            )
+        return self.adapter_layers
+
+    def can_fast_disable_adapters(self, model: Any) -> bool:
+        """Whether ``model``'s adapters can be toggled via the cached flat layer tuple without
+        walking the module tree or calling ``get_model_status()``."""
+        try:
+            from peft.tuners.tuners_utils import BaseTuner
+        except ImportError:
+            return False
+        base_model = getattr(model, "base_model", None)
+        if (
+            getattr(type(base_model), "disable_adapter_layers", None)
+            is not BaseTuner.disable_adapter_layers
+        ):
+            return False
+        peft_cfg = getattr(model, "peft_config", None)
+        if not isinstance(peft_cfg, dict):
+            return False
+        active_adapters = getattr(model, "active_adapters", None)
+        if (
+            isinstance(active_adapters, (str, bytes))
+            or not isinstance(active_adapters, Sequence)
+            or not active_adapters
+        ):
+            return False
+        for name in active_adapters:
+            if not isinstance(name, str) or name not in peft_cfg:
+                return False
+            cfg = peft_cfg[name]
+            if getattr(cfg, "is_prompt_learning", False) or getattr(cfg, "is_adaption_prompt", False):
+                return False
+            if getattr(cfg, "bias", "none") != "none":
+                return False
+        if getattr(model, "_adapters_disabled", False):
+            return False
+        layers = self.adapters_of(model)
+        return bool(layers) and not any(
+            getattr(m, "_disable_adapters", False) or getattr(m, "merged", False) for m in layers
+        )
+
+    @contextlib.contextmanager
+    def fast_disable_adapters(self, model: Any) -> Iterator[None]:
+        """Temporarily disable PEFT adapters inside ``torch.no_grad()`` using the cached flat
+        tuple of adapter layers instead of walking all model modules three times per micro-batch."""
+        layers = self.adapters_of(model)
+        try:
+            for layer in layers:
+                layer._disable_adapters = True
+            model._adapters_disabled = True
+            yield
+        finally:
+            for layer in layers:
+                layer._disable_adapters = False
+            model._adapters_disabled = False
 
     def parameter_count(self, model: Any) -> int | None:
         """``model.num_parameters(exclude_embeddings=True)``, as transformers' estimate asks for it
@@ -223,10 +306,16 @@ class _LeanStep:
 
     def train(self, *args: Any, **kwargs: Any) -> Any:
         try:
-            return super().train(*args, **kwargs)
+            result = super().train(*args, **kwargs)
+            self._actuator_read_metrics()
+            return result
         finally:
+            self._actuator_lean_step.pending.clear()
             self._actuator_lean_step.thaw()
             self._actuator_lean_step.detach()
+            from actuator.adapters.trl.fastpath import checkpoint as fp_ckpt
+
+            fp_ckpt.clear_staging()
 
     def training_step(self, model: Any, inputs: Any, num_items_in_batch: Any = None) -> Any:
         self._actuator_lean_step.attach(model)
@@ -255,6 +344,42 @@ class _LeanStep:
             parameters = self._actuator_lean_step.of(model).parameters
             grad_norm = self.accelerator.clip_grad_norm_(parameters, float("inf"))
         return super()._get_grad_norm(model, grad_norm=grad_norm)
+
+    def _actuator_read_metrics(self) -> None:
+        """Read recorded GPU-scalar metrics into TRL's bookkeeping in one host transfer: the values
+        appended to ``_metrics["train"]`` in order, the token counts added to
+        ``_total_train_tokens``."""
+        walks = self._actuator_lean_step
+        pending, walks.pending = walks.pending, []
+        if not pending:
+            return
+        metrics = self._metrics["train"]
+        flat = [item for record in pending for item in record]
+        if not flat:
+            return
+        import torch
+
+        values_raw = [value for _, value in flat]
+        can_batch = (
+            all(isinstance(v, torch.Tensor) and v.ndim == 0 for v in values_raw)
+            and len({v.device for v in values_raw}) == 1
+            and values_raw[0].device.type == "cuda"
+        )
+        if can_batch:
+            # float64 represents exact integers up to 2**53 alongside float32 metrics in one D2H sync.
+            numbers = torch.stack([v.detach().to(torch.float64) for v in values_raw]).tolist()
+        else:
+            numbers = [v.item() if hasattr(v, "item") else v for v in values_raw]
+        for (key, _), number in zip(flat, numbers, strict=True):
+            if key == "num_tokens":
+                self._total_train_tokens += int(number) // self._tp_size
+                metrics[key] = [self._total_train_tokens]
+            else:
+                metrics[key].append(float(number))
+
+    def log(self, logs: dict[str, float], start_time: float | None = None) -> None:
+        self._actuator_read_metrics()
+        super().log(logs, start_time)
 
 
 def _ratio(numerator: Any, denominator: Any) -> Any:
@@ -421,25 +546,290 @@ class _LeanSFT(_LeanStep):
             )
         return self.accelerator.gather_for_metrics(local).sum()
 
-    def _actuator_read_metrics(self) -> None:
-        """Read the recorded metrics into TRL's own bookkeeping, as TRL would have written them in
-        each micro-batch: the values appended to ``_metrics["train"]`` in order, the token counts
-        added to ``_total_train_tokens``."""
-        walks = self._actuator_lean_step
-        pending, walks.pending = walks.pending, []
-        metrics = self._metrics["train"]
-        for record in pending:
-            for key, value in record:
-                number = value.item()
-                if key == "num_tokens":
-                    self._total_train_tokens += number // self._tp_size
-                    metrics[key] = [self._total_train_tokens]
-                else:
-                    metrics[key].append(number)
 
-    def log(self, logs: dict[str, float], start_time: float | None = None) -> None:
-        self._actuator_read_metrics()
-        super().log(logs, start_time)
+_LEAN_DPO_LOSS_TYPES = frozenset(
+    {
+        "sigmoid",
+        "hinge",
+        "ipo",
+        "exo_pair",
+        "nca_pair",
+        "robust",
+        "bco_pair",
+        "sppo_hard",
+        "apo_zero",
+        "apo_down",
+        "sft",
+        "sigmoid_norm",
+    }
+)
+
+
+def _checkpoint_bypasses_no_grad(trainer: Any) -> bool:
+    """Whether ``trainer.model``'s gradient checkpointing already short-circuits under
+    ``torch.no_grad()`` without emitting reentrant warnings, avoiding two full module-tree walks
+    per micro-batch for ``disable_gradient_checkpointing``."""
+    model = trainer.model
+    if not getattr(model, "is_gradient_checkpointing", False):
+        return True
+    try:
+        from transformers import modeling_utils
+
+        from actuator.adapters.trl.fastpath import checkpoint as fp_ckpt
+    except Exception:  # noqa: BLE001
+        return False
+    gc_kwargs = getattr(getattr(trainer, "args", None), "gradient_checkpointing_kwargs", None)
+    if gc_kwargs and (fp_ckpt._TORCH_ONLY & set(gc_kwargs)):
+        return False
+    if (
+        modeling_utils.checkpoint is not fp_ckpt.checkpoint
+        or not getattr(trainer, "actuator_fast_path", {})
+        .get("compile_layers", {})
+        .get("active", False)
+    ):
+        return False
+    walks = getattr(trainer, "_actuator_lean_step", None)
+    cached = getattr(walks, "ckpt_bypass", None) if walks is not None else None
+    if cached is not None and cached[0] is model and cached[1] == _REGISTERED[0]:
+        return cached[2]
+    try:
+        from transformers.modeling_layers import GradientCheckpointingLayer
+    except ImportError:
+        GradientCheckpointingLayer = ()  # type: ignore[assignment]
+    modules = walks.of(model).modules if walks is not None else tuple(model.modules())
+    flagged = [m for m in modules if getattr(m, "gradient_checkpointing", False)]
+    if not flagged:
+        result = False
+    else:
+        result = True
+        found_registered = False
+        for m in flagged:
+            raw_fn = getattr(m, "_gradient_checkpointing_func", None)
+            if getattr(raw_fn, "func", None) is not fp_ckpt.checkpoint:
+                result = False
+                break
+            if fp_ckpt._TORCH_ONLY & set(getattr(raw_fn, "keywords", None) or ()):
+                result = False
+                break
+            if m in fp_ckpt._LAYERS:
+                found_registered = True
+                continue
+            # HF decoder stacks (e.g. Qwen2Model, LlamaModel, Qwen3Model) carry
+            # ``gradient_checkpointing = True`` as a container flag while their
+            # ``GradientCheckpointingLayer`` children in ``m.layers`` invoke checkpointing.
+            sub_layers = getattr(m, "layers", None)
+            if (
+                not isinstance(m, GradientCheckpointingLayer)
+                and isinstance(m, modeling_utils.PreTrainedModel)
+                and sub_layers
+                and all(
+                    isinstance(layer, GradientCheckpointingLayer) and layer in fp_ckpt._LAYERS
+                    for layer in sub_layers
+                )
+            ):
+                continue
+            result = False
+            break
+        if not found_registered:
+            result = False
+    if walks is not None:
+        walks.ckpt_bypass = (model, _REGISTERED[0], result)
+    return result
+
+
+class _LeanDPO(_LeanStep):
+    """``DPOTrainer`` without per-micro-batch metric syncs or redundant 2,333-module walks."""
+
+    def _compute_loss(
+        self, model: Any, inputs: Any, return_outputs: bool = False
+    ) -> Any:
+        if (
+            not self.model.training
+            or return_outputs
+            or not self.use_liger_kernel
+            or self.use_weighting
+            or self.f_divergence_type != "reverse_kl"
+            or self.precompute_ref_logps
+            or not set(self.loss_types) <= _LEAN_DPO_LOSS_TYPES
+        ):
+            self._actuator_read_metrics()
+            return super()._compute_loss(model, inputs, return_outputs=return_outputs)
+
+        import torch
+        import torch.nn.functional as F
+        from trl.trainer.dpo_trainer import (
+            disable_gradient_checkpointing,
+            is_peft_model,
+            use_adapter,
+        )
+
+        device = self.accelerator.device
+        _non_model_keys = {"completion_mask", "ref_chosen_logps", "ref_rejected_logps"}
+        model_kwargs = {k: v for k, v in inputs.items() if k not in _non_model_keys}
+        model_kwargs["use_cache"] = False
+        if self.aux_loss_enabled:
+            model_kwargs["output_router_logits"] = True
+
+        input_ids = inputs["input_ids"]
+        completion_mask = inputs["completion_mask"]
+        shift_completion_mask = completion_mask[..., 1:]
+
+        per_token_logps, per_token_entropies, outputs = self._get_per_token_logps_and_entropies(
+            model, model_kwargs, input_ids, completion_mask
+        )
+        if self.ld_alpha is None:
+            logps = per_token_logps.sum(dim=1)
+        else:
+            comp_pos = shift_completion_mask.cumsum(dim=1)
+            comp_lens = shift_completion_mask.sum(dim=1).long()
+            chosen_lens, rejected_lens = comp_lens.chunk(2, dim=0)
+            shared_lens = torch.minimum(chosen_lens, rejected_lens)
+            shared_lens = torch.cat([shared_lens, shared_lens], dim=0).to(device)
+            shared_mask = (comp_pos > 0) & (comp_pos <= shared_lens.unsqueeze(1))
+            tail_mask = comp_pos > shared_lens.unsqueeze(1)
+            logps = (per_token_logps * shared_mask).sum(dim=1) + self.ld_alpha * (
+                per_token_logps * tail_mask
+            ).sum(dim=1)
+        chosen_logps, rejected_logps = logps.chunk(2, dim=0)
+
+        ref_model_kwargs = {k: v for k, v in model_kwargs.items() if k != "output_router_logits"}
+        gc_ctx = (
+            contextlib.nullcontext()
+            if _checkpoint_bypasses_no_grad(self)
+            else disable_gradient_checkpointing(self.model, self.args.gradient_checkpointing_kwargs)
+        )
+        ref_extra = {"compute_entropy": False} if getattr(self, "_actuator_fused_dpo", False) else {}
+        walks = self._actuator_lean_step
+        with torch.no_grad(), gc_ctx:
+            if is_peft_model(self.model) and self.ref_model is None:
+                unwrapped = self.accelerator.unwrap_model(model)
+                adapter_name = "ref" if "ref" in unwrapped.peft_config else None
+                if adapter_name is None and walks.can_fast_disable_adapters(unwrapped):
+                    adapter_ctx = walks.fast_disable_adapters(unwrapped)
+                else:
+                    adapter_ctx = use_adapter(unwrapped, adapter_name=adapter_name)
+                with adapter_ctx:
+                    ref_per_token_logps, _, _ = self._get_per_token_logps_and_entropies(
+                        self.model, ref_model_kwargs, input_ids, completion_mask, **ref_extra
+                    )
+            else:
+                ref_model_unwrapped = self.accelerator.unwrap_model(self.ref_model)
+                if self.is_fsdp_enabled:
+                    ref_per_token_logps, _, _ = self._forward_redirection(
+                        self.ref_model,
+                        ref_model_unwrapped,
+                        self._get_per_token_logps_and_entropies,
+                        ref_model_unwrapped,
+                        ref_model_kwargs,
+                        input_ids,
+                        completion_mask,
+                        **ref_extra,
+                    )
+                else:
+                    ref_per_token_logps, _, _ = self._get_per_token_logps_and_entropies(
+                        self.ref_model, ref_model_kwargs, input_ids, completion_mask, **ref_extra
+                    )
+
+        if self.ld_alpha is None:
+            ref_logps = ref_per_token_logps.sum(dim=1)
+        else:
+            ref_logps = (ref_per_token_logps * shared_mask).sum(dim=1) + self.ld_alpha * (
+                ref_per_token_logps * tail_mask
+            ).sum(dim=1)
+        ref_chosen_logps, ref_rejected_logps = ref_logps.chunk(2, dim=0)
+
+        chosen_logratios = chosen_logps - ref_chosen_logps
+        rejected_logratios = rejected_logps - ref_rejected_logps
+        chosen_scores = chosen_logratios
+        rejected_scores = rejected_logratios
+        delta_score = chosen_scores - rejected_scores
+
+        loss: Any = 0.0
+        for loss_type, loss_weight in zip(self.loss_types, self.loss_weights, strict=True):
+            if loss_type == "sigmoid":
+                per_sequence_loss = -F.logsigmoid(self.beta * delta_score)
+            elif loss_type == "hinge":
+                per_sequence_loss = torch.relu(1 - self.beta * delta_score)
+            elif loss_type == "ipo":
+                chosen_mask, rejected_mask = completion_mask.chunk(2, dim=0)
+                chosen_avg_score = chosen_scores / chosen_mask.sum(dim=1).clamp(min=1.0)
+                rejected_avg_score = rejected_scores / rejected_mask.sum(dim=1).clamp(min=1.0)
+                per_sequence_loss = (chosen_avg_score - rejected_avg_score - 1 / (2 * self.beta)) ** 2
+            elif loss_type == "exo_pair":
+                epsilon = torch.tensor(self.label_smoothing, device=device)
+                qw = torch.sigmoid(self.beta * delta_score)
+                log_qw = F.logsigmoid(self.beta * delta_score)
+                log_pw = torch.log1p(-epsilon)
+                ql = torch.sigmoid(-self.beta * delta_score)
+                log_ql = F.logsigmoid(-self.beta * delta_score)
+                log_pl = torch.log(epsilon)
+                per_sequence_loss = qw * (log_qw - log_pw) + ql * (log_ql - log_pl)
+            elif loss_type == "nca_pair":
+                cr = self.beta * chosen_logratios
+                rr = self.beta * rejected_logratios
+                per_sequence_loss = (
+                    -F.logsigmoid(cr) - 0.5 * F.logsigmoid(-cr) - 0.5 * F.logsigmoid(-rr)
+                )
+            elif loss_type == "robust":
+                clean = -(1 - self.label_smoothing) * F.logsigmoid(self.beta * delta_score)
+                flipped = -self.label_smoothing * F.logsigmoid(-self.beta * delta_score)
+                per_sequence_loss = (clean - flipped) / (1 - 2 * self.label_smoothing)
+            elif loss_type == "bco_pair":
+                cr = self.beta * chosen_logratios
+                rr = self.beta * rejected_logratios
+                per_sequence_loss = -F.logsigmoid(cr) - F.logsigmoid(-rr)
+            elif loss_type == "sppo_hard":
+                per_sequence_loss = (chosen_logratios - 0.5 / self.beta) ** 2 + (
+                    rejected_logratios + 0.5 / self.beta
+                ) ** 2
+            elif loss_type == "apo_zero":
+                per_sequence_loss = (1 - torch.sigmoid(self.beta * chosen_logratios)) + torch.sigmoid(
+                    self.beta * rejected_logratios
+                )
+            elif loss_type == "apo_down":
+                per_sequence_loss = torch.sigmoid(self.beta * chosen_logratios) + (
+                    1 - torch.sigmoid(self.beta * (chosen_logratios - rejected_logratios))
+                )
+            elif loss_type == "sft":
+                chosen_mask, _ = shift_completion_mask.chunk(2, dim=0)
+                chosen_per_token_logps, _ = per_token_logps.chunk(2, dim=0)
+                batch_loss = -chosen_per_token_logps[chosen_mask.bool()].mean()
+                per_sequence_loss = batch_loss.expand(chosen_per_token_logps.size(0))
+            else:  # sigmoid_norm
+                chosen_mask, rejected_mask = completion_mask.chunk(2, dim=0)
+                chosen_avg_score = chosen_scores / chosen_mask.sum(dim=1).clamp(min=1.0)
+                rejected_avg_score = rejected_scores / rejected_mask.sum(dim=1).clamp(min=1.0)
+                per_sequence_loss = -F.logsigmoid(self.beta * (chosen_avg_score - rejected_avg_score))
+            loss = loss + per_sequence_loss.mean() * loss_weight
+
+        if self.aux_loss_enabled:
+            aux_loss = outputs.aux_loss
+            loss = loss + self.router_aux_loss_coef * aux_loss
+
+        gather_m = self.accelerator.gather_for_metrics
+        gather = self.accelerator.gather
+        with torch.no_grad():
+            found: list[tuple[str, Any]] = []
+            if self.aux_loss_enabled:
+                found.append(("aux_loss", gather_m(outputs.aux_loss.detach()).mean()))
+            entropy_sum = gather_m((per_token_entropies.detach() * shift_completion_mask).sum()).sum()
+            total_tokens = gather_m(shift_completion_mask.sum()).sum()
+            found.append(("entropy", _ratio(entropy_sum, total_tokens)))
+            found.append(("num_tokens", gather_m(inputs["attention_mask"].sum()).sum()))
+            chosen_rewards = self.beta * chosen_logratios.detach()
+            rejected_rewards = self.beta * rejected_logratios.detach()
+            agg_chosen_rewards = gather(chosen_rewards)
+            agg_rejected_rewards = gather(rejected_rewards)
+            found.append(("rewards/chosen", agg_chosen_rewards.mean()))
+            found.append(("rewards/rejected", agg_rejected_rewards.mean()))
+            found.append(
+                ("rewards/accuracies", gather((chosen_rewards > rejected_rewards).float()).mean())
+            )
+            found.append(("rewards/margins", gather(chosen_rewards - rejected_rewards).mean()))
+            found.append(("logps/chosen", gather(chosen_logps.detach()).mean()))
+            found.append(("logps/rejected", gather(rejected_logps.detach()).mean()))
+        walks.pending.append(found)
+        return (loss, outputs) if return_outputs else loss
 
 
 def _not_installed(trainer: Any, why: str) -> dict[str, Any]:
@@ -494,7 +884,7 @@ def install(trainer: Any) -> dict[str, Any]:
             )
         overrides: type = _LeanSFT
     elif cls is DPOTrainer:
-        overrides = _LeanStep
+        overrides = _LeanDPO
     else:
         return _not_installed(
             trainer,
@@ -510,5 +900,5 @@ def install(trainer: Any) -> dict[str, Any]:
         "modules": modules,
         "why_not": None,
         "trainer": cls.__name__,
-        "metrics_read_at_log": overrides is _LeanSFT,
+        "metrics_read_at_log": overrides in (_LeanSFT, _LeanDPO),
     }

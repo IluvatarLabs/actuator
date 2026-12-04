@@ -128,7 +128,7 @@ def _require_server_deps() -> tuple[Any, Any]:
     except ModuleNotFoundError as exc:
         raise ActuatorRefusal(
             f"The Actuator server requires {exc.name}. Install the app extras: "
-            "pip install 'actuator[app]' (fastapi, uvicorn, python-multipart)."
+            "pip install 'actuator-train[app]' (fastapi, uvicorn, python-multipart)."
         ) from None
     return fastapi, uvicorn
 
@@ -245,28 +245,133 @@ def _events(report: Path, after: int) -> dict[str, Any]:
         return {"events": data["rows"], "next": data["next"]}
 
 
-def _outcome(job: dict[str, Any]) -> str | None:
+def _receipt_summary(job: dict[str, Any]) -> dict[str, Any]:
+    """Read and cryptographically verify a finished job's receipt before reporting any outcome."""
+    empty: dict[str, Any] = {
+        "outcome": None,
+        "verified": None,
+        "integrity_problems": [],
+        "heldout": None,
+        "generation_sanity": None,
+    }
     report = Path(job["report"])
     if job["status"] != "finished" or not (report / "receipt.json").is_file():
-        return None
+        return empty
     try:
         from actuator.audit.narrate import heldout_outcome
-        from actuator.audit.receipt import read_receipt
+        from actuator.audit.receipt import read_receipt, verify_receipt
         from actuator.eval.stats import ALPHA
 
         document = read_receipt(report)
-        block = document.get("heldout")
-        if not block:
-            return None
-        return heldout_outcome(block, alpha=dict(document.get("ship_gate") or {}).get("alpha", ALPHA))
-    except Exception:
-        return None
+        _, problems = verify_receipt(report, document)
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "outcome": "unverified",
+            "verified": False,
+            "integrity_problems": [f"{type(exc).__name__}: {exc}"],
+            "heldout": None,
+            "generation_sanity": None,
+        }
+    if problems:
+        return {
+            "outcome": "unverified",
+            "verified": False,
+            "integrity_problems": list(problems),
+            "heldout": None,
+            "generation_sanity": None,
+        }
+
+    block = document.get("heldout")
+    if not isinstance(block, dict):
+        gate_status = dict(document.get("ship_gate") or {}).get("status")
+        return {
+            "outcome": "generation_warning" if gate_status == "generation_warning" else None,
+            "verified": True,
+            "integrity_problems": [],
+            "heldout": None,
+            "generation_sanity": None,
+        }
+
+    alpha = dict(document.get("ship_gate") or {}).get("alpha", ALPHA)
+    outcome = heldout_outcome(block, alpha=alpha)
+    better = int(block.get("better") or 0)
+    worse = int(block.get("worse") or 0)
+    same = int(block.get("ties") or 0)
+    total = int(block.get("n") or (better + worse + same))
+    heldout_summary = {
+        "metric": block.get("metric"),
+        "better": better,
+        "worse": worse,
+        "same": same,
+        "ties": same,
+        "total": total,
+        "n": total,
+        "p_value": block.get("p_value"),
+        "delta": block.get("delta"),
+        "mean_delta": block.get("mean_delta"),
+        "verdict": block.get("verdict"),
+    }
+    sanity_raw = block.get("generation_sanity")
+    generation_sanity = dict(sanity_raw) if isinstance(sanity_raw, dict) else None
+    return {
+        "outcome": outcome,
+        "verified": True,
+        "integrity_problems": [],
+        "heldout": heldout_summary,
+        "generation_sanity": generation_sanity,
+    }
+
+
+def _outcome(job: dict[str, Any]) -> str | None:
+    return _receipt_summary(job)["outcome"]
 
 
 def _shown_job(job: dict[str, Any] | None, job_id: str | None = None) -> dict[str, Any]:
     if job is None:
         raise _NotFound(f"no job {job_id}")
-    return {**job, "outcome": _outcome(job)}
+    info = _receipt_summary(job)
+    shown: dict[str, Any] = {
+        **job,
+        "outcome": info["outcome"],
+        "verified": info["verified"],
+    }
+    if info["heldout"] is not None:
+        shown["heldout"] = info["heldout"]
+    if info["generation_sanity"] is not None:
+        shown["generation_sanity"] = info["generation_sanity"]
+    if info["integrity_problems"]:
+        shown["integrity_problems"] = info["integrity_problems"]
+    return shown
+
+
+def _shown_projects(store: JobStore) -> list[dict[str, Any]]:
+    projects = store.projects()
+    enriched: list[dict[str, Any]] = []
+    for proj in projects:
+        latest_id = proj.get("latest_finished")
+        latest_outcome = None
+        latest_verified = None
+        latest_heldout = None
+        latest_sanity = None
+        if latest_id:
+            latest_job = store.get(latest_id)
+            if latest_job is not None:
+                info = _receipt_summary(latest_job)
+                latest_outcome = info["outcome"]
+                latest_verified = info["verified"]
+                latest_heldout = info["heldout"]
+                latest_sanity = info["generation_sanity"]
+        item = {
+            **proj,
+            "latest_outcome": latest_outcome,
+            "latest_verified": latest_verified,
+        }
+        if latest_heldout is not None:
+            item["latest_heldout"] = latest_heldout
+        if latest_sanity is not None:
+            item["latest_generation_sanity"] = latest_sanity
+        enriched.append(item)
+    return enriched
 
 
 def _documents(job: dict[str, Any], refusal_file: Path) -> dict[str, Any]:
@@ -281,11 +386,27 @@ def _documents(job: dict[str, Any], refusal_file: Path) -> dict[str, Any]:
             raise ActuatorRefusal(f"{refusal_file} is not a refusal record: it holds no object")
 
     receipt = qualification = search = None
+    verified: bool | None = None
+    outcome: str | None = None
     if (report / "receipt.json").is_file():
         from actuator.audit.receipt import read_receipt, verify_receipt
 
-        receipt = read_receipt(report)
-        receipt["integrity_problems"] = verify_receipt(report, receipt)[1]
+        try:
+            receipt = read_receipt(report)
+            problems = verify_receipt(report, receipt)[1]
+            receipt["integrity_problems"] = problems
+            receipt["verified"] = len(problems) == 0
+        except Exception as exc:  # noqa: BLE001
+            receipt = {
+                "schema": None,
+                "integrity_problems": [f"{type(exc).__name__}: {exc}"],
+                "verified": False,
+            }
+        summary = _receipt_summary(job)
+        verified = summary["verified"]
+        outcome = summary["outcome"]
+        if isinstance(receipt, dict):
+            receipt["outcome"] = outcome
 
     if (report / "qualification.json").is_file():
         with suppress(OSError, ValueError):
@@ -312,6 +433,8 @@ def _documents(job: dict[str, Any], refusal_file: Path) -> dict[str, Any]:
         "search": search,
         "refusal": refusal,
         "recipe": recipe,
+        "verified": verified,
+        "outcome": outcome,
     }
 
 
@@ -558,7 +681,7 @@ def _hub() -> Any:
         import huggingface_hub
     except ModuleNotFoundError:
         raise ActuatorRefusal(
-            "This needs huggingface_hub, which the trl extra installs: pip install 'actuator[trl]'"
+            "This needs huggingface_hub, which the trl extra installs: pip install 'actuator-train[trl]'"
         ) from None
     return huggingface_hub
 
@@ -787,6 +910,43 @@ def _upload_kind(suffix: str) -> str:
     return "dataset"
 
 
+class ShutdownSignal:
+    """Thread-safe signal that wakes active async SSE generators immediately on shutdown."""
+
+    def __init__(self) -> None:
+        self._flag = threading.Event()
+        self._lock = threading.Lock()
+        self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
+
+    @property
+    def is_set(self) -> bool:
+        return self._flag.is_set()
+
+    def trigger(self) -> None:
+        self._flag.set()
+        with self._lock:
+            waiters = list(self._waiters)
+        for loop, ev in waiters:
+            if not loop.is_closed():
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(ev.set)
+
+    def subscribe(self) -> tuple[asyncio.AbstractEventLoop, asyncio.Event]:
+        loop = asyncio.get_running_loop()
+        ev = asyncio.Event()
+        with self._lock:
+            if self._flag.is_set():
+                ev.set()
+            entry = (loop, ev)
+            self._waiters.append(entry)
+        return entry
+
+    def unsubscribe(self, entry: tuple[asyncio.AbstractEventLoop, asyncio.Event]) -> None:
+        with self._lock:
+            with suppress(ValueError):
+                self._waiters.remove(entry)
+
+
 class _DoctorCache:
     """Short-TTL in-process cache for ``GET /v0/doctor`` to guarantee <50 ms responses."""
 
@@ -860,11 +1020,19 @@ def create_app(
     chat = chat_manager or ChatSessionManager(store.admission_lock, store.has_active_jobs)
     addons = addon_manager or AddonManager(store.events)
     doctor_cache = _DoctorCache(ttl_seconds=5.0)
+    shutdown_signal = ShutdownSignal()
     store.before_start = chat.free_for_job
+
+    @contextlib.asynccontextmanager
+    async def _lifespan(_app: Any) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            shutdown_signal.trigger()
 
     app = FastAPI(
         title="Actuator Job API",
-        version="0.2.0",
+        version="0.2.1",
         description=(
             "Local and remote-attachable API for Actuator Studio: in-process recipe preview, "
             "validation, hardware diagnostics, real-time SSE job streaming, multipart binary "
@@ -873,6 +1041,7 @@ def create_app(
         openapi_url="/v0/openapi.json",
         docs_url=None,
         redoc_url=None,
+        lifespan=_lifespan,
     )
     app.state.store = store
     app.state.token = server_token
@@ -881,6 +1050,7 @@ def create_app(
     app.state.allow_test_hosts = permit_test_hosts
     app.state.chat = chat
     app.state.addons = addons
+    app.state.shutdown_signal = shutdown_signal
     app.state.open_file = None
     app.state.info_file = None
 
@@ -1062,10 +1232,13 @@ def create_app(
     # ------------------------------------------------------------------ core / version / doctor
     @app.get("/v0/version", tags=["System"], response_model=None)
     async def get_version():
-        try:
-            ver = importlib.metadata.version("actuator")
-        except importlib.metadata.PackageNotFoundError:
-            ver = "0.2.0"
+        ver = "0.2.1"
+        for dist_name in ("actuator-train", "actuator"):
+            try:
+                ver = importlib.metadata.version(dist_name)
+                break
+            except importlib.metadata.PackageNotFoundError:
+                continue
         return _finite_response(
             {
                 "actuator": ver,
@@ -1113,7 +1286,7 @@ def create_app(
     # ------------------------------------------------------------------ projects
     @app.get("/v0/projects", tags=["Projects"], response_model=None)
     async def get_projects():
-        return _finite_response({"projects": store.projects()})
+        return _finite_response({"projects": _shown_projects(store)})
 
     @app.post("/v0/projects/rename", tags=["Projects"], response_model=None)
     async def post_rename_project(request: Request):
@@ -1206,26 +1379,50 @@ def create_app(
     async def stream_global_events(request: Request):
         async def _gen() -> AsyncIterator[bytes]:
             sub = store.events.subscribe()
+            stop_sub = shutdown_signal.subscribe()
             _, queue = sub
+            _, stop_ev = stop_sub
             try:
                 yield _sse_frame(
                     "connected",
                     {
                         "jobs": [_shown_job(j) for j in store.jobs()],
-                        "projects": store.projects(),
+                        "projects": _shown_projects(store),
                         "quarantined": list(store.quarantined),
                     },
                 )
-                while True:
+                while not shutdown_signal.is_set:
                     if await request.is_disconnected():
                         break
+                    get_task = asyncio.create_task(queue.get())
+                    stop_task = asyncio.create_task(stop_ev.wait())
                     try:
-                        msg = await asyncio.wait_for(queue.get(), timeout=15.0)
-                        yield _sse_frame(msg["type"], msg)
-                    except asyncio.TimeoutError:
-                        yield b": keepalive\n\n"
+                        done, pending = await asyncio.wait(
+                            (get_task, stop_task),
+                            timeout=15.0,
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for task in pending:
+                            task.cancel()
+                            with suppress(asyncio.CancelledError):
+                                await task
+                        if not done:
+                            yield b": keepalive\n\n"
+                            continue
+                        if stop_task in done:
+                            break
+                        msg = get_task.result()
+                    except asyncio.CancelledError:
+                        for task in (get_task, stop_task):
+                            if not task.done():
+                                task.cancel()
+                        raise
+                    if isinstance(msg.get("job"), dict):
+                        msg = {**msg, "job": _shown_job(msg["job"])}
+                    yield _sse_frame(msg["type"], msg)
             finally:
                 store.events.unsubscribe(sub)
+                shutdown_signal.unsubscribe(stop_sub)
 
         return StreamingResponse(
             _gen(),
@@ -1243,6 +1440,8 @@ def create_app(
         completions_path = report / "completions.jsonl"
 
         async def _gen() -> AsyncIterator[bytes]:
+            stop_sub = shutdown_signal.subscribe()
+            _, stop_ev = stop_sub
             l_off = max(0, log_offset)
             m_off = 0
             p_off = 0
@@ -1271,75 +1470,83 @@ def create_app(
                             items.append(obj)
                 return rest, items
 
-            while True:
-                if await request.is_disconnected():
-                    break
-                cur = store.get(job_id)
-                if cur is None:
-                    yield _sse_frame("deleted", {"id": job_id})
-                    break
-                shown = _shown_job(cur)
-                sig = (
-                    shown["status"],
-                    shown["exit_code"],
-                    shown["cancelled"],
-                    shown.get("stop_requested"),
-                    shown.get("outcome"),
-                )
-                if sig != last_status:
-                    last_status = sig
-                    yield _sse_frame("status", {"job": shown})
-
-                # Incremental byte-offset reads — O(delta) per tick
-                chunk, l_off = tail_file(log_path, l_off)
-                if chunk:
-                    l_buf += chunk.decode("utf-8", "replace")
-                    parts = l_buf.split("\n")
-                    l_buf = parts.pop()
-                    if parts:
-                        cleaned = [line.rstrip("\r").rsplit("\r", 1)[-1] for line in parts]
-                        yield _sse_frame("log", {"lines": cleaned, "offset": l_off})
-
-                m_chunk, m_off = tail_file(metrics_path, m_off)
-                m_buf, m_rows = _drain_jsonl(m_buf, m_chunk)
-                for row in m_rows:
-                    step = row.get("step")
-                    max_steps = row.get("max_steps") or row.get("total_steps")
-                    eta_s = None
-                    progress = None
-                    if isinstance(step, (int, float)) and isinstance(max_steps, (int, float)) and max_steps > 0:
-                        progress = min(1.0, max(0.0, float(step) / float(max_steps)))
-                        now_t = time.monotonic()
-                        if t_start is None:
-                            t_start = now_t
-                            first_step = int(step)
-                        elif first_step is not None and step > first_step:
-                            rate = (step - first_step) / max(0.001, now_t - t_start)
-                            eta_s = max(0.0, (max_steps - step) / rate)
-                    yield _sse_frame(
-                        "metric",
-                        {"row": row, "progress": progress, "eta_seconds": eta_s},
+            try:
+                while not shutdown_signal.is_set:
+                    if await request.is_disconnected():
+                        break
+                    cur = store.get(job_id)
+                    if cur is None:
+                        yield _sse_frame("deleted", {"id": job_id})
+                        break
+                    shown = _shown_job(cur)
+                    sig = (
+                        shown["status"],
+                        shown["exit_code"],
+                        shown["cancelled"],
+                        shown.get("stop_requested"),
+                        shown.get("outcome"),
+                        shown.get("verified"),
                     )
+                    if sig != last_status:
+                        last_status = sig
+                        yield _sse_frame("status", {"job": shown})
 
-                p_chunk, p_off = tail_file(phases_path, p_off)
-                p_buf, p_rows = _drain_jsonl(p_buf, p_chunk)
-                for row in p_rows:
-                    yield _sse_frame("phase", {"row": row})
+                    # Incremental byte-offset reads — O(delta) per tick
+                    chunk, l_off = tail_file(log_path, l_off)
+                    if chunk:
+                        l_buf += chunk.decode("utf-8", "replace")
+                        parts = l_buf.split("\n")
+                        l_buf = parts.pop()
+                        if parts:
+                            cleaned = [line.rstrip("\r").rsplit("\r", 1)[-1] for line in parts]
+                            yield _sse_frame("log", {"lines": cleaned, "offset": l_off})
 
-                c_chunk, c_off = tail_file(completions_path, c_off)
-                c_buf, c_rows = _drain_jsonl(c_buf, c_chunk)
-                for row in c_rows:
-                    yield _sse_frame("completion", {"row": row})
+                    m_chunk, m_off = tail_file(metrics_path, m_off)
+                    m_buf, m_rows = _drain_jsonl(m_buf, m_chunk)
+                    for row in m_rows:
+                        step = row.get("step")
+                        max_steps = row.get("max_steps") or row.get("total_steps")
+                        eta_s = None
+                        progress = None
+                        if isinstance(step, (int, float)) and isinstance(max_steps, (int, float)) and max_steps > 0:
+                            progress = min(1.0, max(0.0, float(step) / float(max_steps)))
+                            now_t = time.monotonic()
+                            if t_start is None:
+                                t_start = now_t
+                                first_step = int(step)
+                            elif first_step is not None and step > first_step:
+                                rate = (step - first_step) / max(0.001, now_t - t_start)
+                                eta_s = max(0.0, (max_steps - step) / rate)
+                        yield _sse_frame(
+                            "metric",
+                            {"row": row, "progress": progress, "eta_seconds": eta_s},
+                        )
 
-                if shown["status"] == "finished":
-                    # Flush any remaining trailing log text on completion.
-                    if l_buf:
-                        yield _sse_frame("log", {"lines": [l_buf], "offset": l_off})
-                        l_buf = ""
-                    yield _sse_frame("done", {"job": shown})
-                    break
+                    p_chunk, p_off = tail_file(phases_path, p_off)
+                    p_buf, p_rows = _drain_jsonl(p_buf, p_chunk)
+                    for row in p_rows:
+                        yield _sse_frame("phase", {"row": row})
 
-                await asyncio.sleep(0.25)
+                    c_chunk, c_off = tail_file(completions_path, c_off)
+                    c_buf, c_rows = _drain_jsonl(c_buf, c_chunk)
+                    for row in c_rows:
+                        yield _sse_frame("completion", {"row": row})
+
+                    if shown["status"] == "finished":
+                        # Flush any remaining trailing log text on completion.
+                        if l_buf:
+                            yield _sse_frame("log", {"lines": [l_buf], "offset": l_off})
+                            l_buf = ""
+                        yield _sse_frame("done", {"job": shown})
+                        break
+
+                    try:
+                        await asyncio.wait_for(stop_ev.wait(), timeout=0.25)
+                        break
+                    except asyncio.TimeoutError:
+                        continue
+            finally:
+                shutdown_signal.unsubscribe(stop_sub)
 
         return StreamingResponse(
             _gen(),
@@ -1652,9 +1859,29 @@ def create_app(
                     _safe_enqueue(("end", None))
 
             threading.Thread(target=_produce, daemon=True).start()
+            stop_sub = shutdown_signal.subscribe()
+            _, stop_ev = stop_sub
             try:
-                while True:
-                    kind, payload = await queue.get()
+                while not shutdown_signal.is_set:
+                    get_task = asyncio.create_task(queue.get())
+                    stop_task = asyncio.create_task(stop_ev.wait())
+                    try:
+                        done, pending = await asyncio.wait(
+                            (get_task, stop_task),
+                            return_when=asyncio.FIRST_COMPLETED,
+                        )
+                        for task in pending:
+                            task.cancel()
+                            with suppress(asyncio.CancelledError):
+                                await task
+                        if stop_task in done:
+                            break
+                        kind, payload = get_task.result()
+                    except asyncio.CancelledError:
+                        for task in (get_task, stop_task):
+                            if not task.done():
+                                task.cancel()
+                        raise
                     if kind == "item":
                         with cond:
                             in_flight = max(0, in_flight - 1)
@@ -1663,6 +1890,7 @@ def create_app(
                         break
                     yield _sse_frame(payload["event"], payload["data"])
             finally:
+                shutdown_signal.unsubscribe(stop_sub)
                 cancel_event.set()
                 with cond:
                     cond.notify_all()
@@ -1738,7 +1966,7 @@ def create_app(
         addons.get_addon(name)  # validates name -> 400 if unknown
 
         async def _gen() -> AsyncIterator[bytes]:
-            async for item in addons.stream_install(name):
+            async for item in addons.stream_install(name, shutdown_signal=shutdown_signal):
                 yield _sse_frame(item["event"], item["data"])
 
         return StreamingResponse(
@@ -1824,8 +2052,28 @@ class JobAPIServer:
             log_level="warning",
             access_log=False,
         )
-        self._uvicorn = uvicorn.Server(config)
-        self._uvicorn.install_signal_handlers = lambda: None  # managed by actuator.server.cli
+        shutdown_signal = self.app.state.shutdown_signal
+
+        class _ActuatorUvicornServer(uvicorn.Server):
+            def install_signal_handlers(self) -> None:  # pragma: no cover - older uvicorn hook
+                return None
+
+            @contextlib.contextmanager
+            def capture_signals(self):
+                # Signal handling is owned by actuator.server.cli so SIGTERM/SIGINT/SIGHUP
+                # trigger ShutdownSignal immediately and never re-raise after graceful cleanup.
+                yield
+
+            def handle_exit(self, sig: int, frame: Any) -> None:
+                shutdown_signal.trigger()
+                super().handle_exit(sig, frame)
+
+            async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
+                shutdown_signal.trigger()
+                await super().shutdown(sockets=sockets)
+
+        self._uvicorn = _ActuatorUvicornServer(config)
+        self._started = threading.Event()
         self._done = threading.Event()
 
     @property
@@ -1845,17 +2093,24 @@ class JobAPIServer:
         self.app.state.info_file = value
 
     def serve_forever(self) -> None:
+        self._started.set()
         try:
             asyncio.run(self._uvicorn.serve(sockets=[self._socket]))
         finally:
+            self.app.state.shutdown_signal.trigger()
             self._done.set()
 
     def shutdown(self) -> None:
+        self.app.state.shutdown_signal.trigger()
         self._uvicorn.should_exit = True
-        self._done.wait(timeout=5.0)
+        if self._started.is_set():
+            self._done.wait(timeout=5.0)
 
     def server_close(self) -> None:
+        self.app.state.shutdown_signal.trigger()
         self._uvicorn.should_exit = True
+        if self._started.is_set():
+            self._done.wait(timeout=2.0)
         with suppress(OSError):
             self._socket.close()
         self.app.state.chat.close()

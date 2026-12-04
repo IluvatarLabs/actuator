@@ -3,7 +3,7 @@
 # checking format-following and your own --data rows for capability regressions.
 #
 # Install heretic extra:
-#   pip install "actuator[heretic] @ git+https://github.com/IluvatarLabs/actuator.git"
+#   pip install "actuator-train[heretic] @ git+https://github.com/IluvatarLabs/actuator.git"
 # Run:
 #   actuator abliterate Qwen/Qwen3-8B --out runs/qwen3-8b-abliterated
 # Optional custom check rows:

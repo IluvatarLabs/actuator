@@ -991,7 +991,7 @@ def mlx(model_dir: str | Path, out: str | Path, q_bits: int | None = None) -> Ex
     if importlib.util.find_spec("mlx_lm") is None:
         raise ActuatorRefusal(
             "--mlx needs mlx-lm, which Actuator installs on Apple Silicon Macs: pip install "
-            "'actuator[mlx]'. Elsewhere, --gguf writes a model for Ollama and LM Studio. Nothing "
+            "'actuator-train[mlx]'. Elsewhere, --gguf writes a model for Ollama and LM Studio. Nothing "
             "was exported."
         )
     # mlx-lm's own model of an image-text family drops those parts when it converts (0.32.2

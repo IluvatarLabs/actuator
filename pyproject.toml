@@ -3,8 +3,8 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "actuator"
-version = "0.2.0"
+name = "actuator-train"
+version = "0.2.1"
 description = "Fine-tune a language model on your own data, on your own machine, and find out whether it got better."
 license = "PolyForm-Noncommercial-1.0.0"
 license-files = ["LICENSE"]
@@ -123,6 +123,18 @@ actuator = "actuator.cli:main"
 
 [tool.hatch.metadata]
 allow-direct-references = true
+
+[tool.hatch.build.targets.sdist]
+# Keep the PyPI source distribution lean and self-contained (excludes desktop/ and web build trees).
+only-include = [
+  "actuator",
+  "recipes/catalog",
+  "pyproject.toml",
+  "README.md",
+  "LICENSE",
+  "THIRD-PARTY-NOTICES.md",
+]
+exclude = ["actuator/ui/web"]
 
 [tool.hatch.build.targets.wheel]
 # Includes all code and data files under actuator/ (including actuator/ui/static,

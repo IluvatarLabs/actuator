@@ -101,7 +101,7 @@ export function ServerView({
     <div className="workspace-page">
       <div className="page-header">
         <div>
-          <h1 className="page-title">Server & Hardware</h1>
+          <h1 className="page-title">Hardware &amp; Remote</h1>
           <p className="page-sub">
             Attach to a local or remote GPU server, inspect detected hardware, and manage Hub
             access.
@@ -202,7 +202,7 @@ export function ServerView({
               </div>
               <div className="kv-row">
                 <span className="muted">Accelerator</span>
-                <strong>{doctor.device.toUpperCase()}</strong>
+                <strong>{(doctor.device || "cpu").toUpperCase()}</strong>
               </div>
               <div className="kv-row">
                 <span className="muted">Host memory</span>
@@ -215,7 +215,7 @@ export function ServerView({
                 <code>{doctor.home}</code>
               </div>
             </div>
-            {doctor.gpus.length > 0 && (
+            {Array.isArray(doctor.gpus) && doctor.gpus.length > 0 && (
               <div className="stack-xs" style={{ marginTop: 12 }}>
                 <span className="muted">Detected GPUs</span>
                 {doctor.gpus.map((gpu) => (
@@ -231,7 +231,7 @@ export function ServerView({
           <section className="panel">
             <h2>Engines & Disk</h2>
             <div className="kv-list">
-              {Object.entries(doctor.engines).map(([eng, reason]) => (
+              {Object.entries(doctor.engines || {}).map(([eng, reason]) => (
                 <div key={eng} className="kv-row">
                   <span>{eng}</span>
                   <span className={`pill ${reason === null ? "pill-good" : "pill-neutral"}`}>
@@ -240,7 +240,7 @@ export function ServerView({
                 </div>
               ))}
             </div>
-            {doctor.disk.length > 0 && (
+            {Array.isArray(doctor.disk) && doctor.disk.length > 0 && (
               <div className="stack-xs" style={{ marginTop: 12 }}>
                 <span className="muted">Free Disk Space</span>
                 {doctor.disk.slice(0, 3).map((d) => (

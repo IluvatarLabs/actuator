@@ -148,7 +148,7 @@ def run(args: argparse.Namespace) -> int:
     except ModuleNotFoundError as exc:  # PackageNotFoundError is one
         raise ActuatorRefusal(
             f"actuator eval needs the [trl] extra ({exc.name} is not installed): "
-            f'pip install "actuator[trl]"'
+            f'pip install "actuator-train[trl]"'
         ) from exc
     if args.batch_size is not None and args.batch_size < 1:
         raise ActuatorRefusal(

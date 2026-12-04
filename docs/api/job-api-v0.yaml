@@ -4,7 +4,7 @@ info:
   description: 'Local and remote-attachable API for Actuator Studio: in-process recipe
     preview, validation, hardware diagnostics, real-time SSE job streaming, multipart
     binary uploads, warm adapter-toggled Compare Chat, and 1-click add-on installation.'
-  version: 0.2.0
+  version: 0.2.1
 paths:
   /v0/version:
     get:

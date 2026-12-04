@@ -786,7 +786,7 @@ def _opens(image: Path | io.BytesIO, what: str, path: Path, number: int) -> None
     except ImportError:
         raise DataRefusal(
             f"{path}: row {number} names images, and opening them needs Pillow, which comes "
-            f"with the trl extra: pip install 'actuator[trl]'"
+            f"with the trl extra: pip install 'actuator-train[trl]'"
         ) from None
     try:
         Image.open(image).close()
@@ -1125,7 +1125,7 @@ def _hub_libraries(data: str) -> Any:
     except ImportError:
         raise DataRefusal(
             f"{data}: reading a Hugging Face Hub dataset needs the datasets library, which "
-            f"comes with the trl extra: pip install 'actuator[trl]'"
+            f"comes with the trl extra: pip install 'actuator-train[trl]'"
         ) from None
     return datasets
 
@@ -1300,7 +1300,7 @@ def _task_set(spec: str, kind: str | None, columns: Mapping[str, str] | None) ->
     except ImportError:
         raise DataRefusal(
             f"{spec}: listing a task set's tasks needs TRL, which comes with the trl extra: pip "
-            f"install 'actuator[trl]'"
+            f"install 'actuator-train[trl]'"
         ) from None
     local = Path(task_set).expanduser()
     if local.exists() or looks_like_local_dataset_path(task_set):
@@ -1360,7 +1360,7 @@ def _fetch_tasks(spec: str, name: str, revision: str | None) -> tuple[Path, bool
     except ImportError:
         raise DataRefusal(
             f"{spec}: fetching a task set from the Hugging Face Hub needs huggingface_hub, which "
-            f"comes with the trl extra: pip install 'actuator[trl]'"
+            f"comes with the trl extra: pip install 'actuator-train[trl]'"
         ) from None
     subject, named = f"the task set {name}", "owner/name, then @revision"
     unasked: Exception | None = None
@@ -1537,7 +1537,7 @@ def _parquet(path: Path, keys: Collection[str]) -> tuple[str, list[Any]]:
     except ImportError:
         raise DataRefusal(
             f"{path}: Parquet needs pyarrow, which comes with the trl extra: "
-            f"pip install 'actuator[trl]'"
+            f"pip install 'actuator-train[trl]'"
         ) from None
     try:
         digest = "sha256:" + _file_sha256(path)
@@ -1845,7 +1845,7 @@ def near_duplicates(
     except ImportError:
         raise DataRefusal(
             "finding near-duplicate rows needs the datasketch library, which comes with the trl "
-            "extra: pip install 'actuator[trl]'"
+            "extra: pip install 'actuator-train[trl]'"
         ) from None
     index = MinHashLSH(threshold=threshold, num_perm=128)
     kept: dict[int, MinHash] = {}
@@ -2017,7 +2017,7 @@ def _interleaved(
     except ImportError:
         raise DataRefusal(
             "mixing datasets by weight needs the datasets library, which comes with the trl "
-            "extra: pip install 'actuator[trl]'"
+            "extra: pip install 'actuator-train[trl]'"
         ) from None
     total = sum(weights)
     picked = datasets.interleave_datasets(

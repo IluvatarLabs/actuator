@@ -66,6 +66,15 @@ def test_help_displays_exact_10_primary_verbs_and_more_commands() -> None:
         assert f"  {deleted} " not in help_text
 
 
+def test_cli_version_flag_prints_version_and_exits_zero(capsys) -> None:
+    import actuator
+
+    assert main(["--version"]) == EXIT_OK
+    out = capsys.readouterr().out.strip()
+    assert actuator.__version__ in out
+    assert out == f"actuator {actuator.__version__}"
+
+
 @pytest.mark.parametrize(
     "deleted_cmd",
     ["run-workflow", "import-native-run", "workflow-template", "lock", "packs", "init"],

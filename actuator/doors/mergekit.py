@@ -50,7 +50,7 @@ def _mergekit() -> tuple[Any, Any, Any]:
     except ModuleNotFoundError as exc:
         raise ActuatorRefusal(
             f"merging needs the [merge] extra ({exc.name} is not installed): "
-            f'pip install "actuator[merge]"'
+            f'pip install "actuator-train[merge]"'
         ) from exc
     return MergeConfiguration, MergeOptions, run_merge
 

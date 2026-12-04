@@ -418,7 +418,7 @@ def task_problem(task: str, include_path: str | None = None) -> str | None:
 
 _NO_LM_EVAL = (
     "Judging with an lm-eval task needs lm-eval, which is not installed: "
-    "pip install 'actuator[eval]'."
+    "pip install 'actuator-train[eval]'."
 )
 
 

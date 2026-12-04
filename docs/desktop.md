@@ -25,7 +25,7 @@ Actuator Desktop is a lightweight native **Tauri 2** application bundling the co
 Prefer running from an existing Python install or on a headless GPU box?
 
 ```bash
-pip install "actuator[app] @ git+https://github.com/IluvatarLabs/actuator.git"
+pip install "actuator-train[app] @ git+https://github.com/IluvatarLabs/actuator.git"
 actuator ui
 ```
 
@@ -78,5 +78,5 @@ ssh -L 8765:127.0.0.1:8765 you@your-gpu-server
 ```
 
 Then either:
-- Open **Settings → Remote Server** inside **Actuator Desktop** and enter `http://127.0.0.1:8765` + your server token, **or**
+- Open **Hardware & Remote** in the sidebar of **Actuator Desktop** and enter `http://127.0.0.1:8765` + your server token, **or**
 - Paste the URL directly into your local browser.

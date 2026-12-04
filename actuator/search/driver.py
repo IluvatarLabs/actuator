@@ -409,7 +409,7 @@ def run_search(
     except ImportError:
         raise ActuatorRefusal(
             "`actuator search` drives Optuna, which is not installed: "
-            'pip install "actuator[search]"'
+            'pip install "actuator-train[search]"'
         ) from None
     out = Path(out_dir)
     if out.exists() and (not out.is_dir() or any(out.iterdir())):

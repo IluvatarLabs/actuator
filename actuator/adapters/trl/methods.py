@@ -888,7 +888,7 @@ def _lora_config(recipe: ApplianceRecipe) -> Any:
 
         raise FlowError(
             "lora: training an adapter needs PEFT, which is not installed; it comes with "
-            "the trl extra: pip install 'actuator[trl]'. Nothing was trained."
+            "the trl extra: pip install 'actuator-train[trl]'. Nothing was trained."
         ) from None
 
     task = "SEQ_CLS" if recipe.transform.kind == "reward" else "CAUSAL_LM"
@@ -1665,7 +1665,7 @@ def vllm_unavailable(recipe: ApplianceRecipe | None = None) -> str | None:
     if importlib.util.find_spec("vllm") is None:
         return (
             "vLLM is not installed here. It runs on Linux with an NVIDIA GPU: install it there "
-            "with pip install 'actuator[vllm]', or switch training.use_vllm off and transformers "
+            "with pip install 'actuator-train[vllm]', or switch training.use_vllm off and transformers "
             "generates the answers."
         )
     import warnings
@@ -1677,7 +1677,7 @@ def vllm_unavailable(recipe: ApplianceRecipe | None = None) -> str | None:
         is_vllm_available()
     outside = [str(warning.message) for warning in caught if "vLLM" in str(warning.message)]
     if outside:
-        return f"{outside[0]} pip install 'actuator[vllm]' installs the version TRL supports."
+        return f"{outside[0]} pip install 'actuator-train[vllm]' installs the version TRL supports."
     import torch
 
     if not torch.cuda.is_available():

@@ -50,6 +50,7 @@ Also browse:
 | `actuator stop RUN` | Gracefully stop a running job at the end of the current step and keep its model |
 | `actuator serve [--host ... --port ...]` | Run the headless FastAPI + SSE server (for remote Desktop attach or scripts) |
 | `actuator agent-docs` | Emit a concise CLI/SDK/recipe reference for coding agents |
+| `actuator --version` | Print the installed Actuator version (`actuator-train` distribution) |
 
 ---
 

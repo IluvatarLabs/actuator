@@ -43,7 +43,7 @@ export function AddonsView({ addons, onInstall, onRefresh }: AddonsViewProps) {
             <p className="muted">{addon.description}</p>
             <div className="row-between">
               <span className="muted">
-                {addon.bundled_desktop ? "Bundled in desktop app" : addon.category}
+                {addon.bundled_desktop ? "Bundled in desktop app" : "Optional install"}
               </span>
               {addon.installed ? (
                 <span className="status-inline status-good">

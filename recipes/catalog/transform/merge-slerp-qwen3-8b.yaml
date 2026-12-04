@@ -2,7 +2,7 @@
 # Replace the two model paths below with your own checkpoints or Hub model IDs.
 #
 # Install merge extra:
-#   pip install "actuator[merge] @ git+https://github.com/IluvatarLabs/actuator.git"
+#   pip install "actuator-train[merge] @ git+https://github.com/IluvatarLabs/actuator.git"
 # Run (automatically judges the merged model against both input models):
 #   actuator merge recipes/catalog/transform/merge-slerp-qwen3-8b.yaml \
 #     --out runs/qwen3-8b-slerp-merge --data my-eval.jsonl

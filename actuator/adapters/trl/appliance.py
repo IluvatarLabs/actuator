@@ -446,7 +446,7 @@ def liger_unavailable(model: str, **shared: Any) -> str | None:
     if not torch.cuda.is_available():
         return "torch sees no CUDA device here"
     if not is_liger_kernel_available():
-        return "liger-kernel >= 0.8.2 cannot be imported here: pip install 'actuator[cuda]'"
+        return "liger-kernel >= 0.8.2 cannot be imported here: pip install 'actuator-train[cuda]'"
     from liger_kernel.transformers.monkey_patch import MODEL_TYPE_TO_APPLY_LIGER_FN
 
     source, revision = hub_source(model)
@@ -555,7 +555,7 @@ def cuda_levers_unavailable(
         if not torch.cuda.is_available():
             return "torch sees no CUDA device here"
         if not is_bitsandbytes_available():
-            return "bitsandbytes cannot be imported here: pip install 'actuator[cuda]'"
+            return "bitsandbytes cannot be imported here: pip install 'actuator-train[cuda]'"
     if padding_free:
         why_not = padding_free_unavailable(engine=engine, model=model, **shared)
         if why_not:
@@ -591,8 +591,41 @@ def refuse_unavailable(recipe: ApplianceRecipe) -> None:
     (``training_args.py:1826``, ``:1844-1845``), and the process group keeps the timeout of the
     state that created it (accelerate 1.14.0 ``state.py:221-224``). Axolotl makes the state first
     for the same reason (v0.21.0 ``utils/distributed.py:70-81``)."""
-    import torch
-    from transformers import AutoConfig
+    try:
+        import torch
+        from transformers import AutoConfig
+    except ModuleNotFoundError as exc:
+        import platform
+        import sys
+
+        from actuator.errors import ActuatorRefusal
+
+        missing = exc.name or "torch"
+        is_apple_silicon = sys.platform == "darwin" and platform.machine().lower() in (
+            "arm64",
+            "aarch64",
+        )
+        if is_apple_silicon:
+            remedy_cmd = "pip install 'actuator-train[mlx]'  # or 'actuator-train[trl]'"
+            suggestion = (
+                "Install the Apple Silicon MLX extra (`pip install 'actuator-train[mlx]'` "
+                "and train with `--engine mlx`) or the PyTorch/TRL extra "
+                "(`pip install 'actuator-train[trl]'`), or install a training engine in Add-ons."
+            )
+        else:
+            remedy_cmd = "pip install 'actuator-train[trl,cuda]'  # or 'actuator-train[trl]'"
+            suggestion = (
+                "Install a training engine extra: `pip install 'actuator-train[trl,cuda]'` "
+                "(NVIDIA CUDA), `pip install 'actuator-train[trl]'` (PyTorch/TRL), or "
+                "`pip install 'actuator-train[mlx]'` (Apple Silicon), or install one in Add-ons."
+            )
+        raise ActuatorRefusal(
+            f"Cannot run training because {missing!r} is not installed in this environment. "
+            f"{suggestion} Nothing was run.",
+            code="refused",
+            facts={"missing_module": missing},
+            remedies=({"command": remedy_cmd},),
+        ) from None
 
     from actuator.adapters.inference.transformers import model_config
     from actuator.adapters.loading import loaders
@@ -850,7 +883,7 @@ def _refuse_quantized_base(recipe: ApplianceRecipe) -> None:
                 except (ImportError, RuntimeError, ValueError) as exc:
                     problem = (
                         f"{str(exc).rstrip('.')}. The cuda extra installs bitsandbytes on "
-                        f"Linux: pip install 'actuator[cuda]'"
+                        f"Linux: pip install 'actuator-train[cuda]'"
                     )
         if problem:
             raise FlowError(
@@ -971,7 +1004,7 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe) -> None:
     if recipe.transform.merge_back is not None and importlib.util.find_spec("mergekit") is None:
         raise FlowError(
             "transform.merge_back: merging needs the [merge] extra (mergekit is not installed): "
-            'pip install "actuator[merge]". Nothing was run.'
+            'pip install "actuator-train[merge]". Nothing was run.'
         )
     if recipe.trainer_args:
         from dataclasses import fields
@@ -1030,7 +1063,7 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe) -> None:
             f"expandable segments), and this run trains on {device!r}. Switch it off, or run "
             f"on a CUDA machine. Nothing was run."
         )
-    extra = "The cuda extra installs it on Linux: pip install 'actuator[cuda]'."
+    extra = "The cuda extra installs it on Linux: pip install 'actuator-train[cuda]'."
     if recipe.quantization is not None:
         from transformers.quantizers import AutoHfQuantizer
 
@@ -1215,7 +1248,7 @@ def _qat_problem(recipe: ApplianceRecipe) -> str | None:
         return (
             "training.qat_scheme: quantization-aware training needs torchao, which is not "
             "installed here. The cuda extra installs it on Linux x86_64: "
-            "pip install 'actuator[cuda]'"
+            "pip install 'actuator-train[cuda]'"
         )
     return None
 
