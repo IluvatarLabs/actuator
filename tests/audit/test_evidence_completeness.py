@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,8 +11,6 @@ from actuator.audit.evidence import EvidenceBundle, bundle_for
 from actuator.audit.receipt import ReceiptError, build_receipt
 from actuator.audit.shipgate import ship_gate
 from actuator.probes.pack import PackScore
-from actuator.recipes.compile import compile_recipe
-from actuator.recipes.schema import parse_recipe
 
 
 def _score(hits: int) -> PackScore:
@@ -28,22 +27,20 @@ def _score(hits: int) -> PackScore:
     )
 
 
-def _compiled():
-    return compile_recipe(
-        parse_recipe(
-            {
-                "run": {"id": "evidence-completeness", "seed": 0},
-                "model": "tiny",
-                "transform": {"kind": "sft", "dataset": "d.jsonl"},
-                "budget": {"steps": 2},
-                "preserve": [
-                    {"probe": "format-invariants", "setpoint": "no-regression"}
-                ],
-                "guardrails": ["nan_halt"],
-                "report": "out/",
-            },
-            source="<evidence-completeness>",
-        )
+def _recipe():
+    return SimpleNamespace(
+        run=SimpleNamespace(id="evidence-completeness", seed=0),
+        model="tiny",
+        transform=SimpleNamespace(kind="sft", dataset="d.jsonl", backend="trl"),
+        budget=SimpleNamespace(steps=2),
+        preserve=(),
+        compute="local",
+        source="<evidence-completeness>",
+        source_sha256=None,
+        original_sources={},
+        named_recipes=None,
+        objective_leverage=None,
+        evaluation=None,
     )
 
 
@@ -79,7 +76,8 @@ def _complete_evidence(root: Path) -> list[EvidenceBundle]:
 
 def _receipt(*, gate, evidence: list[EvidenceBundle]):
     return build_receipt(
-        compiled=_compiled(),
+        recipe=_recipe(),
+        config={"model": "tiny", "dataset": "d.jsonl"},
         outcomes=[],
         gate=gate,
         stages=[],

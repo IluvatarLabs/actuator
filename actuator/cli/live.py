@@ -9,7 +9,7 @@ stdlib, works the same through a pipe or a log file, and needs no screen state;
 code path for non-terminals, to show the same numbers.
 
 Every line is read from the run's own audit log through
-:func:`~actuator.contract.records.read_audit_log`, which stitches the rollover parts
+:func:`~actuator.audit.log.read_audit_log`, which stitches the rollover parts
 (``audit.jsonl.N`` … ``audit.jsonl``) in causal order, repeats a read that a rollover
 overlapped, and leaves a torn last line out until it is complete. A record is printed
 only when its ``seq`` is beyond the last one printed, so nothing is shown twice and,
@@ -34,10 +34,60 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, TextIO
 
-from actuator.audit.narrate import AUDIT_FILENAME, withheld_by
-from actuator.contract.records import read_audit_log
+AUDIT_FILENAME = "audit.jsonl"
+
+
+def _read_audit_rows(path: Path) -> tuple[dict[str, Any], ...]:
+    """Read audit JSONL rollover parts via ``actuator.audit.log`` (with stdlib fallback)."""
+    try:
+        from actuator.audit.log import read_audit_log
+
+        return read_audit_log(path).rows
+    except ModuleNotFoundError:
+        pass
+    target = Path(path)
+    if not target.parent.exists():
+        return ()
+    prefix = f"{target.name}."
+    numbered: list[tuple[int, Path]] = []
+    for candidate in target.parent.glob(f"{target.name}.*"):
+        suffix = candidate.name.removeprefix(prefix)
+        if candidate.is_file() and suffix.isdigit() and int(suffix) >= 1:
+            numbered.append((int(suffix), candidate))
+    parts = [c for _, c in sorted(numbered, reverse=True)]
+    if target.is_file():
+        parts.append(target)
+    rows: list[dict[str, Any]] = []
+    for part in parts:
+        try:
+            text = part.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, Mapping):
+                rows.append(dict(obj))
+    return tuple(rows)
+
+
+def _withheld_by(write: Mapping[str, Any], row: Mapping[str, Any]) -> str | None:
+    try:
+        from actuator.audit.narrate import withheld_by
+
+        return withheld_by(write, row)
+    except ModuleNotFoundError:
+        return write.get("suppressed_by") or row.get("suppressed_by")
 
 __all__ = ["LiveView", "ProgressView", "progress", "run_live", "watch"]
+
+UNSCORED_SHARE = "frac_answers_unscored"
+"""The key a container task set's run logs the share of its answers not scored under
+(``adapters/trl/environments.UNSCORED_SHARE``), in the progress rows' ``extra``."""
 
 _QUIET = ("seq", "step", "ts", "type", "kind", "run_id", "branch_id", "audit_chain")
 
@@ -67,7 +117,7 @@ class LiveView:
     def poll(self) -> bool:
         """Print what landed since the last poll; ``True`` once the run has ended."""
         lines = []
-        for row in read_audit_log(self.log).rows:  # in seq order, the file's order
+        for row in _read_audit_rows(self.log):  # in seq order, the file's order
             if int(row.get("seq", -1)) <= self.shown:
                 continue
             self.shown = int(row["seq"])
@@ -178,7 +228,7 @@ class LiveView:
         decision = dict(row.get("decision") or {})
         parts = []
         for write in decision.get("writes", ()):
-            if withheld_by(write, row):
+            if _withheld_by(write, row):
                 self.withheld += 1
                 continue
             self.applied += 1
@@ -286,6 +336,11 @@ class ProgressView:
         self.partial = b""
         self.latest: dict[str, Any] = {}
         self.drawn = self.ended = False
+        # A container task set's share of answers not scored in the latest logging window, with
+        # the step that window began after: (since, share); the rows' `extra` carries it
+        # (`environments.UNSCORED_SHARE`).
+        self.unscored: tuple[int | None, float] = (None, 0.0)
+        self.shared_at: int | None = None  # the step of the last row that carried it
 
     def starting(self) -> None:
         """The plain view's first line, :data:`STARTING`: on a terminal the row the step will
@@ -313,6 +368,9 @@ class ProgressView:
                 continue
             if isinstance(row, dict):
                 self.latest.update({k: v for k, v in row.items() if v is not None})
+                share = (row.get("extra") or {}).get(UNSCORED_SHARE)
+                if isinstance(share, (int, float)):
+                    self.unscored, self.shared_at = (self.shared_at, float(share)), row.get("step")
         if lines and not self.ended:
             self._draw()
 
@@ -330,7 +388,7 @@ class ProgressView:
                 f" of {row['max_steps']}" if "max_steps" in row else ""
             )
             left = f" · about {_duration(row['eta_s'])} left" if "eta_s" in row else ""
-            return f"Training  {done}{left}"
+            return f"Training  {done}{left}{self._unscored(plain=True)}"
         shown = [
             f"step {row.get('step', 0)}" + (f"/{row['max_steps']}" if "max_steps" in row else "")
         ]
@@ -348,7 +406,17 @@ class ProgressView:
             shown.append(f"ETA {_duration(row['eta_s'])}")
         if "memory_gib" in row:
             shown.append(f"{_as(row['memory_gib'], '.1f')} GiB")
-        return " · ".join(shown)
+        return " · ".join(shown) + self._unscored(plain=False)
+
+    def _unscored(self, *, plain: bool) -> str:
+        """The share of the latest window's answers whose task failed, while it is not zero."""
+        since, share = self.unscored
+        if not share:
+            return ""
+        window = "so far" if since is None else f"since step {since}"
+        if plain:  # the plain view's output is the run's training.log, which says why
+            return f" · {share:.0%} of answers {window} not scored (training.log says why)"
+        return f" · {share:.0%} of answers {window} not scored"
 
     def _draw(self) -> None:
         status = self.status()

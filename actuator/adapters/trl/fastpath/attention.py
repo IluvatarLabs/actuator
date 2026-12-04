@@ -34,7 +34,12 @@ Which computation a batch gets is decided once per forward, before any layer run
    copied back once), turns them into the examples' cumulative lengths and the longest length,
    and passes both, with the function that enters the kernel, to every
    attention call under :data:`PACKED_ROWS_KWARG`; each layer runs the kernel over them with a
-   causal window, so no token attends to another example or to a later token. The hook also hands
+   causal window, so no token attends to another example or to a later token. The longest length
+   travels as the size of an empty tensor, and both tensors' lengths are marked as sizes that
+   change from batch to batch, as Unsloth carries a packed row into its compiled decoder blocks
+   (``unsloth/utils/attention_dispatch.py:1583-1643``, Unsloth 2026.11.9): a decoder layer
+   compiled as one region (``compile_layers``) then reads both as symbolic sizes, and one graph
+   serves every batch's layout instead of one compiled per longest length. The hook also hands
    transformers an attention mask of ones, so transformers neither looks for the packing again nor
    builds its block-diagonal mask from the position ids (``masking_utils.py:851-859``,
    ``:973-975``): the lengths carry the segmentation instead.
@@ -109,6 +114,7 @@ each route, inside a compiled region or not.
 from __future__ import annotations
 
 import functools
+import types
 import weakref
 from collections.abc import Mapping
 from functools import partial
@@ -121,10 +127,13 @@ __all__ = [
     "MODEL_TYPES",
     "NAME",
     "PACKED_ROWS_KWARG",
+    "SINK_MODEL_TYPES",
     "attention_forward",
+    "config_problem",
     "counts",
     "install",
     "register",
+    "sdpa_unavailable",
     "unavailable",
 ]
 
@@ -135,10 +144,11 @@ request and one shaped ``owner/repo`` as a Hub kernel (``utils/generic.py:269-30
 ``integrations/hub_kernels.py:588-593``); this one is neither."""
 
 PACKED_ROWS_KWARG = "actuator_packed_rows"
-"""The keyword argument that carries a packed batch's ``(entry, cumulative lengths, longest
-length)`` from the decoder stack's hook to every attention call, the entry being :func:`_attend`
-as :func:`install` bound it. A decoder layer's keyword arguments hold it exactly when the forward
-is on the packed-rows route."""
+"""The keyword argument that carries a packed batch's ``(entry, cumulative lengths, carrier)``
+from the decoder stack's hook to every attention call, the entry being :func:`_attend` as
+:func:`install` bound it and the carrier an empty tensor whose length is the longest example's
+(:func:`_plan`). A decoder layer's keyword arguments hold it exactly when the forward is on the
+packed-rows route."""
 
 _OPERATOR_SIGNATURE = (
     "aten::_flash_attention_forward(Tensor query, Tensor key, Tensor value, Tensor? cum_seq_q, "
@@ -180,8 +190,22 @@ loaded with it."""
 _MASKED_INSTEAD = "; packed rows run transformers' SDPA attention with its block-diagonal mask"
 """What a reason in ``varlen_why_not`` from :func:`_kernel_problem` or :func:`_entry` ends with."""
 
+SINK_MODEL_TYPES: frozenset[str] = frozenset({"gpt_oss"})
+"""Families whose attention adds a learned sink per head and alternates full causal and sliding
+window layers (gpt-oss, transformers 5.15.1 ``models/gpt_oss/modeling_gpt_oss.py:249-336``). These
+keep transformers' own load-time ``attn_implementation`` (never :data:`NAME`) and are not offered
+padding-free batching, while :func:`install` accelerates their training attention with compiled
+``flex_attention`` and exact sink scaling (``sigmoid(lse - sink)``), as Unsloth does
+(``unsloth_zoo/flex_attention/attention_sink.py:165-260``, ``unsloth/models/gpt_oss.py:3458-3830``)."""
+
 _COUNTS = {"varlen": 0, "causal": 0, "masked": 0}
 _HOOKED: weakref.WeakSet = weakref.WeakSet()
+
+_SINK_FLEX: Any = None
+_SINK_MASK_BUILDER: Any = None
+_SLIDING_MODS: dict[int, Any] = {}
+_SINK_BLOCK_MASKS: dict[tuple[Any, ...], Any] = {}
+_SINK_PROBED: dict[tuple[Any, ...], str | None] = {}
 
 _HOST_POSITIONS = "_actuator_host_positions"
 """The attribute a batch's position ids carry on the device: the CPU tensor they were copied from
@@ -201,31 +225,66 @@ def register() -> str:
     return NAME
 
 
+def sdpa_unavailable() -> str | None:
+    """Why Actuator's SDPA-backed fast attention cannot run on this machine, or ``None``.
+
+    Unlike :func:`unavailable` (which checks for Ampere+ FlashAttention varlen kernels), this
+    permits Turing (compute capability 7.5) GPUs so right-padded causal mask elision and PyTorch
+    ``sdpa`` (mem-efficient/math) run cleanly on consumer GPUs without hard errors."""
+    import torch
+
+    if not torch.cuda.is_available():
+        return "torch sees no CUDA device here"
+    return None
+
+
+def config_problem(config: Any) -> str | None:
+    """Trait-based check of whether ``config``'s decoder layers all use uniform full causal SDPA
+    attention (no hybrid linear/sliding layers, no learned softmax sinks), or the reason why not."""
+    key = family(config)
+    aside = ASIDE.get(key, {}).get("stack")
+    if aside is not None:
+        return f"this model is of the family {key!r}, and {aside}"
+    text = config.get_text_config() if hasattr(config, "get_text_config") else config
+    layer_types = getattr(text, "layer_types", None)
+    if isinstance(layer_types, (list, tuple)) and any(t != "full_attention" for t in layer_types):
+        non_full = sorted({str(t) for t in layer_types if t != "full_attention"})
+        return (
+            f"this model uses non-full attention layers ({', '.join(non_full)}), which Actuator's "
+            f"attention route leaves to transformers' own attention"
+        )
+    if getattr(text, "num_attention_heads", None) is None:
+        return f"this {key!r} config declares no num_attention_heads"
+    return None
+
+
 def unavailable() -> str | None:
-    """Why torch's variable-length attention, and so padding-free batching on this function, cannot
-    run here, or ``None``. It reads the installed torch and the visible GPUs and loads no model.
-    The kernel is torch's FlashAttention kernel (torch 2.13.0 ``nn/attention/varlen.py:109-127``),
-    which needs a CUDA build of torch with FlashAttention (``backends/cuda/__init__.py:578-588``)
-    and a GPU of compute capability 8.0 or newer (torch's own test of a platform that supports
-    FlashAttention, ``testing/_internal/common_cuda.py:33``, ``:73-80``)."""
+    """Why torch's variable-length FlashAttention kernel cannot run here, or ``None``.
+
+    When compute capability is below 8.0 (e.g. Turing / compute capability 7.5), returns a plain
+    reason so :func:`install` cleanly falls back to PyTorch ``sdpa`` (mem-efficient/math) without
+    failing."""
     import torch
 
     if not torch.cuda.is_available():
         return "torch sees no CUDA device here"
     try:
-        import torch.nn.attention.varlen
+        import torch.nn.attention.varlen  # noqa: F401
     except ImportError:
         return (
             f"torch {torch.__version__} has no variable-length attention "
-            f"(torch.nn.attention.varlen)"
+            f"(torch.nn.attention.varlen); falling back to PyTorch sdpa"
         )
     if not torch.backends.cuda.is_flash_attention_available():
-        return "this torch was built without FlashAttention, the kernel it needs for packed rows"
+        return (
+            "this torch build has no FlashAttention for packed rows; falling back to PyTorch sdpa"
+        )
     oldest = min(torch.cuda.get_device_capability(i) for i in range(torch.cuda.device_count()))
     if oldest < (8, 0):
         return (
-            f"torch's variable-length attention needs a GPU of compute capability 8.0 or newer, "
-            f"and this machine has one of {oldest[0]}.{oldest[1]}"
+            f"torch's variable-length FlashAttention needs compute capability 8.0 or newer, "
+            f"and this GPU is {oldest[0]}.{oldest[1]}; falling back to PyTorch sdpa "
+            f"(mem-efficient/math)"
         )
     return None
 
@@ -240,11 +299,9 @@ def counts() -> dict[str, int]:
     attention: one per layer per forward, and one more per checkpointed layer's recomputation.
 
     Calls inside a ``torch.compile`` region count too, and no count is read in traced code, so
-    none adds a guard, a recompilation or a graph break to a compiled layer. A call without packed
-    lengths is counted by :func:`_count_call`, which runs before the layer's forward and so
-    outside the region. A call with packed lengths is counted by :func:`attention_forward`; such a
-    call never runs compiled, since a packed batch is one row and the compiled regions run a
-    one-row batch uncompiled (``compile.install``)."""
+    none adds a guard, a recompilation or a graph break to a compiled layer: every call is counted
+    by :func:`_count_call`, which runs before the layer's forward and so outside the region, as
+    Unsloth counts its packed blocks where it routes them (``attention_dispatch.py:1638-1641``)."""
     return dict(_COUNTS)
 
 
@@ -271,36 +328,37 @@ def install(model: Any, args: Any) -> dict[str, Any]:
     config = language_model.config
     key = family(config)
     loaded_with = getattr(config, "_attn_implementation", None)
-    if key not in MODEL_TYPES and loaded_with != NAME:
-        aside = ASIDE.get(key, {}).get("stack")
-        if aside is None:
-            aside = (
-                f"Actuator's attention function covers the families "
-                f"{', '.join(sorted(MODEL_TYPES))}, not {key!r}"
-            )
+    if key in SINK_MODEL_TYPES and loaded_with != NAME:
+        return _install_sink(language_model, args)
+    problem = config_problem(config)
+    if problem is not None and loaded_with != NAME:
         return _inactive(
-            f"{aside}; the model keeps the attention transformers chose for it ({loaded_with!r})"
+            f"{problem}; the model keeps the attention transformers chose for it ({loaded_with!r})"
         )
-    if loaded_with != NAME or key not in MODEL_TYPES:
+    if loaded_with != NAME or problem is not None:
         raise ActuatorDefect(
             f"Actuator's attention hook was asked onto a model of the family {key!r} loaded with "
-            f"attn_implementation {loaded_with!r}; the actuator engine loads the families "
-            f"{', '.join(sorted(MODEL_TYPES))} with {NAME!r}, the name register() returns, and "
-            f"no other family with it"
+            f"attn_implementation {loaded_with!r} ({problem or 'mismatch'}); load eligible models "
+            f"with {NAME!r} from register()"
         )
-    window = getattr(config.get_text_config(), "sliding_window", None)
+    text_config = config.get_text_config() if hasattr(config, "get_text_config") else config
+    window = getattr(text_config, "sliding_window", None)
     if window is not None:
         return _inactive(
             f"this model attends through a sliding window of {window} tokens, which the attention "
             f"routes do not cover; every attention call runs transformers' own SDPA attention"
         )
-    stack = language_model.base_model
-    expected = FAMILIES[key].stack
-    if type(stack).__name__ != expected:
+    stack = getattr(language_model, "base_model", None)
+    layers = getattr(stack, "layers", None)
+    if stack is None or not layers or len(layers) == 0:
         return _inactive(
-            f"the model's decoder stack is {type(stack).__name__}, not the {expected} the "
-            f"attention routes were written for; every attention call runs transformers' own "
-            f"SDPA attention"
+            f"the model's decoder stack ({type(stack).__name__}) exposes no layers list; "
+            f"every attention call runs transformers' own SDPA attention"
+        )
+    if not getattr(language_model, "_supports_sdpa", True):
+        return _inactive(
+            f"{type(language_model).__name__} does not declare SDPA support; keeping transformers' "
+            f"own attention"
         )
     attend = None
     varlen_why_not = unavailable() or _kernel_problem(stack)
@@ -310,12 +368,12 @@ def install(model: Any, args: Any) -> dict[str, Any]:
         _carry_host_positions()
     if stack not in _HOOKED:
         stack.register_forward_pre_hook(partial(_plan, attend=attend), with_kwargs=True)
-        for layer in stack.layers:
+        for layer in layers:
             layer.register_forward_pre_hook(_count_call, with_kwargs=True)
         _HOOKED.add(stack)
     return {
         "active": True,
-        "modules": len(stack.layers),
+        "modules": len(layers),
         "why_not": None,
         "varlen_why_not": varlen_why_not,
     }
@@ -451,7 +509,14 @@ def _plan(stack: Any, args: tuple, kwargs: dict[str, Any], *, attend: Any) -> An
     routed = dict(kwargs)
     routed["attention_mask"] = torch.ones((rows, length), dtype=torch.bool, device=tokens.device)
     if isinstance(packed, tuple):
-        routed[PACKED_ROWS_KWARG] = (attend, *packed)
+        cumulative, longest = packed
+        # The longest length as an empty tensor's size, at least 2: torch specializes a size of 0
+        # or 1, and a bound above the longest is exact for the kernel, which sizes its grid by it
+        # (Unsloth's carrier, ``attention_dispatch.py:1631-1636``).
+        carrier = torch.empty(max(longest, 2), dtype=torch.uint8, device=tokens.device)
+        torch._dynamo.maybe_mark_dynamic(cumulative, 0)
+        torch._dynamo.maybe_mark_dynamic(carrier, 0)
+        routed[PACKED_ROWS_KWARG] = (attend, cumulative, carrier)
     return args, routed
 
 
@@ -537,14 +602,13 @@ def attention_forward(
     ``key`` and ``value`` ``(batch, key-value heads, tokens, head size)``; it returns the output as
     ``(batch, tokens, heads, head size)`` and no attention weights, as transformers' SDPA function
     does (``integrations/sdpa_attention.py:154-166``). With packed lengths it runs the entry the
-    hook passed (:func:`_attend`) and counts the call; otherwise transformers'
-    ``sdpa_attention_forward`` with the mask it was given, a call :func:`_count_call` has
-    counted."""
+    hook passed (:func:`_attend`), with the longest length read as the carrier's size; otherwise
+    transformers' ``sdpa_attention_forward`` with the mask it was given. :func:`_count_call` has
+    counted either call."""
     packed = kwargs.pop(PACKED_ROWS_KWARG, None)
     if packed is not None:
-        attend, cumulative, longest = packed
-        _COUNTS["varlen"] += 1
-        return attend(query, key, value, cumulative, longest, kwargs.get("scaling")), None
+        attend, cumulative, carrier = packed
+        return attend(query, key, value, cumulative, carrier.shape[0], kwargs.get("scaling")), None
     from transformers.integrations.sdpa_attention import sdpa_attention_forward
 
     return sdpa_attention_forward(module, query, key, value, attention_mask, **kwargs)
@@ -622,8 +686,9 @@ def _attend(
 
 
 def _count_call(layer: Any, args: tuple, kwargs: dict[str, Any]) -> None:
-    """Each decoder layer's forward pre-hook: count a call that carries no packed lengths as
-    ``causal`` or ``masked`` by the attention mask the stack passes the layer by keyword (the stack
+    """Each decoder layer's forward pre-hook: count a call that carries packed lengths
+    (:data:`PACKED_ROWS_KWARG`) as ``varlen``, and any other as ``causal`` or ``masked`` by the
+    attention mask the stack passes the layer by keyword (the stack
     forwards :data:`MODEL_TYPES` cites), which the layer and its attention module hand the attention
     function unchanged (transformers 5.15.1 ``modeling_llama.py:308-316``, ``:268-276``;
     ``modeling_mistral.py:224-232``, ``:164-172``; ``modeling_qwen2.py:282-290``, ``:220-230``;
@@ -633,5 +698,364 @@ def _count_call(layer: Any, args: tuple, kwargs: dict[str, Any]) -> None:
     recomputation, which calls the layer through the same path (``modeling_layers.py:113``). On
     the attention module the hook would run inside the region, where the count would be traced
     and become a guard that fails on every call."""
-    if PACKED_ROWS_KWARG not in kwargs:
+    if PACKED_ROWS_KWARG in kwargs:
+        _COUNTS["varlen"] += 1
+    else:
         _COUNTS["causal" if kwargs.get("attention_mask") is None else "masked"] += 1
+
+
+def _causal_mask(batch_idx: Any, head_idx: Any, q_idx: Any, kv_idx: Any) -> Any:
+    return q_idx >= kv_idx
+
+
+def _sliding_mask_mod(window: int) -> Any:
+    """Stateless sliding-window causal mask matching transformers' ``sliding_window_overlay``
+    (``masking_utils.py:98-99``: ``kv_idx > q_idx - window``) and causal mask."""
+    cached = _SLIDING_MODS.get(window)
+    if cached is None:
+
+        def sliding_window_causal(batch_idx: Any, head_idx: Any, q_idx: Any, kv_idx: Any) -> Any:
+            return (q_idx >= kv_idx) & ((q_idx - kv_idx) < window)
+
+        sliding_window_causal.__name__ = f"sliding_window_causal_{window}"
+        _SLIDING_MODS[window] = cached = sliding_window_causal
+    return cached
+
+
+def _sink_flex() -> tuple[Any, Any]:
+    """Compiled dynamic ``flex_attention`` and ``create_block_mask``, built once per process."""
+    global _SINK_FLEX, _SINK_MASK_BUILDER
+    if _SINK_FLEX is None:
+        import torch
+        from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+
+        _SINK_FLEX = torch.compile(flex_attention, dynamic=True)
+        _SINK_MASK_BUILDER = torch.compile(create_block_mask, dynamic=True)
+    return _SINK_FLEX, _SINK_MASK_BUILDER
+
+
+def _sink_kernel_options(device: Any) -> dict[str, Any]:
+    """VRAM-tiered ``flex_attention`` tile options plus ``FORCE_USE_FLEX_ATTENTION`` so short
+    queries under 128 tokens stay on the forward/backward flex kernel rather than switching to
+    ``flex_decoding`` during checkpoint replay (``flex_attention/utils.py:42-73``)."""
+    import torch
+
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    vram_gib = torch.cuda.get_device_properties(index).total_memory / (1024**3)
+    options: dict[str, Any] = {"FORCE_USE_FLEX_ATTENTION": True}
+    if vram_gib <= 16:
+        sizes = (32, 32, 32, 32, 32, 32)
+    elif vram_gib <= 24:
+        sizes = (64, 64, 32, 64, 64, 32)
+    else:
+        return options
+    keys = [f"BLOCK_{axis}{suffix}" for suffix in ("", "1", "2") for axis in ("M", "N")]
+    options.update(dict(zip(keys, sizes, strict=True)))
+    return options
+
+
+def _sink_block_mask(window: int | None, length: int, device: Any) -> Any:
+    """Broadcast ``(B=None, H=None)`` ``BlockMask`` for one length, shared across all layers and
+    checkpoint replays of the forward and freed when the sequence length changes
+    (``flex_attention/utils.py:163-182``)."""
+    import torch
+
+    dev = torch.device(device)
+    if dev.type == "cuda" and dev.index is None:
+        dev = torch.device("cuda", torch.cuda.current_device())
+    key = (window, length, dev, torch.is_inference_mode_enabled())
+    cached = _SINK_BLOCK_MASKS.get(key)
+    if cached is None:
+        for old in [k for k in _SINK_BLOCK_MASKS if k[1:] != key[1:]]:
+            del _SINK_BLOCK_MASKS[old]
+        _, build_mask = _sink_flex()
+        mask_mod = _sliding_mask_mod(window) if window else _causal_mask
+        cached = build_mask(mask_mod, None, None, length, length, device=dev)
+        _SINK_BLOCK_MASKS[key] = cached
+    return cached
+
+
+def _probe_sink(
+    stack: Any, dtype: Any, flex: Any, kernel_options: dict[str, Any]
+) -> str | None:
+    """Verify compiled ``flex_attention`` with sink scaling against ``eager_attention_forward``
+    (forward output and query, key, value and sink gradients) for full causal and sliding window
+    layers, at both long and sub-128 lengths, once per ``(device, dtype, heads, head_dim, window)``."""
+    from types import SimpleNamespace
+
+    import torch
+    from torch.nn.attention.flex_attention import AuxRequest
+    from transformers.models.gpt_oss.modeling_gpt_oss import eager_attention_forward
+
+    first = stack.layers[0].self_attn
+    dev = first.sinks.device
+    index = dev.index if dev.index is not None else torch.cuda.current_device()
+    heads = stack.config.num_attention_heads
+    shared = stack.config.num_key_value_heads
+    head_dim = first.head_dim
+    window = getattr(stack.config, "sliding_window", None)
+    key = (index, dtype, heads, shared, head_dim, window)
+    if key in _SINK_PROBED:
+        return _SINK_PROBED[key]
+    problem: str | None = None
+    try:
+        aux_req = AuxRequest(lse=True)
+        scale = first.scaling
+        enable_gqa = first.num_key_value_groups != 1
+        gen = torch.Generator(device=dev).manual_seed(0)
+        long_len = max(160, (window or 0) + 32)
+        cases = [(None, long_len), (None, 32)]
+        if window:
+            cases.append((window, long_len))
+        with torch.autocast("cuda", enabled=False), torch.enable_grad():
+            for win, length in cases:
+                q0 = torch.randn(1, heads, length, head_dim, generator=gen, device=dev).to(dtype)
+                k0 = torch.randn(1, shared, length, head_dim, generator=gen, device=dev).to(dtype)
+                v0 = torch.randn(1, shared, length, head_dim, generator=gen, device=dev).to(dtype)
+                s0 = torch.randn(heads, generator=gen, device=dev).to(dtype)
+                up = torch.randn(1, length, heads, head_dim, generator=gen, device=dev).to(dtype)
+
+                q1, k1, v1, s1 = (t.clone().requires_grad_(True) for t in (q0, k0, v0, s0))
+                bmask = _sink_block_mask(win, length, dev)
+                out1, aux = flex(
+                    q1,
+                    k1,
+                    v1,
+                    block_mask=bmask,
+                    score_mod=None,
+                    enable_gqa=enable_gqa,
+                    scale=scale,
+                    kernel_options=kernel_options,
+                    return_aux=aux_req,
+                )
+                sink_scale = torch.sigmoid(aux.lse - s1.unsqueeze(1))
+                out1 = (out1 * sink_scale.unsqueeze(-1).to(out1.dtype)).transpose(1, 2).contiguous()
+                grads1 = torch.autograd.grad(out1, (q1, k1, v1, s1), up)
+
+                q2, k2, v2, s2 = (t.clone().requires_grad_(True) for t in (q0, k0, v0, s0))
+                pos = torch.arange(length, device=dev)
+                allowed = pos[:, None] >= pos[None, :]
+                if win:
+                    allowed = allowed & ((pos[:, None] - pos[None, :]) < win)
+                dense = torch.where(allowed, 0.0, float("-inf")).to(dtype)[None, None]
+                mod = SimpleNamespace(
+                    num_key_value_groups=heads // shared, sinks=s2, training=True
+                )
+                out2, _ = eager_attention_forward(
+                    mod, q2, k2, v2, dense, scaling=scale, dropout=0.0
+                )
+                grads2 = torch.autograd.grad(out2, (q2, k2, v2, s2), up)
+
+                for name, got, ref in (
+                    ("out", out1, out2),
+                    ("dq", grads1[0], grads2[0]),
+                    ("dk", grads1[1], grads2[1]),
+                    ("dv", grads1[2], grads2[2]),
+                    ("dsinks", grads1[3], grads2[3]),
+                ):
+                    if not torch.allclose(got.float(), ref.float(), rtol=5e-2, atol=5e-2):
+                        diff = (got.float() - ref.float()).abs().max().item()
+                        problem = (
+                            f"flex_attention sink probe ({win}, {length}) {name} differed by "
+                            f"{diff:.4g}"
+                        )
+                        break
+                if problem is not None:
+                    break
+    except Exception as exc:  # noqa: BLE001 - fall back to transformers' eager attention
+        lines = str(exc).strip().splitlines()
+        detail = f"{type(exc).__name__}: {lines[0]}" if lines else type(exc).__name__
+        problem = f"flex_attention sink probe failed ({detail})"
+    _SINK_PROBED[key] = problem
+    return problem
+
+
+def _plan_sink(stack: Any, args: tuple, kwargs: dict[str, Any], *, window: int | None) -> Any:
+    """Decoder stack pre-hook for sink models: pass a mapping of broadcast ``BlockMask`` objects
+    so ``GptOssModel.forward`` skips dense 4D mask materialization (``modeling_gpt_oss.py:466``)
+    for unpadded and right-padded training batches with no cache."""
+    import torch
+
+    if args or not stack.training:
+        return None
+    if kwargs.get("past_key_values") is not None:
+        return None
+    use_cache = kwargs.get("use_cache")
+    if use_cache is None:
+        use_cache = getattr(stack.config, "use_cache", False)
+    if use_cache:
+        return None
+    if kwargs.get("is_causal") is False or getattr(stack.config, "is_causal", None) is False:
+        return None
+    tokens = kwargs.get("input_ids")
+    if tokens is None:
+        tokens = kwargs.get("inputs_embeds")
+    if tokens is None or tokens.dim() < 2 or tokens.device.type != "cuda":
+        return None
+    rows, length = tokens.shape[0], tokens.shape[1]
+    mask = kwargs.get("attention_mask")
+    if mask is None:
+        if kwargs.get("position_ids") is not None:
+            return None
+    else:
+        if not isinstance(mask, torch.Tensor) or mask.dim() != 2:
+            return None
+        if tuple(mask.shape) != (rows, length):
+            return None
+        if length > 1:
+            real = mask.bool()
+            if bool((real[:, 1:] & ~real[:, :-1]).any()):
+                return None
+    full_mask = _sink_block_mask(None, length, tokens.device)
+    sliding_mask = _sink_block_mask(window, length, tokens.device) if window else full_mask
+    routed = dict(kwargs)
+    routed["attention_mask"] = {
+        "full_attention": full_mask,
+        "sliding_attention": sliding_mask,
+    }
+    return args, routed
+
+
+def _count_sink_call(layer: Any, args: tuple, kwargs: dict[str, Any]) -> None:
+    """Count each sink-model decoder layer call: ``causal`` when routed to flex attention via a
+    ``BlockMask``, ``masked`` otherwise."""
+    from torch.nn.attention.flex_attention import BlockMask
+
+    _COUNTS["causal" if isinstance(kwargs.get("attention_mask"), BlockMask) else "masked"] += 1
+
+
+def _make_sink_forward(flex: Any, kernel_options: dict[str, Any], dtype: Any) -> Any:
+    """Build the bound ``GptOssAttention.forward`` that runs compiled ``flex_attention`` with exact
+    learned-sink scaling when given a ``BlockMask`` in training and delegates to transformers' own
+    forward everywhere else."""
+    import torch
+    from torch.nn.attention.flex_attention import AuxRequest, BlockMask
+    from transformers.models.gpt_oss import modeling_gpt_oss
+
+    aux_request = AuxRequest(lse=True)
+
+    def _sink_attention_forward(
+        self: Any,
+        hidden_states: Any,
+        position_embeddings: tuple[Any, Any],
+        attention_mask: Any,
+        past_key_values: Any = None,
+        **kwargs: Any,
+    ) -> tuple[Any, Any]:
+        if (
+            not self.training
+            or past_key_values is not None
+            or kwargs.get("output_attentions")
+            or not isinstance(attention_mask, BlockMask)
+        ):
+            return type(self).forward(
+                self,
+                hidden_states,
+                position_embeddings,
+                attention_mask,
+                past_key_values=past_key_values,
+                **kwargs,
+            )
+        input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, self.head_dim)
+        query = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        key = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        value = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        cos, sin = position_embeddings
+        query, key = modeling_gpt_oss.apply_rotary_pos_emb(query, key, cos, sin)
+        if query.dtype != dtype:
+            query = query.to(dtype)
+        if key.dtype != dtype:
+            key = key.to(dtype)
+        if value.dtype != dtype:
+            value = value.to(dtype)
+        attn_output, aux = flex(
+            query,
+            key,
+            value,
+            block_mask=attention_mask,
+            score_mod=None,
+            enable_gqa=self.num_key_value_groups != 1,
+            scale=self.scaling,
+            kernel_options=kernel_options,
+            return_aux=aux_request,
+        )
+        sink_scale = torch.sigmoid(aux.lse - self.sinks.unsqueeze(1))
+        attn_output = attn_output * sink_scale.unsqueeze(-1).to(attn_output.dtype)
+        attn_output = attn_output.transpose(1, 2).reshape(*input_shape, -1).contiguous()
+        return self.o_proj(attn_output), None
+
+    return _sink_attention_forward
+
+
+def _install_sink(language_model: Any, args: Any) -> dict[str, Any]:
+    """Install compiled ``flex_attention`` with learned sinks on a ``gpt_oss`` decoder stack."""
+    import torch
+
+    config = language_model.config
+    key = family(config)
+    if not torch.cuda.is_available():
+        return _inactive("torch sees no CUDA device here")
+    try:
+        from torch.nn.attention.flex_attention import (  # noqa: F401
+            AuxRequest,
+            BlockMask,
+            create_block_mask,
+            flex_attention,
+        )
+    except ImportError:
+        return _inactive(
+            f"torch {torch.__version__} does not provide flex_attention with AuxRequest"
+        )
+    stack = language_model.base_model
+    if type(stack).__name__ != "GptOssModel" or not getattr(stack, "layers", None):
+        return _inactive(
+            f"the model's decoder stack is {type(stack).__name__}, not GptOssModel"
+        )
+    first = stack.layers[0].self_attn
+    if getattr(first, "sinks", None) is None:
+        return _inactive("the model's attention layers carry no learned sinks")
+    if first.sinks.device.type != "cuda":
+        return _inactive("the model's attention layers are not on a CUDA device")
+    dev_index = (
+        first.sinks.device.index
+        if first.sinks.device.index is not None
+        else torch.cuda.current_device()
+    )
+    cap = torch.cuda.get_device_capability(dev_index)
+    if cap < (8, 0):
+        return _inactive(
+            f"flex_attention needs a GPU of compute capability 8.0 or newer, not {cap[0]}.{cap[1]}"
+        )
+    if first.attention_dropout:
+        return _inactive(
+            f"the model trains with attention dropout {first.attention_dropout}, which sink "
+            f"flex_attention leaves to transformers' eager attention"
+        )
+    autocast = _AUTOCAST.get(args.mixed_precision)
+    dtype = getattr(torch, autocast) if autocast is not None else language_model.dtype
+    if dtype not in (torch.bfloat16, torch.float16):
+        return _inactive(
+            f"this run computes in {str(dtype).removeprefix('torch.')} with no autocast (mixed "
+            f"precision {args.mixed_precision!r}), and sink flex_attention takes float16 and "
+            f"bfloat16 only"
+        )
+    flex, _ = _sink_flex()
+    kernel_options = _sink_kernel_options(first.sinks.device)
+    problem = _probe_sink(stack, dtype, flex, kernel_options)
+    if problem is not None:
+        return _inactive(f"{problem}; the model keeps transformers' eager attention")
+    window = getattr(config.get_text_config(), "sliding_window", None)
+    if stack not in _HOOKED:
+        stack.register_forward_pre_hook(partial(_plan_sink, window=window), with_kwargs=True)
+        sink_forward = _make_sink_forward(flex, kernel_options, dtype)
+        for layer in stack.layers:
+            layer.register_forward_pre_hook(_count_sink_call, with_kwargs=True)
+            layer.self_attn.forward = types.MethodType(sink_forward, layer.self_attn)
+        _HOOKED.add(stack)
+    return {
+        "active": True,
+        "modules": len(stack.layers),
+        "why_not": None,
+        "varlen_why_not": ASIDE.get(key, {}).get("stack"),
+    }

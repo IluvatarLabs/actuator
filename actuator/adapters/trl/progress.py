@@ -39,6 +39,7 @@ __all__ = [
     "ProgressCallback",
     "RowsCallback",
     "StopFileCallback",
+    "TimeLeft",
 ]
 
 GIB = 1024**3
@@ -121,6 +122,68 @@ _ROW_KEYS = frozenset({"loss", "learning_rate", "grad_norm", "eval_loss", "rewar
 ``num_tokens`` stays in ``extra`` too: the row carries its rate, not the running total."""
 
 
+SMOOTHING = 0.3
+"""tqdm's default ``smoothing`` (4.70.1 ``std.py:963``), the weight of the latest sample in its
+moving averages of the steps and the seconds between two samples."""
+
+MININTERVAL = 0.1
+"""tqdm's default ``mininterval`` (``std.py:961``): steps that end within this many seconds of the
+last sample are taken together in the next one."""
+
+
+class _EMA:
+    """tqdm's ``EMA`` (``std.py:211-237``): an exponential moving average whose early values are
+    corrected for its start at zero, so its first value is its first sample."""
+
+    def __init__(self) -> None:
+        self.last = 0.0
+        self.calls = 0
+
+    def __call__(self, value: float | None = None) -> float:
+        beta = 1 - SMOOTHING
+        if value is not None:
+            self.last = SMOOTHING * value + beta * self.last
+            self.calls += 1
+        return self.last / (1 - beta**self.calls) if self.calls else self.last
+
+
+class TimeLeft:
+    """The time left of a run, as tqdm estimates it (transformers' own progress bar,
+    ``trainer_callback.ProgressCallback``, is ``tqdm(total=max_steps)`` updated at each step's
+    end): the steps left over tqdm's smoothed rate, the moving average of the steps between two
+    samples over that of the seconds between them (``std.py:1237-1247``, ``:1466``, ``:573``), so
+    the slow first steps of a run or a resume weigh less with each step after them. Before its
+    first sample it is the steps done over the time taken (``:550-551``). Steps count from
+    ``step``, the step the process began at, tqdm's ``initial``: a resumed run's earlier steps
+    took none of its time. One :meth:`update` may bring any number of steps, as tqdm's
+    ``update(n)`` does. Times are ``time.monotonic()`` seconds."""
+
+    def __init__(self, step: int, now: float) -> None:
+        self.first_step, self.started = step, now
+        self.sampled = (step, now)  # (step, time) at the last sample
+        self.steps, self.seconds = _EMA(), _EMA()
+
+    def update(self, step: int, now: float) -> None:
+        """tqdm's ``update`` (``std.py:1237-1247``, ``:1266-1267``): a sample once
+        :data:`MININTERVAL` has passed since the last one and a step has been done."""
+        last, then = self.sampled
+        steps, seconds = step - last, now - then
+        if seconds >= MININTERVAL and steps > 0:
+            self.steps(steps)
+            self.seconds(seconds)
+            self.sampled = (step, now)
+
+    def eta(self, step: int, total: int | None, now: float) -> float | None:
+        """The seconds left at ``step`` of ``total``; ``None`` before any step was done, or with
+        no total."""
+        if self.seconds():
+            rate = self.steps() / self.seconds()  # tqdm's smoothed rate (std.py:1466)
+        else:
+            done, elapsed = step - self.first_step, now - self.started
+            rate = done / elapsed if done > 0 and elapsed > 0 else 0.0  # (:550-551)
+        return round((total - step) / rate, 3) if rate > 0 and total else None  # (:573)
+
+
 class ProgressCallback(RowsCallback):
     """Appends one row to ``path`` per log event (``logging_steps``, each evaluation, the end).
 
@@ -131,21 +194,27 @@ class ProgressCallback(RowsCallback):
     on CUDA (``torch.cuda.max_memory_allocated``); torch 2.13 keeps no peak on MPS, so there it
     is the largest ``torch.mps.driver_allocated_memory`` seen at a log event, the process's whole
     Metal footprint; ``null`` on the CPU. ``extra`` holds every other numeric key the event
-    passes (TRL's metrics, transformers' end-of-run totals), each a finite number or ``null``."""
+    passes (TRL's metrics, transformers' end-of-run totals), each a finite number or ``null``.
+
+    ``eta_s``, the time left, is :class:`TimeLeft`'s, sampled at each step's end."""
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self.started: float | None = None
-        self.first_step = 0  # the step this process began training at
         self.counted: tuple[float, float] | None = None  # (tokens, time) at the last count
         self.mps_peak = 0
+        self.time_left: TimeLeft | None = None
 
     def on_train_begin(self, args: Any, state: Any, control: Any, **kwargs: Any) -> None:
         self.started = time.monotonic()
         # A resumed run's state is its checkpoint's by now, step included (transformers 5.15.1
         # ``trainer.py:1568``, called at ``:1485``, before ``on_train_begin`` at ``:1524``); a
         # fresh run's step is 0.
-        self.first_step = state.global_step
+        self.time_left = TimeLeft(state.global_step, self.started)
+
+    def on_step_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> None:
+        if state.is_world_process_zero and self.time_left is not None:
+            self.time_left.update(state.global_step, time.monotonic())
 
     def on_log(self, args: Any, state: Any, control: Any, logs: Any = None, **kwargs: Any) -> None:
         if not state.is_world_process_zero:
@@ -154,7 +223,6 @@ class ProgressCallback(RowsCallback):
         now = time.monotonic()
         elapsed = now - (now if self.started is None else self.started)
         step, total = state.global_step, state.max_steps
-        trained = step - self.first_step  # the steps this process has trained
         row = {
             "step": step,
             "max_steps": total or None,
@@ -164,9 +232,7 @@ class ProgressCallback(RowsCallback):
             "grad_norm": _finite(logs.get("grad_norm")),
             "tokens_per_second": self._rate(logs.get("num_tokens"), now),
             "elapsed_s": round(elapsed, 3),
-            # This process's time per step it trained, times the steps left: a resumed run's
-            # earlier steps took none of that time.
-            "eta_s": round(elapsed / trained * (total - step), 3) if trained > 0 and total else None,
+            "eta_s": None if self.time_left is None else self.time_left.eta(step, total, now),
             "memory_gib": self._memory(args.device),
             "eval_loss": _finite(logs.get("eval_loss")),
             "reward": _finite(logs.get("reward")),

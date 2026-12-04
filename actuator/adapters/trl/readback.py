@@ -109,7 +109,8 @@ def read_back(trainer: Any, method: str) -> dict[str, Any]:
     the part did not switch, another CUDA stream, or a CUDA graph being captured), and how many
     forwards of a switched layer ran bitsandbytes' own forward (``eager_bitsandbytes_forward``: no
     gradient was needed, as in evaluation, generation or a reference forward), one count per call;
-    inside a compiled graph every decode is bitsandbytes', and ``traced_bitsandbytes`` and
+    inside a compiled graph a switched layer's decode is the kernel's (``traced_kernel``) and any
+    other layer's is bitsandbytes' (``traced_bitsandbytes``), and those two and
     ``traced_bitsandbytes_forward`` count the decodes and those forwards a compiled layer's trace
     holds, per trace, not per call (``fastpath.nf4.counts``). A run whose training forwards all
     ran compiled reads ``eager_kernel`` 0 beside ``active: true``.
@@ -202,6 +203,9 @@ def read_back(trainer: Any, method: str) -> dict[str, Any]:
     if method == "grpo":
         training["reward"] = _run_mean(history, "reward")
         training["reward_std"] = _run_mean(history, "reward_std")
+        from actuator.adapters.trl.environments import unscored
+
+        training.update(unscored(trainer))  # a container task set's answers not scored
     tokens = next((row["num_tokens"] for row in reversed(history) if "num_tokens" in row), None)
     unmeasured = {}
     if tokens is None:
@@ -445,9 +449,11 @@ def _lora(model: Any) -> dict[str, Any] | None:
     if config is None or config.peft_type != "LORA":
         return None
     targets = config.target_modules
+    parameters = getattr(config, "target_parameters", None)
     return {
         "r": config.r,
         "alpha": config.lora_alpha,
         "dropout": config.lora_dropout,
         "targets": sorted(targets) if isinstance(targets, (set, list)) else targets,
+        **({"parameters": sorted(parameters)} if parameters else {}),
     }

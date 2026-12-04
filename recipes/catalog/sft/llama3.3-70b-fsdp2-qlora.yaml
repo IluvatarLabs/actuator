@@ -1,0 +1,61 @@
+# Llama-3.3-70B-Instruct Multi-GPU FSDP2 QLoRA
+# Keeps Actuator's per-module fused kernels active under FSDP2 sharding.
+#
+# Run on 2-4 GPUs:
+#   actuator run recipes/catalog/sft/llama3.3-70b-fsdp2-qlora.yaml --gpus 4
+
+run:
+  id: llama3.3-70b-fsdp2-qlora
+  seed: 42
+
+model: meta-llama/Llama-3.3-70B-Instruct
+quantization: nf4
+
+lora:
+  r: 16
+  alpha: 16
+  dropout: 0.0
+  targets: all-linear
+
+transform:
+  kind: sft
+  dataset: mlabonne/FineTome-100k
+
+budget:
+  epochs: 1
+
+training:
+  engine: actuator
+  learning_rate: 1e-4
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.05
+  weight_decay: 0.01
+  max_length: 4096
+  per_device_train_batch_size: 1
+  gradient_accumulation_steps: 4
+  optim: paged_adamw_8bit
+  gradient_checkpointing: true
+  padding_free: true
+  expandable_segments: true
+  save_steps: 50
+  save_total_limit: 2
+
+distributed:
+  strategy: fsdp2
+  gpus: 4
+
+eval:
+  mode: fast
+  heldout_fraction: 0.05
+  generation_samples: 6
+  strict_gate: false
+
+control:
+  safety:
+    nan_guard: true
+    zclip: true
+
+export:
+  format: adapter
+
+report: runs/llama3.3-70b-fsdp2-qlora/

@@ -1,45 +1,53 @@
-"""The distribution must build, and a probe pack must survive the build.
+"""Wheel build and packaging verification.
 
-*Everything extendable is a pip-installable pack*: that is the registry's whole
-shape, so a tree whose wheel cannot be produced has not shipped the shape. A file
-added to the wheel twice makes ``pip install .`` fail outright:
-
-    ValueError: A second file is being added to the wheel archive at the same
-    path: `actuator/probes/packs/format-invariants/PROVENANCE.md`.
-    The most likely cause of this is an entry in the
-    `tool.hatch.build.targets.wheel.force-include` table.
-
-An editable install writes a ``.pth`` and never exercises the wheel builder.
-This test runs the builder and inspects the packaged bytes; it requires the
-declared development dependency ``hatchling``.
+Builds a real wheel via Hatchling and asserts that all required runtime data
+ships inside the archive (UI static bundle, production YAML catalog, examples,
+named presets, probe packs, control, CLI, and server), that frontend build
+sources under ``actuator/ui/web/`` stay out of the runtime wheel, and that
+``pyproject.toml`` declares clean native extras and CLI entry points.
 """
 
 from __future__ import annotations
 
+import shutil
+import tomllib
 import zipfile
 from pathlib import Path
 
 import pytest
 
+from actuator.recipes import catalog as recipe_catalog
+
 REPO = Path(__file__).resolve().parents[1]
 
 PACK_DATA_SUFFIXES = (".json", ".jsonl", ".md")
-"""A pack is a ``pack.json``, one or more prompt ``.jsonl`` files and a
-``PROVENANCE.md``, none of them code. If the wheel carries the ``.py`` files and not
-these, a pack resolves to an empty directory at runtime and every probe score is a
-score of nothing."""
 
 
-def test_a_wheel_builds_and_carries_every_probe_pack_file(tmp_path) -> None:
-    """The check that actually settles it: run the builder.
+def test_pyproject_declares_clean_v2_extras_and_no_stale_entry_points() -> None:
+    data = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
+    project = data["project"]
+    extras = project["optional-dependencies"]
 
-    Skipped only where the declared build backend is absent; a skip provides
-    no wheel-build proof.
-    """
-    hatchling = pytest.importorskip(
+    for name in ("app", "unsloth", "documents", "merge", "heretic", "vllm-export", "rl", "cuda", "mlx", "track", "dev"):
+        assert name in extras, f"missing expected optional extra [{name}] in pyproject.toml"
+
+    assert any(dep.startswith("fastapi") for dep in extras["app"])
+    assert any(dep.startswith("uvicorn") for dep in extras["app"])
+    assert any(dep.startswith("python-multipart") for dep in extras["app"])
+    assert any(dep.startswith("httpx") for dep in extras["dev"])
+    assert all("2026.10.8" not in dep for dep in extras["unsloth"]), extras["unsloth"]
+    assert any("unsloth>=2026.11" in dep for dep in extras["unsloth"]), extras["unsloth"]
+
+    entry_points = project.get("entry-points") or {}
+    assert not entry_points, f"unexpected entry-points in pyproject.toml: {entry_points}"
+    assert project["scripts"]["actuator"] == "actuator.cli:main"
+
+
+def test_a_wheel_builds_and_carries_all_package_data(tmp_path: Path) -> None:
+    """Build a standard wheel and verify all runtime assets ship inside it."""
+    pytest.importorskip(
         "hatchling", reason="the declared build backend is not installed in this venv"
     )
-    assert hatchling
     from hatchling.builders.wheel import WheelBuilder
 
     builder = WheelBuilder(str(REPO))
@@ -48,37 +56,31 @@ def test_a_wheel_builds_and_carries_every_probe_pack_file(tmp_path) -> None:
     with zipfile.ZipFile(built[0]) as archive:
         names = set(archive.namelist())
 
-    expected = {
+    # Probe packs data
+    expected_packs = {
         str(p.relative_to(REPO))
         for p in (REPO / "actuator" / "probes" / "packs").rglob("*")
         if p.suffix in PACK_DATA_SUFFIXES
     }
-    assert expected, "no probe-pack data files found at all"
-    missing = sorted(expected - names)
-    assert not missing, (
-        f"the wheel builds but ships no pack data: {missing}. A pack that resolves "
-        f"to an empty directory at runtime scores nothing and says nothing."
-    )
-    assert "actuator/probes/pack.py" in names
+    assert expected_packs, "no probe-pack data files found at all"
+    assert not (expected_packs - names), f"wheel missing probe packs: {sorted(expected_packs - names)}"
 
-    # Same failure class, different data: the workflow templates are package
-    # data too, and `actuator workflow-template` resolves them from the installed
-    # package. A wheel without them makes the command list names it cannot emit.
-    templates = {
-        str(p.relative_to(REPO))
-        for p in (REPO / "actuator" / "recipes" / "templates").glob("*.yaml")
+    # Production 34-recipe YAML catalog shipped via force-include
+    assert "actuator/recipes/catalog_data/index.json" in names
+    catalog_yamls = {
+        "actuator/recipes/catalog_data/" + str(p.relative_to(REPO / "recipes" / "catalog"))
+        for p in (REPO / "recipes" / "catalog").rglob("*.yaml")
     }
-    assert templates, "no workflow templates found at all"
-    missing_templates = sorted(templates - names)
-    assert not missing_templates, (
-        f"the wheel builds but ships no workflow templates: {missing_templates}"
-    )
+    assert len(catalog_yamls) >= 30, f"expected 30+ catalog YAMLs, got {len(catalog_yamls)}"
+    assert not (catalog_yamls - names), f"wheel missing catalog YAMLs: {sorted(catalog_yamls - names)}"
 
-    # Same failure class again, for the server, search, web app and example data: a wheel
-    # that ships `actuator serve` without the static files it serves, a `search`
-    # command without its package, or a wheel-only first run with no example data.
-    # `.DS_Store` is the one name here that .gitignore excludes from the wheel;
-    # every other file must ship.
+    # Frontend build sources stay in git and are excluded from the runtime wheel
+    web_sources = sorted(n for n in names if n.startswith("actuator/ui/web/"))
+    assert not web_sources, f"wheel should exclude actuator/ui/web/ sources: {web_sources[:5]}"
+
+    # Core packages and static assets
+    assert "actuator/cli/agent_docs.py" in names
+    assert "actuator/control/__init__.py" in names
     for package in ("server", "search", "ui/static", "examples"):
         files = {
             str(p.relative_to(REPO))
@@ -88,3 +90,34 @@ def test_a_wheel_builds_and_carries_every_probe_pack_file(tmp_path) -> None:
         assert files, f"no files under actuator/{package} at all"
         missing_files = sorted(files - names)
         assert not missing_files, f"the wheel builds without actuator/{package}: {missing_files}"
+
+
+def test_catalog_resolves_from_wheel_catalog_data_outside_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """list_catalog() and fetch_catalog() resolve packaged catalog_data from any cwd."""
+    site_pkg = tmp_path / "site-packages" / "actuator" / "recipes"
+    site_pkg.mkdir(parents=True)
+    fake_module = site_pkg / "catalog.py"
+    fake_module.write_text("# packaged module location\n", encoding="utf-8")
+    shutil.copytree(REPO / "recipes" / "catalog", site_pkg / "catalog_data")
+
+    unrelated_cwd = tmp_path / "unrelated-workdir"
+    unrelated_cwd.mkdir()
+    monkeypatch.delenv(recipe_catalog.CATALOG_DIR_ENV, raising=False)
+    monkeypatch.setattr(recipe_catalog, "__file__", str(fake_module))
+    monkeypatch.chdir(unrelated_cwd)
+
+    root = recipe_catalog.catalog_root()
+    assert root == site_pkg / "catalog_data"
+
+    entries = recipe_catalog.list_catalog()
+    assert len(entries) >= 34
+
+    copied = recipe_catalog.fetch_catalog("sft/qwen3-4b-qlora", dest=unrelated_cwd / "picked.yaml")
+    assert copied.is_file()
+    assert "Qwen/Qwen3-4B" in copied.read_text(encoding="utf-8")
+
+    direct = recipe_catalog.fetch_catalog("qwen3-4b-qlora")
+    assert direct.is_file()
+    assert direct.is_relative_to(site_pkg / "catalog_data")

@@ -48,6 +48,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from actuator.audit.log import AuditChainVerification, audit_log_parts, read_audit_log
 from actuator.audit.receipt import (
     EVIDENCE_NOT_VERIFIED,
     NO_CONTROL,
@@ -55,13 +56,15 @@ from actuator.audit.receipt import (
     read_receipt,
     verify_receipt,
 )
-
-# Stdlib, like the rest of this module: the contract package's audit-log reader needs
-# no trainer stack.
-from actuator.contract.records import AuditChainVerification, audit_log_parts, read_audit_log
 from actuator.errors import ActuatorRefusal
 from actuator.eval.spec import HELDOUT
-from actuator.eval.stats import ALPHA, significant_improvement, significant_regression
+from actuator.eval.stats import (
+    ALPHA,
+    continuous_significant_improvement,
+    continuous_significant_regression,
+    significant_improvement,
+    significant_regression,
+)
 
 __all__ = [
     "BRIEF_SCHEMA",
@@ -462,7 +465,7 @@ def compile_brief(run_dir: str | Path) -> RunBrief:
     document = read_receipt(root)
     read = _read_log(root / AUDIT_FILENAME)
     notes: list[str] = []
-    omitted = document.get("control") == "omitted"
+    omitted = document.get("control") in ("omitted", "ml_native")
     if read is None and omitted:
         # No log was meant to exist: the run had no control system.
         rows = []
@@ -931,7 +934,16 @@ def render_brief_md(brief: RunBrief) -> list[str]:
         out += [
             f"## Held-out {'tasks' if tasks else 'examples'}",
             "",
-            f"*{plain_heldout(held, alpha=brief.gate.get('alpha', ALPHA))}*",
+            "*"
+            + plain_heldout(
+                held,
+                alpha=brief.gate.get("alpha", ALPHA),
+                scores=next(
+                    ((p.reference, p.final) for p in brief.properties if p.probe == HELDOUT),
+                    None,
+                ),
+            )
+            + "*",
             "",
             (
                 f"* `{held['metric']}` on {held['n']} unseen {'tasks' if tasks else 'rows'}"
@@ -1196,6 +1208,17 @@ def render_receipt_plain(document: Mapping[str, Any]) -> list[str]:
         out.append(f"Actuator chose the {what} {pick} from your data, because {why}.")
     out += plain_results(document)
     out.append(plain_gate(document))
+    canary = document.get("canary")
+    if isinstance(canary, Mapping) and canary.get("summary"):
+        out.append(str(canary["summary"]))
+    judge = document.get("judge")
+    if isinstance(judge, Mapping) and judge.get("n"):
+        out.append(
+            f"Pairwise LLM judge ({judge.get('model', 'judge')}) scored "
+            f"{judge.get('wins', 0)} win(s), {judge.get('losses', 0)} loss(es), and "
+            f"{judge.get('ties', 0)} tie(s) across {judge['n']} position-swapped comparison(s) "
+            f"(verdict: {judge.get('verdict', 'inconclusive')})."
+        )
     refusals = document.get("refusals")  # None when the receipt holds no refusals block
     if refusals:
         n = refusals["n"]
@@ -1215,7 +1238,15 @@ def plain_results(document: Mapping[str, Any]) -> list[str]:
     property. ``actuator train`` and ``actuator run`` print these as a run's result."""
     heldout = document.get("heldout")  # None when the receipt holds no held-out block
     alpha = document["ship_gate"].get("alpha", ALPHA)
-    out = [plain_heldout(heldout, alpha=alpha)] if heldout else []
+    scores = next(
+        (
+            (entry["reference"], entry["final"])
+            for entry in document["preserved"]
+            if entry["probe"] == HELDOUT
+        ),
+        None,
+    )
+    out = [plain_heldout(heldout, alpha=alpha, scores=scores)] if heldout else []
     return out + [
         _plain_property(entry)
         for entry in document["preserved"]
@@ -1262,9 +1293,9 @@ def plain_gate(document: Mapping[str, Any]) -> str:
     met = {entry["probe"]: entry["met"] for entry in document["preserved"]}
     gate = document["ship_gate"]
     unit = _unit(document.get("heldout"))
-    held, regressed, unknown = (
+    held, regressed, gen_warned, unknown = (
         [c["probe"] for c in gate["checks"] if c["verdict"] == verdict]
-        for verdict in ("held", "regressed", "indeterminate")
+        for verdict in ("held", "regressed", "generation_warning", "indeterminate")
     )
     # A gate that records no `alpha` decided on its point comparison.
     measured = "alpha" in gate
@@ -1287,15 +1318,34 @@ def plain_gate(document: Mapping[str, Any]) -> str:
             )
         return sentence + "."
     if gate["status"] == "blocked":
-        held = (
+        held_msg = (
             "it was not exported; it is kept, and you can export it anyway"
             if kept_path(document)
             else "it is not exported"
         )
         if not regressed:
-            return f"The checks that decide it were not measured, so {held}."
+            return f"The checks that decide it were not measured, so {held_msg}."
         worse = "did measurably worse than" if measured else "scored below"
-        return f"Your model {worse} the original on {_plain_names(regressed, unit)}, so {held}."
+        return f"Your model {worse} the original on {_plain_names(regressed, unit)}, so {held_msg}."
+    if gate["status"] == "regressed":
+        target_names = _plain_names(regressed, unit) if regressed else "the evaluation checks"
+        return (
+            f"Warning: your model did measurably worse than the original on {target_names}, "
+            f"so it is not certified; export proceeded in advisory mode so you can inspect the "
+            f"artifact."
+        )
+    if gate["status"] == "generation_warning":
+        target_names = _plain_names(gen_warned, unit) if gen_warned else "the held-out examples"
+        action = (
+            "it was not exported"
+            if gate.get("blocks_export")
+            else "export proceeded in advisory mode so you can inspect it"
+        )
+        return (
+            f"Warning: generated replies failed sanity checks on {target_names} "
+            f"(repetition loops, broken end-of-reply stops, or empty/corrupted output), "
+            f"so the model is not certified; {action}."
+        )
     if gate["status"] == "indeterminate":
         few = unit if unknown == [HELDOUT] else "examples"
         return (
@@ -1304,7 +1354,7 @@ def plain_gate(document: Mapping[str, Any]) -> str:
             f"drop from chance), so nothing confirms your model kept that ability; it can "
             f"still be exported."
         )
-    if gate["status"] != "not_applicable":  # the four statuses ship_gate records
+    if gate["status"] != "not_applicable":
         raise KeyError(gate["status"])
     return (
         "The recipe asks for no check that your model kept what the original model could do, "
@@ -1313,36 +1363,57 @@ def plain_gate(document: Mapping[str, Any]) -> str:
 
 
 def heldout_outcome(block: Mapping[str, Any], *, alpha: float = ALPHA) -> str:
-    """The held-out check's verdict as one word, by the rule :func:`plain_heldout` says it in,
-    so the word and the sentence never disagree: ``nothing_compared`` (no example could be
-    scored), ``no_change`` (both models did exactly as well on every example), ``worse`` (a
-    real drop: the gate's verdict ``regressed``), ``too_few`` (``indeterminate``), ``better``
-    (a real improvement, the gate's one-sided test the other way) or ``same`` (a difference
-    chance explains)."""
-    if not block["n"]:
+    """The held-out check's verdict as one word, consistent with :func:`plain_heldout`:
+    ``nothing_compared``, ``worse``, ``generation_warning``, ``too_few``,
+    ``no_change``, ``better``, or ``same``."""
+    if not block.get("n"):
         return "nothing_compared"
+    if block.get("verdict") == "regressed":
+        return "worse"
+    sanity = block.get("generation_sanity")
+    if block.get("verdict") == "generation_warning" or (
+        isinstance(sanity, Mapping) and sanity.get("passed") is False
+    ):
+        return "generation_warning"
+    if block.get("verdict") == "indeterminate":
+        return "too_few"
     if block["better"] == block["worse"] == 0:
         return "no_change"
-    if block["verdict"] == "regressed":
-        return "worse"
-    if block["verdict"] == "indeterminate":
-        return "too_few"
+    if block.get("wilcoxon"):
+        if continuous_significant_regression(dict(block), alpha=alpha):
+            return "worse"
+        if continuous_significant_improvement(dict(block), alpha=alpha):
+            return "better"
+        return "same"
     if significant_improvement(better=block["better"], worse=block["worse"], alpha=alpha):
         return "better"
     return "same"
 
 
-def plain_heldout(block: Mapping[str, Any], *, alpha: float = ALPHA) -> str:
-    """The held-out check (the receipt's ``heldout`` block) as one plain sentence: how many
-    of the user's held-back examples the trained model did better and worse on, and whether
-    that is a real change. Both directions read the gate's own exact one-sided sign test at
-    the gate's ``alpha``: a drop is real when the gate's verdict is ``regressed``; an
-    improvement when the same test, the other way, is significant
-    (``stats.significant_improvement``); never the interval. Examples that
-    could not be scored are said, and were left out of the counts. A container task set's check
-    speaks of the tasks held back (:func:`_unit`); every task has a reward or the measurement
-    refused, so none is left out."""
+def _sanity_detail(block: Mapping[str, Any]) -> tuple[bool, int, str]:
+    """Return ``(checked, n_examples, warning_text)`` from ``generation_sanity``."""
+    sanity = block.get("generation_sanity")
+    if not isinstance(sanity, Mapping) or not sanity.get("n_examples"):
+        return False, 0, ""
+    warnings = [str(w) for w in (sanity.get("warnings") or ()) if w]
+    return True, int(sanity["n_examples"]), "; ".join(warnings)
+
+
+def plain_heldout(
+    block: Mapping[str, Any],
+    *,
+    alpha: float = ALPHA,
+    scores: tuple[float, float] | None = None,
+) -> str:
+    """The held-out check (``receipt["heldout"]``) as one unimpeachably honest sentence.
+
+    Explicitly separates teacher-forced token-fit (``nll``) and preference
+    margins (``margin``) from generated reply sanity and task scores (``reward``,
+    ``task_reward``). Never claims "better answers" solely from NLL when greedy
+    replies looped, lost EOS, or were not checked.
+    """
     unit = _unit(block)
+    metric = str(block.get("metric", ""))
     unscored = block.get("unscored") or 0
     left_out = (
         f" ({unscored} more could not be scored and were left out)" if unscored else ""
@@ -1350,14 +1421,77 @@ def plain_heldout(block: Mapping[str, Any], *, alpha: float = ALPHA) -> str:
     outcome = heldout_outcome(block, alpha=alpha)
     if outcome == "nothing_compared":
         return (
-            f"None of the {unscored} examples you held back could be scored, so "
+            f"None of the {unscored} {unit} you held back could be scored, so "
             f"nothing was compared."
         )
+
     lead = f"On the {block['n']} {unit} you held back{left_out}, "
+    checked_gen, n_gen, warn_text = _sanity_detail(block)
+
+    if metric == "nll":
+        mean_raw = block.get("mean_raw_delta")
+        mean_note = (
+            f" (mean NLL change {mean_raw:+.3f})"
+            if isinstance(mean_raw, (int, float))
+            else ""
+        )
+        counts = (
+            f"token-fit (NLL) improved on {block['better']} and worsened on "
+            f"{block['worse']}{mean_note}"
+        )
+        if outcome == "generation_warning":
+            detail = f" ({warn_text})" if warn_text else ""
+            return (
+                f"{lead}{counts}, but greedy generated replies failed sanity checks{detail} "
+                f"— do not treat this as an improvement."
+            )
+        if outcome == "no_change":
+            return lead + "token-fit (NLL) matched the original model on every example."
+        if outcome == "worse":
+            return f"{lead}{counts}; that is a real token-fit regression."
+        if outcome == "too_few":
+            return f"{lead}{counts}; that is too few {unit} to tell a real change from chance."
+        if outcome == "better":
+            if checked_gen:
+                return (
+                    f"{lead}{counts}; that is a real token-fit improvement, and all {n_gen} "
+                    f"checked greedy replies stopped cleanly without repetition loops "
+                    f"(NLL measures token fit on reference answers, not open-ended answer quality)."
+                )
+            return (
+                f"{lead}{counts}; that is a real token-fit improvement "
+                f"(greedy replies were not checked, and NLL measures token fit on reference "
+                f"answers rather than open-ended answer quality)."
+            )
+        return (
+            f"{lead}{counts}; the token-fit difference is too small to tell apart from chance."
+        )
+
+    if outcome == "generation_warning":
+        detail = f" ({warn_text})" if warn_text else ""
+        return (
+            f"{lead}your model scored better on {block['better']} and worse on {block['worse']}, "
+            f"but greedy generated replies failed sanity checks{detail} — do not treat this as "
+            f"an improvement."
+        )
     if outcome == "no_change":
+        if scores is not None and scores[0] == scores[1] == 0:
+            return (
+                lead + "your model and the original both scored 0, the same on every one, so "
+                "the run shows nothing either way."
+            )
         return lead + "your model and the original did exactly as well on every one."
-    counts = f"your model did better on {block['better']} and worse on {block['worse']}"
-    verdict = {  # what follows from it, an export blocked or not, is plain_gate's sentence
+
+    subject = (
+        "preference margin (chosen vs rejected)"
+        if metric == "margin"
+        else ("task score" if metric in ("reward", "task_reward") else "your model")
+    )
+    if subject == "your model":
+        counts = f"your model did better on {block['better']} and worse on {block['worse']}"
+    else:
+        counts = f"{subject} improved on {block['better']} and worsened on {block['worse']}"
+    verdict = {
         "worse": "that is a real drop",
         "too_few": f"that is too few {unit} to tell a real change from chance",
         "better": "that is a real improvement",

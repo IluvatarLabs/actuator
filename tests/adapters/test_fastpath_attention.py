@@ -19,7 +19,7 @@ import pytest
 torch = pytest.importorskip("torch")
 transformers = pytest.importorskip("transformers")
 
-from actuator.adapters.trl.fastpath import attention
+from actuator.adapters.trl.fastpath import attention  # noqa: E402
 
 LAYERS = 2
 
@@ -47,6 +47,8 @@ def _models(dtype, device):
     torch.manual_seed(0)
     reference = transformers.Qwen2ForCausalLM(config).to(device=device, dtype=dtype)
     fast = copy.deepcopy(reference)
+    if not hasattr(fast, "set_attn_implementation"):
+        pytest.skip("installed transformers does not support set_attn_implementation")
     fast.set_attn_implementation(attention.register())
     report = attention.install(fast, ARGUMENTS)
     assert report["active"], report["why_not"]
@@ -73,7 +75,10 @@ def test_padding_free_is_offered_only_where_every_layer_that_mixes_positions_tak
     from actuator.adapters.trl.fastpath import attention_model_problem
     from actuator.adapters.trl.fastpath.families import ASIDE, family
 
-    config = AutoConfig.for_model(declared)
+    try:
+        config = AutoConfig.for_model(declared)
+    except ValueError:
+        pytest.skip(f"installed transformers does not recognize model_type {declared!r}")
     config.save_pretrained(tmp_path)
     clause = ASIDE.get(family(config), {}).get("stack")
     problem = attention_model_problem(str(tmp_path))
@@ -159,7 +164,9 @@ def test_packed_row_gradients_of_query_key_and_value_match_sdpa_under_the_block_
     and value heads, bfloat16 on the GPU, the inputs laid out as transformers' attention passes
     them (a transposed view of ``(batch, tokens, heads, head size)``). The route is asserted twice:
     the install gives no reason the kernel cannot be taken (``varlen_why_not`` is ``None``), and
-    the call counts as ``varlen``, so the case cannot pass on the block-diagonal mask.
+    the row counts as ``varlen`` in every layer, whose pre-hook counts it (``_count_call``), so the
+    lengths the function is then called with exist; given them, the function has no route but the
+    kernel, and the case cannot pass on the block-diagonal mask.
 
     The scalar is the sum of the output weighted elementwise by a fixed random tensor (unit
     normal), so the gradient arriving at the output differs at every token, head and channel. A
@@ -194,10 +201,12 @@ def test_packed_row_gradients_of_query_key_and_value_match_sdpa_under_the_block_
     capture = fast.model.layers[0].register_forward_pre_hook(
         lambda layer, args, kwargs: seen.update(kwargs), with_kwargs=True
     )
+    before = attention.counts()
     with torch.no_grad():
         ids = torch.zeros(1, tokens, dtype=torch.long, device="cuda")
         fast(input_ids=ids, position_ids=positions, use_cache=False)
     capture.remove()
+    assert _routes_taken(before) == {"varlen": LAYERS, "causal": 0, "masked": 0}
     packed = seen[attention.PACKED_ROWS_KWARG]
 
     torch.manual_seed(2)
@@ -224,14 +233,12 @@ def test_packed_row_gradients_of_query_key_and_value_match_sdpa_under_the_block_
         )
         return torch.autograd.grad(output, inputs, upstream)
 
-    before = attention.counts()
     got = gradients(
         ALL_ATTENTION_FUNCTIONS[attention.NAME],
         fast.model.layers[0].self_attn,
         None,
         **{attention.PACKED_ROWS_KWARG: packed},
     )
-    assert _routes_taken(before) == {"varlen": 1, "causal": 0, "masked": 0}
     mask = create_causal_mask(
         config=reference.config,
         inputs_embeds=torch.empty(

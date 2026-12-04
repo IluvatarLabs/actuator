@@ -30,12 +30,8 @@ torch/TRL stack, so an SFT recipe never reaches it and ``actuator validate`` nev
 could: checked only there, a pack declaring ``mask_policy: "banana"`` would load
 cleanly.
 
-:data:`MASK_POLICIES` holds the values of ``actuator.sensors.kl.MaskPolicy`` as
-strings, and the point of use checks the declaration again against the enum itself
-(``actuator.adapters.trl.appliance._validate_mask_policy``). The KL kernel consumes
-it: the distillation tier produces ``probe.kl`` and hands this string to its probe-KL
-sensor (``actuator.adapters.trl.distill``). Hidden-state drift, the ``dpo``
-transform's, pools at the last real token and takes no mask policy.
+:data:`MASK_POLICIES` holds the six masking conventions as strings so probe
+manifests stay stdlib-only and verifiable without importing PyTorch.
 """
 
 from __future__ import annotations
@@ -91,11 +87,7 @@ MASK_POLICIES = (
     "last_real_token",
     "mean_pool_logits",
 )
-"""The six masking conventions, as strings a stdlib module can check.
-
-The values of ``actuator.sensors.kl.MaskPolicy``, which imports torch; where the policy is
-used, the declaration is checked again against the enum itself
-(``actuator.adapters.trl.appliance._validate_mask_policy``)."""
+"""The six masking conventions, as strings a stdlib module can check."""
 
 
 @dataclass(frozen=True)
@@ -315,16 +307,7 @@ class ProbePack:
     version: str
     seed: int
     mask_policy: str
-    """Which masking convention a KL sensor uses on these prompts.
-
-    A plain string on purpose: the six policies live in
-    ``actuator.sensors.kl.MaskPolicy``, which imports torch, and a pack has to be
-    loadable without one. :func:`read_pack` checks it against :data:`MASK_POLICIES`.
-
-    **Consumed by the KL kernel.** The distillation tier produces ``probe.kl`` and hands
-    this string to its probe-KL sensor (``actuator.adapters.trl.distill``). Hidden-state
-    drift pools at the last real token and takes no mask policy.
-    """
+    """Which masking convention applies to these prompts, validated against :data:`MASK_POLICIES`."""
 
     rubric: Rubric
     prompts: tuple[Probe, ...]

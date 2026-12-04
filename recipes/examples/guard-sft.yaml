@@ -1,17 +1,6 @@
-# Guard my run, as a recipe.
+# Guarded tiny SFT smoke example.
 #
 #   actuator run recipes/examples/guard-sft.yaml
-#
-# A stock SFT run put under contract. `nan_halt` senses the gradient domain (never
-# the logged loss: transformers replaces a NaN loss with the running average before
-# logging it), and the run ends with a receipt that says what was measured, what
-# fired, and whether the declared invariant can be certified.
-#
-# The gate is on `format-invariants`, whose items span five output shapes: a reference
-# with room to fall below the tolerance can show a significant regression, so the gate
-# can certify against it, and the receipt prints the verdict it reached. See
-# `anchored-dpo.yaml` for a probe the original model may not score at all, which is
-# reported UNMEASURABLE rather than certified against.
 run:
   id: guard-sft
   seed: 0
@@ -28,9 +17,11 @@ budget:
 
 preserve:
   - probe: format-invariants
-    setpoint: no-regression        # feeds the ship-gate
+    setpoint: no-regression
 
-guardrails: [nan_halt]
+control:
+  safety:
+    interlock: true
 
 compute: local
 report: examples/out/guard-sft/

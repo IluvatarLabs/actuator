@@ -18,12 +18,12 @@ pytest.importorskip("triton", reason="Triton is not installed")
 if not (torch.cuda.is_available() and torch.cuda.is_bf16_supported()):
     pytest.skip("needs a CUDA device with bfloat16", allow_module_level=True)
 
-from transformers.models.gemma4.modeling_gemma4 import Gemma4RMSNorm
-from transformers.models.gpt_oss.modeling_gpt_oss import GptOssRMSNorm
-from transformers.models.qwen2.modeling_qwen2 import Qwen2RMSNorm
-from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5RMSNorm
+from transformers.models.gemma4.modeling_gemma4 import Gemma4RMSNorm  # noqa: E402
+from transformers.models.gpt_oss.modeling_gpt_oss import GptOssRMSNorm  # noqa: E402
+from transformers.models.qwen2.modeling_qwen2 import Qwen2RMSNorm  # noqa: E402
+from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5RMSNorm  # noqa: E402
 
-from actuator.adapters.trl.fastpath import norm
+from actuator.adapters.trl.fastpath import norm  # noqa: E402
 
 SHAPE = (2, 377, 3584)  # 754 rows, more than a GPU's multiprocessors; a width not a power of 2
 EPS = 1e-6

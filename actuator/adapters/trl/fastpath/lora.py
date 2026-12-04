@@ -68,7 +68,11 @@ layer that returns ``residual + mlp(norm(x))``, whose addition saves none
 ``modeling_qwen3.py:321-322``; ``modeling_qwen3_5.py:790-791``). Where something does, as a norm
 of the MLP's output saves its input (``modeling_gemma4.py:1416``, ``:1432``), the recomputation
 goes on past the body and runs the down product too; so it does with early stop off, and under a
-reentrant checkpoint. The body's backward computes the whole of the MLP's backward, from the MLP's
+reentrant checkpoint. Inside a compiled region there is one function and no boundary to stop at;
+there the engine's own checkpoint (``fastpath.checkpoint``), which runs the compiled layers, marks
+its replay, and the region is compiled for the replay with the down product and the activation
+product feeding it left out (:data:`_SKIP_DOWN`), as Unsloth's compiled replay leaves them out.
+The body's backward computes the whole of the MLP's backward, from the MLP's
 output gradient, which the down function hands it on the object the two share, after the saved
 tensors have been read (a checkpointed layer's recomputation), so ``G W_down`` is not held while
 the layer is recomputed. A layer that is not checkpointed, or whose last operation is another one,
@@ -128,7 +132,10 @@ LoRA layer that meets the conditions above (``merge_and_unload``). :func:`counts
 call's choice, and the reason for each call that runs the replaced forward.
 
 **Where no gradient is needed** (``torch.no_grad``, evaluation, generation, an input and adapters
-that need none) every group runs the forward it replaced, whatever its base. For a 4-bit base this
+that need none) every group runs the forward it replaced, whatever its base, but in the forward of
+the engine's checkpoint (``checkpoint.forwarding``), which runs a layer with gradients off and
+then again with them on in the backward: there the fused functions run, so both passes compute the
+layer the same way, as Unsloth's LoRA functions do in both passes of its checkpoint. For a 4-bit base this
 keeps bitsandbytes' own no-gradient path, which multiplies by the codes without decoding the whole
 weight where it can (bitsandbytes 0.50.2 ``autograd/_functions.py:453-491``). For a plain base it
 keeps what a model computes outside training exactly what PEFT computes, so evaluation and
@@ -158,6 +165,7 @@ from typing import Any
 
 import torch
 
+from actuator.adapters.trl.fastpath import checkpoint
 from actuator.adapters.trl.fastpath.families import ASIDE, FAMILIES, family
 from actuator.errors import ActuatorDefect
 
@@ -215,6 +223,14 @@ them."""
 _kernel_kinds: frozenset[tuple[torch.dtype, str]] = frozenset()
 """The dtypes and activations in which both kernels have run on this process's CUDA device."""
 
+_SKIP_DOWN = False
+"""Set around a compiled decoder layer's replay in the engine's checkpoint (:func:`skip_down`,
+``fastpath.compile``): the fused MLP inside the region leaves out the down product and the
+activation product feeding it, whose output the replay never reads (``fastpath.checkpoint``). A
+module global the compiled MLP reads, so the compiler guards on it and compiles the replay apart,
+as Unsloth's ``_BLOCK_SKIP_DOWN`` (Unsloth 2026.11.9 ``unsloth/kernels/fast_lora.py:539-549``,
+``:675-691``)."""
+
 _REASONS = ("no_gradient", "dtype", "other")
 """Why a call runs the forward ``install`` replaced, as :func:`counts` names it."""
 _COUNTS = dict.fromkeys(
@@ -228,15 +244,12 @@ _COUNTS = dict.fromkeys(
 
 
 def install(model: Any) -> dict[str, Any]:
-    """Replace the forward of every eligible LoRA group of ``model`` and report what was done.
+    """Replace the forward of every eligible LoRA group of ``model`` by structural traits.
 
-    ``model`` is the trainer's model after the adapter is applied. The report holds ``active``,
-    ``modules`` (groups fused) and ``why_not``, and beside them ``mlp`` and ``projections``
-    (groups fused of each kind), ``not_fused`` (groups left on PEFT's forward, counted by reason)
-    and ``activation`` (what computes the activation product in eager mode, and why when it is not
-    the Triton kernel). What each fused group's calls then ran is :func:`counts`'s. Installing
-    draws nothing from torch's random number generators.
-    """
+    Discovers gated MLPs generically by matching transformers' standard gated MLP bytecode
+    (:func:`_standard_forward`), and discovers every other eligible PEFT ``Linear``/``Linear4bit``
+    adapter across all architectures for :class:`FusedLoraLinear`. Also attaches separated dense
+    expert adapters via :func:`mxfp4.install_dense`."""
     global _LORA_LINEAR, _LORA_CLASSES, _LINEAR4BIT
     get_base_model = getattr(model, "get_base_model", None)
     if get_base_model is None:
@@ -245,44 +258,47 @@ def install(model: Any) -> dict[str, Any]:
     config = getattr(base, "config", None)
     key = None if config is None else family(config)
     row = FAMILIES.get(key)
-    if row is not None:
-        mlp_class = None if row.mlp is None else f"{row.module}.{row.mlp}"
-        attention_class = None if row.attention is None else f"{row.module}.{row.attention}"
-    else:
-        # A family outside the table: its classes by transformers' naming convention.
-        where, prefix = type(base).__module__, _class_prefix(type(base).__name__)
-        mlp_class, attention_class = f"{where}.{prefix}MLP", f"{where}.{prefix}Attention"
     _LORA_LINEAR, _LORA_CLASSES = _lora_classes()
     _LINEAR4BIT = getattr(sys.modules.get("bitsandbytes.nn"), "Linear4bit", None)
     mlps: list[tuple[Any, str, str]] = []
+    claimed: set[int] = set()
     projections: list[tuple[Any, str]] = []
     not_fused: Counter[str] = Counter()
+    # Pass 1: discover standard gated MLPs structurally.
     for qualified, module in base.named_modules():
-        kind = f"{type(module).__module__}.{type(module).__qualname__}"
-        if kind == mlp_class:
+        if _standard_forward(module):
             reason, name, act = _mlp_problem(module)
             if reason is None:
                 mlps.append((module, name, act))
+                for attr in ("gate_proj", "up_proj", "down_proj"):
+                    child = getattr(module, attr, None)
+                    if child is not None:
+                        claimed.add(id(child))
             else:
                 not_fused[f"mlp: {reason}"] += 1
-        elif kind == attention_class:
-            for attr in _PROJECTIONS:
-                projection = getattr(module, attr, None)
-                reason, name = _projection_problem(projection)
-                if reason is None:
-                    projections.append((projection, name))
-                else:
-                    not_fused[f"{attr}: {reason}"] += 1
-        elif mlp_class is None and qualified.rpartition(".")[2] == "mlp":
-            # Each decoder layer's MLP, of a family with no MLP the fused functions compute.
-            aside = ASIDE.get(key, {}).get("mlp", "the family has no MLP class of its own here")
-            not_fused[f"mlp: {aside}"] += 1
-    groups = len(mlps) + len(projections) + sum(not_fused.values())
+        elif qualified.rpartition(".")[2] == "mlp":
+            aside = ASIDE.get(key, {}).get("mlp") if key else None
+            if aside is not None:
+                not_fused[f"mlp: {aside}"] += 1
+    # Pass 2: fuse every remaining PEFT LoRA Linear / Linear4bit generically.
+    for qualified, module in base.named_modules():
+        if id(module) in claimed or type(module) not in _LORA_CLASSES:
+            continue
+        reason, name = _projection_problem(module)
+        if reason is None:
+            projections.append((module, name))
+        else:
+            leaf = qualified.rpartition(".")[2] or "linear"
+            not_fused[f"{leaf}: {reason}"] += 1
+    from actuator.adapters.trl.fastpath import mxfp4
+
+    experts = mxfp4.install_dense(model)
+    groups = len(mlps) + len(projections) + experts + sum(not_fused.values())
     if not groups:
         return _inactive(
-            f"No MLP or attention layer of the {key!r} family's classes was found in the model."
+            f"No eligible LoRA MLP or linear layer was found in this {key!r} model."
         )
-    if not mlps and not projections:
+    if not mlps and not projections and not experts:
         reason, count = not_fused.most_common(1)[0]
         return _inactive(
             f"No LoRA layer meets the fused path's conditions (most often {reason}, in {count} of "
@@ -293,26 +309,26 @@ def install(model: Any) -> dict[str, Any]:
     if mlps:
         kinds = {(_compute_dtype_of(mlp.gate_proj.base_layer), act) for mlp, _, act in mlps}
         activation = _prepare_kernels(kinds)
-    # One function per group kind, bound to each module, and the adapter's name and the
-    # activation as plain attributes: every layer reads the same code and the same kinds of
-    # values, so the layers of a compiled decoder region pass the same guards and share one graph.
     for module, name in [(mlp, name) for mlp, name, _ in mlps] + projections:
         setattr(module, _ADAPTER, name)
     for mlp, _, act in mlps:
         setattr(mlp, _ACTIVATION, act)
-        setattr(mlp, _OVERWRITE, row is not None)
+        setattr(mlp, _OVERWRITE, row is not None and row.mlp is not None)
         mlp.forward = types.MethodType(_fused_mlp_forward, mlp)
     for projection, _ in projections:
         projection.forward = types.MethodType(_fused_projection_forward, projection)
-    return {
+    report: dict[str, Any] = {
         "active": True,
-        "modules": len(mlps) + len(projections),
+        "modules": len(mlps) + len(projections) + experts,
         "why_not": None,
         "mlp": len(mlps),
         "projections": len(projections),
         "not_fused": dict(not_fused),
         "activation": activation,
     }
+    if experts:
+        report["experts"] = experts
+    return report
 
 
 def _inactive(why_not: str, **extra: Any) -> dict[str, Any]:
@@ -329,6 +345,13 @@ def liger_switches(model: Any) -> dict[str, bool]:
         for module in model.modules()
         if (act := vars(module).get(_ACTIVATION)) is not None
     }
+
+
+def skip_down(value: bool) -> bool:
+    """Set :data:`_SKIP_DOWN` and return what it was."""
+    global _SKIP_DOWN
+    previous, _SKIP_DOWN = _SKIP_DOWN, value
+    return previous
 
 
 def counts() -> dict[str, int]:
@@ -622,7 +645,7 @@ def _peft_reason(
 ) -> str | None:
     """Why this call runs the forward ``install`` replaced, as :func:`counts` names the reason, or
     ``None`` when every condition for the fused function holds for the call and ``projections``."""
-    if not torch.is_grad_enabled():
+    if not torch.is_grad_enabled() and not checkpoint.forwarding():
         return "no_gradient"
     if args or kwargs:
         return "other"
@@ -853,11 +876,16 @@ class FusedLoraMLPBody(torch.autograd.Function):
                   s_gate, _rows(keep_gate), d_gate, xa_gate)
         u = _lora(rows, _weight(w_up, q_up, dtype), None, a_up, b_up.to(dtype),
                   s_up, _rows(keep_up), d_up, xa_up)
-        h = _act_mul(e, u, act)
-        out = h
-        if split is None:
-            out = _lora(h, _weight(w_down, q_down, dtype), None, a_down.to(dtype),
-                        b_down.to(dtype), s_down, _rows(keep_down), d_down)
+        if split is None and _SKIP_DOWN:
+            # A replay's output, which nothing reads (:data:`_SKIP_DOWN`); out of place, as
+            # Unsloth's (``fast_lora.py:682-691``).
+            out = rows.new_empty(rows.shape)
+        else:
+            h = _act_mul(e, u, act)
+            out = h
+            if split is None:
+                out = _lora(h, _weight(w_down, q_down, dtype), None, a_down.to(dtype),
+                            b_down.to(dtype), s_down, _rows(keep_down), d_down)
         ctx.save_for_backward(
             x, e, u, a_gate, b_gate, a_up, b_up, a_down, b_down, w_gate, w_up, w_down,
             keep_gate, keep_up, keep_down,

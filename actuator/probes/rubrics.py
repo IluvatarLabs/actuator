@@ -1,9 +1,7 @@
 """Deterministic scoring rubrics. Stdlib, pure, no model in the loop.
 
-Deterministic rubrics only, never an LLM judge (an unqualifiable sensor): an
-unqualified signal may not authorize steering, and a signal produced by asking a
-language model for an opinion cannot be qualified at all, because the correlation
-gate has nothing stable to correlate against.
+These rubrics score frozen probe packs deterministically without calling an external model.
+For LLM-based grading and open-ended RL rewards, see :mod:`actuator.probes.judge`.
 
 Every extraction convention below is a **decision**, not an obvious reading. The
 one that matters most is *last* number rather than

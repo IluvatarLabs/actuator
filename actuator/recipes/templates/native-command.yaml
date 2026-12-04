@@ -4,10 +4,9 @@
 # environment. Substitution is by exact argv token (no shell expansion): the
 # runner receives {input_model} {input_tokenizer} {result} and optionally
 # {stage_dir}; the evaluator receives {reference_model} {reference_tokenizer}
-# {candidate_model} {candidate_tokenizer} {result}. Each process must write its
-# manifest to {result}; the actuator.native-run/v1 and
-# actuator.native-evaluation/v1 schemas are documented in
-# docs/native-workflows.md.
+# {candidate_model} {candidate_tokenizer} {result}. Each process writes its
+# manifest to {result} using the actuator.native-run/v1 and
+# actuator.native-evaluation/v1 schemas.
 #
 # Every sha256 below is a placeholder. Fill in the real paths, then resolve
 # every placeholder pin in one step:

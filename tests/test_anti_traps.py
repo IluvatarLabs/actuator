@@ -1,181 +1,197 @@
-"""Anti-trap regression tests — at least one per trap class.
+"""Anti-trap regression tests for ML-native closed-loop control.
 
-No component may be named or shaped like the four trap classes below. These tests
-are the tripwires that keep it that way. Each is named for its trap so a failure
-names the regression directly.
+Each test pins a concrete failure mode that silently breaks training loops:
 
-============================  =====================================================
-Trap                          Test
-============================  =====================================================
-half-added PID (`k_d`)        :func:`test_trap_kd_field_absent_from_every_controller_config`
-floating step budgets         :func:`test_trap_step_budget`
-double-subtracted setpoints   :func:`test_trap_double_subtraction_no_public_target_field_to_zero`
-`lambda_reduction_on_rollback` :func:`test_trap_rollback_polarity`
-============================  =====================================================
+1. Polarity inversion between direct-acting KL control and reverse-acting
+   entropy control (plus min vs max early-stopping modes).
+2. Multiplicative zero-trap where ``0.0 * factor == 0.0`` leaves a controller
+   stuck at zero permanently.
+3. Silent ``0.0`` substitution on unmeasurable or partially non-finite
+   gradients, or division-by-epsilon on flat ZClip warm-up.
+4. Blind gradient-norm sensing behind a trainer's fixed clip or loss-scaled fp16.
+5. LR scheduler overwriting an emergency LR backoff or plateau decay on the
+   very next scheduler step.
+6. Control omission leaking hooks or mutating the trainer.
 """
 
 from __future__ import annotations
 
+import math
+from types import SimpleNamespace
+
 import pytest
-from plants.fopdt import FOPDTPlant
 
-from actuator.core.budget import BudgetMismatchError, StepBudget
-from actuator.core.cascade import CascadeConfig
-from actuator.core.graph import ControllerGraph, FeedforwardStage
-from actuator.core.guardrail import GuardrailConfig
-from actuator.core.phases import PhaseSchedule
-from actuator.core.pi import PIConfig, PINode
-from actuator.core.rollback import AmbiguousRollbackKeyError, RollbackPolicy
-from actuator.core.select import OverrideSelectConfig
-from actuator.core.setpoint import Setpoint
-
-# ==========================================================================
-# Trap 1: k_d — a half-added PID term
-# ==========================================================================
-
-
-def test_trap_kd_field_absent_from_every_controller_config():
-    for cls in (PIConfig, CascadeConfig, OverrideSelectConfig, GuardrailConfig):
-        names = {f for f in cls.__dataclass_fields__}
-        assert "k_d" not in names, f"{cls.__name__} grew a k_d field"
-        assert not any("derivative" in n for n in names), f"{cls.__name__} grew a D term"
+from actuator.control import (
+    AdaptiveEntropyController,
+    AdaptiveKLController,
+    ControlConfig,
+    EarlyStopConfig,
+    NonFiniteSensor,
+    PlateauEarlyStop,
+    SafetyConfig,
+    SafetyGuard,
+    ZClip,
+    ZClipConfig,
+    attach_control,
+    walk_gradients,
+)
 
 
-# ==========================================================================
-# Trap 2: floating step budgets (independent derivations, disagreeing formulas)
-# ==========================================================================
+def test_trap_polarity_kl_direct_vs_entropy_reverse() -> None:
+    """High KL raises kl_coef; low entropy raises entropy_coef (opposite signs)."""
+    kl = AdaptiveKLController(target=0.1, init_value=0.1, factor=2.0, deadband=0.2)
+    step_high_kl = kl.update(0.25)
+    assert step_high_kl.action == "increase"
+    assert kl.kl_coef == pytest.approx(0.2)
+    step_low_kl = kl.update(0.01)
+    assert step_low_kl.action == "decrease"
+    assert kl.kl_coef == pytest.approx(0.1)
+
+    ent = AdaptiveEntropyController(target=0.5, init_value=0.02, factor=2.0, deadband=0.2)
+    step_collapse = ent.update(0.1)
+    assert step_collapse.action == "increase"
+    assert ent.entropy_coef == pytest.approx(0.04)
+    step_healthy = ent.update(0.9)
+    assert step_healthy.action == "decrease"
+    assert ent.entropy_coef == pytest.approx(0.02)
+
+    es_min = PlateauEarlyStop(EarlyStopConfig(mode="min", min_delta=0.01, patience=2))
+    assert es_min.observe(1.0, step=1).improved
+    assert es_min.observe(0.95, step=2).improved
+    assert not es_min.observe(0.98, step=3).improved
+
+    es_max = PlateauEarlyStop(EarlyStopConfig(mode="max", min_delta=0.01, patience=2))
+    assert es_max.observe(0.5, step=1).improved
+    assert es_max.observe(0.6, step=2).improved
+    assert not es_max.observe(0.55, step=3).improved
 
 
-def test_trap_step_budget():
-    """The trap is INDEPENDENT derivations disagreeing — so derive independently.
-
-    A test that built one budget and asserted that things derived from it agreed
-    with it could not fail. Here two components compute the run length from the
-    same token budget two ways — one including world_size, one omitting it — and
-    the graph is asked to accept both.
-    """
-    total_tokens = 8 * 4 * 8 * 2048 * 500
-    micro_batch, grad_accum, seq_len, world_size = 4, 8, 2048, 8
-
-    # (a) the CORRECT derivation, the one StepBudget owns
-    correct = StepBudget.from_tokens(
-        total_tokens=total_tokens, micro_batch=micro_batch, grad_accum=grad_accum,
-        world_size=world_size, seq_len=seq_len,
+def test_trap_multiplicative_zero_stickiness() -> None:
+    """A controller starting at 0.0 must still step up via zero_step when triggered."""
+    ent = AdaptiveEntropyController(
+        target=0.5, init_value=0.0, min_value=0.0, max_value=1.0, factor=2.0, zero_step=1e-3
     )
+    res = ent.update(0.05)
+    assert res.action == "increase"
+    assert ent.entropy_coef == pytest.approx(1e-3)
+    ent.update(0.05)
+    assert ent.entropy_coef == pytest.approx(2e-3)
 
-    # (b) the BUG: a derivation that omits world_size
-    buggy_steps = total_tokens // (micro_batch * grad_accum * seq_len)
-    buggy = StepBudget(
-        total_optimizer_steps=buggy_steps, micro_batch=micro_batch,
-        grad_accum=grad_accum, world_size=1, seq_len=seq_len,
+
+def test_trap_never_substitute_zero_for_unmeasurable_or_partial_nan() -> None:
+    """Empty grads, partial NaNs, and zero-variance ZClip never emit fake clean numbers."""
+    torch = pytest.importorskip("torch")
+
+    p_no_grad = torch.nn.Parameter(torch.ones(4))
+    empty_walk = walk_gradients([p_no_grad])
+    assert empty_walk.unmeasurable
+    assert math.isnan(empty_walk.grad_norm)
+    nf_empty = NonFiniteSensor().check(walk=empty_walk)
+    assert nf_empty.unmeasurable
+    assert math.isnan(nf_empty.value)
+
+    p_ok = torch.nn.Parameter(torch.ones(4))
+    p_ok.grad = torch.ones(4)
+    p_nan = torch.nn.Parameter(torch.ones(4))
+    p_nan.grad = torch.tensor([1.0, float("nan"), 0.0, 0.0])
+    partial_walk = walk_gradients([p_ok, p_nan])
+    assert partial_walk.non_finite
+    assert not partial_walk.unmeasurable
+    assert math.isnan(partial_walk.grad_norm)
+    assert partial_walk.n_non_finite == 1
+
+    zclip = ZClip(ZClipConfig(warmup_steps=4, z_threshold=2.0))
+    for _ in range(4):
+        zclip.update(1.0)
+    flat_step = zclip.update(1.00001)
+    assert flat_step.degenerate_variance
+    assert not flat_step.armed
+    assert not flat_step.fired
+    assert math.isnan(flat_step.z)
+
+
+def test_trap_blind_grad_sensing_and_fp16_scaler_refusal() -> None:
+    """ZClip adopts trainer.args.max_grad_norm and refuses loss-scaled fp16."""
+    trainer = SimpleNamespace(
+        args=SimpleNamespace(max_grad_norm=1.0, fp16=False),
+        accelerator=SimpleNamespace(scaler=None),
     )
-    assert buggy.total_optimizer_steps == world_size * correct.total_optimizer_steps, (
-        "the two formulas must differ by exactly world_size, or this test proves nothing"
+    guard = SafetyGuard(SafetyConfig(zclip=True))
+    guard.attach_trainer(trainer)
+    assert trainer.args.max_grad_norm == 0.0
+    assert guard.hard_max_grad_norm == pytest.approx(1.0)
+
+    fp16_trainer = SimpleNamespace(
+        args=SimpleNamespace(max_grad_norm=1.0, fp16=True),
+        accelerator=SimpleNamespace(scaler=None),
     )
+    with pytest.raises(ValueError, match="fp16"):
+        SafetyGuard(SafetyConfig(zclip=True)).attach_trainer(fp16_trainer)
 
-    # A phase machine on one derivation and a schedule on the other must not assemble.
-    phases = PhaseSchedule([("warm", 0.15), ("gate", 1.0)], buggy)
-    with pytest.raises(BudgetMismatchError) as exc:
-        ControllerGraph(
-            [FeedforwardStage("bits", lambda s: 0.0, knob="bits", budget=correct)],
-            budget=correct,
-            phases=phases,
+    scaler_trainer = SimpleNamespace(
+        args=SimpleNamespace(max_grad_norm=1.0, fp16=False),
+        accelerator=SimpleNamespace(scaler=object()),
+    )
+    with pytest.raises(ValueError, match="GradScaler"):
+        SafetyGuard(SafetyConfig(zclip=True)).attach_trainer(scaler_trainer)
+
+
+def test_trap_lr_scheduler_cannot_undo_lr_backoff_or_plateau_decay() -> None:
+    """LR decay must scale scheduler.base_lrs so subsequent scheduler.step() keeps it."""
+    torch = pytest.importorskip("torch")
+
+    param = torch.nn.Parameter(torch.zeros(2))
+    opt = torch.optim.SGD([param], lr=1e-2)
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=lambda step: 1.0)
+    opt.step()
+    sched.step()
+    assert opt.param_groups[0]["lr"] == pytest.approx(1e-2)
+
+    guard = SafetyGuard(
+        SafetyConfig(
+            loss_warmup_steps=2,
+            loss_spike_factor=2.0,
+            loss_spike_patience=1,
+            lr_backoff_factor=0.5,
+            max_lr_backoffs=2,
         )
-    assert "__phases__" in str(exc.value)
+    )
+    guard.observe_loss(1.0, step=1, optimizer=opt, lr_scheduler=sched)
+    guard.observe_loss(1.0, step=2, optimizer=opt, lr_scheduler=sched)
+    action = guard.observe_loss(5.0, step=3, optimizer=opt, lr_scheduler=sched)
+    assert action == "lr_backoff"
+    assert opt.param_groups[0]["lr"] == pytest.approx(5e-3)
+    opt.step()
+    sched.step()
+    assert opt.param_groups[0]["lr"] == pytest.approx(5e-3)
 
-    # ...and the disagreement is exactly the 8x of world_size = 8
-    assert phases.boundary("warm") > correct.total_optimizer_steps
-
-
-# ==========================================================================
-# Trap 3: double subtraction
-# ==========================================================================
-
-
-BANNED_SETPOINT_FIELDS = ("fairness_gap_target", "setpoint", "target", "alpha",
-                          "outer_setpoint", "probe_setpoint", "target_gap")
-
-
-def test_trap_double_subtraction_no_public_target_field_to_zero():
-    """No config anywhere carries a mutable target field, and no private flag to poke.
-
-    Every controller config is inspected, not only PIConfig: a public float such as
-    an `outer_setpoint` field on `CascadeConfig`, overwritten by
-    `calibrate_from_warm()` on every call, would be the same trap in another config.
-    """
-    for cls in (PIConfig, CascadeConfig, OverrideSelectConfig, GuardrailConfig):
-        fields = set(cls.__dataclass_fields__)
-        for banned in BANNED_SETPOINT_FIELDS:
-            assert banned not in fields, f"{cls.__name__} grew a mutable target field: {banned}"
-    node = PINode(PIConfig(), Setpoint.absolute(0.1))
-    assert not hasattr(node, "_relative_target_set")
-    assert not hasattr(node, "set_relative_target")
+    es = PlateauEarlyStop(EarlyStopConfig(patience=1, lr_decay_factor=0.5, max_lr_decays=1))
+    es.observe(1.0, step=1, optimizer=opt, lr_scheduler=sched)
+    dec = es.observe(1.1, step=2, optimizer=opt, lr_scheduler=sched)
+    assert dec.action == "decay_lr"
+    assert opt.param_groups[0]["lr"] == pytest.approx(2.5e-3)
+    opt.step()
+    sched.step()
+    assert opt.param_groups[0]["lr"] == pytest.approx(2.5e-3)
 
 
-# ==========================================================================
-# Trap 4: rollback polarity
-# ==========================================================================
+def test_trap_complete_omission_leaves_trainer_untouched() -> None:
+    """None or ControlConfig.none() must add zero callbacks and wrap nothing."""
+    callbacks: list[object] = []
 
+    def compute_loss(model, inputs, return_outputs=False, num_items_in_batch=None):
+        return 0.0
 
-def test_trap_rollback_polarity():
-    """One declared recipe must move effort toward the objective on all four cells.
-
-    One training script can multiply lambda by the factor and another divide by it —
-    same config key, opposite arithmetic, each correct for its own plant.
-
-    Polarity needs TWO signs. Keying off the plant gain alone is right for a
-    direct-acting channel (PV is a badness measure) and backwards for a
-    reverse-acting one (PV held above a floor): on the entropy channel ``tighten``
-    would return ``1/factor``, halving lambda after a mode-collapse rollback. Both
-    halves are tested here.
-    """
-    lambda_before = 1.0
-    horizon = 120
-
-    def settle(b0: float, u: float) -> float:
-        p = FOPDTPlant(a1=0.85, b0=b0, y0=1.0, noise_sigma=0.0, seed=1,
-                       y_min=-50.0, y_max=50.0)
-        for _ in range(horizon):
-            p.step(u)
-        return p.y
-
-    # ---- half 1: direct-acting channels. The PV is a badness measure (drift, KL,
-    # quality gap); "toward the objective" means LOWER. K<0 is the stable pairing.
-    for label, b0 in (("direct/K<0 (stable)", -0.05), ("direct/K>0 (inconsistent)", 0.05)):
-        gain_sign = 1.0 if b0 > 0 else -1.0
-        tightened = RollbackPolicy(direction="tighten", factor=2.0).apply(
-            lambda_before, gain_sign=gain_sign, action="direct", bounds=(0.0, 5.0)
-        )
-        relaxed = RollbackPolicy(direction="relax", factor=2.0).apply(
-            lambda_before, gain_sign=gain_sign, action="direct", bounds=(0.0, 5.0)
-        )
-        pv_before = settle(b0, lambda_before)
-        assert settle(b0, tightened) < pv_before, f"{label}: tighten raised the badness PV"
-        assert settle(b0, relaxed) > pv_before, f"{label}: relax did not back off"
-
-    # ---- half 2: reverse-acting channels. The PV is a goodness measure held above a
-    # floor (entropy, worst-group accuracy); "toward the objective" means HIGHER.
-    # K>0 is the stable pairing, and this is the half a gain-sign-only rule inverts.
-    for label, b0 in (("reverse/K>0 (stable)", 0.05), ("reverse/K<0 (inconsistent)", -0.05)):
-        gain_sign = 1.0 if b0 > 0 else -1.0
-        tightened = RollbackPolicy(direction="tighten", factor=2.0).apply(
-            lambda_before, gain_sign=gain_sign, action="reverse", bounds=(0.0, 5.0)
-        )
-        relaxed = RollbackPolicy(direction="relax", factor=2.0).apply(
-            lambda_before, gain_sign=gain_sign, action="reverse", bounds=(0.0, 5.0)
-        )
-        pv_before = settle(b0, lambda_before)
-        assert settle(b0, tightened) > pv_before, f"{label}: tighten lowered the goodness PV"
-        assert settle(b0, relaxed) < pv_before, f"{label}: relax did not back off"
-
-
-def test_trap_rollback_polarity_ambiguous_key_hard_errors():
-    with pytest.raises(AmbiguousRollbackKeyError) as exc:
-        GuardrailConfig.from_config(
-            {"halt_patience": 3, "lambda_reduction_on_rollback": 0.5}
-        )
-    message = str(exc.value)
-    assert "lambda_reduction_on_rollback" in message
-    assert "MULTIPLIES" in message
-    assert "DIVIDES" in message
-    assert "RollbackPolicy(direction='tighten'" in message
+    trainer = SimpleNamespace(
+        args=SimpleNamespace(max_grad_norm=1.0, restore_callback_states_from_checkpoint=False),
+        compute_loss=compute_loss,
+        add_callback=callbacks.append,
+    )
+    for cfg in (None, ControlConfig.none(), ControlConfig()):
+        session = attach_control(trainer, cfg)
+        assert not session.attached
+        assert session.callback is None
+        assert callbacks == []
+        assert trainer.compute_loss is compute_loss
+        assert trainer.args.max_grad_norm == 1.0
+        assert trainer.args.restore_callback_states_from_checkpoint is False

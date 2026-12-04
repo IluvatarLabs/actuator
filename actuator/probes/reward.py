@@ -8,17 +8,22 @@ The grammar is a comma-separated list of entries, each optionally followed by
 - ``trl:<name>``: one of TRL's own reward functions, :data:`TRL_REWARDS`;
 - ``rm:<id>@<revision>``: a reward model, a sequence classifier with one output, at its pinned
   revision (or ``rm:<directory>``, such as a reward run's ``export-native``), scoring each
-  prompt and completion as TRL scores a reward model (a classifier is deterministic; no
-  LLM-judge reward ships);
+  prompt and completion as TRL scores a reward model;
+- ``judge:<model_or_spec>``: an LLM-as-a-judge grader (:mod:`actuator.probes.judge`) calling any
+  OpenAI-compatible endpoint (local vLLM, Ollama ``judge:ollama/<model>``, or BYO API key),
+  with async batched grading, structured score/rubric parsing, retries, and token accounting;
+- ``env:<name>``: a built-in zero-config RL environment verifier (:mod:`actuator.probes.envs`,
+  e.g. ``env:math-verify``, ``env:python-exec``, ``env:json-schema``, ``env:sql-exec``,
+  ``env:format-follow``, ``env:tool-call``);
 - ``<path.py>:<function>``: a function in the user's own file, called as TRL calls every
   reward function: the completions and the prompts, plus each dataset column by name
   (TRL 1.14.2 ``grpo_trainer.py:193-203``; the call, ``:1679-1689,1721-1722``). The
-  completions arrive in TRL's form for the prompts. For a model with a chat template (every
-  default model: the data step's prompts are then turns of a chat) each completion is a list
-  of one message, ``[{"role": "assistant", "content": "..."}]``, so its text is
-  ``completion[0]["content"]``, as TRL's own rewards read it (``grpo_trainer.py:2296-2307``,
-  ``rewards/accuracy_rewards.py:67``); for a model without one, each is the text itself. The
-  held-out ``reward`` check calls the function the same way. A file rather than TRL's CLI's
+  completions arrive in TRL's form for the prompts (``grpo_trainer.py:2296-2309``; TRL's
+  documentation, ``docs/source/grpo_trainer.md:433-435``): for prompts given as text, each
+  completion is the text itself; for prompts in chat turns, a list of messages, ``[{"role":
+  "assistant", "content": "..."}]``, so its text is ``completion[0]["content"]``, as TRL's own
+  rewards read it (``rewards/accuracy_rewards.py:67``). The held-out ``reward`` check calls the
+  function the same way. A file rather than TRL's CLI's
   dotted import path (``trl/scripts/grpo.py:94-103``), so a reward needs no package; relative
   paths resolve from the working directory, as every path a recipe holds does
   (``flows.local_dataset_path``).
@@ -96,12 +101,28 @@ def spec_problem(spec: str) -> str | None:
     does not exist, does not parse, or does not define the function at its top level (read
     with ``ast``; nothing in it runs). ``compile`` asks this before anything is spent."""
     from actuator.probes import PACK_NAMES
+    from actuator.probes.envs import BUILTIN_ENV_NAMES
+    from actuator.probes.judge import parse_judge_spec
 
     try:
         entries = _entries(spec)
     except ValueError as exc:
         return f"transform.reward: {exc}."
     for entry, _weight in entries:
+        if entry.startswith("judge:"):
+            try:
+                parse_judge_spec(entry)
+            except ValueError as exc:
+                return f"transform.reward: {exc}."
+            continue
+        if entry.startswith("env:"):
+            name = entry.removeprefix("env:").strip().lower()
+            if name not in BUILTIN_ENV_NAMES:
+                return (
+                    f"transform.reward: unknown built-in RL environment {name!r}. "
+                    f"Available environments are {', '.join(f'env:{n}' for n in BUILTIN_ENV_NAMES)}."
+                )
+            continue
         if entry.startswith("rm:"):
             if not entry.removeprefix("rm:").strip():
                 return (
@@ -139,7 +160,8 @@ def spec_problem(spec: str) -> str | None:
         if entry not in PACK_NAMES:
             return (
                 f"transform.reward: {entry!r} is not an installed probe pack "
-                f"({', '.join(PACK_NAMES)}), a TRL reward (trl:<name>) or a function in "
+                f"({', '.join(PACK_NAMES)}), a built-in environment (env:<name>), "
+                f"an LLM judge (judge:<model>), a TRL reward (trl:<name>), or a function in "
                 f"a reward file (path/to/file.py:function). Name one of those."
             )
     return None
@@ -163,7 +185,10 @@ def reward_problem(spec: str, rows: Iterable[Mapping[str, Any]]) -> str | None:
     for entry, _weight in _entries(spec):
         if entry.startswith("trl:"):
             problem = _solution_problem(entry, rows)
-        elif entry.startswith("rm:") or _file_entry(entry) is not None:
+        elif (
+            entry.startswith(("rm:", "judge:", "env:"))
+            or _file_entry(entry) is not None
+        ):
             continue
         else:
             problem = _pack_problem(entry, rows)
@@ -212,6 +237,16 @@ def reward_functions(
     modules: dict[Path, Any] = {}
     funcs: list[Any] = []
     for entry, _weight in entries:
+        if entry.startswith("judge:"):
+            from actuator.probes.judge import judge_reward
+
+            funcs.append(judge_reward(entry))
+            continue
+        if entry.startswith("env:"):
+            from actuator.probes.envs import load_environment
+
+            funcs.append(load_environment(entry).reward_func())
+            continue
         if entry.startswith("trl:"):
             from actuator.adapters.trl.methods import trl_reward
 
@@ -284,8 +319,39 @@ def graded(value: Any) -> str:
 
 def _entries(spec: str) -> list[tuple[str, float | None]]:
     """``spec``'s ``(entry, weight)`` pairs; a ``ValueError`` names a malformed one."""
+    import urllib.parse
+
     out: list[tuple[str, float | None]] = []
     for item in spec.split(","):
+        stripped = item.strip()
+        if not stripped:
+            raise ValueError(
+                f"{spec!r} has an empty entry; name each reward once, separated by commas, "
+                f"for example gsm8k-mini,trl:think_format_reward=0.5"
+            )
+        # Entries with a query string (e.g. judge:model?mode=binary&weight=0.5) keep
+        # query '=' pairs intact; optional `weight=` in the query acts as the reward weight.
+        if stripped.startswith("judge:") and "?" in stripped:
+            target, query = stripped.split("?", 1)
+            pairs = urllib.parse.parse_qsl(query, keep_blank_values=False)
+            weight: float | None = None
+            kept: list[tuple[str, str]] = []
+            for qk, qv in pairs:
+                if qk.strip() == "weight":
+                    try:
+                        weight = float(qv)
+                    except ValueError:
+                        weight = math.nan
+                    if not math.isfinite(weight):
+                        raise ValueError(
+                            f"the weight in {stripped!r} is not a number; write it as weight=0.5"
+                        )
+                else:
+                    kept.append((qk, qv))
+            entry = f"{target}?{urllib.parse.urlencode(kept)}" if kept else target
+            out.append((entry, weight))
+            continue
+
         head, equals, tail = item.rpartition("=")
         entry = (head if equals else item).strip()
         if not entry:

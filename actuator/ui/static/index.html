@@ -1,42 +1,19 @@
 <!doctype html>
 <html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Actuator</title>
-  <link rel="stylesheet" href="/static/style.css">
-</head>
-<body>
-  <div class="frame">
-    <nav class="sidebar" aria-label="Actuator">
-      <a class="wordmark" href="#/runs">Actuator</a>
-      <a class="button new-model" href="#/new" data-nav="new">New Model</a>
-      <ul class="nav">
-        <li><a href="#/runs" data-nav="runs">Runs</a></li>
-        <li><a href="#/chat" data-nav="chat">Chat</a></li>
-        <li><a href="#/models" data-nav="models">Models</a></li>
-      </ul>
-      <div aria-live="polite"><a id="activity" class="activity" hidden></a></div>
-      <div class="sidebar-end">
-        <a href="#/settings" data-nav="settings">Settings</a>
-        <details class="overflow">
-          <summary aria-label="More commands">&hellip;</summary>
-          <ul>
-            <li><a href="#/new">New Model</a></li>
-            <li><a href="#/open-recipe">Open Recipe File&hellip;</a></li>
-            <li><a href="#/search">Run Search&hellip;</a></li>
-            <li><a href="#/workflow">Run Workflow&hellip;</a></li>
-            <li><a href="#/computer">Check This Computer</a></li>
-            <li><label><input type="checkbox" id="power-toggle"> Show Every Setting</label></li>
-          </ul>
-        </details>
-      </div>
-    </nav>
-    <main id="app" tabindex="-1">
-      <noscript><p>This app needs JavaScript. The same work runs from the terminal with <code>actuator train</code>.</p></noscript>
-    </main>
-  </div>
-  <script src="/static/strings.js"></script>
-  <script src="/static/app.js"></script>
-</body>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Actuator Studio</title>
+    <script type="module" crossorigin src="/assets/index-Ia_5nENq.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-HOdlGFBN.css">
+  </head>
+  <body>
+    <div id="root"></div>
+    <noscript>
+      <p style="font-family: system-ui, sans-serif; padding: 24px">
+        Actuator Studio requires JavaScript. The same training workflows run in the terminal via
+        <code>actuator train</code>.
+      </p>
+    </noscript>
+  </body>
 </html>

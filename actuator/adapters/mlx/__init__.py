@@ -25,10 +25,10 @@ changes it:
 * loss on a chat row's **last** message only (``tuner/datasets.py:67-77``), where TRL's
   assistant-only loss covers every assistant turn; the same on one-answer conversations;
 * every row but plain text framed by the model's chat template (``tuner/datasets.py:58-129``),
-  so a model with no template is refused here (:func:`mlx_unavailable`): its prompt and
-  completion rows train on the TRL engine, which keeps their text form, and its conversation
-  rows on none; with a template, both engines train the data step's rows in TRL's
-  conversational form (``actuator.data.rows.conversational``);
+  where the TRL engine trains a text prompt and its answers as text, as TRL does; so a model
+  with no template is refused here (:func:`mlx_unavailable`): its prompt and completion rows
+  train on the TRL engine, and its conversation rows on none. The gate scores this engine's
+  held-out rows framed as it trains them (``eval.heldout.plan``);
 * no gradient clipping (``tuner/trainer.py:247-261``; transformers clips at 1.0);
 * whole batches only: each epoch leaves out its ``rows % batch`` longest rows
   (``tuner/trainer.py:112-139``).
@@ -69,13 +69,82 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from actuator.adapters.mlx.eval import evaluate_heldout, evaluate_pair
 from actuator.errors import ActuatorDefect, ActuatorRefusal
 
 if TYPE_CHECKING:
     from actuator.data.rows import Validated
     from actuator.recipes.schema import ApplianceRecipe
 
-__all__ = ["grpo_rewards", "mlx_unavailable", "train_to_artifact"]
+__all__ = [
+    "MLX_HARD_UNSUPPORTED",
+    "MLX_IGNORED_KEYS",
+    "MLX_MAPPED_KEYS",
+    "evaluate_heldout",
+    "evaluate_pair",
+    "grpo_rewards",
+    "mlx_key_notes",
+    "mlx_unavailable",
+    "train_to_artifact",
+]
+
+MLX_MAPPED_KEYS: dict[str, str] = {
+    "save_steps": "mapped to mlx-lm save_every (save_steps * gradient_accumulation_steps)",
+    "resume_from_checkpoint": "mapped to mlx-lm resume_adapter_file",
+    "optim": "mapped to mlx.optimizers (adamw/sgd/adafactor; 8-bit CUDA optimizers map to native adamw)",
+    "device": "runs natively on Apple Silicon Metal (mps/mlx)",
+    "dtype": "mlx-lm trains in the checkpoint's native precision (or affine4 under quantization)",
+}
+"""Recipe ``training:`` keys that the MLX engine maps natively instead of refusing."""
+
+MLX_IGNORED_KEYS: dict[str, str] = {
+    "use_liger_kernel": "CUDA-only Triton kernels; ignored on Apple Silicon MLX",
+    "expandable_segments": "CUDA memory allocator setting; ignored on Apple Silicon unified memory",
+    "activation_offloading": "CUDA host-offload setting; Apple Silicon uses unified memory",
+    "packing": "ignored on mlx-lm (trains un-packed sequences natively)",
+    "padding_free": "CUDA FlashAttention varlen setting; ignored on mlx-lm",
+    "save_total_limit": "checkpoint rotation is not enforced by mlx-lm; ignored",
+    "report_to": "external logger integrations are ignored by mlx-lm (metrics.jsonl is still written)",
+    "enable_thinking": "template thinking toggle is left to the model's chat template on mlx-lm",
+    "select_best": "best-checkpoint selection is not supported natively in mlx-lm; final weights are kept",
+    "early_stopping_patience": "early stopping callback is ignored on mlx-lm",
+    "chat_template": "custom chat template cloning is left to the tokenizer on mlx-lm",
+}
+"""Recipe ``training:`` keys safely ignored on MLX with a transparent note in the receipt."""
+
+MLX_HARD_UNSUPPORTED: tuple[str, ...] = ("use_vllm", "vllm_mode", "qat_scheme")
+"""Keys that genuinely cannot execute on Apple Silicon MLX (CUDA-only vLLM / torchao QAT)."""
+
+_OPTIM_MAP: dict[str, str] = {
+    "adamw": "adamw",
+    "adamw_torch": "adamw",
+    "adamw_torch_fused": "adamw",
+    "adamw_hf": "adamw",
+    "paged_adamw_8bit": "adamw",
+    "adamw_bnb_8bit": "adamw",
+    "paged_adamw_32bit": "adamw",
+    "sgd": "sgd",
+    "adafactor": "adafactor",
+}
+
+
+def mlx_key_notes(recipe: ApplianceRecipe) -> list[str]:
+    """Plain-English notes for any mapped or safely ignored ``training:`` keys on ``recipe``."""
+    settings = recipe.trainer_settings
+    notes: list[str] = []
+    optim = getattr(settings, "optim", None)
+    if optim and optim not in ("adamw",):
+        mapped = _OPTIM_MAP.get(optim, "adamw")
+        notes.append(
+            f"training.optim={optim!r} mapped to MLX native optimizer {mapped!r} on unified memory"
+        )
+    if getattr(settings, "lr_scheduler_type", None) == "cosine_with_restarts":
+        notes.append("training.lr_scheduler_type='cosine_with_restarts' mapped to MLX 'cosine'")
+    for key, note in MLX_IGNORED_KEYS.items():
+        val = getattr(settings, key, None)
+        if val not in (None, False, "", "none"):
+            notes.append(f"training.{key}: {note}")
+    return notes
 
 REPORT_EVERY = 10
 """Optimizer steps per progress row: TRL's ``logging_steps`` default and mlx-lm's
@@ -97,7 +166,7 @@ QUANTIZE = ("--quantize", "--q-bits", "4", "--q-mode", "affine")
 """``quantization: affine4``: mlx-lm's 4-bit affine quantization of the base, its default
 group size of 64 (mlx-lm 0.32.2 ``convert.py:85-100``, ``:199-220``; ``utils.py:1034-1047``)."""
 
-SCHEDULES = ("linear", "cosine", "constant", "constant_with_warmup")
+SCHEDULES = ("linear", "cosine", "cosine_with_restarts", "constant", "constant_with_warmup")
 """The transformers learning-rate schedules mlx's own schedules reproduce."""
 
 MLX_WEIGHTS = ("model*.safetensors",)
@@ -323,15 +392,10 @@ def mlx_unavailable(recipe: ApplianceRecipe | None = None) -> str | None:
 
 def _experts(model: str) -> str | None:
     """``key: count`` for the first expert count the model's ``config.json`` declares, or
-    ``None``. A local path's own file; a Hub id's at its pinned revision, that file alone. First the
-    read of it the run's measurement makes, which raises for a model transformers cannot read: a run
-    on this engine measures the untouched and the trained model with transformers."""
+    ``None``. Reads ``config.json`` directly (local path or Hugging Face Hub) without importing
+    PyTorch or TRL."""
     from actuator.recipes.schema import hub_source
 
-    if importlib.util.find_spec("trl") is not None:  # with none, nothing here can measure
-        from actuator.adapters.trl.measure import _classes
-
-        _classes(model, None, {})
     source, revision = hub_source(model)
     local = Path(source).expanduser()
     if local.exists():
@@ -348,7 +412,9 @@ def _experts(model: str) -> str | None:
     return None
 
 
-def train_to_artifact(recipe: ApplianceRecipe, out_dir: Path) -> tuple[Path, dict[str, Any]]:
+def train_to_artifact(
+    recipe: ApplianceRecipe, out_dir: Path, *, verbose: bool = False
+) -> tuple[Path, dict[str, Any]]:
     """Train ``recipe`` with mlx-lm (SFT) or mlx-lm-lora (DPO, ORPO, GRPO), fuse the adapter,
     and return ``(artifact_dir, readback)``.
 
@@ -421,17 +487,32 @@ def train_to_artifact(recipe: ApplianceRecipe, out_dir: Path) -> tuple[Path, dic
             iters = recipe.budget.steps * accumulate
             weight_decay = settings.weight_decay or 0.0  # transformers' default
             checkpointing = bool(settings.gradient_checkpointing)  # undeclared: mlx-lm's, off
+            optim_name = _OPTIM_MAP.get(settings.optim or "adamw", "adamw")
+            save_steps = getattr(settings, "save_steps", None)
+            save_every = (
+                int(save_steps) * accumulate
+                if isinstance(save_steps, int) and save_steps > 0
+                else iters + 1
+            )
+            resume_file = _resolve_resume_adapter(getattr(settings, "resume_from_checkpoint", None))
+            optim_cfg: dict[str, Any] = {}
+            if optim_name == "adamw":
+                optim_cfg = {
+                    "adamw": {
+                        "betas": [0.9, 0.999],
+                        "eps": 1e-8,
+                        "weight_decay": weight_decay,
+                        "bias_correction": True,
+                    }
+                }
+            elif optim_name == "sgd":
+                optim_cfg = {"sgd": {"weight_decay": weight_decay}}
             config: dict[str, Any] = {
                 "model": str(base),
                 "train": True,
                 "test": False,
                 "data": str(data),
-                # Every layer: mlx-lm adapts each linear module of the last `num_layers`
-                # blocks, -1 all of them (tuner/utils.py:95-116), PEFT's all-linear (the head
-                # stays frozen).
                 "num_layers": -1,
-                # mlx-lm adds `scale * (x @ A) @ B` (tuner/lora.py:95-98); PEFT scales by
-                # alpha / r.
                 "lora_parameters": {
                     "rank": lora.r,
                     "scale": lora.alpha / lora.r,
@@ -441,29 +522,16 @@ def train_to_artifact(recipe: ApplianceRecipe, out_dir: Path) -> tuple[Path, dic
                 "iters": iters,
                 "learning_rate": settings.learning_rate,
                 "lr_schedule": schedule,
-                # AdamW with PyTorch's arithmetic (its betas, epsilon and bias correction), so
-                # one learning rate takes the same step on both engines; mlx's own default
-                # skips the bias correction (mlx 0.32.4 optimizers.py:579-603).
-                "optimizer": "adamw",
-                "optimizer_config": {
-                    "adamw": {
-                        "betas": [0.9, 0.999],
-                        "eps": 1e-8,
-                        "weight_decay": weight_decay,
-                        "bias_correction": True,
-                    }
-                },
+                "optimizer": optim_name,
+                "optimizer_config": optim_cfg,
                 "grad_checkpoint": checkpointing,
                 "seed": recipe.run.seed,
                 "adapter_path": str(adapters),
-                # Past the last iteration: no intermediate checkpoint, as the TRL engine saves
-                # none; both write the final adapter regardless (tuner/trainer.py:367-380,
-                # mlx-lm-lora trainer/dpo_trainer.py:683-685).
-                "save_every": iters + 1,
+                "save_every": save_every,
                 "steps_per_report": REPORT_EVERY * accumulate,
                 "steps_per_eval": EVAL_EVERY * accumulate,
                 "val_batches": VAL_BATCHES,
-                "resume_adapter_file": None,
+                "resume_adapter_file": resume_file,
             }
             config_path = work / "lora_config.yaml"
             mask_prompt = beta = None
@@ -572,10 +640,11 @@ def train_to_artifact(recipe: ApplianceRecipe, out_dir: Path) -> tuple[Path, dic
         "max_steps": recipe.budget.steps,
         "iters": iters,
         "seed": recipe.run.seed,
-        "optim": "adamw",
-        "optimizer_class": "mlx.optimizers.AdamW",
+        "optim": optim_name,
+        "optimizer_class": f"mlx.optimizers.{optim_name.upper() if optim_name == 'sgd' else optim_name.title()}",
         "gradient_checkpointing": checkpointing,
         "quantization": quantization,
+        "notes": mlx_key_notes(recipe),
         # The Apple GPU, in PyTorch's name for it: MLX trains there through Metal, and a
         # consumer that scores the artifact in torch uses the same chip.
         "device": "mps",
@@ -621,20 +690,26 @@ def _batches(recipe: ApplianceRecipe) -> tuple[int, int]:
     return batch, accumulate
 
 
-def _schedule(recipe: ApplianceRecipe) -> tuple[dict[str, Any] | None, int]:
-    """mlx-lm's ``lr_schedule`` for the recipe's transformers schedule (one of
-    :data:`SCHEDULES`; :func:`mlx_unavailable` refuses the rest), and its warmup steps.
+def _resolve_resume_adapter(resume: Any) -> str | None:
+    """Resolve ``training.resume_from_checkpoint`` to an MLX adapter ``.safetensors`` file."""
+    if not resume or resume is True:
+        return None
+    path = Path(str(resume)).expanduser()
+    if path.is_file():
+        return str(path)
+    if path.is_dir():
+        candidate = path / "adapters.safetensors"
+        if candidate.is_file():
+            return str(candidate)
+    return str(path)
 
-    Undeclared, transformers' defaults (``linear``, no warmup), so a recipe trains on one
-    schedule on either engine. Warmup is transformers' ``ceil(steps * ratio)``
-    (``training_args.py:2108-2115``). mlx-lm warms up over ``warmup + 1`` updates and then
-    starts the main schedule at its step 0 (``tuner/utils.py:28-35``), so the decay runs over
-    the updates left after that, reaching 0 at the end as transformers' does
-    (``optimization.py:101-104``, ``:134-140``). transformers' ``constant`` ignores warmup
-    (``optimization.py:1014-1015``).
-    """
+
+def _schedule(recipe: ApplianceRecipe) -> tuple[dict[str, Any] | None, int]:
+    """mlx-lm's ``lr_schedule`` for the recipe's transformers schedule."""
     settings, steps = recipe.trainer_settings, recipe.budget.steps
     name = settings.lr_scheduler_type or "linear"
+    if name == "cosine_with_restarts":
+        name = "cosine"
     warmup = math.ceil(steps * (settings.warmup_ratio or 0.0))
     lr = settings.learning_rate
     if name == "constant" or (name == "constant_with_warmup" and not warmup):
@@ -656,8 +731,8 @@ def _write_rows(path: Path, read: Validated, kind: str) -> None:
     ``text``; LORA.md:193-289), mlx-lm-lora's for DPO, ORPO and GRPO (:func:`_lora_row`).
 
     An SFT row is first put in TRL's conversational form (``actuator.data.rows.conversational``),
-    the form the TRL engine trains where the model has a chat template, which
-    :func:`mlx_unavailable` made sure of for every shape but text. The data step's rows already
+    the form mlx-lm trains every prompt and completion in (``tuner/datasets.py:87-131``), on the
+    chat template :func:`mlx_unavailable` made sure of for every shape but text. The data step's rows already
     use mlx-lm's field names. One mapping: a conversational prompt-completion row (``prompt``
     and ``completion`` lists of turns) is one chat, its completion last, since mlx-lm frames a
     ``prompt`` as one user turn's text; with ``mask_prompt`` mlx-lm then masks all but that last
@@ -731,8 +806,8 @@ def grpo_rewards(spec: str) -> list[tuple[str, Any]]:
     mlx-lm-lora calls each with the completions' text, the prompts' text, ``answer`` and
     ``types`` (``trainer/grpo_trainer.py:317-323``). Each calls the recipe's reward as TRL calls
     one (TRL 1.14.2 ``grpo_trainer.py:1679-1689``, ``:1721-1722``): the row's prompt and each
-    completion as chat turns, the form TRL passes for a model with a chat template (every model
-    this engine trains, :func:`mlx_unavailable`), and every other column of the row by name,
+    completion as chat turns, the form TRL passes for a prompt in turns, which mlx-lm-lora frames
+    every prompt in (:func:`_lora_row`), and every other column of the row by name,
     ``None`` where a row lacks it, as a ``datasets`` column holds it. The row arrives in
     ``types`` (:func:`_lora_row`). TRL's ``completion_ids`` and its trainer hooks
     (``trainer_state``, ``log_extra``, ``log_metric``) have no counterpart here. An entry's
@@ -798,10 +873,15 @@ def _train(
     ``trainer/dpo_trainer.py:90-92``, ``grpo_trainer.py:429-432``, ``:513``), where the TRL rows count
     every input token, so the one key would mean two things; the receipt leaves ``tokens_seen``
     out for the same reason."""
+    from actuator.adapters.trl.progress import TimeLeft
+
     command = [sys.executable, "-c", _CHILD, *command]
     # Unbuffered, so each report reaches the progress file as it is printed.
     env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
     started, last, block = time.monotonic(), None, {}
+    # The time left as the TRL engines show it (tqdm's), sampled at each report line; the
+    # trainer starts at iteration 0 (no resume here, `resume_adapter_file` is None).
+    left = TimeLeft(0, started)
     with (
         tempfile.TemporaryFile() as stderr,
         metrics.open("a", encoding="utf-8", buffering=1) as out,
@@ -823,14 +903,16 @@ def _train(
                 done, values = report
                 if values.get("loss") is not None:
                     last = done
-                elapsed = time.monotonic() - started
+                now = time.monotonic()
+                left.update(done, now)
+                elapsed = now - started
                 row = {
                     **_ROW,
                     "step": done // accumulate,
                     "max_steps": iters // accumulate,
                     "epoch": round(done / per_epoch, 4),
                     "elapsed_s": round(elapsed, 1),
-                    "eta_s": round(elapsed / done * (iters - done), 1) if done else None,
+                    "eta_s": left.eta(done, iters, now),
                     **values,
                 }
                 out.write(json.dumps(row) + "\n")

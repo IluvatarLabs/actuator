@@ -1,0 +1,72 @@
+# Open-Ended GRPO with LLM-as-a-Judge Rubric Reward
+# Works with any OpenAI-compatible endpoint (local Ollama, local vLLM, or API key).
+# Set OPENAI_BASE_URL / OPENAI_API_KEY in your environment, or point judge: at Ollama.
+#
+# Run:
+#   actuator run recipes/catalog/rl/grpo-llm-judge-rubric.yaml
+
+run:
+  id: grpo-llm-judge-rubric
+  seed: 42
+
+model: Qwen/Qwen3-4B
+quantization: nf4
+
+lora:
+  r: 16
+  alpha: 16
+  dropout: 0.0
+  targets: all-linear
+
+transform:
+  kind: grpo
+  dataset: HuggingFaceH4/no_robots
+  reward: judge:openai/gpt-4o-mini
+  judge_rubric: >
+    Score from 0.0 to 1.0 on accuracy, helpfulness, clarity, and adherence to every
+    constraint in the user prompt. Penalize hallucinated facts or filler prose.
+
+budget:
+  steps: 200
+
+training:
+  engine: actuator
+  learning_rate: 5e-6
+  beta: 0.04
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.05
+  weight_decay: 0.01
+  max_length: 2048
+  enable_thinking: false
+  per_device_train_batch_size: 4
+  gradient_accumulation_steps: 2
+  optim: paged_adamw_8bit
+  gradient_checkpointing: true
+  use_vllm: true
+  vllm_mode: colocate
+  expandable_segments: true
+  save_steps: 50
+  save_total_limit: 2
+
+trainer_args:
+  num_generations: 6
+
+eval:
+  mode: judge:openai/gpt-4o-mini
+  heldout_fraction: 0.1
+  generation_samples: 12
+  strict_gate: false
+
+control:
+  safety:
+    nan_guard: true
+    zclip: true
+  adaptive_kl:
+    target: 0.06
+    factor: 1.25
+    bounds: [0.01, 0.4]
+
+export:
+  format: adapter
+
+report: runs/grpo-llm-judge-rubric/

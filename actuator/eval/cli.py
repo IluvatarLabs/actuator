@@ -113,6 +113,11 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
             "this computer's memory; to reproduce a run, its receipt's numerics.batch_size)"
         ),
     )
+    parser.add_argument(
+        "--strict-gate",
+        action="store_true",
+        help="with --against: exit 2 and block export when a regression or generation warning occurs",
+    )
     parser.add_argument("--json", action="store_true", help="print the evaluator's whole report")
 
 
@@ -200,7 +205,14 @@ def _judge(args: argparse.Namespace) -> int:
             "--dtype, --tokenizer, --batch-size and --chat-template are not read. Drop them. "
             "Nothing was judged."
         )
-    out = judge_model(args.artifact, args.against, evals=args.evals, data=args.data, out=args.out)
+    out = judge_model(
+        args.artifact,
+        args.against,
+        evals=args.evals,
+        data=args.data,
+        out=args.out,
+        strict_gate=bool(getattr(args, "strict_gate", False)),
+    )
     document = read_receipt(out)
     for line in render_receipt(document) + ["", *render_receipt_plain(document)]:
         print(line)

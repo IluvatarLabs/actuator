@@ -1,17 +1,6 @@
-# GRPO through TRL's own GRPOTrainer, rewarded by a probe pack's rubric, under contract.
+# Tiny GRPO example with probe rubric reward and gradient safety interlock.
 #
 #   actuator run recipes/examples/grpo-tiny.yaml
-#
-# Each row is a prompt and the output shape it asks for ({prompt, check}); the reward is
-# format-invariants' deterministic format_adherence rubric applied to each sampled
-# completion against the row's check (1 if the shape holds, else 0). The rows are the 10
-# distinct "Describe ... in one line." prompts of tiny-dpo.jsonl, each with check
-# single_line.
-#
-# The ship-gate scores a pack other than the reward's: a gate on the rubric the run is
-# rewarded by would grade the run on its own objective (the appliance refuses a control
-# loop on the gate's invariant for the same reason). Where gsm8k-mini scores zero on the
-# original model, the gate reports INDETERMINATE rather than certifying anything.
 run:
   id: grpo-tiny
   seed: 0
@@ -27,16 +16,16 @@ transform:
 budget:
   steps: 12
 
-# A step samples 2 answers (the appliance's batch of 2, one process), so each prompt's group
-# is 2, not TRL's default 8: the answers one step samples must fill whole groups.
 trainer_args:
   num_generations: 2
 
 preserve:
   - probe: gsm8k-mini
-    setpoint: no-regression        # the ship-gate; not the reward's pack
+    setpoint: no-regression
 
-guardrails: [nan_halt]
+control:
+  safety:
+    interlock: true
 
 compute: local
 report: examples/out/grpo-tiny/

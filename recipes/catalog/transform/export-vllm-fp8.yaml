@@ -1,0 +1,16 @@
+# Production vLLM FP8 / W4A16 Quantized Export Specification
+# Produces a compressed-tensors checkpoint ready for `vllm serve`.
+#
+# Install vLLM export extra:
+#   pip install "actuator[vllm-export]"
+# Run FP8_DYNAMIC (Ada / Hopper / Blackwell GPUs):
+#   actuator export runs/qwen3-8b-lora/export-native --vllm FP8_DYNAMIC --out runs/qwen3-8b-fp8
+# Or W4A16 (works on RTX 3090 / 24 GB L4 / older CUDA GPUs):
+#   actuator export runs/qwen3-8b-lora/export-native --vllm W4A16 --out runs/qwen3-8b-w4a16
+
+export:
+  artifact: runs/qwen3-8b-lora/export-native
+  format: vllm
+  scheme: FP8_DYNAMIC
+  fallback_scheme: W4A16
+  out: runs/qwen3-8b-fp8/

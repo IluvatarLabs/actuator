@@ -50,11 +50,13 @@ class ExportRefused(RuntimeError):
 
 @dataclass(frozen=True)
 class ExportArtifact:
-    """A published export, with byte identity and conversion provenance."""
+    """A published export, with byte identity and conversion provenance. ``digest`` is
+    ``None`` only for one published with ``hashed=False``, until its reader's own read of the
+    bytes gives it (:func:`export_backend_native`)."""
 
     format: str
     path: str
-    digest: str
+    digest: str | None
     files: tuple[str, ...]
     exporter: str
     metadata: dict[str, Any]
@@ -130,6 +132,7 @@ def _publish(
     exporter_name: str,
     invoke: Callable[[Path], None],
     validate: Callable[[Path], dict[str, Any]],
+    hashed: bool = True,
 ) -> ExportArtifact:
     target = Path(destination)
     if target.exists() or target.is_symlink():
@@ -148,7 +151,7 @@ def _publish(
         metadata = validate(staged)
         files = _artifact_files(staged)
         names = _relative_names(staged, files)
-        digest = _digest(staged, files)
+        digest = _digest(staged, files) if hashed else None
         if target.exists() or target.is_symlink():
             raise ExportRefused(
                 f"export destination {target} appeared during conversion; refusing to overwrite it"
@@ -170,11 +173,18 @@ def export_backend_native(
     destination: str | Path,
     *,
     exporter: Callable[[Any, Path], None] | None = None,
+    hashed: bool = True,
 ) -> ExportArtifact:
     """Publish the backend's own checkpoint representation.
 
     With no explicit ``exporter``, ``source.save_pretrained`` is the capability
     boundary.  An arbitrary object is never serialized as a substitute.
+
+    ``hashed=False`` publishes without reading the bytes back to hash them (``digest``
+    ``None``), for an export whose next reader reads them whole anyway and takes their identity
+    in that read, with this module's own hash (:func:`inspect_artifact`): the final measurement
+    (``flows._final_measurement``), whose load then finds them in memory, one read of the
+    weights where there were two.
     """
     if exporter is None:
         save_pretrained = getattr(source, "save_pretrained", None)
@@ -209,6 +219,7 @@ def export_backend_native(
         exporter_name=exporter_name,
         invoke=invoke,
         validate=validate,
+        hashed=hashed,
     )
 
 

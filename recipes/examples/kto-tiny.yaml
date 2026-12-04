@@ -1,12 +1,6 @@
-# KTO through TRL's own KTOTrainer, put under contract like any appliance run.
+# Tiny KTO example with gradient safety interlock.
 #
 #   actuator run recipes/examples/kto-tiny.yaml
-#
-# KTO learns from completions labelled desirable or undesirable: rows of
-# {prompt, completion, label}. Preference pairs {prompt, chosen, rejected} are accepted
-# too: Actuator unpairs them with TRL's own function (chosen desirable, rejected
-# undesirable) and shuffles them by run.seed, so a batch mixes both labels. This example
-# reuses the DPO pairs. The frozen reference is the pinned model below.
 run:
   id: kto-tiny
   seed: 0
@@ -23,9 +17,11 @@ budget:
 
 preserve:
   - probe: format-invariants
-    setpoint: no-regression        # feeds the ship-gate
+    setpoint: no-regression
 
-guardrails: [nan_halt]
+control:
+  safety:
+    interlock: true
 
 compute: local
 report: examples/out/kto-tiny/

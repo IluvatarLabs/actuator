@@ -103,7 +103,9 @@ row carries images, a row without one holds ``images: []``, the value that colla
 Every image must open in Pillow, as the ``datasets`` image feature opens one
 (:func:`_image`); opening reads its header, and nothing is decoded. Where a row's images go is
 TRL's rule (``trl.data_utils.prepare_multimodal_messages``, ``data_utils.py:75-107``), which
-:func:`_placed` applies before anything is spent. Rows read as ``text`` that carry images, where
+:func:`_placed` applies before anything is spent; such a set is written in turns, a text prompt
+as one user turn and each text answer as one assistant turn (:func:`conversational`), since TRL
+places images in turns only. Rows read as ``text`` that carry images, where
 no text marks an image's place with a placeholder (:data:`_IMAGE_TOKEN`), are image -> text
 pairs (an image dataset of images and their captions or transcriptions): each becomes a prompt
 and its completion in turns, a user turn holding its images and the text as the assistant's
@@ -568,8 +570,10 @@ def _validated(
         for number, (mapped, shas) in enumerate(zip(rows, digests, strict=True), start=1):
             if shas:
                 _placed(mapped, shape, len(shas), path, number)
-    if pictures:  # TRL's column on every row of the set: an empty list where a row has none,
-        for number, mapped in enumerate(rows, start=1):  # which its vision path places too
+    if pictures:  # in turns, where TRL's vision path places images (conversational), and
+        rows = [conversational(row, shape) for row in rows]  # TRL's column on every row: an
+        for number, mapped in enumerate(rows, start=1):  # empty list where a row has none,
+            # which its vision path places too
             if "images" not in mapped:
                 _placed(mapped, shape, 0, path, number)
                 mapped["images"] = []
@@ -676,8 +680,9 @@ def _placed(row: Mapping[str, Any], shape: str, count: int, path: Path, number: 
     never read), and their number must equal the places, or TRL raises; a completion takes
     none (``sft_trainer.py:712``). An image given inside a turn is not one of the row's images
     (TRL hands the processor ``images`` alone, ``:659``, ``:677-679``), so it is refused, as are
-    roles that function refuses. A text prompt is put into a user turn before training, where
-    the images always have their place. A ``text`` row is not checked: in a set whose texts mark
+    roles that function refuses. A text prompt is put into a user turn once the set is read
+    (:func:`conversational`), where the images always have their place. A ``text`` row is not
+    checked: in a set whose texts mark
     their images (:func:`_marked`), they hold the model's own image tokens, which no rule here can
     count; any other set of ``text`` rows with images becomes pairs (:func:`_paired`), checked as
     such."""
@@ -972,12 +977,21 @@ def _checked_columns(columns: Mapping[str, str], path: Path) -> dict[str, str]:
 def conversational(row: dict[str, Any], shape: str) -> dict[str, Any]:
     """``row``, of the data step's ``shape``, in TRL's conversational form (the six forms of
     ``trl.data_utils.apply_chat_template``, ``data_utils.py:214-223``): a text ``prompt`` as one
-    user turn, each text answer (``completion``, ``chosen``, ``rejected``) as one assistant turn,
-    so the model's chat template frames every row it trains and is judged on, as chat and export
-    frame its prompts. Fields already in turns, and the other fields, are kept as they are;
-    ``text`` rows (no roles), ``messages`` rows (turns already) and a task set's rows (its
-    instructions are its tasks' own) are returned unchanged. For the caller that knows the
-    tokenizer has a chat template; without one, rows keep their text form."""
+    user turn, each text answer (``completion``, ``chosen``, ``rejected``) as one assistant turn.
+    Fields already in turns, and the other fields, are kept as they are; ``text`` rows (no
+    roles), ``messages`` rows (turns already) and a task set's rows (its instructions are its
+    tasks' own) are returned unchanged.
+
+    Every other row keeps the form it was given in, and every reader reads it so: TRL trains a
+    text prompt and its answers as text and turns through the chat template (``sft_trainer.py:
+    1552-1615`` at 1.14.2; DPO's, KTO's and GRPO's preparation alike), and the gate scores each
+    row in that form. The data step writes rows in turns only where turns are what trains: a
+    set whose rows carry images (:func:`_validated`), since TRL places images in turns
+    (``prepare_multimodal_messages``) and refuses them beside a text prompt
+    (``grpo_trainer.py:2476-2482``, ``distillation_trainer.py:1571-1577``), and a declared
+    system prompt (:func:`with_system_prompt`). The Mac engine's trainers frame every row but
+    plain text themselves (mlx-lm ``tuner/datasets.py:87-131``), and its rows are written in
+    their forms through this function (``adapters.mlx``)."""
     if shape in ("text", "messages", "tasks"):
         return row
     if shape not in _ANSWERS:

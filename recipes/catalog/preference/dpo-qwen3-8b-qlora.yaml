@@ -1,0 +1,59 @@
+# Qwen3-8B DPO QLoRA Preference Alignment
+# Uses safe LoRA DPO learning rate (1e-5, 1 epoch, beta=0.1) to prevent reward-margin
+# overfitting and generation collapse.
+#
+# Run:
+#   actuator run recipes/catalog/preference/dpo-qwen3-8b-qlora.yaml
+
+run:
+  id: dpo-qwen3-8b-qlora
+  seed: 42
+
+model: Qwen/Qwen3-8B
+quantization: nf4
+
+lora:
+  r: 16
+  alpha: 16
+  dropout: 0.0
+  targets: all-linear
+
+transform:
+  kind: dpo
+  dataset: HuggingFaceH4/ultrafeedback_binarized
+
+budget:
+  epochs: 1
+
+training:
+  engine: actuator
+  learning_rate: 1e-5
+  beta: 0.1
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.1
+  weight_decay: 0.01
+  max_length: 2048
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 4
+  optim: paged_adamw_8bit
+  gradient_checkpointing: true
+  use_liger_kernel: true
+  expandable_segments: true
+  save_steps: 100
+  save_total_limit: 2
+
+eval:
+  mode: fast
+  heldout_fraction: 0.1
+  generation_samples: 8
+  strict_gate: false
+
+control:
+  safety:
+    nan_guard: true
+    zclip: true
+
+export:
+  format: adapter
+
+report: runs/dpo-qwen3-8b-qlora/

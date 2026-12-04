@@ -400,31 +400,42 @@ def calibration_texts(
     model_dir: str | Path, rows_file: str | Path, limit: int = CALIBRATION_ROWS
 ) -> list[str]:
     """Up to ``limit`` of the training rows in ``rows_file`` (:func:`training_rows`), each as the
-    model reads it: rendered by the trained model's chat template when it has one, as TRL rendered
-    it to train and as Ollama and LM Studio frame a chat; a ``text`` row as its text, and without
-    a template, a row's turns one per line. The tokenizer is the one
-    :func:`~actuator.adapters.loading.loaders` gives a load that belongs to no run and is given
-    no images: the rows are rendered as text."""
+    run trained it, the form the data step wrote it in, as TRL reads it (TRL 1.14.2
+    ``sft_trainer.py:1552-1615``): a conversation rendered by the trained model's chat template
+    when it has one, as Ollama and LM Studio frame a chat, and its turns one per line without
+    one; a ``text`` row as its text, and a text prompt followed by its answer (the answer the run
+    trained toward), each ended by the end-of-sequence token TRL appends to a text row and a text
+    answer (``sft_trainer.py:1520-1531``, ``dpo_trainer.py:1042-1055``, ``kto_trainer.py:1061-1066``).
+    The tokenizer is the one :func:`~actuator.adapters.loading.loaders` gives a
+    load that belongs to no run and is given no images: the rows are rendered as text."""
     from transformers import AutoConfig
 
     from actuator.adapters.loading import loaders
-    from actuator.data.rows import conversational, validate
+    from actuator.data.rows import validate
 
     rows = validate(rows_file)  # a split part is read by the shape its split.json records
     _, tokenizer_class = loaders(None, AutoConfig.from_pretrained(model_dir))
     tokenizer = tokenizer_class.from_pretrained(model_dir)
     answer = {"prompt-completion": "completion", "unpaired-preference": "completion"}
     answer["preference"] = "chosen"  # the answer the run trained toward
+    eos = tokenizer.eos_token or ""
+
+    def ended(text: str) -> str:  # TRL's add_eos: unless the text already ends in it
+        return text if text.endswith(eos) else text + eos
+
     texts = []
     for row in rows.rows[:limit]:
         if rows.shape == "text":
-            texts.append(str(row["text"]))
+            texts.append(ended(str(row["text"])))
             continue
         if rows.shape == "messages":
             turns = list(row["messages"])
         else:
-            framed = conversational(row, rows.shape)
-            turns = [*(framed.get("prompt") or []), *(framed.get(answer.get(rows.shape)) or [])]
+            prompt, reply = row.get("prompt"), row.get(answer.get(rows.shape))
+            if isinstance(prompt, str):  # text, as TRL trains it (prompt + completion + its end)
+                texts.append(prompt + (ended(reply) if isinstance(reply, str) else ""))
+                continue
+            turns = [*(prompt or []), *(reply or [])]
         if tokenizer.chat_template:
             texts.append(tokenizer.apply_chat_template(turns, tokenize=False))
         else:

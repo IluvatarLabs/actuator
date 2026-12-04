@@ -68,21 +68,28 @@ def test_a_degenerate_reference_is_indeterminate_and_never_certifies() -> None:
     assert "0 of 8" in verdict.reason or "0/8" in verdict.reason
 
 
-def test_a_saturated_reference_that_collapsed_blocks_the_export() -> None:
+def test_a_saturated_reference_that_collapsed_is_advisory_by_default_and_blocks_under_strict_gate() -> None:
     """A saturated reference that collapses is the gate's own design case.
 
-    64/64 -> 0/64 is the canonical case — *"tool-calling/JSON format adherence on
-    held-out prompts silently broke"* — and zero per-probe *variance* does not make
-    the reference unusable. Zero spread across probes says nothing about a
-    reference's headroom to **fall**; a saturated invariant pack is precisely the
-    state a healthy model is expected to be in, so a gate that treated it as
-    unusable would be blindest in its own design case. Degeneracy is a statement
-    about downward headroom.
+    64/64 -> 0/64 is caught as a regression and never certified. By default
+    (advisory mode, ``strict_gate=False``), export proceeds with status
+    ``regressed`` so users can inspect the artifact; under ``strict_gate=True``
+    (``--strict-gate``), export is blocked (``status == "blocked"``,
+    ``blocks_export is True``).
     """
-    verdict = ship_gate({"format-invariants": (flat(1.0, 64), flat(0.0, 64))})
-    assert verdict.status == "blocked"
-    assert verdict.certified is False
-    assert verdict.blocks_export is True
+    advisory = ship_gate({"format-invariants": (flat(1.0, 64), flat(0.0, 64))})
+    assert advisory.status == "regressed"
+    assert advisory.verdict == "regressed"
+    assert advisory.certified is False
+    assert advisory.blocks_export is False
+    assert advisory.strict_gate is False
+
+    strict = ship_gate({"format-invariants": (flat(1.0, 64), flat(0.0, 64))}, strict_gate=True)
+    assert strict.status == "blocked"
+    assert strict.verdict == "regressed"
+    assert strict.certified is False
+    assert strict.blocks_export is True
+    assert strict.strict_gate is True
 
 
 def test_declaring_no_invariant_is_not_a_pass() -> None:

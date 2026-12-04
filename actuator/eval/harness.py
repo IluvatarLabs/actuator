@@ -1,6 +1,7 @@
 """Optional lm-eval spine with its per-task settings kept explicit: the tasks run without a
 chat template, the tasks whose ``<think>`` blocks are stripped before scoring, and each
-listed task's token ceiling and few-shot count.
+listed task's few-shot count. Every task generates to lm-eval's own token limit
+(:func:`build_gen_kwargs`).
 
 No model or evaluator is imported at module load.  A caller can inject the
 ``simple_evaluate``-shaped function, which makes the configuration and result
@@ -46,24 +47,6 @@ _DISABLE_CHAT_TEMPLATE = frozenset(
     {"mmlu", "mmlu_stem", "leaderboard_musr", "gsm8k_ll"}
 )
 _STRIP_THINK = frozenset({"ifeval", "ifbench"})
-_TASK_MAX_TOKENS = {
-    "mmlu": 2048,
-    "mmlu_stem": 2048,
-    "mmlu_redux_generative": 2048,
-    "gsm8k": 2048,
-    "gsm8k_cot": 2048,
-    "gsm8k_ll": 2048,
-    "leaderboard_musr": 2048,
-    "ifeval": 4096,
-    "ifbench": 4096,
-    "bfclv3": 4096,
-    "mbpp_plus": 4096,
-    "leaderboard_math_hard": 8192,
-    "math_hard": 8192,
-    "leaderboard_gpqa_diamond": 8192,
-    "gpqa_diamond": 8192,
-    "humaneval_plus": 8192,
-}
 _NUM_FEWSHOT: dict[str, int | None] = {
     "mmlu": 5,
     "mmlu_stem": 5,
@@ -163,16 +146,15 @@ def postprocess_response(task: str, text: str) -> str:
     return strip_think_tags(text) if task in _STRIP_THINK else text
 
 
-def build_gen_kwargs(task: str) -> dict[str, Any]:
-    """Return the fixed greedy policy and the task's token ceiling."""
-    kwargs: dict[str, Any] = {
-        "do_sample": False,
-        "temperature": 0.0,
-        "top_p": 1.0,
-    }
-    if task in _TASK_MAX_TOKENS:
-        kwargs["max_gen_toks"] = _TASK_MAX_TOKENS[task]
-    return kwargs
+def build_gen_kwargs() -> dict[str, Any]:
+    """The fixed greedy policy, with no token limit. lm-eval merges these settings into each
+    generation task's own (``simple_evaluate``'s ``gen_kwargs``, ``update=True``; lm-eval 0.4.13
+    ``evaluator.py:308-313``), so each task keeps lm-eval's own limit: the ``max_gen_toks`` its
+    configuration sets (ifeval 1,280, ``tasks/ifeval/ifeval.yaml:13``), else the model type's
+    default, 256 (``models/huggingface.py:628-629``, ``models/vllm_causallms.py:76``; gsm8k sets
+    none, ``tasks/gsm8k/gsm8k.yaml:23-29``). Axolotl's lm-eval passes no generation settings,
+    so the same limits stand there (``integrations/lm_eval/cli.py:67-78``)."""
+    return {"do_sample": False, "temperature": 0.0, "top_p": 1.0}
 
 
 def build_model_args(
@@ -358,7 +340,7 @@ def run_lm_eval(
             "batch_size": config.batch_size,
             "limit": config.limit,
             "samples": config.samples,
-            "gen_kwargs": build_gen_kwargs(task),
+            "gen_kwargs": build_gen_kwargs(),
             "log_samples": config.log_samples or task in _STRIP_THINK,
             "device": config.device,
             "random_seed": config.seed,

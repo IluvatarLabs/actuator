@@ -18,7 +18,8 @@ projection), the MLP and the residual additions, together with whatever the fast
 place of a submodule's forward before that call (the fused LoRA functions; the engine's own
 RMSNorm, which inside a region runs its transformers class's forward). Outside every region: the
 gradient checkpoint, which transformers wraps around the layer's ``__call__`` (transformers
-5.15.1 ``modeling_layers.py:79-114``), so a region runs inside the checkpoint; the module hooks of
+5.15.1 ``modeling_layers.py:79-114``), so a region runs inside the checkpoint, and which for the
+layers given a region is the engine's (``fastpath.checkpoint``, below); the module hooks of
 ``nn.Module._call_impl``; the embedding, the final norm, the output head and the loss.
 
 **When no region is installed.** Some settings of a run leave no training call that a region could
@@ -26,66 +27,89 @@ compile. The package's ``install`` reads them off the trainer before training, a
 installs nothing: no layer goes through it, nothing is traced, nothing is printed, and the report
 says which setting it was.
 
-- *Every training batch is one row*, because the trainer's collator joins each batch's examples
-  into one row (TRL 1.14.2's ``DataCollatorForLanguageModeling`` with ``padding_free``,
-  ``trl/trainer/sft_trainer.py:496-516``, which SFT's padding-free batching and its bfd packing
-  switch on, ``:1182``, ``:1244-1248``), or because the per-device batch is 1 on a method whose
-  training forward holds one row per example (:data:`ONE_ROW_PER_EXAMPLE`). A one-row batch runs
-  uncompiled (below). The per-device batch is the one the trainer's arguments hold: the
-  dataloader's batch is that times the GPUs one process drives, which ``nn.DataParallel`` splits
-  back into per-device batches (transformers 5.15.1 ``training_args.py:1774-1779``,
-  ``trainer.py:609``, ``:896``, ``:2459-2465``); under a launch each process forwards its own;
-  gradient accumulation runs more forwards, not wider ones; and ``auto_find_batch_size`` only
-  ever lowers it (accelerate 1.14.0 ``utils/memory.py:157-186``).
+- *Every training batch is one row that carries no packed lengths*: the trainer's collator joins
+  each batch's examples into one row (TRL 1.14.2's ``DataCollatorForLanguageModeling`` with
+  ``padding_free``, ``trl/trainer/sft_trainer.py:496-516``, which SFT's padding-free batching and
+  its bfd packing switch on, ``:1182``, ``:1244-1248``) on a run whose packed rows do not take
+  the variable-length attention route (``fast_attention``'s ``varlen_why_not``), or the
+  per-device batch is 1 on a method whose training forward holds one row per example
+  (:data:`ONE_ROW_PER_EXAMPLE`) and whose examples are not packed, so that each row holds one
+  example, padding-free or not: one example has no boundaries to hand the layers, and the stack
+  sends it the causal route with no packed lengths (``attention._packed_lengths``). TRL tells the
+  same case apart the same way (``per_device_train_batch_size == 1 and not args.packing``, its
+  warning that such a batch takes nothing from padding-free training, ``sft_trainer.py:1206``).
+  Such a batch runs uncompiled (below). The per-device batch is
+  the one the trainer's arguments hold: the dataloader's batch is that times the GPUs one process
+  drives, which ``nn.DataParallel`` splits back into per-device batches (transformers 5.15.1
+  ``training_args.py:1774-1779``, ``trainer.py:609``, ``:896``, ``:2459-2465``); under a launch
+  each process forwards its own; gradient accumulation runs more forwards, not wider ones; and
+  ``auto_find_batch_size`` only ever lowers it (accelerate 1.14.0 ``utils/memory.py:157-186``).
 - *Liger's rotary embedding is in every layer*: Liger's kernels, with their rotary kernel (the
   patch for each family with a decoder layer in ``families.FAMILIES`` applies it unless told not
-  to, liger-kernel
-  0.8.4 ``transformers/monkey_patch.py:259``, ``:726``, ``:1753``, ``:1820``), replace the
-  function ``apply_rotary_pos_emb`` in the model's transformers module, which every decoder
-  layer's attention calls, with Liger's (``:289-290``, ``:756-757``, ``:1782-1783``,
+  to, liger-kernel 0.8.4 ``transformers/monkey_patch.py:259``, ``:726``, ``:1753``, ``:1820``),
+  replace the function ``apply_rotary_pos_emb`` in the model's transformers module, which every
+  decoder layer's attention calls, with Liger's (``:289-290``, ``:756-757``, ``:1782-1783``,
   ``:1839-1840``), which calls ``dispatch`` (``transformers/rope.py:24``), a function wrapped in
   ``torch.compiler.disable`` (``backends/dispatch.py:331-332``). Dynamo does not trace a call to
   such a function (torch 2.13.0 ``torch/_dynamo/variables/functions.py:2290-2300``), so the first
-  trace of a layer as one graph fails. Liger's kernels are in place before the first training
-  call, whether Actuator applies them at the end of the fast path's install or transformers
-  applies them when training starts (``trainer.py:1391-1392``). On a DPO trainer the package's
-  ``install`` takes Liger's rotary kernel off wherever the regions install, so it never stops
-  them there, but where the layers are checkpointed and ``fused_lora`` replaced their MLPs: there
-  the kernel stays and no region is installed, since outside a region a checkpointed layer's
-  recomputation stops before the fused MLP's down product, which a region's recomputation runs
-  again (the package's ``_preference``).
+  trace of a layer as one graph fails. On an SFT or a DPO trainer the package's ``install`` takes
+  Liger's rotary kernel off wherever the regions install, so transformers' own rotary embedding
+  runs inside each region, compiled with the rest of the layer, as in Unsloth's compiled blocks;
+  on every other trainer whose arguments switch Liger on it stays, and so does no region (the
+  package's ``_preference``).
 
-**Dropout inside a region.** A region draws each LoRA dropout mask from random numbers Inductor
-generates, not with the dropout eager execution runs (torch 2.13.0 lowers dropout to
-``rand_like(x) > p``, ``torch/_decomp/decompositions.py:1268-1290``, and replaces that ``rand``
-with its own, ``torch/_inductor/fx_passes/replace_random.py:176-238``), so with LoRA dropout above
-zero, ``compile_layers`` on and off draw different masks from the same seed and compute different
-losses on the same batch.
+**Dropout inside a region.** The regions are compiled with Inductor's ``fallback_random``
+(``torch/_inductor/config.py:887-888``), so a LoRA dropout mask is drawn by the random operation
+eager execution runs (``lowering.py:2746-2748``; ``fx_passes/replace_random.py:60-61``), from the
+generator in program order, and not by random numbers Inductor generates per graph
+(``replace_random.py:176-238``). That is what keeps the engine's checkpoint exact: its forward and
+its replay are two compiled graphs, which with Inductor's own random numbers drew different masks
+(measured: gradients 19 % apart at the median from the masks the loss used), while restoring the
+generator's state gives both the forward's masks. So ``compile_layers`` on and off draw the same
+masks from the same seed. Without dropout a graph has no random operation and the switch changes
+nothing.
 
 **When a call is not compiled.** A layer call runs uncompiled, and is counted by reason, when the
 layer is not training (evaluation), when it is given a KV cache (generation), or when its batch is
-one row. TRL's padding-free collator flattens every batch into one row whose position ids restart
-at each example (TRL 1.14.2 ``trl/trainer/sft_trainer.py:486-517``). The examples' lengths are
-per-batch values the layer cannot see without reading the position ids on the host, so one row is
-the mark of packed rows that costs nothing to read, and a one-row batch that is not packed only
-goes without the region. Where every training batch is one row, no region is installed (above);
-where regions are installed, this test keeps out any other one-row batch (a last batch of one
-example). Under a launch that shards the model the fast path installs nothing (the package's
-``install``).
+one row that carries no packed lengths. TRL's padding-free collator flattens every batch into one
+row whose position ids restart at each example (TRL 1.14.2 ``trl/trainer/sft_trainer.py:486-517``);
+on the variable-length attention route the decoder stack's hook hands every layer the examples'
+cumulative lengths and the longest length (``attention.PACKED_ROWS_KWARG``), and such a call is
+compiled: every size of the call that is the row's length is marked as one that changes from batch
+to batch before the region is entered, and the lengths come marked the same way, so one graph
+serves every batch's layout. It is the method of Unsloth's compiled decoder blocks for packed rows
+(``unsloth/models/_block_compile.py:928-967``, ``:2174-2215``;
+``unsloth/utils/attention_dispatch.py:1583-1643``, Unsloth 2026.11.9). A one-row batch without the
+lengths only goes without the region (a last batch of one example, or packed rows on
+transformers' block-diagonal mask). Under a launch that shards the model the fast path installs
+nothing (the package's ``install``).
 
 **What the counts say.** Every layer call adds one to exactly one count before it runs anything:
 an uncompiled reason, ``calls_after_stop``, or ``compiled_calls``. A compiled call is counted as it
-enters the region, not when it returns, because a checkpointed layer's recomputation leaves the
+enters the region, not when it returns, because under torch's non-reentrant checkpoint (where the
+engine's hands a call back to it, ``fastpath.checkpoint``) a layer's recomputation leaves the
 region by an exception after the compiled graph has run it: the recomputation stops once it has
 saved again every tensor the forward saved, by raising ``_StopRecomputationError`` from its
 saved-tensor hook (torch 2.13.0 ``torch/utils/checkpoint.py:1128-1131``), which checkpoint
 catches around the whole recomputation (``:1178-1185``). A call that fails to compile ran nothing
 and is moved to ``calls_after_stop``, where it then runs. So the decoder layers' calls since the
-install equal ``compiled_calls`` plus the uncompiled calls plus ``calls_after_stop``.
+install equal ``compiled_calls`` plus the uncompiled calls plus ``calls_after_stop``. Beside them,
+``replays`` counts the compiled calls that were the engine's checkpoint running a layer again in
+the backward, and ``down_skipped`` those of them that left out the MLP's down product (below);
+each is counted once its call has run.
 
-**How recompilation is bounded.** ``dynamic=None`` compiles the first call with static shapes
-and, at the first change of a length, recompiles with that dimension symbolic; later lengths reuse
-that graph (torch 2.13.0 ``torch/__init__.py:2649-2655``, ``torch/_dynamo/config.py:181-187``).
+**How recompilation is bounded.** Before every training call of more than one position, as
+Unsloth's compiled blocks do before theirs (Unsloth 2026.11.9 ``unsloth/models/_block_compile.py:2209-2216``):
+every size of the call that is the row's length is marked as one that changes from call to call,
+and so is the batch dimension where the batch holds two rows or more (``_mark_seq_dynamic``,
+``_mark_batch_dynamic``, ``:928-953``), so the first graph is already the symbolic one and a new
+length or an uneven last batch reuses it; and an attention mask that is absent where the layer has
+been given one before is put back as the mask that changes nothing, all ones or the causal
+triangle in the layout the layer saw (``_normalise_mask``, ``_mask_layout``, ``_materialise_mask``,
+``:1549-1646``), so a batch without padding reuses the graph a padded one compiled rather than
+compiling one without a mask. ``dynamic=None`` would otherwise compile the first call with static
+shapes and recompile at the first change of a length (torch 2.13.0 ``torch/__init__.py:2649-2655``,
+``torch/_dynamo/config.py:181-187``).
 ``recompile_limit`` caps the region's graphs at :data:`RECOMPILE_LIMIT`
 (``torch/__init__.py:2714-2717``); with one-graph capture a call that would exceed it raises
 before it runs (``torch/_dynamo/convert_frame.py:1986-2033``).
@@ -100,9 +124,22 @@ first backward (``force_non_lazy_backward_lowering``, read when the graph is com
 ``torch/_functorch/aot_autograd.py:1194``; torch already does so for a graph that saves symbolic
 sizes, ``torch/_functorch/_aot_autograd/graph_compile.py:2354-2370``).
 
+**The checkpoint around a region.** Where transformers checkpoints the layers given a region, the
+engine's checkpoint runs them (``fastpath.checkpoint``, Unsloth's offloaded reentrant checkpoint,
+which Unsloth runs around its compiled blocks): the forward runs the region with gradients off, a
+graph that keeps nothing, and the backward runs the region again with gradients on, a graph whose
+output nothing reads. So, as Unsloth's compiled replay does (Unsloth 2026.11.9
+``unsloth/models/_block_compile.py:2045-2066``, ``:2218-2229``), a replay of a layer of a family
+whose layer reads the MLP's output only in ``residual + mlp(x)`` (:data:`MLP_OUTPUT_UNREAD`),
+whose MLP the fused LoRA function computes with SiLU, is compiled with the MLP's down product and
+the activation product feeding it left out (``lora.skip_down``), under a guard on that switch;
+the MLP's backward recomputes the product from what it saved. A forward hook on the layer or its
+MLP, which could read an output, keeps the down product in (:func:`_skips_down`), and so does
+every other family's layer, whose replay runs the whole layer.
+
 Keeping the graphs already compiled keeps a checkpointed layer exact. Non-reentrant checkpointing
-recomputes the layer in the backward and checks that the recomputation saves the tensors its
-forward saved (``torch/utils/checkpoint.py``, ``_checkpoint_hook`` and ``_recomputation_hook``),
+(the engine's checkpoint hands it a call that asks for it) recomputes the layer in the backward and
+checks that the recomputation saves the tensors its forward saved (``torch/utils/checkpoint.py``, ``_checkpoint_hook`` and ``_recomputation_hook``),
 so a layer whose forward ran a compiled graph must be recomputed by that graph even after a later
 call failed to compile (a preference method's reference pass runs between the policy's forward and
 its backward, ``dpo_trainer.py:1366-1407``). The recomputation meets the forward's guards:
@@ -128,105 +165,245 @@ import importlib
 import os
 from typing import Any
 
+from actuator.adapters.trl.fastpath import checkpoint, lora
 from actuator.adapters.trl.fastpath.families import ASIDE, FAMILIES, family
 from actuator.errors import ActuatorDefect
 
-__all__ = ["install"]
+__all__ = ["_BLOCKLIST", "_find_layer_lists", "install"]
 
 DECODER_LAYERS = frozenset(key for key, row in FAMILIES.items() if row.layer is not None)
-"""The families (``families.family``) whose decoder-layer class, ``families.FAMILIES``' ``layer``
-column, is given a region. Each of these forwards reads ``self.layer_idx`` only when given a KV
-cache (transformers 5.15.1 ``modeling_qwen2.py:213-214``, ``modeling_llama.py:262``,
-``modeling_mistral.py:158``, ``modeling_qwen3.py:260``), so in training the layers of one model
-read the same attributes and share one graph. A family whose layers differ in what their forward
-reads (a layer kind, an attention window, key-value sharing) has no decoder layer in the table,
-and its clause (``families.ASIDE``) is the part's reason."""
+"""Known families with uniform decoder layers (retained for compatibility; :func:`install` now
+discovers decoder layers generically via :func:`_find_layer_lists`)."""
+
+_TOWER_SEGMENTS = (
+    "vision",
+    "visual",
+    "image",
+    "audio",
+    "speech",
+    "video",
+    "encoder",
+    "tower",
+    "projector",
+    "vqmodel",
+    "vq_model",
+)
+"""Module path segments belonging to non-text towers skipped by :func:`_find_layer_lists`."""
+
+_TEXT_EMBEDDINGS = (
+    "embed_tokens",
+    "wte",
+    "embed_in",
+    "word_embeddings",
+    "tok_embeddings",
+    "embeddings",
+)
+"""Embedding attribute names held on the text decoder parent beside its layer ``ModuleList``."""
+
+_LAYER_SUFFIXES = ("DecoderLayer", "Block", "Layer")
+"""Class-name suffixes recognized for remote-code decoder layers without
+``GradientCheckpointingLayer``."""
+
+_BLOCKLIST: dict[str, str] = {
+    "Gemma4TextDecoderLayer": (
+        "Gemma4TextDecoderLayer is skipped until upstream PyTorch/transformers resolves its "
+        "compiled gradient discrepancy and cross-layer KV sharing"
+    ),
+    "DeepseekV41DecoderLayer": (
+        "DeepseekV41DecoderLayer is skipped due to an upstream Inductor top-k gather backward bug"
+    ),
+}
+"""Small explicit blocklist of decoder-layer classes with known upstream compile bugs."""
+
+_HETEROGENEOUS_BLOCKLIST: dict[str, str] = {
+    "GptOssDecoderLayer": (
+        "GptOssDecoderLayer has heterogeneous sliding-window attention layers that build per-layer "
+        "flex masks inside the block"
+    ),
+}
+"""Decoder-layer classes skipped when their instances vary in sliding window or attention type."""
+
+MLP_OUTPUT_UNREAD = frozenset({"llama", "mistral", "qwen2", "qwen3"})
+"""Families whose decoder layer reads the MLP output only in ``residual + mlp(x)``, allowing
+checkpoint replay to omit the MLP down projection."""
 
 RECOMPILE_LIMIT = 16
-"""The most graphs a region compiles. The variants a training run meets: two gradient modes (a
-training forward and its checkpointed recomputation run with gradients; a preference method's
-reference pass runs without them, with the adapter disabled), an attention mask present or absent,
-and for each the static first compile and the dynamic one after the first change of length: eight
-graphs. Twice that leaves room for a batch dimension that changes too. A region that needs more is
-recompiling on a value that changes from call to call, and from then on runs what it has
-compiled."""
+"""Maximum compiled graphs per distinct layer kind (:func:`_kind`)."""
 
 ONE_ROW_PER_EXAMPLE = frozenset({"sft", "distill", "grpo"})
-"""The methods (``transform.kind``) whose training forward holds one row per example, so that a
-per-device batch of 1 makes every training batch one row. SFT stacks the collator's examples
-(TRL 1.14.2 ``trl/trainer/sft_trainer.py:493-526``), as off-policy distillation does through the
-same trainer (``adapters/trl/distill.ActuatorDistillTrainer.compute_loss``). GRPO and on-policy
-distillation forward a micro-batch of ``per_device_train_batch_size`` completions
-(``grpo_config.py:1086-1099``, ``grpo_trainer.py:1639``; ``distillation_trainer.py:1801``), each
-prompt joined to its completion along the sequence, not the batch (``grpo_trainer.py:3095``,
-``distillation_trainer.py:1842``). DPO, ORPO and reward models are never one row: a pair's chosen
-and rejected answers run as one batch (``dpo_trainer.py:1384``, the ORPO trainer's
-``concatenated_inputs``, ``reward_trainer.py:209``). KTO takes no per-device batch below 2 (the
-recipe's own check)."""
+
+
+def _gc_layer_class() -> type | None:
+    try:
+        from transformers.modeling_layers import GradientCheckpointingLayer
+    except Exception:  # noqa: BLE001 - optional transformers base class
+        return None
+    return GradientCheckpointingLayer
+
+
+def _in_tower(name: str) -> bool:
+    return any(segment in part for part in name.lower().split(".") for segment in _TOWER_SEGMENTS)
+
+
+def _is_ssm_layer(layer: Any) -> bool:
+    """Whether ``layer`` holds a Mamba/SSM mixer whose custom CUDA scan degrades under tracing."""
+    for module in layer.modules():
+        name = type(module).__name__
+        if ("Mamba" in name and name.endswith("Mixer")) or hasattr(module, "ssm_state_size"):
+            return True
+    return False
+
+
+def _find_layer_lists(model: Any) -> list[Any]:
+    """Discover text decoder ``nn.ModuleList`` stacks generically by module traits.
+
+    Follows Unsloth's ``_find_layer_lists`` pattern: walks ``model.named_modules()`` for non-empty
+    ``nn.ModuleList``s, skips non-text towers (vision/audio/encoder), and accepts lists whose
+    elements are all ``*DecoderLayer`` classes or sit beside a text embedding and subclass
+    ``GradientCheckpointingLayer`` (or share one ``*DecoderLayer``/``*Block``/``*Layer`` class).
+    """
+    import torch
+
+    gc_layer = _gc_layer_class()
+    found: list[Any] = []
+    prefixes: list[str] = []
+    modules = dict(model.named_modules())
+    for name, module in modules.items():
+        if not isinstance(module, torch.nn.ModuleList) or len(module) == 0:
+            continue
+        if any(name.startswith(prefix) for prefix in prefixes):
+            continue
+        if _in_tower(name):
+            continue
+        classes = {type(m) for m in module}
+        by_name = len(classes) == 1 and type(module[0]).__name__.endswith("DecoderLayer")
+        if not by_name:
+            parent_name = name.rsplit(".", 1)[0] if "." in name else ""
+            parent = modules.get(parent_name)
+            if not any(getattr(parent, key, None) is not None for key in _TEXT_EMBEDDINGS):
+                continue
+            if gc_layer is not None and all(issubclass(c, gc_layer) for c in classes):
+                pass
+            elif len(classes) == 1 and type(module[0]).__name__.endswith(_LAYER_SUFFIXES):
+                pass
+            else:
+                continue
+        found.append(module)
+        prefixes.append(name + "." if name else "")
+    return found
+
+
+def _has_heterogeneous_window(layers: list[Any]) -> bool:
+    """Whether ``layers`` differ in attention type or sliding window across the stack."""
+    layouts = set()
+    for layer in layers:
+        attn = getattr(layer, "self_attn", None) or getattr(layer, "attention", None)
+        layouts.add(
+            (
+                getattr(layer, "attention_type", None),
+                getattr(attn, "is_sliding", None),
+                getattr(attn, "sliding_window", None),
+            )
+        )
+    return len(layouts) > 1
+
+
+def _has_deltanet(layers: list[Any]) -> bool:
+    """Whether any layer in ``layers`` is a Gated DeltaNet linear-attention layer."""
+    if not any(getattr(layer, "linear_attn", None) is not None for layer in layers):
+        return False
+    mod = importlib.import_module(type(layers[0]).__module__)
+    return hasattr(mod, "torch_chunk_gated_delta_rule") and hasattr(mod, "causal_conv1d_fn")
+
+
+def _supports_skip_down(key: str | None, group: list[Any]) -> bool:
+    """Whether checkpoint replays of ``group`` may safely omit the MLP down projection."""
+    if any(
+        hasattr(layer, "post_feedforward_layernorm") or hasattr(layer, "pre_feedforward_layernorm")
+        for layer in group
+    ):
+        return False
+    if key in MLP_OUTPUT_UNREAD:
+        return True
+    try:
+        from transformers.models.llama.modeling_llama import LlamaDecoderLayer
+
+        ref = LlamaDecoderLayer.forward.__code__
+        code = getattr(type(group[0]).forward, "__code__", None)
+        if code is not None and code.co_code == ref.co_code and code.co_names == ref.co_names:
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
 
 
 def install(
-    model: Any, *, packed_rows: bool, batch_size: int, method: str, liger_rotary: bool
+    model: Any,
+    *,
+    packed_rows: bool,
+    packed_lengths: bool,
+    packing: bool,
+    batch_size: int,
+    method: str,
+    liger_rotary: bool,
 ) -> dict[str, Any]:
-    """Give every decoder layer of ``model`` (the trainer's model once TRL has applied the adapter,
-    or the base model of a full-weight run) a compiled region for its training forward, and return
-    the report: ``active``, ``modules`` (the layers given a region), ``why_not``, ``layer`` (their
-    class), ``recompile_limit``, ``dropout_masks`` (what a region does to the LoRA dropout masks,
-    in one sentence for the receipt), and ``running``, the counts the layers update as they run:
-    ``compiled_calls`` (every call that entered the region while it still compiled, a checkpointed
-    recomputation included; once it has stopped, a call that a graph already compiled serves is
-    counted under ``calls_after_stop``), ``graphs_compiled``, ``uncompiled_calls`` by reason
-    (``not_training``, ``kv_cache``, ``one_row_batch``), ``stopped_compiling`` (why the region
-    stopped compiling, or ``None``) and ``calls_after_stop``. ``running`` is one mapping for the
-    whole run, so a shallow copy of the report taken before training still reads the counts after
-    it. Nothing is compiled here: the first training call of a layer compiles the region, after
-    every other change to the model.
+    """Give every eligible decoder layer of ``model`` a compiled region for its training forward.
 
-    The rest is what the trainer says of this run: ``packed_rows``, its collator joins every batch
-    into one row; ``batch_size``, its arguments' ``per_device_train_batch_size``; ``method``, the
-    recipe's ``transform.kind`` it was built for; ``liger_rotary``, Liger's rotary embedding will
-    be in every decoder layer. Every batch being one row (packed, or a per-device batch of 1 on a
-    method of :data:`ONE_ROW_PER_EXAMPLE`) or Liger's rotary embedding leaves no training call a
-    region could compile (the module docstring's "When no region is installed"), so the part is
-    not installed and its reason names which.
-
-    Not active, with the reason: a family outside :data:`DECODER_LAYERS` (the text decoder's
-    model type, ``families.family``; its clause where ``families.ASIDE`` holds one), a model
-    without its layer class, a model not on a CUDA device, a setting above, ``torch.compile``
-    switched off in the process (``TORCH_COMPILE_DISABLE``, ``TORCHDYNAMO_DISABLE``) or unable to
-    run here. Raises :class:`ActuatorDefect` when a layer already has a forward of its own: the
-    region replaces that forward, so this would be a second install or a change to the layers the
-    fast path never makes."""
+    Discovers decoder stacks generically via :func:`_find_layer_lists`, guarded by the small
+    explicit :data:`_BLOCKLIST` (and heterogeneous-window check for ``GptOssDecoderLayer``).
+    Allows ``batch_size == 1`` (marking sequence length dynamic before call 1) rather than
+    unconditionally de-optimizing single-row runs. Registers compiled layers with
+    ``fastpath.checkpoint`` only when the model does not use cross-layer KV sharing."""
     config = getattr(model, "config", None)
     key = None if config is None else family(config)
-    if key not in DECODER_LAYERS:
-        aside = ASIDE.get(key, {}).get("layer")
+    layer_lists = _find_layer_lists(model)
+    seen: set[int] = set()
+    discovered: list[Any] = []
+    for layer_list in layer_lists:
+        for layer in layer_list:
+            if id(layer) not in seen:
+                seen.add(id(layer))
+                discovered.append(layer)
+    if not discovered:
+        aside = ASIDE.get(key, {}).get("layer") if key else None
         return _inactive(
-            aside
-            or f"compiled regions cover the decoder layers of the families "
-            f"{', '.join(sorted(DECODER_LAYERS))}, and this model's family is {key!r}"
+            aside or f"no decoder layer stack was found in this {key!r} model to compile"
         )
-    row = FAMILIES[key]
-    name = row.layer
-    layer_class = getattr(importlib.import_module(row.module), name)
-    layers = [layer for layer in model.modules() if type(layer) is layer_class]
+    # Partition discovered layers by class, applying the small explicit blocklist and SSM filter.
+    by_class: dict[type, list[Any]] = {}
+    blocked_reasons: list[str] = []
+    for layer in discovered:
+        cls = type(layer)
+        cls_name = cls.__name__
+        if cls_name in _BLOCKLIST:
+            blocked_reasons.append(_BLOCKLIST[cls_name])
+            continue
+        if _is_ssm_layer(layer):
+            blocked_reasons.append(f"{cls_name} uses a Mamba/SSM mixer skipped from block compile")
+            continue
+        by_class.setdefault(cls, []).append(layer)
+    # Check heterogeneous sliding-window blocklist per class group.
+    for cls in list(by_class):
+        cls_name = cls.__name__
+        if cls_name in _HETEROGENEOUS_BLOCKLIST and _has_heterogeneous_window(by_class[cls]):
+            blocked_reasons.append(_HETEROGENEOUS_BLOCKLIST[cls_name])
+            del by_class[cls]
+    layers = [layer for group in by_class.values() for layer in group]
     if not layers:
-        return _inactive(f"the model has no {name} to compile")
-    if next(layers[0].parameters()).device.type != "cuda":
+        reason = blocked_reasons[0] if blocked_reasons else ASIDE.get(key, {}).get("layer")
+        return _inactive(reason or f"no eligible decoder layers found for {key!r}")
+    first_param = next(layers[0].parameters(), None)
+    if first_param is None or first_param.device.type != "cuda":
         return _inactive(
             "the model is not on a CUDA device, and the compiled regions run on an NVIDIA GPU"
         )
     settings = []
-    one_row = ""
-    if packed_rows:
-        one_row = "every batch is one row of examples joined end to end (padding-free batching)"
-    elif batch_size == 1 and method in ONE_ROW_PER_EXAMPLE:
-        one_row = (
-            "the per-device batch is 1 (training.per_device_train_batch_size), so every batch is "
-            "one row"
+    if packed_rows and not packed_lengths:
+        settings.append(
+            "every batch is one row of examples joined end to end (padding-free batching), and "
+            "this run's packed rows take transformers' block-diagonal mask rather than the "
+            "variable-length attention route"
         )
-    if one_row:
-        settings.append(f"{one_row}, and a compiled region takes only batches of two or more rows")
     if liger_rotary:
         settings.append(
             "Liger's kernels are on (training.use_liger_kernel), and the rotary embedding they "
@@ -238,21 +415,27 @@ def install(
 
     import torch
     import torch._functorch.config
+    import torch._inductor.config
     from torch._dynamo.backends.registry import lookup_backend
     from torch._dynamo.exc import FailOnRecompileLimitHit, TorchDynamoException
     from torch.fx.experimental.symbolic_shapes import GuardOnDataDependentSymNode
 
-    # torch's own switches (torch/_dynamo/config.py:284, torch/_dynamo/eval_frame.py:1752): with
-    # either, every call would run uncompiled while the counts said compiled.
     if torch._dynamo.config.disable or os.environ.get("TORCHDYNAMO_DISABLE", "") == "1":
         return _inactive(
             "torch.compile is switched off in this process (TORCH_COMPILE_DISABLE or "
             "TORCHDYNAMO_DISABLE)"
         )
+    for cls, group in by_class.items():
+        if _has_deltanet(group):
+            from actuator.adapters.trl.fastpath import deltanet
+
+            problem = deltanet.install(cls.__module__, group)
+            if problem is not None:
+                return _inactive(problem)
     replaced = [index for index, layer in enumerate(layers) if "forward" in vars(layer)]
     if replaced:
         raise ActuatorDefect(
-            f"{len(replaced)} of the model's {len(layers)} {name} layers already have a forward "
+            f"{len(replaced)} of the model's {len(layers)} decoder layers already have a forward "
             f"of their own (the first is layer {replaced[0]}); the compiled region replaces a "
             f"layer's forward, and nothing in the fast path sets one before it"
         )
@@ -263,47 +446,60 @@ def install(
         "uncompiled_calls": {"not_training": 0, "kv_cache": 0, "one_row_batch": 0},
         "stopped_compiling": None,
         "calls_after_stop": 0,
+        "replays": 0,
+        "down_skipped": 0,
     }
     inductor = lookup_backend("inductor")
 
     def compile_graph(graph: Any, example_inputs: Any) -> Any:
-        """torch's inductor backend, with the backward compiled together with the forward (see the
-        module docstring), counting each graph it compiles."""
-        with torch._functorch.config.patch(force_non_lazy_backward_lowering=True):
+        with (
+            torch._functorch.config.patch(force_non_lazy_backward_lowering=True),
+            torch._inductor.config.patch(fallback_random=True),
+        ):
             compiled_graph = inductor(graph, example_inputs)
         running["graphs_compiled"] += 1
         return compiled_graph
 
-    try:
-        compiled = torch.compile(
-            layer_class.forward,
-            backend=compile_graph,
-            fullgraph=True,
-            recompile_limit=RECOMPILE_LIMIT,
+    total_limit = 0
+    for cls, group in by_class.items():
+        limit = RECOMPILE_LIMIT * len({_kind(layer) for layer in group})
+        total_limit = max(total_limit, limit)
+        try:
+            compiled = torch.compile(
+                cls.forward,
+                backend=compile_graph,
+                fullgraph=True,
+                recompile_limit=limit,
+            )
+        except RuntimeError as exc:
+            return _inactive(f"torch.compile cannot run here: {_one_line(exc)}")
+        regions = _Regions(
+            eager=cls.forward,
+            compiled=compiled,
+            limit=limit,
+            running=running,
+            skip_down=_supports_skip_down(key, group),
+            compile_errors=(TorchDynamoException, AssertionError, GuardOnDataDependentSymNode),
+            limit_error=FailOnRecompileLimitHit,
+            set_stance=torch.compiler.set_stance,
+            mark_dynamic=torch._dynamo.maybe_mark_dynamic,
         )
-    except RuntimeError as exc:
-        return _inactive(f"torch.compile cannot run here: {_one_line(exc)}")
-    regions = _Regions(
-        eager=layer_class.forward,
-        compiled=compiled,
-        running=running,
-        compile_errors=(TorchDynamoException, AssertionError, GuardOnDataDependentSymNode),
-        limit_error=FailOnRecompileLimitHit,
-        set_stance=torch.compiler.set_stance,
-    )
-    for layer in layers:
-        layer.forward = regions.forward_for(layer)
+        for layer in group:
+            layer.forward = regions.forward_for(layer)
+    if not checkpoint.uses_kv_sharing(model) and not checkpoint.uses_kv_sharing(layers):
+        checkpoint.register(layers)
+        checkpoint.install()
+    layer_names = [cls.__name__ for cls in by_class]
     return {
         "active": True,
         "modules": len(layers),
         "why_not": None,
-        "layer": name,
-        "recompile_limit": RECOMPILE_LIMIT,
+        "layer": layer_names[0] if len(layer_names) == 1 else ", ".join(layer_names),
+        "recompile_limit": total_limit,
         "dropout_masks": (
-            "Inside a compiled region each LoRA dropout mask is drawn from random numbers the "
-            "compiler generates, not by the dropout an uncompiled layer runs, so with lora.dropout "
-            "above zero, compile_layers on and off draw different masks from the same seed and "
-            "compute different losses on the same batch."
+            "Inside a compiled region each LoRA dropout mask is drawn by the dropout an uncompiled "
+            "layer runs, from the same random state, so compile_layers on and off draw the same "
+            "masks from the same seed."
         ),
         "running": running,
     }
@@ -318,17 +514,23 @@ class _Regions:
         *,
         eager: Any,
         compiled: Any,
+        limit: int,
         running: dict[str, Any],
+        skip_down: bool,
         compile_errors: tuple[type[BaseException], ...],
         limit_error: type[BaseException],
         set_stance: Any,
+        mark_dynamic: Any,
     ) -> None:
         self.eager = eager
         self.compiled = compiled
+        self.limit = limit
         self.running = running
+        self.skip_down = skip_down
         self.compile_errors = compile_errors
         self.limit_error = limit_error
         self.set_stance = set_stance
+        self.mark_dynamic = mark_dynamic
 
     def forward_for(self, layer: Any) -> Any:
         """The ``forward`` set on ``layer``: :meth:`call` with the layer."""
@@ -354,21 +556,40 @@ class _Regions:
             uncompiled["kv_cache"] += 1
             return self.eager(layer, *args, **kwargs)
         hidden_states = args[0] if args else kwargs["hidden_states"]
-        if hidden_states.shape[0] == 1:
-            uncompiled["one_row_batch"] += 1
-            return self.eager(layer, *args, **kwargs)
+        if hidden_states.dim() == 3 and hidden_states.shape[1] > 1:
+            kwargs = _normalise_mask(layer, hidden_states, kwargs)
+            _mark_length(hidden_states.shape[1], (args, kwargs), self.mark_dynamic)
+            if hidden_states.shape[0] > 1:
+                _mark_batch(hidden_states.shape[0], (args, kwargs), self.mark_dynamic)
+        replay = checkpoint.replaying() is layer
         if running["stopped_compiling"] is not None:
             running["calls_after_stop"] += 1
             with self.set_stance("eager_on_recompile"):
-                return self.compiled(layer, *args, **kwargs)
+                return self._compiled(layer, args, kwargs, replay, skip=False)
         running["compiled_calls"] += 1
         try:
-            return self.compiled(layer, *args, **kwargs)
+            skip = replay and self.skip_down and _skips_down(layer)
+            return self._compiled(layer, args, kwargs, replay, skip=skip)
         except self.limit_error:
-            reason = f"the layers reached the limit of {RECOMPILE_LIMIT} compiled graphs"
+            reason = f"the layers reached the limit of {self.limit} compiled graphs"
             return self._stop(reason, layer, args, kwargs)
         except self.compile_errors as exc:
             return self._stop(f"compilation failed: {_one_line(exc)}", layer, args, kwargs)
+
+    def _compiled(
+        self, layer: Any, args: tuple[Any, ...], kwargs: dict[str, Any], replay: bool, skip: bool
+    ) -> Any:
+        """The compiled region on this call; with ``skip``, a replay that leaves out the MLP's down
+        product (``lora.skip_down``). A replay is counted once it has run, and so is a skip."""
+        previous = lora.skip_down(True) if skip else False
+        try:
+            output = self.compiled(layer, *args, **kwargs)
+        finally:
+            if skip:
+                lora.skip_down(previous)
+        self.running["replays"] += replay
+        self.running["down_skipped"] += skip
+        return output
 
     def _stop(
         self, reason: str, layer: Any, args: tuple[Any, ...], kwargs: dict[str, Any]
@@ -385,6 +606,184 @@ class _Regions:
             flush=True,
         )
         return self.call(layer, args, kwargs)
+
+
+def _kind(layer: Any) -> tuple:
+    """What tells one kind of decoder layer from another for its graphs: its token mixer's class,
+    attention type, window and head width (Unsloth's ``_layer_kind``,
+    ``_block_compile.py:1892-1906``)."""
+    mixer = (
+        getattr(layer, "self_attn", None)
+        or getattr(layer, "linear_attn", None)
+        or getattr(layer, "cross_attn", None)
+        or getattr(layer, "attention", None)
+        or getattr(layer, "mixer", None)
+    )
+    return (
+        type(mixer).__name__,
+        getattr(layer, "attention_type", None),
+        getattr(mixer, "is_sliding", None),
+        getattr(mixer, "sliding_window", None),
+        getattr(mixer, "head_dim", None),
+    )
+
+
+def _skips_down(layer: Any) -> bool:
+    """Whether a replay of ``layer``, a layer of a family of :data:`MLP_OUTPUT_UNREAD`, may leave out
+    its MLP's down product: its MLP runs the fused LoRA MLP with SiLU (the fused SwiGLU) and no
+    forward hook could read an output (Unsloth's ``block_skip_down_eligible``,
+    ``unsloth/kernels/fast_lora.py:551-568``)."""
+    import torch
+
+    mlp = getattr(layer, "mlp", None)
+    forward = getattr(vars(mlp).get("forward") if mlp is not None else None, "__func__", None)
+    return (
+        forward is lora._fused_mlp_forward
+        and vars(mlp).get(lora._ACTIVATION) == "silu"
+        and not layer._forward_hooks
+        and not mlp._forward_hooks
+        and not torch.nn.modules.module._global_forward_hooks
+    )
+
+
+def _mark_length(length: int, value: Any, mark_dynamic: Any) -> None:
+    """Mark every dimension of size ``length`` of every tensor in ``value`` (tensors, tuples,
+    lists and dicts of them) as one whose size changes from call to call, but the last dimension
+    of a three-dimensional floating-point tensor, a width even where it equals the row's length
+    (Unsloth's ``_mark_seq_dynamic``, ``unsloth/models/_block_compile.py:928-940``)."""
+    import torch
+
+    if isinstance(value, (tuple, list)):
+        for item in value:
+            _mark_length(length, item, mark_dynamic)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _mark_length(length, item, mark_dynamic)
+    elif isinstance(value, torch.Tensor):
+        last = value.dim() - 1 if value.dim() == 3 and value.is_floating_point() else None
+        for dim, size in enumerate(value.shape):
+            if size == length and dim != last:
+                mark_dynamic(value, dim)
+
+
+def _mark_batch(batch: int, value: Any, mark_dynamic: Any) -> None:
+    """Mark the first dimension of every tensor of two or more dimensions in ``value`` whose first
+    size is ``batch`` as one that changes from call to call (Unsloth's ``_mark_batch_dynamic``,
+    ``_block_compile.py:942-953``)."""
+    import torch
+
+    if isinstance(value, (tuple, list)):
+        for item in value:
+            _mark_batch(batch, item, mark_dynamic)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _mark_batch(batch, item, mark_dynamic)
+    elif isinstance(value, torch.Tensor) and value.dim() >= 2 and value.shape[0] == batch:
+        mark_dynamic(value, 0)
+
+
+_MASK = "attention_mask"
+_MASK_SPEC = "actuator_region_mask_spec"
+_MATERIALISED_ATTR = "actuator_region_materialised"
+_MATERIALISED: list[Any] = [None]
+_MATERIALISED_KEEP_BYTES = 1 << 28
+
+
+def _normalise_mask(layer: Any, hidden_states: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
+    """``kwargs`` with an absent attention mask put back where ``layer`` was given one before: the
+    mask that changes nothing, in the layout last seen (Unsloth's ``_normalise_mask``,
+    ``_block_compile.py:1625-1646``). A mask that is there records its layout on the layer."""
+    if _MASK not in kwargs or hidden_states.dim() != 3:
+        return kwargs
+    mask = kwargs[_MASK]
+    if mask is not None:
+        if not getattr(mask, _MATERIALISED_ATTR, False):
+            layout = _mask_layout(mask, hidden_states.shape[1])
+            if layout is not None:
+                layer.__dict__[_MASK_SPEC] = layout
+            else:
+                layer.__dict__.pop(_MASK_SPEC, None)
+        return kwargs
+    layout = layer.__dict__.get(_MASK_SPEC)
+    if layout is None or kwargs.get("is_causal") is not None:
+        return kwargs
+    attention = getattr(layer, "self_attn", None) or getattr(layer, "attention", None)
+    causal = getattr(attention, "is_causal", None)
+    causal = causal if isinstance(causal, bool) else None
+    if layout[0] == 4 and causal is None:
+        return kwargs
+    mask = _materialise_mask(
+        layout, causal, hidden_states.shape[0], hidden_states.shape[1], hidden_states.device
+    )
+    return kwargs if mask is None else {**kwargs, _MASK: mask}
+
+
+def _mask_layout(mask: Any, length: int) -> tuple | None:
+    """The layout of an integer or boolean mask over ``length`` positions that a mask of ones or
+    the causal triangle can stand in for: its rank, dtype, heads, broadcast dimensions and whether
+    it is a view of a smaller stored mask; ``None`` for any other (Unsloth's ``_mask_layout``,
+    ``_block_compile.py:1559-1596``)."""
+    import torch
+
+    if not isinstance(mask, torch.Tensor) or mask.requires_grad or mask.is_floating_point():
+        return None
+    if mask.is_inference() or getattr(mask, "is_nested", False) or mask.shape[-1] != length:
+        return None
+    if mask.dim() == 2:
+        heads = None
+    elif mask.dim() == 4 and mask.dtype == torch.bool and mask.shape[-2] == length:
+        heads = mask.shape[1]
+    else:
+        return None
+    shape, stride = mask.shape, mask.stride()
+    broadcast = tuple(i for i in range(mask.dim()) if stride[i] == 0 and shape[i] > 1)
+    expected, step = [0] * mask.dim(), 1
+    for i in reversed(range(mask.dim())):
+        if i in broadcast:
+            continue
+        expected[i] = step
+        step *= shape[i]
+    if any(shape[i] > 1 and stride[i] != expected[i] for i in range(mask.dim())):
+        return None
+    view = mask._base is not None
+    if view:
+        base = mask._base
+        stored = [1 if i in broadcast else shape[i] for i in range(mask.dim())]
+        if list(base.shape) != stored or not base.is_contiguous():
+            return None
+    elif broadcast:
+        return None
+    return (mask.dim(), mask.dtype, heads, broadcast, view)
+
+
+def _materialise_mask(
+    layout: tuple, causal: bool | None, batch: int, length: int, device: Any
+) -> Any:
+    """The mask that changes nothing in ``layout``: the causal triangle for a causal layer's
+    four-dimensional mask, ones otherwise; the last one made is kept for the next call of the same
+    shape (Unsloth's ``_materialise_mask``, ``_block_compile.py:1598-1623``)."""
+    import torch
+
+    dim, dtype, heads, broadcast, view = layout
+    key = (layout, causal, batch, length, device)
+    cached = _MATERIALISED[0]
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    full = (batch, length) if dim == 2 else (batch, heads, length, length)
+    stored = tuple(1 if i in broadcast else size for i, size in enumerate(full))
+    if dim == 4 and causal:
+        if 2 in broadcast or 3 in broadcast:
+            return None
+        mask = torch.empty(stored, dtype=torch.bool, device=device)
+        mask.copy_(torch.ones((length, length), dtype=torch.bool, device=device).tril_())
+    else:
+        mask = torch.ones(stored, dtype=dtype if dim == 2 else torch.bool, device=device)
+    if view:
+        mask = mask.expand(full)
+    setattr(mask, _MATERIALISED_ATTR, True)
+    if mask.untyped_storage().nbytes() <= _MATERIALISED_KEEP_BYTES:
+        _MATERIALISED[0] = (key, mask)
+    return mask
 
 
 def _inactive(why_not: str) -> dict[str, Any]:

@@ -1,0 +1,68 @@
+# Qwen3-8B DPO with ML-Native KL Preservation Anchor & Adaptive Beta
+# Prevents catastrophic forgetting on multi-epoch preference runs using live-batch
+# KL anchoring (via disable_adapter()) and a 50-item general-capability canary.
+#
+# Run:
+#   actuator run recipes/catalog/preference/dpo-kl-preserved.yaml
+
+run:
+  id: dpo-kl-preserved
+  seed: 42
+
+model: Qwen/Qwen3-8B
+quantization: nf4
+
+lora:
+  r: 16
+  alpha: 16
+  dropout: 0.0
+  targets: all-linear
+
+transform:
+  kind: dpo
+  dataset: HuggingFaceH4/ultrafeedback_binarized
+
+budget:
+  epochs: 2
+
+training:
+  engine: actuator
+  learning_rate: 5e-6
+  beta: 0.1
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.1
+  weight_decay: 0.01
+  max_length: 2048
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 4
+  optim: paged_adamw_8bit
+  gradient_checkpointing: true
+  use_liger_kernel: true
+  expandable_segments: true
+  save_steps: 100
+  save_total_limit: 2
+
+eval:
+  mode: fast
+  heldout_fraction: 0.1
+  generation_samples: 8
+  canary: true
+  strict_gate: false
+
+control:
+  safety:
+    nan_guard: true
+    zclip: true
+    rollback_on_spike: true
+  preserve_kl:
+    beta: 0.05
+    every_steps: 4
+  adaptive_kl:
+    target: 0.08
+    factor: 1.25
+    bounds: [0.02, 0.5]
+
+export:
+  format: adapter
+
+report: runs/dpo-kl-preserved/

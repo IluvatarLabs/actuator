@@ -1,0 +1,59 @@
+# Qwen3-4B QLoRA Supervised Fine-Tuning
+# Fits comfortably on an 8-16 GB GPU (including a free 15 GB Colab GPU).
+#
+# Run:
+#   actuator run recipes/catalog/sft/qwen3-4b-qlora.yaml
+# Swap in your own data:
+#   actuator train my-data.jsonl --model Qwen/Qwen3-4B --low-memory
+
+run:
+  id: qwen3-4b-qlora
+  seed: 42
+
+model: Qwen/Qwen3-4B
+quantization: nf4
+
+lora:
+  r: 16
+  alpha: 16
+  dropout: 0.0
+  targets: all-linear
+
+transform:
+  kind: sft
+  dataset: HuggingFaceH4/no_robots
+
+budget:
+  epochs: 1
+
+training:
+  engine: actuator
+  learning_rate: 2e-4
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.05
+  weight_decay: 0.01
+  max_length: 2048
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 4
+  optim: paged_adamw_8bit
+  gradient_checkpointing: true
+  padding_free: true
+  expandable_segments: true
+  save_steps: 100
+  save_total_limit: 2
+
+eval:
+  mode: fast
+  heldout_fraction: 0.1
+  generation_samples: 8
+  strict_gate: false
+
+control:
+  safety:
+    nan_guard: true
+    zclip: true
+
+export:
+  format: adapter
+
+report: runs/qwen3-4b-qlora/

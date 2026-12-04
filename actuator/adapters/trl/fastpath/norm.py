@@ -1,6 +1,6 @@
 """The engine's own RMSNorm (the ``fused_norm`` part): one Triton kernel launch forward and one
-backward for the final norm and each decoder layer's norms in training mode, in place of their
-module's forward.
+backward for the final norm and each decoder layer's norms, its attention's per-head query and key
+norms among them, in training mode, in place of their module's forward.
 
 **What it computes.** For a row ``x`` of width ``d``, a weight ``w`` and an epsilon ``eps`` (Zhang
 and Sennrich, "Root Mean Square Layer Normalization", arXiv:1910.07467), what transformers 5.15.1
@@ -74,7 +74,7 @@ one float32 row per program, at most one per multiprocessor.
 **Where the input's gradient is written over the arriving gradient.** In the first way, where the
 two have one dtype (a weight and an input of one dtype; otherwise it gets a buffer of its own).
 That is safe where nothing reads the arriving gradient after this backward, which holds for the
-three norms :func:`install` replaces in those four families:
+norms :func:`install` replaces in those four families:
 
 - a decoder layer's input norm is read only by the attention module's query, key and value
   projections (``modeling_llama.py:305-316``, ``:254-256``; ``modeling_mistral.py:221-232``,
@@ -85,14 +85,20 @@ three norms :func:`install` replaces in those four families:
   ``modeling_qwen3.py:319-321``, ``:82``);
 - the final norm's output is the decoder stack's last hidden state (``modeling_llama.py:413``,
   ``modeling_mistral.py:386``, ``modeling_qwen2.py:398-402``, ``modeling_qwen3.py:423``), which
-  the output head or a loss over the hidden states reads.
+  the output head or a loss over the hidden states reads;
+- a Qwen3 attention's per-head query and key norms, only by the transposition and the rotary
+  embedding (``modeling_qwen3.py:252-253``, ``:257``).
 
 Each of those readers returns an input gradient it computed for the call (a linear layer's matrix
 product; PEFT's LoRA layer, the sum of its base and adapter products; the fused LoRA functions, a
 new buffer for a projection and, for the MLP, the storage of its own saved input, which is this
-norm's output), and where one output has several readers autograd adds their gradients before this
-backward receives the sum. liger-kernel 0.8.4 makes the same arrangement for these three norms by
-default (``transformers/monkey_patch.py:71``, ``:1808-1816``; ``ops/rms_norm.py:550-553``). A loss
+norm's output; transformers' rotary embedding, the sum of its two products' gradients,
+``modeling_qwen3.py:148-171``; Liger's rotary kernel, the gradient it was handed with its result
+written over it, liger-kernel 0.8.4 ``ops/rope.py:216-239``, ``:303``; a transposition, a view of
+what it was handed), and where one output has several readers autograd adds their gradients before
+this backward receives the sum. liger-kernel 0.8.4 makes the same arrangement for these norms by
+default (``transformers/monkey_patch.py:71``, ``:1808-1816``, ``:1866-1873``;
+``ops/rms_norm.py:550-553``). A loss
 that reads the final hidden states must therefore return a gradient for them that nothing reads
 after it. In the second way the gradient is never written over: a Gemma 4 layer adds the output
 of its post-attention and post-feedforward norms to the residual stream
@@ -124,12 +130,16 @@ The replaced modules are those of the family's own norm class held under a name 
 replaces on a loaded model of each of the four families (``monkey_patch.py:314-322``,
 ``:778-786``, ``:1808-1816``, ``:1866-1873``), and of Qwen3.5 and gpt-oss (``:3297-3302``,
 ``:2007-2011``), and a Gemma 4 layer's ``pre_feedforward_layernorm`` and
-``post_feedforward_layernorm`` beside its two, as Liger's Gemma 4 patch does (``:1523-1534``). A
-norm of the class with no weight (Gemma 4's ``with_scale`` off, as its router's ``norm``) is left
-as it is. The per-head query and key norms (Qwen3's,
-``modeling_qwen3.py:237-238``; Qwen3.5's and Gemma 4's) keep transformers' forward. Triton launches
-on the current CUDA device (``runtime/jit.py:713-714``), so a module is replaced only where its
-weight is on that device, the one the engine holds the whole model on.
+``post_feedforward_layernorm`` beside its two, as Liger's Gemma 4 patch does (``:1523-1534``);
+and an attention's per-head ``q_norm`` and ``k_norm``, the query and key norms of Qwen3
+(``modeling_qwen3.py:237-238``), Qwen3.5 (``modeling_qwen3_5.py:653-654``) and Gemma 4
+(``modeling_gemma4.py:1196``, ``:1200``), each over one head's width, which Liger's patches of
+those families replace too (``:1872-1873``, ``:3312-3313``, ``:1537-1538``). The names reach
+Gemma 4's vision tower as well, whose layer norms they already reached (``:926-927``,
+``:985-988``); Liger's patch leaves that tower's norms alone. A norm of the class with no weight
+(Gemma 4's ``with_scale`` off, as its value norm and its router's ``norm``) is left as it is.
+Triton launches on the current CUDA device (``runtime/jit.py:713-714``), so a module is replaced
+only where its weight is on that device, the one the engine holds the whole model on.
 
 **On the host,** a forward call does the mode and compile tests, autograd's function call, one
 output allocation, the launch and what the backward needs; a backward call, the launch and, for a
@@ -143,6 +153,7 @@ fixed by :func:`install` per module.
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import types
 from typing import Any
 
@@ -152,41 +163,160 @@ from actuator.adapters.trl.fastpath.families import FAMILIES, family
 
 __all__ = ["MODEL_TYPES", "FusedRMSNorm", "install", "unavailable"]
 
-_ROUNDED_ONCE = {
-    "Qwen3_5RMSNorm": (1.0, "eps"),
-    "Gemma4RMSNorm": (0.0, "eps"),
-    "GptOssRMSNorm": (0.0, "variance_epsilon"),
-}
-"""The norm classes of the second way (the module documentation), each with its offset ``o`` and
-the attribute that holds its epsilon (``modeling_qwen3_5.py:723``, ``modeling_gemma4.py:200``,
-``modeling_gpt_oss.py:55``). Every other class of the table's ``norm`` column computes the first
-way and holds its epsilon as ``variance_epsilon``."""
-
 MODEL_TYPES: frozenset[str] = frozenset(
     key for key, row in FAMILIES.items() if row.norm is not None
 )
-"""The families (``families.family``) whose norm this part replaces: each family's norm class in
-transformers 5.15.1 has the forward the kernels compute (the module documentation)."""
+"""Known families (retained for compatibility; :func:`install` discovers RMSNorm layers
+generically by module traits across all architectures)."""
 
-_CLASSES = {
-    f"{row.module}.{row.norm}": _ROUNDED_ONCE.get(row.norm, (0.0, "variance_epsilon"))
-    for row in FAMILIES.values()
-    if row.norm is not None
-}
-"""Each covered norm class, by module and name, to its offset and its epsilon's attribute; a class
-of the first way has offset 0."""
+_PRE_NORM_SITES = frozenset({"norm", "input_layernorm", "post_attention_layernorm", "q_norm", "k_norm"})
+"""Pre-norm module attribute names where in-place gradient reuse is safe for known pre-norm families."""
 
-_SITES = ("norm", "input_layernorm", "post_attention_layernorm")
-"""The attribute names a replaced norm is held under in every family: the decoder stack's final
-norm and each decoder layer's two."""
+_PRE_NORM_FAMILIES = frozenset({"llama", "mistral", "qwen2", "qwen3"})
+"""Known pre-norm architectures where overwriting ``grad`` in-place in RMSNorm backward is safe.
+Generically discovered architectures default to ``in_place=False`` to prevent residual-stream
+gradient corruption on post-norm models (for example OLMo 2/3)."""
 
-_MORE_SITES = {"Gemma4RMSNorm": ("pre_feedforward_layernorm", "post_feedforward_layernorm")}
-"""The names beside :data:`_SITES` a class's norms are replaced under: a Gemma 4 decoder layer's two
-around its MLP (``modeling_gemma4.py:987-988``, ``:1369-1370``), the one family of the table that
-holds norms there."""
+_CODE_FIELDS = ("co_code", "co_names", "co_varnames", "co_consts", "co_argcount", "co_flags")
+_TEMPLATE_SIGNATURES: list[tuple[tuple[Any, ...], float, bool]] | None = None
+_PROBED_CLASSES: dict[tuple[type, torch.dtype], tuple[float, bool] | None] = {}
 
 _KERNELS: tuple[Any, Any] | None = None
 """The forward and backward kernels, built on the first :func:`install` that replaces a norm."""
+
+
+def _code_key(code: Any) -> tuple[Any, ...]:
+    return tuple(getattr(code, field) for field in _CODE_FIELDS)
+
+
+def _templates() -> list[tuple[tuple[Any, ...], float, bool]]:
+    """Canonical transformers RMSNorm forward bytecodes -> ``(offset, rounded_first)``."""
+    global _TEMPLATE_SIGNATURES
+    if _TEMPLATE_SIGNATURES is not None:
+        return _TEMPLATE_SIGNATURES
+    sigs: list[tuple[tuple[Any, ...], float, bool]] = []
+    sources = (
+        ("transformers.models.llama.modeling_llama", "LlamaRMSNorm", 0.0, True),
+        ("transformers.models.gpt_oss.modeling_gpt_oss", "GptOssRMSNorm", 0.0, False),
+        ("transformers.models.qwen3_5.modeling_qwen3_5", "Qwen3_5RMSNorm", 1.0, False),
+        ("transformers.models.gemma4.modeling_gemma4", "Gemma4RMSNorm", 0.0, False),
+    )
+    for mod_name, cls_name, offset, first in sources:
+        try:
+            mod = __import__(mod_name, fromlist=[cls_name])
+            cls = getattr(mod, cls_name)
+            sigs.append((_code_key(cls.forward.__code__), offset, first))
+        except Exception:  # noqa: BLE001
+            continue
+    _TEMPLATE_SIGNATURES = sigs
+    return sigs
+
+
+def _eps_attr(module: Any) -> str | None:
+    """Return the epsilon attribute name (``variance_epsilon`` or ``eps``) if numeric."""
+    for attr in ("variance_epsilon", "eps"):
+        val = getattr(module, attr, None)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+            return attr
+    return None
+
+
+def _single_tensor_forward(cls: type) -> bool:
+    """Whether ``cls.forward`` accepts exactly one required positional input (rejects gated norms)."""
+    try:
+        sig = inspect.signature(cls.forward)
+    except (TypeError, ValueError):
+        return False
+    params = [
+        p
+        for name, p in sig.parameters.items()
+        if name != "self"
+        and p.kind
+        in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    required = [p for p in params if p.default is inspect.Parameter.empty]
+    return len(required) == 1 and len(params) == 1
+
+
+def _probe_norm_arithmetic(module: Any, eps_name: str) -> tuple[float, bool] | None:
+    """Numerically verify whether an unfamiliar ``*RMSNorm`` class computes standard RMSNorm
+    and identify its exact ``(offset, rounded_first)`` arithmetic.
+
+    When ``weight.dtype == torch.float32``, probes with ``bfloat16`` input ``x`` so
+    ``(0.0, True)`` (promotes output to fp32 via ``weight * n.to(x.dtype)``) is cleanly
+    distinguished from ``(0.0, False)`` (preserves ``x.dtype`` via ``(n * w).to(x.dtype)``).
+    """
+    weight = module.weight
+    cache_key = (type(module), weight.dtype)
+    if cache_key in _PROBED_CLASSES:
+        return _PROBED_CLASSES[cache_key]
+    eps = float(getattr(module, eps_name))
+    width = weight.shape[0]
+    probe_dtype = (
+        torch.bfloat16
+        if weight.dtype == torch.float32
+        else (weight.dtype if weight.dtype in (torch.bfloat16, torch.float16) else torch.bfloat16)
+    )
+    gen = torch.Generator(device=weight.device).manual_seed(0)
+    x = torch.randn((2, width), device=weight.device, dtype=probe_dtype, generator=gen)
+    try:
+        with torch.no_grad():
+            got = type(module).forward(module, x)
+    except Exception:  # noqa: BLE001
+        _PROBED_CLASSES[cache_key] = None
+        return None
+    if not isinstance(got, torch.Tensor) or got.shape != x.shape:
+        _PROBED_CLASSES[cache_key] = None
+        return None
+    xf = x.float()
+    r = torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + eps)
+    n = xf * r
+    w = weight.detach().float()
+    candidates = (
+        (0.0, True, weight.detach() * n.to(x.dtype)),
+        (0.0, False, (n * w).to(x.dtype)),
+        (1.0, False, (n * (1.0 + w)).to(x.dtype)),
+    )
+    tol = 1e-4 if probe_dtype == torch.float32 else 2e-2
+    matched: tuple[float, bool] | None = None
+    best_err = float("inf")
+    for offset, first, ref in candidates:
+        if got.dtype != ref.dtype:
+            continue
+        err = (got.float() - ref.float()).abs().max().item()
+        if err <= tol and err < best_err:
+            best_err = err
+            matched = (offset, first)
+    _PROBED_CLASSES[cache_key] = matched
+    return matched
+
+
+def _classify_norm(module: Any) -> tuple[float, bool, str] | None:
+    """Classify ``module`` by structural traits -> ``(offset, rounded_first, eps_attr)`` or ``None``."""
+    weight = getattr(module, "weight", None)
+    if not isinstance(weight, torch.Tensor) or weight.dim() != 1:
+        return None
+    if getattr(module, "with_scale", True) is False:
+        return None
+    if getattr(module, "bias", None) is not None:
+        return None
+    eps_name = _eps_attr(module)
+    if eps_name is None:
+        return None
+    cls = type(module)
+    if not _single_tensor_forward(cls):
+        return None
+    code = getattr(cls.forward, "__code__", None)
+    if code is not None:
+        key = _code_key(code)
+        for tmpl_key, offset, first in _templates():
+            if key == tmpl_key:
+                return offset, first, eps_name
+    if "rmsnorm" in cls.__name__.lower():
+        probed = _probe_norm_arithmetic(module, eps_name)
+        if probed is not None:
+            return probed[0], probed[1], eps_name
+    return None
 
 
 def unavailable() -> str | None:
@@ -200,15 +330,7 @@ def unavailable() -> str | None:
 
 
 def install(model: Any) -> dict[str, Any]:
-    """Replace the forward of every norm of ``model`` the part covers (the module documentation's
-    "Where it runs") and report it. ``model`` is the trainer's model: the PEFT model once TRL has
-    applied the adapter, or the transformers model of a full-weight run.
-
-    Before any forward is replaced, the kernels are built and run once forward and backward on
-    fixed values for each weight dtype and arithmetic among the norms (in that dtype, at the
-    model's width, with a weight that trains where theirs do), so a machine where they cannot build
-    or run leaves every norm as it is and reports why. Installing draws nothing from torch's random
-    number generators."""
+    """Replace the forward of every RMSNorm of ``model`` discovered by module traits."""
     found, skipped = _candidates(model)
     if not found:
         if skipped:
@@ -220,60 +342,66 @@ def install(model: Any) -> dict[str, Any]:
         else:
             config = getattr(model, "config", None)
             key = None if config is None else family(config)
-            why = (
-                f"the model holds no RMSNorm of the families {', '.join(sorted(MODEL_TYPES))}; "
-                f"its family is {key!r}"
-            )
+            why = f"the model holds no eligible RMSNorm layers (family {key!r})"
         return _report(0, why, skipped)
-    launches = _launches(found)
-    why = _prepare(found, launches)
+    config = getattr(model, "config", None)
+    model_family = None if config is None else family(config)
+    modules = [item[0] for item in found]
+    launches = _launches(found, model_family=model_family)
+    why = _prepare(modules, launches)
     if why is not None:
         return _report(0, why, skipped)
-    for module, launch in zip(found, launches):
+    for module, launch in zip(modules, launches):
         module._fused_norm_launch = launch
         module.forward = types.MethodType(_forward, module)
-    return _report(len(found), None, skipped)
+    return _report(len(modules), None, skipped)
 
 
 def _report(modules: int, why_not: str | None, skipped: dict[str, int]) -> dict[str, Any]:
     return {"active": modules > 0, "modules": modules, "why_not": why_not, "skipped": skipped}
 
 
-def _candidates(model: Any) -> tuple[list[Any], dict[str, int]]:
-    """The norms to replace, and the other modules of the covered classes counted by reason."""
+def _candidates(
+    model: Any,
+) -> tuple[list[tuple[Any, str, float, bool, str]], dict[str, int]]:
+    """Discover RMSNorm modules generically by traits (1D weight, float eps/variance_epsilon,
+    no bias, standard single-input RMSNorm forward) on the current CUDA device."""
     device = None
     if torch.cuda.is_available():
         device = torch.device("cuda", torch.cuda.current_device())
-    found: list[Any] = []
+    found: list[tuple[Any, str, float, bool, str]] = []
     skipped: dict[str, int] = {}
     for name, module in model.named_modules():
-        if f"{type(module).__module__}.{type(module).__qualname__}" not in _CLASSES:
+        spec = _classify_norm(module)
+        if spec is None:
+            if "rmsnorm" in type(module).__name__.lower():
+                if getattr(module, "weight", None) is None or getattr(module, "with_scale", True) is False:
+                    reason = "it has no weight to scale by"
+                    skipped[reason] = skipped.get(reason, 0) + 1
             continue
-        sites = _SITES + _MORE_SITES.get(type(module).__qualname__, ())
-        if name.rpartition(".")[2] not in sites:
-            reason = f"it is held under a name other than {', '.join(sites[:-1])} or {sites[-1]}"
-        elif getattr(module, "weight", None) is None:
-            reason = "it has no weight to scale by"
-        elif "forward" in vars(module):
+        if "forward" in vars(module):
             reason = "its forward is already replaced"
-        elif module.weight.device != device:
-            reason = "its weight is not on the CUDA device this process trains on"
-        else:
-            found.append(module)
+            skipped[reason] = skipped.get(reason, 0) + 1
             continue
-        skipped[reason] = skipped.get(reason, 0) + 1
+        if module.weight.device != device:
+            reason = "its weight is not on the CUDA device this process trains on"
+            skipped[reason] = skipped.get(reason, 0) + 1
+            continue
+        offset, first, eps_name = spec
+        found.append((module, name.rpartition(".")[2], offset, first, eps_name))
     return found, skipped
 
 
-def _launches(found: list[Any]) -> list[tuple[float, int, int, int, int, float, bool]]:
-    """Each norm's ``(eps, width, block, warps, programs, offset, rounded_first)``: its epsilon
-    and width; the power of two at least the width, which one program spans; a warp per 256 of
-    the block, at least one and at most eight; the device's multiprocessors, the most programs a
-    weight's gradient is summed over; and its class's arithmetic (:data:`_CLASSES`), the offset and
-    whether it rounds ``n`` first."""
+def _launches(
+    found: list[tuple[Any, str, float, bool, str]],
+    *,
+    model_family: str | None = None,
+) -> list[tuple[float, int, int, int, int, float, bool, bool]]:
+    """Each norm's ``(eps, width, block, warps, programs, offset, rounded_first, in_place)``."""
+    allow_in_place = model_family in _PRE_NORM_FAMILIES
     multiprocessors: dict[Any, int] = {}
     launches = []
-    for module in found:
+    for module, leaf, offset, first, eps_name in found:
         weight = module.weight
         if weight.device not in multiprocessors:
             properties = torch.cuda.get_device_properties(weight.device)
@@ -281,28 +409,27 @@ def _launches(found: list[Any]) -> list[tuple[float, int, int, int, int, float, 
         width = weight.shape[0]
         block = 1 << (width - 1).bit_length()
         warps = min(max(block // 256, 1), 8)
-        name = type(module).__qualname__
-        offset, eps = _CLASSES[f"{type(module).__module__}.{name}"]
+        in_place = allow_in_place and first and leaf in _PRE_NORM_SITES
         launches.append(
             (
-                getattr(module, eps),
+                float(getattr(module, eps_name)),
                 width,
                 block,
                 warps,
                 multiprocessors[weight.device],
                 offset,
-                name not in _ROUNDED_ONCE,
+                first,
+                in_place,
             )
         )
     return launches
 
 
 def _prepare(
-    found: list[Any], launches: list[tuple[float, int, int, int, int, float, bool]]
+    found: list[Any], launches: list[tuple[float, int, int, int, int, float, bool, bool]]
 ) -> str | None:
     """Build the kernels and run each once forward and backward per weight dtype, width,
-    arithmetic and trainability among ``found``, on fixed values; ``None``, or why they cannot run
-    here."""
+    arithmetic and trainability among ``found``."""
     global _KERNELS
     tried = set()
     try:
@@ -329,22 +456,17 @@ def _prepare(
 
 
 def _forward(self: Any, hidden_states: torch.Tensor) -> torch.Tensor:
-    """The forward :func:`install` binds to a replaced norm: :class:`FusedRMSNorm` where the
-    module is in training mode, in eager execution; the norm class's own forward in evaluation mode
-    and inside a compiled region (the module documentation's "Where it runs")."""
     if self.training and not torch.compiler.is_compiling():
         return FusedRMSNorm.apply(hidden_states, self.weight, self._fused_norm_launch)
     return type(self).forward(self, hidden_states)
 
 
 class FusedRMSNorm(torch.autograd.Function):
-    """The norm over the last dimension of ``x`` with ``weight``, its backward written out (the
-    module documentation). ``launch`` is the norm's ``(eps, width, block, warps, programs, offset,
-    rounded_first)`` (:func:`_launches`). Saves ``x`` and ``weight``."""
+    """The norm over the last dimension of ``x`` with ``weight``, its backward written out."""
 
     @staticmethod
     def forward(ctx, x, weight, launch):
-        eps, width, block, warps, _, offset, first = launch
+        eps, width, block, warps, _, offset, first, _in_place = launch
         x = x.contiguous()
         dtype = torch.promote_types(weight.dtype, x.dtype) if first else x.dtype
         y = torch.empty_like(x, dtype=dtype)
@@ -357,13 +479,10 @@ class FusedRMSNorm(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad):
-        # Read once: a checkpointed layer's saved tensors can be unpacked only once
-        # (torch 2.13.0 ``torch/utils/checkpoint.py:1191-1203``).
         x, weight = ctx.saved_tensors
-        eps, width, block, warps, programs, offset, first = ctx.launch
+        eps, width, block, warps, programs, offset, first, in_place = ctx.launch
         grad = grad.contiguous()
-        # Written over the arriving gradient in the first way only (the module documentation).
-        dx = grad if first and grad.dtype == x.dtype else torch.empty_like(x)
+        dx = grad if in_place and grad.dtype == x.dtype else torch.empty_like(x)
         rows = x.numel() // width
         if not ctx.needs_input_grad[1]:
             # ``x`` stands in for the weight-gradient buffer, which the kernel then never reads.

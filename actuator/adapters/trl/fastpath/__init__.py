@@ -9,14 +9,17 @@ unless the recipe switches it off (``engine_args: {fused_lora: false}``):
 - ``fast_attention`` (:mod:`.attention`): Actuator's attention function, registered with
   transformers' ``AttentionInterface`` and loaded as the model's ``attn_implementation`` for the
   families it is built for (:func:`attention_implementation`);
-- ``fused_nf4`` (:mod:`.nf4`): a 4-bit base weight decoded in one kernel launch into a reused buffer
-  outside a compiled region (inside one, bitsandbytes decodes it);
+- ``fused_nf4`` (:mod:`.nf4`, :mod:`.mxfp4`): a 4-bit base weight decoded in one kernel launch
+  (into a reused buffer outside a compiled region, into a new tensor inside one); and a
+  mixture-of-experts block whose expert stacks a checkpoint stored in MXFP4 keeps packed
+  (:func:`packs_experts`) computed by a grouped product that decodes them inside its main loop;
 - ``fused_norm`` (:mod:`.norm`): the engine's own RMSNorm in training mode, for the families it
   is built for (``norm.MODEL_TYPES``), in place of Liger's (:func:`install`) or transformers' own;
 - ``fused_loss`` (:mod:`.loss`): the engine's own loss for SFT, the output head and the
   cross-entropy computed chunk by chunk with the hidden states' gradient in the forward, and the
   same kernel's per-token log-probabilities for DPO;
-- ``compile_layers`` (:mod:`.compile`): one compiled region per decoder layer;
+- ``compile_layers`` (:mod:`.compile`): one compiled region per decoder layer, checkpointed by the
+  engine's own offloaded checkpoint (:mod:`.checkpoint`);
 - ``lean_step`` (:mod:`.step`): no metric work, host synchronisation or module walk inside a
   micro-batch, and Python's garbage collector kept off every object alive when the training loop
   takes its first step until ``train()`` ends, beside the trainer argument
@@ -43,7 +46,13 @@ from typing import Any
 
 from actuator.errors import ActuatorDefect
 
-__all__ = ["attention_implementation", "attention_model_problem", "install", "lean_step_arguments"]
+__all__ = [
+    "attention_implementation",
+    "attention_model_problem",
+    "install",
+    "lean_step_arguments",
+    "packs_experts",
+]
 
 _ORDER = (
     "fused_lora",
@@ -67,39 +76,69 @@ LM and needs nothing ``lean_step`` changed; it is installed last. Liger's kernel
 SFT at the end of this install, on the other methods when training starts (transformers 5.15.1
 ``trainer.py:1391-1392``). Which of them run beside the parts is decided at the end of
 :func:`install`; ``compile_layers`` is told at its install whether their rotary kernel will be
-there (:func:`_liger_rotary`), since no region compiles beside it, and on a DPO trainer, unless
-its layers are checkpointed and ``fused_lora`` replaced their MLPs, it is told the kernel will not
-be, since :func:`install` then takes it off wherever the regions install (:func:`_preference`)."""
+there (:func:`_liger_rotary`), since no region compiles beside it, and on an SFT or a DPO
+trainer it is told the kernel will not be, since :func:`install` then takes it off wherever the
+regions install (:func:`_preference`)."""
 
 REPORT_KEYS = ("active", "modules", "why_not")
 """The keys every part's report carries."""
 
+FSDP2_ACTIVE_PARTS = frozenset(
+    {"fused_lora", "fused_loss", "fused_norm", "fast_attention", "lean_step"}
+)
+"""Per-module fastpath parts that remain active under FSDP2 sharding.
+
+Whole-layer wrappers (``compile_layers`` and its reentrant offloaded checkpoint) and packed
+buffers (``fused_nf4``) stand aside under FSDP2 while per-module parts stay active."""
+
+
+def _needs_preservation_logits(recipe: Any) -> bool:
+    """Whether ML-native preservation KL control requires full-vocabulary logits from forward()."""
+    if not hasattr(recipe, "control_config"):
+        return False
+    ctrl = recipe.control_config()
+    if not ctrl.enabled or ctrl.preserve is None:
+        return False
+    return ctrl.preserve.kl_coef > 0.0 or ctrl.adaptive_kl is not None
+
 
 def _why_not(recipe: Any, part: str) -> str | None:
-    """Why ``part`` is not installed for ``recipe`` in this process, or ``None``: switched off in
-    ``engine_args``; a launch that shards the model (``appliance.launch_engine``); for
-    ``fast_attention`` and ``fused_norm``, the part's own reason it cannot run on this machine
-    (``attention.unavailable``, ``norm.unavailable``), or a model of a family it is not built for
-    (its module's ``MODEL_TYPES``, :func:`_model_type_problem`)."""
+    """Why ``part`` is not installed for ``recipe`` in this process, or ``None``.
+
+    - Switched off in ``engine_args``;
+    - ``fused_loss`` disabled when preservation KL anchor computes logits;
+    - Under FSDP1 / DeepSpeed: all parts stand aside;
+    - Under FSDP2: per-module parts (:data:`FSDP2_ACTIVE_PARTS`) stay active, disabling only
+      whole-layer / shard-conflicting parts (``compile_layers``, ``fused_nf4``);
+    - For ``fast_attention``: checks CUDA availability (allowing Turing / compute capability 7.5
+      to fall back cleanly to PyTorch ``sdpa``) and trait-based config eligibility;
+    - For ``fused_norm``: checks CUDA + Triton availability (module traits decide per-norm)."""
     from actuator.adapters.trl.appliance import launch_engine
 
     if not recipe.engine_args.get(part, True):
         return f"switched off (engine_args.{part}: false)"
+    if part == "fused_loss" and _needs_preservation_logits(recipe):
+        return "disabled while preservation KL anchor computes logits"
     sharded = launch_engine()
-    if sharded is not None:
+    if sharded == "FSDP2":
+        if part not in FSDP2_ACTIVE_PARTS:
+            return (
+                f"not installed under FSDP2: {part} wraps whole decoder layers or packed buffers "
+                f"that conflict with FSDP2 sharding (per-module fastpath parts stay active)"
+            )
+    elif sharded is not None:
         return (
             f"not installed: this launch shards the model across its GPUs ({sharded}), and the "
-            f"fast path is installed only where each process holds the whole model (one GPU, or "
-            f"DDP)"
+            f"fast path is installed on single-GPU, DDP, or per-module under FSDP2"
         )
     shared = {k: v for k, v in recipe.model_args.items() if k == "trust_remote_code"}
     if part == "fast_attention":
         from actuator.adapters.trl.fastpath import attention
 
-        why_not = attention.unavailable()
+        why_not = attention.sdpa_unavailable()
         if why_not is not None:
             return why_not
-        problem = attention_model_problem(recipe.model, **shared)
+        problem = attention_model_problem(recipe.model, include_sink=True, **shared)
         if problem is not None:
             return (
                 f"Actuator's attention function is not this model's attention: {problem}; the "
@@ -111,70 +150,36 @@ def _why_not(recipe: Any, part: str) -> str | None:
         why_not = norm.unavailable()
         if why_not is not None:
             return why_not
-        problem = _model_type_problem(recipe.model, norm.MODEL_TYPES, "norm", **shared)
-        if problem is not None:
-            return (
-                f"the engine's own RMSNorm is not built for this model: {problem}; its norms stay "
-                f"transformers' own, or Liger's where training.use_liger_kernel is on"
-            )
     return None
 
 
-def _model_type_problem(model: str, types: Any, column: str, **shared: Any) -> str | None:
-    """Why ``model`` (a recipe's ``model:``) is not of one of ``types`` (the families a part's
-    ``column`` of ``families.FAMILIES`` covers, its module's ``MODEL_TYPES``), in one clause, or
-    ``None``. The family is the text decoder's model type (``families.family``), read from the
-    model's config at its pinned revision, never its weights, as ``appliance.liger_unavailable``
-    reads the config (``shared`` is ``model_args``' ``trust_remote_code``), so the checkpoint's
-    configuration gives the key the loaded model's parts read; a config that cannot be read here
-    is a reason too. A family of the table that the part does not cover is given the clause
-    ``families.ASIDE`` holds for it."""
+def attention_model_problem(
+    model: str, *, include_sink: bool = False, **shared: Any
+) -> str | None:
+    """Trait-based check of whether ``model``'s attention takes Actuator's attention function,
+    in one clause, or ``None``."""
     from transformers import AutoConfig
 
-    from actuator.adapters.trl.fastpath.families import ASIDE, family
+    from actuator.adapters.trl.fastpath import attention
+    from actuator.adapters.trl.fastpath.families import family
     from actuator.recipes.schema import hub_source
 
     source, revision = hub_source(model)
     try:
-        key = family(AutoConfig.from_pretrained(source, revision=revision, **shared))
+        config = AutoConfig.from_pretrained(source, revision=revision, **shared)
     except (OSError, ValueError) as exc:
         return f"the model's config cannot be read here ({' '.join(str(exc).split())})"
-    if key in types:
+    if include_sink and family(config) in attention.SINK_MODEL_TYPES:
         return None
-    aside = ASIDE.get(key, {}).get(column)
-    if aside is not None:
-        return f"this model is of the family {key!r}, and {aside}"
-    return (
-        f"it is built for the families {', '.join(sorted(types))}, and this model's family is "
-        f"{key!r}"
-    )
-
-
-def attention_model_problem(model: str, **shared: Any) -> str | None:
-    """Why Actuator's attention function is not the attention of ``model`` (a recipe's ``model:``),
-    in one clause, or ``None`` (:func:`_model_type_problem` against ``attention.MODEL_TYPES``, the
-    families with a decoder stack in ``families.FAMILIES``). transformers runs none of its own
-    support checks for a model loaded with a registered attention name (transformers 5.15.1
-    ``modeling_utils.py:1927-1963``), so the function is loaded only for the families it was built
-    and checked against. The one answer for the load (:func:`attention_implementation`), the
-    part's report (:func:`install`) and padding-free batching on this engine
-    (``appliance.padding_free_unavailable``), so ``None`` is also a statement about packed rows:
-    every layer of such a family that mixes positions is an attention layer that sees the
-    examples' boundaries on the packed route and computes, example by example, what transformers
-    computes for the same examples padded (the attention module's documentation). A family whose
-    layers mix positions some other way, or attend in a way the routes do not compute, has no
-    decoder stack in the table, and its clause (``families.ASIDE``) is the answer: padding-free
-    batching is not offered for it on this engine."""
-    from actuator.adapters.trl.fastpath.attention import MODEL_TYPES
-
-    return _model_type_problem(model, MODEL_TYPES, "stack", **shared)
+    return attention.config_problem(config)
 
 
 def attention_implementation(recipe: Any) -> str | None:
     """The ``attn_implementation`` the actuator engine loads the model with: the name Actuator's
     attention function is registered under in transformers' ``AttentionInterface``
-    (``attention.register``) when ``fast_attention`` is installed here (:func:`_why_not`, the
-    model's type included); else ``None``, transformers' own default, as on the trl engine. A
+    (``attention.register``) when ``fast_attention`` is installed here (:func:`_why_not`) and the
+    model's family takes the registered function (:func:`attention_model_problem`); else ``None``,
+    transformers' own default, as on the trl engine. A
     padded or packed batch of a model the function is built for is exact either way: without the
     function, transformers' SDPA attention masks a padded batch and builds a block-diagonal mask
     from the restarting position ids of a padding-free one (transformers 5.15.1
@@ -183,9 +188,30 @@ def attention_implementation(recipe: Any) -> str | None:
     FlashAttention kernel is never loaded on this engine."""
     if _why_not(recipe, "fast_attention") is not None:
         return None
+    shared = {k: v for k, v in recipe.model_args.items() if k == "trust_remote_code"}
+    if attention_model_problem(recipe.model, **shared) is not None:
+        return None
     from actuator.adapters.trl.fastpath import attention
 
     return attention.register()
+
+
+def packs_experts(recipe: Any) -> bool:
+    """Whether this run's model may load with its MXFP4 expert stacks kept packed: ``fused_nf4``
+    is installed for ``recipe`` in this process (:func:`_why_not`), and Triton and a CUDA device
+    are here for the grouped product (:mod:`.mxfp4`). The load asks it for a LoRA run in 4 bits of
+    a checkpoint stored in MXFP4 on this engine (``appliance._load_model``), as Unsloth keeps such
+    a checkpoint's experts packed (unsloth_zoo 2026.11.8 ``temporary_patches/mxfp4.py:76-99``);
+    where it is false the load unpacks them as before. Once loaded packed, :mod:`.mxfp4`'s
+    ``install`` gives every packed experts module a forward that computes it: the grouped
+    product where its proof passes, the stack unpacked per call otherwise."""
+    import importlib.util
+
+    if _why_not(recipe, "fused_nf4") is not None or importlib.util.find_spec("triton") is None:
+        return False
+    import torch
+
+    return torch.cuda.is_available()
 
 
 def lean_step_arguments(recipe: Any) -> dict[str, Any]:
@@ -224,23 +250,22 @@ def _liger_rotary(trainer: Any) -> bool:
     return any(config.get("rope", True) for config in configs if config is not None)
 
 
-def _preference(trainer: Any, reports: dict[str, dict[str, Any]]) -> bool:
+def _preference(trainer: Any) -> bool:
     """Whether :func:`install` takes Liger's rotary kernel off on ``trainer`` where the compiled
-    regions then install: on a DPO trainer (TRL's ``DPOTrainer`` or a subclass of it), unless its
-    layers are checkpointed (its arguments' ``gradient_checkpointing``) and ``fused_lora`` replaced
-    their MLPs (its report in ``reports``, the parts installed so far, has ``mlp`` above zero).
-    There, a layer's recomputation outside a region stops once the fused MLP's body has saved its
-    tensors, before the MLP's down product (:mod:`.lora`; torch 2.13.0
-    ``torch/utils/checkpoint.py:1128-1131``), while a region's recomputation runs the whole layer
-    again, the down product included: the product a checkpoint's replay leaves out where it can,
-    as Unsloth's fused MLP does inside its own checkpoint. On DPO the rotary kernel stays and the
-    regions stand aside, as on every other method whose arguments switch Liger on; GRPO keeps it
-    too."""
-    from trl import DPOTrainer
+    regions then install, so the regions can compile each layer whole: on an SFT trainer (TRL's
+    ``SFTTrainer`` or a subclass of it, distillation's among them) and on a DPO trainer (TRL's
+    ``DPOTrainer`` or a subclass of it), as Unsloth compiles each decoder block with its own
+    rotary embedding inside, packed rows included (``unsloth/models/_block_compile.py:2153-2215``).
+    Unsloth installs its blocks on the model when the adapter is added (``unsloth/models/llama.py``
+    ``:3748-3762``, called at ``:5849``), whatever trainer then trains it, and a block runs
+    compiled on any training call without a cache (``_block_compile.py:2162-2170``): on the 7B
+    LoRA DPO row its first step took 13.5 s, against 2.4 s for the next. The regions run under the
+    engine's checkpoint, whose replay leaves the MLP's down product out (:mod:`.checkpoint`), as
+    Unsloth's does on DPO too. Where this is false the rotary kernel stays and the regions stand
+    aside, as on every other method whose arguments switch Liger on; GRPO keeps it."""
+    from trl import DPOTrainer, SFTTrainer
 
-    if not isinstance(trainer, DPOTrainer):
-        return False
-    return not (trainer.args.gradient_checkpointing and reports["fused_lora"].get("mlp", 0) > 0)
+    return isinstance(trainer, (SFTTrainer, DPOTrainer))
 
 
 def _install_part(
@@ -252,9 +277,13 @@ def _install_part(
     precision the run computes in. ``compile_layers`` is also told what of the run can leave
     nothing for it to compile: whether the trainer's collator joins every batch into one row
     (TRL 1.14.2's ``DataCollatorForLanguageModeling`` with ``padding_free``, the one TRL collator
-    that has the flag, ``trl/trainer/sft_trainer.py:472``, ``:496-516``), the per-device batch and
-    the method, and whether Liger's rotary embedding will be in every decoder layer
-    (:func:`_liger_rotary`; never on a DPO trainer of :func:`_preference`, whose rotary kernel
+    that has the flag, ``trl/trainer/sft_trainer.py:472``, ``:496-516``), whether such rows reach
+    the layers with the examples' lengths (``fast_attention``'s report in ``reports``: active, with
+    no ``varlen_why_not``), whether the arguments pack several examples into a row (SFT's
+    ``packing``; an argument other methods' configurations do not have), the per-device batch and
+    the method, and whether Liger's rotary
+    embedding will be in every decoder layer
+    (:func:`_liger_rotary`; never on a trainer of :func:`_preference`, whose rotary kernel
     :func:`install` takes off wherever the regions install). ``reports`` holds the reports of the
     parts installed before this one."""
     model = trainer.model
@@ -263,9 +292,19 @@ def _install_part(
 
         return lora.install(model)
     if part == "fused_nf4":
-        from actuator.adapters.trl.fastpath import nf4
+        from actuator.adapters.trl.fastpath import mxfp4, nf4
 
-        return nf4.install(model)
+        report = nf4.install(model)
+        experts = mxfp4.install(model)
+        if experts["active"] or experts["dense"]:
+            report = {
+                **report,
+                "active": True,
+                "modules": report["modules"] + experts["modules"] + experts["dense"],
+                "why_not": None,
+                "packed_experts": experts,
+            }
+        return report
     if part == "fast_attention":
         from actuator.adapters.trl.fastpath import attention
 
@@ -277,12 +316,15 @@ def _install_part(
     if part == "compile_layers":
         from actuator.adapters.trl.fastpath import compile as compiling
 
+        attending = reports["fast_attention"]
         return compiling.install(
             model,
             packed_rows=bool(getattr(trainer.data_collator, "padding_free", False)),
+            packed_lengths=attending["active"] and attending.get("varlen_why_not") is None,
+            packing=bool(getattr(trainer.args, "packing", False)),
             batch_size=trainer.args.per_device_train_batch_size,
             method=recipe.transform.kind,
-            liger_rotary=_liger_rotary(trainer) and not _preference(trainer, reports),
+            liger_rotary=_liger_rotary(trainer) and not _preference(trainer),
         )
     if part == "fused_loss":
         from actuator.adapters.trl.fastpath import loss
@@ -348,10 +390,12 @@ def install(trainer: Any, recipe: Any) -> dict[str, dict[str, Any]]:
     kernels are left as the run sets them.
 
     Liger's rotary kernel replaces a function of the model's module, which no part replaces, and
-    stays wherever the run has it, but on a DPO trainer of :func:`_preference` (which says why a
-    checkpointed layer with a fused MLP keeps it): there the regions are told it will not be there, and where ``compile_layers`` then reports itself active, the
-    kernel is switched off in the arguments' ``liger_kernel_config`` too, so transformers' own
-    rotary embedding runs inside each compiled layer, as the regions need. This is the
+    stays wherever the run has it, but on a trainer of :func:`_preference`: there the regions are
+    told it will not be
+    there, and where ``compile_layers`` then reports itself active, the kernel is switched off
+    with the others above (in the arguments' ``liger_kernel_config``, and on SFT in the kernels
+    applied here), so transformers' own rotary embedding runs inside each compiled layer, as the
+    regions need. On DPO this is the
     arrangement the product already runs DPO's chunked log-probabilities in on the unsloth
     engine, with every Liger kernel off (``appliance.LIGER_KERNELS_OFF``): TRL's switch
     (``use_liger_kernel``) still selects its chunked route at construction
@@ -392,7 +436,7 @@ def install(trainer: Any, recipe: Any) -> dict[str, dict[str, Any]]:
         off["rms_norm"] = False
     if (
         reports["compile_layers"]["active"]
-        and _preference(trainer, reports)
+        and _preference(trainer)
         and _liger_rotary(trainer)
     ):
         off["rope"] = False

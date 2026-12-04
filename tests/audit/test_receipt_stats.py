@@ -96,15 +96,19 @@ def test_a_categorical_rejection_is_never_folded_into_cannot_tell() -> None:
     result = outcome(reference, final, tolerance=0.0, kind="no_regression")
     assert result.met is False
     assert result.statistics["p_one_sided"] == pytest.approx(2.0**-37)
-    gate = ship_gate({PACK: (reference, final)})
-    assert gate.status == "blocked"
-    assert gate.blocks_export is True
+    advisory = ship_gate({PACK: (reference, final)})
+    assert advisory.status == "regressed"
+    assert advisory.certified is False
+    assert advisory.blocks_export is False
+    strict = ship_gate({PACK: (reference, final)}, strict_gate=True)
+    assert strict.status == "blocked"
+    assert strict.blocks_export is True
 
 
-def test_the_ship_gate_still_blocks_a_real_regression_beside_a_demoted_pass() -> None:
+def test_the_ship_gate_still_flags_a_real_regression_beside_a_demoted_pass() -> None:
     """The gate's verdict is its own (the one-sided sign test) and the
     receipt's demotion does not reach it: a demoted pass on one property cannot stop a
-    genuine regression on another from blocking the export."""
+    genuine regression on another from failing certification (and blocking under strict_gate)."""
     held_reference, held_final = pair(20, losses=2, gains=3)
     lost_reference, lost_final = pair(40, losses=20, gains=0, pack="format-invariants")
     demoted = outcome(held_reference, held_final, tolerance=0.03)
@@ -114,6 +118,10 @@ def test_the_ship_gate_still_blocks_a_real_regression_beside_a_demoted_pass() ->
     )
     assert demoted.met is None
     assert regressed.met is False
-    gate = ship_gate({"format-invariants": (lost_reference, lost_final)})
-    assert gate.status == "blocked"
-    assert gate.blocks_export is True
+    advisory = ship_gate({"format-invariants": (lost_reference, lost_final)})
+    assert advisory.status == "regressed"
+    assert advisory.certified is False
+    assert advisory.blocks_export is False
+    strict = ship_gate({"format-invariants": (lost_reference, lost_final)}, strict_gate=True)
+    assert strict.status == "blocked"
+    assert strict.blocks_export is True

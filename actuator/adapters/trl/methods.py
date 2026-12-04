@@ -52,20 +52,26 @@ whole in host memory before placing it). A one-process
 16-bit run merges its live model on its GPU (:func:`merge_lora`).
 
 **GRPO is rewarded by ``transform.reward``** (:mod:`actuator.probes.reward`): probe
-packs' deterministic rubrics, TRL's reward functions and the user's own, weighted through
-TRL's ``reward_weights``. **It generates with vLLM** when
-``training.use_vllm`` is on, in TRL's colocate mode (vLLM inside the training process, on
-its GPUs), server mode (``trl vllm-serve`` on a GPU of its own, which the launcher
-starts), or ``async``: the same server, with the next batch generated in the background while
-the current one trains (``async_grpo.PrefetchGRPOTrainer``, a drop-in for TRL's trainer, which
-relies on TRL's own correction for the weights being a step behind); :func:`vllm_unavailable`
-says why a machine cannot. Each prompt gets TRL's
-default ``num_generations`` answers unless ``trainer_args`` sets it, whatever the batch;
+packs' deterministic rubrics, built-in RL environments (``env:<name>``), LLM-as-a-judge
+graders (``judge:<model_or_spec>``), TRL's reward functions, reward models (``rm:``) and
+the user's own functions, weighted through TRL's ``reward_weights``. **It generates with
+vLLM** when ``training.use_vllm`` is on, in TRL's colocate mode (vLLM inside the training
+process, on its GPUs), server mode (``trl vllm-serve`` on a GPU of its own, which the
+launcher starts), or ``async``: the decoupled asynchronous rollout orchestrator
+(``async_grpo.AsyncAgenticGRPOTrainer``, supporting multi-GPU DDP/FSDP2, multi-turn
+environments, ``AdvRangeGate`` zero-variance oversampling, token-level trajectory stitching,
+and off-policy IcePop/IPO/PPO/CISPO loss); :func:`vllm_unavailable` says why a machine
+cannot. On the actuator engine, except for ``async``, the trainer is
+``async_grpo.ActuatorGRPOTrainer``: TRL's, with single-GPU GRPO optimizations (chunked fp32
+adapter fold into colocated vLLM's weights, no redundant old-policy forward, and
+zero-advantage row dropping with exact rescaling). Each prompt gets TRL's default
+``num_generations`` answers unless ``trainer_args`` sets it, whatever the batch;
 :func:`group_size_problem` says, before anything is spent, when a step's answers would not
-fill whole groups. The tools it may call and the environment it acts in come from the user's
-own files (``transform.tools``, ``transform.environment``), or the environment is a container
-task set, whose tasks are its dataset and whose tests are its reward
-(``transform.environment: harbor:...``; :mod:`actuator.adapters.trl.environments`). With
+fill whole groups. Environments come from built-in zero-config RL environments
+(``transform.environment: env:<name>``), Prime Intellect ``verifiers`` packages
+(``transform.environment: vf:<name>``), Harbor container task sets
+(``transform.environment: harbor:...``), or the user's own files (``transform.tools``,
+``transform.environment``; :mod:`actuator.adapters.trl.environments`). With
 ``training.select_best`` it scores the development rows (or tasks) each epoch and keeps the
 checkpoint with the highest mean reward (:func:`best_metric`).
 """
@@ -354,8 +360,7 @@ def lora_args_problem(recipe: ApplianceRecipe) -> str | None:
     ``lora_args`` without ``lora:`` (no adapter to configure); a key the recipe already sets
     (:data:`_LORA_OWNED`), naming the key that sets it; a name the installed PEFT's
     ``LoraConfig`` does not have (``dataclasses.fields``, PEFT 0.21.2 ``tuners/lora/config.py``),
-    with the closest names it does (``difflib.get_close_matches``, as ``trainer_args`` is
-    checked, ``recipes.compile.trainer_args_problem``); then PEFT's own checks of the values
+    with the closest names it does (``difflib.get_close_matches``); then PEFT's own checks of the values
     and their combinations, by building the config (its ``__post_init__``), which loads no
     model. Each part reads as ``trainer_args_problem``'s do; the caller ends the sentence."""
     if not recipe.lora_args:
@@ -396,6 +401,96 @@ bits (``appliance._experts_in_4bit``) has them, and PEFT matches a target by its
 (``:2376``), so ``down_proj`` would take ``experts.parametrizations.down_proj`` for a layer to
 adapt and refuse it as unsupported (``tuners/lora/model.py:556-560``). Axolotl leaves the same
 names out of PEFT's matching for the same pass; this is PEFT's own setting for it."""
+
+
+def _all_linear(model: Any, config: Any) -> set[str]:
+    """``all-linear`` as Unsloth selects it (``memory.all_linear``, the one rule this run's
+    adapter and the memory estimate share) out of the layers PEFT's ``all-linear`` takes on
+    ``model`` (every linear layer but the output head, PEFT 0.21.2
+    ``tuners/tuners_utils.py:2430-2490``). A list of names in ``lora.targets`` still reaches any
+    layer."""
+    import copy
+
+    from peft.tuners.tuners_utils import _maybe_include_all_linear_layers
+
+    from actuator.recipes.memory import all_linear
+
+    every = _maybe_include_all_linear_layers(copy.copy(config), model).target_modules
+    settings = getattr(model, "config", None)
+    kind = str(getattr(settings, "model_type", "") or "")
+    built = " ".join(getattr(settings, "architectures", None) or [])
+    return all_linear(every, kind, built)
+
+
+def _inner_linear(model: Any, config: Any) -> set[str] | None:
+    """The layers a list of names in ``lora.targets`` takes by PEFT's own matching
+    (``check_target_module_exists``, PEFT 0.21.2 ``tuners/tuners_utils.py:2337``), with each of
+    Gemma 4's clippable linear layers replaced by the linear layer it holds, as Unsloth has PEFT
+    do (``models/vision.py:6073-6090``): PEFT cannot adapt the wrapper and refuses it
+    (``tuners/lora/model.py:556-561``), and Gemma 4's image and audio towers name their
+    projections ``q_proj`` to ``down_proj`` with it. ``None`` where no such layer is taken, so
+    PEFT matches the names as written (and where Gemma 4's model file was never imported, so the
+    model holds none)."""
+    import sys
+
+    clippable = getattr(
+        sys.modules.get("transformers.models.gemma4.modeling_gemma4"), "Gemma4ClippableLinear", None
+    )
+    if clippable is None:
+        return None
+    from peft.tuners.tuners_utils import check_target_module_exists
+
+    names, clipped = set(), False
+    for name, module in model.named_modules():
+        if name and check_target_module_exists(config, name):
+            if isinstance(module, clippable):
+                name, clipped = f"{name}.linear", True
+            names.add(name)
+    return names if clipped else None
+
+
+def _expert_parameters(model: Any, targets: Any, *, packed: bool = True) -> set[str]:
+    """The expert weights a mixture of experts holds as single parameters (``experts.gate_up_proj``
+    and ``experts.down_proj``, or unfused ``gate_proj`` and ``up_proj``), named in full for PEFT's
+    ``target_parameters``, that ``targets`` asks for: Unsloth's ``get_moe_target_parameters``
+    (``models/_utils.py:12464-12560``, called at ``models/vision.py:5975-5982``), which adapts
+    gpt-oss's experts beside its attention for the same names, where PEFT's matching of names
+    takes the attention alone (no expert weight is a layer). Gate and up go together on a fused
+    weight, down alone. Asked where ``memory.experts_adapted`` says the adapter takes them.
+
+    None where the expert weights are held in 4 bits (``appliance._experts_in_4bit``): a held
+    weight is no parameter of its module's own, so it is not found. PEFT matches a parametrized
+    weight by its module's whole name alone and merges into the dequantized copy, so Axolotl
+    patches PEFT for it (``monkeypatch/moe_quant.py:192-300``); such a run adapts what it did
+    before. A stack kept in MXFP4 as stored (``loading.packed_mxfp4``) is taken as Unsloth takes
+    its own (:func:`_packed_param_wrapper`), but not where ``packed`` is false: a run that
+    generates with vLLM, which holds such a checkpoint in MXFP4 and cannot take a merged 16-bit
+    expert weight from the sync, keeps its adapter on the attention, as before."""
+    from actuator.adapters.loading import is_packed_mxfp4
+    from actuator.recipes.memory import MLP_NAMES
+
+    wanted = set(MLP_NAMES) if targets == "all-linear" else MLP_NAMES & set(targets)
+    names = set()
+    for path, module in model.named_modules():
+        if path.rpartition(".")[2] != "experts":
+            continue
+        own = {
+            name
+            for name, value in module.named_parameters(recurse=False)
+            if value.ndim == 3 or (packed and is_packed_mxfp4(value))
+        }
+        if wanted - {"down_proj"}:
+            if "gate_up_proj" in own:
+                names.add(f"{path}.gate_up_proj")
+            else:
+                names.update(
+                    f"{path}.{leaf}"
+                    for leaf in ("gate_proj", "up_proj")
+                    if leaf in own and wanted & {leaf, "gate_up_proj"}
+                )
+        if "down_proj" in wanted and "down_proj" in own:
+            names.add(f"{path}.down_proj")
+    return names
 
 
 _OWN_SETUP = ("modules_to_save", "trainable_token_indices", "target_parameters")
@@ -656,16 +751,129 @@ def peft_config_for(recipe: ApplianceRecipe, model: Any = None) -> Any:
     (``FastLanguageModel.get_peft_model``), so every builder hands its trainer a PEFT model
     and no ``peft_config``. The loaded ``model``, where given: one whose expert weights are held
     in 4 bits gets :data:`PARAMETRIZED` as its ``exclude_modules`` where ``lora_args`` sets none
-    (set on every other model, PEFT would warn that it excluded nothing, ``:1088-1093``)."""
+    (set on every other model, PEFT would warn that it excluded nothing, ``:1088-1093``); and
+    the adapter's layers are those Unsloth's ``get_peft_model`` adapts for the same
+    ``lora.targets``, named in full: ``all-linear`` as :func:`_all_linear` takes it, a list of
+    names as :func:`_inner_linear` does, and the expert weights :func:`_expert_parameters` finds
+    where ``memory.experts_adapted`` says the adapter takes them (never where ``lora_args`` names
+    its own ``target_parameters``)."""
     if recipe.lora is None or recipe.trainer_settings.engine == "unsloth":
         return None
     config = _lora_config(recipe)
-    if model is not None and config.exclude_modules is None:
+    if model is None:
+        return config
+    from actuator.recipes.memory import experts_adapted
+
+    if config.exclude_modules is None:
         from actuator.adapters.trl.appliance import experts_held
 
-        if experts_held(model)[0]:
+        if experts_held(model)[0] and any(
+            getattr(module, "parametrizations", None) for module in model.modules()
+        ):
             config.exclude_modules = PARAMETRIZED
+    if recipe.lora.targets == "all-linear":
+        config.target_modules = _all_linear(model, config)
+    else:
+        config.target_modules = _inner_linear(model, config) or config.target_modules
+    if experts_adapted(recipe.lora.targets, recipe.lora.dropout, recipe.lora_args):
+        vllm = bool(recipe.trainer_settings.use_vllm)
+        found = _expert_parameters(model, recipe.lora.targets, packed=not vllm)
+        config.target_parameters = sorted(found) or None
+        if found:
+            _packed_param_wrapper()
     return config
+
+
+def _packed_param_wrapper() -> None:
+    """PEFT's adapter of a parameter (``ParamWrapper``) made to take an expert stack kept in MXFP4
+    as stored (``loading.packed_mxfp4``), as Unsloth makes it take its own (unsloth_zoo 2026.11.8
+    ``temporary_patches/mxfp4.py:122-190``, ``moe_utils.py:4386-4520``); a wrapper of any other
+    parameter runs PEFT's own methods. Installed once, before the adapter is applied.
+
+    - ``get_param``: the stack's logical ``(experts, in, out)`` shape and its unpacked dtype, so
+      PEFT sizes the adapter as on the unpacked weight.
+    - ``forward``: PEFT folds the adapter into the weight it reads by a parametrization
+      (``tuners/lora/layer.py`` ``_activate_lora``), which a packed stack cannot hold. Instead the
+      wrapper hands the experts module the adapter's factors for the call, as
+      ``<parameter>_lora = (lhs, rhs, scaling)`` with the update ``scaling * lhs @ rhs``
+      (PEFT's own ``get_delta_factors``), ``None`` where the adapter is off or merged, and the
+      engine's multiply over the packed stack applies them (Unsloth's separated expert LoRA).
+    - ``merge`` and ``unmerge``: the merged weight is the stack unpacked plus the update, a
+      16-bit parameter in its place, and unmerging puts the packed stack back."""
+    import torch
+    from peft.tuners.lora.layer import ParamWrapper, check_adapters_to_merge
+
+    from actuator.adapters.loading import is_packed_mxfp4
+
+    if getattr(ParamWrapper, "_actuator_packed", False):
+        return
+    get_param, forward = ParamWrapper.get_param, ParamWrapper.forward
+    merge, unmerge = ParamWrapper.merge, ParamWrapper.unmerge
+
+    class _Logical:
+        """A packed stack as PEFT reads a weight: its logical shape and its unpacked dtype."""
+
+        def __init__(self, param: Any) -> None:
+            self._param, self.shape = param, param.logical_shape
+            self.ndim, self.dtype = len(self.shape), torch.bfloat16
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._param, name)
+
+    def packed_get_param(self: Any) -> Any:
+        param = get_param(self)
+        return _Logical(param) if is_packed_mxfp4(param) else param
+
+    def packed_forward(self: Any, x: Any, *args: Any, **kwargs: Any) -> Any:
+        experts = self.get_base_layer()
+        if not is_packed_mxfp4(getattr(experts, self.parameter_name, None)):
+            return forward(self, x, *args, **kwargs)
+        self._check_forward_args(x, *args, **kwargs)
+        kwargs.pop("adapter_names", None)
+        if self.disable_adapters and self.merged:
+            self.unmerge()
+        active = [a for a in self.active_adapters if a in self.lora_A]
+        if len(active) > 1:
+            raise ValueError("an expert stack kept in MXFP4 takes one active adapter")
+        on = active and not self.disable_adapters and not self.merged
+        slot = f"{self.parameter_name}_lora"
+        setattr(experts, slot, self.get_delta_factors(active[0]) if on else None)
+        try:
+            return self.base_layer(x, *args, **kwargs)
+        finally:
+            setattr(experts, slot, None)
+
+    def packed_merge(self: Any, safe_merge: bool = False, adapter_names: Any = None) -> None:
+        base = self.get_base_layer()
+        param = getattr(base, self.parameter_name, None)
+        if not is_packed_mxfp4(param):
+            return merge(self, safe_merge=safe_merge, adapter_names=adapter_names)
+        names = [a for a in check_adapters_to_merge(self, adapter_names) if a in self.lora_A]
+        if not names:
+            return None
+        merged = param.dequantize()
+        for name in names:
+            merged = merged + self.get_delta_weight(name).to(merged.device, merged.dtype)
+        if safe_merge and not torch.isfinite(merged).all():
+            raise ValueError(
+                f"NaNs detected in the merged weights. The adapters {names} seem to be broken"
+            )
+        self.__dict__.setdefault("_actuator_packed_stacks", {})[self.parameter_name] = param
+        setattr(base, self.parameter_name, torch.nn.Parameter(merged, requires_grad=False))
+        self.merged_adapters.extend(names)
+        return None
+
+    def packed_unmerge(self: Any) -> None:
+        param = self.__dict__.get("_actuator_packed_stacks", {}).pop(self.parameter_name, None)
+        if param is None:
+            return unmerge(self)
+        setattr(self.get_base_layer(), self.parameter_name, param)
+        self.merged_adapters.clear()
+        return None
+
+    ParamWrapper.get_param, ParamWrapper.forward = packed_get_param, packed_forward
+    ParamWrapper.merge, ParamWrapper.unmerge = packed_merge, packed_unmerge
+    ParamWrapper._actuator_packed = True
 
 
 def _lora_config(recipe: ApplianceRecipe) -> Any:
@@ -1034,8 +1242,9 @@ def merged_export(spec: Mapping[str, Any]) -> dict[str, Any]:
     which ``flows.after_training`` starts through ``flows.run_measurement``, the measurements' own
     mechanism, once the training stage has exited): :func:`merge_onto_base`'s model written to
     ``spec["merge"]["export"]`` by the backend-native exporter with its 5 GB shards
-    (``flows.save_model_and_tokenizer`` through ``export_backend_native``, the bytes and identity
-    a one-process run's scored export has). Returns, as JSON, ``staged`` (the export's
+    (``flows.save_model_and_tokenizer`` through ``export_backend_native``, the bytes a one-process
+    run's scored export has, published unhashed as that one is: the final measurement hashes them
+    as it reads them (``flows._final_measurement``)). Returns, as JSON, ``staged`` (the export's
     ``ExportArtifact.as_dict()``) and ``placement``, where the base sat while it merged
     (``measure._placement``). Its GPU memory, CUDA context included, goes when the process
     exits, before the final measurement starts."""
@@ -1045,7 +1254,10 @@ def merged_export(spec: Mapping[str, Any]) -> dict[str, Any]:
 
     model, tokenizer = merge_onto_base(spec)
     exported = export_backend_native(
-        (model, tokenizer), Path(spec["merge"]["export"]), exporter=save_model_and_tokenizer
+        (model, tokenizer),
+        Path(spec["merge"]["export"]),
+        exporter=save_model_and_tokenizer,
+        hashed=False,
     )
     return {"staged": exported.as_dict(), "placement": _placement(model)}
 
@@ -1189,7 +1401,15 @@ def build_method_trainer(
     if kind == "grpo":
         from trl import GRPOConfig, GRPOTrainer
 
-        from actuator.adapters.trl.environments import train_tasks, trainer_kwargs, trains_on_tasks
+        from actuator.adapters.trl.environments import (
+            HarborEnvironmentAdapter,
+            resolve_environment,
+            train_tasks,
+            trainer_kwargs,
+            trains_on_builtin_env,
+            trains_on_tasks,
+            trains_on_verifiers,
+        )
         from actuator.probes.reward import reward_functions
 
         arguments = {
@@ -1198,12 +1418,37 @@ def build_method_trainer(
             **_vllm_arguments(recipe),
         }
         extra = trainer_kwargs(recipe, tokenizer)
+        rollout_env = None
         if trains_on_tasks(recipe):
             # A container task set: one spec's dataset, environment and reward, as TRL documents
             # them (trl/experimental/harbor/_spec.py:15-37); the tasks' tests are the reward.
             spec, eval_dataset = train_tasks(recipe)
             dataset, funcs = spec.train_dataset, spec.reward_funcs
             extra["environment_factory"] = spec.environment_factory
+            if settings.vllm_mode == "async":
+                rollout_env = HarborEnvironmentAdapter(
+                    spec, name=str(recipe.transform.environment)
+                )
+        elif trains_on_builtin_env(recipe) or trains_on_verifiers(recipe):
+            # Zero-config built-in RL environment (env:<name>) or Prime Intellect verifiers
+            # environment (vf:<name>): supplies tasks, multi-turn stepping, and scoring.
+            rollout_env = resolve_environment(str(recipe.transform.environment))
+            if dataset is None or len(dataset) == 0:
+                from datasets import Dataset
+
+                dataset = Dataset.from_list(rollout_env.dataset_rows())
+            funcs = [rollout_env.reward_func()]
+            if recipe.transform.reward:
+                extra_funcs, extra_weights = reward_functions(
+                    str(recipe.transform.reward), dataset, training=True
+                )
+                funcs.extend(extra_funcs)
+                if extra_weights is not None:
+                    arguments["reward_weights"] = [1.0, *extra_weights]
+            if settings.vllm_mode != "async":
+                env_factory = rollout_env.trl_environment_factory()
+                if env_factory is not None:
+                    extra["environment_factory"] = env_factory
         else:
             # The group arithmetic was refused before anything was spent (group_size_problem).
             funcs, weights = reward_functions(str(recipe.transform.reward), dataset, training=True)
@@ -1217,8 +1462,14 @@ def build_method_trainer(
             _name_by_snapshot(recipe, model)
         trainer_class = GRPOTrainer
         if settings.vllm_mode == "async":
-            # TRL's trainer, the next batch generated from the server while this one trains.
-            from actuator.adapters.trl.async_grpo import PrefetchGRPOTrainer as trainer_class
+            # Decoupled async agentic RL orchestrator + off-policy clipped IS / IcePop / IPO trainer.
+            from actuator.adapters.trl.async_grpo import AsyncAgenticGRPOTrainer as trainer_class
+
+            if rollout_env is not None:
+                extra["rollout_environment"] = rollout_env
+        elif settings.engine == "actuator":
+            # Single-GPU colocated fast path (async_grpo.ActuatorGRPOTrainer).
+            from actuator.adapters.trl.async_grpo import ActuatorGRPOTrainer as trainer_class
         return trainer_class(
             model=model,
             reward_funcs=funcs,
@@ -1357,8 +1608,8 @@ def _vllm_arguments(recipe: ApplianceRecipe) -> dict[str, Any]:
     TRL's ``vllm_server_host`` (default 0.0.0.0, ``grpo_config.py:627-630``), is 127.0.0.1
     unless ``trainer_args`` sets it. ``async`` is that server mode for TRL's config, which knows
     ``server`` and ``colocate`` only (``generation/vllm_generation.py:300-366``): the same
-    server, which the launcher starts the same way, and the overlap is the trainer's
-    (``async_grpo.PrefetchGRPOTrainer``, which :func:`build_method_trainer` builds for it)."""
+    server, which the launcher starts the same way, driven by Actuator's decoupled async
+    orchestrator (``async_grpo.AsyncAgenticGRPOTrainer``)."""
     settings = recipe.trainer_settings
     if not settings.use_vllm:
         return {}
@@ -1435,11 +1686,15 @@ def vllm_unavailable(recipe: ApplianceRecipe | None = None) -> str | None:
             "training.use_vllm off, and transformers generates the answers."
         )
     gpus = torch.cuda.device_count()
-    if server and gpus < 2:
+    external_url = (
+        bool(recipe.trainer_args.get("vllm_server_base_url")) if recipe is not None else False
+    )
+    if server and not external_url and gpus < 2:
         return (
             f"training.vllm_mode: {recipe.trainer_settings.vllm_mode} runs vLLM on a GPU of its "
             f"own and trains on the others, and this machine shows {gpus}. Use vllm_mode: "
-            f"colocate, which shares one."
+            f"colocate, which shares one, or point trainer_args.vllm_server_base_url at an "
+            f"external vLLM server."
         )
     return None
 
@@ -1465,12 +1720,23 @@ def vllm_weights_unavailable(recipe: ApplianceRecipe) -> str | None:
       (``model_executor/layers/vocab_parallel_embedding.py:503``). A template whose clone leaves
       the size as it was runs.
 
-    A tied model whose embedding layers train apart is the third, which the model PEFT built says
+    - A base held in bitsandbytes 4-bit (``quantization: nf4`` on any checkpoint but one stored in
+      MXFP4, or a checkpoint stored in bitsandbytes 4-bit, ``appliance._stored_4bit``) where vLLM
+      cannot take one
+      (``recipes.hardware.vllm_4bit_unavailable``, Unsloth's test colocated and Axolotl's refusal
+      in server mode and ``async``): colocated, TRL builds its vLLM with vLLM's ``bitsandbytes``
+      quantization (``vllm_generation.py:337-362``), which vLLM 0.30.0 refuses by name inside TRL's
+      constructor; ``train`` writes no vLLM beside such a base (``vllm_fits``).
+
+    A tied model whose embedding layers train apart is the last, which the model PEFT built says
     (:func:`embedding_layers_problem`)."""
     settings = recipe.trainer_settings
     if not settings.use_vllm or settings.engine == "unsloth":
         return None
-    if recipe.lora is not None and recipe.lora_args.get("trainable_token_indices"):
+    four_bit = _four_bit_problem(recipe)
+    if four_bit is not None:
+        cause, other = four_bit
+    elif recipe.lora is not None and recipe.lora_args.get("trainable_token_indices"):
         cause = (
             "lora_args.trainable_token_indices trains token rows, and TRL sends them under a name "
             "vLLM's copy of the model does not have"
@@ -1497,6 +1763,33 @@ def vllm_weights_unavailable(recipe: ApplianceRecipe) -> str | None:
         f"training.use_vllm: {cause}. Switch training.use_vllm off (--no-use-vllm), and "
         f"transformers generates the answers, or {other}."
     )
+
+
+def _four_bit_problem(recipe: ApplianceRecipe) -> tuple[str, str] | None:
+    """The cause and the other remedy of :func:`vllm_weights_unavailable`'s refusal of a base held
+    in bitsandbytes 4-bit, or ``None`` where the base is not, or where colocated vLLM has
+    bitsandbytes. A checkpoint stored in MXFP4 is not: under ``quantization: nf4`` its own config
+    governs the load, the run builds no bitsandbytes layer on it (``appliance._load_model``), and
+    so TRL asks vLLM for no quantization (``vllm_generation.py:337-342``, which looks for a
+    ``Linear4bit``)."""
+    from actuator.adapters.trl.appliance import _dequantized, _stored_4bit
+    from actuator.recipes.hardware import vllm_4bit_unavailable
+
+    declared = recipe.quantization == "nf4"
+    stored = _stored_4bit(recipe)
+    if not declared and not stored:
+        return None
+    if not stored:
+        try:
+            if _dequantized(recipe):  # stored in MXFP4
+                return None
+        except (OSError, ValueError):
+            pass  # the configuration cannot be read here, which the model's load then names
+    cannot = vllm_4bit_unavailable(server=recipe.trainer_settings.vllm_mode in ("server", "async"))
+    if cannot is None:
+        return None
+    other = "remove quantization: nf4" if declared else "train a checkpoint stored in 16 bits"
+    return f"the base is held in 4 bits, and {cannot}", other
 
 
 def trl_reward(name: str) -> Any:

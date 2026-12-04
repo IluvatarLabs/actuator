@@ -10,9 +10,21 @@ from __future__ import annotations
 
 from actuator.errors import ActuatorRefusal
 
-__all__ = ["HELDOUT", "LM_EVAL", "REFUSALS", "is_pack", "lm_eval_task", "prompts_for"]
+__all__ = [
+    "CANARY",
+    "HELDOUT",
+    "JUDGE",
+    "LM_EVAL",
+    "REFUSALS",
+    "is_pack",
+    "judge_target",
+    "lm_eval_task",
+    "prompts_for",
+]
 
 HELDOUT = "heldout"
+CANARY = "canary"
+JUDGE = "judge:"
 LM_EVAL = "lm-eval:"
 REFUSALS = "refusals"
 """The refusal pack (``probes/packs/refusals``): its score, the share of its requests the model
@@ -26,9 +38,18 @@ def lm_eval_task(spec: str) -> str | None:
     return spec[len(LM_EVAL) :] if spec.startswith(LM_EVAL) else None
 
 
+def judge_target(spec: str) -> str | None:
+    """The model or endpoint a ``judge:<model_or_endpoint>`` spec names, else ``None``."""
+    return spec[len(JUDGE) :] if spec.startswith(JUDGE) else None
+
+
 def is_pack(spec: str) -> bool:
-    """Whether ``spec`` names a probe pack (neither ``heldout`` nor ``lm-eval:<task>``)."""
-    return spec != HELDOUT and lm_eval_task(spec) is None
+    """Whether ``spec`` names a probe pack (not ``heldout``, ``canary``, ``judge:``, or ``lm-eval:``)."""
+    return (
+        spec not in (HELDOUT, CANARY)
+        and lm_eval_task(spec) is None
+        and judge_target(spec) is None
+    )
 
 
 def prompts_for(spec: str, dataset: str | None = None) -> list[str]:
@@ -46,6 +67,12 @@ def prompts_for(spec: str, dataset: str | None = None) -> list[str]:
         if found is None:
             raise ActuatorRefusal(heldout.no_split(dataset))
         return [heldout.prompt_text(row) for row in found[1]]
+    if spec == CANARY:
+        from actuator.eval.canary import CANARY_PROMPTS
+
+        return [item.prompt for item in CANARY_PROMPTS]
+    if judge_target(spec) is not None:
+        return []
     task = lm_eval_task(spec)
     if task is not None:
         from actuator.eval.harness import task_decontamination_texts

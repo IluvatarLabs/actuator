@@ -1,0 +1,23 @@
+# TIES Multi-Model Merge Configuration (mergekit format, used directly by `actuator merge`)
+# Combines two specialized fine-tunes back onto a shared Llama-3.1-8B base.
+#
+# Run:
+#   actuator merge recipes/catalog/transform/merge-ties-llama3.1-8b.yaml \
+#     --out runs/llama3.1-8b-ties-merge --data my-eval.jsonl
+
+models:
+  - model: runs/llama3.1-8b-domain/export-native
+    parameters:
+      density: 0.6
+      weight: 0.5
+  - model: runs/llama3.1-8b-style/export-native
+    parameters:
+      density: 0.6
+      weight: 0.5
+
+merge_method: ties
+base_model: meta-llama/Llama-3.1-8B-Instruct
+parameters:
+  normalize: true
+  int8_mask: true
+dtype: bfloat16

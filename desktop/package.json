@@ -1,18 +1,17 @@
 {
   "name": "actuator-desktop",
-  "productName": "Actuator",
-  "desktopName": "actuator-desktop.desktop",
-  "version": "0.1.0",
-  "description": "Fine-tune a language model on your own data, on your own machine, and find out whether it got better.",
-  "homepage": "https://github.com/IluvatarLabs/actuator",
   "private": true,
-  "main": "src/main.js",
+  "version": "0.2.0",
+  "description": "Actuator Studio cross-platform desktop application (Tauri 2)",
   "scripts": {
-    "start": "electron .",
-    "dist": "sh build.sh"
+    "build:ui": "npm --prefix ../actuator/ui/web run build",
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "build:macos": "tauri build --target aarch64-apple-darwin --bundles dmg",
+    "build:windows": "tauri build --bundles nsis",
+    "build:linux": "tauri build --bundles appimage,deb"
   },
   "devDependencies": {
-    "electron": "44.10.2",
-    "electron-builder": "26.15.3"
+    "@tauri-apps/cli": "^2.3.0"
   }
 }

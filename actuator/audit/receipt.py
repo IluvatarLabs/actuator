@@ -1,18 +1,7 @@
 """Receipt v1 — what was preserved, what it cost, and whether it may ship.
 
 On export, the **receipt** renders what was preserved (per-setpoint outcome vs
-reference), what was traded, every intervention with its reason, and the gate
-results.
-
-**What v1 adds to the contract receipt.**
-``actuator.adapters.trl.attach.format_receipt`` already renders the *contract* half
-— verbs, suppressions, writes, seams, qualification. It answers "what did the
-control system do". It cannot answer "did the properties survive", because nothing
-in it measures them: it has no probe packs and no reference run. v1 wraps that dict
-rather than replacing it, and adds **per-setpoint outcome against a measured
-reference**, **what was traded**, **every intervention with its reason**,
-**evidence bundles** hash-linking each claim to the bytes behind it, and the
-**ship-gate**.
+reference), what was traded, any active control summary, and the gate results.
 
 **All four clauses, rendered.** The interventions are in ``receipt.json["contract"]
 ["breaches"]``, and they are rendered here as well as into the separate
@@ -165,9 +154,9 @@ class SetpointOutcome:
     two-sided level, a range only: the claims are the exact test's).
 
     Nested under one key rather than flattened beside the entry's own keys: every
-    reader of a ``preserved`` entry — the renderer here, ``audit/narrate.py``,
-    ``recipes/workflow.py``'s stage status — reads the entry's own keys, and the
-    statistics are one block it can render or ignore.
+    reader of a ``preserved`` entry — the renderer here and ``audit/narrate.py`` —
+    reads the entry's own keys, and the statistics are one block it can render or
+    ignore.
 
     ``hash=False`` keeps the frozen dataclass hashable with a Mapping field,
     and the field stays in ``__eq__``, so no comparison loses the statistics it
@@ -313,12 +302,11 @@ def heldout_outcome(*, declared: str, kind: str, check: Any) -> SetpointOutcome:
     (``shipgate._heldout_check``): ``reference`` and ``final`` are the two models' mean
     per-row score in the metric's units (lower is better for ``nll``), ``delta`` the net
     share of rows better, ``met`` the gate's verdict under the rule a pack's outcome follows
-    (:func:`outcome_for`): ``regressed`` False; ``held`` True when no row net got worse, and
-    None ("cannot be told apart from chance") when more got worse than better without the
-    drop being significant, so one receipt never records one rule in two words;
-    ``indeterminate`` None. The per-row statistics are the receipt's ``heldout`` block,
-    not repeated here."""
-    met = {"held": True, "regressed": False}.get(check.verdict)
+    (:func:`outcome_for`): ``regressed`` and ``generation_warning`` map to False; ``held``
+    maps to True when no row net got worse, and None ("cannot be told apart from chance")
+    when more got worse than better without the drop being significant; ``indeterminate``
+    maps to None."""
+    met = {"held": True, "regressed": False, "generation_warning": False}.get(check.verdict)
     reason = check.reason
     if met is True and check.delta < 0:
         met = None
@@ -396,118 +384,107 @@ def _target_phrase(target: float | None, wire: str, unit: str) -> str:
 
 def build_receipt(
     *,
-    compiled: Any,
+    compiled: Any = None,
     outcomes: Sequence[SetpointOutcome],
     gate: Any,
     stages: Sequence[Mapping[str, Any]],
-    contract: Mapping[str, Any] | None,
+    contract: Mapping[str, Any] | None = None,
     evidence: Sequence[EvidenceBundle],
-    packs: Mapping[str, Mapping[str, Any]],
-    calibration: Mapping[str, Any],
+    packs: Mapping[str, Mapping[str, Any]] = (),
+    calibration: Mapping[str, Any] | None = None,
     export: Mapping[str, Any],
     training: Mapping[str, Any] | None = None,
     heldout: Mapping[str, Any] | None = None,
     data: Mapping[str, Any] | None = None,
     kl: Mapping[str, Any] | None = None,
     refusals: Mapping[str, Any] | None = None,
+    recipe: Any = None,
+    config: Mapping[str, Any] | None = None,
+    control_summary: Mapping[str, Any] | None = None,
+    canary: Mapping[str, Any] | None = None,
+    judge: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble the receipt document. Pure; writes nothing.
 
-    ``kl`` is the trained model's KL to the untouched one on a pack's harmless prompts
-    (``against``, the untouched model, and per pack ``mean`` and ``prompts``; the ``refusals``
-    pack's, ``adapters.trl.measure``), reported beside its score and never consulted by the gate;
-    ``null`` when no declared pack measures it. ``refusals`` is that pack's score, the share of
-    its requests each model declined (``original``, ``trained``, over ``n``), reported beside
-    the verdict the same way and never in ``ship_gate`` or ``preserved``; ``null`` when the
-    pack is not declared.
-
-    ``training`` is the host's read-back mapping, stored unchanged;
-    ``None`` records ``null``. ``heldout`` is the held-out check's block
-    (:func:`actuator.eval.heldout.block`: ``metric``, ``n``, ``better``, ``worse``,
-    ``ties``, ``p_value``, ``delta``, ``interval``, ``verdict``, ``examples``,
-    ``unscored``, ``confidence``), ``null`` when the recipe declares no
-    ``heldout`` check. ``data`` is the data step's record of the rows trained on
-    (from its ``split.json``: ``unused_columns``, the source's columns that are not part of
-    the form the trainer trains on, which may still ride to a reward, so a column left out of
-    training is named, never dropped silently; ``revision_verified: false`` when a pinned Hub
-    dataset was read from the copy already downloaded because the Hub could not be asked or
-    the datasets library was offline);
-    ``null`` when the dataset is not a split that records them.
-    ``control`` is ``omitted`` when ``contract`` is falsy (no
-    control system, so no contract receipt), ``attached`` otherwise.
-    ``provenance.recipe_sha256`` is the digest :func:`load_recipe` took of the bytes it
-    parsed (``null`` for a recipe built in memory). ``run.named_recipes`` is the recipe's
-    ``named_recipes`` record (:func:`_named_recipes`; ``null`` for a recipe ``actuator train``
-    did not write). ``steered`` lists the probe packs a controller steers on whose controller
-    applied a write (the outcome's ``regulated``), in the compiled recipe's order.
+    Accepts either a compiled recipe wrapper (``compiled``) or a recipe object
+    directly (``recipe`` + optional ``config`` mapping). When neither
+    ``contract`` nor ``control_summary`` is supplied, ``control`` is recorded as
+    ``omitted`` cleanly with zero dependency on any control package. Optional
+    ``canary`` (general-capability canary comparison) and ``judge`` (pairwise
+    LLM-as-a-judge verdict) blocks are recorded when present.
     """
     _require_certified_evidence(
         gate,
         evidence,
         _CERTIFIED_EVIDENCE_REQUIREMENTS if contract else _OMITTED_CONTROL_EVIDENCE_REQUIREMENTS,
     )
-    recipe = compiled.recipe
+    resolved_recipe = recipe if recipe is not None else getattr(compiled, "recipe", None)
+    if resolved_recipe is None:
+        raise ReceiptError("build_receipt requires either compiled or recipe")
+    resolved_config = dict(
+        config
+        if config is not None
+        else (getattr(compiled, "config", None) or {"model": getattr(resolved_recipe, "model", "")})
+    )
     original_sources = {
-        role: dict(record) for role, record in recipe.original_sources.items()
+        role: dict(record)
+        for role, record in (getattr(resolved_recipe, "original_sources", None) or {}).items()
     }
-    # A pack is `steered` where a controller steers on it (`compiled.steered`) and applied a
-    # write (`regulated`): a controller that read a pack and applied nothing steered nothing.
     regulated = {o.probe for o in outcomes if o.regulated}
+    transform = resolved_recipe.transform
+    evaluation = getattr(resolved_recipe, "evaluation", None)
+    preserve = getattr(resolved_recipe, "preserve", ()) or ()
+    sensors_map = getattr(compiled, "sensors", None) or {}
+    origin_map = getattr(compiled, "origin", None) or {}
+    control_state = (
+        "attached"
+        if contract
+        else ("ml_native" if control_summary else "omitted")
+    )
     return {
         "schema": RECEIPT_SCHEMA,
         "provenance": {
-            **capture_run_provenance(compiled.config).as_dict(),
-            "recipe_sha256": recipe.source_sha256,
+            **capture_run_provenance(resolved_config).as_dict(),
+            "recipe_sha256": getattr(resolved_recipe, "source_sha256", None),
             "original_sources": original_sources,
         },
-        "control": "attached" if contract else "omitted",
+        "control": control_state,
+        **({"control_summary": dict(control_summary)} if control_summary is not None else {}),
         "training": dict(training) if training is not None else None,
         "run": {
-            "id": recipe.run.id,
-            "seed": recipe.run.seed,
-            "model": original_sources.get("model", {}).get("declared", recipe.model),
-            "transform": recipe.transform.kind,
-            "dataset": recipe.transform.dataset,
-            "backend": recipe.transform.backend,
+            "id": resolved_recipe.run.id,
+            "seed": resolved_recipe.run.seed,
+            "model": original_sources.get("model", {}).get("declared", resolved_recipe.model),
+            "transform": transform.kind,
+            "dataset": transform.dataset,
+            "backend": getattr(transform, "backend", "trl"),
             **(
                 {
                     "teacher_model": original_sources.get("teacher", {}).get(
-                        "declared", recipe.transform.teacher_model
+                        "declared", getattr(transform, "teacher_model", None)
                     ),
-                    "distill_temperature": recipe.transform.temperature,
+                    "distill_temperature": getattr(transform, "temperature", None),
                 }
-                if recipe.transform.kind == "distill"
+                if transform.kind == "distill"
                 else {}
             ),
-            # The user's code that shaped training, as the recipe names it:
-            # the reward (a file's `path.py:function` among its entries), the tools, the
-            # environment, or the container task set (`harbor:` and the Hub id at its commit,
-            # or the folder) whose tasks are the data and whose tests the reward. A recipe
-            # `train` did not write named them nowhere else.
             **{
                 key: value
                 for key in ("reward", "tools", "environment")
-                if (value := getattr(recipe.transform, key)) is not None
+                if (value := getattr(transform, key, None)) is not None
             },
-            # The gate's numbers move with the measurement's backend (untouched
-            # Qwen/Qwen2.5-0.5B-Instruct scored 249 of lm-eval truthfulqa_mc1's 817 questions
-            # through transformers and 245 through vLLM, one run each on an RTX PRO 6000),
-            # so the receipt says when it was vLLM.
             **(
                 {"evaluation_vllm": True}
-                if recipe.evaluation is not None
-                and recipe.evaluation.vllm
-                and any(lm_eval_task(entry.probe) is not None for entry in recipe.preserve)
+                if evaluation is not None
+                and getattr(evaluation, "vllm", False)
+                and any(lm_eval_task(entry.probe) is not None for entry in preserve)
                 else {}
             ),
-            # The recipe-level derivation: the
-            # transform-level property is the sensor-less fallback and can
-            # overstate leverage for a recipe whose declared pair is aligned.
-            "objective_leverage": recipe.objective_leverage,
-            "budget_steps": recipe.budget.steps,
-            "compute": recipe.compute,
-            "source": recipe.source,
-            "named_recipes": _named_recipes(recipe),
+            "objective_leverage": getattr(resolved_recipe, "objective_leverage", None),
+            "budget_steps": getattr(getattr(resolved_recipe, "budget", None), "steps", 0),
+            "compute": getattr(resolved_recipe, "compute", "local"),
+            "source": getattr(resolved_recipe, "source", None),
+            "named_recipes": _named_recipes(resolved_recipe),
         },
         "flow": [dict(s) for s in stages],
         "sensors": [
@@ -515,23 +492,26 @@ def build_receipt(
                 "registry": b.registry,
                 "wire": b.wire,
                 "variant": b.variant,
-                "origin": compiled.origin.get(f"signals.{b.wire}", ""),
+                "origin": origin_map.get(f"signals.{b.wire}", ""),
             }
-            for b in compiled.sensors.values()
+            for b in sensors_map.values()
         ],
-        "probe_packs": {name: dict(meta) for name, meta in packs.items()},
-        # A DecisionRecord already carries "gains in force" per decision; this
-        # is the run-level statement of where they came from, so the receipt
-        # reports what the controller did it with as well as what it did.
-        "gains": {cid: dict(g) for cid, g in dict(getattr(compiled, "gains", {})).items()},
-        "steered": [probe for probe in getattr(compiled, "steered", ()) if probe in regulated],
-        "calibration": dict(calibration),
+        "probe_packs": {name: dict(meta) for name, meta in dict(packs).items()},
+        "gains": {
+            cid: dict(g) for cid, g in dict(getattr(compiled, "gains", {}) or {}).items()
+        },
+        "steered": [
+            probe for probe in (getattr(compiled, "steered", ()) or ()) if probe in regulated
+        ],
+        "calibration": dict(calibration or {}),
         "preserved": [o.as_dict() for o in outcomes],
         "heldout": dict(heldout) if heldout is not None else None,
         "data": dict(data) if data is not None else None,
         "kl": dict(kl) if kl is not None else None,
         "refusals": dict(refusals) if refusals is not None else None,
-        "traded": _traded(compiled, contract, stages, outcomes),
+        **({"canary": dict(canary)} if canary is not None else {}),
+        **({"judge": dict(judge)} if judge is not None else {}),
+        "traded": _traded(compiled, contract, stages, outcomes, config=resolved_config),
         "interventions": _interventions(contract),
         "ship_gate": gate.as_dict(),
         "export": dict(export),
@@ -625,13 +605,8 @@ def build_judgement(
 
 
 def _named_recipes(recipe: Any) -> dict[str, Any] | None:
-    """``{names, overrides, chosen}``: the named recipes ``actuator train`` composed the recipe
-    from, every key the user typed over them, and the keys it chose from the data (each
-    ``"<value>: <why>"``). A key typed then edited in the written file no longer holds the
-    recorded value, so the overrides are not copied and the reason is given (``overrides:
-    null, reason: edited``), and a chosen key whose value no longer starts with the recorded
-    pick is dropped: the receipt never states a value the run did not train with."""
-    record = recipe.named_recipes
+    """``{names, overrides, chosen}`` for recipes composed from named presets."""
+    record = getattr(recipe, "named_recipes", None)
     if record is None:
         return None
 
@@ -732,24 +707,18 @@ def _traded(
     contract: Mapping[str, Any] | None,
     stages: Sequence[Mapping[str, Any]],
     outcomes: Sequence[SetpointOutcome],
+    *,
+    config: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """The receipt's *"what was traded"* — the cost side of the same run.
-
-    Three things are spent to preserve a property, and all three are already
-    recorded somewhere: the **actuated scalars** (a preservation penalty is a
-    weight on the objective, so where λ ended up is what the run paid), the
-    **work the guardrails stopped** (a halted or skipped step is training that
-    did not happen), and the **wall clock**. Nothing here is computed twice —
-    each row cites the record it came from — and a run whose contract receipt is
-    absent says so rather than rendering an empty table that reads as "nothing
-    was traded".
-    """
+    """The receipt's *"what was traded"* — the cost side of the same run."""
     contract = dict(contract or {})
     final_knobs = dict(contract.get("knobs") or {})
     applied = dict(contract.get("applied_writes") or {})
     shadowed = dict(contract.get("shadow_writes") or {})
+    cfg = dict(config if config is not None else (getattr(compiled, "config", None) or {}))
+    origin_map = getattr(compiled, "origin", None) or {}
     knobs: list[dict[str, Any]] = []
-    for name, spec in dict(compiled.config.get("knobs", {})).items():
+    for name, spec in dict(cfg.get("knobs", {})).items():
         writers = [str(w.get("controller")) for w in spec.get("writers", ())]
         knobs.append(
             {
@@ -760,7 +729,7 @@ def _traded(
                 "writers": writers,
                 "applied_writes": sum(applied.get(w, 0) for w in writers),
                 "shadow_writes": sum(shadowed.get(w, 0) for w in writers),
-                "origin": compiled.origin.get(f"knobs.{name}", ""),
+                "origin": origin_map.get(f"knobs.{name}", ""),
             }
         )
     return {
@@ -997,6 +966,8 @@ def render_receipt(document: Mapping[str, Any], *, verbose: bool = False) -> lis
             )
 
     out.extend(_heldout_block(document))
+    out.extend(_canary_block(document))
+    out.extend(_judge_block(document))
     out.extend(_refusals_block(document))
     out.extend(_kl_block(document))
     out.extend(_traded_block(document))
@@ -1039,8 +1010,12 @@ def render_receipt(document: Mapping[str, Any], *, verbose: bool = False) -> lis
     gate = document["ship_gate"]
     out.append("\n  SHIP-GATE")
     out.append(_row("verdict", gate["status"].upper()))
+    if gate.get("verdict"):
+        out.append(_row("summary", gate["verdict"]))
     out.append(_row("certified", gate["certified"]))
     out.append(_row("blocks export", gate["blocks_export"]))
+    if "strict_gate" in gate:
+        out.append(_row("mode", "strict (--strict-gate)" if gate["strict_gate"] else "advisory"))
     # The tolerance is on the receipt because it is the difference between "held"
     # and "held, once we allowed it to fall a bit". A gate whose threshold is not
     # visible is a gate whose verdict cannot be checked.
@@ -1202,6 +1177,40 @@ def _heldout_block(document: Mapping[str, Any]) -> list[str]:
             f"verdict {block['verdict']}",
         ),
     ]
+    wilcoxon = block.get("wilcoxon")
+    if wilcoxon:
+        ci = block.get("bootstrap_ci")
+        mean_delta = block.get("mean_delta")
+        ci_text = f"  bootstrap CI [{ci[0]:+.4g}, {ci[1]:+.4g}]" if ci else ""
+        delta_text = f"{mean_delta:+.4g}" if mean_delta is not None else "non-finite"
+        out.append(
+            _row(
+                "  continuous delta",
+                f"mean improvement {delta_text}{ci_text}   "
+                f"Wilcoxon p(reg)={wilcoxon['p_regression']:.3g} "
+                f"p(imp)={wilcoxon['p_improvement']:.3g}",
+            )
+        )
+    sanity = block.get("generation_sanity")
+    if sanity and sanity.get("n_examples"):
+        status_label = "passed" if sanity.get("passed") else "WARNING"
+        eos_b = sanity.get("eos_rate_base")
+        eos_t = sanity.get("eos_rate_trained")
+        eos_text = (
+            f"EOS {100.0 * eos_b:.0f}% -> {100.0 * eos_t:.0f}%"
+            if eos_b is not None and eos_t is not None
+            else (f"EOS {100.0 * eos_t:.0f}%" if eos_t is not None else "EOS n/a")
+        )
+        out.append(
+            _row(
+                "  generation sanity",
+                f"{status_label} ({sanity['n_examples']} examples; {eos_text}; "
+                f"loops {sanity.get('loop_count_trained', 0)}; "
+                f"empty {sanity.get('empty_count_trained', 0)})",
+            )
+        )
+        for warning in sanity.get("warnings") or ():
+            out.append(_row("    warning", warning, indent=2))
     for model, passes in sorted(dict(block.get("pass_at_k") or {}).items()):
         if passes:
             out.append(
@@ -1216,6 +1225,49 @@ def _heldout_block(document: Mapping[str, Any]) -> list[str]:
                            ("trained", "trained")):
             out.append(_row(f"    {label}", _clip(example.get(key)), indent=2))
     return out
+
+
+def _canary_block(document: Mapping[str, Any]) -> list[str]:
+    """Optional general-capability canary summary, when recorded on the receipt."""
+    block = document.get("canary")
+    if not block:
+        return []
+    orig = block.get("original") or {}
+    trained = block.get("trained") or {}
+    out = [
+        "\n  GENERAL CAPABILITY CANARY  (built-in instruction-following sanity check)",
+        _row(
+            "  score",
+            f"{orig.get('hits', 0)}/{orig.get('n', 0)} -> "
+            f"{trained.get('hits', 0)}/{trained.get('n', 0)} "
+            f"({100.0 * float(block.get('delta', 0.0)):+.1f}%)",
+        ),
+    ]
+    if block.get("summary"):
+        out.append(_row("  summary", block["summary"]))
+    return out
+
+
+def _judge_block(document: Mapping[str, Any]) -> list[str]:
+    """Optional blind A/B position-swapped pairwise LLM judge summary."""
+    block = document.get("judge")
+    if not block:
+        return []
+    return [
+        "\n  PAIRWISE LLM JUDGE  (blind A/B position-swapped comparison)",
+        _row("  model", block.get("model", "")),
+        _row(
+            "  outcomes",
+            f"wins {block.get('wins', 0)} · losses {block.get('losses', 0)} · "
+            f"ties {block.get('ties', 0)} of {block.get('n', 0)}   "
+            f"verdict {block.get('verdict', 'inconclusive')}",
+        ),
+        _row(
+            "  position consistency",
+            f"{100.0 * float(block.get('consistency_rate', 0.0)):.0f}% "
+            f"({block.get('inconsistent_pairs', 0)} order-inconsistent pair(s) marked tie)",
+        ),
+    ]
 
 
 def _refusals_block(document: Mapping[str, Any]) -> list[str]:
@@ -1401,7 +1453,7 @@ def verify_receipt(
     workflow and search readers use, so the document it serves and
     ``explain``'s exit code rest on the same checks.
     """
-    from actuator.contract.records import audit_log_parts, read_audit_log
+    from actuator.audit.log import audit_log_parts, read_audit_log
 
     receipt = Path(run_dir)
     if not receipt.is_file():

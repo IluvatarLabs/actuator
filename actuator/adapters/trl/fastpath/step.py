@@ -321,6 +321,42 @@ class _LeanSFT(_LeanStep):
         loss, outputs = super(SFTTrainer, self).compute_loss(
             model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
         )
+        aux = getattr(outputs, "aux_loss", None)
+        if (
+            self.aux_loss_enabled
+            and aux is not None
+            and num_items_in_batch is not None
+            and self.model_accepts_loss_kwargs
+            and self.label_smoother is None
+            and self.compute_loss_func is None
+        ):
+            # A mixture of experts' router loss, weighted as Unsloth weights it (unsloth_zoo
+            # 2026.11.8 fused_losses/aux_loss.py:17-19, :45-66): the model's forward (transformers
+            # 5.15.1 modeling_gpt_oss.py:663-672; TRL's chunked one, sft_trainer.py:342-367) adds
+            # coef x aux, a mean over this micro-batch, in full to a loss whose cross-entropy is
+            # divided by the step's token count, and transformers divides neither by the
+            # accumulation (trainer.py:1952-1954), so a step of G micro-batches carried the router
+            # loss G times. Each micro-batch's now carries its share of the step's scored tokens,
+            # counted by transformers' own rule for num_items_in_batch (trainer.py:2170-2178:
+            # shift_labels, else labels[..., 1:] where the loss shifts them, not -100), and scaled
+            # as transformers scaled the loss across processes (:2040-2050). One micro-batch on one
+            # process: a share of 1, nothing changes.
+            import torch
+
+            counted = inputs.get("shift_labels")
+            if counted is None:
+                counted = labels[..., 1:] if self._loss_shifts_labels else labels
+            local = counted.ne(-100).sum().float()
+            total = torch.as_tensor(num_items_in_batch, device=local.device).reshape(-1)[0].float()
+            share = torch.where(total > 0, local / total.clamp_min(1), torch.ones_like(local))
+            scale = 1
+            if args.average_tokens_across_devices:
+                scale = self.accelerator.num_processes
+                if (pc := getattr(self.accelerator, "parallelism_config", None)) is not None:
+                    scale //= pc.tp_size
+                scale = scale if args.n_gpu <= 1 else args.n_gpu
+            unweighted = scale * self.router_aux_loss_coef * aux.float() * (1 - share)
+            loss = loss - unweighted.to(loss.dtype)
         self._actuator_lean_step.pending.append(self._actuator_metrics(inputs, labels, outputs))
         return (loss, outputs) if return_outputs else loss
 
@@ -448,8 +484,6 @@ def install(trainer: Any) -> dict[str, Any]:
         )
     from trl import DPOTrainer, SFTTrainer
 
-    from actuator.adapters.trl.trainers import ActuatorDPOTrainer, ActuatorSFTTrainer
-
     cls = type(trainer)
     if cls is SFTTrainer:
         if trainer.num_virtual_tokens:
@@ -459,14 +493,13 @@ def install(trainer: Any) -> dict[str, Any]:
                 "route lean_step does not reproduce, so TRL's own step runs",
             )
         overrides: type = _LeanSFT
-    elif cls is DPOTrainer or cls is ActuatorDPOTrainer or cls is ActuatorSFTTrainer:
+    elif cls is DPOTrainer:
         overrides = _LeanStep
     else:
         return _not_installed(
             trainer,
-            f"lean_step covers TRL's SFTTrainer and DPOTrainer and the anchored "
-            f"ActuatorDPOTrainer and ActuatorSFTTrainer; {cls.__name__} keeps its own training "
-            f"step",
+            f"lean_step covers TRL's SFTTrainer and DPOTrainer; {cls.__name__} keeps its own "
+            f"training step",
         )
     _count_registrations()
     modules = sum(1 for _ in trainer.model.modules())

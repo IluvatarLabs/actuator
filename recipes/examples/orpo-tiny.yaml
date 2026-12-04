@@ -1,9 +1,6 @@
-# ORPO through TRL's own ORPOTrainer (trl.experimental in TRL 1.14), under contract.
+# Tiny ORPO example with gradient safety interlock.
 #
 #   actuator run recipes/examples/orpo-tiny.yaml
-#
-# ORPO trains on preference pairs {prompt, chosen, rejected} with no reference model:
-# the odds-ratio term on the pair is added to the SFT loss on the chosen completion.
 run:
   id: orpo-tiny
   seed: 0
@@ -20,9 +17,11 @@ budget:
 
 preserve:
   - probe: format-invariants
-    setpoint: no-regression        # feeds the ship-gate
+    setpoint: no-regression
 
-guardrails: [nan_halt]
+control:
+  safety:
+    interlock: true
 
 compute: local
 report: examples/out/orpo-tiny/

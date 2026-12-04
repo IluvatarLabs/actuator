@@ -1,0 +1,60 @@
+# On-Policy Logit Distillation (Qwen3-14B Teacher -> Qwen3-4B Student)
+# Student generates completions on-policy via vLLM; frozen teacher scores token logits.
+#
+# Run:
+#   actuator run recipes/catalog/distill/distill-on-policy-14b-to-4b.yaml
+
+run:
+  id: distill-on-policy-14b-to-4b
+  seed: 42
+
+model: Qwen/Qwen3-4B
+
+lora:
+  r: 32
+  alpha: 32
+  dropout: 0.0
+  targets: all-linear
+
+transform:
+  kind: distill
+  dataset: HuggingFaceH4/no_robots
+  teacher_model: Qwen/Qwen3-14B
+  temperature: 2.0
+
+budget:
+  epochs: 1
+
+training:
+  engine: actuator
+  distill_on_policy: true
+  learning_rate: 1e-5
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.05
+  weight_decay: 0.01
+  max_length: 2048
+  per_device_train_batch_size: 1
+  gradient_accumulation_steps: 8
+  optim: adamw_torch_fused
+  gradient_checkpointing: true
+  use_vllm: true
+  vllm_mode: colocate
+  expandable_segments: true
+  save_steps: 100
+  save_total_limit: 2
+
+eval:
+  mode: fast
+  heldout_fraction: 0.1
+  generation_samples: 8
+  strict_gate: false
+
+control:
+  safety:
+    nan_guard: true
+    zclip: true
+
+export:
+  format: adapter
+
+report: runs/distill-on-policy-14b-to-4b/

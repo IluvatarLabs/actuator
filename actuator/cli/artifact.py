@@ -236,9 +236,22 @@ def export(args: Any) -> int:
             f"--out {out} already exists and is not an empty directory; export writes a "
             f"new one and never replaces a model. Pass a new --out."
         )
-    from actuator.recipes.flows import SCORED_EXPORT
+    try:
+        from actuator.recipes.pipeline import SCORED_EXPORT
+    except ImportError:
+        try:
+            from actuator.recipes.flows import SCORED_EXPORT
+        except ImportError:
+            SCORED_EXPORT = "export-native.scoring"
 
-    associated = quantize.run_export(model, export_anyway=args.export_anyway)
+    candidate = model.expanduser().absolute()
+    has_receipt = (candidate / "receipt.json").is_file() or (
+        candidate.name in ("export-native", SCORED_EXPORT)
+        and (candidate.parent / "receipt.json").is_file()
+    )
+    associated = (
+        quantize.run_export(model, export_anyway=args.export_anyway) if has_receipt else None
+    )
     run = associated[0] if associated is not None else None
     blocked = associated is not None and associated[1].name == SCORED_EXPORT
     if args.export_anyway and not blocked:

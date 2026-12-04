@@ -1,0 +1,70 @@
+# 1-GPU Colocated QLoRA GRPO on GSM8K Math Reasoning
+# Uses ActuatorGRPOTrainer: chunked fp32 LoRA fold into colocated vLLM and
+# zero-advantage group filtering for minimal single-GPU VRAM.
+#
+# Install RL extra:
+#   pip install "actuator[cuda,rl]"
+# Run:
+#   actuator run recipes/catalog/rl/grpo-qwen3-4b-math-1gpu.yaml
+
+run:
+  id: grpo-qwen3-4b-math-1gpu
+  seed: 42
+
+model: Qwen/Qwen3-4B
+quantization: nf4
+
+lora:
+  r: 16
+  alpha: 16
+  dropout: 0.0
+  targets: all-linear
+
+transform:
+  kind: grpo
+  dataset: openai/gsm8k
+  reward: trl:accuracy_reward
+
+budget:
+  steps: 300
+
+training:
+  engine: actuator
+  learning_rate: 5e-6
+  beta: 0.0
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.05
+  weight_decay: 0.01
+  max_length: 2048
+  enable_thinking: false
+  per_device_train_batch_size: 4
+  gradient_accumulation_steps: 2
+  optim: paged_adamw_8bit
+  gradient_checkpointing: true
+  use_vllm: true
+  vllm_mode: colocate
+  expandable_segments: true
+  save_steps: 50
+  save_total_limit: 2
+
+trainer_args:
+  num_generations: 8
+  vllm_gpu_memory_utilization: 0.45
+
+eval:
+  mode: fast
+  heldout_fraction: 0.1
+  generation_samples: 8
+  strict_gate: false
+
+control:
+  safety:
+    nan_guard: true
+    zclip: true
+  curriculum:
+    filter_zero_variance: true
+
+export:
+  format: adapter
+
+report: runs/grpo-qwen3-4b-math-1gpu/

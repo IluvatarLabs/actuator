@@ -22,9 +22,14 @@ theme:
   highlightjs: false  # the theme's only third-party request (cdnjs); code stays unhighlighted
 nav:
   - Home: README.md
-  - Usage: docs/usage.md
-  - Native workflows: docs/native-workflows.md
-  - Integration: docs/integration.md
+  - Quickstart: docs/quickstart.md
+  - Recipes: docs/recipes.md
+  - Reinforcement Learning: docs/rl.md
+  - Export & Transform: docs/export.md
+  - Desktop & Web UI: docs/desktop.md
+  - Python SDK & API: docs/python-sdk.md
+  - Reference Hub: docs/usage.md
+  - Release Notes (v0.2.0): docs/releases/v0.2.0.md
   - Examples: examples/README.md
 # Every repository file is out except the pages above; the
 # last lines keep the theme's own assets (its css, img, js, webfonts and the search
@@ -33,9 +38,14 @@ nav:
 exclude_docs: |
   *
   !/README.md
+  !/docs/quickstart.md
+  !/docs/recipes.md
+  !/docs/rl.md
+  !/docs/export.md
+  !/docs/desktop.md
+  !/docs/python-sdk.md
   !/docs/usage.md
-  !/docs/native-workflows.md
-  !/docs/integration.md
+  !/docs/releases/v0.2.0.md
   !/examples/README.md
   !/css/**
   !/img/**

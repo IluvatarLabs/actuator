@@ -11,11 +11,11 @@ raising, because a receipt that describes a run whose artifacts have since moved
 is still a useful record — it just must not go on claiming they are intact.
 
 **Separate integrity layers.** Record-to-record chaining of the decision log (each
-row carries its own digest and the digest of the row before it) lives with the JSONL
-writer and reader in ``contract.records``. This module owns whole-artifact evidence
-hashes. The receipt verifies both on
-read because neither substitutes for the other: the row chain proves append
-order, while the evidence bundle anchors the resulting file as a receipt claim.
+row carries its own digest and the digest of the row before it) is verified by
+``actuator.audit.log``. This module owns whole-artifact evidence hashes. The
+receipt verifies both on read because neither substitutes for the other: the row
+chain proves append order, while the evidence bundle anchors the resulting file
+as a receipt claim.
 """
 
 from __future__ import annotations

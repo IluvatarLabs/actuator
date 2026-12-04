@@ -42,7 +42,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
-from actuator.eval.stats import ALPHA, sign_counts, sign_test
+from actuator.eval.sanity import GenerationSanity, check_generation_sanity
+from actuator.eval.stats import (
+    ALPHA,
+    continuous_paired_test,
+    is_binary_outcomes,
+    sign_counts,
+    sign_test,
+)
 
 __all__ = [
     "ANSWER_FLOOR",
@@ -51,10 +58,14 @@ __all__ = [
     "MAX_LENGTH",
     "MAX_ROWS",
     "METRICS",
+    "MIN_HELDOUT_ROWS",
+    "MIN_SPLIT_ROWS",
+    "PAIRWISE",
     "SAMPLE_SEED",
     "TASKS",
     "TASK_REWARD",
     "HeldoutScore",
+    "SplitRecommendation",
     "block",
     "examples",
     "no_split",
@@ -64,10 +75,20 @@ __all__ = [
     "plan_rows",
     "prompt_text",
     "question",
+    "recommend_split",
     "row_text",
     "rows_for",
     "unseen",
 ]
+
+MIN_SPLIT_ROWS = 30
+"""Below this many total rows, auto-splitting holds back too few rows for a
+statistical verdict; :func:`recommend_split` advises skipping the split instead
+of producing a guaranteed-indeterminate 2-row held-out set."""
+
+MIN_HELDOUT_ROWS = 5
+"""Exact minimum paired rows needed for one-sided significance at ``alpha = 0.05``
+(``0.5**5 = 0.03125 <= 0.05``)."""
 
 MAX_ROWS = 200
 """At most this many unseen rows are scored: a seeded sample of them (:data:`SAMPLE_SEED`)
@@ -135,15 +156,83 @@ HIGHER_IS_BETTER = {
 
 
 @dataclass(frozen=True)
+class SplitRecommendation:
+    """Advice on whether to carve a held-out split from a dataset of ``total_rows``."""
+
+    should_split: bool
+    total_rows: int
+    train_rows: int
+    heldout_rows: int
+    advisory: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "should_split": self.should_split,
+            "total_rows": self.total_rows,
+            "train_rows": self.train_rows,
+            "heldout_rows": self.heldout_rows,
+            "advisory": self.advisory,
+        }
+
+
+def recommend_split(
+    total_rows: int,
+    *,
+    unseen_fraction: float = 0.1,
+    min_total_rows: int = MIN_SPLIT_ROWS,
+    min_heldout_rows: int = MIN_HELDOUT_ROWS,
+    max_heldout_rows: int = MAX_ROWS,
+) -> SplitRecommendation:
+    """Recommend whether to auto-split ``total_rows`` into train and held-out sets.
+
+    Below ``min_total_rows`` (default 30), returns ``should_split=False`` with a
+    plain-English advisory instead of creating a tiny split (e.g. 2 rows) that
+    is mathematically guaranteed to yield an ``indeterminate`` verdict.
+    """
+    if total_rows < 0:
+        raise ValueError(f"total_rows must be non-negative, got {total_rows}")
+    if not 0.0 < unseen_fraction < 1.0:
+        raise ValueError(f"unseen_fraction must be in (0, 1), got {unseen_fraction}")
+    if total_rows < min_total_rows:
+        return SplitRecommendation(
+            should_split=False,
+            total_rows=total_rows,
+            train_rows=total_rows,
+            heldout_rows=0,
+            advisory=(
+                f"Dataset has {total_rows} row(s), below the {min_total_rows}-row threshold "
+                f"for an automatic held-out split. Skipping the split so training keeps all "
+                f"{total_rows} row(s) rather than creating a tiny split that cannot reach a "
+                f"statistical verdict. Supply at least {min_total_rows} rows or pass a "
+                f"separate evaluation file to enable held-out verdicts."
+            ),
+        )
+    heldout_rows = min(
+        max_heldout_rows,
+        max(min_heldout_rows, round(total_rows * unseen_fraction)),
+        total_rows - 1,
+    )
+    return SplitRecommendation(
+        should_split=True,
+        total_rows=total_rows,
+        train_rows=total_rows - heldout_rows,
+        heldout_rows=heldout_rows,
+        advisory=None,
+    )
+
+
+@dataclass(frozen=True)
 class HeldoutScore:
     """One model on the held-out check: a value per row, in the metric's own units (``None``
     for a row with no answer token to score), and its greedy answers to the first rows
-    (:data:`EXAMPLES`); for the sampled ``reward`` check, its pass@k (:func:`pass_at_k`)."""
+    (:data:`EXAMPLES`); for the sampled ``reward`` check, its pass@k (:func:`pass_at_k`);
+    and optional per-example EOS termination flags (:attr:`answers_eos`)."""
 
     metric: str
     values: tuple[float | None, ...]
     answers: tuple[str, ...] = ()
     passes: Mapping[str, float] = field(default_factory=dict, hash=False)
+    answers_eos: tuple[bool, ...] = ()
 
     @property
     def n(self) -> int:
@@ -151,12 +240,16 @@ class HeldoutScore:
 
     @property
     def mean(self) -> float:
-        scored = [value for value in self.values if value is not None]
+        scored = [value for value in self.values if value is not None and math.isfinite(value)]
         return sum(scored) / len(scored) if scored else 0.0
 
     @property
     def higher_is_better(self) -> bool:
         return HIGHER_IS_BETTER[self.metric]
+
+    @property
+    def is_continuous(self) -> bool:
+        return self.metric != PAIRWISE
 
 
 def paired(
@@ -286,7 +379,12 @@ def plan(recipe: Any) -> dict[str, Any] | None:
     (``transform.kind: reward``) judged by :data:`PAIRWISE`. With ``training.enable_thinking``
     set, each row carries it in its ``chat_template_kwargs``, a row's own value kept, the rule
     training renders its rows by (``appliance._thinking``), so both models are judged in the
-    framing the run trained in. Rows that carry images add ``content``, the SHA-256 of the
+    framing the run trained in. The rows keep their own form, as TRL trains a text column, but
+    on the mlx engine, whose trainers frame every row but a text one through the chat template
+    (mlx-lm 0.32.2 ``tuner/datasets.py:88-127``; mlx-lm-lora 5.10.2's DPO, ORPO and GRPO rows,
+    ``adapters.mlx._lora_row``): there they are in TRL's conversational form
+    (``rows.conversational``), the form ``adapters.mlx._write_rows`` trains. Rows that carry
+    images add ``content``, the SHA-256 of the
     images the plan's own rows name (``rows.images_digest``), made from each image's SHA-256,
     the name the split gave the file of its own that holds it (``Validated.digests``), with
     nothing read again: the plan, and the kept measurement's key it is part of, name the bytes
@@ -313,6 +411,10 @@ def plan(recipe: Any) -> dict[str, Any] | None:
             "content": found.content,
             "settings": play_settings(recipe),
         }
+    if recipe.trainer_settings.engine == "mlx":
+        from actuator.data.rows import conversational
+
+        rows = [conversational(row, shape) for row in rows]
     thinking = recipe.trainer_settings.enable_thinking
     if thinking is not None:
         rows = [
@@ -444,35 +546,77 @@ def block(
     verdict: str,
     shown: Sequence[Mapping[str, Any]],
     alpha: float = ALPHA,
+    sanity: GenerationSanity | None = None,
 ) -> dict[str, Any]:
-    """The receipt's ``heldout`` block (frozen shape): ``metric``, ``n``,
-    ``better``, ``worse``, ``ties``, ``p_value``, ``delta``, ``interval``, ``verdict`` and
-    ``examples``, plus ``unscored`` (rows with no answer token to score, left out of ``n``)
-    and ``confidence`` (the interval's two-sided level, ``1 - alpha``; a range only: whether
-    the change is real is the exact test's). ``delta`` is the net share of rows better,
-    positive when the trained model is better, the convention of the gate's check too.
-    ``verdict`` is the
-    ship-gate's own on this check (``held``, ``regressed`` or ``indeterminate``), read,
-    never decided here; the statistics are :func:`actuator.eval.stats.sign_test`'s on the
-    rows both models were scored on (:func:`paired`). Every row unscored: ``n`` 0, nothing
-    compared. The sampled ``reward`` check adds ``pass_at_k``: each model's
-    (:func:`pass_at_k`), reported beside the verdict, never consulted by it."""
+    """The receipt's ``heldout`` block: ``metric``, ``n``, ``better``, ``worse``,
+    ``ties``, ``p_value``, ``delta``, ``interval``, ``verdict`` and ``examples``,
+    plus ``unscored`` and ``confidence``.
+
+    For continuous metrics (NLL, preference margins, continuous rewards), also
+    attaches magnitude-aware paired statistics (``mean_original``, ``mean_trained``,
+    ``mean_delta``, ``mean_raw_delta``, ``wilcoxon``, ``bootstrap_ci``,
+    ``non_finite_candidate``). Whenever greedy answers are present (or ``sanity``
+    is supplied), attaches ``generation_sanity`` summarizing EOS termination rate,
+    repetition loops, empty outputs, and garbage-token checks.
+    """
     before, after, unscored = paired(original, trained)
+    continuous_extra: dict[str, Any] = {}
     if not before:
-        statistics = {"n": 0, "better": 0, "worse": 0, "ties": 0, "p_value": 1.0,
-                      "delta": 0.0, "interval": [0.0, 0.0], "confidence": 1.0 - alpha}
+        statistics = {
+            "n": 0,
+            "better": 0,
+            "worse": 0,
+            "ties": 0,
+            "p_value": 1.0,
+            "delta": 0.0,
+            "interval": [0.0, 0.0],
+            "confidence": 1.0 - alpha,
+        }
     else:
         better, worse, ties = sign_counts(
             before, after, higher_is_better=original.higher_is_better
         )
         statistics = sign_test(better, worse, ties, alpha=alpha)
+        use_continuous = original.metric in ("nll", "margin") or (
+            original.is_continuous and not is_binary_outcomes(before, after)
+        )
+        if use_continuous:
+            cont = continuous_paired_test(
+                before,
+                after,
+                higher_is_better=original.higher_is_better,
+                alpha=alpha,
+            )
+            finite_after = [v for v in after if math.isfinite(v)]
+            continuous_extra = {
+                "mean_original": math.fsum(before) / len(before),
+                "mean_trained": (
+                    math.fsum(finite_after) / len(finite_after)
+                    if finite_after and not cont["non_finite_candidate"]
+                    else None
+                ),
+                "mean_delta": cont["mean_delta"],
+                "mean_raw_delta": cont["mean_raw_delta"],
+                "wilcoxon": cont["wilcoxon"],
+                "bootstrap_ci": cont["bootstrap_ci"],
+                "non_finite_candidate": cont["non_finite_candidate"],
+            }
+    if sanity is None and (original.answers or trained.answers):
+        sanity = check_generation_sanity(
+            original.answers,
+            trained.answers,
+            eos_base=original.answers_eos or None,
+            eos_trained=trained.answers_eos or None,
+        )
     return {
         "metric": original.metric,
         **{key: statistics[key] for key in ("n", "better", "worse", "ties")},
         **{key: statistics[key] for key in ("p_value", "delta", "interval", "confidence")},
+        **continuous_extra,
         "unscored": unscored,
         "verdict": verdict,
         "examples": [dict(example) for example in shown],
+        **({"generation_sanity": sanity.as_dict()} if sanity is not None else {}),
         **(
             {"pass_at_k": {"original": dict(original.passes), "trained": dict(trained.passes)}}
             if original.passes or trained.passes

@@ -56,8 +56,15 @@ What would be unsafe is made impossible:
   weight unless the current stream is the default stream of the buffer's device and no capture is
   running.
 - A ``torch.compile`` region: ``torch.compiler.is_compiling()`` is tested first, so a traced graph
-  holds bitsandbytes' own decode, whose operators carry fake kernels (bitsandbytes 0.50.2
-  ``_ops.py:162-212``, ``:298-330``), never the buffer.
+  never holds the buffer. For a switched layer it holds the same kernel as a Triton operation that
+  writes a new tensor (:func:`_traced`, ``actuator::decode_nf4``), which the compiler schedules
+  with the graph around it, one launch a decode, as Unsloth's compiled blocks hold its decode
+  (Unsloth 2026.11.9 ``unsloth/kernels/nf4.py:288-375``, called while compiling at ``:398-405``);
+  for any other layer, bitsandbytes' own decode, whose operators carry fake kernels
+  (bitsandbytes 0.50.2 ``_ops.py:162-212``, ``:298-330``), three launches. The compiler re-emits a
+  Triton kernel it holds with floating-point fusion on, so the kernel's products are
+  ``libdevice.mul_rn``, which is never contracted into a multiply-add, and the decode keeps
+  bitsandbytes' two roundings of the scale inside a graph too (Unsloth's ``_mul``, ``:28-40``).
 
 No check on a tensor can see the remaining misuse: code that keeps the returned tensor across a
 second call and reads it afterwards reads the second weight.
@@ -76,6 +83,8 @@ from typing import Any
 
 import torch
 
+from actuator.adapters.trl.fastpath import checkpoint
+
 __all__ = ["counts", "dequantize", "install"]
 
 _ELEMENTS = 4096
@@ -84,8 +93,13 @@ _ELEMENTS = 4096
 _KERNEL: Any = None
 """The Triton kernel, built on the first :func:`install` that has a weight to switch."""
 
-_FUNCTION: Any = None
-"""The autograd function of a switched layer's forward, built on its first use."""
+_OPERATION: Any = None
+"""``actuator::decode_nf4``, the kernel as a Triton operation a compiled graph holds, registered on
+first use (:func:`_operation`)."""
+
+_SWITCHED = "actuator_nf4_switched"
+"""The attribute :func:`install` sets on a layer it switched, which a compiled graph reads (a
+plain attribute, not the weak mapping, so the trace guards on it)."""
 
 _REFUSAL: str | None = None
 """Why the kernel does not run in this process, once found; every later install reports it."""
@@ -111,6 +125,7 @@ _COUNTS = dict.fromkeys(
     (
         "eager_kernel",
         "eager_bitsandbytes",
+        "traced_kernel",
         "traced_bitsandbytes",
         "eager_bitsandbytes_forward",
         "traced_bitsandbytes_forward",
@@ -135,12 +150,13 @@ def counts() -> dict[str, int]:
     forward did, less a fused MLP's down weight where it stops before that product (:mod:`.lora`
     says where).
 
-    Inside a compiled graph every decode is bitsandbytes', since :func:`dequantize` tests
-    ``torch.compiler.is_compiling()`` first, and the graph repeats what torch traced on every call
-    it serves without running this module's Python: ``traced_bitsandbytes`` counts the decodes a
-    trace holds (its forward's and its backward's) and ``traced_bitsandbytes_forward`` the switched
-    layers' forwards it holds that run bitsandbytes' own forward, one per decode or forward each
-    time a layer is traced, not per call; the compiled region's own report counts its calls."""
+    Inside a compiled graph a switched layer's decode is the kernel as a Triton operation
+    (:func:`_traced`) and any other layer's is bitsandbytes', and the graph repeats what torch
+    traced on every call it serves without running this module's Python: ``traced_kernel`` and
+    ``traced_bitsandbytes`` count the decodes a trace holds (its forward's and its backward's) and
+    ``traced_bitsandbytes_forward`` the switched layers' forwards it holds that run bitsandbytes'
+    own forward, one per decode or forward each time a layer is traced, not per call; the compiled
+    region's own report counts its calls."""
     return dict(_COUNTS)
 
 
@@ -166,11 +182,16 @@ def dequantize(module: Any) -> Any:
     For a layer :func:`install` switched, called outside a compiled graph, on the default stream of
     the layer's device, with no CUDA graph being captured, the weight is decoded in one launch into
     the shared buffer and the tensor returned is valid only until the next call (see the module's
-    documentation). Otherwise it is bitsandbytes' own function's result, a new tensor. Which of the
-    two ran is counted (:func:`counts`)."""
+    documentation). Inside a compiled graph, for a switched layer, it is the same kernel as a
+    Triton operation's result, a new tensor (:func:`_traced`). Otherwise it is bitsandbytes' own
+    function's result, a new tensor. Which ran is counted (:func:`counts`)."""
     import torch
 
-    if not torch.compiler.is_compiling():
+    if torch.compiler.is_compiling():
+        if getattr(module, _SWITCHED, False):
+            _count_call(True, "kernel")
+            return _traced(module)
+    else:
         slot = _MODULES.get(module)
         # Equal streams are on one device, so the kernel also launches on the buffer's device
         # (Triton launches on the current device, triton 3.7.1 ``runtime/jit.py:713-714``).
@@ -214,6 +235,9 @@ def install(model: Any) -> dict[str, Any]:
     why = _REFUSAL if _REFUSAL is not None else _prove(candidates)
     if why is not None:
         return _report(0, why, skipped)
+    # The operation a compiled graph holds is registered here, outside any trace: torch's compiler
+    # does not trace ``torch.library.triton_op`` itself (``torch/_library`` is on its skip list).
+    _operation()
     for _, module in candidates:
         module.forward = types.MethodType(_forward, module)
     return _report(len(candidates), None, skipped)
@@ -298,6 +322,7 @@ def _prove(candidates: list[tuple[str, Any]]) -> str | None:
         return _REFUSAL
     for _, module in candidates:
         _MODULES[module] = slots[(module.weight.device, module.weight.quant_state.dtype)]
+        setattr(module, _SWITCHED, True)
     return None
 
 
@@ -320,33 +345,88 @@ def _slots(candidates: list[tuple[str, Any]]) -> dict[Any, _Slot]:
     return _SLOTS
 
 
-def _decode(kernel: Any, module: Any, buffer: Any) -> Any:
-    """One launch of ``kernel`` decoding ``module``'s weight into the front of ``buffer``, on the
-    current stream; returns that part of the buffer shaped as the weight."""
-    import torch
-
+def _arguments(module: Any) -> tuple:
+    """The kernel's tensor arguments for ``module``'s weight, its element count and its block
+    sizes, the same for the eager launch (:func:`_decode`) and the traced one (:func:`_traced`)."""
     weight = module.weight
     state = weight.quant_state
-    numel = state.shape.numel()
-    out = buffer[:numel].view(state.shape)
     if state.nested:
         inner = state.state2
         absmax2, code2, offset, blocksize2 = inner.absmax, inner.code, state.offset, inner.blocksize
     else:
         # Not read by the kernel without double quantization; any pointer will do.
         absmax2, code2, offset, blocksize2 = state.absmax, state.absmax, state.absmax, 1
-    blocks = max(1, _ELEMENTS // state.blocksize)
-    n_blocks = -(-numel // state.blocksize)
+    return (
+        (weight.data, state.absmax, absmax2, code2, offset, state.code),
+        state.shape.numel(),
+        state.blocksize,
+        blocksize2,
+    )
+
+
+def _traced(module: Any) -> Any:
+    """``module``'s weight decoded by the kernel as a Triton operation, into a new tensor: the decode
+    a compiled graph holds for a switched layer."""
+    tensors, numel, blocksize, blocksize2 = _arguments(module)
+    state = module.weight.quant_state
+    return _operation()(
+        *tensors, numel, list(state.shape), state.dtype, blocksize, blocksize2, bool(state.nested)
+    )
+
+
+def _operation() -> Any:
+    """``actuator::decode_nf4``, the kernel registered as a Triton operation (torch's
+    ``torch.library.triton_op``), defined on first use."""
+    global _OPERATION
+    if _OPERATION is None:
+        from torch.library import triton_op, wrap_triton
+
+        kernel = _kernel()
+
+        @triton_op("actuator::decode_nf4", mutates_args=())
+        def decode_nf4(
+            packed: torch.Tensor,
+            absmax: torch.Tensor,
+            absmax2: torch.Tensor,
+            code2: torch.Tensor,
+            offset: torch.Tensor,
+            code: torch.Tensor,
+            numel: int,
+            shape: list[int],
+            dtype: torch.dtype,
+            blocksize: int,
+            blocksize2: int,
+            nested: bool,
+        ) -> torch.Tensor:
+            out = torch.empty(shape, dtype=dtype, device=packed.device)
+            blocks = max(1, _ELEMENTS // blocksize)
+            n_blocks = (numel + blocksize - 1) // blocksize
+            wrap_triton(kernel)[((n_blocks + blocks - 1) // blocks,)](
+                packed, absmax, absmax2, code2, offset, code, out, numel,
+                BLOCKSIZE=blocksize, BLOCKSIZE2=blocksize2, NESTED=nested, BLOCKS=blocks,
+                num_warps=4,
+            )
+            return out
+
+        _OPERATION = torch.ops.actuator.decode_nf4
+    return _OPERATION
+
+
+def _decode(kernel: Any, module: Any, buffer: Any) -> Any:
+    """One launch of ``kernel`` decoding ``module``'s weight into the front of ``buffer``, on the
+    current stream; returns that part of the buffer shaped as the weight."""
+    import torch
+
+    tensors, numel, blocksize, blocksize2 = _arguments(module)
+    state = module.weight.quant_state
+    out = buffer[:numel].view(state.shape)
+    blocks = max(1, _ELEMENTS // blocksize)
+    n_blocks = -(-numel // blocksize)
     kernel[(-(-n_blocks // blocks),)](
-        weight.data,
-        state.absmax,
-        absmax2,
-        code2,
-        offset,
-        state.code,
+        *tensors,
         out,
         numel,
-        BLOCKSIZE=state.blocksize,
+        BLOCKSIZE=blocksize,
         BLOCKSIZE2=blocksize2,
         NESTED=state.nested,
         BLOCKS=blocks,
@@ -363,6 +443,7 @@ def _kernel() -> Any:
     if _KERNEL is None:
         import triton
         import triton.language as tl
+        from triton.language.extra import libdevice
 
         @triton.jit
         def decode_nf4(
@@ -385,16 +466,17 @@ def _kernel() -> Any:
             live = block < (numel + BLOCKSIZE - 1) // BLOCKSIZE
             if NESTED:
                 index = tl.load(absmax + block, mask=live, other=0).to(tl.int32)
-                scale = tl.load(code2 + index) * tl.load(
-                    absmax2 + block // BLOCKSIZE2, mask=live, other=0.0
+                scale = libdevice.mul_rn(
+                    tl.load(code2 + index),
+                    tl.load(absmax2 + block // BLOCKSIZE2, mask=live, other=0.0),
                 )
                 scale = scale + tl.load(offset)
             else:
                 scale = tl.load(absmax + block, mask=live, other=0.0)
             byte_at = block[:, None] * (BLOCKSIZE // 2) + tl.arange(0, BLOCKSIZE // 2)[None, :]
             byte = tl.load(packed + byte_at, mask=byte_at < (numel + 1) // 2, other=0)
-            high = tl.load(code + (byte >> 4).to(tl.int32)) * scale[:, None]
-            low = tl.load(code + (byte & 15).to(tl.int32)) * scale[:, None]
+            high = libdevice.mul_rn(tl.load(code + (byte >> 4).to(tl.int32)), scale[:, None])
+            low = libdevice.mul_rn(tl.load(code + (byte & 15).to(tl.int32)), scale[:, None])
             weight_at = block[:, None] * BLOCKSIZE + tl.arange(0, BLOCKSIZE)[None, :]
             weights = tl.interleave(high, low).to(out.dtype.element_ty)
             tl.store(out + weight_at, weights, mask=weight_at < numel)
@@ -405,7 +487,9 @@ def _kernel() -> Any:
 
 def _forward(self: Any, x: Any) -> Any:
     """A switched ``Linear4bit``'s forward: this module's autograd function where the input needs
-    a gradient and bitsandbytes has set the layer's compute dtype, bitsandbytes' own forward
+    a gradient and bitsandbytes has set the layer's compute dtype, :func:`dequantize` directly
+    during the engine checkpoint's no-gradient forward pass (:func:`checkpoint.forwarding`) so both
+    passes of a compiled layer run the same one-launch decode, and bitsandbytes' own forward
     otherwise.
 
     bitsandbytes 0.50.2 splits its own 4-bit product on whether a gradient is needed
@@ -413,10 +497,10 @@ def _forward(self: Any, x: Any) -> Any:
     GPU and the shape chooses, multiplies by the codes without decoding the whole weight
     (``backends/cuda/ops.py:584-811``, ``:934-982``); with one it runs its autograd function, whose
     backward decodes the weight into a new tensor (``autograd/_functions.py:365-386``). So
-    generation and every forward under ``torch.no_grad`` keep bitsandbytes' path, and a training
-    forward and its backward decode through :func:`dequantize`: with the kernel outside a compiled
-    graph, with bitsandbytes' decode inside one. Each forward that runs bitsandbytes' own is
-    counted (:func:`counts`).
+    generation and every forward under ``torch.no_grad`` outside the engine's checkpoint keep
+    bitsandbytes' path, and a training forward and its backward decode through :func:`dequantize`:
+    with the kernel outside a compiled graph, with ``actuator::decode_nf4`` inside one. Each
+    forward that runs bitsandbytes' own is counted (:func:`counts`).
 
     For the product the input and the bias are cast to the dtype bitsandbytes keeps on the layer as
     ``compute_dtype`` (the input's own where that is ``None``), the layer's own bias is left as it
@@ -426,38 +510,38 @@ def _forward(self: Any, x: Any) -> Any:
     from construction (``nn/modules.py:569-570``); a layer built without one runs bitsandbytes'
     forward until that forward has set it from an input (``nn/modules.py:575-591``,
     ``:622-624``)."""
-    import torch
-
-    if not (torch.is_grad_enabled() and x.requires_grad and self.compute_type_is_set):
+    if not self.compute_type_is_set:
         _count_call(torch.compiler.is_compiling(), "bitsandbytes_forward")
         return type(self).forward(self, x)
     compute = x.dtype if self.compute_dtype is None else self.compute_dtype
     bias = None if self.bias is None else self.bias.to(compute)
-    return _function().apply(x.to(compute), bias, self).to(x.dtype)
+    if torch.is_grad_enabled() and x.requires_grad:
+        return _Linear4bitFunction.apply(x.to(compute), bias, self).to(x.dtype)
+    if not torch.is_grad_enabled() and checkpoint.forwarding():
+        return torch.nn.functional.linear(
+            x.to(compute), dequantize(self).to(compute), bias
+        ).to(x.dtype)
+    _count_call(torch.compiler.is_compiling(), "bitsandbytes_forward")
+    return type(self).forward(self, x)
 
 
-def _function() -> Any:
+class _Linear4bitFunction(torch.autograd.Function):
     """``y = x W^T + b`` for a switched layer, with ``W`` decoded by :func:`dequantize` in the
     forward and again in the backward, never kept between them: ``dL/dx = (dL/dy) W`` and
-    ``dL/db`` the sum of ``dL/dy`` over every row; the frozen 4-bit weight gets no gradient."""
-    global _FUNCTION
-    if _FUNCTION is None:
-        import torch
+    ``dL/db`` the sum of ``dL/dy`` over every row; the frozen 4-bit weight gets no gradient.
+    Defined at module level so compiling a layer that enters :func:`_forward` for the first time
+    inside a trace never executes a class definition under Dynamo."""
 
-        class Linear4bitFunction(torch.autograd.Function):
-            @staticmethod
-            def forward(ctx: Any, x: Any, bias: Any, module: Any) -> Any:
-                ctx.module = module
-                return torch.nn.functional.linear(x, dequantize(module).to(x.dtype), bias)
+    @staticmethod
+    def forward(ctx: Any, x: Any, bias: Any, module: Any) -> Any:
+        ctx.module = module
+        return torch.nn.functional.linear(x, dequantize(module).to(x.dtype), bias)
 
-            @staticmethod
-            def backward(ctx: Any, grad: Any) -> Any:
-                grad_x = grad_bias = None
-                if ctx.needs_input_grad[0]:
-                    grad_x = grad @ dequantize(ctx.module).to(grad.dtype)
-                if ctx.needs_input_grad[1]:
-                    grad_bias = grad.reshape(-1, grad.shape[-1]).sum(0)
-                return grad_x, grad_bias, None
-
-        _FUNCTION = Linear4bitFunction
-    return _FUNCTION
+    @staticmethod
+    def backward(ctx: Any, grad: Any) -> Any:
+        grad_x = grad_bias = None
+        if ctx.needs_input_grad[0]:
+            grad_x = grad @ dequantize(ctx.module).to(grad.dtype)
+        if ctx.needs_input_grad[1]:
+            grad_bias = grad.reshape(-1, grad.shape[-1]).sum(0)
+        return grad_x, grad_bias, None

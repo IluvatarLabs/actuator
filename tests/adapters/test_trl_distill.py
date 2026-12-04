@@ -25,25 +25,11 @@ def _recipe_document(*, steps: int = 2) -> dict:
             "teacher_model": MODEL,
             "temperature": 2.0,
         },
+        "training": {"distill_weight": 0.25},
         "budget": {"steps": steps},
         "preserve": [
-            {
-                "probe": "gsm8k-mini",
-                "setpoint": {"kind": "absolute", "value": 0.1},
-                "sensor": "probe.kl",
-            },
             {"probe": "format-invariants", "setpoint": "no-regression"},
         ],
-        "controllers": {
-            "teacher_fidelity": {
-                "law": "pi",
-                "mode": "guard",
-                "knob": "distill.weight",
-                "bounds": [0.25, 2.0],
-                "gains": {"k_p": 1.0, "k_i": 0.1},
-            }
-        },
-        "guardrails": ["nan_halt"],
         "report": "out/distill-build/",
     }
 
@@ -54,7 +40,6 @@ def _trainer(*, weight: float = 0.5, temperature: float = 2.0, max_steps: int = 
     from trl import SFTConfig
 
     from actuator.adapters.trl.distill import ActuatorDistillTrainer
-    from actuator.adapters.trl.trainers import AnchorProbes
 
     torch.manual_seed(0)
     tokenizer = AutoTokenizer.from_pretrained(MODEL)
@@ -80,11 +65,6 @@ def _trainer(*, weight: float = 0.5, temperature: float = 2.0, max_steps: int = 
         use_liger_kernel=False,
         loss_type="nll",
     )
-    probes = AnchorProbes.from_texts(
-        ("two plus two equals four", "the capital of france is paris"),
-        tokenizer,
-        max_length=16,
-    )
     return ActuatorDistillTrainer(
         model=student,
         teacher_model=teacher,
@@ -92,8 +72,6 @@ def _trainer(*, weight: float = 0.5, temperature: float = 2.0, max_steps: int = 
         args=args,
         train_dataset=dataset,
         processing_class=tokenizer,
-        distill_probes=probes,
-        probe_mask_policy="shifted_attention",
         distill_weight=weight,
         distill_temperature=temperature,
     )
@@ -118,12 +96,10 @@ def test_teacher_is_frozen_and_the_combined_loss_reaches_only_student_parameters
 def test_appliance_builds_the_explicit_teacher_distillation_path() -> None:
     from actuator.adapters.trl.appliance import build_trainer
     from actuator.adapters.trl.distill import ActuatorDistillTrainer
-    from actuator.recipes.compile import compile_recipe
     from actuator.recipes.schema import parse_recipe
 
-    document = _recipe_document()
-    compiled = compile_recipe(parse_recipe(document, source="<distill-build>"))
-    trainer, _tokenizer = build_trainer(compiled.recipe, compiled)
+    recipe = parse_recipe(_recipe_document(), source="<distill-build>")
+    trainer, _tokenizer = build_trainer(recipe)
     assert isinstance(trainer, ActuatorDistillTrainer)
     assert trainer.actuator_distill.teacher_source == MODEL
     assert trainer.actuator_distill.temperature == pytest.approx(2.0)

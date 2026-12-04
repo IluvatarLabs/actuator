@@ -8,8 +8,8 @@ key the author typed.
 
 **Why it lives in ``actuator/recipes``.** pydantic and pyyaml enter the tree
 through the config packages only (``THIRD_PARTY_SANCTIONS`` in
-``tests/test_import_purity.py``), and a search spec is a config document like
-``native.py``'s and ``workflow.py``'s. :mod:`actuator.search` holds the driver,
+``tests/test_import_purity.py``), and a search spec is a config document alongside
+``schema.py``. :mod:`actuator.search` holds the driver,
 the selection rules and the result document, and stays stdlib at import.
 
 The refusals carry the honesty rules, and each is checked against the base
@@ -70,7 +70,6 @@ from pydantic import (
 )
 
 from actuator.errors import ActuatorRefusal
-from actuator.recipes.compile import CompiledRecipe
 from actuator.recipes.flows import validate_document
 from actuator.recipes.schema import ApplianceRecipe, load_recipe
 
@@ -384,44 +383,33 @@ def load_search_spec(path: str | Path) -> tuple[SearchSpec, dict[str, Any], Appl
 
 
 def _refusals(recipe: ApplianceRecipe, probe: str | None) -> list[str]:
-    """Why the base recipe cannot be this search's reference run; empty when it can.
-
-    ``actuator validate``'s refusals, read the way ``_cmd_validate`` reads them
-    (a raised refusal, or a preflight report that is not ok), and
-    :func:`sandbox_refusal`.
-    """
+    """Why the base recipe cannot be this search's reference run; empty when it can."""
     try:
-        compiled, report = validate_document(recipe)
+        validated, report = validate_document(recipe)
     except ActuatorRefusal as exc:
         return [f"`actuator validate` refuses it: {exc}"]
-    # `explain` renders one line per finding, in order, in the recipe's own keys.
-    problems = [
-        f"`actuator validate` refuses it: {line}"
-        for finding, line in zip(report.findings, compiled.explain(report))
-        if finding.severity == "refuse"
-    ]
-    sandbox = sandbox_refusal(compiled, probe)
+    problems = [f"`actuator validate` refuses it: {err}" for err in getattr(report, "errors", ())]
+    if not getattr(report, "ok", True) and not problems:
+        problems.append("`actuator validate` refused the base recipe")
+    sandbox = sandbox_refusal(validated, probe)
     return problems + ([sandbox] if sandbox else [])
 
 
-def sandbox_refusal(compiled: CompiledRecipe, probe: str | None) -> str | None:
+def sandbox_refusal(recipe: ApplianceRecipe, probe: str | None) -> str | None:
     """Why a recipe cannot be a run of a search on ``probe``, or ``None``.
 
-    The anchored trainer puts the first prompts of the pack a controller loop
-    regulates (``CompiledRecipe.regulated_probe``) into the training loss, so a
-    run regulating the objective pack would be ranked and reported on items its
-    training read. A ``choices`` value can move a controller's ``preserve`` link
-    onto the objective pack, so the driver applies this to every trial's recipe.
+    Ensures training never consumes prompts from the search objective pack.
     """
-    if probe is None or compiled.regulated_probe != probe:  # an lm-eval task is no pack
+    if probe is None:
         return None
-    return (
-        f"its controller loop regulates {probe!r}, the objective pack: the anchored "
-        "trainer puts that pack's first prompts into the training loss, so the search "
-        "would rank and report on items training read (trials may not read "
-        "the unseen split). Declare the objective on a preserve pack no controller "
-        "regulates."
-    )
+    ctrl = recipe.control if isinstance(recipe.control, Mapping) else {}
+    preserve_cfg = ctrl.get("preserve") if isinstance(ctrl, Mapping) else None
+    if isinstance(preserve_cfg, Mapping) and preserve_cfg.get("pack") == probe:
+        return (
+            f"control.preserve anchors on {probe!r}, the search objective pack, which would "
+            "leak evaluation items into training. Use a different objective pack or anchor."
+        )
+    return None
 
 
 def write_recipe(path: str | Path, document: Mapping[str, Any]) -> Path:

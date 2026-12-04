@@ -30,6 +30,7 @@ RUN apt-get update \
 # metadata.
 COPY pyproject.toml uv.lock LICENSE /opt/actuator-src/
 COPY actuator /opt/actuator-src/actuator
+COPY recipes/catalog /opt/actuator-src/recipes/catalog
 COPY scripts/install.sh /opt/actuator-src/scripts/install.sh
 
 # uv's download cache goes once the environment is made: nothing reads it afterwards.

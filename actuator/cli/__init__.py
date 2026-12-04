@@ -1,26 +1,24 @@
-"""``actuator`` — the appliance front door.
+"""``actuator`` — the command-line front door.
 
-    actuator train DATA [--model M] [--out DIR]   write a recipe from your data, then run it
-    actuator run <recipe.yaml>       reference -> calibrate -> steer -> guard -> receipt
-    actuator validate <recipe.yaml>  dry preflight: bindings, caps, refusals, no plant
-    actuator explain <run-dir>       render an existing receipt, deterministically
-    actuator explain <run-dir> --json  the receipt, explained, as JSON
-    actuator init probe-pack <name>  scaffold a pip-installable pack
-    actuator packs list              installed packs, validated, refusals shown
+Primary commands (10 verbs):
 
-**Quiet by default; ``--verbose`` prints every detail.** A control system that
-narrates every step teaches an operator to stop reading it.
+    actuator ui                          open the web UI in your browser
+    actuator train DATA [flags]          auto-fit hardware, train, and compute a Verdict
+    actuator run RECIPE.yaml [flags]     execute a YAML recipe end-to-end
+    actuator chat MODEL [--compare]      talk to a model or compare against its base
+    actuator export MODEL --out DIR      export to GGUF/Ollama, vLLM, MLX, torchao, or adapter
+    actuator eval MODEL --eval SPEC      score a model or judge it against another
+    actuator push ARTIFACT --repo ID     upload a trained model to Hugging Face Hub
+    actuator merge CONFIG.yml --out DIR  merge checkpoints with mergekit and judge the result
+    actuator recipes [list | fetch ID]   browse presets and the production YAML catalog
+    actuator doctor                      inspect GPUs, VRAM, installed extras, and model fit
 
-**Errors are validation errors, never tracebacks.** Every refusal this tool can
-anticipate — a malformed document, a knob nothing can bind, a capability the host
-does not offer — is caught and printed as one line naming the recipe key that
-caused it. A genuine bug in Actuator still raises: swallowing that would make a
-defect indistinguishable from a refusal, which is the failure class this repo is
-about.
+More commands: ``abliterate``, ``data``, ``serve``, ``stop``, ``resume``, ``explain``,
+``agent-docs``, ``validate``, ``search``, ``watch``.
 
-**No LLM anywhere in ``explain``.** It is deterministic rendering, so the same
-receipt produces the same text forever and a diff between two runs is a diff
-between two runs.
+**Quiet by default; ``--verbose`` prints every detail.**
+**Errors are validation errors (exit 2), never tracebacks; internal defects exit 3.**
+**No LLM anywhere in ``explain``**: deterministic rendering from the run's recorded bytes.
 """
 
 from actuator.cli._main import build_parser, main

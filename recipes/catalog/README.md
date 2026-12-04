@@ -1,0 +1,96 @@
+# Actuator Production Recipe Catalog
+
+Ready-to-run YAML recipes across **1B to 70B** models, single consumer GPUs, multi-GPU FSDP2 clusters, and Apple Silicon Macs.
+
+Every recipe uses validated defaults (`r=16, alpha=16, dropout=0.0, weight_decay=0.01`, effective batch 8 for SFT; safe `1e-5` learning rate for DPO/KTO/ORPO; `2048`-token completions for GRPO), rolling checkpoints enabled out of the box, and Actuator's single-process **Before/After Verdict**.
+
+## Browse & Fetch from the CLI
+
+```bash
+# List every recipe in the catalog
+actuator recipes list
+
+# Copy a recipe into your working directory so you can customize it
+actuator recipes fetch sft/qwen3-4b-qlora --out my-recipe.yaml
+
+# Run any recipe directly
+actuator run recipes/catalog/sft/qwen3-4b-qlora.yaml
+```
+
+Machine-readable metadata for every recipe lives in [index.json](index.json).
+
+---
+
+## Supervised Fine-Tuning (`sft/`)
+
+| Recipe | Model | Precision / Adapter | Min VRAM | Hardware |
+| --- | --- | --- | --- | --- |
+| [qwen3-4b-qlora.yaml](sft/qwen3-4b-qlora.yaml) | `Qwen/Qwen3-4B` | 4-bit NF4 QLoRA | 8 GB | Consumer GPU / free Colab 15 GB GPU |
+| [qwen3-8b-lora.yaml](sft/qwen3-8b-lora.yaml) | `Qwen/Qwen3-8B` | bf16 LoRA | 24 GB | RTX 3090 / RTX 4090 / 24 GB L4 |
+| [qwen3-14b-qlora.yaml](sft/qwen3-14b-qlora.yaml) | `Qwen/Qwen3-14B` | 4-bit NF4 QLoRA | 16 GB | RTX 4080 / RTX 3090 / 24 GB L4 |
+| [qwen3-32b-qlora.yaml](sft/qwen3-32b-qlora.yaml) | `Qwen/Qwen3-32B` | 4-bit NF4 QLoRA + offload | 24 GB | RTX 3090 / RTX 4090 / 48 GB GPU |
+| [llama3.2-3b-qlora.yaml](sft/llama3.2-3b-qlora.yaml) | `meta-llama/Llama-3.2-3B-Instruct` | 4-bit NF4 QLoRA | 8 GB | RTX 3060 / RTX 4060 / free Colab GPU |
+| [llama3.1-8b-qlora.yaml](sft/llama3.1-8b-qlora.yaml) | `meta-llama/Llama-3.1-8B-Instruct` | 4-bit NF4 QLoRA | 12 GB | RTX 3060 12 GB / free Colab 15 GB GPU |
+| [llama3.3-70b-fsdp2-qlora.yaml](sft/llama3.3-70b-fsdp2-qlora.yaml) | `meta-llama/Llama-3.3-70B-Instruct` | FSDP2 4-bit QLoRA | 48 GB × 2–4 | Multi-GPU FSDP2 node |
+| [gemma4-e2b-qlora.yaml](sft/gemma4-e2b-qlora.yaml) | `google/gemma-4-E2B-it` | 4-bit NF4 QLoRA | 8 GB | Consumer GPU / free Colab 15 GB GPU |
+| [gemma4-e4b-lora.yaml](sft/gemma4-e4b-lora.yaml) | `google/gemma-4-E4B-it` | bf16 LoRA + canary | 16 GB | RTX 4080 / RTX 3090 / 24 GB L4 |
+| [qwen3.5-4b-qlora.yaml](sft/qwen3.5-4b-qlora.yaml) | `Qwen/Qwen3.5-4B` | 4-bit NF4 QLoRA (`fla`) | 12 GB | RTX 4070 / free Colab 15 GB GPU |
+| [mistral-7b-full-finetune.yaml](sft/mistral-7b-full-finetune.yaml) | `mistralai/Mistral-7B-Instruct-v0.3` | Full bf16 weights | 48 GB | 80 GB GPU or 2× 24 GB FSDP2 |
+| [apple-silicon-mlx-qwen3-4b.yaml](sft/apple-silicon-mlx-qwen3-4b.yaml) | `Qwen/Qwen3-4B` | MLX 4-bit affine LoRA | 16 GB unified | Apple M1 / Apple M2 / Apple M3 / Apple M4 |
+
+## Vision-Language Fine-Tuning (`vision/`)
+
+| Recipe | Model | Task Focus | Min VRAM | Hardware |
+| --- | --- | --- | --- | --- |
+| [gemma4-e2b-vision-qlora.yaml](vision/gemma4-e2b-vision-qlora.yaml) | `google/gemma-4-E2B-it` | Charts, captions, visual Q&A | 15 GB | Free Colab 15 GB GPU / 24 GB L4 |
+| [qwen3.5-4b-vision-qlora.yaml](vision/qwen3.5-4b-vision-qlora.yaml) | `Qwen/Qwen3.5-4B` | Multimodal Q&A | 15 GB | Free Colab 15 GB GPU / 24 GB L4 |
+| [qwen2.5-vl-7b-qlora.yaml](vision/qwen2.5-vl-7b-qlora.yaml) | `Qwen/Qwen2.5-VL-7B-Instruct` | Document OCR & diagrams | 16 GB | RTX 4080 / RTX 3090 / 24 GB L4 |
+| [llama3.2-11b-vision-qlora.yaml](vision/llama3.2-11b-vision-qlora.yaml) | `meta-llama/Llama-3.2-11B-Vision-Instruct` | General vision-language | 24 GB | RTX 3090 / RTX 4090 / 24 GB L4 |
+
+## Preference Alignment (`preference/`)
+
+| Recipe | Model | Method | Min VRAM | Highlights |
+| --- | --- | --- | --- | --- |
+| [dpo-qwen3-8b-qlora.yaml](preference/dpo-qwen3-8b-qlora.yaml) | `Qwen/Qwen3-8B` | DPO QLoRA | 16 GB | Safe `1e-5` learning rate, 1 epoch, Liger chunked loss |
+| [dpo-llama3.1-8b-lora.yaml](preference/dpo-llama3.1-8b-lora.yaml) | `meta-llama/Llama-3.1-8B-Instruct` | DPO bf16 LoRA | 24 GB | Full bf16 precision + Wilcoxon & EOS Verdict |
+| [kto-qwen3-4b-qlora.yaml](preference/kto-qwen3-4b-qlora.yaml) | `Qwen/Qwen3-4B` | KTO QLoRA | 12 GB | Unpaired thumbs-up / thumbs-down feedback |
+| [orpo-mistral-7b-qlora.yaml](preference/orpo-mistral-7b-qlora.yaml) | `mistralai/Mistral-7B-Instruct-v0.3` | ORPO QLoRA | 16 GB | Reference-free single-stage SFT + alignment |
+| [dpo-kl-preserved.yaml](preference/dpo-kl-preserved.yaml) | `Qwen/Qwen3-8B` | DPO + KL anchor | 16 GB | Live-batch KL preservation, adaptive beta, 50-item canary |
+
+## Reinforcement Learning & Agentic Training (`rl/`)
+
+| Recipe | Model | Setup | Min VRAM | Highlights |
+| --- | --- | --- | --- | --- |
+| [grpo-qwen3-4b-math-1gpu.yaml](rl/grpo-qwen3-4b-math-1gpu.yaml) | `Qwen/Qwen3-4B` | 1-GPU colocated GRPO | 15 GB | Colocated vLLM + `trl:accuracy_reward` (`math-verify`) |
+| [grpo-qwen3-8b-async-2gpu.yaml](rl/grpo-qwen3-8b-async-2gpu.yaml) | `Qwen/Qwen3-8B` | 2-GPU decoupled Async GRPO | 24 GB × 2 | Dedicated vLLM server + async rollout pool + curriculum |
+| [grpo-verifiers-env.yaml](rl/grpo-verifiers-env.yaml) | `Qwen/Qwen3-8B` | `vf:` environment RL | 24 GB × 2 | Native Prime Intellect `verifiers` adapter + token stitching |
+| [grpo-harbor-coding-agent.yaml](rl/grpo-harbor-coding-agent.yaml) | `Qwen/Qwen3-8B` | `harbor:` Docker coding RL | 24 GB × 2 | Isolated container tests + timeout resilience |
+| [grpo-python-code-exec.yaml](rl/grpo-python-code-exec.yaml) | `Qwen/Qwen3-4B` | Built-in `env:python-exec` | 15 GB | Zero-config sandboxed Python runner + adaptive entropy |
+| [grpo-llm-judge-rubric.yaml](rl/grpo-llm-judge-rubric.yaml) | `Qwen/Qwen3-4B` | `judge:` rubric RL | 16 GB | Async LLM-as-a-judge reward + blind A/B Verdict |
+
+## Knowledge Distillation (`distill/`)
+
+| Recipe | Student ← Teacher | Mode | Min VRAM | Highlights |
+| --- | --- | --- | --- | --- |
+| [distill-on-policy-14b-to-4b.yaml](distill/distill-on-policy-14b-to-4b.yaml) | `Qwen3-4B` ← `Qwen3-14B` | On-policy JSD | 48 GB | Student samples via vLLM; frozen teacher scores logits |
+| [distill-qlora-8b-to-3b.yaml](distill/distill-qlora-8b-to-3b.yaml) | `Llama-3.2-3B` ← `Llama-3.1-8B` | Off-policy QLoRA | 24 GB | Supervised + teacher KL on a single 24 GB card |
+
+## Merge, Remove Refusals & Export (`transform/`)
+
+| Recipe | Tool / Target | Command | Highlights |
+| --- | --- | --- | --- |
+| [merge-slerp-qwen3-8b.yaml](transform/merge-slerp-qwen3-8b.yaml) | SLERP (`mergekit`) | `actuator merge ...` | Layer-wise attention/MLP interpolation + parent Verdict |
+| [merge-ties-llama3.1-8b.yaml](transform/merge-ties-llama3.1-8b.yaml) | TIES (`mergekit`) | `actuator merge ...` | Sign-consensus multi-model merge + parent Verdict |
+| [abliterate-qwen3-8b.yaml](transform/abliterate-qwen3-8b.yaml) | Refusal removal (`heretic`) | `actuator abliterate ...` | Reports refusal drop, KL drift, and format preservation |
+| [export-gguf-ollama.yaml](transform/export-gguf-ollama.yaml) | GGUF + Ollama | `actuator export --gguf ...` | Multi-level quantization + imatrix + auto-judged against 16-bit |
+| [export-vllm-fp8.yaml](transform/export-vllm-fp8.yaml) | vLLM (`llm-compressor`) | `actuator export --vllm ...` | `FP8_DYNAMIC` or `W4A16` production serving checkpoint |
+
+## Customizing Any Recipe
+
+Every recipe in this catalog is plain YAML. Change `transform.dataset` to a local `.jsonl`, `.csv`, `.parquet`, or Hugging Face dataset, adjust `budget` or `training.engine` (`actuator`, `unsloth`, `trl`, `mlx`), and preview before spending GPU time:
+
+```bash
+actuator run my-recipe.yaml --dry-run
+```
+
+See the [Recipes & YAML Guide](../../docs/recipes.md) for the complete schema reference.

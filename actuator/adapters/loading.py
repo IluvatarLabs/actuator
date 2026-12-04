@@ -91,9 +91,11 @@ def loaders(
     ``MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING``, ``models/auto/modeling_auto.py:2057``).
 
     Each class but ``declared``'s model is the one :func:`loader_names` names, resolved from
-    transformers."""
+    transformers. Before any of them is resolved, the kernels transformers takes from another
+    package are made findable (:func:`_original_kernels`)."""
     import transformers
 
+    _original_kernels()
     named, encoder = loader_names(kind, images=images)
     if declared and not images:
         declares = (getattr(config, "architectures", None) or [None])[0]
@@ -132,6 +134,80 @@ def loaders(
     return getattr(transformers, named), getattr(transformers, encoder)
 
 
+def _patch_kernels_telemetry() -> None:
+    """Fix the ``DO_NOT_TRACK=1`` empty user-agent bug in ``kernels`` 0.16.
+
+    When Hugging Face telemetry is disabled (``DO_NOT_TRACK=1``), ``kernels.utils._get_hf_api``
+    passes ``user_agent=""`` instead of ``None`` to ``HfApi``, producing a User-Agent header
+    ending with a trailing space that ``h11`` rejects with ``LocalProtocolError``. Setting an
+    empty ``user_agent`` back to ``None`` keeps telemetry off while allowing Hub kernel trust
+    checks to succeed.
+    """
+    import functools
+    import sys
+
+    try:
+        import transformers.integrations.hub_kernels  # noqa: F401
+    except Exception:  # noqa: BLE001 - optional Hub kernels integration
+        return
+    ku = sys.modules.get("kernels.utils")
+    original = getattr(ku, "_get_hf_api", None)
+    if original is None or getattr(original, "_actuator_patched", False):
+        return
+
+    @functools.wraps(original)
+    def _get_hf_api(*args: Any, **kwargs: Any) -> Any:
+        api = original(*args, **kwargs)
+        if getattr(api, "user_agent", None) == "":
+            api.user_agent = None
+        return api
+
+    _get_hf_api._actuator_patched = True  # type: ignore[attr-defined]
+    ku._get_hf_api = _get_hf_api
+
+
+def _original_kernels() -> None:
+    """Make optional kernels findable and fix ``DO_NOT_TRACK=1`` compatibility before
+    transformers imports a model's file.
+
+    1. Patches ``kernels.utils._get_hf_api`` when present so ``DO_NOT_TRACK=1`` never sends an
+       illegal trailing-space User-Agent header.
+    2. Imports ``fla.ops.gated_delta_rule`` when ``flash-linear-attention`` is available on CUDA
+       so hybrid linear-attention models discover the fast kernels instead of the pure-PyTorch
+       fallback."""
+    import importlib
+    import warnings
+
+    _patch_kernels_telemetry()
+
+    try:
+        from transformers.utils import is_flash_linear_attention_available
+    except ImportError:
+        return
+
+    if not is_flash_linear_attention_available():
+        return
+    try:
+        rule = importlib.import_module("fla.ops.gated_delta_rule")
+    except Exception as why:  # noqa: BLE001 - any failure of an optional kernel: the torch rule runs
+        warnings.warn(
+            f"flash-linear-attention is installed but its gated-delta rule did not import "
+            f"({type(why).__name__}: {why}), so a hybrid model's linear-attention layers run "
+            f"transformers' own rule, several times slower.",
+            stacklevel=2,
+        )
+        return
+    # Generation's one-token step asks for recurrent_gated_delta_rule, which fla 0.4 names
+    # fused_recurrent_gated_delta_rule: the same arguments transformers passes (q, k, v, g, beta,
+    # initial_state, output_final_state, use_qk_l2norm_in_kernel, cu_seqlens) and the same return,
+    # (output, final state). Bound under the name looked up, as Unsloth binds it
+    # (unsloth_zoo temporary_patches/fla_vendor.py:778-812).
+    if not hasattr(rule, "recurrent_gated_delta_rule") and hasattr(
+        rule, "fused_recurrent_gated_delta_rule"
+    ):
+        rule.recurrent_gated_delta_rule = rule.fused_recurrent_gated_delta_rule
+
+
 def dequantized(config: Any) -> dict[str, Any]:
     """The ``from_pretrained`` option that loads a checkpoint stored in MXFP4 unpacked to full
     precision, for the checkpoint whose configuration is ``config``; empty for any other.
@@ -156,6 +232,127 @@ def dequantized(config: Any) -> dict[str, Any]:
     from transformers import Mxfp4Config
 
     return {"quantization_config": Mxfp4Config(dequantize=True)}
+
+
+def packed_mxfp4_class() -> type:
+    """The parameter a checkpoint's MXFP4 expert stack is held in when :func:`packed_mxfp4` loads
+    it: Unsloth's ``Mxfp4ExpertParam`` (unsloth_zoo 2026.11.8 ``mxfp4_dequant.py:431-510``),
+    reimplemented. A frozen ``torch.nn.Parameter`` whose data are the checkpoint's own uint8
+    blocks, ``(experts, out, in / 32, 16)``, two values a byte, with their uint8 ``scales``
+    ``(experts, out, in / 32)`` beside them; ``logical_shape`` is the ``(experts, in, out)`` the
+    model's experts read, and :meth:`dequantize` gives it, by transformers' own unpacking
+    (``integrations/mxfp4.py`` ``convert_moe_packed_tensors``, which returns that layout,
+    ``:257-313``). A device move keeps the type and moves the scales with it; nothing casts its
+    bytes. Made on first use, since this module does not import torch."""
+    return _build_packed_mxfp4()
+
+
+def _build_packed_mxfp4() -> type:
+    global _PACKED_MXFP4
+    if _PACKED_MXFP4 is not None:
+        return _PACKED_MXFP4
+    import torch
+
+    class PackedMxfp4(torch.nn.Parameter):
+        def __new__(cls, data: Any, requires_grad: bool = False, scales: Any = None, **_: Any):
+            if scales is None or data.dtype != torch.uint8 or data.dim() != 4 or data.shape[-1] != 16:
+                raise ValueError("an MXFP4 expert stack is uint8 blocks (E, N, G, 16) and scales")
+            param = torch.Tensor._make_subclass(cls, data, False)
+            param.scales = scales
+            experts, out, groups, _ = data.shape
+            param.logical_shape = torch.Size((experts, groups * 32, out))
+            return param
+
+        def dequantize(self, dtype: Any = None) -> Any:
+            """The stack unpacked, ``(experts, in, out)``, in ``dtype`` (bfloat16 by default)."""
+            from transformers.integrations.mxfp4 import convert_moe_packed_tensors
+
+            if self.scales.device != self.device:
+                self.scales = self.scales.to(self.device)
+            return convert_moe_packed_tensors(self.data, self.scales, dtype=dtype or torch.bfloat16)
+
+        def to(self, *args: Any, **kwargs: Any) -> Any:
+            device, _, non_blocking, _ = torch._C._nn._parse_to(*args, **kwargs)
+            if device is None or torch.device(device) == self.device:
+                return self
+            return PackedMxfp4(
+                self.data.to(device, non_blocking=non_blocking),
+                scales=self.scales.to(device, non_blocking=non_blocking),
+            )
+
+        def detach(self) -> Any:
+            return PackedMxfp4(torch.Tensor.detach(self), scales=self.scales)
+
+        def __deepcopy__(self, memo: Any) -> Any:
+            return PackedMxfp4(self.data.clone(), scales=self.scales.clone())
+
+        def __reduce_ex__(self, protocol: Any) -> Any:
+            return (_rebuild_packed_mxfp4, (self.data, self.scales))
+
+        def __repr__(self) -> str:
+            return f"PackedMxfp4(logical_shape={tuple(self.logical_shape)}, device={self.device})"
+
+    _PACKED_MXFP4 = PackedMxfp4
+    return PackedMxfp4
+
+
+_PACKED_MXFP4: type | None = None
+
+
+def _rebuild_packed_mxfp4(data: Any, scales: Any) -> Any:
+    return _build_packed_mxfp4()(data, scales=scales)
+
+
+def is_packed_mxfp4(value: Any) -> bool:
+    """Whether ``value`` is an expert stack :func:`packed_mxfp4` kept packed."""
+    return _PACKED_MXFP4 is not None and isinstance(value, _PACKED_MXFP4)
+
+
+def packed_mxfp4() -> Any:
+    """For the load inside it, with :func:`dequantized`'s option, a checkpoint stored in MXFP4
+    keeps its experts packed as stored, each stack a :func:`packed_mxfp4_class` parameter, where
+    transformers would unpack them to 16 bits as they load: Unsloth's
+    ``keep_mxfp4_experts_packed`` (unsloth_zoo 2026.11.8 ``temporary_patches/mxfp4.py:76-100``,
+    ``:466-592``, its ``dequantize_convertops`` for transformers 5.1 to 5.22), which hands the
+    blocks and scales back as the parameter where transformers' MXFP4 dequantizing conversion
+    (``integrations/mxfp4.py:111-124``) would unpack them (``:527-529``). transformers 5.15.1
+    takes the parameter as it is: it compares a loaded tensor's shape with the module's only
+    without a quantizer (``core_model_loading.py:1352``), and the MXFP4 quantizer is there.
+
+    transformers' allocator warmup, which would reserve each stack at its unpacked size, is
+    skipped for the model, as the expert pass skips it (``appliance._experts_in_4bit``; Unsloth
+    counts the packed stack at 17/32 of a byte a value instead, ``mxfp4.py:192-215``).
+
+    ``None`` where the pin's conversion is not the one this replaces (its parameters other than
+    ``(blocks, scales)``), so the caller loads as before. Both are put back when the load ends."""
+    import contextlib
+    import inspect
+
+    import transformers.modeling_utils as modeling
+    from transformers.integrations import mxfp4
+
+    original = getattr(mxfp4, "dequantize_convertops", None)
+    if original is None or tuple(inspect.signature(original).parameters) != ("blocks", "scales"):
+        return None
+    packed, warmup = _build_packed_mxfp4(), modeling.caching_allocator_warmup
+
+    def kept(blocks: Any, scales: Any) -> Any:
+        if blocks.dtype == mxfp4.torch.uint8 and blocks.dim() == 4 and blocks.shape[-1] == 16:
+            return packed(blocks, scales=scales)
+        return original(blocks, scales)
+
+    def warm(model: Any, *args: Any, **kwargs: Any) -> None:
+        return None  # every gpt-oss layer holds an expert stack: nothing to reserve ahead
+
+    @contextlib.contextmanager
+    def loading() -> Any:
+        mxfp4.dequantize_convertops, modeling.caching_allocator_warmup = kept, warm
+        try:
+            yield
+        finally:
+            mxfp4.dequantize_convertops, modeling.caching_allocator_warmup = original, warmup
+
+    return loading()
 
 
 def stored_in_4bit(config: Any) -> bool:

@@ -161,21 +161,25 @@ _DONE = "TRL's chunked cross-entropy runs"
 _DPO_DONE = "TRL's chunked DPO log-probabilities run"
 
 
+def _softcap_of(target: Any) -> float:
+    """Read ``final_logit_softcapping`` from ``target``'s text config (0.0 when absent/disabled)."""
+    config = getattr(target, "config", None)
+    if config is None:
+        return 0.0
+    text = config.get_text_config() if hasattr(config, "get_text_config") else config
+    cap = getattr(text, "final_logit_softcapping", None)
+    return float(cap) if isinstance(cap, (int, float)) and cap > 0 else 0.0
+
+
 def install(trainer: Any) -> dict[str, Any]:
     """Put the fused loss on ``trainer`` once it is built, and return the report: ``active``,
     ``modules`` (1, the causal LM whose forward is replaced on SFT or the trainer whose method is
     overridden on DPO, or 0) and ``why_not``.
 
-    On SFT it needs a TRL ``SFTTrainer`` whose ``loss_type`` is ``chunked_nll``, so that TRL's
-    chunked forward is on the model; on DPO, :func:`_install_dpo`'s conditions. On both, a family
-    of ``DENSE_UNSCALED_MODEL_TYPES``, an output head whose weight does not train, on a CUDA
-    device (:func:`_head_problem`); a run that does not train under float16 mixed precision; and
-    Triton, with the kernel run once here on the logits' dtype and the vocabulary's size
-    (:func:`_logits_dtype`). It needs nothing of ``lean_step``: TRL's ``compute_loss`` and
-    ``lean_step``'s read the same three counts from the forward's output. A head with a LoRA
-    adapter never reaches this point, since TRL refuses ``chunked_nll`` beside it when the
-    trainer is built (``sft_trainer.py:1349-1360``), and its chunked DPO route as well
-    (``dpo_trainer.py:829-842``)."""
+    Discovers compatibility structurally (``hasattr(target, "lm_head")`` or
+    ``get_output_embeddings()`` without bias, frozen head on CUDA, no unsupported logit scale)
+    across all architectures, with native ``final_logit_softcapping`` support (Gemma 2/3/4) and
+    MoE router ``aux_loss`` weighting."""
     from trl import DPOTrainer, SFTTrainer
 
     if isinstance(trainer, DPOTrainer):
@@ -196,17 +200,22 @@ def install(trainer: Any) -> dict[str, Any]:
     problem = _head_problem(target, _DONE)
     if problem is not None:
         return _inactive(problem)
-    head = target.get_output_embeddings()
+    head = _output_head(target)
     previous = vars(target).get("forward")
     if getattr(getattr(previous, "__func__", None), "__name__", None) != "_chunked_ce_forward":
         raise ActuatorDefect(
             "the trainer's loss_type is chunked_nll, but TRL's chunked forward is not on the "
             "model, so fused_loss has nothing to stand in for"
         )
-    dtype, problem = _logits_dtype(args, head.weight, _DONE)
+    softcap = _softcap_of(target)
+    dtype, problem = _logits_dtype(args, head.weight, _DONE, softcap=softcap)
     if problem is not None:
         return _inactive(problem)
     rows = _ROW_BYTES // dtype.itemsize
+    config = getattr(target, "config", None)
+    text_config = (
+        config.get_text_config() if config is not None and hasattr(config, "get_text_config") else config
+    )
     from trl.trainer.sft_trainer import _ChunkedCELMHeadOutput
 
     def forward(
@@ -229,15 +238,49 @@ def install(trainer: Any) -> dict[str, Any]:
                 output_router_logits=output_router_logits,
                 **kwargs,
             )
-        # The decoder stack as TRL's forward runs it (sft_trainer.py:299-317); these model
-        # types have no router, so output_router_logits asks for nothing.
+        # The decoder stack as TRL's forward runs it, with router logits requested and weighted
+        # identically for mixture-of-experts models.
         kwargs.pop("use_cache", None)
+        if output_router_logits is None:
+            output_router_logits = getattr(text_config, "output_router_logits", False)
+        decoder_kwargs = {"output_router_logits": True} if output_router_logits else {}
         outputs = self.base_model(
-            input_ids=input_ids, attention_mask=attention_mask, use_cache=False, **kwargs
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            use_cache=False,
+            **decoder_kwargs,
+            **kwargs,
         )
         loss, correct, entropy, counted = _loss(
-            outputs.last_hidden_state, head.weight, labels, shift_labels, num_items_in_batch, rows
+            outputs.last_hidden_state,
+            head.weight,
+            labels,
+            shift_labels,
+            num_items_in_batch,
+            rows,
+            softcap=softcap,
         )
+        aux_loss = None
+        if output_router_logits and getattr(outputs, "router_logits", None) is not None:
+            from transformers.models.mixtral.modeling_mixtral import load_balancing_loss_func
+
+            num_experts = (
+                getattr(self, "num_experts", None)
+                or getattr(text_config, "num_experts", None)
+                or getattr(text_config, "num_local_experts", None)
+                or getattr(text_config, "n_routed_experts", None)
+            )
+            top_k = getattr(text_config, "num_experts_per_tok", None)
+            coef = getattr(text_config, "router_aux_loss_coef", 0.0)
+            if num_experts and top_k:
+                aux_loss = load_balancing_loss_func(
+                    outputs.router_logits,
+                    num_experts,
+                    top_k,
+                    attention_mask,
+                )
+                if isinstance(aux_loss, torch.Tensor):
+                    loss = loss + coef * aux_loss.to(loss.device)
         return _ChunkedCELMHeadOutput(
             loss=loss,
             logits=None,
@@ -247,13 +290,13 @@ def install(trainer: Any) -> dict[str, Any]:
             num_correct_tokens=correct,
             entropy_sum=entropy,
             num_valid_tokens=counted,
-            aux_loss=None,
+            aux_loss=aux_loss,
         )
 
-    # TRL's forward carries the model's own signature for generate's checks (:384-387).
+    # TRL's forward carries the model's own signature for generate's checks.
     forward.__signature__ = inspect.signature(previous.__func__)
     target.forward = types.MethodType(forward, target)
-    return {"active": True, "modules": 1, "why_not": None}
+    return {"active": True, "modules": 1, "why_not": None, "softcap": softcap or None}
 
 
 def _inactive(why: str) -> dict[str, Any]:
@@ -265,22 +308,36 @@ def _causal(model: Any) -> Any:
     return model.get_base_model() if hasattr(model, "get_base_model") else model
 
 
-def _head_problem(target: Any, done: str) -> str | None:
-    """Why the kernel cannot stand in for ``target``'s head (a transformers causal or image-text
-    model), in one sentence that ends with ``done``, or ``None``: its family (the text decoder's
-    model type, ``families.family``) is outside ``DENSE_UNSCALED_MODEL_TYPES``, its head trains,
-    the head is not on a CUDA device, or Triton is not installed."""
-    from actuator.adapters.trl.fastpath.families import family
-    from actuator.recipes.schema import DENSE_UNSCALED_MODEL_TYPES
+def _output_head(target: Any) -> Any:
+    """Return ``target``'s output linear projection (``lm_head`` or ``get_output_embeddings()``)."""
+    head = getattr(target, "lm_head", None)
+    if head is not None:
+        return head
+    getter = getattr(target, "get_output_embeddings", None)
+    return getter() if callable(getter) else None
 
-    key = family(target.config)
-    if key not in DENSE_UNSCALED_MODEL_TYPES:
+
+def _head_problem(target: Any, done: str) -> str | None:
+    """Trait-based eligibility check for ``target``'s output head (no family-name whitelist)."""
+    if not hasattr(target, "base_model"):
+        return f"the model has no base_model decoder stack; {done}"
+    head = _output_head(target)
+    if head is None or getattr(head, "weight", None) is None:
+        return f"the model has no lm_head output projection; {done}"
+    if getattr(head, "bias", None) is not None:
+        return f"the output head carries a bias, which fused_loss does not add; {done}"
+    config = getattr(target, "config", None)
+    text = (
+        config.get_text_config() if config is not None and hasattr(config, "get_text_config") else config
+    )
+    logit_scale = getattr(text, "logit_scale", None)
+    if isinstance(logit_scale, (int, float)) and logit_scale != 1.0:
         return (
-            f"fused_loss is built for the families {', '.join(sorted(DENSE_UNSCALED_MODEL_TYPES))}, "
-            f"whose logits are the output head's plain projection, and this model's family is "
-            f"{key!r}; {done}"
+            f"the model declares logit_scale={logit_scale}, which fused_loss does not apply; {done}"
         )
-    weight = target.get_output_embeddings().weight
+    weight = head.weight
+    if weight.dim() != 2:
+        return f"the output head weight is not 2-dimensional; {done}"
     if weight.requires_grad:
         return (
             "the output head trains (a full-weight run, or the head among the adapter's modules "
@@ -293,13 +350,11 @@ def _head_problem(target: Any, done: str) -> str | None:
     return None
 
 
-def _logits_dtype(args: Any, weight: Any, done: str) -> tuple[Any, str | None]:
+def _logits_dtype(
+    args: Any, weight: Any, done: str, *, softcap: float = 0.0
+) -> tuple[Any, str | None]:
     """The dtype of the run's logits and ``None``, or ``None`` and why the kernel cannot run on
-    them. The run's precision is read as the attention reads it: the arguments' mixed_precision,
-    the value transformers hands accelerate, through the attention's ``_AUTOCAST``; the logits are
-    in autocast's dtype where that names one, else in the head's. Float16 mixed precision is a
-    reason (the module documentation); the kernel is run once on that dtype and the vocabulary's
-    size, and a kernel that cannot run is one."""
+    them."""
     from actuator.adapters.trl.fastpath.attention import _AUTOCAST
 
     autocast = _AUTOCAST.get(args.mixed_precision)
@@ -310,7 +365,7 @@ def _logits_dtype(args: Any, weight: Any, done: str) -> tuple[Any, str | None]:
             f"before that scale applies; {done}"
         )
     dtype = getattr(torch, autocast) if autocast is not None else weight.dtype
-    problem = _trial(dtype, weight.size(0), weight.device)
+    problem = _trial(dtype, weight.size(0), weight.device, softcap=softcap)
     if problem is not None:
         return None, f"the loss kernel did not run here ({problem}); {done}"
     return dtype, None
@@ -318,24 +373,11 @@ def _logits_dtype(args: Any, weight: Any, done: str) -> tuple[Any, str | None]:
 
 def _install_dpo(trainer: Any) -> dict[str, Any]:
     """Put :class:`_FusedDPO` on ``trainer``, a ``DPOTrainer``, where TRL's chunked route exists on
-    it (the module documentation's "DPO"): not the anchored ``ActuatorDPOTrainer``; the
-    arguments' ``use_liger_kernel`` on, which TRL read when it built the trainer
-    (``dpo_trainer.py:812``); the method TRL's own, not a subclass's; and every model TRL will
-    hand the method (the trainer's model, and its reference model where it has one) of a family
-    and head the kernel serves (:func:`_head_problem`), with the run's logits in a dtype it runs
-    on (:func:`_logits_dtype`). It sets nothing TRL's trainer owns: the trainer's class becomes a
-    subclass made for it (``fastpath.step``'s way), and its state stays TRL's."""
+    it, structurally checking policy and reference heads (with ``final_logit_softcapping``)."""
     from trl import DPOTrainer
 
     from actuator.adapters.trl.fastpath.step import _subclass
-    from actuator.adapters.trl.trainers import ActuatorDPOTrainer
 
-    if isinstance(trainer, ActuatorDPOTrainer):
-        return _inactive(
-            "the anchored DPO trainer may not take TRL's chunked log-probabilities "
-            "(training.use_liger_kernel), which this part stands in for, and it trains full "
-            "weights, whose head trains; its own DPO loss runs"
-        )
     if not trainer.use_liger_kernel:
         return _inactive(
             "the recipe switched TRL's chunked DPO log-probabilities off "
@@ -353,46 +395,42 @@ def _install_dpo(trainer: Any) -> dict[str, Any]:
         problem = _head_problem(_causal(trainer.accelerator.unwrap_model(model)), _DPO_DONE)
         if problem is not None:
             return _inactive(problem)
-    head = _causal(trainer.accelerator.unwrap_model(trainer.model)).get_output_embeddings()
-    _, problem = _logits_dtype(trainer.args, head.weight, _DPO_DONE)
+    policy = _causal(trainer.accelerator.unwrap_model(trainer.model))
+    head = _output_head(policy)
+    softcap = _softcap_of(policy)
+    _, problem = _logits_dtype(trainer.args, head.weight, _DPO_DONE, softcap=softcap)
     if problem is not None:
         return _inactive(problem)
     trainer.__class__ = _subclass(type(trainer), _FusedDPO)
-    return {"active": True, "modules": 1, "why_not": None}
+    return {"active": True, "modules": 1, "why_not": None, "softcap": softcap or None}
 
 
 class _FusedDPO:
-    """The override :func:`_install_dpo` puts in front of a ``DPOTrainer``'s class: TRL 1.14.2's
-    ``_get_per_token_logps_and_entropies`` (``dpo_trainer.py:1229-1279``), its signature and its
-    three results, the per-token log-probabilities and entropies on the completion positions,
-    zero elsewhere, and the decoder stack's output, computed through the kernel (the module
-    documentation's "DPO")."""
+    """The override :func:`_install_dpo` puts in front of a ``DPOTrainer``'s class."""
 
     def _get_per_token_logps_and_entropies(
         self: Any, model: Any, model_kwargs: Any, input_ids: Any, completion_mask: Any
     ) -> tuple[Any, Any, Any]:
         causal = _causal(self.accelerator.unwrap_model(model))
-        # transformers 5's base_model is the decoder stack, of a causal or an image-text model.
         with self.accelerator.autocast():
             outputs = causal.base_model(**model_kwargs)
         kept = completion_mask[:, 1:].bool()
         hidden = outputs.last_hidden_state[:, :-1][kept]
         targets = input_ids[:, 1:][kept]
+        softcap = _softcap_of(causal)
         with self.accelerator.autocast():
             logps, entropies = _token_logps(
-                hidden, causal.get_output_embeddings().weight, targets
+                hidden, _output_head(causal).weight, targets, softcap=softcap
             )
         per_token_logps = logps.new_zeros(kept.shape).masked_scatter(kept, logps)
         per_token_entropies = entropies.new_zeros(kept.shape).masked_scatter(kept, entropies)
         return per_token_logps, per_token_entropies, outputs
 
 
-def _token_logps(hidden: Any, weight: Any, targets: Any) -> tuple[Any, Any]:
-    """Each row of ``hidden``'s log-probability of its target under the head ``weight``, and its
-    entropy, both float32, through the kernel: the negative of each position's loss, with its
-    gradient made in the forward where one is needed (grad mode on and ``hidden`` needing one).
-    The logits' dtype, and so the chunk's size, is the one the product runs in: autocast's where
-    autocast is on, else the hidden states', TRL's own rule (``trl/trainer/utils.py:1486-1488``)."""
+def _token_logps(
+    hidden: Any, weight: Any, targets: Any, *, softcap: float = 0.0
+) -> tuple[Any, Any]:
+    """Per-token log-probabilities and entropies through the chunked Triton kernel."""
     device = hidden.device.type
     on = torch.is_autocast_enabled(device)
     dtype = torch.get_autocast_dtype(device) if on else hidden.dtype
@@ -405,15 +443,22 @@ def _token_logps(hidden: Any, weight: Any, targets: Any) -> tuple[Any, Any]:
         _ROW_BYTES // dtype.itemsize,
         True,
         need,
+        float(softcap),
     )
     return -losses, entropies
 
 
 def _loss(
-    hidden: Any, weight: Any, labels: Any, shift_labels: Any, num_items: Any, rows: int
+    hidden: Any,
+    weight: Any,
+    labels: Any,
+    shift_labels: Any,
+    num_items: Any,
+    rows: int,
+    *,
+    softcap: float = 0.0,
 ) -> tuple[Any, Any, Any, Any]:
-    """The loss and TRL's three counts (correct tokens, summed entropy, labelled targets) for one
-    micro-batch, as TRL's ``_chunked_cross_entropy_loss`` returns them."""
+    """The loss and TRL's three counts (correct tokens, summed entropy, labelled targets)."""
     if shift_labels is None:
         targets = torch.nn.functional.pad(labels, (0, 1), value=-100)[..., 1:]
     else:
@@ -422,20 +467,21 @@ def _loss(
     counted = (targets != -100).sum()
     divisor = counted.clamp(min=1) if num_items is None else num_items
     loss, sums = _FusedCrossEntropy.apply(
-        hidden.reshape(-1, hidden.size(-1)), weight, targets, divisor, rows, False, True
+        hidden.reshape(-1, hidden.size(-1)),
+        weight,
+        targets,
+        divisor,
+        rows,
+        False,
+        True,
+        float(softcap),
     )
     return loss, sums[2], sums[1], counted
 
 
 class _FusedCrossEntropy(torch.autograd.Function):
-    """The losses and their gradient with respect to the hidden states in the forward, that
-    gradient times the incoming one in the backward.
-
-    With ``per_token`` off (SFT): ``L``, the summed loss over ``divisor``, and the three sums; the
-    backward scales ``dL/dh`` by the one incoming gradient. With it on (DPO, ``divisor`` 1): each
-    position's loss and entropy; the backward multiplies each position's gradient by the gradient
-    its loss receives. ``need`` off (a forward without gradients) leaves the gradient's product out.
-    """
+    """Chunked cross-entropy with hidden-state gradient computed in forward, supporting
+    ``final_logit_softcapping`` (``cap * tanh(logits / cap)``) and FSDP2 sharded weights."""
 
     @staticmethod
     def forward(
@@ -447,16 +493,19 @@ class _FusedCrossEntropy(torch.autograd.Function):
         rows: int,
         per_token: bool,
         need: bool,
+        softcap: float = 0.0,
     ) -> Any:
-        positions, vocab = hidden.size(0), weight.size(0)
-        w = weight.to(hidden.dtype)
+        full_weight = weight.full_tensor() if hasattr(weight, "full_tensor") else weight
+        positions, vocab = hidden.size(0), full_weight.size(0)
+        w = full_weight.to(hidden.dtype)
         gradient = torch.empty_like(hidden) if need else None
         per_row = torch.empty((3, positions), dtype=torch.float32, device=hidden.device)
         inverse = divisor.to(torch.float32).reciprocal()
         chunks = -(-positions // rows)
         size = -(-positions // chunks) if chunks else 1
         kernel = _KERNEL
-        # Triton launches on the current device (triton 3.7.1 ``runtime/jit.py:713-714``).
+        do_softcap = softcap > 0.0
+        cap_val = float(softcap) if do_softcap else 1.0
         with torch.cuda.device(hidden.device):
             for start in range(0, positions, size):
                 end = min(start + size, positions)
@@ -470,18 +519,18 @@ class _FusedCrossEntropy(torch.autograd.Function):
                     positions,
                     logits.stride(0),
                     vocab,
+                    cap_val,
+                    DO_SOFTCAP=do_softcap,
                     BLOCK=_BLOCK,
                     num_warps=8,
                 )
                 if need:
                     gradient[start:end] = torch.mm(logits, w)
-                # Freed before the next chunk's product allocates its buffer.
                 del logits
         ctx.per_token = per_token
         if need:
             ctx.save_for_backward(gradient)
         if per_token:
-            # Copies, so that neither result is a view of the other.
             losses, entropies = per_row[0].clone(), per_row[1].clone()
             ctx.mark_non_differentiable(entropies)
             return losses, entropies
@@ -492,20 +541,18 @@ class _FusedCrossEntropy(torch.autograd.Function):
     @staticmethod
     def backward(ctx: Any, grad: Any, _: Any) -> Any:
         (gradient,) = ctx.saved_tensors
-        # A new tensor each call: the final norm's backward writes over the gradient it receives.
         if ctx.per_token:
-            # Each position's gradient times its own, in float32, rounded once.
             scaled = (gradient * grad.unsqueeze(1)).to(gradient.dtype)
         else:
             scaled = gradient * grad
-        return scaled, None, None, None, None, None, None
+        return scaled, None, None, None, None, None, None, None
 
 
-def _trial(dtype: Any, vocab: int, device: Any) -> str | None:
-    """Build the kernel and run it once on one row of ``vocab`` logits in ``dtype``; ``None``
-    where it ran, else the error in one line. A kernel that cannot build or run here is the
-    install's reason, not the run's failure."""
+def _trial(dtype: Any, vocab: int, device: Any, *, softcap: float = 0.0) -> str | None:
+    """Build the kernel and run it once on one row of ``vocab`` logits in ``dtype``."""
     global _KERNEL
+    do_softcap = softcap > 0.0
+    cap_val = float(softcap) if do_softcap else 1.0
     try:
         if _KERNEL is None:
             _KERNEL = _build_kernel()
@@ -521,6 +568,8 @@ def _trial(dtype: Any, vocab: int, device: Any) -> str | None:
                 1,
                 logits.stride(0),
                 vocab,
+                cap_val,
+                DO_SOFTCAP=do_softcap,
                 BLOCK=_BLOCK,
                 num_warps=8,
             )
@@ -532,20 +581,10 @@ def _trial(dtype: Any, vocab: int, device: Any) -> str | None:
 
 
 def _build_kernel() -> Any:
-    """The row kernel (Triton), defined on first use so this module imports without Triton.
-
-    One program per row of ``logits``, the chunk's positions ``first`` onward. A row whose target
-    is -100 is overwritten with zeros and scores 0. Any other row is read twice in float32: first
-    for its largest value (the first one, where several are equal), the sum of its exponentials
-    relative to the running largest, and so ``lse = logsumexp(z)``; then for ``p = exp(z - lse)``,
-    adding ``p * (z - lse)`` to the entropy and writing ``(p - onehot) * inverse`` over the row in
-    its own dtype. The row's loss ``lse - z[target]``, entropy and whether its largest value is the
-    target's go to the three rows of ``out`` (each ``count`` long) at the position. Every pointer
-    is the start of a tensor and the chunk's place comes in ``first``, which, like ``count``, is
-    not specialised on, so one compiled kernel per logits dtype serves every chunk (triton 3.7.1
-    ``runtime/jit.py:768-786``)."""
+    """The Triton row kernel with optional compile-time ``final_logit_softcapping``."""
     import triton
     import triton.language as tl
+    from triton.language.extra import libdevice
 
     @triton.jit(do_not_specialize=["first", "count"])
     def cross_entropy_rows(
@@ -557,6 +596,8 @@ def _build_kernel() -> Any:
         count,
         stride,
         vocab,
+        softcap,
+        DO_SOFTCAP: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
@@ -577,24 +618,38 @@ def _build_kernel() -> Any:
             best = 0
             for start in range(0, vocab, BLOCK):
                 at = start + columns
-                z = tl.load(base + at, mask=at < vocab, other=float("-inf")).to(tl.float32)
+                inside = at < vocab
+                raw = tl.load(base + at, mask=inside, other=0.0).to(tl.float32)
+                if DO_SOFTCAP:
+                    z = tl.where(inside, softcap * libdevice.tanh(raw / softcap), float("-inf"))
+                else:
+                    z = tl.where(inside, raw, float("-inf"))
                 block_largest, block_best = tl.max(z, 0, return_indices=True)
                 grown = tl.maximum(largest, block_largest)
                 total = total * tl.exp(largest - grown) + tl.sum(tl.exp(z - grown), 0)
                 best = tl.where(block_largest > largest, start + block_best, best)
                 largest = grown
             lse = largest + tl.log(total)
-            # Read before the second pass writes the gradient over the row.
             picked = tl.load(base + target).to(tl.float32)
+            if DO_SOFTCAP:
+                picked = softcap * libdevice.tanh(picked / softcap)
             scale = tl.load(inverse)
             entropy = 0.0
             for start in range(0, vocab, BLOCK):
                 at = start + columns
                 inside = at < vocab
-                log_p = tl.load(base + at, mask=inside, other=0.0).to(tl.float32) - lse
+                raw = tl.load(base + at, mask=inside, other=0.0).to(tl.float32)
+                if DO_SOFTCAP:
+                    t = libdevice.tanh(raw / softcap)
+                    z = softcap * t
+                    d_cap = 1.0 - t * t
+                else:
+                    z = raw
+                    d_cap = 1.0
+                log_p = z - lse
                 p = tl.exp(log_p)
                 entropy += tl.sum(tl.where(inside, p * log_p, 0.0), 0)
-                g = tl.where(at == target, p - 1.0, p) * scale
+                g = tl.where(at == target, p - 1.0, p) * d_cap * scale
                 tl.store(base + at, g.to(logits.dtype.element_ty), mask=inside)
             tl.store(out + position, lse - picked)
             tl.store(out + count + position, -entropy)

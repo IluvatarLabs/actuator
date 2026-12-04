@@ -4,25 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "actuator"
-version = "0.1.0"
+version = "0.2.0"
 description = "Fine-tune a language model on your own data, on your own machine, and find out whether it got better."
 license = "PolyForm-Noncommercial-1.0.0"
 license-files = ["LICENSE"]
-# tomllib is stdlib from 3.11 and the recipe loaders import it unconditionally.
 requires-python = ">=3.11"
-# NOTE: actuator.core and actuator.contract are stdlib-only by design (a
-# zero-torch kernel; the contract is the only import surface a host sees).
-#
-# The two base dependencies are the appliance's config surface and nothing else:
-# pydantic validates the recipes, which are YAML (read by pyyaml) or TOML (the stdlib's
-# tomllib), in the config-package style of Prime Intellect's prime-rl. They enter through
-# actuator/recipes and actuator/cli, and pyyaml also through actuator/doors, whose merge door
-# reads the user's mergekit YAML -- held to those packages by
-# tests/test_import_purity.py::test_third_party_imports_stay_inside_their_sanctioned_package.
-#
-# WHY base rather than an extra: `actuator validate` and `actuator explain` are
-# useful precisely on a machine with no trainer stack -- checking a recipe and
-# reading a receipt must not require torch. Everything heavy stays in the extras.
+# Base dependencies cover the config surface only so CLI validation, receipt inspection,
+# recipe catalog browsing, and `import actuator` work cleanly with zero torch dependency.
 dependencies = [
   "pydantic>=2.9,<3",
   "pyyaml>=6,<7",
@@ -33,54 +21,22 @@ Repository = "https://github.com/IluvatarLabs/actuator"
 Issues = "https://github.com/IluvatarLabs/actuator/issues"
 
 [project.optional-dependencies]
-# `hatchling` is the declared build backend and is a *test* dependency here for
-# one reason: tests/test_packaging.py builds a wheel. A test that only reads
-# pyproject.toml cannot see a distribution that does not build.
-#
-# `playwright` drives a real browser for one test, tests/ui/test_page_loads.py:
-# the web app's page-load proof. That test skips when the package, its browser or the
-# sample run it serves is absent. pip installs the driver, not a browser: run
-# `python -m playwright install chromium` once before the UI test.
-# `optuna` is in `dev` so the search driver's fast proof (tests/search/test_driver.py,
-# `importorskip("optuna")`) runs on a dev install instead of skipping silently.
-# Same pin as the `search` extra.
-dev = ["pytest>=8", "ruff>=0.4", "hatchling>=1.24", "playwright>=1.45,<2", "optuna>=5.0,<6"]
-# MINOR-version pins: TRL's stable-trainer seams were rewritten once already (the
-# 1.x rewrite deleted get_batch_loss_metrics and concatenated_forward outright), so
-# a minor bump is a seam review, not an upgrade. actuator/adapters/trl/_seams.py
-# enforces the same bounds at import and additionally probes the seams themselves
-# -- version numbers are a proxy, the seams are the fact. Verified against exactly
-# these versions; trl is held at 1.14, its seams reviewed at 1.14.2: 1.15.0's fused
-# LM head breaks two seams, so the newer minors wait.
-# accelerate is held at 1.15, its seams reviewed in _seams.py: 1.15.0 carries #4171
-# (FSDP2 on a model whose input and output embeddings are tied) and #4206 (the FSDP2
-# + PEFT FULL_STATE_DICT save, which kept only rank 0's adapter shard).
-# peft is the exception: LoRA through TRL's `peft_config` (`actuator train`'s default
-# journey) uses PEFT's own names only, so it has a floor alone: 0.18.0, the first release whose
-# `peft.utils` holds `TrainableTokensWrapper`, which every LoRA run reads (TRL's own is 0.13.0).
-# transformers' own `serving` extra (5.15.0 METADATA: openai, fastapi, uvicorn, starlette,
-# rich) is what `transformers serve` needs, the server chat keeps one model warm in
-# (adapters/inference/chat.py, ChatServer). It sits here rather than in its own extra: chat is
-# on every install's journey and every route of scripts/install.sh installs [trl], so a CUDA
-# and a Mac install both stay one command and no install can train a model it cannot chat with.
-# datasets: TRL 1.14.2's own floor (`datasets>=4.7.0`, its METADATA). A `>=5.0` floor would
-# block [unsloth] (unsloth and unsloth_zoo 2026.10.8 require `datasets<5.0.0`). math-verify:
-# TRL's `math-verify` extra pin (1.14.2 METADATA), which `trl.rewards.accuracy_reward` imports,
-# so the `trl:accuracy_reward` reward runs on any install.
-# sentencepiece: `actuator export --gguf` runs llama.cpp's converter under this interpreter
-# (cli/artifact.py), and its Qwen2 vocabulary path imports sentencepiece before it falls back
-# (b11669 conversion/base.py:2276, conversion/qwen.py:61-65); the range is llama.cpp's own
-# (requirements/requirements-convert_legacy_llama.txt:2). Nothing else brings it on CPU-only
-# or aarch64 Linux. The converter's other imports (torch, numpy, transformers, pyyaml, tqdm)
-# are already here.
-# datasketch: near-duplicate removal of training rows, beside `datasets`. Its
-# MinHash and MinHashLSH are its documented API, so it is MAJOR-pinned for the [search] reason;
-# 2.0.0 is the current release on PyPI (it needs only numpy and scipy).
-# trl[vlm]: rows with images train through TRL's own vision path, and TRL declares what that path
-# needs as its `vlm` extra (Pillow, torchvision and num2words==0.5.14; 1.14.2 METADATA, lines
-# 61-64), so the library's own list is taken rather than one of ours. Nothing else declares them
-# (torchvision reached an install only through [vllm] and [unsloth]), and with Pillow alone an
-# image-text processor that also holds a video processor (Gemma 4's, Qwen3.5's) does not load.
+# Development & test tooling (includes httpx for FastAPI TestClient and hatchling for wheel checks).
+dev = [
+  "pytest>=8",
+  "ruff>=0.4",
+  "hatchling>=1.24",
+  "httpx>=0.27",
+  "playwright>=1.45,<2",
+  "optuna>=5.0,<6",
+]
+# FastAPI + SSE local server and Web UI (`actuator ui`, `actuator serve`).
+app = [
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.32",
+  "python-multipart>=0.0.12",
+]
+# Core PyTorch + Transformers + TRL training and chat stack.
 trl = [
   "torch>=2.13,<2.14",
   "transformers[serving]>=5.15,<5.16",
@@ -92,155 +48,72 @@ trl = [
   "sentencepiece>=0.1.98,<0.3.0",
   "datasketch>=2.0,<3",
 ]
-# The CUDA levers, each a recipe toggle: Liger's Triton kernels and fused loss
-# (`training.use_liger_kernel`), the Hub's prebuilt FlashAttention
-# kernel that padding-free batching loads through transformers' `kernels` integration (no
-# compiler; `training.padding_free`), and bitsandbytes for the 4-bit base (`quantization:
-# nf4`) and the 8-bit and paged optimizers (`training.optim`). One extra rather than one
-# per lever: one install line covers every CUDA lever, and the hardware-routed installer
-# routes by backend anyway. Linux only: the levers they serve run on CUDA on
-# Linux here, and the marker keeps a Mac install from pulling packages the appliance
-# refuses there anyway (liger-kernel could not install there at all: Triton publishes no
-# macOS wheels). MINOR pins for the [trl] reason; `kernels` is held to the
-# window transformers 5.15 accepts (`is_kernels_available`: >=0.16.0, <0.17.0). Resolved
-# with the [trl] pins, trl 1.14.2 among them, on Linux x86_64 (`uv pip compile`): liger-kernel
-# 0.8.4, kernels 0.16.2, bitsandbytes 0.50.2, triton 3.7.1. Liger's floor is TRL's own check
-# (`trl/import_utils.py:24`, 0.8.2).
-# flash-linear-attention, not a toggle: the gated-DeltaNet kernels of hybrid models'
-# linear-attention layers (Qwen3.5's), which transformers 5.15 takes from the installed `fla`
-# package wherever it is there (0.2.2 or newer, on CUDA: `utils/import_utils.py:961-966`;
-# `models/qwen3_5/modeling_qwen3_5.py:248`, `:330`). Without it those layers fall back to a
-# pure-PyTorch scan about 20x slower (TRL's documentation of its asynchronous GRPO trainer,
-# `async_grpo_trainer.md`, its warning on hybrid models), and Axolotl's Qwen3.5 recipe installs
-# 0.4.1 (`examples/qwen3.5/README.md:11-15`); MINOR-pinned from that release for the [trl] reason.
-# torchao: quantization for GPU serving (`export --torchao`) and quantization-aware training.
-# 0.18.0 is the current release on PyPI and the one [unsloth] already locks;
-# its kernels load on torch >= 2.11 (torchao/__init__.py:72 at v0.18.0), and transformers 5.15 reads
-# it from 0.15.0 (`TORCHAO_MIN_VERSION`). MINOR pin: its quantization configs are the seam. x86_64
-# only, for the [unsloth] reason below: PyTorch's CUDA indexes, the only index uv's --torch-backend
-# consults for torchao, publish it for x86_64 only (the cu126 and cu130 listings).
+# CUDA acceleration levers on Linux: Liger kernels, prebuilt FlashAttention via `kernels`,
+# bitsandbytes 4-bit NF4 and paged optimizers, flash-linear-attention for hybrid models, and torchao.
 cuda = [
   "liger-kernel>=0.8.2,<0.9; platform_system == 'Linux'",
-  # Re-pin to kernels >= 0.18.0 once the transformers pin accepts it: 0.18.0 fixes kernels issue
-  # #926 (PR #939), where kernels 0.16 and 0.17 send an illegal User-Agent with Hugging Face
-  # telemetry off (DO_NOT_TRACK=1), so the publisher-trust check fails and padding-free
-  # cannot load online. transformers 5.15 caps kernels < 0.17.0 (`import_utils.py:154-155`), and no
-  # release through 5.21 takes 0.18.
   "kernels>=0.16,<0.17; platform_system == 'Linux'",
   "bitsandbytes>=0.50,<0.51; platform_system == 'Linux'",
   "flash-linear-attention>=0.4.1,<0.5; platform_system == 'Linux'",
   "torchao>=0.18,<0.19; platform_system == 'Linux' and platform_machine == 'x86_64'",
 ]
-# The Unsloth engine (`training.engine: unsloth`), an engine the user chooses (`actuator train
-# --engine unsloth`) and installs only when asked (scripts/install.sh --with-unsloth, or this
-# extra by hand): its loader under TRL's own trainer on CUDA GPUs, each holding the whole model.
-# EXACT pins, not minor ones: Unsloth releases
-# most weeks and patches TRL and transformers classes at import, so every re-pin is a seam
-# review. 2026.10.8 is the current release of both on PyPI; it caps
-# `transformers<=5.17.0` and `trl<=1.15.0` and needs `datasets<5.0.0`, all inside [trl]'s pins.
-# Linux x86_64 only: the engine runs on CUDA here (the Mac's engine is [mlx]), and on aarch64
-# the install cannot resolve: unsloth_zoo needs `torchao>=0.13.0` there, and PyTorch's CUDA
-# indexes, the only index uv's --torch-backend consults for torchao (uv 0.13.1
-# crates/uv-torch/src/backend.rs:303-329,462-464), publish torchao for x86_64 only (cu126,
-# cu130).
+# Optional Unsloth engine (`--engine unsloth`, text and vision).
 unsloth = [
-  "unsloth==2026.10.8; platform_system == 'Linux' and platform_machine == 'x86_64'",
-  "unsloth_zoo==2026.10.8; platform_system == 'Linux' and platform_machine == 'x86_64'",
+  "unsloth>=2026.11; platform_system == 'Linux' and platform_machine == 'x86_64'",
 ]
-# GRPO generation by vLLM (`training.use_vllm`): TRL 1.14.2 supports vLLM
-# 0.20.0-0.30.0 (its `vllm` extra and `trl/import_utils.py` is_vllm_available), and 0.30.0,
-# that window's newest, takes [trl]'s stack (its METADATA: `torch==2.13.0`,
-# `transformers>=5.10.4`). Its PyPI wheel is built for CUDA 13.0 (vllm/envs.py
-# VLLM_MAIN_CUDA_VERSION "13.0"; the CUDA 12.9 build is a separate `+cu129` release asset), so
-# scripts/install.sh adds this extra only when the driver supports CUDA 13. Linux only.
+# Agentic RL & rollout generation (vLLM, math-verify, and verifiers environments).
+rl = [
+  "vllm>=0.15; platform_system == 'Linux'",
+  "math-verify>=0.5.2",
+  "verifiers",
+]
+# vLLM rollout server extra.
 vllm = [
-  "vllm==0.30.0; platform_system == 'Linux'",
+  "vllm>=0.15; platform_system == 'Linux'",
 ]
-# Container task sets (`actuator train harbor:<task set>`): TRL's Harbor route plays each task in
-# its container through the `harbor` package, in the training process
-# (`trl/experimental/harbor/_env.py:101-182`). TRL declares what that route needs as its own
-# `harbor` extra (`harbor>=0.13.0` on Python 3.12 or later; 1.14.2 METADATA, lines 31-32), so the
-# library's own declaration is taken rather than a pin of ours, at [trl]'s TRL pin; uv.lock
-# records the version it resolves to. Linux only: the tasks' containers run under Docker on Linux
-# here. Installed only when asked (scripts/install.sh --with-harbor, or this extra by hand).
+# Docker container RL task sets (`actuator train harbor:<dataset>`).
 harbor = [
   "trl[harbor]>=1.14,<1.15; platform_system == 'Linux' and python_version >= '3.12'",
 ]
-# The Mac engine (`training.engine: mlx`): mlx-lm's LoRA trainer and fuse,
-# run as subprocesses. 0.32.2 is the current release on PyPI (it
-# requires `transformers>=5.7.0`, inside [trl]'s pin). MINOR pin for the [trl] reason: the
-# commands' flags are the seam. Apple Silicon only: it is the Mac's engine, on Apple's GPU.
-# mlx-lm-lora: DPO, ORPO and GRPO on that engine, run as a subprocess like mlx-lm's. Pinned to
-# the one minor the Mac engine was built against, 5.10 (5.10.2 is the current release on PyPI
-# and requires `mlx>=0.32.3` and `mlx_lm>=0.32.0`), because its flags are the seam.
+# Native Apple Silicon training & evaluation (`--engine mlx`).
 mlx = [
   "mlx-lm>=0.32.2,<0.33; platform_system == 'Darwin' and platform_machine == 'arm64'",
   "mlx-lm-lora>=5.10,<5.11; platform_system == 'Darwin' and platform_machine == 'arm64'",
 ]
-# The grammar-constrained native Transformers path. PyPI 0.11.3 does not
-# support the reviewed Transformers 5.15 integration; this immutable upstream
-# commit contains that integration fix. Keep it separate from [trl]: ordinary
-# generation never imports it, and grammar users select both extras explicitly.
+# Grammar-constrained generation.
 grammar = [
   "lm-format-enforcer @ https://github.com/noamgat/lm-format-enforcer/archive/817f944fcc8851917c40300a47f62d1defc3ffc3.zip",
 ]
-# The slow-loop probe.task spine. 0.4.12 is a stable EleutherAI release; keep the
-# 0.4 API boundary pinned because this adapter calls simple_evaluate and applies
-# task-specific metric and chat-template rules. The module itself imports without
-# this extra and accepts an injected runner, so validate/explain remain light and
-# offline-testable.
-# lm-eval's `tasks` extra is left out: its `neologdn==0.5.3` has no wheels and builds C++, so the
-# one-command install (scripts/install.sh) would need a compiler; a task that needs it takes
-# lm-eval's own extra by hand.
+# Benchmark evaluation via EleutherAI lm-evaluation-harness (`--eval lm-eval:<task>`).
 eval = [
   "lm-eval[hf,ifeval]>=0.4.12,<0.5",
 ]
-# The best-model engine's driver (`actuator search`). 5.0.0 is the current stable
-# Optuna release on PyPI.
-#
-# MAJOR-pinned, unlike [trl], because actuator/search calls Optuna's documented
-# study/trial API and TPESampler, not seams inside the package. The floor is the
-# current major rather than 4 because 5.0 changed what that API does by default
-# (multivariate TPE and constant liar on; the positional forms of the study and
-# trial APIs removed), so one seed need not propose the same trials under 4.x and
-# 5.x. Minors are not break-free either -- 4.4.0 made every TPESampler argument
-# keyword-only -- but a caller passing keywords to the documented API was
-# untouched, so a break there is a release note, not a seam review.
+# Hyperparameter search (`actuator search`).
 search = [
   "optuna>=5.0,<6",
 ]
-# The documentation site's builder:
-#   mkdocs build -f docs/site/mkdocs.yml -d <a directory outside the repository>
-# 1.6.1 is the current stable MkDocs on PyPI; the
-# built-in theme and search build offline with no plugin. `<2` keeps the build on 1.x:
-# the 2.0 pre-releases on PyPI (2.0.dev0-dev6) are a rewrite with
-# another authoring model (their README: styling from a `templates/base.html`). An
-# extra rather than a PEP 735 group because this file's dev tooling is extras (`dev`),
-# and the pip that Python 3.12.7's `venv` bundles (24.2) predates `pip install
-# --group` (25.1).
+# Static documentation builder.
 docs = [
   "mkdocs>=1.6,<2",
 ]
-# Tracking (`training.report_to`, empty by default): transformers' own callbacks
-# report to trackio (`TrackioCallback`, integration_utils.py:935) and TensorBoard
-# (`TensorBoardCallback`, through torch.utils.tensorboard, :577-596). trackio is 0.x and releases
-# most weeks, so it is MINOR-pinned for the [trl] reason: transformers 5.15.1 calls `trackio.init`
-# with project, name, space_id, resume, private and bucket_id (:985), which 0.44.0, the current
-# release on PyPI, takes. tensorboard is MAJOR-pinned: torch's SummaryWriter is its seam.
+# Experiment tracking (`training.report_to`).
 track = [
   "trackio>=0.44,<0.45",
   "tensorboard>=2.21,<3",
 ]
-# Model merging (`actuator merge`, `transform.merge_back`): mergekit, unmodified, imported as a
-# library. 0.1.5 is the current release on PyPI (it takes transformers 5, peft >= 0.18
-# and accelerate 1.x, inside [trl]'s pins).
+# Model merging (`actuator merge` via mergekit).
 merge = [
   "mergekit>=0.1.5,<0.2",
 ]
-# Documents to training rows (`actuator data generate --documents`): markitdown
-# turns PDF and Word files into text with its own converters (its `pdf` and `docx` extras); Markdown
-# and plain text need none. 0.1.9 is the current release on PyPI; 0.x, so MINOR-pinned.
-# Named `documents` because `docs` is the site builder's.
+# Refusal removal (`actuator abliterate` via heretic).
+heretic = [
+  "heretic-llm @ https://github.com/p-e-w/heretic/archive/0146b2760f42cf2c70d6c213b4aa5c916c5cb911.zip",
+]
+# Quantized vLLM serving export (`actuator export --vllm` via llm-compressor).
+vllm-export = [
+  "llmcompressor>=0.14",
+]
+# PDF, Word, and office document extraction (`actuator data generate --documents`).
 documents = [
   "markitdown[docx,pdf]>=0.1.9,<0.2",
 ]
@@ -248,39 +121,33 @@ documents = [
 [project.scripts]
 actuator = "actuator.cli:main"
 
-# The in-tree probe packs are discovered through the same
-# entry-point group as anybody's pip-installed pack — this line is what makes
-# that true of the DISTRIBUTION and not only of the code (the metadata-less
-# fallback in packs/discovery.py resolves the identical object when this
-# metadata is absent, e.g. a vendored source tree).
-[project.entry-points."actuator.packs"]
-actuator-probes = "actuator.probes.manifest:MANIFEST"
-
 [tool.hatch.metadata]
-# [grammar] intentionally uses an immutable upstream commit archive.
-# Hatch rejects every direct reference unless the project opts in here, including
-# builds that do not install that extra, so this setting is part of the wheel contract.
 allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
-# `packages` includes EVERY file under the directory, not only the .py ones, so
-# the probe packs (frozen prompt sets + provenance headers) ship on this line
-# alone. A `force-include` table for them would re-add the same files at the same
-# archive paths, and hatchling refuses a duplicate, so `pip install .` / `pip
-# wheel .` / `python -m build` could not produce a distribution at all. `pip
-# install -e .` never exercises the wheel builder, so it would not show.
-# tests/test_packaging.py builds a wheel and asserts the pack files are in it.
+# Includes all code and data files under actuator/ (including actuator/ui/static,
+# actuator/examples, actuator/recipes/named, and actuator/probes/packs), while
+# excluding React/TypeScript build sources under actuator/ui/web/.
 packages = ["actuator"]
+exclude = ["actuator/ui/web"]
+
+[tool.hatch.build.targets.wheel.force-include]
+# Ships the 34-recipe production YAML catalog + index.json inside built wheels.
+"recipes/catalog" = "actuator/recipes/catalog_data"
+
+[tool.uv]
+# Isolated opt-in toolchains with conflicting upstream pins (`heretic-llm` pins
+# `optuna<5` while Actuator's search/dev extras use `optuna>=5`; `llmcompressor`
+# pins a different `compressed-tensors` release from `vllm`).
+conflicts = [
+  [{ extra = "heretic" }, { extra = "dev" }],
+  [{ extra = "heretic" }, { extra = "search" }],
+  [{ extra = "vllm-export" }, { extra = "vllm" }],
+  [{ extra = "vllm-export" }, { extra = "rl" }],
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-# Default run is the fast tier: no test that loads a model. The trainer-backed tests
-# are opt-in:
-#   fast   ->  pytest
-#   trl    ->  pytest -m trl
-#   full   ->  pytest -m "trl or not trl"
-# The fast tier is not torch-free: sensor modules import torch, so it runs on a
-# `.[dev,trl]` install (what .github/workflows/ci.yml installs).
 addopts = "-q -m 'not trl'"
 markers = [
   "trl: needs the optional 'trl' extra and loads a real (tiny) model from the Hub",
@@ -288,4 +155,4 @@ markers = [
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py311"

@@ -1,29 +1,28 @@
-"""``actuator.probes`` — probe packs, and the registry they are found through.
+"""``actuator.probes`` — deterministic probe packs, RL environments, and LLM judges.
 
-The format (:mod:`actuator.probes.pack`) is frozen; the loader that consumes it is
-:mod:`actuator.recipes.schema`.
+Shipped probe packs live under ``packs/`` and are declared in
+:mod:`actuator.probes.manifest`. Optional third-party probe pack distributions
+may also advertise directories via the ``actuator.probes`` entry-point group.
 
-Packs ship as directories under ``packs/``. **Discovery is the registry** —
-:mod:`actuator.packs.discovery`, the ``actuator.packs`` entry-point group, which
-is the path a pip-installed third-party pack arrives on. This package declares its
-own packs through that group like anybody else (``actuator.probes.manifest``), so
-there is no first-party branch to keep in agreement with a third-party one: one
-pack interface for first-party and third-party components alike, in the discovery as in
-the interface.
-
-``PACK_NAMES``, :func:`pack_dir` and :func:`load_pack` are what consumers use, and
-``compile_recipe`` refuses an unknown ``preserve[i].probe`` against
-``PACK_NAMES``, so a pack installed from PyPI is nameable there with no change
-anywhere.
+``PACK_NAMES``, :func:`pack_dir`, :func:`load_pack`, and :func:`load_pack_from`
+provide stdlib-only pack loading with SHA-256 prompt integrity verification.
 """
 
 from __future__ import annotations
 
+from importlib import metadata
 from pathlib import Path
 
 from actuator.errors import ActuatorRefusal
-from actuator.packs.discovery import probe_pack_dirs
-from actuator.probes.manifest import PACKS_ROOT
+from actuator.probes.envs import (
+    BUILTIN_ENV_NAMES,
+    EnvironmentTask,
+    RolloutEnvironment,
+    list_environments,
+    load_environment,
+)
+from actuator.probes.judge import JudgeConfig, LLMJudge, judge_reward
+from actuator.probes.manifest import PACKS_ROOT, SHIPPED_PACKS
 from actuator.probes.pack import (
     PackScore,
     Probe,
@@ -35,13 +34,22 @@ from actuator.probes.pack import (
 )
 
 __all__ = [
+    "BUILTIN_ENV_NAMES",
     "PACKS_ROOT",
     "PACK_NAMES",
+    "EnvironmentTask",
+    "JudgeConfig",
+    "LLMJudge",
     "PackScore",
     "Probe",
     "ProbePack",
     "Provenance",
+    "RolloutEnvironment",
     "Rubric",
+    "UnknownProbePack",
+    "judge_reward",
+    "list_environments",
+    "load_environment",
     "load_pack",
     "load_pack_from",
     "pack_dir",
@@ -49,33 +57,48 @@ __all__ = [
     "sha256_of",
 ]
 
-_REGISTERED: dict[str, Path] = probe_pack_dirs()
-"""Resolved once, at import.
 
-Not a cache with an invalidation story: a one-shot resolution. A pack installed
-*during* a running process is not visible — `pip install` and a long-lived process
-are not the same session — and pretending otherwise would mean re-walking every
-installed distribution on every recipe compile."""
+def _discover_probe_packs() -> dict[str, Path]:
+    """Discover shipped probe packs plus any third-party ``actuator.probes`` entry points."""
+    dirs: dict[str, Path] = {}
+    for name in SHIPPED_PACKS:
+        candidate = PACKS_ROOT / name
+        if candidate.is_dir():
+            dirs[name] = candidate
+    try:
+        entries = metadata.entry_points(group="actuator.probes")
+    except Exception:  # noqa: BLE001 - malformed metadata never breaks built-in packs
+        entries = ()
+    for ep in entries:
+        try:
+            loaded = ep.load()
+        except Exception:  # noqa: BLE001 - isolate broken third-party plugins
+            continue
+        if isinstance(loaded, dict):
+            for name, raw_path in loaded.items():
+                path = Path(raw_path)
+                if path.is_dir():
+                    dirs.setdefault(str(name), path)
+        elif isinstance(loaded, (str, Path)):
+            path = Path(loaded)
+            if path.is_dir():
+                dirs.setdefault(ep.name, path)
+    return dict(sorted(dirs.items()))
 
+
+_REGISTERED: dict[str, Path] = _discover_probe_packs()
 PACK_NAMES: tuple[str, ...] = tuple(_REGISTERED)
 
 
 class UnknownProbePack(ActuatorRefusal, KeyError):
-    """Named a pack that does not ship. ``__str__`` is overridden because
-    ``str(KeyError("x"))`` is ``"'x'"`` — the message would render in quotes."""
+    """Named a pack that is not installed."""
 
     def __str__(self) -> str:
         return self.args[0] if self.args else ""
 
 
 def pack_dir(name: str) -> Path:
-    """The directory a registered pack's bytes live in, first- or third-party.
-
-    Read off the registry rather than composed from :data:`PACKS_ROOT`: a pack that
-    arrived through ``pip install`` lives inside *its own* distribution, and
-    building the path from this package's root would look in the wrong place while
-    reporting the right name.
-    """
+    """Return the directory a registered probe pack's bytes live in."""
     if name not in _REGISTERED:
         raise UnknownProbePack(
             f"unknown probe pack {name!r}; installed packs are {list(PACK_NAMES)}"
@@ -84,10 +107,10 @@ def pack_dir(name: str) -> Path:
 
 
 def load_pack(name: str) -> ProbePack:
-    """Load a registered pack by name, verifying its committed bytes."""
+    """Load a registered pack by name, verifying its committed SHA-256 digest."""
     return read_pack(pack_dir(name))
 
 
 def load_pack_from(directory: str | Path) -> ProbePack:
-    """Load a pack from any directory — the seam a pip-installed pack would use."""
+    """Load a probe pack from any directory."""
     return read_pack(Path(directory))

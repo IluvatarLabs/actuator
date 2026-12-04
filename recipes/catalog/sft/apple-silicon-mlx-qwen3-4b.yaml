@@ -1,0 +1,51 @@
+# Apple Silicon MLX Qwen3-4B 4-Bit LoRA Supervised Fine-Tuning
+# Runs natively on Apple M1 / Apple M2 / Apple M3 / Apple M4 unified memory via mlx-lm,
+# including native mlx_lm held-out scoring (no float32 PyTorch fallback).
+#
+# Install MLX extra:
+#   pip install "actuator[mlx]"
+# Run:
+#   actuator run recipes/catalog/sft/apple-silicon-mlx-qwen3-4b.yaml
+
+run:
+  id: apple-silicon-mlx-qwen3-4b
+  seed: 42
+
+model: Qwen/Qwen3-4B
+quantization: affine4
+
+lora:
+  r: 16
+  alpha: 16
+  dropout: 0.0
+  targets: all-linear
+
+transform:
+  kind: sft
+  dataset: HuggingFaceH4/no_robots
+
+budget:
+  epochs: 1
+
+training:
+  engine: mlx
+  learning_rate: 2e-4
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.05
+  weight_decay: 0.01
+  max_length: 2048
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 4
+  gradient_checkpointing: true
+  assistant_only_loss: true
+
+eval:
+  mode: fast
+  heldout_fraction: 0.1
+  generation_samples: 6
+  strict_gate: false
+
+export:
+  format: adapter
+
+report: runs/apple-silicon-mlx-qwen3-4b/

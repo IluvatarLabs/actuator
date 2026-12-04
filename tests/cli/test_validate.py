@@ -1,10 +1,4 @@
-"""``actuator validate`` — the dry preflight.
-
-The command exists so the answer to "will this recipe run?" costs no GPU, no
-model download and no training step. Two properties make that real: it must reach
-a verdict without importing a trainer stack, and its refusals must be the *same*
-refusals the run would produce, named at the same keys.
-"""
+"""``actuator validate`` — read-only recipe validation without loading torch."""
 
 from __future__ import annotations
 
@@ -12,79 +6,69 @@ import subprocess
 import sys
 from pathlib import Path
 
-from actuator.cli import main
+from actuator.cli._main import EXIT_OK, EXIT_REFUSED, main
 
 DATA = Path(__file__).resolve().parents[2] / "examples" / "data"
 
-ANCHORED = f"""
+VALID_RECIPE = f"""\
 run:
-  id: anchored
-model: tiny
+  id: sft-validate
+  seed: 42
+model: Qwen/Qwen3-4B
+quantization: nf4
+lora:
+  r: 16
+  alpha: 16
+  dropout: 0.0
+  targets: all-linear
 transform:
-  kind: dpo
-  dataset: {DATA / "tiny-dpo.jsonl"}
+  kind: sft
+  dataset: {DATA / "tiny-sft.jsonl"}
 budget:
-  steps: 20
-preserve:
-  - probe: gsm8k-mini
-    setpoint: within 3% of baseline
-    sensor: probe.drift/mse
-  - probe: format-invariants
-    setpoint: no-regression
-controllers:
-  anchor:
-    law: pi
-    mode: guard
-    gains:
-      k_p: 40.0
-      k_i: 2.0
-guardrails: [nan_halt]
-report: out/
+  epochs: 1
+training:
+  engine: actuator
+  learning_rate: 2e-4
+  max_length: 2048
+eval_mode: fast
+strict_gate: false
+export_mode: adapter
+control:
+  safety:
+    nan_guard: true
+  preserve:
+    kl_coef: 0.05
+report: runs/sft-validate/
 """
 
 
-def write(tmp_path, text, name="r.yaml"):
+def write(tmp_path: Path, text: str, name: str = "r.yaml") -> str:
     path = tmp_path / name
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8")
     return str(path)
 
 
-# ---------------------------------------------------------------------------
-# errors are errors, never tracebacks
-# ---------------------------------------------------------------------------
-
-
-def test_an_active_mode_downgrade_is_disclosed_rather_than_discovered_by_running(
-    tmp_path, capsys
-) -> None:
-    """``mode: active`` is unreachable through the appliance and validate says so.
-
-    Nothing in the recipe schema can assert a sensor qualification — deliberately,
-    because a bare ``qualified: true`` would launder an ungated correlation into an
-    authorisation — so the run always caps an ``active`` controller at ``guard``.
-    A validate that rendered ``anchor  pi  mode=active`` with no note, or called the
-    cap "host-conditional" when it is certain here, would leave an operator to discover
-    the downgrade by running.
-    """
-    text = ANCHORED.replace("mode: guard", "mode: active")
-    assert main(["validate", write(tmp_path, text)]) == 0
+def test_validate_renders_clean_v2_recipe_summary(tmp_path: Path, capsys) -> None:
+    assert main(["validate", write(tmp_path, VALID_RECIPE)]) == EXIT_OK
     out = capsys.readouterr().out
-    assert "WILL be capped at guard" in out
+    assert "Qwen/Qwen3-4B" in out
+    assert "eval mode" in out and "fast" in out
+    assert "export mode" in out and "adapter" in out
+    assert "valid" in out
 
 
-# ---------------------------------------------------------------------------
-# the no-ML-stack property
-# ---------------------------------------------------------------------------
+def test_validate_refuses_missing_or_malformed_recipe(tmp_path: Path, capsys) -> None:
+    assert main(["validate", str(tmp_path / "missing.yaml")]) == EXIT_REFUSED
+    assert "no such file" in capsys.readouterr().err
+
+    bad = write(tmp_path, "- just a list\n", name="bad.yaml")
+    assert main(["validate", bad]) == EXIT_REFUSED
+    assert "mapping" in capsys.readouterr().err
 
 
-def test_validate_reaches_a_verdict_without_importing_torch(tmp_path) -> None:
-    """Why pydantic and PyYAML are the base dependencies.
-
-    Checking a recipe on a laptop with no trainer stack is a real product
-    property, and the only way it stays true is if something asserts it. A lazy
-    import added to the wrong module breaks this and nothing else.
-    """
-    path = write(tmp_path, ANCHORED)
+def test_validate_reaches_a_verdict_without_importing_torch(tmp_path: Path) -> None:
+    """Checking a recipe on a laptop with no trainer stack must stay zero-torch."""
+    path = write(tmp_path, VALID_RECIPE)
     program = (
         "import sys\n"
         "from actuator.cli import main\n"
@@ -94,9 +78,13 @@ def test_validate_reaches_a_verdict_without_importing_torch(tmp_path) -> None:
         "print('CODE=%d HEAVY=%s' % (code, ','.join(heavy)))\n"
     )
     result = subprocess.run(
-        [sys.executable, "-c", program], capture_output=True, text=True, check=False
+        [sys.executable, "-c", program],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        check=False,
     )
     assert result.returncode == 0, result.stderr
     verdict = [ln for ln in result.stdout.splitlines() if ln.startswith("CODE=")]
     assert verdict, result.stdout + result.stderr
-    assert verdict[0].endswith("HEAVY="), f"validate pulled in a trainer stack: {verdict[0]}"
+    assert verdict[0] == "CODE=0 HEAVY=", f"validate pulled in a trainer stack: {verdict[0]}"

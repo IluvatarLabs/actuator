@@ -1,5 +1,4 @@
-about: The longest training; three passes over your rows (Unsloth's guide 1-3 epochs), keeping the checkpoint that scores best on your development rows; it takes the most time.
-# The levers as in balanced.yaml, each written only where it runs here.
+about: Longer training for maximum quality; 3 epochs for SFT (2 for preference methods) while keeping the best development checkpoint.
 budget:
   epochs: 3
 training:

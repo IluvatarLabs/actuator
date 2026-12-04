@@ -1,199 +1,420 @@
-"""The appliance flow's decisions, tested without a plant.
-
-Everything here is reachable with no trainer stack, which is itself the property
-being protected: ``actuator/recipes/flows.py`` imports torch **inside functions**
-so that ``validate`` and ``explain`` stay usable on a machine that has none. The
-end-to-end runs live in ``tests/adapters/test_appliance_e2e.py`` behind ``-m trl``.
-"""
+"""Unified 1-process pipeline and flows compatibility tests (zero GPU required)."""
 
 from __future__ import annotations
 
-from types import SimpleNamespace
+import json
+from pathlib import Path
+from typing import Any
 
 import pytest
 
-from actuator.probes.pack import PackScore
-from actuator.recipes.compile import CompileError, compile_recipe
+from actuator.audit.receipt import read_receipt, verify_receipt
+from actuator.audit.shipgate import GateVerdict, ship_gate
+from actuator.eval.heldout import HeldoutScore
+from actuator.recipes import flows, pipeline
 from actuator.recipes.flows import (
-    Reference,
-    _authorized_identification,
-    _pv_references,
-    _shadowed,
-    calibrate,
+    EXIT_BLOCKED,
+    EXIT_OK,
+    FlowError,
+    PipelineResult,
+    StageRecord,
+    baseline_cache_dir,
+    claim_run_dir,
+    refuse_before_spending,
+    run_pipeline,
+    validate_document,
 )
 from actuator.recipes.schema import parse_recipe
 
-ANCHORED = {
-    "run": {"id": "t", "seed": 0},
-    "model": "tiny",
-    "transform": {"kind": "dpo", "dataset": "d.jsonl"},
-    "budget": {"steps": 12},
-    "preserve": [
-        {"probe": "gsm8k-mini", "setpoint": "within 3% of baseline", "sensor": "probe.drift/mse"},
-        {"probe": "format-invariants", "setpoint": "no-regression"},
-    ],
-    # Most flow tests exercise SETPOINT_CAL rather than plant identification.
-    # An explicit operator override keeps those tests on their named path; the
-    # calibration tests below remove it deliberately.
-    "controllers": {
-        "anchor": {
-            "law": "pi",
-            "mode": "guard",
-            "gains": {"k_p": 3.0, "k_i": 0.25},
+ROOT = Path(__file__).resolve().parents[2]
+TINY_SFT = ROOT / "actuator" / "examples" / "tiny-sft.jsonl"
+TINY_GRPO = ROOT / "examples" / "data" / "tiny-grpo.jsonl"
+
+
+def _make_recipe(dataset: str | None = None, **over: Any):
+    doc: dict[str, Any] = {
+        "run": {"id": "pipe-test", "seed": 0},
+        "model": "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+        "transform": {"kind": "sft", "dataset": dataset or str(TINY_SFT)},
+        "budget": {"steps": 4},
+        "lora": {},
+        "report": "out/",
+    }
+    doc.update(over)
+    return parse_recipe(doc, source="<pipe-test>")
+
+
+# ---------------------------------------------------------------------------
+# Validation, claim_run_dir overwrite, and flows facade parity
+# ---------------------------------------------------------------------------
+
+
+def test_flows_facade_reexports_pipeline_contract() -> None:
+    assert flows.PipelineResult is PipelineResult
+    assert flows.run_pipeline is run_pipeline
+    assert flows.baseline_cache_dir is baseline_cache_dir
+    assert flows.refuse_before_spending is refuse_before_spending
+    assert flows.validate_document is validate_document
+
+
+def test_claim_run_dir_refuses_existing_record_unless_overwrite(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    claim_run_dir(run_dir)
+    (run_dir / "receipt.json").write_text("{}", encoding="utf-8")
+
+    with pytest.raises(FlowError, match="--overwrite"):
+        claim_run_dir(run_dir, overwrite=False)
+
+    claimed = claim_run_dir(run_dir, overwrite=True)
+    assert claimed == run_dir
+    assert not (run_dir / "receipt.json").exists()
+
+
+def test_validate_document_accepts_valid_recipe_and_refuses_missing_file(tmp_path: Path) -> None:
+    r = _make_recipe()
+    validated, report = validate_document(r)
+    assert validated == r
+    assert report.ok is True
+
+    missing = _make_recipe(dataset=str(tmp_path / "does-not-exist.jsonl"))
+    with pytest.raises(FlowError, match="does not exist"):
+        validate_document(missing)
+
+
+def test_dry_run_is_strictly_read_only(tmp_path: Path) -> None:
+    out_dir = tmp_path / "should-not-exist"
+    r = _make_recipe()
+    result = run_pipeline(r, out_dir=out_dir, dry_run=True)
+    assert isinstance(result, PipelineResult)
+    assert result.verdict == "dry_run"
+    assert result.exit_code == EXIT_OK
+    assert result.receipt_path is None
+    assert result.artifact_path is None
+    assert not out_dir.exists(), "dry_run must write zero files to disk"
+
+
+# ---------------------------------------------------------------------------
+# eval_mode="fast": unified 1-process path, < 30 row skip-split, advisory vs strict gate
+# ---------------------------------------------------------------------------
+
+
+def test_fast_pipeline_runs_in_single_process_and_writes_verifiable_receipt(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import actuator.adapters.trl.appliance as appliance
+
+    monkeypatch.setattr(appliance, "refuse_unavailable", lambda _r: None)
+    captured: dict[str, Any] = {}
+
+    def fake_single_process(recipe, *, run_dir, **kwargs):
+        captured["recipe"] = recipe
+        captured["kwargs"] = kwargs
+        n = len(kwargs["heldout_plan"]["rows"])
+        base_h = HeldoutScore(
+            metric="nll",
+            values=tuple(2.5 for _ in range(n)),
+            answers=tuple("base answer." for _ in range(min(5, n))),
+            answers_eos=tuple(True for _ in range(min(5, n))),
+        )
+        trained_h = HeldoutScore(
+            metric="nll",
+            values=tuple(1.2 for _ in range(n)),
+            answers=tuple("improved trained answer." for _ in range(min(5, n))),
+            answers_eos=tuple(True for _ in range(min(5, n))),
+        )
+        gate = ship_gate({"heldout": (base_h, trained_h)}, strict_gate=kwargs["strict_gate"])
+        adapter_dir = run_dir / "export-adapter"
+        adapter_dir.mkdir(parents=True, exist_ok=True)
+        (adapter_dir / "adapter_config.json").write_text("{}", encoding="utf-8")
+        return {
+            "baseline_heldout": base_h,
+            "trained_heldout": trained_h,
+            "baseline_scores": {},
+            "trained_scores": {},
+            "final_completions": {},
+            "canary_comparison": None,
+            "judge_verdict": None,
+            "control_summary": None,
+            "training": {"steps": 4, "learning_rate": 2e-4},
+            "gate": gate,
+            "export": {
+                "performed": True,
+                "formats": ["adapter"],
+                "certified": gate.certified,
+                "blocked": gate.blocks_export,
+                "path": str(adapter_dir),
+                "digest": "sha256:abc",
+                "files": ["adapter_config.json"],
+                "exporter": "peft",
+                "note": "saved LoRA adapter",
+            },
+            "numerics": {"device": "cpu", "dtype": "float32", "batch_size": 4},
+            "stages": [StageRecord("train (native)", "completed", 0.1, "4 steps")],
         }
-    },
-    "guardrails": ["nan_halt"],
-    "report": "out/",
-}
+
+    monkeypatch.setattr(appliance, "run_single_process", fake_single_process)
+
+    out_dir = tmp_path / "fast-run"
+    result = run_pipeline(_make_recipe(), out_dir=out_dir)
+
+    assert result.exit_code == EXIT_OK
+    assert result.verdict == "improved"
+    assert result.receipt_path == out_dir / "receipt.json"
+    assert result.artifact_path == out_dir / "export-adapter"
+    assert captured["kwargs"]["eval_mode"] == "fast"
+    assert captured["kwargs"]["export_mode"] == "adapter"
+    assert captured["kwargs"]["heldout_plan"] is not None
+    # Auto-split created run_dir/data/unseen.jsonl from the 128-row tiny-sft.jsonl
+    assert (out_dir / "data" / "train.jsonl").is_file()
+    assert (out_dir / "data" / "unseen.jsonl").is_file()
+    # Receipt verifies with zero integrity problems!
+    receipt = read_receipt(out_dir)
+    assert receipt["eval_mode"] == "fast"
+    assert receipt["ship_gate"]["verdict"] == "improved"
+    assert verify_receipt(out_dir, receipt) == ([], [])
 
 
-def compiled():
-    return compile_recipe(parse_recipe(ANCHORED, source="<t>"))
+def test_fast_pipeline_skips_auto_split_below_30_rows_with_advisory(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import actuator.adapters.trl.appliance as appliance
 
-
-def ungained_payload():
-    payload = dict(ANCHORED)
-    payload["controllers"] = {"anchor": {"law": "pi", "mode": "guard"}}
-    return payload
-
-
-def score(hits: int, n: int = 64, *, pack: str = "format-invariants") -> PackScore:
-    per = tuple([1.0] * hits + [0.0] * (n - hits))
-    return PackScore(pack=pack, n=n, scored=n, hits=hits, per_probe=per, digest="sha256:x")
-
-
-# ---------------------------------------------------------------------------
-# WARM shadows everything
-# ---------------------------------------------------------------------------
-
-
-def test_the_warm_window_shadows_every_controller() -> None:
-    """WARM observes. A controller that acted during calibration would be steering
-    against a setpoint that calibration has not produced yet."""
-    recipe = parse_recipe(ungained_payload(), source="<t>")
-    c = compile_recipe(recipe)
-    warm = _shadowed(c.config, 3)
-    assert {b["mode"] for b in warm["controllers"].values()} == {"shadow"}
-    assert warm["budget"]["total_optimizer_steps"] == 3
-    assert warm["run"]["id"].endswith("-warm")
-    # And the original is untouched: the WARM config is a copy, not an edit.
-    assert c.config["controllers"]["anchor"]["mode"] == "guard"
-    assert c.config["budget"]["total_optimizer_steps"] == 12
-
-
-# ---------------------------------------------------------------------------
-# SETPOINT_CAL resolves from the PV's own range, and enforces reachability
-# ---------------------------------------------------------------------------
-
-
-def test_a_flat_pv_range_is_unreachable_and_resolves_nothing() -> None:
-    """Setpoints are calibrated from the run, never guessed (SETPOINT_CAL), and
-    reachability is enforced. A range with no width cannot host a target."""
-    c = compiled()
-    refs, _ranges, unreachable = _pv_references(c, {"probe/drift": [0.0, 0.3, 0.3, 0.3]})
-    assert refs == {}
-    assert unreachable == ["gsm8k-mini"]
-
-
-def test_calibrate_does_not_resolve_a_drift_target_from_a_probe_score(monkeypatch, tmp_path) -> None:
-    """A drift target never comes from a probe score.
-
-    Resolving the fast PV's target as ``score_fraction * (1 + alpha)`` would be
-    wrong: a probe-score fraction and a hidden-state MSE are different quantities in
-    different units; mapping one onto the other is only licensed by a *qualified*
-    sensor, which ``probe/drift`` has not been. On a fixture scoring
-    0/64 it would silently produce ``target = 0.0`` — a plausible-looking number from
-    nowhere. The target must come from the PV's own measured range.
-    """
-    from actuator.recipes import flows
-
-    c = compiled()
-    reference = Reference(
-        scores={"gsm8k-mini": score(0, pack="gsm8k-mini"), "format-invariants": score(11)}
+    monkeypatch.setattr(appliance, "refuse_unavailable", lambda _r: None)
+    tiny_file = tmp_path / "small.jsonl"
+    tiny_file.write_text(
+        "".join(json.dumps({"prompt": f"q{i}", "completion": f"a{i}"}) + "\n" for i in range(12)),
+        encoding="utf-8",
     )
+    captured: dict[str, Any] = {}
+
+    def fake_single_process(recipe, *, run_dir, **kwargs):
+        captured["heldout_plan"] = kwargs["heldout_plan"]
+        captured["dataset"] = recipe.transform.dataset
+        gate = GateVerdict(
+            status="not_applicable",
+            certified=False,
+            blocks_export=False,
+            reason="No checks ran.",
+            checks=(),
+            tolerance=0.0,
+            strict_gate=False,
+            verdict="inconclusive",
+        )
+        return {
+            "baseline_heldout": None,
+            "trained_heldout": None,
+            "baseline_scores": {},
+            "trained_scores": {},
+            "final_completions": {},
+            "canary_comparison": None,
+            "judge_verdict": None,
+            "control_summary": None,
+            "training": {"steps": 4},
+            "gate": gate,
+            "export": {"performed": True, "formats": ["adapter"], "path": str(run_dir / "export-adapter")},
+            "numerics": {"device": "cpu", "dtype": "float32", "batch_size": 4},
+            "stages": [StageRecord("train (native)", "completed", 0.1, "4 steps")],
+        }
+
+    monkeypatch.setattr(appliance, "run_single_process", fake_single_process)
+
+    out_dir = tmp_path / "small-run"
+    result = run_pipeline(_make_recipe(dataset=str(tiny_file)), out_dir=out_dir)
+
+    assert result.exit_code == EXIT_OK
+    assert captured["heldout_plan"] is None
+    assert captured["dataset"] == str(tiny_file)
+    assert not (out_dir / "data").exists()
+    assert result.receipt is not None
+    assert "30-row threshold" in result.receipt["data"]["split_advisory"]
+
+
+def test_advisory_vs_strict_gate_exit_codes(tmp_path: Path, monkeypatch: Any) -> None:
+    import actuator.adapters.trl.appliance as appliance
+
+    monkeypatch.setattr(appliance, "refuse_unavailable", lambda _r: None)
+
+    def fake_regressed(recipe, *, run_dir, **kwargs):
+        n = len(kwargs["heldout_plan"]["rows"])
+        base_h = HeldoutScore(
+            metric="nll",
+            values=tuple(1.0 for _ in range(n)),
+            answers=tuple("clean answer." for _ in range(min(5, n))),
+            answers_eos=tuple(True for _ in range(min(5, n))),
+        )
+        trained_h = HeldoutScore(
+            metric="nll",
+            values=tuple(4.0 for _ in range(n)),
+            answers=tuple("worse answer." for _ in range(min(5, n))),
+            answers_eos=tuple(True for _ in range(min(5, n))),
+        )
+        gate = ship_gate({"heldout": (base_h, trained_h)}, strict_gate=kwargs["strict_gate"])
+        return {
+            "baseline_heldout": base_h,
+            "trained_heldout": trained_h,
+            "baseline_scores": {},
+            "trained_scores": {},
+            "final_completions": {},
+            "canary_comparison": None,
+            "judge_verdict": None,
+            "control_summary": None,
+            "training": {"steps": 4},
+            "gate": gate,
+            "export": {
+                "performed": not gate.blocks_export,
+                "formats": [] if gate.blocks_export else ["adapter"],
+                "certified": gate.certified,
+                "blocked": gate.blocks_export,
+                "path": None if gate.blocks_export else str(run_dir / "export-adapter"),
+                "note": "blocked" if gate.blocks_export else "advisory export",
+            },
+            "numerics": {"device": "cpu", "dtype": "float32", "batch_size": 4},
+            "stages": [StageRecord("train", "completed", 0.1, "4 steps")],
+        }
+
+    monkeypatch.setattr(appliance, "run_single_process", fake_regressed)
+
+    # Default advisory mode: reports regressed honestly, still exports (exit 0).
+    advisory = run_pipeline(_make_recipe(), out_dir=tmp_path / "adv", strict_gate=False)
+    assert advisory.verdict == "regressed"
+    assert advisory.exit_code == EXIT_OK
+    assert advisory.artifact_path is not None
+
+    # Opt-in --strict-gate: blocks export and returns EXIT_BLOCKED (2).
+    strict = run_pipeline(_make_recipe(), out_dir=tmp_path / "strict", strict_gate=True)
+    assert strict.verdict == "regressed"
+    assert strict.exit_code == EXIT_BLOCKED
+    assert strict.artifact_path is None
+
+
+# ---------------------------------------------------------------------------
+# eval_mode="none": skips split & eval cleanly
+# ---------------------------------------------------------------------------
+
+
+def test_no_eval_pipeline_skips_split_and_writes_clean_receipt(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import actuator.adapters.trl.appliance as appliance
+
+    monkeypatch.setattr(appliance, "refuse_unavailable", lambda _r: None)
+    captured: dict[str, Any] = {}
+
+    def fake_no_eval(recipe, *, run_dir, **kwargs):
+        captured["kwargs"] = kwargs
+        gate = GateVerdict(
+            status="not_applicable",
+            certified=False,
+            blocks_export=False,
+            reason="Evaluation skipped (eval_mode=none).",
+            checks=(),
+            tolerance=0.0,
+            strict_gate=False,
+            verdict="inconclusive",
+        )
+        return {
+            "training": {"steps": 4},
+            "gate": gate,
+            "export": {"performed": True, "formats": ["adapter"], "path": str(run_dir / "export-adapter")},
+            "stages": [StageRecord("train (native)", "completed", 0.1, "4 steps")],
+            "control_summary": None,
+        }
+
+    monkeypatch.setattr(appliance, "run_single_process", fake_no_eval)
+
+    out_dir = tmp_path / "no-eval"
+    result = run_pipeline(_make_recipe(), out_dir=out_dir, eval_mode="none")
+    assert result.exit_code == EXIT_OK
+    assert result.verdict == "not_evaluated"
+    assert captured["kwargs"]["eval_mode"] == "none"
+    assert captured["kwargs"]["heldout_plan"] is None
+    assert not (out_dir / "data").exists()
+    assert result.receipt is not None and result.receipt["eval_mode"] == "none"
+
+
+# ---------------------------------------------------------------------------
+# Apple Silicon MLX native evaluate_pair dispatch
+# ---------------------------------------------------------------------------
+
+
+def test_fast_pipeline_dispatches_to_mlx_native_evaluate_pair(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import actuator.adapters.mlx as mlx_adapter
+
+    monkeypatch.setattr(mlx_adapter, "mlx_unavailable", lambda _r=None: None)
+    called: dict[str, Any] = {}
+
+    def fake_train(recipe, run_dir, *, verbose=False):
+        scored = run_dir / pipeline.SCORED_EXPORT
+        scored.mkdir(parents=True, exist_ok=True)
+        (scored / "config.json").write_text("{}", encoding="utf-8")
+        return scored, {"steps": 4, "engine": "mlx"}
+
+    def fake_eval_pair(base_model, plan, *, trained_model=None, adapter_path=None):
+        called["base_model"] = base_model
+        called["trained_model"] = trained_model
+        n = len(plan["rows"])
+        base = {
+            "heldout": {
+                "metric": "nll",
+                "values": [2.2] * n,
+                "answers": ["before."] * min(5, n),
+                "scorer": "mlx_native",
+            },
+            "numerics": {"device": "mps", "engine": "mlx", "dtype": "affine4"},
+        }
+        trained = {
+            "heldout": {
+                "metric": "nll",
+                "values": [1.1] * n,
+                "answers": ["after."] * min(5, n),
+                "scorer": "mlx_native",
+            },
+            "numerics": {"device": "mps", "engine": "mlx", "dtype": "affine4"},
+        }
+        return base, trained
+
+    monkeypatch.setattr(mlx_adapter, "train_to_artifact", fake_train)
+    monkeypatch.setattr(mlx_adapter, "evaluate_pair", fake_eval_pair)
+
+    r = _make_recipe(training={"engine": "mlx"})
+    out_dir = tmp_path / "mlx-fast"
+    result = run_pipeline(r, out_dir=out_dir)
+
+    assert result.exit_code == EXIT_OK
+    assert result.verdict == "improved"
+    assert called["base_model"] == r.model
+    assert called["trained_model"] is not None
+    assert (out_dir / "export-native").is_dir()
+    assert result.receipt is not None
+    assert verify_receipt(out_dir, result.receipt) == ([], [])
+
+
+# ---------------------------------------------------------------------------
+# _seams.py soft minor-version warnings vs hard missing-symbol refusal
+# ---------------------------------------------------------------------------
+
+
+def test_seams_warns_instead_of_refusing_on_minor_version_drift(monkeypatch: Any) -> None:
+    from actuator.adapters.trl import _seams
+
     monkeypatch.setattr(
-        flows, "_warm_measure", lambda *a, **k: {"probe/drift": [0.0, 0.01, 0.02, 0.04]}
+        _seams,
+        "installed_versions",
+        lambda: {"trl": "99.99.0", "transformers": "99.99.0", "torch": "99.99.0", "accelerate": "99.99.0"},
     )
-    resolved, calibration = calibrate(
-        parse_recipe(ANCHORED, source="<t>"), c, reference, tmp_path
-    )
-    target = resolved.config["controllers"]["anchor"]["setpoint"]["value"]
-    assert target == pytest.approx(0.04 * 1.03)
-    assert target != 0.0, "a zero probe score must not become a zero drift target"
-    assert calibration["pv_range"]["gsm8k-mini"]["hi"] == 0.04
-    assert "different quantity" in calibration["note"]
+    monkeypatch.setattr(_seams, "_check_structure", lambda: None)
 
+    with pytest.warns(UserWarning, match="unpinned ML library minor versions"):
+        report = _seams.check_seams()
+    assert report.ok is False
+    assert set(report.drifted) == {"trl", "transformers", "torch", "accelerate"}
 
-def test_only_a_shadow_authorize_record_can_supply_identified_gains() -> None:
-    record = SimpleNamespace(
-        controller_id="__calibration_tuner",
-        internal={
-            "tier": "authorize",
-            "gate": {
-                "valid": True,
-                "snr_passes": True,
-                "authority_passes": True,
-                "K_snr": 4.5,
-            },
-            "fopdt": {"K": -0.2, "tau": 2.0, "theta": 1.0, "valid": True},
-        },
-        effects=(
-            {
-                "effect": "set_gains",
-                "target": "__calibration_pi",
-                "applied": False,
-                "detail": {"would_be": {"k_p": 2.5, "k_i": 0.3}},
-            },
-        ),
-    )
-    gains, gate, fopdt = _authorized_identification(
-        [record],
-        cid="anchor",
-        tuner_id="__calibration_tuner",
-        target_id="__calibration_pi",
-    )
-    assert gains == {"k_p": 2.5, "k_i": 0.3}
-    assert gate["K_snr"] == 4.5
-    assert fopdt["valid"] is True
+    # Missing required Python symbol still fails loudly!
+    def _fail_structure() -> None:
+        raise _seams.SeamError("Required TRL/Transformers symbol missing: trl.SFTTrainer")
 
-    record.internal["gate"]["snr_passes"] = False
-    with pytest.raises(CompileError, match="no AUTHORIZE-tier plant model"):
-        _authorized_identification(
-            [record],
-            cid="anchor",
-            tuner_id="__calibration_tuner",
-            target_id="__calibration_pi",
-        )
-
-    record.internal["gate"]["snr_passes"] = True
-    record.internal["gate"]["backtest_passes"] = False
-    with pytest.raises(CompileError, match="replay backtest"):
-        _authorized_identification(
-            [record],
-            cid="anchor",
-            tuner_id="__calibration_tuner",
-            target_id="__calibration_pi",
-        )
-
-
-def test_an_unresolved_controller_is_switched_off_rather_than_left_at_a_placeholder() -> None:
-    """A placeholder setpoint is not a safe target.
-
-    ``compile`` emits ``{"kind": "absolute", "value": 0.0}`` for a setpoint that
-    still needs a measured reference, so the config stays structurally valid for
-    a plantless preflight. On a strictly positive drift PV a target of zero is the
-    *most aggressive* setpoint expressible, so a controller that keeps its
-    placeholder does not steer nothing. ``off`` makes "steers nothing" true.
-    """
-    from actuator.recipes.flows import _stand_down_unresolved
-
-    c = compiled()
-    assert c.unresolved == ("anchor",)
-    assert c.config["controllers"]["anchor"]["mode"] == "guard"
-    calibration = {"note": "NOT RESOLVED — the fast PV did not move"}
-    stood_down = _stand_down_unresolved(c, calibration)
-    assert stood_down.config["controllers"]["anchor"]["mode"] == "off"
-    assert calibration["stood_down"] == ["anchor"]
-    assert "switched OFF" in calibration["note"]
-    # And the compiled recipe it was derived from is untouched.
-    assert c.config["controllers"]["anchor"]["mode"] == "guard"
+    monkeypatch.setattr(_seams, "_check_structure", _fail_structure)
+    with pytest.raises(_seams.SeamError, match="trl.SFTTrainer"):
+        _seams.check_seams()

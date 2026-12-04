@@ -17,6 +17,7 @@ import json
 import re
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -25,7 +26,6 @@ from actuator.audit.receipt import build_receipt, outcome_for, render_receipt, w
 from actuator.audit.shipgate import ship_gate
 from actuator.cli._main import EXIT_OK, EXIT_REFUSED, main
 from actuator.probes.pack import PackScore
-from actuator.recipes.compile import compile_recipe
 from actuator.recipes.schema import parse_recipe
 
 RECIPE = {
@@ -76,7 +76,20 @@ def test_a_shadow_run_never_says_the_pv_was_regulated() -> None:
 
 
 def _document(outcome=None, contract=None, training=None):
-    compiled = compile_recipe(parse_recipe(RECIPE, source="<t>"))
+    recipe = SimpleNamespace(
+        run=SimpleNamespace(id="t", seed=0),
+        model="tiny",
+        transform=SimpleNamespace(kind="dpo", dataset="d.jsonl", backend="trl"),
+        budget=SimpleNamespace(steps=12),
+        preserve=(),
+        compute="local",
+        source="<t>",
+        source_sha256=None,
+        original_sources={},
+        named_recipes=None,
+        objective_leverage=None,
+        evaluation=None,
+    )
     gate = ship_gate({"format-invariants": (score(11), score(12))})
     artifact = Artifact(
         path="fixture.json",
@@ -99,7 +112,8 @@ def _document(outcome=None, contract=None, training=None):
         ),
     ]
     return build_receipt(
-        compiled=compiled,
+        recipe=recipe,
+        config={"model": "tiny", "dataset": "d.jsonl"},
         outcomes=[
             outcome
             or outcome_for(

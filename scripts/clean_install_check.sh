@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Clean-install journey: build the wheel, install it with [trl,search,docs] into a fresh
-# venv, and from a directory that holds no source package run the README's commands, a
-# pip-installed pack's journey and the docs-site build; then install the same wheel with
+# Clean-install journey: build the wheel, install it with [trl,search,app,docs] into a fresh
+# venv, and from a directory that holds no source package run the CLI, catalog, SDK, server
+# health, training/evaluation, and docs-site checks; then install the same wheel with
 # scripts/install.sh, at the versions the repository's uv.lock records, and run its GGUF
 # export with no --converter and the import of the engine extra it adds; record every
 # command's argv, exit code, expected exit code and seconds in <tmp>/clean-install.json.
@@ -161,14 +161,16 @@ step "$PY" -m venv "$VENV"
 step "$VENV/bin/python" -m pip wheel "$REPO" --no-deps -w "$TMP/dist"
 [ "$FAILED" -eq 0 ] || finish
 WHEEL="$(ls "$TMP"/dist/actuator-*.whl)"
-step "$VENV/bin/python" -m pip install "${WHEEL}[trl,search,docs]"
+step "$VENV/bin/python" -m pip install "${WHEEL}[trl,search,app,docs]"
 [ "$FAILED" -eq 0 ] || finish
 # The journey: independent commands, each recorded.
 step "$VENV/bin/actuator" --help
+step "$VENV/bin/actuator" recipes list
+step "$VENV/bin/actuator" agent-docs
+step "$VENV/bin/python" -c "import actuator; assert actuator.__version__ == '0.2.0'; from actuator.control import ControlConfig; print('ok')"
 step "$VENV/bin/actuator" validate recipes/examples/guard-sft.yaml
-step "$VENV/bin/python" -m actuator.contract.simdemo --out "$TMP/simdemo"
 step "$VENV/bin/actuator" run recipes/examples/guard-sft.yaml --out "$TMP/run"
-step "$VENV/bin/actuator" train --model "$MODEL" --data example:tiny-sft --fast --out "$TMP/train"
+step "$VENV/bin/actuator" train --model "$MODEL" --data example:tiny-sft --fast --export merged --out "$TMP/train"
 # The consumed artifact: the SFT journey's export answers one turn
 # through the README's `actuator chat`, in its one-turn form (--json: the request on
 # stdin, the reply on stdout, docs/usage.md), written to chat.json for the next step.
@@ -213,25 +215,6 @@ step serve_check
 # the repository; a page dropped only from exclude_docs is not caught (MkDocs logs it
 # at INFO).
 step "$VENV/bin/mkdocs" build --strict -f "$REPO/docs/site/mkdocs.yml" -d "$TMP/site"
-# A scaffolded probe pack and guardrail preset, pip-installed, are listed
-# and usable by name in a recipe: validate and a two-step run must both exit 0 (the
-# gate's verdict is not checked; a NOT CERTIFIED gate also exits 0).
-step "$VENV/bin/actuator" init probe-pack demo-probes --dest "$TMP/packs"
-step "$VENV/bin/actuator" init controller-preset demo-guard --dest "$TMP/packs"
-step "$VENV/bin/python" -m pip install "$TMP/packs/demo-probes" "$TMP/packs/demo-guard"
-step "$VENV/bin/actuator" packs list
-cat >"$WORK/demo-packs.yaml" <<EOF
-run: {id: demo-packs, seed: 0}
-model: $MODEL
-transform: {kind: sft, dataset: examples/data/tiny-sft.jsonl, backend: trl}
-budget: {steps: 2}
-preserve: [{probe: demo-probes, setpoint: no-regression}]
-guardrails: [demo-guard]
-compute: local
-report: out/demo-packs
-EOF
-step "$VENV/bin/actuator" validate demo-packs.yaml
-step "$VENV/bin/actuator" run demo-packs.yaml --out "$TMP/packs-run"
 
 # The uvx path: the wheel alone, in an environment uv manages. No uv on PATH is
 # a failed step (exit 127), never a skip that leaves "ok" true.
@@ -251,7 +234,8 @@ if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] \
   && { command -v nvidia-smi >/dev/null 2>&1 || [ -x /usr/lib/wsl/lib/nvidia-smi ]; }; then
   UNSLOTH=--with-unsloth
 fi
-step uv export --frozen --project "$REPO" --no-hashes --no-emit-project --all-extras --quiet \
+step uv export --frozen --project "$REPO" --no-hashes --no-emit-project \
+  --all-extras --no-extra heretic --no-extra vllm-export --quiet \
   -o "$TMP/constraints.txt"
 step sh "$REPO/scripts/install.sh" --source "$WHEEL" --constraints "$TMP/constraints.txt" \
   --dir "$INSTALLED" ${UNSLOTH:+"$UNSLOTH"}

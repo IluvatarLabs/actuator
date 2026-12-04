@@ -9,11 +9,10 @@ the point a reader of ``recipes/`` would no longer be able to tell. So everythin
 that touches torch is here, behind the wall ``adapters/`` is, and
 ``actuator.recipes.flows`` reaches it through one lazy import of *this* module.
 
-Everything here is assembly: the anchor and distillation subclasses only add the
-plant seams a callback cannot provide, and SFT keeps the stock SFT loss, beside the anchor's
-term where its recipe declares the anchor tier. Nothing in
-this module controls anything — the control system is the compiled AHC recipe, and
-``attach()`` is what joins them.
+Everything here is trainer assembly and single-process orchestration: stock TRL trainers
+own SFT, DPO, ORPO, KTO, GRPO, and reward models, :class:`ActuatorDistillTrainer` owns
+off-policy logit distillation, and optional ML-native control attaches via
+:func:`actuator.control.attach_control`.
 
 **Datasets are a hub id or a local path** (``transform.dataset``). The shipped
 example recipes use local JSONL so the demo runs offline inside its wall-clock
@@ -43,8 +42,7 @@ from typing import Any
 from actuator.errors import ActuatorDefect, plain_error
 from actuator.eval.runtime import RuntimeProfile
 from actuator.probes import ProbePack
-from actuator.recipes.compile import CompiledRecipe
-from actuator.recipes.schema import APPLIANCE_DPO_BETA, APPLIANCE_MAX_LENGTH, ApplianceRecipe
+from actuator.recipes.schema import DEFAULT_DPO_BETA, DEFAULT_MAX_LENGTH, ApplianceRecipe
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +59,7 @@ __all__ = [
     "has_chat_template",
     "load_dataset_for",
     "passthrough_problem",
+    "run_single_process",
     "saved_dir",
     "template_source",
     "train_kwargs",
@@ -71,14 +70,11 @@ CHECKPOINTS_DIR = "checkpoints"
 ``actuator resume`` reads the last one there."""
 
 MAX_NEW_TOKENS = 24
-"""Decoding length for probe scoring. Enough for a number or a small JSON object,
-short enough to keep the shipped demo inside its wall-clock budget. It is part of
-the reference cache key, because a score is only comparable against another score
-generated the same way."""
+"""Decoding length for probe scoring. Part of the reference cache key, because scores are
+comparable only when generated at the same length."""
 
-MAX_LENGTH = APPLIANCE_MAX_LENGTH
-"""Sequence length for the shipped demos. On this fixture the sequence length, not the
-parameter count, sets the step time."""
+MAX_LENGTH = DEFAULT_MAX_LENGTH
+"""Default sequence length when none is declared."""
 
 PADDING_FREE_ATTENTION = "kernels-community/flash-attn2@7179d444e21b2879ebb36d9b6b711dfc1f2d2a25"
 """The attention a ``training.padding_free`` run on the trl engine loads its model with: the
@@ -116,7 +112,54 @@ same way, so the forward it patches is kept (its ``dpo_trainer.py:913-928``); Ax
 (``core/trainers/dpo/__init__.py:41-42``)."""
 
 
-def load_dataset_for(recipe: ApplianceRecipe, tokenizer: Any = None) -> Any:
+def _replay_spec(recipe: ApplianceRecipe | None) -> tuple[str, float, int] | None:
+    """Return ``(replay_dataset, replay_ratio, replay_seed)`` when replay mixing is configured."""
+    if recipe is None or not hasattr(recipe, "control_config"):
+        return None
+    ctrl = recipe.control_config()
+    if (
+        not ctrl.enabled
+        or ctrl.preserve is None
+        or ctrl.preserve.replay_ratio <= 0.0
+        or not ctrl.preserve.replay_dataset
+    ):
+        return None
+    return ctrl.preserve.replay_dataset, ctrl.preserve.replay_ratio, ctrl.preserve.replay_seed
+
+
+def _load_replay_source(replay_spec: str) -> Any:
+    """Load a replay dataset as rows (local file) or HF Dataset (Hub id)."""
+    from actuator.recipes.flows import local_dataset_path
+
+    path = local_dataset_path(replay_spec)
+    if path is not None:
+        if path.suffix.lower() == ".jsonl":
+            rows = _jsonl(path)
+        else:
+            from actuator.data.rows import validate
+
+            rows = list(validate(path).rows)
+        if not rows:
+            raise ValueError(
+                f"control.preserve.replay_dataset: {path} contains no rows to mix into training."
+            )
+        return rows
+    from actuator.data.rows import load_hub
+
+    return load_hub(replay_spec)
+
+
+def _needs_preservation_logits(recipe: ApplianceRecipe) -> bool:
+    """Whether ML-native preservation KL control requires full-vocabulary logits from forward()."""
+    if not hasattr(recipe, "control_config"):
+        return False
+    ctrl = recipe.control_config()
+    if not ctrl.enabled or ctrl.preserve is None:
+        return False
+    return ctrl.preserve.kl_coef > 0.0 or ctrl.adaptive_kl is not None
+
+
+def load_dataset_for(recipe: ApplianceRecipe) -> Any:
     """``transform.dataset`` as a Hub id or a path to a local JSONL file.
 
     Which of the two it is, is decided by
@@ -125,29 +168,44 @@ def load_dataset_for(recipe: ApplianceRecipe, tokenizer: Any = None) -> Any:
     the data step's one Hub loader's (``actuator.data.rows.load_hub``: Arrow on disk as
     ``datasets`` keeps it, at the configuration, split and revision of the one documented data
     string, a read that fails refused in the data step's plain words). A local file's rows are a
-    dataset by :func:`_dataset`; the data step's split is read in TRL's conversational form when
-    ``tokenizer`` has a chat template (:func:`_rows`), any other file as written.
-    ``training.enable_thinking`` reaches the rows' chat template (:func:`_thinking`). The image
-    files rows name are read as images (:func:`_decoded`).
+    dataset by :func:`_dataset`, as written: the data step's split holds TRL's own forms, which
+    the trainer reads as TRL reads them, a text row (a prompt and its answers, or ``text``) as
+    text and a conversation through the chat template (TRL 1.14.2 ``sft_trainer.py:1552-1615``,
+    ``dpo_trainer.py:1066-1086``), and the gate scores each row in that same form
+    (``measure._heldout``). ``training.enable_thinking`` reaches the rows' chat template
+    (:func:`_thinking`). The image files rows name are read as images (:func:`_decoded`).
     """
-    from actuator.data.rows import split_parts
     from actuator.recipes.flows import local_dataset_path
 
     path = local_dataset_path(recipe.transform.dataset)
     if path is not None:
-        rows = _rows(path, tokenizer, split=split_parts(path) is not None)
+        rows = _jsonl(path)
         if not rows:
             raise ValueError(
                 f"transform.dataset: {path} contains no rows. A run with an empty "
                 f"dataset trains on nothing and produces a receipt about nothing."
             )
-        return _decoded(_thinking(recipe, _dataset(rows)))
+        return _decoded(_thinking(recipe, _dataset(rows, recipe=recipe)))
     from actuator.data.rows import load_hub
 
-    return _decoded(_thinking(recipe, load_hub(recipe.transform.dataset)))
+    ds = load_hub(recipe.transform.dataset)
+    replay = _replay_spec(recipe)
+    if replay is not None:
+        from actuator.control.preserve import mix_replay_dataset
+
+        replay_dataset, ratio, seed = replay
+        replay_src = _load_replay_source(replay_dataset)
+        if hasattr(replay_src, "select"):
+            try:
+                ds = mix_replay_dataset(ds, replay_src, ratio, seed=seed)
+            except ValueError:
+                ds = _dataset(mix_replay_dataset(list(ds), list(replay_src), ratio, seed=seed))
+        else:
+            ds = _dataset(mix_replay_dataset(list(ds), replay_src, ratio, seed=seed))
+    return _decoded(_thinking(recipe, ds))
 
 
-def _dataset(rows: list[Any]) -> Any:
+def _dataset(rows: list[Any], *, recipe: ApplianceRecipe | None = None) -> Any:
     """``rows`` as a ``datasets.Dataset`` by TRL's documented route for tool-calling rows (TRL
     v1.14.2 ``docs/source/dataset_formats.md:182-192``): ``on_mixed_types="use_json"``, which keeps
     a field whose rows disagree in keys or types (a tool call's ``arguments``, a ``tools``
@@ -158,6 +216,10 @@ def _dataset(rows: list[Any]) -> Any:
     columns are taken from every row, as its own body builds them; a row without one holds
     ``None`` there, what TRL reads as absent (``example.get("tools")``,
     ``sft_trainer.py:1545-1546``).
+
+    When ``recipe`` configures replay mixing (``control.preserve.replay_dataset`` and
+    ``replay_ratio > 0``), mixes replay rows deterministically via
+    :func:`actuator.control.preserve.mix_replay_dataset` before building the cached dataset.
 
     The dataset is then file-backed, as Axolotl's and LLaMA-Factory's prepared datasets are, so
     that ``datasets`` can cache the tokenizing ``map`` of each trainer's dataset preparation: it
@@ -174,10 +236,21 @@ def _dataset(rows: list[Any]) -> Any:
     on TRL's engine, reuse across processes is unverified."""
     from datasets import Dataset, config, load_from_disk
 
+    replay = _replay_spec(recipe)
+    if replay is not None:
+        from actuator.control.preserve import mix_replay_dataset
+
+        replay_dataset, ratio, seed = replay
+        replay_src = _load_replay_source(replay_dataset)
+        replay_rows = list(replay_src) if not isinstance(replay_src, Sequence) else replay_src
+        rows = mix_replay_dataset(rows, replay_rows, ratio, seed=seed)
+
     columns = dict.fromkeys(key for row in rows for key in row)
-    dataset = Dataset.from_dict(
-        {key: [row.get(key) for row in rows] for key in columns}, on_mixed_types="use_json"
-    )
+    columnar = {key: [row.get(key) for row in rows] for key in columns}
+    try:
+        dataset = Dataset.from_dict(columnar, on_mixed_types="use_json")
+    except TypeError:
+        dataset = Dataset.from_dict(columnar)
     folder = Path(config.HF_DATASETS_CACHE) / "actuator" / dataset._fingerprint
     if not folder.is_dir():
         folder.parent.mkdir(parents=True, exist_ok=True)
@@ -218,32 +291,16 @@ def _jsonl(path: Path) -> list[Any]:
     return [json.loads(line) for line in lines if line.strip()]
 
 
-def _rows(path: Path, tokenizer: Any, *, split: bool) -> list[Any]:
-    """A local file's rows; a data-step split's in TRL's conversational form
-    (``actuator.data.rows.conversational``) when the tokenizer has a chat template, so the
-    model trains on the framing chat, the export and the held-out scorer give it. The test is
-    mlx-lm's (``tokenizer.chat_template is not None``, mlx-lm 0.32.2
-    ``tokenizer_utils.py:373-376``), so every engine decides alike. A model with no template
-    keeps the text form, as does a file the data step did not split (its rows are already in
-    the form their author chose)."""
-    if not split or tokenizer is None or tokenizer.chat_template is None:
-        return _jsonl(path)
-    from actuator.data.rows import conversational, validate
-
-    read = validate(path)  # the data step's own reading of its split, which names the shape
-    return [conversational(row, read.shape) for row in read.rows]
-
-
-def dev_dataset_for(recipe: ApplianceRecipe, tokenizer: Any = None) -> Any:
+def dev_dataset_for(recipe: ApplianceRecipe) -> Any:
     """The development rows the data step held out beside ``transform.dataset``
     (``actuator.data.rows.split_parts``), which ``training.select_best`` evaluates each
-    epoch's checkpoint on, in the form the training rows take (:func:`_rows`, :func:`_dataset`,
-    :func:`_thinking`, :func:`_decoded`).
+    epoch's checkpoint on, in the form the training rows take (:func:`load_dataset_for`,
+    :func:`_dataset`, :func:`_thinking`, :func:`_decoded`).
     A dataset with none is refused before anything is spent (``flows.refuse_before_spending``)."""
     from actuator.data.rows import split_parts
 
     parts = split_parts(recipe.transform.dataset)
-    rows = _rows(parts["dev"], tokenizer, split=True) if parts and "dev" in parts else []
+    rows = _jsonl(parts["dev"]) if parts and "dev" in parts else []
     if not rows:  # pragma: no cover - refused before spending
         raise ActuatorDefect(
             f"training.select_best reached the trainer with no development rows beside "
@@ -620,40 +677,13 @@ def refuse_unavailable(recipe: ApplianceRecipe) -> None:
 
 
 def _refuse_image_rows(recipe: ApplianceRecipe) -> None:
-    """Rows with images (:func:`_images`), refused before anything is spent where they cannot
-    train, each in one plain sentence naming the key and the fix, never by TRL's exception after
-    the spend: a method other than SFT and a model with no image-text class (the refusals of
-    ``loading.loaders``, which every load asks); the unsloth engine, whose loader this engine
-    calls is its text one (``FastLanguageModel``, ``unsloth.load``; the mlx engine says so in its
-    own check, ``adapters.mlx.mlx_unavailable``); ``training.chat_template``, which TRL's
-    ``clone_chat_template`` clones onto a tokenizer, not a processor (``chat_template_utils.py``
-    ``clone_chat_template``: ``add_tokens``, ``vocab``); and the four settings TRL's vision path
-    refuses (``sft_trainer.py:1060-1082``): packing, padding-free batching, assistant-only loss,
-    and truncation that keeps the end, which TRL refuses only where a length is set. Undeclared,
-    assistant-only loss stays off for such rows (:func:`_sft`). And the anchor tier
-    (``compiled.needs_anchor_tier``), whose probes are text the run's tokenizer encodes, where
-    on these rows that tokenizer is the model's processor."""
+    """Refuse image-carrying rows before spending compute when an unsupported setting is declared."""
     if not _images(recipe):
         return
-    from actuator.recipes.compile import compile_recipe
     from actuator.recipes.flows import FlowError
 
     _classes(recipe, images=True)  # loaders' refusals: not SFT, or no image-text class
-    if compile_recipe(recipe).needs_anchor_tier:
-        raise FlowError(
-            "controllers: the anchor tier (a loop on anchor.lambda, and its frozen-probe "
-            "sensor) measures the model on its probe pack's prompts encoded as text, and these "
-            "rows carry images, which train an image-text model through its processor. Train "
-            "these rows without the anchor tier, or train it on rows without images. Nothing "
-            "was run."
-        )
     settings = recipe.trainer_settings
-    if settings.engine == "unsloth":
-        raise FlowError(
-            "training.engine: unsloth: the unsloth engine loads models with Unsloth's text "
-            "loader, and these rows carry images. Train them on Actuator's own engine "
-            "(training.engine: actuator) or on trl. Nothing was run."
-        )
     if settings.chat_template is not None:
         raise FlowError(
             f"training.chat_template: {settings.chat_template} is cloned onto the model's "
@@ -849,8 +879,10 @@ def _refuse_untemplated_conversations(recipe: ApplianceRecipe) -> None:
     ``sft_trainer.py:1510-1517``). The first row is a local JSON Lines file's, or a Hub dataset's
     through the data step's one Hub loader (``actuator.data.rows.load_hub``, which downloads it
     now, as the trainer would, and refuses a failed read in its own words). Prompt/completion and
-    text rows keep their text form there (:func:`_rows`) and need none. A local file that is not
+    text rows train as text (:func:`load_dataset_for`) and need none. A local file that is not
     JSON Lines, and a tokenizer this machine cannot read, are left to the first load."""
+    if not recipe.transform.dataset:
+        return
     from trl.data_utils import is_conversational, is_conversational_from_value
 
     from actuator.recipes.flows import FlowError, local_dataset_path
@@ -909,8 +941,8 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe) -> None:
     machine); ``transform.merge_back`` without mergekit installed, which would fail only after
     training; ``trainer_args`` names the method's
     installed TRL config does not have
-    (``recipes.compile.trainer_args_problem``, which also refuses the keys the recipe owns:
-    the one list of them, ``recipes.compile.OWNED_TRAINER_ARGS``); the other passthroughs:
+    (``recipes.schema.trainer_args_problem``, which also refuses the keys the recipe owns:
+    the one list of them, ``recipes.schema.OWNED_TRAINER_ARGS``); the other passthroughs:
     ``lora_args`` against PEFT's ``LoraConfig`` (``methods.lora_args_problem``), ``model_args``
     and ``engine_args`` (:func:`passthrough_problem`); ``training.qat_scheme`` where it cannot
     run (:func:`_qat_problem`); ``training.assistant_only_loss: true`` where TRL cannot mask the
@@ -944,10 +976,9 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe) -> None:
     if recipe.trainer_args:
         from dataclasses import fields
 
-        from actuator.recipes.compile import trainer_args_problem
+        from actuator.recipes.schema import trainer_args_problem
 
-        # The names against the installed config (the recipe tier imports no TRL), and the
-        # keys the recipe owns (compile's OWNED_TRAINER_ARGS, the one list of them).
+        # Validate passthrough keys against the installed TRL config and owned recipe keys.
         config = _config_class(recipe)
         problem = trainer_args_problem(
             recipe, {f.name for f in fields(config)}, config=config.__name__
@@ -960,7 +991,7 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe) -> None:
     if settings.assistant_only_loss:
         # Text rows: beside rows with images the setting was refused (_refuse_image_rows).
         tokenizer = _tokenizer(recipe, images=False)
-        dataset = load_dataset_for(recipe, tokenizer)  # the rows as the trainer gets them
+        dataset = load_dataset_for(recipe)  # the rows as the trainer gets them
         _assistant_only_loss(recipe, tokenizer, dataset, refusal="Nothing was run.")
     if settings.activation_offloading:
         from importlib.metadata import version
@@ -1506,9 +1537,11 @@ def _experts_in_4bit() -> Iterator[None]:
 def experts_held(model: Any) -> tuple[int, int]:
     """``(expert parameters held in 4 bits, expert parameters)`` on the loaded ``model``, counted
     on its modules: one held by :func:`_experts_in_4bit` is a parametrization of bitsandbytes'
-    ``Bnb4bitParametrization`` on an expert's name, one that is not is a plain parameter
-    :func:`_expert` takes. ``(0, 0)`` for a model with no expert parameters; held is 0 where
-    bitsandbytes is not installed, since nothing can then be held."""
+    ``Bnb4bitParametrization`` on an expert's name, and so is a stack kept in MXFP4 as stored
+    (``loading.packed_mxfp4``); one that is neither is a plain parameter :func:`_expert` takes.
+    ``(0, 0)`` for a model with no expert parameters."""
+    from actuator.adapters.loading import is_packed_mxfp4
+
     try:
         from bitsandbytes.nn.parametrize import Bnb4bitParametrization
 
@@ -1527,88 +1560,28 @@ def experts_held(model: Any) -> tuple[int, int]:
         for name, value in module.named_parameters(recurse=False):
             if _expert(f"{path}.{name}", value):
                 total += 1
+                held += is_packed_mxfp4(value)  # kept in MXFP4 as stored (loading.packed_mxfp4)
     return held, total
 
 
 def build_trainer(
     recipe: ApplianceRecipe,
-    compiled: CompiledRecipe,
+    compiled: Any = None,
     *,
     steps: int | None = None,
-    anchor_lambda_override: float | None = None,
-    distill_weight_override: float | None = None,
     run_dir: Path | None = None,
 ) -> tuple[Any, Any]:
-    """Return ``(trainer, tokenizer)`` for this recipe's transform.
+    """Return ``(trainer, tokenizer)`` for *recipe*'s transform.
 
-    ``steps`` overrides the recipe's budget, for the WARM window. It is passed
-    rather than left to the contract's own budget reconciliation because that
-    reconciliation is *loud* by design (``host.py``: "the recipe's StepBudget
-    overrides this trainer's max_steps"), and a warning the flow itself provoked
-    would train an operator to ignore the one that matters.
-
-    ``anchor_lambda_override`` and ``distill_weight_override`` are WARM-only
-    internal seams. The reference measurement observes the plant with a controlled
-    preservation term held at zero even when the steered run's declared lower bound is
-    positive; a fixed (uncontrolled) distillation weight stays as declared. Ordinary callers
-    leave them unset and therefore start from the compiled physical KnobSpecs.
-
-    ``run_dir`` is the run directory, given to the process that writes the run's record.
-    With it the run keeps its checkpoints in
-    ``<run>/checkpoints/`` under ``training.save_steps`` (:func:`_output_dir`, one folder for
-    every process of a launch), stops and keeps its model when ``<run>/stop`` appears
-    (``progress.StopFileCallback``, which every process of a launch reads), and writes TRL's
-    sampled completions to ``<run>/completions.jsonl`` (``progress.CompletionsCallback``).
-    Without it the trainer works in a scratch directory that lives as long as the trainer, or
-    until :func:`discard_scratch`; one that fails or is stopped while it is built removes it
-    before the exception leaves.
-
-    **Rows with images** (:func:`_images`) load the model as an image-text model with its
-    processor (``loading.loaders``), and the processor is what this returns as the tokenizer: the
-    run's export saves it beside the weights by its own ``save_pretrained``, so the export loads
-    again with the same classes (``loading.holds_processor``). **A container task set**
-    (``transform.environment: harbor:...``) loads no rows here: its tasks become the dataset where
-    GRPO's trainer is built (``methods.build_method_trainer``).
-
-    **The engine** (``training.engine``): ``unsloth`` loads the model through Unsloth with
-    its LoRA adapter already applied (:func:`actuator.adapters.trl.unsloth.load`), and the
-    method's TRL trainer gets it with no ``peft_config`` (``methods.peft_config_for`` answers
-    ``None`` there), the route TRL documents; undeclared or ``trl``, transformers loads it
-    (:func:`_load_model`) and TRL applies the adapter. ``actuator``, Actuator's own engine, loads
-    and builds as ``trl`` does, with Actuator's attention as the model's attention where it is
-    installed (:func:`_load_model`) and SFT's two differences (:func:`_sft`), and once the
-    method's trainer exists installs the fast path on it (``fastpath.install``, which stamps
-    each part's report as ``actuator_fast_path``); Unsloth is never imported on it. The
-    tokenizer is the same on every engine, so each tokenizes the rows alike, and
-    ``training.chat_template`` is cloned onto it and the model at the load on each.
-    ``training.qat_scheme`` fake-quantizes the frozen base while it
-    trains (Unsloth's ``qat_scheme``, or :func:`_qat_prepare`), and the fake quantization is
-    taken off when training ends (:func:`_qat_convert`).
-
-    **The method** (``transform.kind``): SFT, DPO and the off-policy distillation tier are
-    built here; KTO, ORPO, GRPO, reward models and on-policy distillation
-    (``training.distill_on_policy``) by ``methods.build_method_trainer``, with the
-    development rows when ``training.select_best`` keeps the best
-    checkpoint, and ``training.early_stopping_patience`` adds transformers'
-    ``EarlyStoppingCallback`` (``trainer_callback.py:711-770``), which stops when the
-    development score has not improved for that many evaluations; ``max_steps`` stays the one
-    budget, and the receipt records the step it stopped at (``readback.read_back``).
-
-    What the receipt reads back and no trainer object holds is stamped on the trainer: the
-    engine, the ``trainer_args`` keys, the ``lora_args`` keys, the ``model_args`` and
-    ``engine_args`` passed, the QAT scheme, the chat template, the thinking switch, and
-    ``train()``'s arguments (``actuator_train_kwargs``, :func:`train_kwargs`, which
-    ``host.TRLHost.advance`` passes on the attached path).
-
-    ``run.seed`` seeds the process first (transformers' ``set_seed``), so the adapter's
-    initial weights follow it: TRL 1.14.2 applies ``peft_config`` (``sft_trainer.py:1136``,
-    ``dpo_trainer.py:652``, ``grpo_trainer.py:460``) before the ``Trainer.__init__`` that
-    seeds (``:1378``, ``:882``, ``:960``; transformers 5.15 ``trainer.py:408``).
+    Loads the tokenizer/processor and model once in the declared precision and engine
+    (``actuator``, ``unsloth`` with multimodal support, or ``trl``), attaches rolling
+    checkpointing and progress/stop callbacks, and returns the native TRL trainer ready
+    for ``trainer.train()`` and optional ML-native ``actuator.control.attach_control()``.
     """
     from peft import PeftModel, get_peft_model
     from transformers import EarlyStoppingCallback, PrinterCallback, set_seed
 
-    from actuator.adapters.trl.environments import trains_on_tasks
+    from actuator.adapters.trl.environments import trains_on_managed_env, trains_on_tasks
     from actuator.adapters.trl.progress import (
         COMPLETIONS_FILE,
         STOP_FILE,
@@ -1625,36 +1598,34 @@ def build_trainer(
     if engine == "unsloth":
         from actuator.adapters.trl.unsloth import load
 
-        model = load(recipe, tokenizer)
+        model = load(recipe, tokenizer, images=images)
     else:
         model = _load_model(recipe, tokenizer, images=images)
-    keep_router = _loaded_router_config(model)  # read before any trainer's init writes over it
-    # A container task set's tasks are read where GRPO's trainer is built, from the one spec
-    # that also gives its environment and its reward (methods.build_method_trainer).
+    keep_router = _loaded_router_config(model)
     tasks = trains_on_tasks(recipe)
-    dataset = None if tasks else load_dataset_for(recipe, tokenizer)
-    # Removed from cleanup paths that run while another exception ends the run (the except
-    # below, discard_scratch in callers' finally blocks): a folder that cannot be removed is left
-    # in the system's temporary folder rather than raised over that exception.
+    managed_env = trains_on_managed_env(recipe) and recipe.transform.dataset is None
+    dataset = None if (tasks or managed_env) else load_dataset_for(recipe)
     workdir = tempfile.TemporaryDirectory(
         prefix=f"actuator-{recipe.run.id}-", ignore_cleanup_errors=True
     )
     try:
         output_dir = _output_dir(recipe, run_dir, workdir.name)
         budget = recipe.budget.steps if steps is None else steps
+        if budget is None:
+            # Resolve epoch budget to steps using effective batch size when needed.
+            epochs = recipe.budget.epochs or 1.0
+            n_rows = len(dataset) if dataset is not None else 1
+            eff_batch = max(
+                1,
+                settings.per_device_train_batch_size
+                * settings.gradient_accumulation_steps
+                * max(1, int(os.environ.get("WORLD_SIZE", "1"))),
+            )
+            budget = max(1, int(round(epochs * max(1, n_rows / eff_batch))))
 
         on_policy = kind == "distill" and bool(settings.distill_on_policy)
         if kind == "dpo":
-            trainer = _dpo(
-                recipe,
-                compiled,
-                model,
-                tokenizer,
-                dataset,
-                output_dir,
-                budget,
-                anchor_lambda_override=anchor_lambda_override,
-            )
+            trainer = _dpo(recipe, model, tokenizer, dataset, output_dir, budget)
         elif kind in ("kto", "orpo", "grpo", "reward") or on_policy:
             from actuator.adapters.trl.methods import build_method_trainer
 
@@ -1666,32 +1637,13 @@ def build_trainer(
                 dataset,
                 output_dir,
                 budget,
-                eval_dataset=dev_dataset_for(recipe, tokenizer) if select else None,
+                eval_dataset=dev_dataset_for(recipe) if select else None,
             )
         elif kind == "distill":
-            trainer = _distill(
-                recipe,
-                compiled,
-                model,
-                tokenizer,
-                dataset,
-                output_dir,
-                budget,
-                distill_weight_override=distill_weight_override,
-            )
+            trainer = _distill(recipe, model, tokenizer, dataset, output_dir, budget)
         elif kind == "sft":
-            trainer = _sft(
-                recipe,
-                compiled,
-                model,
-                tokenizer,
-                dataset,
-                output_dir,
-                budget,
-                images=images,
-                anchor_lambda_override=anchor_lambda_override,
-            )
-        else:  # pragma: no cover - the schema's kinds are the branches above
+            trainer = _sft(recipe, model, tokenizer, dataset, output_dir, budget, images=images)
+        else:  # pragma: no cover - schema admits only the kinds above
             raise ActuatorDefect(f"build_trainer has no trainer for transform.kind {kind!r}")
         # The reloads by name are done: the model, and every adapter the run saves, is named as
         # the recipe names it, not by the snapshot folder a load read it from.
@@ -1764,7 +1716,7 @@ def build_trainer(
 
         raise FlowError(
             f"PEFT cannot put this run's LoRA on {recipe.model}. The layers are named in lora.targets "
-            f"(--lora-targets; all-linear takes every linear layer but the output layer) and in "
+            f"(--lora-targets; all-linear takes every attention and MLP linear layer) and in "
             f"lora_args (--lora-args). Nothing was trained. PEFT's words: {' '.join(str(exc).split())}"
         ) from exc
     except BaseException:
@@ -1815,8 +1767,11 @@ def _load_model(recipe: ApplianceRecipe, tokenizer: Any, *, images: bool) -> Any
     **Held in 4 bits.** Under ``quantization: nf4`` the linear layers take transformers'
     ``BitsAndBytesConfig`` (:func:`_nf4`) and the expert parameters of a mixture-of-experts model
     are held in 4 bits as they load (:func:`_experts_in_4bit`). A checkpoint stored in MXFP4 keeps
-    its own config, unpacked (:func:`_dequantized`; transformers takes no second one,
-    ``quantizers/auto.py:251-258``), so only its experts are held in 4 bits, the load placed on
+    its own config (:func:`_dequantized`; transformers takes no second one,
+    ``quantizers/auto.py:251-258``), so only its experts are held in 4 bits: on the actuator
+    engine a LoRA run keeps them packed in MXFP4 as stored (``loading.packed_mxfp4``, Unsloth's
+    route, the engine's multiply reading the packed stack), elsewhere unpacked and held again in
+    NF4 (:func:`_experts_in_4bit`), the load placed on
     the current CUDA device as bitsandbytes' quantizer places its own
     (``quantizer_bnb_4bit.py:102-119``), so each expert reaches the GPU and is held there one at a
     time. A checkpoint stored in bitsandbytes 4-bit (:func:`_stored_4bit`) loads 4-bit from its
@@ -1857,7 +1812,20 @@ def _load_model(recipe: ApplianceRecipe, tokenizer: Any, *, images: bool) -> Any
         options["attn_implementation"] = PADDING_FREE_ATTENTION
     source, revision = hub_source(recipe.model)
     loader, _ = _classes(recipe, images=images)
-    with _experts_in_4bit() if experts else contextlib.nullcontext():
+    # A checkpoint stored in MXFP4 under nf4: on the actuator engine, where its fast path says it
+    # multiplies a packed stack for this run (fastpath.packs_experts), a LoRA run keeps the stacks
+    # packed as stored (loading.packed_mxfp4, Unsloth's route), where the expert pass would unpack
+    # each to 16 bits and hold it again in NF4; elsewhere, and at a pin whose conversion it does
+    # not replace, the expert pass.
+    packing = None
+    if experts and unpack and settings.engine == "actuator" and recipe.lora is not None:
+        from actuator.adapters.loading import packed_mxfp4
+        from actuator.adapters.trl import fastpath
+
+        packs = getattr(fastpath, "packs_experts", None)
+        packing = packed_mxfp4() if packs is not None and packs(recipe) else None
+    holding = _experts_in_4bit() if experts and packing is None else contextlib.nullcontext()
+    with packing or holding:
         model = loader.from_pretrained(source, revision=revision, **options)
     if unpack:  # saved whole by a full fine-tune's writers and a one-process merge's export
         from actuator.adapters.loading import unquantized
@@ -2005,6 +1973,8 @@ def _images(recipe: ApplianceRecipe) -> bool:
     (``sft_trainer.py:1052-1053``): a Hub dataset's columns (the data step's one Hub loader,
     ``actuator.data.rows.load_hub``), a local JSON Lines file's rows, which :func:`_dataset`
     gives every row's columns."""
+    if not recipe.transform.dataset:
+        return False
     from actuator.data.rows import split_parts, validate
     from actuator.recipes.flows import local_dataset_path
 
@@ -2064,8 +2034,8 @@ def template_source(recipe: ApplianceRecipe) -> str | None:
 def has_chat_template(recipe: ApplianceRecipe) -> bool:
     """Whether the run's tokenizer (:func:`_tokenizer`, at its pinned revision) has a chat
     template: ``chat_template is not None``, the test mlx-lm makes on the same transformers
-    tokenizer (mlx-lm 0.32.2 ``tokenizer_utils.py:373-376``, ``:718-720``) and :func:`_rows`
-    makes here, so every engine decides alike; with ``training.chat_template``, the template it
+    tokenizer (mlx-lm 0.32.2 ``tokenizer_utils.py:373-376``, ``:718-720``), so every engine
+    decides alike; with ``training.chat_template``, the template it
     clones; on rows with images, the processor's, which lays out the run's rows. Asked by the
     TRL engine's and the mlx engine's checks before anything is spent."""
     return _tokenizer(recipe, images=_images(recipe)).chat_template is not None
@@ -2177,7 +2147,7 @@ def trainer_arguments(recipe: ApplianceRecipe, output_dir: str, budget: int) -> 
     finds nothing and costs a pass over the graph (PyTorch warns of it on every rank); Axolotl
     sets it off under DDP (v0.21.0 ``core/builders/causal.py:265-271``) and Unsloth 2026.10.8
     for a LoRA model. ``trainer_args`` are merged last; compile refuses a key
-    Actuator sets here or in a method's builder (``recipes.compile.OWNED_TRAINER_ARGS``, the
+    Actuator sets here or in a method's builder (``recipes.schema.OWNED_TRAINER_ARGS``, the
     one list of them), so none replaces one of these; ``accelerator_config`` is the recipe's own,
     with ``non_blocking`` set inside it on CUDA (above); ``ddp_find_unused_parameters`` and
     ``run_name`` are defaults a ``trainer_args`` value replaces, as is
@@ -2316,59 +2286,16 @@ the engine's norm runs, the MLP's activation kernel where its fused LoRA runs,
 
 
 def _sft(
-    recipe,
-    compiled,
-    model,
-    tokenizer,
-    dataset,
-    output_dir,
-    budget,
+    recipe: ApplianceRecipe,
+    model: Any,
+    tokenizer: Any,
+    dataset: Any,
+    output_dir: str,
+    budget: int,
     *,
-    images=False,
-    anchor_lambda_override=None,
-):
-    """TRL's ``SFTTrainer`` for the recipe; on the actuator engine, two differences.
-
-    **The anchor tier.** Where the compiled recipe needs it (``compiled.needs_anchor_tier``:
-    a frozen-probe sensor or ``anchor.lambda``), the trainer is ``ActuatorSFTTrainer``, built
-    with the same arguments and the anchor's (:func:`_anchor_arguments`, which the anchored DPO
-    trainer takes too). Compile admits it only beside ``lora:``: its reference is the model
-    with the adapter disabled (``trainers.AnchorTier``). Everything below holds for it as for
-    TRL's own trainer, which every other SFT recipe gets.
-
-    **Rows with images** (``images``: the model loaded as an image-text model and ``tokenizer`` its
-    processor, :func:`_images`) train through TRL's own vision path, which TRL takes when it is
-    handed a processor (``sft_trainer.py:1009-1016``), with its own collator
-    (``DataCollatorForVisionLanguageModeling``, ``:655-694``). Assistant-only loss stays off for
-    them where the recipe leaves it undeclared, since that path refuses it (``:1070-1074``); the
-    settings it refuses, declared, were refused before anything was spent
-    (:func:`_refuse_image_rows`).
-
-    **Padding-free with a length bound.** TRL refuses ``max_length`` beside ``padding_free``
-    without packing (``sft_trainer.py:1286-1291``), so on the TRL engine no row is truncated. On
-    the actuator engine the trainer is built with padded batches and the ``training.max_length``
-    the recipe declares, so TRL's own preparation cuts every example to that many tokens: it
-    first folds the completion and assistant masks into ``labels`` (``:1637-1664``), then cuts
-    ``input_ids`` and ``labels`` with the one slice (``:1666-1684``) and leaves out an example
-    left with no labelled token (``:1686-1693``), so every mask stays aligned with the tokens it
-    covers. A recipe that declares no length is built with none, as on TRL's route, and no row
-    is truncated: the fixture's default length is not a declaration. Then the collator, the only
-    place that reads it, is switched to padding-free before any batch is made
-    (``DataCollatorForLanguageModeling.padding_free``, read per batch, ``:477-526``), with the
-    trainer's and the arguments' flags beside it (each read in ``__init__`` alone,
-    ``:1182-1248``), for the receipt, which reads back the trainer's flag and ``max_length``. A
-    dataset TRL gives its vision collator (which cuts its own rows to ``max_length``) keeps
-    padded batches, and the receipt reads ``padding_free`` back as off.
-
-    **Liger.** ``training.use_liger_kernel`` is taken out of the trainer's arguments, since TRL's
-    SFT switch changes its loss to the full-logits ``nll`` (``sft_config.py:332-334``) and refuses
-    ``chunked_nll`` beside it (``sft_trainer.py:1367-1368``); Liger's kernels in
-    :data:`SFT_LIGER_KERNELS` are stamped instead as ``actuator_liger_kernel_config``, and the fast
-    path applies them at the end of its install, with transformers' own ``apply_liger_kernel``,
-    the function ``Trainer.train`` calls with ``liger_kernel_config`` (transformers 5.15.1
-    ``integrations/liger.py:28-53``, ``trainer.py:1391-1392``): the loss kernels off, every other
-    kernel Liger's default for the family, less what the engine's own parts replaced
-    (``fastpath.install``)."""
+    images: bool = False,
+) -> Any:
+    """Build stock TRL ``SFTTrainer`` with Actuator padding-free and Liger wiring."""
     from trl import SFTConfig, SFTTrainer
     from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
 
@@ -2376,52 +2303,34 @@ def _sft(
 
     settings = recipe.trainer_settings
     own = settings.engine == "actuator"
-    # Padding-free batching without packing is TRL's own route, max_length=None, on the TRL
-    # engine: TRL refuses a max_length beside it (sft_trainer.py:1286-1291) and truncates on that
-    # length alone (:1669), so no row is truncated; the receipt reads max_length back as null,
-    # with why. The actuator engine switches the collator itself (switched, the docstring above)
-    # and keeps a declared length: a value in training: or sft:, whose default is None, the
-    # schema's own test (ApplianceRecipe._training_settings_are_meaningful).
     route = settings.padding_free and not settings.packing
     switched = route and own
-    declared = any(
-        getattr(block, "max_length", None) is not None for block in (recipe.training, recipe.sft)
-    )
+    declared = recipe.training is not None and recipe.training.max_length is not None
     arguments = trainer_arguments(recipe, output_dir, budget)
     liger = own and bool(arguments.pop("use_liger_kernel", False))
     if switched:
         arguments.pop("padding_free", None)
     if fsdp_offloaded() and arguments.get("loss_type") is None:
-        # The offload keeps the output head's weight in CPU memory until a hook of its FSDP group
-        # runs, and TRL resolves an absent or null loss to chunked_nll, which reads the weight
-        # without calling the head
-        # (sft_trainer.py:319-330). Beside PEFT, accelerate cannot find the final norm that shares
-        # the group, so nothing else runs the hook (TRL 1.14.2 utils.py:1712-1716, accelerate
-        # 1.15.0 fsdp_utils.py:733-748, :868-879). TRL's plain nll calls the head; explicit safe
-        # choices such as dft stay the user's. Drop this once accelerate's lookup handles PEFT.
         arguments["loss_type"] = "nll"
+    if _needs_preservation_logits(recipe):
+        if arguments.get("loss_type") in (None, "chunked_nll"):
+            arguments["loss_type"] = "nll"
+        if not own and arguments.get("use_liger_kernel"):
+            arguments["use_liger_kernel"] = False
     args = SFTConfig(
         **arguments,
         max_length=None if route and not (switched and declared) else settings.max_length,
         packing=settings.packing,
         assistant_only_loss=False if images else _assistant_only_loss(recipe, tokenizer, dataset),
     )
-    built = {
-        "model": model,
-        "args": args,
-        "train_dataset": dataset,
-        "eval_dataset": dev_dataset_for(recipe, tokenizer) if settings.select_best else None,
-        "processing_class": tokenizer,
-        "peft_config": peft_config_for(recipe, model),
-    }
-    if compiled.needs_anchor_tier:
-        from actuator.adapters.trl.trainers import ActuatorSFTTrainer
-
-        trainer = ActuatorSFTTrainer(
-            **built, **_anchor_arguments(compiled, tokenizer, anchor_lambda_override)
-        )
-    else:
-        trainer = SFTTrainer(**built)
+    trainer = SFTTrainer(
+        model=model,
+        args=args,
+        train_dataset=dataset,
+        eval_dataset=dev_dataset_for(recipe) if settings.select_best else None,
+        processing_class=tokenizer,
+        peft_config=peft_config_for(recipe, model),
+    )
     if switched and isinstance(trainer.data_collator, DataCollatorForLanguageModeling):
         trainer.data_collator.padding_free = True
         trainer.padding_free = trainer.args.padding_free = True
@@ -2431,53 +2340,35 @@ def _sft(
 
 
 def _distill(
-    recipe,
-    compiled,
-    model,
-    tokenizer,
-    dataset,
-    output_dir,
-    budget,
-    *,
-    distill_weight_override=None,
-):
-    """Stock SFT plus the explicit frozen-teacher KL loss channel."""
+    recipe: ApplianceRecipe,
+    model: Any,
+    tokenizer: Any,
+    dataset: Any,
+    output_dir: str,
+    budget: int,
+) -> Any:
+    """Stock SFT plus frozen-teacher forward-KL distillation channel."""
     from trl import SFTConfig
 
     from actuator.adapters.loading import loaders
     from actuator.adapters.trl.distill import ActuatorDistillTrainer
-    from actuator.adapters.trl.trainers import AnchorProbes
+    from actuator.adapters.trl.methods import peft_config_for
+    from actuator.recipes.schema import hub_source
 
     teacher_source = recipe.transform.teacher_model
     temperature = recipe.transform.temperature
     if teacher_source is None or temperature is None:  # pragma: no cover - schema gate
         raise ActuatorDefect(
-            "a distillation trainer was requested without the teacher_model and "
-            "temperature the recipe schema requires"
+            "a distillation trainer was requested without teacher_model and temperature"
         )
-    from actuator.recipes.schema import hub_source
-
     teacher_repo, teacher_revision = hub_source(teacher_source)
-    # Its vocabulary is the student's: `refuse_unavailable` checked it before any spend. A
-    # causal language model, as the student: rows with images are not distilled (loaders).
     teacher = loaders("distill", None)[0].from_pretrained(teacher_repo, revision=teacher_revision)
     args = SFTConfig(
         **trainer_arguments(recipe, output_dir, budget),
         max_length=recipe.trainer_settings.max_length,
-        # The distillation tier needs ordinary logits from the one student forward.
         use_liger_kernel=False,
         loss_type="nll",
     )
-    probes, policy = None, None
-    if compiled.regulated_probe is not None:  # a loop reads the frozen-probe KL
-        texts, ids = _anchor_texts(compiled, count=KL_PROBE_COUNT)
-        probes = AnchorProbes.from_texts(texts, tokenizer, max_length=KL_PROBE_LENGTH, ids=ids)
-        policy = _regulated_pack(compiled).mask_policy
-    if "distill.weight" in compiled.config.get("knobs", {}):  # a controller owns it
-        weight = (_knob_default(compiled, "distill.weight") if distill_weight_override is None
-                  else float(distill_weight_override))
-    else:  # no controller: the fixed weight the recipe declares, WARM included
-        weight = recipe.trainer_settings.distill_weight
     return ActuatorDistillTrainer(
         model=model,
         teacher_model=teacher,
@@ -2485,72 +2376,39 @@ def _distill(
         args=args,
         train_dataset=dataset,
         processing_class=tokenizer,
-        distill_probes=probes,
-        probe_mask_policy=policy,
-        distill_weight=weight,
+        peft_config=peft_config_for(recipe, model),
+        distill_weight=recipe.trainer_settings.distill_weight,
         distill_temperature=float(temperature),
     )
 
 
-KL_PROBE_COUNT = 4
-"""How many of the regulated pack's prompts the preservation KL is measured over.
-
-Fewer than the anchor tier's eight, and the reason is memory rather than taste: a
-KL needs the **whole** ``(probes, seq, vocab)`` logits tensor on both sides, and
-the frozen reference is held for the life of the run. On the test fixture
-``trl-internal-testing/tiny-Qwen2ForCausalLM-2.5`` at ``4b10ebe`` (vocab 151665) four probes
-at :data:`KL_PROBE_LENGTH` tokens is ~58 MB of fp32
-cache; eight at ``MAX_LENGTH`` would be ~310 MB. The cost scales with the
-vocabulary, not with the parameter count, so it does not shrink on a small model
-— which is exactly the sort of thing that has to be measured on the fixture and
-re-decided at GPU scale."""
-
-KL_PROBE_LENGTH = 24
-"""Sequence length for those probes, for the same reason."""
-
-
 def _dpo(
-    recipe,
-    compiled,
-    model,
-    tokenizer,
-    dataset,
-    output_dir,
-    budget,
-    *,
-    anchor_lambda_override=None,
-):
-    from trl import DPOConfig
+    recipe: ApplianceRecipe,
+    model: Any,
+    tokenizer: Any,
+    dataset: Any,
+    output_dir: str,
+    budget: int,
+) -> Any:
+    """Build stock TRL ``DPOTrainer`` with safe LoRA or full-weight reference handling."""
+    from trl import DPOConfig, DPOTrainer
 
     from actuator.adapters.loading import loaders
     from actuator.adapters.trl.methods import peft_config_for
-    from actuator.adapters.trl.trainers import ActuatorDPOTrainer
     from actuator.recipes.schema import hub_source
 
     settings = recipe.trainer_settings
-    if "loss.beta" in compiled.config.get("knobs", {}):
-        beta = _knob_default(compiled, "loss.beta")
-    else:
-        beta = APPLIANCE_DPO_BETA if settings.beta is None else settings.beta
+    beta = DEFAULT_DPO_BETA if settings.beta is None else settings.beta
     args = DPOConfig(
         **trainer_arguments(recipe, output_dir, budget),
         max_length=settings.max_length,
         beta=beta,
     )
     peft_config = peft_config_for(recipe, model)
-    eval_dataset = dev_dataset_for(recipe, tokenizer) if settings.select_best else None
-    # The frozen reference is constructed here and passed in, rather than left to
-    # DPOTrainer's auto-instantiation from the policy's config path
-    # (`dpo_trainer.py:919-935`). Loading both models up front is the shape
-    # `examples/anchored_dpo.py` runs, and passing the reference explicitly is
-    # what lets the anchor name its reference honestly instead of inferring one.
-    # Under LoRA, TRL uses the adapter-disabled policy and nothing is loaded; on the unsloth
-    # engine the model arrives with its adapter (no peft_config), and TRL references a frozen
-    # copy of that freshly initialised adapter (dpo_trainer.py:654-680).
+    eval_dataset = dev_dataset_for(recipe) if settings.select_best else None
     reference = None
     if recipe.lora is None:
         reference_source, reference_revision = hub_source(recipe.model)
-        # The policy's class: DPO trains text rows (loaders refuses it beside images).
         reference = loaders("dpo", None)[0].from_pretrained(
             reference_source,
             revision=reference_revision,
@@ -2558,168 +2416,19 @@ def _dpo(
             **_dequantized(recipe),
         )
         template = template_source(recipe)
-        if template is not None:  # the policy's vocabulary, which the clone resized
+        if template is not None:
             from trl import clone_chat_template
 
             reference, _, _ = clone_chat_template(reference, tokenizer, template)
-    if not compiled.needs_anchor_tier:
-        # Nothing declared needs the anchor tier (no frozen-probe signal, no
-        # anchor.lambda): TRL's own trainer, as the recipe
-        # declares it (control omitted, or guardrails alone).
-        from trl import DPOTrainer
-
-        return DPOTrainer(
-            model=model,
-            ref_model=reference,
-            args=args,
-            train_dataset=dataset,
-            eval_dataset=eval_dataset,
-            processing_class=tokenizer,
-            peft_config=peft_config,
-        )
-    return ActuatorDPOTrainer(
+    return DPOTrainer(
         model=model,
         ref_model=reference,
         args=args,
         train_dataset=dataset,
         eval_dataset=eval_dataset,
         processing_class=tokenizer,
-        **_anchor_arguments(compiled, tokenizer, anchor_lambda_override),
+        peft_config=peft_config,
     )
-
-
-def _anchor_arguments(
-    compiled: CompiledRecipe, tokenizer: Any, anchor_lambda_override: float | None
-) -> dict[str, Any]:
-    """The anchor tier's keyword arguments, for either anchored trainer
-    (``trainers.AnchorTier``): the probes, the drift variant, the starting lambda and which
-    readings ride the probe forward, all from the compiled recipe."""
-    from actuator.adapters.trl.trainers import AnchorProbes
-
-    texts, ids = _anchor_texts(compiled)
-    variant = _anchor_variant(compiled)
-    return {
-        "anchor_probes": AnchorProbes.from_texts(
-            texts, tokenizer, max_length=MAX_LENGTH, ids=ids
-        ),
-        "anchor_metric": variant,
-        # The knob's DECLARED default, not this module's idea of one. AnchorState
-        # starts `lam` at 0.0 on its own, so without this `bounds: [0.5, 2.0]`
-        # would give `lam_in_force: 0.0` for the whole run -- below the declared
-        # minimum, with no warning. Bounds are the one quantity about the actuated
-        # scalar a recipe MAY state, and schema.py calls a silently-ignored key "a
-        # setting its author believes is switched on".
-        "anchor_lambda": (
-            _knob_default(compiled, "anchor.lambda")
-            if anchor_lambda_override is None
-            else float(anchor_lambda_override)
-        ),
-        # Only when the compiled recipe declared it. A softmax over the probe
-        # batch is cheap, but a measurement nobody consumes is still a number in
-        # the record that no controller ever read.
-        "measure_entropy": "policy/entropy" in compiled.config.get("signals", {}),
-        # The probes' own loss, on the same rule and from the same forward.
-        "measure_loss": "probe/loss" in compiled.config.get("signals", {}),
-    }
-
-
-def _knob_default(compiled: CompiledRecipe, knob: str) -> float:
-    """The declared starting value for one knob, from the compiled KnobSpec."""
-    spec = dict(compiled.config.get("knobs", {})).get(knob) or {}
-    return float(spec.get("default", spec.get("min", 0.0)))
-
-
-def _validate_mask_policy(pack: Any) -> None:
-    """Check a pack's ``mask_policy`` against the one masked-KL kernel's ``MaskPolicy``.
-
-    The pack declares the policy as a string, because a probe pack has to be
-    loadable with no trainer stack; this is the point of use, where the enum
-    exists, so it is where the declaration is checked. That keeps the six policies
-    declared in exactly one place (``actuator.sensors.kl.MaskPolicy``) instead of
-    copied into the pack format where the two could drift apart.
-
-    **The distillation tier consumes it.** The policy binds the *KL* kernel, and
-    the distillation tier produces ``probe.kl``:
-    ``actuator.adapters.trl.distill.ActuatorDistillTrainer`` hands this exact
-    string to its probe-KL sensor as its ``mask_policy``, so
-    which positions the preservation term is computed over is the pack's
-    declaration rather than a caller's default. On a ``dpo`` transform it is
-    validated-and-not-consumed: hidden-state drift is pooled at the last
-    real token and takes no mask policy at all.
-    """
-    from actuator.sensors.kl import MaskPolicy
-
-    try:
-        MaskPolicy(pack.mask_policy)
-    except ValueError:
-        raise ValueError(
-            f"probe pack {pack.name!r} declares mask_policy={pack.mask_policy!r}, "
-            f"which is not one of {[p.value for p in MaskPolicy]}. Masking is one kernel "
-            f"taking an explicit policy; a pack naming a policy that does not exist would "
-            f"be scored in whatever frame the caller happened to pass."
-        ) from None
-
-
-ANCHOR_PROBE_COUNT = 8
-"""How many of the pack's prompts the fast drift PV is computed over.
-
-A subset, not the whole pack: the anchor forward runs inside ``compute_loss`` on
-**every** step, so its cost is the run's cost. The slow-loop score still uses the
-whole pack -- these are the fast PV, and the slow task metric is never a fast PV."""
-
-
-def _anchor_texts(
-    compiled: CompiledRecipe, *, count: int = ANCHOR_PROBE_COUNT
-) -> tuple[list[str], list[str]]:
-    """The probe texts a frozen-probe sensor measures on, and their ids.
-
-    Taken from the pack the controller regulates, so the property being *measured*
-    and the property being *preserved* are the same prompts rather than two sets
-    that happen to share a name. The ids ride into the audit record, which is what
-    lets a receipt say which probes a number came from.
-
-    ``count`` is the tier's own subset size — eight for the anchor's drift,
-    :data:`KL_PROBE_COUNT` for the distillation tier's KL — because the two pay
-    different per-probe costs. One function, because "which pack does this run
-    measure on" is one fact.
-    """
-    pack = _regulated_pack(compiled)
-    chosen = pack.prompts[:count]
-    return [p.text for p in chosen], [p.id for p in chosen]
-
-
-def _regulated_pack(compiled: CompiledRecipe) -> Any:
-    """The probe pack the compiled recipe says a loop regulates, loaded and checked."""
-    from actuator.probes import load_pack
-
-    name = compiled.regulated_probe
-    if name is None:
-        raise ActuatorDefect(
-            "the anchor tier was built for a recipe whose compiled form regulates "
-            "no probe pack. `compile_recipe` resolves that once, over the assembled "
-            "controllers, and `build_trainer` reads it, so reaching here means the "
-            "two disagree. That is a defect in Actuator -- but note that a RECIPE "
-            "selects this path, so the run has already been paid for: whatever "
-            "shape reached here should have been refused at compile, and the "
-            "missing refusal is the bug to fix, not this raise."
-        )
-    pack = load_pack(name)
-    _validate_mask_policy(pack)
-    return pack
-
-
-def _anchor_variant(compiled: CompiledRecipe) -> str:
-    """``mse`` or ``cosine``, for the pack the compiled recipe says is regulated.
-
-    Reads :meth:`CompiledRecipe.anchor_binding`, which walks the recorded
-    ``regulates`` linkage — the same one ``_anchor_texts`` above uses. Walking
-    ``recipe.preserve`` itself, matching by probe name, would be another
-    derivation of "which entry does this loop regulate". It could not diverge
-    today, because it starts from ``regulated_probe`` and one wire carries one
-    entry — but "cannot diverge today" holds only until something moves.
-    """
-    binding = compiled.anchor_binding()
-    return (binding.variant or "mse") if binding is not None else "mse"
 
 
 def run_profile(model: Any, seed: int = 0) -> RuntimeProfile:
@@ -2886,48 +2595,6 @@ def generate_with(
     return {name: [r["completion"] for r in rows if r["pack"] == name] for name in packs}
 
 
-def sampling_callback(host: Any, samples: dict[str, list[float]]) -> Any:
-    """Record the declared fast PVs once per optimizer step, off the **host's own** readers.
-
-    Used by the WARM window: SETPOINT_CAL resolves a setpoint inside the range the
-    fast PV actually reaches, so something has to observe that range while nothing
-    is steering. ``nan`` readings are dropped rather than recorded as zero — a
-    non-finite reading is a measurement that did not happen, and averaging it in
-    as 0.0 would widen the range with a number nobody measured.
-
-    **It reads ``host.signal_fns``, which is the same map the controllers read.**
-    Reaching into ``trainer.actuator_anchor.last_drift`` and recording it under the
-    literal key ``probe/drift`` instead would be a second derivation of "which wire
-    does WARM sample", and a narrower one: a recipe whose fast PV was ``entropy`` or
-    ``probe.kl`` (both legal ``SENSOR_GRAMMAR`` entries) would compile, pay for the
-    reference measurement and the whole WARM window, and then find a range with ``n: 0``.
-    That is not "the plant did not move"; it is "nothing samples this wire".
-    Reading the producer table means the two cannot disagree — if a controller can
-    see a signal, WARM can sample it.
-    """
-    import math
-
-    from transformers import TrainerCallback
-
-    class _Sample(TrainerCallback):
-        def on_step_end(self, args, state, control, **kwargs):
-            # `global_step` has already been incremented for the step that just
-            # finished, and the adapter's own control point makes the index
-            # 0-based again; the sample only needs a step to hand the reader, and
-            # the reader is a closure over the trainer either way.
-            step = max(0, int(state.global_step) - 1)
-            for wire, series in samples.items():
-                reader = host.signal_fns.get(wire)
-                if reader is None:
-                    continue
-                value = float(reader(host, step))
-                if not math.isnan(value):
-                    series.append(value)
-            return control
-
-    return _Sample()
-
-
 def probe_score_callback(
     trainer: Any,
     tokenizer: Any,
@@ -2938,17 +2605,7 @@ def probe_score_callback(
     path: Path | None,
     profile: RuntimeProfile | None = None,
 ) -> Any:
-    """Every ``every`` optimizer steps, score each pack on its declared items.
-
-    Every rank scores (generation through a sharded model needs each one); only a
-    ``path`` is written to, and the run gives one to its writer rank alone.
-    One row per pack per scoring is appended to ``path``, newline-terminated, as the
-    scoring finishes, by the progress rows' own thread (``progress.ROWS``): ``step``
-    (optimizer steps done), ``probe``, ``items`` (the declared indices), ``per_probe`` (the
-    pack's own score per item, in that order) and ``wall_seconds`` (since training began).
-    The instrument is the final measurement's, :func:`generate_with` and
-    ``ProbePack.score`` on the model as it is training.
-    """
+    """Every ``every`` optimizer steps, score each pack on its declared items."""
     import time
     from dataclasses import replace
 
@@ -2973,9 +2630,13 @@ def probe_score_callback(
             if path is None:
                 return control
             rows = [
-                {"step": state.global_step, "probe": name, "items": list(items[name]),
-                 "per_probe": list(pack.score(completions[name]).per_probe),
-                 "wall_seconds": seconds}
+                {
+                    "step": state.global_step,
+                    "probe": name,
+                    "items": list(items[name]),
+                    "per_probe": list(pack.score(completions[name]).per_probe),
+                    "wall_seconds": seconds,
+                }
                 for name, pack in subsets.items()
             ]
             ROWS.put(path, "".join(json.dumps(row) + "\n" for row in rows))
@@ -2984,102 +2645,357 @@ def probe_score_callback(
     return _ProbeScores()
 
 
-def qualification_sampling_callback(
-    host: Any,
+def run_single_process(
+    recipe: ApplianceRecipe,
+    *,
+    run_dir: Path,
+    eval_mode: str = "fast",
+    export_mode: str = "adapter",
+    strict_gate: bool = False,
+    canary: bool = False,
+    judge: str | None = None,
+    heldout_plan: Mapping[str, Any] | None = None,
+    packs: Mapping[str, ProbePack] | None = None,
+    verbose: bool = False,
+) -> dict[str, Any]:
+    """Unified 1-process training, in-process Verdict, and artifact save.
+
+    Loads the model ONCE in target precision (4-bit for QLoRA, bf16/fp16/fp32 for
+    LoRA or full fine-tuning), runs optional in-process baseline evaluation with
+    adapters disabled (``disable_adapter()``), attaches optional ML-native
+    ``actuator.control``, trains with rolling checkpoints ON, runs in-process
+    post-training evaluation with adapters active, computes the generation-aware
+    Ship-Gate Verdict, and saves ``export-adapter/`` (fast default for LoRA) or
+    ``export-native/`` (merged or full weights).
+    """
+    import time
+
+    from actuator.actuators.export import export_backend_native
+    from actuator.adapters.trl import measure
+    from actuator.adapters.trl.methods import drop_page_cache, merge_lora
+    from actuator.adapters.trl.progress import ProgressCallback
+    from actuator.adapters.trl.readback import read_back
+    from actuator.audit.shipgate import GateVerdict, ship_gate
+    from actuator.control import attach_control
+    from actuator.eval import heldout as heldout_check
+    from actuator.eval.canary import compare_canary, run_canary_in_process
+    from actuator.eval.spec import HELDOUT, REFUSALS
+    from actuator.recipes.pipeline import (
+        ADAPTER_DIR,
+        EXPORT_ADAPTER_DIR,
+        PROBE_SCORES_FILE,
+        PROGRESS_FILE,
+        SCORED_EXPORT,
+        StageRecord,
+        _phase,
+        save_model_and_tokenizer,
+    )
+
+    packs = dict(packs or {})
+    stages: list[StageRecord] = []
+    trainer, tokenizer = build_trainer(recipe, run_dir=run_dir)
+    trainer.add_callback(ProgressCallback(run_dir / PROGRESS_FILE))
+
+    eval_profile = recipe.evaluation
+    if eval_profile is not None and eval_profile.batch_only:
+        eval_profile = None
+    if recipe.probe_scores is not None and packs:
+        items = recipe.probe_scores.items or {
+            name: range(len(pack.prompts)) for name, pack in packs.items()
+        }
+        trainer.add_callback(
+            probe_score_callback(
+                trainer,
+                tokenizer,
+                packs,
+                items,
+                every=recipe.probe_scores.every,
+                path=run_dir / PROBE_SCORES_FILE,
+                **({"profile": eval_profile} if eval_profile is not None else {}),
+            )
+        )
+
+    is_processor = hasattr(tokenizer, "tokenizer")
+    text_tok = tokenizer.tokenizer if is_processor else tokenizer
+    processor = tokenizer if is_processor else None
+    eval_batch = recipe.evaluation.batch if recipe.evaluation is not None else 4
+    reading = run_profile(trainer.model, recipe.run.seed)
+    numerics = {"device": reading.device, "dtype": reading.dtype, "batch_size": eval_batch}
+
+    baseline_heldout = None
+    trained_heldout = None
+    baseline_scores: dict[str, Any] = {}
+    trained_scores: dict[str, Any] = {}
+    final_completions: dict[str, list[str]] = {}
+    baseline_canary = None
+    trained_canary = None
+    canary_comparison = None
+    judge_verdict = None
+
+    try:
+        if eval_mode == "fast":
+            started = time.perf_counter()
+            _phase(run_dir, "measure_original", "started")
+            if heldout_plan is not None:
+                baseline_heldout = measure.baseline_in_process(
+                    trainer.model,
+                    text_tok,
+                    heldout_plan,
+                    batch_size=eval_batch,
+                    reward=recipe.transform.reward,
+                    processor=processor,
+                    seed=recipe.run.seed,
+                )
+            if packs:
+                with measure._eval_context(trainer.model, use_adapter=False):
+                    base_comp = generate_with(trainer.model, text_tok, packs, profile=reading)
+                baseline_scores = {
+                    name: packs[name].score(list(base_comp[name])) for name in packs
+                }
+            if canary:
+                baseline_canary = run_canary_in_process(
+                    trainer.model,
+                    text_tok,
+                    use_adapter=False,
+                    batch_size=eval_batch,
+                )
+            _phase(run_dir, "measure_original", "done")
+            stages.append(
+                StageRecord(
+                    "baseline (in-process)",
+                    "measured",
+                    time.perf_counter() - started,
+                    f"{reading.device}/{reading.dtype}, 0 extra VRAM",
+                )
+            )
+
+        control_session = attach_control(trainer, recipe.control_config())
+        train_started = time.perf_counter()
+        _phase(run_dir, "train", "started")
+        trainer.train(**train_kwargs(recipe))
+        _phase(run_dir, "train", "done")
+        training = {**read_back(trainer, recipe.transform.kind), **launch_read_back(trainer)}
+        control_summary = control_session.state_dict() if control_session.attached else None
+        stages.append(
+            StageRecord(
+                f"train ({'ml-native control' if control_summary else 'native'})",
+                "completed",
+                time.perf_counter() - train_started,
+                f"{training.get('steps')} steps",
+            )
+        )
+
+        if eval_mode == "fast":
+            eval_started = time.perf_counter()
+            _phase(run_dir, "measure_trained", "started")
+            if heldout_plan is not None:
+                trained_heldout = measure.trained_in_process(
+                    trainer.model,
+                    text_tok,
+                    heldout_plan,
+                    batch_size=eval_batch,
+                    reward=recipe.transform.reward,
+                    processor=processor,
+                    seed=recipe.run.seed,
+                )
+            if packs:
+                with measure._eval_context(trainer.model, use_adapter=True):
+                    final_completions = generate_with(
+                        trainer.model, text_tok, packs, profile=reading
+                    )
+                trained_scores = {
+                    name: packs[name].score(list(final_completions[name])) for name in packs
+                }
+            if canary:
+                trained_canary = run_canary_in_process(
+                    trainer.model,
+                    text_tok,
+                    use_adapter=True,
+                    batch_size=eval_batch,
+                )
+            _phase(run_dir, "measure_trained", "done")
+            stages.append(
+                StageRecord(
+                    "evaluate (in-process)",
+                    "measured",
+                    time.perf_counter() - eval_started,
+                    f"{reading.device}/{reading.dtype}, adapters active",
+                )
+            )
+
+            gate_pairs: dict[str, tuple[Any, Any]] = {}
+            if baseline_heldout is not None and trained_heldout is not None:
+                gate_pairs[HELDOUT] = (baseline_heldout, trained_heldout)
+            for name in packs:
+                if name != REFUSALS and name in baseline_scores and name in trained_scores:
+                    gate_pairs[name] = (baseline_scores[name], trained_scores[name])
+
+            gate = ship_gate(gate_pairs, strict_gate=strict_gate)
+            if baseline_canary is not None and trained_canary is not None:
+                canary_comparison = compare_canary(
+                    baseline_canary,
+                    trained_canary,
+                    task_improved=(gate.verdict == "improved"),
+                )
+            if (
+                judge
+                and heldout_plan is not None
+                and baseline_heldout is not None
+                and trained_heldout is not None
+                and baseline_heldout.answers
+                and trained_heldout.answers
+            ):
+                from actuator.eval.judge_llm import evaluate_pairwise
+
+                shown = heldout_check.examples(
+                    heldout_plan["rows"], baseline_heldout, trained_heldout
+                )
+                judge_verdict = evaluate_pairwise(shown, judge)
+        else:
+            gate = GateVerdict(
+                status="not_applicable",
+                certified=False,
+                blocks_export=False,
+                reason="Evaluation skipped (eval_mode=none).",
+                checks=(),
+                tolerance=0.0,
+                strict_gate=strict_gate,
+                verdict="not_evaluated",
+            )
+
+        save_started = time.perf_counter()
+        _phase(run_dir, "save", "started")
+        export_block = _save_single_process_artifact(
+            recipe,
+            trainer,
+            tokenizer,
+            run_dir=run_dir,
+            export_mode=export_mode,
+            gate=gate,
+            merge_lora=merge_lora,
+            drop_page_cache=drop_page_cache,
+            export_backend_native=export_backend_native,
+            save_model_and_tokenizer=save_model_and_tokenizer,
+            adapter_dir_name=ADAPTER_DIR,
+            export_adapter_dir_name=EXPORT_ADAPTER_DIR,
+            scored_export_name=SCORED_EXPORT,
+        )
+        _phase(run_dir, "save", "done")
+        stages.append(
+            StageRecord(
+                "export + ship-gate",
+                gate.status,
+                time.perf_counter() - save_started,
+                gate.reason,
+            )
+        )
+    finally:
+        discard_scratch(trainer)
+
+    return {
+        "baseline_heldout": baseline_heldout,
+        "trained_heldout": trained_heldout,
+        "baseline_scores": baseline_scores,
+        "trained_scores": trained_scores,
+        "final_completions": final_completions,
+        "canary_comparison": canary_comparison,
+        "judge_verdict": judge_verdict,
+        "control_summary": control_summary,
+        "training": training,
+        "gate": gate,
+        "export": export_block,
+        "numerics": numerics,
+        "stages": stages,
+    }
+
+
+def _save_single_process_artifact(
+    recipe: ApplianceRecipe,
     trainer: Any,
     tokenizer: Any,
-    packs: Mapping[str, ProbePack],
-    pairs: Sequence[tuple[str, str, str]],
     *,
-    every: int,
-    rows: list[dict[str, Any]],
-    profile: RuntimeProfile | None = None,
-) -> Any:
-    """One checkpoint of paired qualification evidence every ``every`` steps.
+    run_dir: Path,
+    export_mode: str,
+    gate: Any,
+    merge_lora: Callable[[Any], Any],
+    drop_page_cache: Callable[[str, Mapping[str, Any]], Any],
+    export_backend_native: Callable[..., Any],
+    save_model_and_tokenizer: Callable[[tuple[Any, Any], Path], None],
+    adapter_dir_name: str,
+    export_adapter_dir_name: str,
+    scored_export_name: str,
+) -> dict[str, Any]:
+    """Save adapter or merged/full weights from the unified single-process run."""
+    model = trainer.accelerator.unwrap_model(trainer.model, keep_fp32_wrapper=False)
+    base: dict[str, Any] = {
+        "performed": False,
+        "formats": [],
+        "certified": gate.certified,
+        "blocked": gate.blocks_export,
+    }
 
-    The transport half of the qualification-sampling producer; the policy half —
-    which pairs, what cadence, the artifact, the refusals — lives in
-    ``actuator.recipes.flows``, which owns the run loop. It lives here beside
-    :func:`sampling_callback` for the same reason that does: a ``TrainerCallback``
-    subclass is trainer-stack code, and the recipes package needs only the base
-    dependencies (pydantic+pyyaml).
+    if gate.blocks_export:
+        kept_dir = run_dir / (adapter_dir_name if recipe.lora is not None else scored_export_name)
+        report = export_backend_native(
+            (model, tokenizer), kept_dir, exporter=save_model_and_tokenizer
+        )
+        base["kept"] = report.as_dict()
+        base["note"] = (
+            f"EXPORT BLOCKED (--strict-gate): artifact kept at {kept_dir} for inspection "
+            f"(`actuator export {kept_dir} --export-anyway`)."
+        )
+        return base
 
-    Per pair ``(wire, probe, registry)``: the fast PV is read off
-    ``host.signal_fns`` — the exact producer table the controllers read, the
-    seam :func:`sampling_callback` already uses for WARM — and the slow ground
-    truth is the pack's greedy score on the model through the same
-    :func:`generate_with` the final measurement uses (it restores train mode), on
-    the model as it trains: the final measurement first places the model under the
-    scoring numerics, a mid-run sample cannot without changing what trains.
+    if recipe.lora is not None and export_mode == "adapter":
+        target = run_dir / export_adapter_dir_name
+        report = export_backend_native(
+            (model, tokenizer), target, exporter=save_model_and_tokenizer
+        )
+        base.update(report.as_dict())
+        base["performed"] = True
+        base["formats"] = ["adapter"]
+        base["note"] = (
+            f"saved LoRA adapter ({len(report.files)} file(s)) at {report.path}; "
+            f"identity {report.digest}."
+        )
+        return base
 
-    **The two halves are measured on the same parameters, and that took two
-    events** (the convention is stated once, in
-    :data:`actuator.recipes.flows.QUALIFICATION_ALIGNMENT`, and written into the
-    artifact). Every fast PV in this adapter is a reading the step's own forward
-    pass produced: ``anchor_drift_signal`` hands over the value cached in
-    ``compute_loss``, and gradient-domain sensors are read at
-    ``on_pre_optimizer_step``. Both describe the parameters that entered the
-    step. ``trainer.model`` at ``on_step_end``, however, has already been
-    updated by ``optimizer.step()`` (transformers 5.15.0
-    ``trainer.py:1785-1799``), so scoring the probe there would pair ``PV(theta_k)``
-    with ``truth(theta_k+1)`` — the series offset by one interval, a genuinely
-    tracking sensor measured at lag 1 and attenuated toward refusal.
-
-    So the ground truth is scored at ``on_step_begin`` — the parameters that are
-    about to be used for this step's forward pass, ``state.global_step`` still
-    naming it (``trainer.py:1746-1747``, incremented only at ``:1797``) — and
-    the row is completed at ``on_step_end`` with the PV that same step produced.
-    Pairing ``rows[k]["truth"]`` with ``rows[k+1]["pv"]`` instead would align
-    only at cadence 1, and reading the PV *after* the update is not something
-    any host offers. The generation stays at a point where ``model.zero_grad()``
-    has already run, so it costs no gradient-resident memory and sits outside
-    the sense/prevent/actuate window.
-    """
-    from transformers import TrainerCallback
-
-    probes = sorted({probe for _, probe, _ in pairs})
-    options = {"profile": profile} if profile is not None else {}
-
-    class _QualificationSample(TrainerCallback):
-        def __init__(self) -> None:
-            super().__init__()
-            self._pending: dict[str, Any] | None = None
-
-        def on_step_begin(self, args, state, control, **kwargs):
-            step = int(state.global_step)
-            if step % every:
-                return control
-            completions = generate_with(
-                trainer.model, tokenizer, {p: packs[p] for p in probes}, **options
+    # Full fine-tuning OR explicit export_mode="merged".
+    if recipe.lora is not None:
+        save_model_and_tokenizer((model, tokenizer), run_dir / adapter_dir_name)
+        held4 = recipe.quantization is not None or getattr(model, "is_loaded_in_4bit", False)
+        if held4:
+            # 4-bit base cannot merge in-place cleanly without a 16-bit base reload; export
+            # adapter cleanly and note merge command if 16-bit weights are needed.
+            target = run_dir / export_adapter_dir_name
+            report = export_backend_native(
+                (model, tokenizer), target, exporter=save_model_and_tokenizer
             )
-            self._pending = {
-                "step": step,
-                "truth": {p: packs[p].score(completions[p]).fraction for p in probes},
-            }
-            return control
+            base.update(report.as_dict())
+            base["performed"] = True
+            base["formats"] = ["adapter"]
+            base["note"] = (
+                f"saved 4-bit QLoRA adapter at {report.path} (run `actuator export --merge` or "
+                f"`--verify-export` for a merged 16-bit checkpoint)."
+            )
+            return base
+        if getattr(trainer, "optimizer", None) is not None:
+            trainer.optimizer.state.clear()
+        model = merge_lora(model)
 
-        def on_step_end(self, args, state, control, **kwargs):
-            # The pending half is always THIS optimizer step's. `on_step_begin`
-            # opens a gradient-accumulation group and `on_step_end` closes the
-            # same one (transformers `trainer.py:1746` / `:1799`), no parameter
-            # update happens between them, and the loop cannot open a second
-            # group without closing the first — so a pending measurement can
-            # never meet a later step's PV. A run that stops mid-group (a halt,
-            # an epoch break with accumulation outstanding) simply never
-            # completes the row: a missing checkpoint, which the gate handles as
-            # one fewer innovation, rather than a wrongly paired one.
-            pending, self._pending = self._pending, None
-            if pending is None:
-                return control
-            step = int(pending["step"])
-            pv: dict[str, float] = {}
-            for wire, _probe, _registry in pairs:
-                reader = host.signal_fns.get(wire)
-                pv[wire] = float(reader(host, step)) if reader else float("nan")
-            rows.append({"step": step, "pv": pv, "truth": pending["truth"]})
-            return control
-
-    return _QualificationSample()
+    drop_page_cache(recipe.model, recipe.model_args)
+    target = run_dir / "export-native"
+    report = export_backend_native(
+        (model, tokenizer), target, exporter=save_model_and_tokenizer
+    )
+    base.update(report.as_dict())
+    base["performed"] = True
+    base["formats"] = [report.format]
+    base["note"] = (
+        f"wrote {len(report.files)} model file(s) at {report.path}; "
+        f"identity {report.digest}."
+    )
+    return base
 
 
 def quiet_backend_logging() -> None:

@@ -27,6 +27,8 @@ parameter count of its model.
 from __future__ import annotations
 
 import functools
+import importlib.metadata
+import importlib.util
 import json
 import os
 import platform
@@ -49,6 +51,7 @@ __all__ = [
     "host_memory",
     "placement_memory",
     "training_cards",
+    "vllm_4bit_unavailable",
     "vllm_fits",
 ]
 
@@ -64,7 +67,7 @@ TRL_VLLM_SHARE = 0.3
 the share of the training GPU its colocated vLLM engine takes. That engine loads its own copy of
 the weights by name (``trl/generation/vllm_generation.py:347-361``), 4-bit when the policy is."""
 UNSLOTH_VLLM_SHARE = 0.5
-"""Unsloth 2026.10.8's ``FastLanguageModel.from_pretrained(gpu_memory_utilization=0.5)``:
+"""Unsloth's ``FastLanguageModel.from_pretrained(gpu_memory_utilization=0.5)`` default:
 the share its vLLM engine, holding the weights the policy
 trains on, takes on the unsloth engine (``adapters/trl/unsloth.py`` passes
 ``trainer_args.vllm_gpu_memory_utilization`` in its place when set)."""
@@ -236,21 +239,26 @@ def _listed() -> list[dict[str, Any]]:
 
 
 def default_model(
-    machine: Machine, document: Mapping[str, Any] | None = None, *, processes: int = 1
+    machine: Machine,
+    document: Mapping[str, Any] | None = None,
+    *,
+    processes: int = 1,
+    strict_eval: bool = False,
 ) -> tuple[dict[str, Any] | None, str]:
     """``(the models.json entry, why)``: the model ``train`` trains when no ``--model`` is given,
     and the one the web app preselects: the largest listed model whose fit (:func:`fits`) is
     ``fits`` by a whole figure, an estimate with its activations or a measured peak; never one
-    whose fit rests on the floor alone (a model whose layer the estimate does not inventory,
-    whose figure is a lower bound), which stays listed with its fit for the user to choose.
-    ``document`` is the recipe being written (its ``model`` is replaced by each
-    candidate); ``None`` is LoRA SFT at ``train``'s defaults, the web app's train job.
-    ``processes``: how many the run trains in (``train --gpus``; the server's train job, 1).
+    whose fit rests on the floor alone, which stays listed with its fit for the user to choose.
+    ``document`` is the recipe being written (its ``model`` is replaced by each candidate);
+    ``None`` is LoRA SFT at ``train``'s defaults, the web app's train job. ``processes``: how
+    many the run trains in (``train --gpus``; the server's train job, 1). ``strict_eval``: when
+    True, also require a standalone 16-bit full-precision reload to fit (``--eval strict``); by
+    default (False) evaluation runs in-process in loaded precision with zero extra VRAM.
     Never raises: the entry is ``None`` only when the list names no model for this machine's
     class, and the reason then says so. On the CPU, and where none fits or none could be
     checked, the smallest listed model, with the reason."""
     words = _WORDS[machine.kind]
-    judged = _fits(machine, document, processes)
+    judged = _fits(machine, document, processes, strict_eval=strict_eval)
     listed = [row for row, _whole in judged]
     if not listed:
         return None, (
@@ -293,43 +301,35 @@ def default_model(
 
 
 def fits(
-    machine: Machine, document: Mapping[str, Any] | None = None, *, processes: int = 1
+    machine: Machine,
+    document: Mapping[str, Any] | None = None,
+    *,
+    processes: int = 1,
+    strict_eval: bool = False,
 ) -> list[dict[str, Any]]:
     """Every model ``actuator/ui/models.json`` lists for this machine's class, largest first,
     each ``{id, revision, fit, peak_gib, reason, downloaded}``: ``fit`` is ``fits``,
-    ``fits_low_memory`` (only with the named recipe ``low-memory``'s levers), ``too_big`` or
-    ``not_checked``, ``peak_gib`` the peak compared with one GPU (on one GPU the larger of the
-    training and the measurement, on several each GPU's share of the training; ``None`` where none
-    was), ``reason`` why, in words (LM Studio's per-model fit labels are the convention), and
-    ``downloaded`` whether that row's pinned revision's weight files are all in the Hugging Face
-    cache, read through huggingface_hub's cache API and never by a size
-    (:func:`actuator.recipes.memory.downloaded`). The rows :func:`default_model` picks from, by a
-    whole figure only.
-    ``document`` and ``processes`` as there.
+    ``fits_low_memory`` (only with ``--low-memory``'s levers), ``too_big`` or ``not_checked``,
+    ``peak_gib`` the peak compared with one GPU, ``reason`` why, and ``downloaded`` whether that
+    row's pinned revision's weight files are all in the Hugging Face cache.
 
-    - ``cuda``: each GPU's share of the training for the recipe being written, on the route the
-      launch takes (:func:`actuator.recipes.memory.share`: the whole training term on one GPU
-      and under DDP, the shards and what FSDP2 holds whole under FSDP2, under
-      ``--gpus N``), against the smallest of the GPUs it trains on less the share of the GPU a
-      colocated vLLM engine takes; the measurements' whole load against the GPUs' total (when
-      Actuator picks the model it picks the fast path, never the measurement held partly in this
-      computer's memory, ``cli/launch.py``); and vLLM's copy of the model against vLLM's share
-      (``too_big`` where it does not fit, as :func:`vllm_fits` counts it). For a model whose
-      layer the estimate does not inventory, the training share's floor, the weights, states and
-      gradients with no activations (``Share.floor``), is what is compared, and ``train`` writes
-      the method's least per-device batch for it. Where the estimate cannot be made,
-      ``not_checked`` with its reason.
-    - ``mps``: the entry's measured peak on Apple Silicon (``peak_memory_gib``) against the
-      Mac's unified memory, plus, for DPO and GRPO on the mlx engine, the second copy of the
-      base mlx-lm-lora holds as the reference (4-bit under ``quantization: affine4``);
-      an entry with no measurement is ``not_checked``.
+    - ``cuda``: gates on each GPU's share of training + in-process fast-eval VRAM by default
+      (``strict_eval=False``), so 7B/8B QLoRA fits comfortably on 8-16 GiB consumer GPUs.
+      When ``strict_eval=True`` (``--eval strict``), also checks that a standalone 16-bit
+      full-precision evaluation reload fits within :func:`spill_bound`.
+    - ``mps``: uses the entry's measured peak on Apple Silicon when present, or estimates
+      unified-memory footprint generically via :func:`actuator.recipes.memory.estimate` for MLX.
     - ``cpu``: ``not_checked``: training on the CPU is slow, and its memory is not estimated.
     """
-    return [row for row, _whole in _fits(machine, document, processes)]
+    return [row for row, _whole in _fits(machine, document, processes, strict_eval=strict_eval)]
 
 
 def _fits(
-    machine: Machine, document: Mapping[str, Any] | None, processes: int
+    machine: Machine,
+    document: Mapping[str, Any] | None,
+    processes: int,
+    *,
+    strict_eval: bool = False,
 ) -> list[tuple[dict[str, Any], bool]]:
     """:func:`fits`' rows, each with whether its figure is whole: a measured peak, or an estimate
     with its activation term; ``False`` for one that rests on the floor alone or was not checked
@@ -351,9 +351,15 @@ def _fits(
             (_row(e, "not_checked", None, "this machine did not report its GPU memory"), False)
             for e in candidates
         ]
-    if machine.kind == "mps":  # a measured peak, or not checked
-        return [(_mps_fit(e, document, memory_gib), True) for e in candidates]
-    return _cuda_fits(candidates, document, [c for c in cards if c is not None], processes)
+    if machine.kind == "mps":
+        return [_mps_fit(e, document, memory_gib, strict_eval=strict_eval) for e in candidates]
+    return _cuda_fits(
+        candidates,
+        document,
+        [c for c in cards if c is not None],
+        processes,
+        strict_eval=strict_eval,
+    )
 
 
 def _candidates(machine: Machine) -> list[dict[str, Any]]:
@@ -379,47 +385,141 @@ def _row(entry: Mapping[str, Any], fit: str, peak: float | None, reason: str) ->
 
 
 def _mps_fit(
-    entry: Mapping[str, Any], document: Mapping[str, Any] | None, memory_gib: float
-) -> dict[str, Any]:
+    entry: Mapping[str, Any],
+    document: Mapping[str, Any] | None,
+    memory_gib: float,
+    *,
+    strict_eval: bool = False,
+) -> tuple[dict[str, Any], bool]:
     from actuator.recipes import memory
 
     peak = entry.get("peak_memory_gib")
-    if not isinstance(peak, int | float):
-        return _row(entry, "not_checked", None, "it has no measured peak on Apple Silicon")
-    where = entry.get("measured_on", "on Apple Silicon")
-    training = (document or {}).get("training") or {}
-    kind = ((document or {}).get("transform") or {}).get("kind")
-    plus = ""
-    if training.get("engine") == "mlx" and kind in ("dpo", "grpo"):
-        quantization = (document or {}).get("quantization")
-        try:
-            copy = (
-                memory.weights(
-                    memory.read_config(f"{entry['id']}@{entry['revision']}"),
-                    quantization=quantization,
+    if isinstance(peak, int | float):
+        where = entry.get("measured_on", "on Apple Silicon")
+        training = (document or {}).get("training") or {}
+        kind = ((document or {}).get("transform") or {}).get("kind")
+        plus = ""
+        if training.get("engine") == "mlx" and kind in ("dpo", "grpo"):
+            quantization = (document or {}).get("quantization")
+            try:
+                copy = (
+                    memory.weights(
+                        memory.read_config(f"{entry['id']}@{entry['revision']}"),
+                        quantization=quantization,
+                    )
+                    / _GIB
                 )
-                / _GIB
+            except memory.Unavailable as why:
+                return (
+                    _row(
+                        entry,
+                        "not_checked",
+                        None,
+                        f"its reference copy could not be counted ({why})",
+                    ),
+                    False,
+                )
+            peak += copy
+            plus = (
+                f" plus the {copy:.1f} GiB reference copy of the base mlx-lm-lora's {kind} holds"
             )
-        except memory.Unavailable as why:
-            return _row(
-                entry, "not_checked", None, f"its reference copy could not be counted ({why})"
+        measured = f"measured peak of a run ({entry['peak_memory_gib']:.1f} GiB, {where}){plus}"
+        if peak <= memory_gib:
+            return (
+                _row(
+                    entry,
+                    "fits",
+                    peak,
+                    f"{measured} fits this Mac's {memory_gib:.1f} GiB of unified memory",
+                ),
+                True,
             )
-        peak += copy
-        plus = f" plus the {copy:.1f} GiB reference copy of the base mlx-lm-lora's {kind} holds"
-    measured = f"measured peak of a run ({entry['peak_memory_gib']:.1f} GiB, {where}){plus}"
-    if peak <= memory_gib:
-        return _row(
-            entry,
-            "fits",
-            peak,
-            f"{measured} fits this Mac's {memory_gib:.1f} GiB of unified memory",
+        return (
+            _row(
+                entry,
+                "too_big",
+                peak,
+                f"{measured} does not fit this Mac's {memory_gib:.1f} GiB of unified memory",
+            ),
+            True,
         )
-    return _row(
-        entry,
-        "too_big",
-        peak,
-        f"{measured} does not fit this Mac's {memory_gib:.1f} GiB of unified memory",
+    # Generic unified-memory estimation for Apple Silicon models without a stored measurement.
+    try:
+        settings = (
+            memory.train_default_settings(engine="mlx", device="mps", strict_eval=strict_eval)
+            if document is None
+            else memory.settings_of(_parsed(document), strict_eval=strict_eval)
+        )
+        config = memory.read_config(f"{entry['id']}@{entry['revision']}")
+        loaded = memory.as_loaded(config, settings)
+        e = memory.estimate(config, loaded)
+    except memory.Unavailable as why:
+        return _row(entry, "not_checked", None, f"no estimate ({why})"), False
+    whole = e.activations is not None
+    room = memory_gib * _GIB
+    can_refit = (not _explicit_batch(document)) and memory.refittable(
+        loaded.kind, (document or {}).get("trainer_args")
     )
+
+    def mps_best(s: Any, est: Any) -> tuple[Any, int]:
+        used = est.peak if strict_eval else (est.floor if est.training is None else est.training)
+        if used <= room or not can_refit:
+            return s, used
+        found = memory.fit_batch(config, s, 1, int(room), int(room))
+        if found is None:
+            return s, used
+        fs, fe, _ = found
+        return fs, (fe.peak if strict_eval else (fe.floor if fe.training is None else fe.training))
+
+    eff_s, need_bytes = mps_best(loaded, e)
+    est_gib = need_bytes / _GIB
+    said = f"estimated unified-memory peak, {est_gib:.1f} GiB ({memory.basis(eff_s)})"
+    if need_bytes <= room:
+        return (
+            _row(
+                entry,
+                "fits",
+                est_gib,
+                f"{said}, fits this Mac's {memory_gib:.1f} GiB of unified memory",
+            ),
+            whole,
+        )
+    lowered = memory.low_memory(loaded)
+    if lowered != loaded:
+        low_e = memory.estimate(config, lowered)
+        low_s, low_bytes = mps_best(lowered, low_e)
+        if low_bytes <= room:
+            return (
+                _row(
+                    entry,
+                    "fits_low_memory",
+                    est_gib,
+                    f"{said}, does not fit this Mac's {memory_gib:.1f} GiB of unified memory; "
+                    f"with --low-memory ({memory.basis(low_s)}) it is {low_bytes / _GIB:.1f} GiB, "
+                    f"which fits",
+                ),
+                whole,
+            )
+    return (
+        _row(
+            entry,
+            "too_big",
+            est_gib,
+            f"{said}, does not fit this Mac's {memory_gib:.1f} GiB of unified memory",
+        ),
+        whole,
+    )
+
+
+def _explicit_batch(document: Mapping[str, Any] | None) -> bool:
+    """Whether ``document`` explicitly declares ``per_device_train_batch_size``."""
+    if not document:
+        return False
+    for section in ("training", "sft"):
+        block = document.get(section)
+        if isinstance(block, Mapping) and block.get("per_device_train_batch_size") is not None:
+            return True
+    return False
 
 
 def _cuda_fits(
@@ -427,6 +527,8 @@ def _cuda_fits(
     document: Mapping[str, Any] | None,
     cards: list[float],
     processes: int,
+    *,
+    strict_eval: bool = False,
 ) -> list[tuple[dict[str, Any], bool]]:
     from actuator.recipes import memory
 
@@ -438,10 +540,10 @@ def _cuda_fits(
     )
     hold = "the GPU holds" if processes <= 1 else f"the {processes} GPUs hold"
     if document is None:
-        settings = memory.train_default_settings()
+        settings = memory.train_default_settings(strict_eval=strict_eval)
     else:
         try:
-            settings = memory.settings_of(_parsed(document))
+            settings = memory.settings_of(_parsed(document), strict_eval=strict_eval)
         except memory.Unavailable as why:
             return [
                 (
@@ -455,17 +557,30 @@ def _cuda_fits(
                 )
                 for e in candidates
             ]
-    share, whose = colocated_share(document)
-    room = card_gib * _GIB * (1 - share)
-    if share:
-        card += f", less the {share:g} of it {whose}"
+    can_refit = (not _explicit_batch(document)) and memory.refittable(
+        settings.kind, (document or {}).get("trainer_args")
+    )
+    share_frac, whose = colocated_share(document)
+    room = card_gib * _GIB * (1 - share_frac)
+    if share_frac:
+        card += f", less the {share_frac:g} of it {whose}"
     per = " per GPU" if processes > 1 else ""
 
     def need(e: Any) -> int:
-        """Each GPU's share at the run's batch, or with no activations where the estimate has no
-        activation term."""
+        """Each GPU's share at the run's batch, or with no activations where unestimated."""
         each = memory.share(e, processes, int(card_gib * _GIB))
         return each.floor if each.need is None else each.need
+
+    def best_fit(config: Mapping[str, Any], s: Any, e: Any) -> tuple[Any, int]:
+        """Try ``s`` directly; if it exceeds ``room`` and batch is auto-fitted, try divisors."""
+        used = need(e)
+        if used <= room or not can_refit:
+            return s, used
+        found = memory.fit_batch(config, s, processes, int(card_gib * _GIB), int(room))
+        if found is None:
+            return s, used
+        fitted_s, _fitted_e, fitted_share = found
+        return fitted_s, (fitted_share.floor if fitted_share.need is None else fitted_share.need)
 
     out = []
     whole: dict[str, bool] = {}  # by id: whether the estimate has its activation term
@@ -475,51 +590,61 @@ def _cuda_fits(
             loaded = memory.as_loaded(config, settings)  # a 4-bit checkpoint's own quantization
             e = memory.estimate(config, loaded)
             # vLLM's copy of the model, as vllm_fits counts it, must fit the share it is given.
-            copy = memory.weights(config, quantization=loaded.quantization) if share else 0
+            copy = memory.weights(config, quantization=loaded.quantization) if share_frac else 0
         except memory.Unavailable as why:
             out.append(_row(entry, "not_checked", None, f"no estimate ({why})"))
             continue
         whole[entry["id"]] = e.activations is not None
         lowered = memory.low_memory(loaded)
-        training = need(e)
-        # The peak compared with one GPU: on one GPU the measurement's load is compared with it
-        # too; on several the measurement is spread across them.
-        peak = (max(training, e.scoring) if processes <= 1 else training) / _GIB
-        if copy > share * card_gib * _GIB:
+        effective_s, training = best_fit(config, loaded, e)
+        strict_load = e.strict_scoring or e.scoring
+        # By default (strict_eval=False), fast eval runs in-process in loaded precision with 0
+        # extra VRAM; only strict_eval=True gates on a standalone 16-bit full-precision reload.
+        if strict_eval:
+            peak = (max(training, strict_load) if processes <= 1 else training) / _GIB
+        else:
+            peak = training / _GIB
+        if copy > share_frac * card_gib * _GIB:
             out.append(
                 _row(
                     entry,
                     "too_big",
                     peak,
                     f"vLLM's copy of it needs {copy / _GIB:.1f} GiB for its weights, more than "
-                    f"{whose}: {share:g} of the GPU's {card_gib:.1f} GiB",
+                    f"{whose}: {share_frac:g} of the GPU's {card_gib:.1f} GiB",
                 )
             )
             continue
         least = "" if e.activations is not None else "at least "
         said = (
             f"estimated training peak, {least}{training / _GIB:.1f} GiB{per} "
-            f"({memory.basis(loaded)}"
+            f"({memory.basis(effective_s)}"
             + ("" if e.activations is not None else "; its activations are not counted")
             + ")"
         )
-        measuring = f"measuring it loads {e.scoring / _GIB:.1f} GiB"
-        bound_gib = spill_bound(cards)  # where it would spill: the pick takes the fast path
-        if e.scoring > bound_gib * _GIB:  # --low-memory leaves the 16-bit measurement as it is
-            out.append(
-                _row(
-                    entry,
-                    "too_big",
-                    peak,
-                    f"{said}; {measuring}, more than {hold} for it, {bound_gib:.1f} GiB",
+        bound_gib = spill_bound(cards)
+        also = ""
+        if strict_eval:
+            measuring = f"strict 16-bit evaluation loads {strict_load / _GIB:.1f} GiB"
+            if strict_load > bound_gib * _GIB:
+                out.append(
+                    _row(
+                        entry,
+                        "too_big",
+                        peak,
+                        f"{said}; {measuring}, more than {hold} for it, {bound_gib:.1f} GiB",
+                    )
                 )
-            )
-            continue
-        also = f"; {measuring}, which {hold} ({bound_gib:.1f} GiB)" if processes > 1 else ""
+                continue
+            also = f"; {measuring}, which {hold} ({bound_gib:.1f} GiB)" if processes > 1 else ""
         if training <= room:
             out.append(_row(entry, "fits", peak, f"{said}, fits {card}{also}"))
             continue
-        low = need(memory.estimate(config, lowered)) if lowered != loaded else training
+        if lowered != loaded:
+            low_e = memory.estimate(config, lowered)
+            low_s, low = best_fit(config, lowered, low_e)
+        else:
+            low_s, low = effective_s, training
         if low <= room:
             out.append(
                 _row(
@@ -527,7 +652,8 @@ def _cuda_fits(
                     "fits_low_memory",
                     peak,
                     f"{said}, does not fit {card}; "
-                    f"with --low-memory it is {low / _GIB:.1f} GiB{per}, which fits",
+                    f"with --low-memory ({memory.basis(low_s)}) it is {low / _GIB:.1f} GiB{per}, "
+                    f"which fits",
                 )
             )
         else:
@@ -570,7 +696,8 @@ def vllm_fits(machine: Machine, document: Mapping[str, Any], *, processes: int =
     (:data:`TRL_VLLM_SHARE`), Unsloth's on the unsloth engine (:data:`UNSLOTH_VLLM_SHARE`), vLLM's
     own on the server's card (:data:`SERVER_VLLM_SHARE`), or
     ``trainer_args.vllm_gpu_memory_utilization`` where it sets the colocated one. Nothing fits
-    where the weights or a card's memory cannot be counted."""
+    where the weights or a card's memory cannot be counted, nor a base held in bitsandbytes 4-bit
+    (``memory.bitsandbytes_4bit``) where vLLM cannot take one (:func:`vllm_4bit_unavailable`)."""
     from actuator.recipes import memory
 
     training = document.get("training") or {}
@@ -587,12 +714,17 @@ def vllm_fits(machine: Machine, document: Mapping[str, Any], *, processes: int =
     model = str(document.get("model", ""))
     try:
         config = memory.read_config(model)
-        weights = memory.weights(
-            config,
-            quantization=document.get("quantization") or memory.stored_quantization(config),
-        )
+        quantization = document.get("quantization") or memory.stored_quantization(config)
+        weights = memory.weights(config, quantization=quantization)
     except memory.Unavailable as why:
         return f"the weights of {model} could not be counted to check they fit vLLM's share ({why})"
+    held = memory.bitsandbytes_4bit(config, quantization)
+    cannot = vllm_4bit_unavailable(server=server) if held else None
+    if cannot:
+        return (
+            f"the base is held in 4 bits, and {cannot}; GRPO samples with the model being trained "
+            f"instead (several times slower)"
+        )
     room = share * card_gib * _GIB
     if weights <= room:
         return None
@@ -600,6 +732,38 @@ def vllm_fits(machine: Machine, document: Mapping[str, Any], *, processes: int =
         f"vLLM's copy of {model} needs {weights / _GIB:.1f} GiB for its weights, more than "
         f"{whose}: {share:g} of the GPU's {card_gib:.1f} GiB is {room / _GIB:.1f} GiB; GRPO "
         f"samples with the model being trained instead (several times slower)"
+    )
+
+
+def vllm_4bit_unavailable(*, server: bool) -> str | None:
+    """Why vLLM here cannot generate from a base held in bitsandbytes 4-bit, or ``None``.
+
+    Colocated (TRL's and Unsloth's engines alike), vLLM loads it with its own ``bitsandbytes``
+    quantization, which it moved out of its tree at 0.28 into the separate ``vllm-bnb-plugin``
+    package (Unsloth's note, ``unsloth_zoo/vllm_utils.py:513-514``; vLLM 0.30.0's registry has no
+    such method): Unsloth's own test, the installed version and the plugin
+    (``unsloth_zoo/vllm_utils.py:4654-4663``). Unread (no vLLM) is ``None``, for
+    ``methods.vllm_unavailable`` to name. In server mode and ``async`` the server holds the
+    checkpoint in full precision (``cli/launch._vllm_server``), and PEFT's merge leaves each 4-bit
+    weight in 4 bits (peft 0.21.2 ``tuners/lora/bnb.py:381-402``), which TRL's sync would stream
+    into it: Axolotl refuses that stream (``core/trainers/grpo/async_trainer.py:1102-1106``)."""
+    if server:
+        return (
+            "vLLM's server holds the model in full precision, while TRL's weight sync would send "
+            "it each weight in 4 bits, the adapter merged in"
+        )
+    try:
+        served = importlib.metadata.version("vllm")
+    except importlib.metadata.PackageNotFoundError:
+        return None
+    major, _, rest = served.partition(".")
+    minor = rest.partition(".")[0]
+    older = major.isdigit() and minor.isdigit() and (int(major), int(minor)) < (0, 28)
+    if older or importlib.util.find_spec("vllm_bnb_plugin"):
+        return None
+    return (
+        f"vLLM {served} loads bitsandbytes 4-bit weights only through its separate "
+        "vllm-bnb-plugin package, which is not installed"
     )
 
 

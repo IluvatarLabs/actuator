@@ -16,7 +16,7 @@ from typing import Any
 from trl.chat_template_utils import get_training_chat_template, has_generation_markers
 from trl.data_utils import common_prefix_length
 
-from actuator.data.rows import DataRefusal, conversational
+from actuator.data.rows import DataRefusal
 
 __all__ = ["load_tokenizer", "masked_tokens"]
 
@@ -39,13 +39,12 @@ def masked_tokens(
     builds from it and whether its loss trains on each token, as the trl, actuator and unsloth
     engines tokenize it: TRL 1.14.2's SFT (``tokenize_fn`` and its labels,
     ``sft_trainer.py:1544-1663``), whose template and masks Unsloth's own tokenizing takes too
-    (unsloth_zoo 2026.10.8). With a chat template the row is framed
-    in it
-    (``rows.conversational``, as the appliance frames it), its ``tools`` passed as TRL passes
-    them (a JSON string read); a prompt and answer are the prompt's tokens, untrained, then the
-    answer's, the answer starting where the two tokenizations diverge (TRL's
-    ``common_prefix_length``); plain text trains on every token, with the end-of-sequence token
-    TRL appends.
+    (unsloth_zoo 2026.10.8). The row is read in its own form, as TRL reads it
+    (``sft_trainer.py:1552-1615``): turns through the chat template, its ``tools`` passed as TRL
+    passes them (a JSON string read), and text as text; a prompt and answer are the prompt's
+    tokens, untrained, then the answer's, the answer starting where the two tokenizations
+    diverge (TRL's ``common_prefix_length``), a text answer ended with the end-of-sequence token
+    TRL appends; plain text trains on every token, with that token too.
 
     SFT (``method`` ``sft``, or none named) on conversation rows trains the assistant's turns
     only wherever TRL can mark them, as the appliance resolves ``training.assistant_only_loss``
@@ -63,8 +62,7 @@ def masked_tokens(
     Reward training shows both full sequences as contributors and says in ``note`` that its loss
     compares sequence scores rather than LM token labels (``reward_trainer.py:757-780``)."""
     template = getattr(tokenizer, "chat_template", None)
-    framed = conversational(row, shape) if template else row
-    tools = framed.get("tools")
+    tools = row.get("tools")
     tools = json.loads(tools) if isinstance(tools, str) else tools  # sft_trainer.py:1545-1546
     options: dict[str, Any] = {"tools": tools} if tools else {}
     masked = (  # the appliance's assistant_only_loss, undeclared
@@ -89,7 +87,7 @@ def masked_tokens(
             ) from None
 
     def answered(answer: str, *, entire: bool = False) -> list[dict[str, Any]]:
-        prompt, reply = framed["prompt"], framed[answer]
+        prompt, reply = row["prompt"], row[answer]
         marks = None
         if isinstance(prompt, list):  # turns
             head = chat(prompt, add_generation_prompt=True)["input_ids"]
@@ -107,16 +105,16 @@ def masked_tokens(
     out = dict(row)
     if shape == "text":
         eos = tokenizer.eos_token or ""
-        text = framed["text"]
+        text = row["text"]
         ids = tokenizer(text + ("" if text.endswith(eos) else eos))["input_ids"]
         out["tokens"] = _shown(tokenizer, ids, [True] * len(ids))
     elif shape == "messages":
-        processed = chat(framed["messages"], return_assistant_tokens_mask=masked)
+        processed = chat(row["messages"], return_assistant_tokens_mask=masked)
         ids = processed["input_ids"]
         trained = [bool(m) for m in processed["assistant_masks"]] if masked else [True] * len(ids)
         out["tokens"] = _shown(tokenizer, ids, trained)
     elif shape == "prompt-only":
-        prompt = framed["prompt"]
+        prompt = row["prompt"]
         ids = (
             chat(prompt, add_generation_prompt=True)["input_ids"]
             if isinstance(prompt, list)

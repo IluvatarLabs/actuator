@@ -18,10 +18,10 @@ pytest.importorskip("bitsandbytes", reason="bitsandbytes is not installed")
 if not torch.cuda.is_available():
     pytest.skip("no CUDA device", allow_module_level=True)
 
-from bitsandbytes.nn.parametrize import Bnb4bitParametrization
-from transformers import AutoModelForCausalLM, BitsAndBytesConfig, Qwen3MoeConfig
+from bitsandbytes.nn.parametrize import Bnb4bitParametrization  # noqa: E402
+from transformers import AutoModelForCausalLM, BitsAndBytesConfig, Qwen3MoeConfig  # noqa: E402
 
-from actuator.adapters.trl.appliance import _experts_in_4bit, experts_held
+from actuator.adapters.trl.appliance import _experts_in_4bit, experts_held  # noqa: E402
 
 
 def test_experts_load_held_in_4bit(tmp_path):

@@ -54,8 +54,7 @@ stages:
     native:
       host: my-native-trainer
       run:
-        # The completed run's manifest (schema actuator.native-run/v1); see
-        # docs/native-workflows.md for the exact fields it must carry.
+        # The completed run's manifest (schema actuator.native-run/v1).
         result:
           path: run-result.json
           sha256: "sha256:0000000000000000000000000000000000000000000000000000000000000000"

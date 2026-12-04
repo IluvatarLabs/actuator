@@ -79,7 +79,6 @@ from actuator.eval.harness import (
 )
 from actuator.eval.stats import ALPHA, paired_counts, paired_delta_ci, wilson_interval
 from actuator.probes import load_pack
-from actuator.recipes.compile import compile_recipe
 from actuator.recipes.schema import RecipeValidationError, load_recipe, parse_recipe
 from actuator.recipes.search import (
     Choices,
@@ -229,7 +228,7 @@ def _run_one(
     }
     try:
         recipe = load_recipe(recipe_path)
-        sandbox = sandbox_refusal(compile_recipe(recipe), probe)
+        sandbox = sandbox_refusal(recipe, probe)
     except ActuatorRefusal as exc:  # what `actuator run` refuses before any model load
         record["reason"] = str(exc)
         return record, None, None

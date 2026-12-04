@@ -1,18 +1,13 @@
-"""The TRL host adapter.
+"""The TRL training and measurement adapter package.
 
-Two tiers:
-
-* **zero-code-change** — :class:`~actuator.adapters.trl.callback.ActuatorCallback`
-  on a stock trainer: coefficient actuation, sensing, guardrails, HALT, and
-  checkpointed controller state.
-* **anchor** — thin ``compute_loss`` subclasses in
-  :mod:`actuator.adapters.trl.trainers` that fold ``lambda * L_anchor`` into the
-  returned loss, so the extra term costs one *forward*, not a second *backward*.
-
-The seam probe runs at import: TRL's stable-trainer seams were rewritten once
-already, and an adapter that discovers that at step 3,000 of a real run is worse
-than one that refuses to load.
+Imports stay lightweight at package load time so submodules such as
+:mod:`actuator.adapters.trl.unsloth` or :mod:`actuator.adapters.trl._seams` can
+be queried before PyTorch, Transformers, or Unsloth are imported.
 """
+
+from __future__ import annotations
+
+from typing import Any
 
 from actuator.adapters.trl._seams import (
     PINNED_MINORS,
@@ -22,47 +17,23 @@ from actuator.adapters.trl._seams import (
     check_seams,
     installed_versions,
 )
-from actuator.adapters.trl.attach import AttachedRun, attach, format_receipt
-from actuator.adapters.trl.callback import ActuatorCallback, register_run, unregister_run
-from actuator.adapters.trl.distill import (
-    ActuatorDistillTrainer,
-    DistillationTier,
-    distill_kl_signal,
-)
-from actuator.adapters.trl.host import GradClip, TRLHost, TRLRunResult
-from actuator.adapters.trl.trainers import (
-    ActuatorDPOTrainer,
-    ActuatorSFTTrainer,
-    AnchorProbes,
-    AnchorState,
-    anchor_drift_signal,
-)
-
-SEAMS = check_seams()
 
 __all__ = [
     "PINNED_MINORS",
-    "SEAMS",
-    "ActuatorCallback",
-    "ActuatorDPOTrainer",
     "ActuatorDistillTrainer",
-    "ActuatorSFTTrainer",
-    "AnchorProbes",
-    "AnchorState",
-    "AttachedRun",
     "DistillationTier",
-    "GradClip",
     "SeamError",
     "SeamReport",
     "SeamVersionError",
-    "TRLHost",
-    "TRLRunResult",
-    "anchor_drift_signal",
-    "attach",
     "check_seams",
-    "distill_kl_signal",
-    "format_receipt",
     "installed_versions",
-    "register_run",
-    "unregister_run",
+    "masked_kl",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name in ("ActuatorDistillTrainer", "DistillationTier", "masked_kl"):
+        from actuator.adapters.trl import distill
+
+        return getattr(distill, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

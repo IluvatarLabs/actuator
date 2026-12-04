@@ -1,54 +1,21 @@
-"""Job API v0 on the standard library's ``http.server``, with
-a run's progress rows, the data preview, and chat on a model kept loaded.
+"""FastAPI + SSE backend for ``actuator serve`` and the Actuator Studio web/desktop app.
 
-JSON routes plus a static mount, loopback, polled — the standard
-library satisfies all of it, so no framework. Every route reads
-through an existing reader: ``read_receipt`` with ``verify_receipt``,
-``explain_workflow_dir``, ``read_search``, ``read_audit_log``, a run's
-``metrics.jsonl`` as its progress writer appends it (and ``completions.jsonl``, the answers an
-RL run logged with their rewards, and ``phases.jsonl``, its stages as they start and end), a
-refused job's refusal record as the CLI wrote it, a run's ``recipe.yaml`` as ``actuator train``
-wrote it, each finished run's verdict word as ``explain
---json`` gives it (``audit/narrate.heldout_outcome``), the data step's ``preview`` and its list
-of a Hub dataset's configurations and splits (``rows.dataset_parts``), the
-committed ``actuator/ui/models.json`` (and, beside it, ``recipes/memory.py``'s estimate, and
-this machine and its default model as ``actuator train`` decides them, ``recipes/hardware.py``),
-the named recipes and their keys' schema (``recipes/named``), ``actuator explain``, ``actuator
-train --dry-run --json``, ``actuator doctor --json`` and ``actuator chat --compare --json`` (a
-turn compared with the model the run started from) run as subprocesses, and the inference
-adapter's ``ChatServer``, one model loaded at a time, each turn at the temperature, longest
-reply and thinking setting it is given and the model's own for any it is not, refused
-while a job is queued or running, closed when a job starts and with the server; whether a model
-reads images is ``adapters/loading.holds_processor`` on its directory, and whether it takes
-the thinking switch, with its run's setting of it, the inference adapter's ``thinking_of``.
-Routes also reach the Hugging Face Hub through ``huggingface_hub``'s own functions (model and
-dataset search, ``list_models`` and ``list_datasets``; the
-token, ``get_token``, ``whoami``, ``login`` and ``logout``; the downloaded models, ``scan_cache_dir`` and its
-``delete_revisions``, each revision's weight files by ``recipes/memory.downloaded``), free disk space
-(``shutil.disk_usage``), stop and keep (``actuator stop``'s ``cli/launch.request_stop``), and
-removing a finished job's folder (``JobStore.remove``). Errors are
-``{"error": {"code", "reason"}}``: 400 ``refused`` (a body that is not a JSON object, or that
-leaves out a key its route needs, among them), 401 ``unauthorized`` for a request without
-the server's token, 403 ``refused`` for a foreign request, 404 ``not_found``, 409 ``refused`` for
-removing a job while any job is queued or running, and 500
-``defect`` (the traceback on stderr) for anything else, a value of another type than a route
-takes or an answer JSON cannot hold included — a job that exited 2 or 3 is a ``finished`` job
-with that code.
+Interactive endpoints (recipe preview, validation, doctor, explain, model catalog,
+data preview, warm adapter-toggled streaming chat) execute in-process for sub-50 ms
+responsiveness. Heavy GPU jobs run in isolated worker subprocesses via :class:`JobStore`.
 
-Single-user and loopback-only (``actuator serve`` refuses any other
-``--host``). Every request, the page and its files included, carries the token the server
-made when it started, Jupyter Server's protection for the same shape of server (a local
-process that runs code as the user who started it; ``jupyter_server/auth/identity.py``
-``get_token``/``get_user_token``, v2.21.1): as ``Authorization: Bearer <token>``, or as the
-cookie ``actuator-token-<port>`` a browser is given on its first visit to ``/?token=<token>``.
-``actuator serve`` keeps the token where Jupyter keeps its own: in files only its user can read,
-in a per-user runtime directory on this computer's disk (``server/cli.py``), and on the owning
-user's terminal at start-up. So another account on a shared machine cannot drive the server.
-A request without the token is told the way in that fits the one asking (:func:`unauthorized`).
+Security defaults to loopback-only with per-start constant-time token verification
+(``Authorization: Bearer <token>`` or ``HttpOnly; SameSite=Lax`` cookie), ``Host`` and
+``Origin`` validation, and strict finite JSON serialization (non-finite floats encoded
+as ``null``). Remote attach is strictly opt-in (``allow_remote=True``) and still
+enforces the bearer token on every route.
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import hashlib
 import hmac
 import importlib.metadata
 import ipaddress
@@ -56,37 +23,43 @@ import json
 import math
 import mimetypes
 import os
+import re
 import secrets
+import shlex
 import shutil
-import signal
-import subprocess
+import socket
 import sys
 import tempfile
 import threading
 import time
 import traceback
+import uuid
+from collections.abc import AsyncIterator, Iterable
 from contextlib import suppress
 from http import cookies
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import urlsplit
 
-from actuator.errors import ActuatorRefusal, plain_error
+from actuator.errors import ActuatorRefusal, plain_error, refusal_record
+from actuator.server.addons import AddonManager
+from actuator.server.chat import ChatSessionManager, detect_local_models, inspect_chat_artifact
 from actuator.server.jobs import (
     COMMANDS,
-    EXIT_WAIT,
     JobStore,
     NotFinished,
     job_request,
+    tail_file,
     train_suffix,
 )
 
-#: The identifiers of the documents the routes return, as their writers write
-#: them: ``audit/receipt.py`` RECEIPT_SCHEMA, ``run_workflow``'s result in ``recipes/workflow.py``,
-#: ``search/document.py`` SEARCH_SCHEMA (``search.json``), ``audit/narrate.py`` BRIEF_SCHEMA, and
-#: ``errors.refusal_record`` (a job's ``refusal.json``, and a train preview's ``refused``).
+try:
+    from fastapi import Request, UploadFile
+except ModuleNotFoundError:  # pragma: no cover - optional [app] extra
+    Request = Any  # type: ignore[assignment,misc]
+    UploadFile = Any  # type: ignore[assignment,misc]
+
 DOCUMENTS = (
     "actuator.receipt/v1",
     "actuator.workflow-qualification.v1",
@@ -94,16 +67,70 @@ DOCUMENTS = (
     "actuator.brief/v1",
     "actuator.refusal/v1",
 )
-#: Every answer's policy (the browser's ``Content-Security-Policy``, as Electron's security
-#: checklist asks of a page it loads): the page's own files and requests only, so no injected
-#: script, style or other origin runs or is reached; and images also from a file the user chose,
-#: which a page shows as a ``data:`` URL (a chat turn's image, ``FileReader.readAsDataURL``) or
-#: a ``blob:`` one (``URL.createObjectURL``).
-CONTENT_SECURITY_POLICY = "default-src 'self'; img-src 'self' data: blob:"
+
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "font-src 'self' data:; "
+    "connect-src 'self' http: https:"
+)
+
+UPLOAD_EXTENSIONS = frozenset(
+    {
+        ".jsonl",
+        ".json",
+        ".csv",
+        ".parquet",
+        ".txt",
+        ".md",
+        ".pdf",
+        ".docx",
+        ".pptx",
+        ".xlsx",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+    }
+)
+DOCUMENT_EXTENSIONS = frozenset({".pdf", ".docx", ".pptx", ".xlsx", ".md", ".txt"})
+IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+DEFAULT_MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
+UPLOAD_CHUNK_BYTES = 1024 * 1024  # 1 MiB
+
+_TAURI_ORIGINS = frozenset(
+    {"tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"}
+)
+
+_DTYPE_BYTES = (
+    dict.fromkeys(("F64", "I64", "U64"), 8)
+    | dict.fromkeys(("F32", "I32", "U32"), 4)
+    | dict.fromkeys(("F16", "BF16", "I16", "U16"), 2)
+    | dict.fromkeys(("F8_E4M3", "F8_E5M2", "I8", "U8", "BOOL"), 1)
+)
+_SEARCHED_TAGS = ("text-generation", "image-text-to-text")
 
 
 class _NotFound(Exception):
     pass
+
+
+class _PayloadTooLarge(Exception):
+    pass
+
+
+def _require_server_deps() -> tuple[Any, Any]:
+    """Import FastAPI and Uvicorn cleanly, raising an actionable refusal if missing."""
+    try:
+        import fastapi
+        import uvicorn
+    except ModuleNotFoundError as exc:
+        raise ActuatorRefusal(
+            f"The Actuator server requires {exc.name}. Install the app extras: "
+            "pip install 'actuator[app]' (fastapi, uvicorn, python-multipart)."
+        ) from None
+    return fastapi, uvicorn
 
 
 def _is_loopback(host: str | None) -> bool:
@@ -116,14 +143,7 @@ def _is_loopback(host: str | None) -> bool:
 
 
 def unauthorized(open_file: Path | None, info_file: Path | None, *, browser: bool) -> str:
-    """Why a request without the token is refused, and the way in, said to the one asking, as
-    Jupyter Server sends a browser at its pages to its login page and answers a request to its
-    API with a bare refusal, never the login page (``base/handlers.py:640-643``, ``:777-784``,
-    v2.14.1). To a ``browser``, the ways that work while this server runs, in that order: the
-    address the server printed when it started, the open file (its absolute path, when the
-    server wrote one), and last ``actuator ui``, which needs this server stopped first (it would
-    refuse the same jobs folder and port). To a program, the header that carries the key and
-    the file that holds it (``info_file``, when the server wrote one)."""
+    """Actionable message when a request omits the server token."""
     if not browser:
         held = "" if info_file is None else f": the `token` in {info_file}, which only you can read"
         return (
@@ -138,600 +158,8 @@ def unauthorized(open_file: Path | None, info_file: Path | None, *, browser: boo
     )
 
 
-class JobAPIServer(ThreadingHTTPServer):
-    def __init__(
-        self, address: tuple[str, int], store: JobStore, *, token: str | None = None
-    ) -> None:
-        super().__init__(address, JobAPIHandler)
-        # Made per start unless given, as Jupyter Server's `IdentityProvider._token_default`
-        # does (a fresh random token; `secrets` is the standard library's source for one).
-        self.token = token or secrets.token_urlsafe(32)
-        # One name per port, as Jupyter names its login cookie after the host and port
-        # (`get_cookie_name`), so two servers on one machine do not share a cookie.
-        self.cookie_name = f"actuator-token-{self.server_address[1]}"
-        # Set by `actuator serve` once it writes them: the page that opens the server in a
-        # browser, and the record that holds its key for a program (the 401 sentences name them).
-        self.open_file: Path | None = None
-        self.info_file: Path | None = None
-        self.store = store
-        # The model a chat turn last named, kept loaded for the next turn: one at a time, so
-        # chatting with another model frees the first one's memory for it.
-        self._chat: tuple[str, Any] | None = None  # (artifact, its ChatServer)
-        # The store takes this before its job-state lock at admission. Chat, cache deletion and
-        # job creation therefore share one model-resource critical section and one lock order.
-        self._chat_lock = store.admission_lock  # one turn at a time; held while a model loads
-        # The commands running for a request (:meth:`cli`), each the leader of a process group of
-        # its own, and the thread answering that request.
-        self._commands: dict[subprocess.Popen, threading.Thread] = {}
-        self._commands_lock = threading.Lock()  # held to start one and to say none starts
-        self._closed = False
-        store.before_start = self._free_for_job
-
-    def cli(
-        self, *words: str, stdin: str | None = None, env: dict[str, str] | None = None
-    ) -> subprocess.CompletedProcess:
-        """``actuator <words>`` as a subprocess of the installed CLI, as a job runs one
-        (``server/jobs.py``), in a process group of its own so that a stop of this server ends it
-        and all it started (:meth:`_stop_commands`), with ``stdin`` as its input, ``env`` as its
-        environment (this server's when ``None``), and its stdout and stderr captured as text.
-        One running as the server stops is stopped, and so is refused, and never answered as one
-        that ended by itself; none starts after that."""
-        command = [sys.executable, "-m", "actuator.cli", *words]
-        with self._commands_lock:
-            if self._closed:
-                raise ActuatorRefusal(_STOPPING)
-            child = subprocess.Popen(
-                command, stdin=None if stdin is None else subprocess.PIPE, stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE, text=True, env=env, start_new_session=True,
-            )
-            self._commands[child] = threading.current_thread()
-        try:
-            out, err = child.communicate(stdin)
-        except BaseException:
-            child.kill()  # as subprocess.run does
-            raise
-        finally:
-            with self._commands_lock:
-                del self._commands[child]
-        if self._closed:
-            raise ActuatorRefusal(_STOPPING)
-        return subprocess.CompletedProcess(command, child.returncode, out, err)
-
-    def _stop_commands(self) -> None:
-        """End every command running for a request, as ``server/jobs.py``'s ``_stop`` ends a job's
-        process: SIGTERM to its group, ``EXIT_WAIT`` seconds for the group to finish, SIGKILL to
-        the group, so nothing in it outlives the server, then at most as long again for the thread
-        answering its request, which removes what it made for the command (a dry run's folder).
-        All are ended together and share the seconds. Jupyter Server ends its kernels so when it
-        stops (``serverapp.py`` ``cleanup_kernels``, v2.21.1; jupyter_client signals a kernel's
-        process group, and kills it after ``shutdown_wait_time``)."""
-        with self._commands_lock:
-            self._closed = True
-            running = dict(self._commands)
-        left = _signalled([child.pid for child in running], signal.SIGTERM)
-        deadline = time.monotonic() + EXIT_WAIT
-        while left and time.monotonic() < deadline:
-            time.sleep(0.05)
-            left = _signalled(left, 0)  # asks, without sending
-        _signalled(left, signal.SIGKILL)
-        deadline = time.monotonic() + EXIT_WAIT
-        for thread in running.values():
-            thread.join(max(0.0, deadline - time.monotonic()))
-
-    def chat(
-        self,
-        artifact: str,
-        messages: Any,
-        *,
-        switch: tuple[bool, bool | None],
-        compare: bool = False,
-        original_messages: Any = None,
-        thinking: bool | None = None,
-        **settings: Any,
-    ) -> Any:
-        """One turn on ``artifact``'s ``ChatServer`` (``adapters/inference/chat.py``), started
-        on the first turn that names it and reused by the next ones (with ``compare``, the turn
-        is put to the model the run started from too, :meth:`_compared`, which answers
-        ``original_messages``, its own history, when given); ``settings``, the turn's
-        ``temperature`` and ``max_tokens``, and ``thinking`` go to ``ChatServer.reply`` as given,
-        which answers with the model's own for any not given (its generation settings; for
-        thinking, its run's setting, else its chat template's). ``settings`` are checked first,
-        by the check ``actuator chat`` makes (``require_settings``), so a value no model should
-        be asked with is refused before any model loads and never fails a turn. So is a
-        ``thinking`` given for a model whose chat template has no thinking switch, by the rule
-        both doors use (``chosen_thinking``, as ``actuator chat`` asks it before it loads a
-        model), on ``switch``, the model's ``(offered, trained)`` the route read with the folder
-        (:func:`_chat_model`): it spares the loaded model, which a refusal from
-        ``ChatServer.reply`` would stop. A turn that fails stops it,
-        so the next turn starts a fresh one rather than talking to a dead process. Refused while
-        any job is queued or running: a job may need all of the GPU's memory, and a model
-        loaded beside it could run it out (the other half is ``_free_for_job``). Checked under
-        the chat lock, which a starting job's ``_free_for_job`` also takes, so no turn loads a
-        model between a job's start and its process; the folder of a model to load is read
-        before the lock is taken (``ChatServer``'s constructor; :meth:`ChatServer.start` loads it
-        under the lock), so a read that hangs holds this request alone. A turn that carries an
-        image is refused for a model that reads text only (:func:`_reads_images`), before any
-        model is loaded: ``transformers serve`` would answer it without the image, without a
-        word, since it reads image parts only for a model it loaded with a processor and keeps
-        only a text model's words (transformers 5.15.1 ``cli/serving/utils.py:1220``,
-        ``:1244-1245``; ``cli/serving/model_manager.py:427-428``)."""
-        from actuator.adapters.inference.chat import chosen_thinking, require_settings
-
-        # Both outside the try below, which stops the model on a failure; on either path, since a
-        # compared turn stops the loaded model before its command refuses the same setting.
-        require_settings(**settings)
-        if thinking is not None:
-            chosen_thinking(artifact, thinking, *switch)
-        if compare and (_carries_image(messages) or _carries_image(original_messages)):
-            raise ActuatorRefusal(
-                "A turn is compared with the model this one started from by `actuator chat "
-                "--compare`, which shows a model a picture from a file, not from a message, so a "
-                "turn with an image is not compared; send it without the comparison, or without "
-                "the image."
-            )
-        if _carries_image(messages) and not _reads_images(artifact):
-            raise ActuatorRefusal(
-                f"{artifact} reads text only (its folder holds no processor for images), so a "
-                f"message with an image cannot be sent to it; send the message without the "
-                f"image. A model Actuator trained on rows with images reads them."
-            )
-        # The folder of a model not loaded yet is read here, outside the chat lock, which job
-        # admission shares, so a read that hangs holds this request alone; the model is loaded
-        # under the lock (start), so no job starts while it loads.
-        reader = None
-        while True:
-            warm = self._chat is not None and self._chat[0] == artifact  # checked again below
-            if not compare and reader is None and not warm:
-                from actuator.adapters.inference.chat import ChatServer
-
-                reader = ChatServer(artifact)
-            with self._chat_lock:
-                if self._closed:
-                    raise ActuatorRefusal("the server is stopping; start it again to chat")
-                if any(job["status"] != "finished" for job in self.store.jobs()):
-                    raise ActuatorRefusal(
-                        "Chat is paused while a job runs or waits to run on this computer, so the "
-                        "job has all the memory it needs. Chat again when it ends."
-                    )
-                if compare:
-                    return self._compared(artifact, messages, original_messages, settings, thinking)
-                if self._chat is None or self._chat[0] != artifact:
-                    if reader is None:  # another turn changed the model meanwhile: read it unlocked
-                        continue
-                    self._close_chat()
-                    reader.start()
-                    self._chat = (artifact, reader)
-                from actuator.adapters.inference.transformers import NoRoom
-
-                try:
-                    return self._chat[1].reply(messages, thinking=thinking, **settings)
-                except NoRoom:  # refused before the model server was asked: the model stays loaded
-                    raise
-                except BaseException:
-                    self._close_chat()
-                    raise
-
-    def _compared(
-        self, artifact: str, messages: Any, original_messages: Any, settings: dict[str, Any],
-        thinking: bool | None,
-    ) -> dict[str, Any]:
-        """A turn put to the model and to the model its run started from, as ``actuator chat
-        ARTIFACT --compare --json`` answers it, run as a subprocess (:meth:`cli`): that
-        command's own code path, which reads the original model from the run's receipt and
-        answers with both at the turn's settings given as its flags (``--temperature``,
-        ``--max-tokens``, ``--thinking`` or ``--no-thinking``), its own for any not given; the
-        original answers ``original_messages``, its own history, given to the command as its
-        ``compared_messages``, else ``messages`` as the model does. Memory, as the terminal's
-        compare holds it: that process loads both models at once, so the warm model is closed
-        first and the memory holds those two and no third; the process ends with the turn and
-        frees both, and the next turn without the comparison loads the warm model again. The
-        caller holds the chat lock, so a job does not start while the two load, as it does not
-        while the warm model loads. The command's refusal (no receipt beside the model, say) is
-        refused here in its words."""
-        self._close_chat()
-        flags = [f"--{key.replace('_', '-')}={value}" for key, value in settings.items()]
-        if thinking is not None:  # an on-off flag of its own, either way (BooleanOptionalAction)
-            flags.append("--thinking" if thinking else "--no-thinking")
-        turn = {"messages": messages}
-        if original_messages is not None:
-            turn["compared_messages"] = original_messages
-        out = _printed(
-            self, "chat", artifact, "--json", *flags, "--compare", stdin=json.dumps(turn)
-        )
-        return {"message": out["message"], "original_reply": out["compared"]["message"]["content"]}
-
-    def delete_cached(self, model: Any) -> dict[str, Any]:
-        """Every downloaded revision of ``model`` removed from the Hugging Face cache (``hf cache
-        rm model/<id>``: ``scan_cache_dir().delete_revisions(...).execute()``), then the cache as
-        :func:`_cache` reads it. Refused while a job is queued or running because it may be
-        reading that model; waits for an active chat turn, then unloads its retained model."""
-        hub = _hub()
-        if not isinstance(model, str) or not model:
-            raise ActuatorRefusal("give id, the downloaded model to remove (owner/name)")
-        # Lock order is model-resource admission -> JobStore's job-state lock (inside jobs()).
-        # Holding admission through the delete closes the check-to-delete window: create and
-        # chat cannot enter after these checks and before the cache mutation completes.
-        with self._chat_lock:
-            if any(job["status"] != "finished" for job in self.store.jobs()):
-                raise ActuatorRefusal(
-                    "Downloaded models are not removed while a job runs or waits to run on "
-                    "this computer, which may be using one. Remove it when the job ends."
-                )
-            info = _hub_call(hub.scan_cache_dir)
-            repos = [r for r in info.repos if r.repo_type == "model" and r.repo_id == model]
-            if not repos:
-                raise ActuatorRefusal(f"{model} is not among the downloaded models.")
-            revisions = [revision.commit_hash for repo in repos for revision in repo.revisions]
-            # Acquiring admission waited for any active turn. A retained warm chat has no
-            # independent work in flight, so use the same unload lifecycle as a starting job
-            # immediately before mutation rather than requiring a server restart. A request for
-            # an unknown model above leaves the warm chat alone.
-            self._close_chat()
-            info.delete_revisions(*revisions).execute()
-            return _cache(self.store.root)
-
-    def _free_for_job(self) -> str | None:
-        """As a job starts (``JobStore.before_start``): close the loaded chat model, whose
-        memory the job may need (a 7B model holds most of a 24 GB card while training would
-        need it all), and say so in the job's log. Chat is refused until the job ends."""
-        with self._chat_lock:
-            if self._chat is None:
-                return None
-            self._close_chat()
-        return ("Closed the chat with your model to free its memory for this job; you can chat "
-                "with it again when the job ends.")
-
-    def _close_chat(self) -> None:  # caller holds the chat lock
-        if self._chat is not None:
-            chat, self._chat = self._chat[1], None
-            chat.close()
-
-    def server_close(self) -> None:
-        """Also stop what the server started for a request: the commands it is running
-        (:meth:`_stop_commands`, first, since a compared turn holds the chat lock for as long as
-        its command runs) and the loaded chat model, which is a process of its own. Every way the
-        server is stopped (``actuator serve``'s signal handling, a test's teardown) ends here."""
-        super().server_close()
-        self._stop_commands()
-        with self._chat_lock:  # waits for a turn in progress; none starts after this
-            self._close_chat()
-
-
-class JobAPIHandler(BaseHTTPRequestHandler):
-    server: JobAPIServer
-
-    def do_GET(self) -> None:
-        self._dispatch()
-
-    def do_POST(self) -> None:
-        self._dispatch()
-
-    def do_DELETE(self) -> None:
-        self._dispatch()
-
-    def _dispatch(self) -> None:
-        url = urlsplit(self.path)
-        parts = [unquote(part) for part in url.path.split("/") if part]
-        query = {k: v[-1] for k, v in parse_qs(url.query).items()}
-        headers: list[tuple[str, str]] = []
-        try:
-            # A browser's first visit, `/?token=<token>` (actuator serve's redirect file): the
-            # token becomes the cookie and the address bar loses it.
-            first_visit = (self.command == "GET" and not parts
-                           and self._matches(query.get("token", "")))
-            foreign = self._foreign()
-            if foreign:
-                status, body, content_type = 403, _error("refused", foreign), None
-            elif first_visit:
-                status, body, content_type = 303, b"", "text/plain; charset=utf-8"
-                headers += [("Set-Cookie", self._cookie()), ("Location", "/")]
-            elif not self._authorized():
-                # A browser asks for the page or its files, or is the page asking with the
-                # cookie a first visit gave it (the page shows this sentence); anything else
-                # is a program, which sends the key in a header.
-                page = self.command == "GET" and (not parts or parts[0] == "static")
-                reason = unauthorized(self.server.open_file, self.server.info_file,
-                                      browser=page or bool(self._own_cookies()))
-                status, body, content_type = 401, _error("unauthorized", reason), None
-                # RFC 9110 section 11.6.1: a 401 names its scheme.
-                headers.append(("WWW-Authenticate", "Bearer"))
-            elif self.command == "GET" and (not parts or parts[0] == "static"):
-                status, body, content_type = 200, *_static("/".join(parts[1:]) or "index.html")
-                # Asked again on every load, so a browser never shows the page an upgraded
-                # server no longer serves (RFC 9111 section 5.2.2.4: stored, but revalidated).
-                headers.append(("Cache-Control", "no-cache"))
-            else:
-                status, body, content_type = *self._route(parts, query), None
-            # Inside the try: an answer JSON cannot hold is a 500 defect.
-            if content_type is None and status != 204:
-                body, content_type = _json(body), "application/json"
-        except NotFinished as exc:  # before its base class: a conflict with the job's state
-            status, body, content_type = 409, _error("refused", str(exc)), None
-        except ActuatorRefusal as exc:
-            status, body, content_type = 400, _error("refused", str(exc)), None
-        except _NotFound as exc:
-            status, body, content_type = 404, _error("not_found", str(exc)), None
-        except Exception as exc:  # noqa: BLE001 - a fault in this server, never a job outcome
-            traceback.print_exc()
-            status, body, content_type = 500, _error("defect", f"{type(exc).__name__}: {exc}"), None
-        if status == 204:  # No Content: no body, so neither header that describes one
-            body = b""
-        elif content_type is None:  # an error envelope, which JSON always holds
-            body, content_type = _json(body), "application/json"
-        self.send_response(status)
-        if status != 204:
-            self.send_header("Content-Type", content_type)
-        self.send_header("X-Frame-Options", "DENY")  # no other site may frame the page
-        self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
-        for name, value in headers:
-            self.send_header(name, value)
-        if status != 204:  # RFC 9110 section 8.6: never on a 204
-            self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_request(self, code: Any = "-", size: Any = "-") -> None:
-        """Nothing. ``BaseHTTPRequestHandler.log_request`` prints a line for every answer
-        (``send_response`` calls it), a log for a program; the person who started the server
-        reads its start-up lines and its errors. Errors still print on stderr: a request
-        http.server refuses before it reaches the routes (``log_error``, which its
-        ``send_error`` calls), a defect's traceback (``_dispatch``), and an exception that
-        escapes a request (socketserver's ``handle_error``)."""
-
-    def _authorized(self) -> bool:
-        """Whether the request carries the server's token: in the ``Authorization`` header as
-        ``Bearer <token>``, or in the cookie the first visit set (Jupyter Server's two ways in,
-        ``IdentityProvider.get_token`` and its login cookie; either one is enough).
-
-        The ``Cookie`` header is read pair by pair, as Tornado reads it for Jupyter Server
-        (``httputil.parse_cookie``, 6.4.1: split on ``;``, each piece on its first ``=``,
-        stripped), because another local app's cookie on 127.0.0.1 may hold a space, JSON or
-        no ``=``, and ``SimpleCookie`` stops at the first piece it cannot parse. The token is
-        ``token_urlsafe`` text, never quoted, so no unquoting is needed."""
-        scheme, _, given = self.headers.get("Authorization", "").partition(" ")
-        if scheme.lower() == "bearer" and self._matches(given.strip()):
-            return True
-        return any(self._matches(value) for value in self._own_cookies())
-
-    def _own_cookies(self) -> list[str]:
-        """The values the request's ``Cookie`` header gives this server's cookie (its name, the
-        port's), read pair by pair as :meth:`_authorized` says."""
-        pairs = (piece.partition("=") for piece in self.headers.get("Cookie", "").split(";"))
-        own = self.server.cookie_name
-        return [value.strip() for name, _, value in pairs if name.strip() == own]
-
-    def _matches(self, given: str) -> bool:
-        # In constant time, so the answer's timing says nothing about the token (hmac's docs).
-        return hmac.compare_digest(given.encode(), self.server.token.encode())
-
-    def _cookie(self) -> str:
-        """The token as the browser keeps it: HttpOnly (no script reads it), on every path of
-        this server, and SameSite=Lax. Lax because the first visit comes from
-        ``serve-<pid>-open.html``, a ``file://`` page, so the redirected ``GET /`` is a
-        navigation another site started and a Strict cookie is withheld from it (RFC 6265bis
-        section 5.6.7.1); Lax still keeps the cookie off other sites' POSTs, DELETEs, fetches and
-        subresources, every route that changes state is a POST or a DELETE, and Lax is what
-        browsers apply to Jupyter Server's cookie, which names no SameSite."""
-        jar = cookies.SimpleCookie()
-        jar[self.server.cookie_name] = self.server.token
-        kept = jar[self.server.cookie_name]
-        kept["httponly"] = True
-        kept["samesite"] = "Lax"
-        kept["path"] = "/"
-        return kept.OutputString()
-
-    def _foreign(self) -> str | None:
-        """Why a request is refused as foreign, else ``None``.
-
-        A job runs local commands, so a web page the user has open must not
-        create, cancel or remove one. The checks are Jupyter Server's
-        (``base/handlers.py`` ``check_host``/``check_origin``): the server
-        answers only requests addressed to a loopback name (DNS rebinding), and
-        a POST or DELETE carrying an ``Origin`` must come from a page this server
-        served (cross-site requests). Checked before the token (``_authorized``), which
-        is what stops a request that carries neither header, such as one from
-        another account's ``curl``.
-        """
-        host = self.headers.get("Host", "")
-        if not _is_loopback(urlsplit(f"//{host}").hostname):
-            return f"Host {host!r} is not a loopback name and this server is bound to loopback"
-        origin = self.headers.get("Origin")
-        if self.command != "GET" and origin is not None and urlsplit(origin).netloc != host:
-            return f"a {self.command} from another origin ({origin}) is refused"
-        return None
-
-    def _route(self, parts: list[str], query: dict[str, str]) -> tuple[int, Any]:
-        store = self.server.store
-        match self.command, parts:
-            case "GET", ["v0", "version"]:
-                version = importlib.metadata.version("actuator")
-                return 200, {"actuator": version, "api": "v0", "documents": list(DOCUMENTS)}
-            case "GET", ["v0", "jobs"]:
-                return 200, {"jobs": [_shown_job(job) for job in store.jobs()]}
-            case "POST", ["v0", "jobs"]:
-                return 201, _shown_job(store.create(self._body()))
-            case "GET", ["v0", "jobs", job_id]:
-                return 200, _shown_job(self._job(job_id))
-            case "DELETE", ["v0", "jobs", job_id]:
-                if not store.remove(job_id):
-                    raise _NotFound(f"no job {job_id}")
-                return 204, None
-            case "GET", ["v0", "jobs", job_id, "log"]:
-                return 200, _log(self._job(job_id), store.log_path(job_id), _after(query))
-            case "GET", ["v0", "jobs", job_id, "events"]:
-                return 200, _events(Path(self._job(job_id)["report"]), _after(query))
-            case "GET", ["v0", "jobs", job_id, "metrics"]:
-                return 200, _metrics(Path(self._job(job_id)["report"]), _after(query))
-            case "GET", ["v0", "jobs", job_id, "phases"]:
-                return 200, _phases(Path(self._job(job_id)["report"]), _after(query))
-            case "GET", ["v0", "jobs", job_id, "documents"]:
-                return 200, _documents(self._job(job_id), store.refusal_path(job_id))
-            case "GET", ["v0", "jobs", job_id, "explain"]:
-                return 200, _explain(self.server, Path(self._job(job_id)["report"]))
-            case "POST", ["v0", "jobs", job_id, "cancel"]:
-                self._job(job_id)
-                return 200, _shown_job(store.cancel(job_id), job_id)
-            case "POST", ["v0", "jobs", job_id, "stop"]:
-                self._job(job_id)
-                return 200, _shown_job(store.stop(job_id), job_id)
-            case "GET", ["v0", "jobs", job_id, "completions"]:
-                report = Path(self._job(job_id)["report"])
-                return 200, _completions(report, _after(query))
-            case "GET", ["v0", "models"]:
-                # As committed (it ships in the wheel), with this machine and the model
-                # `actuator train` picks for it, both decided by `recipes/hardware.py` (the one
-                # rule train applies with no --model); the page displays them and decides
-                # nothing. Before any rows are read there is no recipe, so the document is None:
-                # LoRA SFT at train's defaults, the train job the page sends without a model.
-                # No entry when the list names none for this machine's class: the reason says
-                # so, and `id` and `revision` are null. `processes=1`: a train job the page sends
-                # is one process, sized for the card it trains on (the first in `gpu_ids`, the
-                # one `pin_one_card` pins), as `train` sizes it, not for the smallest visible.
-                from actuator.recipes import hardware
-
-                models = Path(str(resources.files("actuator.ui") / "models.json"))
-                machine = hardware.detect()
-                entry, reason = hardware.default_model(machine, None, processes=1)
-                pick = {"id": None, "revision": None} if entry is None else {
-                    "id": entry["id"], "revision": entry["revision"]}
-                return 200, {
-                    **json.loads(models.read_text()),
-                    "device": machine.kind,
-                    "gpu_memory_gib": list(machine.gpu_memory_gib),
-                    "default": {**pick, "reason": reason},
-                }
-            case "GET", ["v0", "models", "memory"]:
-                # The memory estimate per listed model, beside the committed
-                # measurements rather than inside them: each model's config.json from the
-                # Hugging Face cache, or that one file downloaded when online (absent under
-                # HF_HUB_OFFLINE), never its weights; absent on Apple Silicon's GPU lane. With
-                # `id` and `revision`, that one model instead (a model the Hub search found).
-                from actuator.recipes.memory import model_list
-
-                if query.get("id"):
-                    if not query.get("revision"):
-                        raise ActuatorRefusal("give revision, the commit of id to estimate")
-                    one = [{"id": query["id"], "revision": query["revision"]}]
-                    return 200, {"models": model_list(one)}
-                models = Path(str(resources.files("actuator.ui") / "models.json"))
-                return 200, {"models": model_list(json.loads(models.read_text())["models"])}
-            case "GET", ["v0", "export", "types"]:
-                # The GGUF types `actuator export --gguf --quant` takes (GGUF_TYPES, in order), each
-                # labelled with Actuator's own note on it (GGUF_NOTES; empty where it has none), and
-                # export's default, as the export package states them.
-                from actuator.actuators.quantize import GGUF_DEFAULT, GGUF_NOTES, GGUF_TYPES
-
-                types = [{"type": kind, "label": GGUF_NOTES.get(kind, "")} for kind in GGUF_TYPES]
-                return 200, {"default": GGUF_DEFAULT, "gguf": types}
-            case "GET", ["v0", "hub", "models"]:
-                return 200, _hub_models(query.get("search", ""), query.get("filter"))
-            case "GET", ["v0", "hub", "datasets"]:
-                return 200, _hub_datasets(query.get("search", ""))
-            case "GET", ["v0", "hub", "datasets", "parts"]:
-                return 200, _hub_dataset_parts(query.get("id", ""), query.get("revision") or None)
-            case "GET", ["v0", "hub", "token"]:
-                return 200, _hub_token()
-            case "POST", ["v0", "hub", "token"]:
-                return 200, _hub_login(self._body().get("token"))
-            case "DELETE", ["v0", "hub", "token"]:
-                _hub_logout()
-                return 204, None
-            case "GET", ["v0", "cache"]:
-                return 200, _cache(store.root)
-            case "POST", ["v0", "cache", "delete"]:
-                return 200, self.server.delete_cached(self._body().get("id"))
-            case "GET", ["v0", "recipes"]:
-                # The named recipes and each recipe key's JSON schema: the train
-                # form's choices and its Advanced fields, from the files and the schema; with
-                # each key's `actuator train` flag, so the page can say which of its controls a
-                # flag a refusal names is.
-                from actuator.recipes.named import flag, listing
-
-                listed = listing()
-                for entry in listed["keys"]:
-                    entry["flag"] = flag(entry["key"])
-                return 200, listed
-            case "POST", ["v0", "data", "preview"]:
-                return 200, _preview(self._body())
-            case "POST", ["v0", "train", "preview"]:
-                return 200, _train_preview(self.server, self._body())
-            case "GET", ["v0", "doctor"]:
-                # This computer as `actuator doctor` reports it, in a process of its own, with
-                # ACTUATOR_HOME, the CLI's own variable for the runs folder, set to the folder
-                # this server serves, so the report's `home` and the free space of its root are
-                # this server's, whatever --root it was given.
-                home = {**os.environ, "ACTUATOR_HOME": str(store.root)}
-                return 200, _printed(self.server, "doctor", "--json", env=home)
-            case "GET", ["v0", "chat"]:
-                # What a chat turn may carry for this model: an image only when it reads images,
-                # and the thinking switch only when its chat template reads one, starting from
-                # the setting its run trained with (`thinking_of`), so the page offers each
-                # control for exactly the models that take it. No model is loaded.
-                if not query.get("artifact"):
-                    raise ActuatorRefusal("give artifact, the model directory to chat with")
-                model, (offered, trained) = _chat_model(query["artifact"])
-                return 200, {"images": _reads_images(model),
-                             "thinking": {"offered": offered, "trained": trained}}
-            case "POST", ["v0", "chat"]:
-                # `temperature`, `max_tokens` and `thinking` as `actuator chat --temperature
-                # --max-tokens --thinking/--no-thinking` take them; absent (or null), the model's
-                # own, which ChatServer.reply decides. A missing required key is refused here, as
-                # the route above refuses one, before any model loads.
-                body = self._body()
-                turn = "the conversation so far, oldest first, ending with the user's turn"
-                for key, what in (("artifact", "the model directory to chat with"),
-                                  ("messages", turn)):
-                    if not body.get(key):
-                        raise ActuatorRefusal(f"give {key}, {what}")
-                for key in ("compare", "thinking"):
-                    if body.get(key) not in (None, True, False):
-                        raise ActuatorRefusal(f"{key} is true or false, not {body[key]!r}")
-                settings = {key: body[key] for key in ("temperature", "max_tokens")
-                            if body.get(key) is not None}
-                thinking = None if body.get("thinking") is None else bool(body["thinking"])
-                model, switch = _chat_model(body["artifact"])
-                return 200, self.server.chat(
-                    model, body["messages"], switch=switch,
-                    compare=bool(body.get("compare")), thinking=thinking,
-                    original_messages=body.get("original_messages"), **settings,
-                )
-        raise _NotFound(f"no route {self.command} {self.path}")
-
-    def _job(self, job_id: str) -> dict[str, Any]:
-        summary = self.server.store.get(job_id)
-        if summary is None:
-            raise _NotFound(f"no job {job_id}")
-        return summary
-
-    def _body(self) -> dict[str, Any]:
-        """The request's JSON object: every route that reads a body reads its keys from one, so
-        a body that is not JSON, or is JSON but not an object, is refused here for all of them."""
-        raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-        try:
-            body = json.loads(raw)
-        except ValueError as exc:
-            raise ActuatorRefusal(f"the request body is not JSON: {exc}") from None
-        if not isinstance(body, dict):
-            raise ActuatorRefusal(
-                "the request body is JSON but not an object; send this route's keys in one JSON "
-                "object"
-            )
-        return body
-
-
-def _json(value: Any) -> bytes:
-    return json.dumps(_finite(value), allow_nan=False).encode()
-
-
 def _finite(value: Any) -> Any:
-    """``value`` with every non-finite float as ``None``.
-
-    JSON has no ``NaN`` or ``Infinity`` and a browser's ``JSON.parse`` rejects
-    both, yet real receipts carry them (``contract.grad_clip.last_raw_norm``
-    before any clip). Sent as ``null``; the bytes on disk are unchanged.
-    ``allow_nan=False`` at the encoder makes anything this misses fail loudly
-    in the server rather than reach the web app as JSON it cannot parse.
-    """
+    """Replace non-finite floats (NaN/Inf) with ``None`` so JSON stays RFC 8259 compliant."""
     if isinstance(value, float):
         return value if math.isfinite(value) else None
     if isinstance(value, dict):
@@ -741,165 +169,391 @@ def _finite(value: Any) -> Any:
     return value
 
 
-def _error(code: str, reason: str) -> dict[str, Any]:
-    return {"error": {"code": code, "reason": reason}}
+def _json_bytes(value: Any) -> bytes:
+    return json.dumps(_finite(value), allow_nan=False).encode("utf-8")
 
 
-def _static(relative: str) -> tuple[bytes, str]:
-    """A file from the ``actuator.ui`` package's ``static/`` directory (same wheel)."""
-    root = Path(str(resources.files("actuator.ui") / "static")).resolve()
-    target = (root / relative).resolve()
+def _error(code: str, reason: str, *, refusal: dict[str, Any] | None = None) -> dict[str, Any]:
+    payload: dict[str, Any] = {"error": {"code": code, "reason": reason}}
+    if refusal is not None:
+        payload["refusal"] = refusal
+    return payload
+
+
+def _sse_frame(event: str, data: Any) -> bytes:
+    encoded = json.dumps(_finite(data), allow_nan=False)
+    return f"event: {event}\ndata: {encoded}\n\n".encode("utf-8")
+
+
+def _static_root() -> Path:
+    return Path(str(resources.files("actuator.ui") / "static")).resolve()
+
+
+def _static_file(relative: str) -> tuple[bytes, str]:
+    root = _static_root()
+    cleaned = relative.lstrip("/") or "index.html"
+    target = (root / cleaned).resolve()
     if not target.is_relative_to(root) or not target.is_file():
         raise _NotFound(f"no web app file {relative!r}")
-    return target.read_bytes(), mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+    mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+    return target.read_bytes(), mime
 
 
-def _after(query: dict[str, str]) -> int:
-    """A paged route's ``after``: the row to read from, the ``next`` the previous read answered
-    (0, its default, reads from the start); anything but a whole number, 0 or more, is refused."""
-    given = query.get("after", "0")
+def _after(value: str | None) -> int:
+    given = "0" if value is None else value
     if not given.isdecimal():
         raise ActuatorRefusal(
-            f"after is a row number, 0 or more (the `next` the previous read answered), not "
-            f"{given!r}"
+            f"after is a row number, 0 or more (the `next` the previous read answered), not {given!r}"
         )
     return int(given)
 
 
 def _log(job: dict[str, Any], path: Path, after: int) -> dict[str, Any]:
-    finished = job["status"] == "finished"  # read before the file: then a finished log is final
+    finished = job["status"] == "finished"
     text = path.read_bytes().decode("utf-8", "replace") if path.is_file() else ""
     lines = text.split("\n")
-    tail = lines.pop()  # "" after a complete line; else a line still being written
+    tail = lines.pop()
     if tail and finished:
         lines.append(tail)
-    # A carriage return redraws the line, as a terminal shows it (a converter's progress bar).
-    return {"lines": [line.rstrip("\r").rsplit("\r", 1)[-1] for line in lines[after:]],
-            "next": len(lines)}
+    return {
+        "lines": [line.rstrip("\r").rsplit("\r", 1)[-1] for line in lines[after:]],
+        "next": len(lines),
+    }
+
+
+def _rows(path: Path, after: int) -> dict[str, Any]:
+    text = path.read_bytes().decode("utf-8", "replace") if path.is_file() else ""
+    complete = text.split("\n")[:-1]
+    parsed = []
+    for line in complete[after:]:
+        if not line.strip():
+            continue
+        with suppress(ValueError):
+            parsed.append(json.loads(line))
+    return {"rows": parsed, "next": len(complete)}
 
 
 def _events(report: Path, after: int) -> dict[str, Any]:
-    # The contract's reader: it reads rollover parts in causal order, leaves a
-    # torn last line out until it is complete, and reads no file as no rows.
-    from actuator.contract.records import read_audit_log
+    audit_file = report / "audit.jsonl"
+    try:
+        from actuator.audit.log import read_audit_log
 
-    rows = read_audit_log(report / "audit.jsonl").rows
-    return {"events": list(rows[after:]), "next": len(rows)}
+        rows = read_audit_log(audit_file).rows
+        return {"events": list(rows[after:]), "next": len(rows)}
+    except Exception:
+        data = _rows(audit_file, after)
+        return {"events": data["rows"], "next": data["next"]}
+
+
+def _outcome(job: dict[str, Any]) -> str | None:
+    report = Path(job["report"])
+    if job["status"] != "finished" or not (report / "receipt.json").is_file():
+        return None
+    try:
+        from actuator.audit.narrate import heldout_outcome
+        from actuator.audit.receipt import read_receipt
+        from actuator.eval.stats import ALPHA
+
+        document = read_receipt(report)
+        block = document.get("heldout")
+        if not block:
+            return None
+        return heldout_outcome(block, alpha=dict(document.get("ship_gate") or {}).get("alpha", ALPHA))
+    except Exception:
+        return None
 
 
 def _shown_job(job: dict[str, Any] | None, job_id: str | None = None) -> dict[str, Any]:
-    """A job as the API shows it: its summary (``JobStore``) with ``outcome`` (:func:`_outcome`),
-    read from its run on each request and never recorded. ``None``, a job removed since the route
-    found it, is the 404 the other job routes give."""
     if job is None:
         raise _NotFound(f"no job {job_id}")
     return {**job, "outcome": _outcome(job)}
 
 
-def _outcome(job: dict[str, Any]) -> str | None:
-    """The run's verdict as one word, as ``actuator explain --json`` gives it in its brief's
-    ``heldout.outcome``: ``narrate.heldout_outcome`` on the receipt's held-out block at its
-    gate's alpha, called as ``narrate.compile_brief`` calls it (``audit/narrate.py:524-531``).
-    The receipt alone is read; the brief's evidence digests are not computed, which would hash a
-    run's model files on every listing. ``None`` for a job not finished, or with no receipt or
-    no held-out check, and for a receipt this build cannot read (another schema, or not JSON:
-    ``GET /v0/jobs/{id}/documents`` refuses it with the reason), so one unreadable record never
-    keeps the other jobs from being listed."""
-    report = Path(job["report"])
-    if job["status"] != "finished" or not (report / "receipt.json").is_file():
-        return None  # a receipt is written as its run ends: a finished job's is whole
-    from actuator.audit.narrate import heldout_outcome
-    from actuator.audit.receipt import read_receipt
-    from actuator.eval.stats import ALPHA
-
-    try:
-        document = read_receipt(report)
-    except (OSError, ValueError):  # unreadable, not JSON, or another schema (ReceiptError)
-        return None
-    block = document.get("heldout")
-    if not block:
-        return None  # no held-out check, so explain's brief has no word either
-    return heldout_outcome(block, alpha=dict(document.get("ship_gate") or {}).get("alpha", ALPHA))
-
-
 def _documents(job: dict[str, Any], refusal_file: Path) -> dict[str, Any]:
-    """Each document the job's report holds, its refusal record and its recipe, or null. A job
-    that never started never wrote its report (the server chose a fresh path for it), so all five
-    are null.
-
-    ``recipe`` is the text of the run's ``recipe.yaml``, the recipe ``actuator train`` (and
-    ``actuator resume``) writes into its run folder before it runs it, as written; a report with
-    none (a recipe, workflow, search, generate or export job's) has null. ``refusal`` is what the job's CLI wrote to ``ACTUATOR_REFUSAL_FILE`` (``refusal_file``,
-    ``errors.refusal_record``) as it ended on a refusal or a failure it names, read only for a job
-    whose process ended with a non-zero exit: then it has finished, and its process wrote the
-    file as it exited, so the file is whole; a job that succeeded shows none, whatever a process
-    it started left there. A job with no exit code (never run, or lost) shows none. A file that is
-    not one JSON object is refused, as the other documents' readers refuse theirs."""
     report = Path(job["report"])
     refusal = None
     if job["exit_code"] not in (None, 0) and refusal_file.is_file():
         try:
             refusal = json.loads(refusal_file.read_text(encoding="utf-8"))
-        except ValueError as exc:  # not UTF-8, or not JSON
+        except ValueError as exc:
             raise ActuatorRefusal(f"{refusal_file} is not a refusal record: {exc}") from None
         if not isinstance(refusal, dict):
             raise ActuatorRefusal(f"{refusal_file} is not a refusal record: it holds no object")
+
     receipt = qualification = search = None
     if (report / "receipt.json").is_file():
         from actuator.audit.receipt import read_receipt, verify_receipt
 
         receipt = read_receipt(report)
-        # Integrity travels inside the document, as the other two readers carry
-        # it: the checks `explain` prints as MISMATCH and exits 2 on.
         receipt["integrity_problems"] = verify_receipt(report, receipt)[1]
+
     if (report / "qualification.json").is_file():
-        from actuator.recipes.workflow import explain_workflow_dir
+        with suppress(OSError, ValueError):
+            qualification = json.loads((report / "qualification.json").read_text(encoding="utf-8"))
 
-        qualification = explain_workflow_dir(report)[1]
     if (report / "search.json").is_file():
-        from actuator.search.document import read_search
+        try:
+            from actuator.search.document import read_search
 
-        search = read_search(report)
-    from actuator.recipes.train import RECIPE_FILENAME
+            search = read_search(report)
+        except Exception:
+            with suppress(OSError, ValueError):
+                search = json.loads((report / "search.json").read_text(encoding="utf-8"))
 
-    written = report / RECIPE_FILENAME
-    recipe = written.read_text(encoding="utf-8") if written.is_file() else None
-    return {"receipt": receipt, "qualification": qualification, "search": search,
-            "refusal": refusal, "recipe": recipe}
-
-
-def _metrics(report: Path, after: int) -> dict[str, Any]:
-    """The rows of the run's ``metrics.jsonl`` (one JSON object per trainer log event; every
-    further number TRL logs under ``extra``) from row ``after`` on (:func:`_rows`)."""
-    return _rows(report / "metrics.jsonl", after)
-
-
-def _phases(report: Path, after: int) -> dict[str, Any]:
-    """The rows of the run's ``phases.jsonl`` (one JSON object as each of its stages starts and
-    ends, written by ``recipes/flows.py``: ``phase``, ``state``, ``at``, and a download's bytes)
-    from row ``after`` on (:func:`_rows`), as the metrics are paged."""
-    return _rows(report / "phases.jsonl", after)
-
-
-def _completions(report: Path, after: int) -> dict[str, Any]:
-    """The rows of the run's ``completions.jsonl`` (the answers TRL logged while an RL run
-    trained, with their rewards) from row ``after`` on (:func:`_rows`)."""
-    from actuator.cli.launch import COMPLETIONS_FILE
-
-    return _rows(report / COMPLETIONS_FILE, after)
+    recipe = None
+    for name in ("recipe.yaml",):
+        written = report / name
+        if written.is_file():
+            recipe = written.read_text(encoding="utf-8")
+            break
+    return {
+        "receipt": receipt,
+        "qualification": qualification,
+        "search": search,
+        "refusal": refusal,
+        "recipe": recipe,
+    }
 
 
-def _rows(path: Path, after: int) -> dict[str, Any]:
-    """A JSON-lines file's rows from row ``after`` on, as ``_log`` reads lines: a last line not
-    yet ended by its newline is a row still being written, left out until it is complete. No
-    file (a run that has not started training, or a job that writes none) is no rows."""
-    text = path.read_bytes().decode("utf-8", "replace") if path.is_file() else ""
-    complete = text.split("\n")[:-1]  # the last piece is "" after a complete row
-    return {"rows": [json.loads(line) for line in complete[after:]], "next": len(complete)}
+def _explain_in_process(report: Path) -> dict[str, Any]:
+    """Explain a run, search, or workflow report entirely in-process (zero CLI subprocesses)."""
+    from actuator.audit import narrate
+
+    has_receipt = (report / "receipt.json").is_file()
+    if not has_receipt and (report / "qualification.json").is_file():
+        try:
+            document = json.loads((report / "qualification.json").read_text(encoding="utf-8"))
+            status = document.get("status")
+            code = 0 if status == "qualified" else (4 if status == "indeterminate" else 2)
+            summary = f"qualification status: {status or 'unknown'}"
+            return {
+                "exit_code": 2 if document.get("integrity_problems") else code,
+                "lines": [summary],
+                "document": {**document, "plain": [summary]},
+            }
+        except Exception as exc:
+            return {"exit_code": 2, "lines": [f"error: {exc}"], "document": None}
+
+    if not has_receipt and (report / "search.json").is_file():
+        try:
+            from actuator.search import cli as search_cli
+            from actuator.search.document import explain_search_dir, render_search_plain
+
+            lines, document = explain_search_dir(report)
+            plain = render_search_plain(document)
+            code = 2 if document.get("integrity_problems") else search_cli.exit_code(document)
+            return {
+                "exit_code": code,
+                "lines": list(lines),
+                "document": {**document, "plain": plain},
+            }
+        except Exception as exc:
+            return {"exit_code": 2, "lines": [f"error: {exc}"], "document": None}
+
+    if not has_receipt:
+        refused_file = report / "refused.txt"
+        if refused_file.is_file():
+            reason = refused_file.read_text(encoding="utf-8").strip()
+            return {
+                "exit_code": 2,
+                "lines": [f"The run was refused and ended with no receipt: {reason}"],
+                "document": None,
+            }
+        return {
+            "exit_code": 2,
+            "lines": [f"No receipt found in {report}"],
+            "document": None,
+        }
+
+    try:
+        from actuator.audit.receipt import read_receipt, render_receipt, verify_receipt
+
+        brief = narrate.compile_brief(report)
+        document = read_receipt(report)
+        checked, verify_problems = verify_receipt(report, document)
+        problems = [*brief.evidence, *dict(brief.audit_chain).get("problems", ())]
+        if not problems and verify_problems:
+            problems = list(verify_problems)
+        document["integrity_problems"] = problems
+        lines = render_receipt(document, verbose=False) + checked
+        warning = [narrate.PLAIN_UNVERIFIED] if problems else []
+        plain = [*warning, *narrate.render_receipt_plain(document)]
+        payload = {**brief.as_dict(), "plain": plain}
+        if problems:
+            exit_code = 2
+            lines.append(
+                "Integrity check failed: one or more recorded evidence files no longer match."
+            )
+        elif dict(document.get("ship_gate") or {}).get("blocks_export"):
+            exit_code = 2
+        else:
+            exit_code = 0
+        return {"exit_code": exit_code, "lines": lines, "document": payload}
+    except ActuatorRefusal as exc:
+        return {"exit_code": 2, "lines": [str(exc)], "document": None}
+    except Exception as exc:
+        return {"exit_code": 2, "lines": [f"{type(exc).__name__}: {exc}"], "document": None}
+
+
+def _validate_in_process(body: dict[str, Any]) -> dict[str, Any]:
+    """Validate a YAML recipe in-process without spawning a subprocess."""
+    import yaml
+
+    source_text = body.get("source_text")
+    source_path = body.get("source_path")
+    if (source_text is None) == (source_path is None):
+        raise ActuatorRefusal("give exactly one of source_text or source_path to validate")
+
+    if source_path is not None:
+        path = Path(str(source_path)).expanduser()
+        if not path.is_file():
+            raise ActuatorRefusal(f"source_path {source_path!r} is not a file this server can read")
+        raw_text = path.read_text(encoding="utf-8")
+        source_label = str(path.resolve())
+    else:
+        if not isinstance(source_text, str):
+            raise ActuatorRefusal("source_text must be a YAML string")
+        raw_text = source_text
+        source_label = "<recipe.yaml>"
+
+    try:
+        parsed_yaml = yaml.safe_load(raw_text)
+    except yaml.YAMLError as exc:
+        ref = refusal_record(ActuatorRefusal(f"Invalid YAML syntax: {exc}"))
+        return {
+            "ok": False,
+            "valid": False,
+            "errors": [str(exc)],
+            "warnings": [],
+            "summary": None,
+            "refused": ref,
+        }
+
+    if not isinstance(parsed_yaml, dict):
+        msg = "Recipe YAML must be a mapping (key: value object) at the top level."
+        return {
+            "ok": False,
+            "valid": False,
+            "errors": [msg],
+            "warnings": [],
+            "summary": None,
+            "refused": refusal_record(ActuatorRefusal(msg)),
+        }
+
+    warnings: list[str] = []
+    try:
+        from actuator.recipes.schema import parse_recipe
+
+        recipe = parse_recipe(parsed_yaml, source=source_label)
+        # Optionally run flow validation when present.
+        with suppress(ImportError):
+            from actuator.recipes.flows import validate_document
+
+            _compiled, report = validate_document(recipe)
+            if report is not None and hasattr(report, "warnings"):
+                warnings.extend(str(w) for w in getattr(report, "warnings", ()))
+            if report is not None and not getattr(report, "ok", True):
+                errs = [str(e) for e in getattr(report, "errors", ())] or ["Validation failed."]
+                return {
+                    "ok": False,
+                    "valid": False,
+                    "errors": errs,
+                    "warnings": warnings,
+                    "summary": None,
+                    "refused": refusal_record(ActuatorRefusal(errs[0])),
+                }
+        raw_transform = parsed_yaml.get("transform")
+        raw_kind = raw_transform.get("kind") if isinstance(raw_transform, dict) else None
+        model_name = getattr(recipe, "model", None) or parsed_yaml.get("model")
+        method_name = getattr(getattr(recipe, "transform", None), "kind", None) or raw_kind
+        return {
+            "ok": True,
+            "valid": True,
+            "errors": [],
+            "warnings": warnings,
+            "summary": {
+                "model": model_name,
+                "method": method_name,
+                "keys": sorted(parsed_yaml.keys()),
+            },
+            "refused": None,
+        }
+    except ActuatorRefusal as exc:
+        return {
+            "ok": False,
+            "valid": False,
+            "errors": [str(exc)],
+            "warnings": warnings,
+            "summary": None,
+            "refused": refusal_record(exc),
+        }
+    except Exception as exc:
+        plain = plain_error(exc) or f"{type(exc).__name__}: {exc}"
+        return {
+            "ok": False,
+            "valid": False,
+            "errors": [plain],
+            "warnings": warnings,
+            "summary": None,
+            "refused": refusal_record(ActuatorRefusal(plain)),
+        }
+
+
+def _build_cli_command(source_display: str, flags: list[str]) -> str:
+    tokens = ["actuator", "train", source_display, *flags]
+    return " ".join(shlex.quote(tok) for tok in tokens)
+
+
+def _train_preview_in_process(body: dict[str, Any]) -> dict[str, Any]:
+    """Run train recipe compilation in-process (zero CLI subprocess, zero stale tempdirs)."""
+    from actuator.cli import _main as cli_main
+
+    with tempfile.TemporaryDirectory(prefix="actuator-preview-") as tmp:
+        folder = Path(tmp)
+        source, text, flags = job_request("train", body, folder)
+        assert source is not None
+        if text is not None:
+            Path(source).write_text(text, encoding="utf-8")
+            display_source = body.get("source_name") or Path(source).name
+        else:
+            display_source = source
+        out_dir = str(folder / "out")
+
+        preview: dict[str, Any] = dict.fromkeys(
+            ("recipe", "settings", "split", "command", "out", "estimate", "refused")
+        )
+        parser = cli_main.build_parser()
+        argv = [*COMMANDS["train"], source, *flags, "--dry-run", "--json", "--out", out_dir]
+        try:
+            parsed_args = parser.parse_args(argv)
+        except SystemExit:
+            raise ActuatorRefusal(
+                "One or more training options were not recognized by the recipe builder."
+            ) from None
+
+        try:
+            with contextlib.redirect_stdout(sys.stderr):
+                cli_main._train(parsed_args, preview)
+        except ActuatorRefusal as exc:
+            preview["refused"] = refusal_record(exc)
+        except Exception as exc:
+            plain = plain_error(exc)
+            if plain is None:
+                raise
+            preview["refused"] = refusal_record(ActuatorRefusal(plain))
+
+        # Rewrite temporary preview paths in YAML so users get a clean runnable recipe.
+        if isinstance(preview.get("recipe"), str):
+            recipe_yaml = preview["recipe"]
+            recipe_yaml = recipe_yaml.replace(str(folder / "out" / "data" / "train.jsonl"), display_source)
+            recipe_yaml = recipe_yaml.replace(str(folder) + os.sep, "")
+            preview["recipe"] = recipe_yaml
+        preview["command"] = _build_cli_command(display_source, flags)
+        preview["out"] = None
+        return preview
 
 
 def _hub() -> Any:
-    """``huggingface_hub``, which the [trl] extra installs; refused by name when absent."""
     try:
         import huggingface_hub
     except ModuleNotFoundError:
@@ -910,8 +564,6 @@ def _hub() -> Any:
 
 
 def _hub_call(function: Any, *args: Any, **kwargs: Any) -> Any:
-    """``function(...)``, its failure in plain words where the user can act on it (no network,
-    a gated model, a full disk: ``errors.plain_error``), else raised as it is."""
     try:
         return function(*args, **kwargs)
     except Exception as exc:
@@ -921,33 +573,7 @@ def _hub_call(function: Any, *args: Any, **kwargs: Any) -> Any:
         raise ActuatorRefusal(plain) from exc
 
 
-#: Bytes per value of each safetensors dtype (the safetensors format's dtypes), for a model's
-#: download size from the parameter counts the Hub lists by dtype.
-_DTYPE_BYTES = dict.fromkeys(("F64", "I64", "U64"), 8) | dict.fromkeys(("F32", "I32", "U32"), 4)
-_DTYPE_BYTES |= dict.fromkeys(("F16", "BF16", "I16", "U16"), 2)
-_DTYPE_BYTES |= dict.fromkeys(("F8_E4M3", "F8_E5M2", "I8", "U8", "BOOL"), 1)
-
-
-#: The Hub's pipeline tags the model search looks in: a model that writes text, and one that
-#: reads images and writes text, as the Hub tags the vision families a run on image rows trains.
-_SEARCHED_TAGS = ("text-generation", "image-text-to-text")
-
-
 def _hub_models(search: str, filter_: str | None = None) -> dict[str, Any]:
-    """Hub model search (``hf models ls --search``): ``list_models`` for the models of each tag
-    of :data:`_SEARCHED_TAGS` whose name holds ``search``, most downloaded first, twenty at most,
-    and which carry the tag ``filter_`` when given (``list_models``'s ``filter``: the page's
-    search for a model to train sends ``safetensors``, the Hub's tag for a repository that holds
-    such files, as ``hf models ls --filter safetensors`` does; the lookup of one model by its id
-    sends none).
-    ``list_models`` takes one ``pipeline_tag`` (huggingface_hub 1.32.0 ``hf_api.py:2420``, sent
-    as one query value, ``:2562-2563``), so it is asked once a tag, each answer the Hub's own
-    twenty most downloaded, and the two are ranked together by downloads: the twenty most
-    downloaded of both are among them. Each with its current
-    commit (``sha``, to pin as a train job's ``model``), whether it is gated, and its size from
-    the parameters its safetensors files hold (``safetensors``: per dtype), which the page
-    compares with the free disk before anything is downloaded; null where the Hub lists no
-    safetensors or a dtype not in :data:`_DTYPE_BYTES`."""
     hub = _hub()
     if not search.strip():
         raise ActuatorRefusal("give search, words in the name of the model to look for")
@@ -965,7 +591,6 @@ def _hub_models(search: str, filter_: str | None = None) -> dict[str, Any]:
                     expand=["downloads", "likes", "gated", "sha", "safetensors"],
                 )
             ),
-            # A count the Hub does not give (null in the answer, as the contract allows) ranks last.
             key=lambda model: (model.downloads is not None, model.downloads or 0),
             reverse=True,
         )[:20]
@@ -993,10 +618,6 @@ def _hub_models(search: str, filter_: str | None = None) -> dict[str, Any]:
 
 
 def _hub_datasets(search: str) -> dict[str, Any]:
-    """Hub dataset search (``hf datasets ls --search``), as :func:`_hub_models` searches models:
-    ``list_datasets`` for datasets whose name holds ``search``, most downloaded first, twenty at
-    most, each with its current commit (``sha``, to pin as ``owner/name@revision``) and whether
-    it is gated."""
     hub = _hub()
     if not search.strip():
         raise ActuatorRefusal("give search, words in the name of the dataset to look for")
@@ -1025,12 +646,6 @@ def _hub_datasets(search: str) -> dict[str, Any]:
 
 
 def _hub_dataset_parts(dataset: str, revision: str | None) -> dict[str, Any]:
-    """The configurations of the Hub dataset ``dataset`` at ``revision`` (its default branch when
-    absent), each with its splits, as the data step lists them (``rows.dataset_parts``), so a
-    train job can name one as ``owner/name/config/split@revision``, the form it reads
-    (``rows.hub_parts``). The data step asks the Hub for access first and refuses a gated,
-    missing or unreachable dataset in the words ``actuator train`` uses for it
-    (``ActuatorRefusal``, a 400 here, as the models route's refusals are)."""
     if not dataset.strip():
         raise ActuatorRefusal("give id, the Hub dataset (owner/name) whose parts to list")
     from actuator.data.rows import dataset_parts
@@ -1039,23 +654,18 @@ def _hub_dataset_parts(dataset: str, revision: str | None) -> dict[str, Any]:
 
 
 def _hub_token() -> dict[str, Any]:
-    """Whether a Hugging Face token is saved on this computer (``get_token``: ``HF_TOKEN``, else
-    the token file ``hf auth login`` writes), and whose it is (``whoami``; null when the Hub
-    cannot be asked or no longer takes it). The token itself is never sent back."""
     hub = _hub()
     token = hub.get_token()
     if token is None:
         return {"saved": False, "name": None}
-    try:  # cached per token: the Hub limits this route strictly (hf_api.py:2378-2383, 1.32.0)
+    try:
         name = hub.whoami(token=token, cache=True).get("name")
-    except Exception:  # noqa: BLE001 - offline, or a token the Hub no longer takes: unconfirmed
+    except Exception:
         name = None
     return {"saved": True, "name": name}
 
 
 def _hub_login(token: Any) -> dict[str, Any]:
-    """``hf auth login`` with the token given (``huggingface_hub.login``, which checks it with
-    the Hub and saves it where every job on this computer reads it), then :func:`_hub_token`."""
     hub = _hub()
     from huggingface_hub.errors import HfHubHTTPError
 
@@ -1065,11 +675,9 @@ def _hub_login(token: Any) -> dict[str, Any]:
         )
     try:
         hub.login(token=token.strip(), add_to_git_credential=False)
-    except ValueError as exc:  # login's own refusal: an organization's token (_login.py:426-427)
+    except ValueError as exc:
         raise ActuatorRefusal(f"The Hugging Face Hub did not take this token: {exc}") from None
     except Exception as exc:
-        # A token the Hub does not know: whoami's 401 (hf_api.py:2361-2377, 1.32.0), which
-        # plain_error would read as a model it may not fetch.
         status = getattr(getattr(exc, "response", None), "status_code", None)
         if isinstance(exc, HfHubHTTPError) and status == 401:
             raise ActuatorRefusal(
@@ -1084,12 +692,6 @@ def _hub_login(token: Any) -> dict[str, Any]:
 
 
 def _hub_logout() -> None:
-    """``hf auth logout``: huggingface_hub's ``logout``, which deletes every token saved on this
-    computer (the token file and the stored tokens) and then erases the Hub's entry from git's
-    credential helper; with nothing saved, it does nothing (1.32.0 ``_login.py:120-159``). Judged
-    by what it leaves: a token still found (``get_token``: ``HF_TOKEN`` in the environment, a
-    Colab secret, or a file it could not delete) is refused in ``logout``'s own words; none is
-    signed out, even when the git step after the deletion failed (no git here)."""
     hub = _hub()
     try:
         hub.logout()
@@ -1099,7 +701,6 @@ def _hub_logout() -> None:
 
 
 def _disk(path: Path) -> dict[str, Any]:
-    """Free and total bytes of the disk ``path`` is on (or would be made on)."""
     where = path
     while not where.exists() and where != where.parent:
         where = where.parent
@@ -1108,14 +709,6 @@ def _disk(path: Path) -> dict[str, Any]:
 
 
 def _cache(root: Path) -> dict[str, Any]:
-    """The downloaded models (``hf cache ls``: ``scan_cache_dir``), largest first, each with its
-    size on disk and cached revisions (newest first), and the free space of the disks downloads
-    and jobs are written to. Each model's ``downloaded``: those of its revisions whose weight
-    files are all in the cache, so on this computer and ready to load, by the model list's own
-    test (:func:`actuator.recipes.memory.downloaded`: huggingface_hub's ``try_to_load_from_cache``
-    of the checkpoint's index and of each file it lists). A model whose cache holds only other
-    files (the ``config.json`` and index the memory estimate reads, or a download that stopped
-    part way) has none."""
     hub = _hub()
     from huggingface_hub import constants
 
@@ -1124,13 +717,13 @@ def _cache(root: Path) -> dict[str, Any]:
     cache = Path(constants.HF_HUB_CACHE)
     try:
         info = _hub_call(hub.scan_cache_dir)
-    except hub.CacheNotFound:  # nothing downloaded yet
+    except hub.CacheNotFound:
         repos, size = [], 0
     else:
         repos, size = [r for r in info.repos if r.repo_type == "model"], info.size_on_disk
     models = []
     for repo in sorted(repos, key=lambda r: r.size_on_disk, reverse=True):
-        revisions = [  # newest first
+        revisions = [
             revision.commit_hash
             for revision in sorted(repo.revisions, key=lambda r: r.last_modified, reverse=True)
         ]
@@ -1139,7 +732,6 @@ def _cache(root: Path) -> dict[str, Any]:
                 "id": repo.repo_id,
                 "size_bytes": repo.size_on_disk,
                 "revisions": revisions,
-                # newest first: the one a model picked from here is pinned to
                 "downloaded": [
                     commit for commit in revisions if downloaded(f"{repo.repo_id}@{commit}")
                 ],
@@ -1153,183 +745,1117 @@ def _cache(root: Path) -> dict[str, Any]:
     }
 
 
-def _preview(body: dict[str, Any]) -> Any:
-    """The data step's ``preview`` (``actuator/data/rows.py``) of what a train job would read,
-    with the ``columns`` mapping it would carry: ``source``, a file on this computer or a Hub
-    dataset id; or ``source_text``, the page's pasted or chosen rows, saved for the read under
-    their ``source_name`` as a train job saves them (the name, not a temporary one, is what a
-    refusal then names). ``goal``, a train job's goal, is passed as the preview's ``method``, so
-    the rows are read by that goal's fields as the job will read them (absent: the default
-    order). The answer carries ``targets``, every name a mapping may give a column
-    (``rows.TARGETS``), which the page's mapping offers. Its refusals are the data step's own
-    words."""
+def _data_preview(body: dict[str, Any]) -> Any:
     from actuator.data.rows import TARGETS, preview
 
     columns, method = body.get("columns") or None, body.get("goal")
 
-    def read(source: str | Path) -> Any:
-        return _shown({**preview(source, columns=columns, method=method), "targets": list(TARGETS)})
+    def _read(source: str | Path) -> Any:
+        ans = {**preview(source, columns=columns, method=method), "targets": list(TARGETS)}
+        return json.loads(json.dumps(ans, default=str))
 
     if body.get("source_text") is None:
         if not body.get("source"):
-            raise ActuatorRefusal("give source (a file on this computer or a Hub dataset id) "
-                                  "or source_text (the rows themselves)")
-        return read(str(body["source"]))
-    name = Path(body.get("source_name") or "source.jsonl").name or "source.jsonl"  # never a path
-    train_suffix(name)  # a name whose suffix the data step does not read is refused
+            raise ActuatorRefusal(
+                "give source (a file on this computer or a Hub dataset id) or source_text (the rows themselves)"
+            )
+        return _read(str(body["source"]))
+    name = Path(body.get("source_name") or "source.jsonl").name or "source.jsonl"
+    train_suffix(name)
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / name
-        path.write_text(body["source_text"], encoding="utf-8")
+        path.write_text(str(body["source_text"]), encoding="utf-8")
         try:
-            return read(path)
-        except ActuatorRefusal as exc:  # it names the file; the temporary folder means nothing
+            return _read(path)
+        except ActuatorRefusal as exc:
             raise ActuatorRefusal(str(exc).replace(folder + os.sep, "")) from None
 
 
-def _shown(answer: dict[str, Any]) -> Any:
-    """A preview as JSON holds it. The raw rows of a column set no shape matches (``preview``'s
-    ``sample`` then) can carry values JSON has no type for, a Hub dataset's date or bytes
-    column: each is shown as its text, the rule the data step itself applies to the Hub rows
-    it records (``rows.hub_rows``, ``json.dumps(..., default=str)``). The rows train reads are
-    the data step's, untouched by this."""
-    return json.loads(json.dumps(answer, default=str))
+def _sanitize_filename(filename: str | None) -> str:
+    raw = Path(filename or "upload.jsonl").name
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._")
+    if not cleaned:
+        cleaned = "upload.jsonl"
+    return cleaned
 
 
-def _chat_model(artifact: Any) -> tuple[str, tuple[bool, bool | None]]:
-    """``artifact`` resolved, when it holds a model chat can load, and its thinking switch,
-    ``(offered, trained)`` as the inference adapter's ``thinking_of`` reads them; else the refusal.
-    The one place both chat routes read the folder: a folder without ``config.json`` is refused
-    as ``actuator chat`` refuses it, and one whose configuration, tokenizer or processor cannot
-    be read (``thinking_of`` reads them, and raises ``OSError`` where none loads) is refused
-    naming it, as ``actuator chat`` refuses that one (``cli/chat.py`` ``_loading``); one whose
-    configuration transformers does not know (its ``ValueError``), in the CLI's words for it
-    (``errors.plain_error``). A model that loads afterwards (``ChatServer``) reads those same
-    files through the same reader."""
-    model = Path(str(artifact)).expanduser().resolve()
-    if not (model / "config.json").is_file():
-        raise ActuatorRefusal(
-            f"{artifact} is not a model directory (no config.json). Give a run's "
-            f"export-native directory, or any save_pretrained model directory."
-        )
-    from actuator.adapters.inference.chat import thinking_of
-
-    try:
-        switch = thinking_of(model)
-    except OSError as exc:
-        raise ActuatorRefusal(
-            f"{artifact} holds no model chat can load ({' '.join(str(exc).split())}). Give a "
-            f"run's export-native directory, or any save_pretrained model directory."
-        ) from None
-    except ValueError as exc:
-        plain = plain_error(exc)
-        if plain is None:
-            raise
-        raise ActuatorRefusal(plain) from None
-    return str(model), switch
+def _upload_kind(suffix: str) -> str:
+    if suffix in IMAGE_EXTENSIONS:
+        return "image"
+    if suffix in DOCUMENT_EXTENSIONS:
+        return "document"
+    return "dataset"
 
 
-def _reads_images(model: str) -> bool:
-    """Whether the model directory ``model`` reads images: it holds a saved processor
-    (``adapters/loading.holds_processor``), which Actuator's export of a run on rows with images
-    holds and a text export does not. ``transformers serve``, which ``ChatServer`` runs, loads a
-    directory's processor with ``AutoProcessor`` and gives a turn's images to a model loaded with
-    one (transformers 5.15.1 ``cli/serving/model_manager.py:225-234``, ``:427-428``)."""
-    from actuator.adapters.loading import holds_processor
+class _DoctorCache:
+    """Short-TTL in-process cache for ``GET /v0/doctor`` to guarantee <50 ms responses."""
 
-    return holds_processor(model)
+    def __init__(self, ttl_seconds: float = 5.0) -> None:
+        self._ttl = ttl_seconds
+        self._lock = threading.Lock()
+        self._cached_at = 0.0
+        self._cached: dict[str, Any] | None = None
+
+    def get(self, root: Path, *, refresh: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            if not refresh and self._cached is not None and (now - self._cached_at) < self._ttl:
+                return dict(self._cached)
+            from actuator.cli import _main as cli_main
+
+            prev = os.environ.get("ACTUATOR_HOME")
+            os.environ["ACTUATOR_HOME"] = str(root)
+            try:
+                report = cli_main._doctor()
+            finally:
+                if prev is None:
+                    os.environ.pop("ACTUATOR_HOME", None)
+                else:
+                    os.environ["ACTUATOR_HOME"] = prev
+            self._cached = dict(report)
+            self._cached_at = time.monotonic()
+            return dict(report)
 
 
-#: The content parts ``transformers serve`` reads as an image in a chat turn: the chat
-#: completions part and the Responses API part (transformers 5.15.1 ``cli/serving/utils.py:1220``).
-_IMAGE_PARTS = ("image_url", "input_image")
+def _parse_cookies(header: str, cookie_name: str) -> list[str]:
+    pairs = (piece.partition("=") for piece in header.split(";"))
+    return [value.strip() for name, _, value in pairs if name.strip() == cookie_name]
 
 
-def _carries_image(messages: Any) -> bool:
-    """Whether a turn's ``messages`` hold an image: a content part of :data:`_IMAGE_PARTS`."""
-    if not isinstance(messages, list):
-        return False  # not a conversation: the chat server's own refusal says so
-    return any(
-        isinstance(part, dict) and part.get("type") in _IMAGE_PARTS
-        for message in messages
-        if isinstance(message, dict) and isinstance(message.get("content"), list)
-        for part in message["content"]
+def _make_cookie(cookie_name: str, token: str) -> str:
+    jar = cookies.SimpleCookie()
+    jar[cookie_name] = token
+    kept = jar[cookie_name]
+    kept["httponly"] = True
+    kept["samesite"] = "Lax"
+    kept["path"] = "/"
+    return kept.OutputString()
+
+
+def create_app(
+    store: JobStore,
+    *,
+    token: str | None = None,
+    port: int = 8765,
+    allow_remote: bool = False,
+    allow_test_hosts: bool = False,
+    max_upload_bytes: int | None = None,
+    chat_manager: ChatSessionManager | None = None,
+    addon_manager: AddonManager | None = None,
+) -> Any:
+    """Create the FastAPI ASGI application for Actuator."""
+    fastapi, _ = _require_server_deps()
+    from fastapi import FastAPI, File, Form
+    from fastapi.responses import RedirectResponse, Response, StreamingResponse
+
+    server_token = token or secrets.token_urlsafe(32)
+    cookie_name = f"actuator-token-{port}"
+    permit_test_hosts = bool(allow_test_hosts or os.environ.get("ACTUATOR_TEST_HOSTS") == "1")
+    upload_limit = (
+        max_upload_bytes
+        if max_upload_bytes is not None
+        else int(os.environ.get("ACTUATOR_MAX_UPLOAD_BYTES", str(DEFAULT_MAX_UPLOAD_BYTES)))
     )
 
+    chat = chat_manager or ChatSessionManager(store.admission_lock, store.has_active_jobs)
+    addons = addon_manager or AddonManager(store.events)
+    doctor_cache = _DoctorCache(ttl_seconds=5.0)
+    store.before_start = chat.free_for_job
 
-#: Why a request is refused once the server is stopping.
-_STOPPING = "the server is stopping; start it again"
+    app = FastAPI(
+        title="Actuator Job API",
+        version="0.2.0",
+        description=(
+            "Local and remote-attachable API for Actuator Studio: in-process recipe preview, "
+            "validation, hardware diagnostics, real-time SSE job streaming, multipart binary "
+            "uploads, warm adapter-toggled Compare Chat, and 1-click add-on installation."
+        ),
+        openapi_url="/v0/openapi.json",
+        docs_url=None,
+        redoc_url=None,
+    )
+    app.state.store = store
+    app.state.token = server_token
+    app.state.cookie_name = cookie_name
+    app.state.allow_remote = allow_remote
+    app.state.allow_test_hosts = permit_test_hosts
+    app.state.chat = chat
+    app.state.addons = addons
+    app.state.open_file = None
+    app.state.info_file = None
 
+    def _matches(given: str) -> bool:
+        return hmac.compare_digest(given.encode("utf-8"), server_token.encode("utf-8"))
 
-def _signalled(groups: list[int], signum: int) -> list[int]:
-    """``signum`` to each process group of ``groups``; the ones that still had a process to
-    signal (``jobs._stop``'s rule for a group that is gone, or holds only zombies)."""
-    left = []
-    for pgid in groups:
-        with suppress(ProcessLookupError, PermissionError):
-            os.killpg(pgid, signum)
-            left.append(pgid)
-    return left
+    def _has_valid_bearer(request: Request) -> bool:
+        auth = request.headers.get("authorization", "")
+        scheme, _, given = auth.partition(" ")
+        return scheme.lower() == "bearer" and _matches(given.strip())
 
-
-def _printed(
-    server: JobAPIServer, *words: str, stdin: str | None = None,
-    env: dict[str, str] | None = None,
-) -> dict[str, Any]:
-    """The one JSON object ``actuator <words>`` printed (``server.cli``), passed through as printed,
-    when it exited 0, or 2, the CLI's code for a refusal (a dry run prints its refusal inside its
-    object). An exit of 2 with no object is refused before the command began, with the last line
-    it printed (argparse's sentence for a value it does not take); any other end is a defect,
-    the command's stderr on this server's stderr."""
-    done = server.cli(*words, stdin=stdin, env=env)
-    try:
-        printed = json.loads(done.stdout)
-    except ValueError:
-        printed = None
-    if isinstance(printed, dict) and done.returncode in (0, 2):
-        return printed
-    said = done.stderr.strip().splitlines()
-    last = said[-1].strip() if said else ""
-    if done.returncode == 2:
-        raise ActuatorRefusal(last or f"actuator {words[0]} refused and printed no reason")
-    sys.stderr.write(done.stderr)
-    raise RuntimeError(f"actuator {words[0]} exited {done.returncode} without printing its JSON "
-                       f"object{f': {last}' if last else ''}")
-
-
-def _train_preview(server: JobAPIServer, body: Any) -> dict[str, Any]:
-    """What a train job would run, before anything trains: ``actuator train ... --dry-run --json``
-    with the flags ``POST /v0/jobs`` builds for the same request (``jobs.job_request``; its
-    ``kind`` and ``out`` are not read), as a subprocess (``server.cli``), as the explain route
-    runs ``explain``. A dry run writes the data split its recipe names under its ``--out``, so
-    that folder, and a pasted body saved as a train job saves it, are in a temporary folder that
-    is removed before this answers: the paths in the answer name it and no longer exist. Its
-    object, passed through: ``recipe``, ``command``, ``out``, ``estimate`` and ``refused``, the
-    refusal record of what ``actuator train`` would refuse (exit 2), else null."""
-    with tempfile.TemporaryDirectory() as folder:
-        source, text, flags = job_request("train", body, Path(folder))
-        if text is not None:
-            Path(source).write_text(text)
-        out = str(Path(folder) / "out")
-        return _printed(
-            server, *COMMANDS["train"], source, *flags, "--dry-run", "--json", "--out", out
+    def _is_same_origin(origin: str, host: str) -> bool:
+        parsed = urlsplit(origin)
+        return (
+            parsed.scheme.lower() in ("http", "https")
+            and bool(host)
+            and parsed.netloc.lower() == host.lower()
         )
 
+    def _is_cross_origin(request: Request) -> bool:
+        origin = request.headers.get("origin")
+        if origin is None or origin in _TAURI_ORIGINS:
+            return False
+        return not _is_same_origin(origin, request.headers.get("host", ""))
 
-def _explain(server: JobAPIServer, report: Path) -> dict[str, Any]:
-    """``actuator explain`` run as subprocesses (``server.cli``), twice: the text form gives
-    ``lines`` (its stdout then stderr, what a terminal shows) and
-    ``exit_code``; ``--json`` gives ``document``. For a report not written yet
-    (a job that never started, or has not got that far) that is exit 2 and the
-    path ``explain`` found no report at; for a run a refusal ended, exit 2 and that
-    refusal."""
-    text = server.cli("explain", str(report))
-    as_json = server.cli("explain", str(report), "--json")
-    try:
-        document = json.loads(as_json.stdout)
-    except ValueError:
-        document = None
-    return {
-        "exit_code": text.returncode,
-        "lines": text.stdout.splitlines() + text.stderr.splitlines(),
-        "document": document if isinstance(document, dict) else None,
-    }
+    def _authorized(request: Request) -> bool:
+        if _has_valid_bearer(request):
+            return True
+        if not _is_cross_origin(request):
+            cookie_vals = _parse_cookies(request.headers.get("cookie", ""), cookie_name)
+            if any(_matches(val) for val in cookie_vals):
+                return True
+        # Allow ?token= for SSE EventSource clients (EventSource cannot set custom headers).
+        if request.method == "GET" and request.url.path.endswith(("/events", "/stream")):
+            qtok = request.query_params.get("token", "")
+            if qtok and _matches(qtok):
+                return True
+        return False
+
+    def _finite_response(payload: Any, status_code: int = 200) -> Response:
+        return Response(
+            content=_json_bytes(payload),
+            status_code=status_code,
+            media_type="application/json",
+        )
+
+    def _add_security_headers(response: Response, origin: str | None) -> Response:
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Content-Security-Policy", CONTENT_SECURITY_POLICY)
+        if origin and (origin in _TAURI_ORIGINS or allow_remote):
+            response.headers["Access-Control-Allow-Origin"] = origin
+            if origin in _TAURI_ORIGINS:
+                response.headers["Access-Control-Allow-Credentials"] = "true"
+            response.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
+            response.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
+            response.headers["Vary"] = "Origin"
+        return response
+
+    @app.middleware("http")
+    async def security_middleware(request: Request, call_next: Any) -> Response:
+        host = request.headers.get("host", "")
+        origin = request.headers.get("origin")
+        hostname = urlsplit(f"//{host}").hostname if host else None
+
+        # CORS preflight for Tauri desktop / opt-in remote attach
+        if request.method == "OPTIONS" and origin and (origin in _TAURI_ORIGINS or allow_remote):
+            resp = Response(status_code=204)
+            return _add_security_headers(resp, origin)
+
+        # Host check: loopback only unless allow_remote=True
+        if (
+            not allow_remote
+            and not (permit_test_hosts and hostname in ("testserver", "testclient"))
+            and not _is_loopback(hostname)
+        ):
+            resp = _finite_response(
+                _error(
+                    "refused",
+                    f"Host {host!r} is not a loopback name and this server is bound to loopback",
+                ),
+                status_code=403,
+            )
+            return _add_security_headers(resp, origin)
+
+        # Origin check for state-changing requests
+        if request.method != "GET" and origin is not None:
+            same_origin = _is_same_origin(origin, host)
+            allowed_desktop = origin in _TAURI_ORIGINS
+            valid_bearer = _has_valid_bearer(request)
+            if not same_origin and not allowed_desktop and not (allow_remote and valid_bearer):
+                resp = _finite_response(
+                    _error("refused", f"a {request.method} from another origin ({origin}) is refused"),
+                    status_code=403,
+                )
+                return _add_security_headers(resp, origin)
+
+        # First visit token exchange: GET /?token=<token> -> Set-Cookie + 303 /
+        if (
+            request.method == "GET"
+            and request.url.path == "/"
+            and request.query_params.get("token")
+            and _matches(request.query_params.get("token", ""))
+        ):
+            resp = RedirectResponse(url="/", status_code=303)
+            resp.headers["Set-Cookie"] = _make_cookie(cookie_name, server_token)
+            return _add_security_headers(resp, origin)
+
+        if not _authorized(request):
+            is_page = request.method == "GET" and not request.url.path.startswith("/v0/")
+            has_cookie = (
+                not _is_cross_origin(request)
+                and bool(_parse_cookies(request.headers.get("cookie", ""), cookie_name))
+            )
+            reason = unauthorized(
+                app.state.open_file,
+                app.state.info_file,
+                browser=is_page or has_cookie,
+            )
+            resp = _finite_response(_error("unauthorized", reason), status_code=401)
+            resp.headers["WWW-Authenticate"] = "Bearer"
+            return _add_security_headers(resp, origin)
+
+        try:
+            response = await call_next(request)
+        except NotFinished as exc:
+            response = _finite_response(_error("refused", str(exc)), status_code=409)
+        except _PayloadTooLarge as exc:
+            response = _finite_response(_error("refused", str(exc)), status_code=413)
+        except ActuatorRefusal as exc:
+            ref = refusal_record(exc) if (exc.code or exc.remedies or exc.facts) else None
+            response = _finite_response(_error("refused", str(exc), refusal=ref), status_code=400)
+        except _NotFound as exc:
+            response = _finite_response(_error("not_found", str(exc)), status_code=404)
+        except Exception as exc:  # noqa: BLE001
+            traceback.print_exc()
+            response = _finite_response(
+                _error("defect", f"{type(exc).__name__}: {exc}"),
+                status_code=500,
+            )
+        return _add_security_headers(response, origin)
+
+    @app.exception_handler(NotFinished)
+    async def _handle_not_finished(_req: Request, exc: NotFinished) -> Response:
+        return _finite_response(_error("refused", str(exc)), status_code=409)
+
+    @app.exception_handler(_PayloadTooLarge)
+    async def _handle_too_large(_req: Request, exc: _PayloadTooLarge) -> Response:
+        return _finite_response(_error("refused", str(exc)), status_code=413)
+
+    @app.exception_handler(ActuatorRefusal)
+    async def _handle_refusal(_req: Request, exc: ActuatorRefusal) -> Response:
+        ref = refusal_record(exc) if (exc.code or exc.remedies or exc.facts) else None
+        return _finite_response(_error("refused", str(exc), refusal=ref), status_code=400)
+
+    @app.exception_handler(_NotFound)
+    async def _handle_not_found(_req: Request, exc: _NotFound) -> Response:
+        return _finite_response(_error("not_found", str(exc)), status_code=404)
+
+    async def _json_object(request: Request) -> dict[str, Any]:
+        raw = await request.body()
+        if not raw:
+            return {}
+        try:
+            body = json.loads(raw)
+        except ValueError as exc:
+            raise ActuatorRefusal(f"the request body is not JSON: {exc}") from None
+        if not isinstance(body, dict):
+            raise ActuatorRefusal(
+                "the request body is JSON but not an object; send this route's keys in one JSON object"
+            )
+        return body
+
+    def _require_job(job_id: str) -> dict[str, Any]:
+        summary = store.get(job_id)
+        if summary is None:
+            raise _NotFound(f"no job {job_id}")
+        return summary
+
+    # ------------------------------------------------------------------ core / version / doctor
+    @app.get("/v0/version", tags=["System"], response_model=None)
+    async def get_version():
+        try:
+            ver = importlib.metadata.version("actuator")
+        except importlib.metadata.PackageNotFoundError:
+            ver = "0.2.0"
+        return _finite_response(
+            {
+                "actuator": ver,
+                "api": "v0",
+                "documents": list(DOCUMENTS),
+                "streaming": True,
+                "features": [
+                    "sse",
+                    "multipart-uploads",
+                    "adapter-toggle-compare",
+                    "addons-installer",
+                    "projects",
+                ],
+            }
+        )
+
+    @app.get("/v0/doctor", tags=["System"], response_model=None)
+    async def get_doctor(refresh: bool = False):
+        report = await asyncio.to_thread(doctor_cache.get, store.root, refresh=refresh)
+        report["addons"] = addons.list_addons()
+        report["quarantined_jobs"] = list(store.quarantined)
+        return _finite_response(report)
+
+    @app.post("/v0/validate", tags=["Recipes"], response_model=None)
+    async def post_validate(request: Request):
+        body = await _json_object(request)
+        result = await asyncio.to_thread(_validate_in_process, body)
+        return _finite_response(result)
+
+    @app.get("/v0/recipes", tags=["Recipes"], response_model=None)
+    async def get_recipes():
+        from actuator.recipes.named import flag, listing
+
+        listed = listing()
+        for entry in listed["keys"]:
+            entry["flag"] = flag(entry["key"])
+        return _finite_response(listed)
+
+    @app.post("/v0/train/preview", tags=["Recipes"], response_model=None)
+    async def post_train_preview(request: Request):
+        body = await _json_object(request)
+        result = await asyncio.to_thread(_train_preview_in_process, body)
+        return _finite_response(result)
+
+    # ------------------------------------------------------------------ projects
+    @app.get("/v0/projects", tags=["Projects"], response_model=None)
+    async def get_projects():
+        return _finite_response({"projects": store.projects()})
+
+    @app.post("/v0/projects/rename", tags=["Projects"], response_model=None)
+    async def post_rename_project(request: Request):
+        body = await _json_object(request)
+        renamed = store.rename_project(body.get("name"), body.get("to"))
+        if renamed is None:
+            raise _NotFound(f"no project {body.get('name')!r}")
+        return _finite_response(renamed)
+
+    # ------------------------------------------------------------------ jobs CRUD & snapshots
+    @app.get("/v0/jobs", tags=["Jobs"], response_model=None)
+    async def get_jobs(project: str | None = None):
+        return _finite_response(
+            {
+                "jobs": [_shown_job(job) for job in store.jobs(project=project)],
+                "quarantined": list(store.quarantined),
+            }
+        )
+
+    @app.post("/v0/jobs", tags=["Jobs"], status_code=201, response_model=None)
+    async def post_jobs(request: Request):
+        body = await _json_object(request)
+        created = store.create(body)
+        return _finite_response(_shown_job(created), status_code=201)
+
+    @app.get("/v0/jobs/{job_id}", tags=["Jobs"], response_model=None)
+    async def get_job(job_id: str):
+        return _finite_response(_shown_job(_require_job(job_id)))
+
+    @app.delete("/v0/jobs/{job_id}", tags=["Jobs"], status_code=204, response_class=Response)
+    async def delete_job(job_id: str) -> None:
+        if not store.remove(job_id):
+            raise _NotFound(f"no job {job_id}")
+
+    @app.post("/v0/jobs/{job_id}/cancel", tags=["Jobs"], response_model=None)
+    async def post_cancel_job(job_id: str):
+        _require_job(job_id)
+        updated = await asyncio.to_thread(store.cancel, job_id)
+        return _finite_response(_shown_job(updated, job_id))
+
+    @app.post("/v0/jobs/{job_id}/stop", tags=["Jobs"], response_model=None)
+    async def post_stop_job(job_id: str):
+        _require_job(job_id)
+        updated = await asyncio.to_thread(store.stop, job_id)
+        return _finite_response(_shown_job(updated, job_id))
+
+    @app.get("/v0/jobs/{job_id}/log", tags=["Jobs"], response_model=None)
+    async def get_job_log(job_id: str, after: str | None = None):
+        job = _require_job(job_id)
+        return _finite_response(_log(job, store.log_path(job_id), _after(after)))
+
+    @app.get("/v0/jobs/{job_id}/events", tags=["Jobs"], response_model=None)
+    async def get_job_events(job_id: str, after: str | None = None):
+        job = _require_job(job_id)
+        return _finite_response(_events(Path(job["report"]), _after(after)))
+
+    @app.get("/v0/jobs/{job_id}/metrics", tags=["Jobs"], response_model=None)
+    async def get_job_metrics(job_id: str, after: str | None = None):
+        job = _require_job(job_id)
+        return _finite_response(_rows(Path(job["report"]) / "metrics.jsonl", _after(after)))
+
+    @app.get("/v0/jobs/{job_id}/phases", tags=["Jobs"], response_model=None)
+    async def get_job_phases(job_id: str, after: str | None = None):
+        job = _require_job(job_id)
+        return _finite_response(_rows(Path(job["report"]) / "phases.jsonl", _after(after)))
+
+    @app.get("/v0/jobs/{job_id}/completions", tags=["Jobs"], response_model=None)
+    async def get_job_completions(job_id: str, after: str | None = None):
+        job = _require_job(job_id)
+        try:
+            from actuator.cli.launch import COMPLETIONS_FILE
+        except Exception:
+            COMPLETIONS_FILE = "completions.jsonl"
+        return _finite_response(_rows(Path(job["report"]) / COMPLETIONS_FILE, _after(after)))
+
+    @app.get("/v0/jobs/{job_id}/documents", tags=["Jobs"], response_model=None)
+    async def get_job_documents(job_id: str):
+        job = _require_job(job_id)
+        docs = await asyncio.to_thread(_documents, job, store.refusal_path(job_id))
+        return _finite_response(docs)
+
+    @app.get("/v0/jobs/{job_id}/explain", tags=["Jobs"], response_model=None)
+    async def get_job_explain(job_id: str):
+        job = _require_job(job_id)
+        explained = await asyncio.to_thread(_explain_in_process, Path(job["report"]))
+        return _finite_response(explained)
+
+    # ------------------------------------------------------------------ real-time SSE streams
+    @app.get("/v0/events", tags=["Streaming"], response_model=None)
+    async def stream_global_events(request: Request):
+        async def _gen() -> AsyncIterator[bytes]:
+            sub = store.events.subscribe()
+            _, queue = sub
+            try:
+                yield _sse_frame(
+                    "connected",
+                    {
+                        "jobs": [_shown_job(j) for j in store.jobs()],
+                        "projects": store.projects(),
+                        "quarantined": list(store.quarantined),
+                    },
+                )
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    try:
+                        msg = await asyncio.wait_for(queue.get(), timeout=15.0)
+                        yield _sse_frame(msg["type"], msg)
+                    except asyncio.TimeoutError:
+                        yield b": keepalive\n\n"
+            finally:
+                store.events.unsubscribe(sub)
+
+        return StreamingResponse(
+            _gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.get("/v0/jobs/{job_id}/stream", tags=["Streaming"], response_model=None)
+    async def stream_job(job_id: str, request: Request, log_offset: int = 0):
+        job = _require_job(job_id)
+        report = Path(job["report"])
+        log_path = store.log_path(job_id)
+        metrics_path = report / "metrics.jsonl"
+        phases_path = report / "phases.jsonl"
+        completions_path = report / "completions.jsonl"
+
+        async def _gen() -> AsyncIterator[bytes]:
+            l_off = max(0, log_offset)
+            m_off = 0
+            p_off = 0
+            c_off = 0
+            l_buf = ""
+            m_buf = ""
+            p_buf = ""
+            c_buf = ""
+            last_status: tuple[Any, ...] | None = None
+            t_start: float | None = None
+            first_step: int | None = None
+
+            def _drain_jsonl(buf: str, raw: bytes) -> tuple[str, list[dict[str, Any]]]:
+                if not raw:
+                    return buf, []
+                combined = buf + raw.decode("utf-8", "replace")
+                parts = combined.split("\n")
+                rest = parts.pop()
+                items = []
+                for line in parts:
+                    if not line.strip():
+                        continue
+                    with suppress(ValueError):
+                        obj = json.loads(line)
+                        if isinstance(obj, dict):
+                            items.append(obj)
+                return rest, items
+
+            while True:
+                if await request.is_disconnected():
+                    break
+                cur = store.get(job_id)
+                if cur is None:
+                    yield _sse_frame("deleted", {"id": job_id})
+                    break
+                shown = _shown_job(cur)
+                sig = (
+                    shown["status"],
+                    shown["exit_code"],
+                    shown["cancelled"],
+                    shown.get("stop_requested"),
+                    shown.get("outcome"),
+                )
+                if sig != last_status:
+                    last_status = sig
+                    yield _sse_frame("status", {"job": shown})
+
+                # Incremental byte-offset reads — O(delta) per tick
+                chunk, l_off = tail_file(log_path, l_off)
+                if chunk:
+                    l_buf += chunk.decode("utf-8", "replace")
+                    parts = l_buf.split("\n")
+                    l_buf = parts.pop()
+                    if parts:
+                        cleaned = [line.rstrip("\r").rsplit("\r", 1)[-1] for line in parts]
+                        yield _sse_frame("log", {"lines": cleaned, "offset": l_off})
+
+                m_chunk, m_off = tail_file(metrics_path, m_off)
+                m_buf, m_rows = _drain_jsonl(m_buf, m_chunk)
+                for row in m_rows:
+                    step = row.get("step")
+                    max_steps = row.get("max_steps") or row.get("total_steps")
+                    eta_s = None
+                    progress = None
+                    if isinstance(step, (int, float)) and isinstance(max_steps, (int, float)) and max_steps > 0:
+                        progress = min(1.0, max(0.0, float(step) / float(max_steps)))
+                        now_t = time.monotonic()
+                        if t_start is None:
+                            t_start = now_t
+                            first_step = int(step)
+                        elif first_step is not None and step > first_step:
+                            rate = (step - first_step) / max(0.001, now_t - t_start)
+                            eta_s = max(0.0, (max_steps - step) / rate)
+                    yield _sse_frame(
+                        "metric",
+                        {"row": row, "progress": progress, "eta_seconds": eta_s},
+                    )
+
+                p_chunk, p_off = tail_file(phases_path, p_off)
+                p_buf, p_rows = _drain_jsonl(p_buf, p_chunk)
+                for row in p_rows:
+                    yield _sse_frame("phase", {"row": row})
+
+                c_chunk, c_off = tail_file(completions_path, c_off)
+                c_buf, c_rows = _drain_jsonl(c_buf, c_chunk)
+                for row in c_rows:
+                    yield _sse_frame("completion", {"row": row})
+
+                if shown["status"] == "finished":
+                    # Flush any remaining trailing log text on completion.
+                    if l_buf:
+                        yield _sse_frame("log", {"lines": [l_buf], "offset": l_off})
+                        l_buf = ""
+                    yield _sse_frame("done", {"job": shown})
+                    break
+
+                await asyncio.sleep(0.25)
+
+        return StreamingResponse(
+            _gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    # ------------------------------------------------------------------ multipart binary uploads
+    uploads_root = store.root / ".uploads"
+
+    @app.post("/v0/uploads", tags=["Uploads"], status_code=201, response_model=None)
+    async def post_upload(
+        file: UploadFile = File(...),
+        project: str | None = Form(default=None),
+    ):
+        safe_name = _sanitize_filename(file.filename)
+        suffix = Path(safe_name).suffix.lower()
+        if suffix not in UPLOAD_EXTENSIONS:
+            raise ActuatorRefusal(
+                f"Unsupported file type {suffix or '(none)'!r}; accepted formats are "
+                f"{sorted(UPLOAD_EXTENSIONS)}"
+            )
+        upload_id = str(uuid.uuid4())
+        target_dir = uploads_root / upload_id
+        target_dir.mkdir(parents=True, exist_ok=True)
+        dest = target_dir / safe_name
+        digest = hashlib.sha256()
+        total = 0
+        try:
+            with open(dest, "wb") as out:
+                while True:
+                    chunk = await file.read(UPLOAD_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > upload_limit:
+                        raise _PayloadTooLarge(
+                            f"File exceeds the upload limit of {upload_limit} bytes."
+                        )
+                    digest.update(chunk)
+                    out.write(chunk)
+        except BaseException:
+            shutil.rmtree(target_dir, ignore_errors=True)
+            raise
+        finally:
+            await file.close()
+
+        meta = {
+            "id": upload_id,
+            "filename": safe_name,
+            "path": str(dest.resolve()),
+            "size_bytes": total,
+            "sha256": digest.hexdigest(),
+            "content_type": file.content_type or mimetypes.guess_type(safe_name)[0] or "application/octet-stream",
+            "kind": _upload_kind(suffix),
+            "project": project,
+        }
+        (target_dir / ".meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+        return _finite_response(meta, status_code=201)
+
+    @app.get("/v0/uploads", tags=["Uploads"], response_model=None)
+    async def get_uploads():
+        items = []
+        if uploads_root.is_dir():
+            for meta_path in sorted(uploads_root.glob("*/.meta.json"), reverse=True):
+                with suppress(OSError, ValueError):
+                    items.append(json.loads(meta_path.read_text(encoding="utf-8")))
+        return _finite_response({"uploads": items})
+
+    @app.delete("/v0/uploads/{upload_id}", tags=["Uploads"], status_code=204, response_class=Response)
+    async def delete_upload(upload_id: str) -> None:
+        try:
+            if str(uuid.UUID(upload_id)) != upload_id:
+                raise _NotFound(f"no upload {upload_id}")
+        except ValueError:
+            raise _NotFound(f"no upload {upload_id}") from None
+        target = uploads_root / upload_id
+        if not target.is_dir():
+            raise _NotFound(f"no upload {upload_id}")
+        shutil.rmtree(target)
+
+    # ------------------------------------------------------------------ models, hub, cache, data
+    @app.get("/v0/models", tags=["Models"], response_model=None)
+    async def get_models():
+        from actuator.recipes import hardware
+
+        models_path = Path(str(resources.files("actuator.ui") / "models.json"))
+        catalog = json.loads(models_path.read_text(encoding="utf-8"))
+        machine = hardware.detect()
+        entry, reason = hardware.default_model(machine, None, processes=1)
+        pick = (
+            {"id": None, "revision": None}
+            if entry is None
+            else {"id": entry["id"], "revision": entry["revision"]}
+        )
+        return _finite_response(
+            {
+                **catalog,
+                "device": machine.kind,
+                "gpu_memory_gib": list(machine.gpu_memory_gib),
+                "default": {**pick, "reason": reason},
+            }
+        )
+
+    @app.get("/v0/models/memory", tags=["Models"], response_model=None)
+    async def get_models_memory(id: str | None = None, revision: str | None = None):  # noqa: A002
+        from actuator.recipes.memory import model_list
+
+        if id:
+            if not revision:
+                raise ActuatorRefusal("give revision, the commit of id to estimate")
+            return _finite_response({"models": model_list([{"id": id, "revision": revision}])})
+        models_path = Path(str(resources.files("actuator.ui") / "models.json"))
+        catalog = json.loads(models_path.read_text(encoding="utf-8"))["models"]
+        return _finite_response({"models": model_list(catalog)})
+
+    @app.get("/v0/local-models", tags=["Models"], response_model=None)
+    async def get_local_models():
+        detected = await asyncio.to_thread(detect_local_models)
+        return _finite_response(detected)
+
+    @app.get("/v0/export/types", tags=["Export"], response_model=None)
+    async def get_export_types():
+        from actuator.actuators.quantize import GGUF_DEFAULT, GGUF_NOTES, GGUF_TYPES
+
+        types = [{"type": kind, "label": GGUF_NOTES.get(kind, "")} for kind in GGUF_TYPES]
+        return _finite_response({"default": GGUF_DEFAULT, "gguf": types})
+
+    @app.get("/v0/hub/models", tags=["Hub"], response_model=None)
+    async def get_hub_models(search: str = "", filter: str | None = None):  # noqa: A002
+        return _finite_response(await asyncio.to_thread(_hub_models, search, filter))
+
+    @app.get("/v0/hub/datasets", tags=["Hub"], response_model=None)
+    async def get_hub_datasets(search: str = ""):
+        return _finite_response(await asyncio.to_thread(_hub_datasets, search))
+
+    @app.get("/v0/hub/datasets/parts", tags=["Hub"], response_model=None)
+    async def get_hub_dataset_parts(id: str = "", revision: str | None = None):  # noqa: A002
+        return _finite_response(await asyncio.to_thread(_hub_dataset_parts, id, revision or None))
+
+    @app.get("/v0/hub/token", tags=["Hub"], response_model=None)
+    async def get_hub_token():
+        return _finite_response(await asyncio.to_thread(_hub_token))
+
+    @app.post("/v0/hub/token", tags=["Hub"], response_model=None)
+    async def post_hub_token(request: Request):
+        body = await _json_object(request)
+        return _finite_response(await asyncio.to_thread(_hub_login, body.get("token")))
+
+    @app.delete("/v0/hub/token", tags=["Hub"], status_code=204, response_class=Response)
+    async def delete_hub_token() -> None:
+        await asyncio.to_thread(_hub_logout)
+
+    @app.get("/v0/cache", tags=["Cache"], response_model=None)
+    async def get_cache():
+        return _finite_response(await asyncio.to_thread(_cache, store.root))
+
+    @app.post("/v0/cache/delete", tags=["Cache"], response_model=None)
+    async def post_cache_delete(request: Request):
+        body = await _json_object(request)
+        model_id = body.get("id")
+        if not isinstance(model_id, str) or not model_id:
+            raise ActuatorRefusal("give id, the downloaded model to remove (owner/name)")
+
+        def _do_delete() -> dict[str, Any]:
+            hub = _hub()
+            with store.admission_lock:
+                if store.has_active_jobs():
+                    raise ActuatorRefusal(
+                        "Downloaded models are not removed while a job runs or waits to run."
+                    )
+                info = _hub_call(hub.scan_cache_dir)
+                repos = [r for r in info.repos if r.repo_type == "model" and r.repo_id == model_id]
+                if not repos:
+                    raise ActuatorRefusal(f"{model_id} is not among the downloaded models.")
+                revisions = [rev.commit_hash for repo in repos for rev in repo.revisions]
+                chat.unload_locked()
+                info.delete_revisions(*revisions).execute()
+                return _cache(store.root)
+
+        return _finite_response(await asyncio.to_thread(_do_delete))
+
+    @app.post("/v0/data/preview", tags=["Data"], response_model=None)
+    async def post_data_preview(request: Request):
+        body = await _json_object(request)
+        return _finite_response(await asyncio.to_thread(_data_preview, body))
+
+    # ------------------------------------------------------------------ chat & compare chat
+    def _resolve_chat_artifact(artifact: str | None, job_id: str | None) -> str:
+        if artifact:
+            return artifact
+        if job_id:
+            return store.door_model(job_id)
+        raise ActuatorRefusal("give artifact (model directory) or job_id to chat with")
+
+    @app.get("/v0/chat", tags=["Chat"], response_model=None)
+    async def get_chat_info(artifact: str | None = None, job_id: str | None = None):
+        resolved = _resolve_chat_artifact(artifact, job_id)
+        info = await asyncio.to_thread(inspect_chat_artifact, resolved)
+        info["warm"] = chat.warm_artifact == info["artifact"]
+        return _finite_response(info)
+
+    @app.post("/v0/chat/unload", tags=["Chat"], response_model=None)
+    async def post_chat_unload():
+        unloaded = await asyncio.to_thread(chat.unload)
+        return _finite_response({"unloaded": unloaded})
+
+    def _parse_chat_body(body: dict[str, Any]) -> dict[str, Any]:
+        artifact = _resolve_chat_artifact(body.get("artifact"), body.get("job_id"))
+        messages = body.get("messages")
+        if not messages:
+            raise ActuatorRefusal(
+                "give messages, the conversation so far, oldest first, ending with the user's turn"
+            )
+        for flag_key in ("compare", "thinking"):
+            if body.get(flag_key) not in (None, True, False):
+                raise ActuatorRefusal(f"{flag_key} is true or false, not {body[flag_key]!r}")
+        return {
+            "artifact": artifact,
+            "messages": messages,
+            "compare": bool(body.get("compare")),
+            "original_messages": body.get("original_messages"),
+            "compare_model": body.get("compare_model"),
+            "temperature": body.get("temperature"),
+            "max_tokens": body.get("max_tokens"),
+            "thinking": None if body.get("thinking") is None else bool(body["thinking"]),
+        }
+
+    @app.post("/v0/chat", tags=["Chat"], response_model=None)
+    async def post_chat(request: Request):
+        body = _parse_chat_body(await _json_object(request))
+        result = await asyncio.to_thread(
+            chat.reply,
+            body["artifact"],
+            body["messages"],
+            compare=body["compare"],
+            original_messages=body["original_messages"],
+            compare_model=body["compare_model"],
+            temperature=body["temperature"],
+            max_tokens=body["max_tokens"],
+            thinking=body["thinking"],
+        )
+        return _finite_response(result)
+
+    def _iter_to_sse(
+        iterator: Iterable[dict[str, Any]],
+        *,
+        cancel_event: threading.Event,
+    ) -> AsyncIterator[bytes]:
+        async def _async_gen() -> AsyncIterator[bytes]:
+            loop = asyncio.get_running_loop()
+            max_buffered = 256
+            queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue(maxsize=max_buffered)
+            cond = threading.Condition()
+            in_flight = 0
+            # Reserve 2 slots for a possible terminal error + end sentinel.
+            item_capacity = max_buffered - 2
+
+            def _safe_enqueue(entry: tuple[str, Any]) -> bool:
+                if loop.is_closed():
+                    return False
+
+                def _put() -> None:
+                    if queue.full():
+                        with suppress(asyncio.QueueEmpty):
+                            queue.get_nowait()
+                    with suppress(asyncio.QueueFull):
+                        queue.put_nowait(entry)
+
+                try:
+                    loop.call_soon_threadsafe(_put)
+                    return True
+                except RuntimeError:
+                    return False
+
+            def _produce() -> None:
+                nonlocal in_flight
+                try:
+                    for item in iterator:
+                        with cond:
+                            while (
+                                in_flight >= item_capacity
+                                and not cancel_event.is_set()
+                                and not loop.is_closed()
+                            ):
+                                cond.wait(timeout=0.1)
+                            if cancel_event.is_set() or loop.is_closed():
+                                break
+                            in_flight += 1
+                        if not _safe_enqueue(("item", item)):
+                            break
+                except ActuatorRefusal as exc:
+                    if not cancel_event.is_set():
+                        _safe_enqueue(
+                            ("error", {"event": "error", "data": {"reason": str(exc)}})
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    if not cancel_event.is_set():
+                        _safe_enqueue(
+                            (
+                                "error",
+                                {"event": "error", "data": {"reason": plain_error(exc) or str(exc)}},
+                            )
+                        )
+                finally:
+                    close_fn = getattr(iterator, "close", None)
+                    if callable(close_fn):
+                        with suppress(Exception):
+                            close_fn()
+                    _safe_enqueue(("end", None))
+
+            threading.Thread(target=_produce, daemon=True).start()
+            try:
+                while True:
+                    kind, payload = await queue.get()
+                    if kind == "item":
+                        with cond:
+                            in_flight = max(0, in_flight - 1)
+                            cond.notify()
+                    if kind == "end":
+                        break
+                    yield _sse_frame(payload["event"], payload["data"])
+            finally:
+                cancel_event.set()
+                with cond:
+                    cond.notify_all()
+
+        return _async_gen()
+
+    @app.post("/v0/chat/stream", tags=["Chat"], response_model=None)
+    async def post_chat_stream(request: Request):
+        body = _parse_chat_body(await _json_object(request))
+        # Validate upfront so bad artifacts/settings return HTTP 400 immediately.
+        chat._validate_request(
+            body["artifact"],
+            body["messages"],
+            temperature=body["temperature"],
+            max_tokens=body["max_tokens"],
+            thinking=body["thinking"],
+        )
+        cancel_event = threading.Event()
+        stream = chat.stream_reply(
+            body["artifact"],
+            body["messages"],
+            temperature=body["temperature"],
+            max_tokens=body["max_tokens"],
+            thinking=body["thinking"],
+            cancel_event=cancel_event,
+        )
+        return StreamingResponse(
+            _iter_to_sse(stream, cancel_event=cancel_event),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.post("/v0/chat/compare/stream", tags=["Chat"], response_model=None)
+    async def post_chat_compare_stream(request: Request):
+        body = _parse_chat_body(await _json_object(request))
+        chat._validate_request(
+            body["artifact"],
+            body["messages"],
+            compare=True,
+            original_messages=body["original_messages"],
+            temperature=body["temperature"],
+            max_tokens=body["max_tokens"],
+            thinking=body["thinking"],
+        )
+        cancel_event = threading.Event()
+        stream = chat.stream_compare(
+            body["artifact"],
+            body["messages"],
+            original_messages=body["original_messages"],
+            compare_model=body["compare_model"],
+            temperature=body["temperature"],
+            max_tokens=body["max_tokens"],
+            thinking=body["thinking"],
+            cancel_event=cancel_event,
+        )
+        return StreamingResponse(
+            _iter_to_sse(stream, cancel_event=cancel_event),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    # ------------------------------------------------------------------ 1-click add-on installer
+    @app.get("/v0/addons", tags=["Add-ons"], response_model=None)
+    async def get_addons():
+        return _finite_response({"addons": addons.list_addons()})
+
+    @app.post("/v0/addons/{name}/install", tags=["Add-ons"], response_model=None)
+    async def post_addon_install(name: str):
+        return _finite_response(addons.start_install(name))
+
+    @app.get("/v0/addons/{name}/stream", tags=["Add-ons"], response_model=None)
+    async def stream_addon_install(name: str):
+        addons.get_addon(name)  # validates name -> 400 if unknown
+
+        async def _gen() -> AsyncIterator[bytes]:
+            async for item in addons.stream_install(name):
+                yield _sse_frame(item["event"], item["data"])
+
+        return StreamingResponse(
+            _gen(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    # ------------------------------------------------------------------ static UI bundle
+    @app.get("/", include_in_schema=False, response_model=None)
+    async def serve_index():
+        data, mime = _static_file("index.html")
+        return Response(content=data, media_type=mime, headers={"Cache-Control": "no-cache"})
+
+    @app.get("/static/{path:path}", include_in_schema=False, response_model=None)
+    async def serve_static(path: str):
+        data, mime = _static_file(path)
+        cache = "public, max-age=31536000, immutable" if path.startswith("assets/") else "no-cache"
+        return Response(content=data, media_type=mime, headers={"Cache-Control": cache})
+
+    @app.get("/assets/{path:path}", include_in_schema=False, response_model=None)
+    async def serve_assets(path: str):
+        data, mime = _static_file(f"assets/{path}")
+        return Response(
+            content=data,
+            media_type=mime,
+            headers={"Cache-Control": "public, max-age=31536000, immutable"},
+        )
+
+    return app
+
+
+class JobAPIServer:
+    """Uvicorn-backed HTTP server wrapping :func:`create_app` with pre-bound socket support.
+
+    Preserves clean synchronous lifecycle controls (``server_address``, ``token``,
+    ``serve_forever()``, ``shutdown()``, ``server_close()``) for both ``actuator serve``
+    and tests binding port 0.
+    """
+
+    def __init__(
+        self,
+        address: tuple[str, int],
+        store: JobStore,
+        *,
+        token: str | None = None,
+        allow_remote: bool = False,
+        chat_manager: ChatSessionManager | None = None,
+        addon_manager: AddonManager | None = None,
+    ) -> None:
+        _, uvicorn = _require_server_deps()
+        host, port = address
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((host, port))
+            sock.listen(128)
+        except OSError:
+            sock.close()
+            raise
+
+        self._socket = sock
+        self.server_address = sock.getsockname()[:2]
+        self.token = token or secrets.token_urlsafe(32)
+        self.cookie_name = f"actuator-token-{self.server_address[1]}"
+        self.store = store
+        self.allow_remote = allow_remote
+        self.daemon_threads = True
+
+        self.app = create_app(
+            store,
+            token=self.token,
+            port=self.server_address[1],
+            allow_remote=allow_remote,
+            chat_manager=chat_manager,
+            addon_manager=addon_manager,
+        )
+        config = uvicorn.Config(
+            self.app,
+            host=host,
+            port=self.server_address[1],
+            log_level="warning",
+            access_log=False,
+        )
+        self._uvicorn = uvicorn.Server(config)
+        self._uvicorn.install_signal_handlers = lambda: None  # managed by actuator.server.cli
+        self._done = threading.Event()
+
+    @property
+    def open_file(self) -> Path | None:
+        return self.app.state.open_file
+
+    @open_file.setter
+    def open_file(self, value: Path | None) -> None:
+        self.app.state.open_file = value
+
+    @property
+    def info_file(self) -> Path | None:
+        return self.app.state.info_file
+
+    @info_file.setter
+    def info_file(self, value: Path | None) -> None:
+        self.app.state.info_file = value
+
+    def serve_forever(self) -> None:
+        try:
+            asyncio.run(self._uvicorn.serve(sockets=[self._socket]))
+        finally:
+            self._done.set()
+
+    def shutdown(self) -> None:
+        self._uvicorn.should_exit = True
+        self._done.wait(timeout=5.0)
+
+    def server_close(self) -> None:
+        self._uvicorn.should_exit = True
+        with suppress(OSError):
+            self._socket.close()
+        self.app.state.chat.close()

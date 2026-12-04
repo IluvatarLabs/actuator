@@ -37,11 +37,11 @@ jobs:
       - name: torch's CPU-only build for pip (Linux)
         if: runner.os == 'Linux'
         run: echo "PIP_EXTRA_INDEX_URL=https://download.pytorch.org/whl/cpu" >> "$GITHUB_ENV"
-      # The fast tier imports torch (with [dev] alone, test modules fail to collect), and the
-      # web app's test skips without the browser.
+      # The fast tier imports torch and FastAPI (with [dev] alone, test modules fail to collect),
+      # and the web app's test skips without the browser.
       - name: Install the extras the fast tier needs and the web app test's browser
         run: |
-          python -m pip install -e ".[dev,trl]"
+          python -m pip install -e ".[dev,trl,app]"
           python -m playwright install --with-deps chromium
       - name: Fast tier
         run: python -m pytest

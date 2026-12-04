@@ -1,0 +1,57 @@
+# Qwen3-4B KTO QLoRA Alignment (Unpaired Binary Feedback)
+# Ideal when you have thumbs-up / thumbs-down user ratings rather than paired preferences.
+#
+# Run:
+#   actuator run recipes/catalog/preference/kto-qwen3-4b-qlora.yaml
+
+run:
+  id: kto-qwen3-4b-qlora
+  seed: 42
+
+model: Qwen/Qwen3-4B
+quantization: nf4
+
+lora:
+  r: 16
+  alpha: 16
+  dropout: 0.0
+  targets: all-linear
+
+transform:
+  kind: kto
+  dataset: trl-lib/kto-mix-14k
+
+budget:
+  epochs: 1
+
+training:
+  engine: actuator
+  learning_rate: 1e-5
+  beta: 0.1
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.1
+  weight_decay: 0.01
+  max_length: 2048
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 4
+  optim: paged_adamw_8bit
+  gradient_checkpointing: true
+  expandable_segments: true
+  save_steps: 100
+  save_total_limit: 2
+
+eval:
+  mode: fast
+  heldout_fraction: 0.1
+  generation_samples: 8
+  strict_gate: false
+
+control:
+  safety:
+    nan_guard: true
+    zclip: true
+
+export:
+  format: adapter
+
+report: runs/kto-qwen3-4b-qlora/

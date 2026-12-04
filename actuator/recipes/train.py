@@ -49,7 +49,8 @@ from actuator.data.rows import (
     write_split,
 )
 from actuator.errors import ActuatorRefusal
-from actuator.eval.spec import HELDOUT
+from actuator.eval.heldout import recommend_split
+from actuator.eval.spec import HELDOUT, judge_target
 from actuator.recipes import hardware, named
 from actuator.recipes.flows import local_dataset_path, looks_like_local_dataset_path
 from actuator.recipes.schema import (
@@ -57,7 +58,7 @@ from actuator.recipes.schema import (
     DENSE_UNSCALED_MODEL_TYPES,
     ENGINE_KINDS,
     FAST_PATH_PARTS,
-    MLX_REFUSED,
+    MLX_HARD_UNSUPPORTED,
     TOGGLE_KINDS,
     TrainingSettings,
     hub_source,
@@ -93,143 +94,57 @@ EXAMPLE = "example:"
 
 # Written into every recipe: key -> (value, why it was chosen).
 _ALWAYS: dict[str, tuple[Any, str]] = {
-    "run.seed": (0, "the schema's documented default"),
-    "transform.backend": (
-        "trl",
-        (
-            "training runs here, on this machine; trl is the only value this key takes, and "
-            "training.engine chooses the engine"
-        ),
+    "run.seed": (0, "default random seed"),
+    "transform.backend": ("trl", "local trainer backend"),
+    "control": (
+        {"safety": {"interlock": True}},
+        "guards against non-finite gradients with zero overhead",
     ),
-    "guardrails": (
-        ["nan_halt"],
-        "halts the run on a non-finite gradient (a NaN or an infinity) instead of training on",
-    ),
-    "compute": ("local", "this machine"),
+    "compute": ("local", "run on this machine"),
 }
 _DISTILL_TEMPERATURE = 2.0
 _DISTILL_WEIGHT = 0.25
 _ON_POLICY_TEMPERATURE = 1.0
-"""TRL 1.14.2's ``DistillationConfig.temperature`` default (``distillation_config.py:245-246``):
-on-policy distillation samples the student's answers at it."""
 _ON_POLICY_SHAPES = ("prompt-only", "prompt-completion")
-"""The rows on-policy distillation trains on: TRL 1.14.2's ``DistillationTrainer`` reads a
-``prompt`` column (``distillation_trainer.py:339``, ``:868``) and samples the answers itself."""
 _ACTUATOR_WHY = (
-    "Actuator's own engine, which train writes on an NVIDIA GPU for every method: TRL's "
-    "trainer for the method with Actuator's fast path on ("
-    + ", ".join(FAST_PATH_PARTS)
-    + "), each part running where it applies and the receipt saying which ran; "
-    "--engine-args '{\"fused_lora\": false}' switches one off, --engine trl trains on TRL "
-    "alone and --engine unsloth on Unsloth where it is installed"
+    "Actuator fast-path engine on CUDA (" + ", ".join(FAST_PATH_PARTS) + "); "
+    "override with --engine trl or --engine unsloth"
 )
 _PADDING_FREE_WHY = (
-    "the actuator engine's default for SFT: each micro-batch's rows joined into one sequence, "
-    "each row attending only to its own tokens, so no padded position is computed, and every "
-    "row still truncated to training.max_length where one is set; --no-padding-free pads each "
-    "batch to its longest row instead"
+    "joins micro-batch examples without padding tokens while keeping training.max_length"
 )
-_SFT_LIGER_WHY = (
-    "the actuator engine's default for SFT where Liger runs: Liger's rotary kernel, and its "
-    "RMSNorm where the engine's own (engine_args.fused_norm) is not active; "
-    "--no-use-liger-kernel switches them off"
-)
+_SFT_LIGER_WHY = "enables Liger rotary/norm kernels on CUDA where supported"
 _VISION_REFUSED = {
     "training.packing": "packing",
     "training.padding_free": "padding-free batching",
     "training.assistant_only_loss": "assistant-only loss",
 }
-"""The recipe keys TRL 1.14.2's vision path refuses on rows with images
-(``sft_trainer.py:1060-1082``; the fourth it refuses, truncation that keeps the end, has no recipe
-key and ``train`` writes it for no run): ``train`` writes none of them for such rows, whatever its
-engine or a named recipe would otherwise write."""
-_VISION_WHY = (
-    "TRL's vision path refuses {} on rows with images (TRL 1.14.2 sft_trainer.py:1060-1082)"
-)
-_GRPO_MEDIAN_RUNS = "three runs"
-_VLLM_SPEED = (
-    "GRPO without vLLM generates several times slower: on an RTX 3090, a "
-    "Qwen/Qwen2.5-0.5B-Instruct GRPO step (gsm8k, 8 generations of up to 512 tokens) took a median "
-    "12.5154 s in TRL 1.9.2's own GRPOTrainer, generating with transformers' generate, and "
-    f"1.7824 s in Actuator on TRL 1.14.2 with vLLM colocated ({_GRPO_MEDIAN_RUNS} each), two "
-    "measurements on different TRL versions, so the ratio is indicative"
-)
-_GRPO_VLLM_WHY = (
-    f"picked with vLLM generating beside training, so its training and vLLM's copy of it both "
-    f"fit, because {_VLLM_SPEED}; --no-use-vllm picks the largest model "
-    f"that fits without it"
-)
-"""Why ``train``'s default model for GRPO is picked with vLLM on where vLLM runs here."""
-_ASYNC_WHY = (
-    "--gpus 2 on GRPO: one training process on the first GPU while vLLM's server on the second "
-    "generates the next batch (TRL's importance-sampling correction weighs the answers sampled "
-    "by weights one step behind), the fastest of the three ways two GPUs train it, as measured "
-    "on LoRA GRPO of Qwen/Qwen2.5-0.5B-Instruct on GSM8K on two RTX PRO 6000 GPUs: at 8 rows per "
-    "optimizer step, a median step of 0.9183 s, against 1.1445 s with the server alone "
-    "(vllm_mode: server) and 1.1799 s for TRL's default, vLLM colocated in each of two training "
-    "processes (three runs each, the held-out reward apart in no pair); at 16 rows per optimizer "
-    "step, what train writes for it with nothing typed, a median step of 1.078 s against "
-    "colocate's 1.269 s, and about 291 s against 307 s from launch to the end of three passes "
-    "(one 60-step run each: the steady step times 171 plus the run's start-up); Axolotl "
-    "trains the same overlap when asked (async_prefetch), and "
-    "Prime Intellect's trainer is built around it; vLLM's server takes most of the second GPU "
-    "(its own default share, 0.92); actuator run runs this recipe again with no --gpus, and "
-    "--vllm-mode colocate trains on both GPUs as TRL does"
-)
-"""Why ``train`` writes ``training.vllm_mode: async`` under ``--gpus 2`` on GRPO
-(:func:`_fit_two_gpus`)."""
+_VISION_WHY = "TRL's vision path does not support {} on multimodal rows"
+_GRPO_VLLM_WHY = "sized with vLLM generation beside training for faster GRPO rollouts"
+_ASYNC_WHY = "async vLLM server on GPU 2 overlaps rollout generation with training on GPU 1"
 _CHUNKED_LOGPS_WHY = {
-    "dpo": (
-        "TRL 1.14.2's chunked DPO log-probabilities (dpo_trainer.py:812-818, :1283, selected by "
-        "use_liger_kernel), which never build the policy's or the reference's full-vocabulary "
-        "logits; Axolotl exposes the same switch as an opt-in (dpo_use_liger_kernel, default "
-        "off), and TRL 1.15 arranges it the same way; on the unsloth engine Liger's own layer "
-        "kernels stay off, so Unsloth's keep the layers"
-    ),
-    "grpo": (
-        "TRL 1.14.2's chunked GRPO log-probabilities (grpo_trainer.py:1382, :3008, selected by "
-        "use_liger_kernel): it swaps only how the log-probabilities are computed, never "
-        "building the completions' full-vocabulary logits, and the loss, the vLLM "
-        "importance-sampling correction and vLLM colocate are unchanged; Axolotl maps its GRPO "
-        "use_liger_loss to this switch"
-    ),
+    "dpo": "chunked DPO log-probabilities avoid materializing full-vocabulary logits",
+    "grpo": "chunked GRPO log-probabilities avoid materializing full-vocabulary logits",
 }
-"""Why ``train`` writes ``training.use_liger_kernel: true`` for DPO and GRPO on the actuator and
-trl engines, and for DPO on a typed unsloth engine."""
-_TRL_PASSES = {"dpo": 3, "grpo": 3}
-"""The passes the default named recipe (``named.DEFAULT``, one pass for every other method)
-trains DPO and GRPO for: TRL's own default (:data:`_TRL_PASSES_WHY`)."""
-_TRL_PASSES_WHY = (
-    "three passes for {kind}, TRL's own default for its trainers (num_train_epochs 3.0, "
-    "transformers 5.15.1 training_args.py:768, which TRL 1.14.2's DPOConfig and GRPOConfig "
-    "keep, and Unsloth's trainers too)"
-)
+_TRL_PASSES = {"grpo": 3}
+_PREFERENCE_KINDS = frozenset({"dpo", "orpo", "kto"})
+_PREFERENCE_BEST_PASSES = 2
+_TRL_PASSES_WHY = "3 passes for {kind} (standard GRPO budget)"
 _TASK_SET_STEPS = 50
-"""The steps the default named recipe trains a container task set for (``transform.environment``)
-in place of GRPO's passes: TRL's own Harbor recipe's (:data:`_TASK_SET_STEPS_WHY`)."""
-_TASK_SET_STEPS_WHY = (
-    "on a container task set, TRL's own recipe for this route, 50 steps (TRL 1.14.2 "
-    "trl/experimental/harbor/_spec.py:22-31: HarborSpec(\"AdithyaSK/data_agent_rl_environment_"
-    "train\", agent=\"bash\", num_tasks=64) with GRPOConfig(num_generations=8, max_steps=50, "
-    "max_tool_calling_iterations=25) on Qwen/Qwen3.5-4B), where GRPO's three passes over a "
-    "set's training tasks would be thousands of steps of eight container episodes each"
-)
-_MLX_WHY = (
-    "this Mac's own training library (mlx-lm, the route Unsloth takes on Apple Silicon; "
-    "mlx-lm-lora for DPO, ORPO and GRPO); a LoRA adapter, fused back to ordinary weights for "
-    "the gate"
-)
+_TASK_SET_STEPS_WHY = "50 optimizer steps for interactive RL environment episodes"
+_TASK_SET_PLAY: dict[str, tuple[Any, str]] = {
+    "training.max_length": (2048, "room for multi-turn tool calls and answers"),
+    "training.enable_thinking": (False, "direct tool-calling turns without hidden reasoning"),
+    "trainer_args.max_tool_calling_iterations": (25, "bounded agent tool iterations per episode"),
+}
+_TASK_SET_PLAY_WHY = "environment rollout default ({source})"
+_MLX_WHY = "native Apple Silicon MLX training and evaluation"
 FULL_FINETUNING_WHY = (
-    "--full-finetuning: every weight of the model trains, at the method's full-parameter "
-    "defaults, and no lora: or quantization: is written (a recipe says it by declaring no lora:); "
-    "Unsloth's full_finetuning = True and Unsloth Studio's Full Fine-tuning; without the switch a "
-    "LoRA adapter trains"
+    "--full-finetuning trains all model weights with no LoRA adapter or 4-bit base"
 )
-"""Why a ``train --full-finetuning`` run trains its full weights: the recipe's comment, and the
-preview's ``settings`` entry ``full_finetuning`` (``cli/_main._cmd_train``)."""
 _FULL_LORA_ENGINES = ("unsloth", "mlx")
-"""The engines that train a LoRA adapter only (the schema's ``_engine_is_meaningful``)."""
-_OFF_MLX = "it trains with TRL instead of mlx-lm, this Mac's own training library, because "
+_OFF_MLX = "trains with TRL instead of MLX because "
+_MANAGED_ENV_PREFIXES = ("env:", "vf:")
 """The start of the short account's note where ``train`` writes TRL on an Apple Silicon Mac in
 place of the mlx engine (``compile_train``'s ``notices``); the reason and what to do follow."""
 # The refusals a non-technical user can reach through `actuator train`, in plain words.
@@ -336,50 +251,89 @@ def compile_train(
         """A key's value as typed, else as the named recipes compose it."""
         return typed[key] if key in typed else composed.get(key, (default,))[0]
 
-    data = [_example(spec) for spec in args.data]  # the CLI's parser: a non-empty list
-    shown = " and ".join(args.data)
+    dry_run = bool(getattr(args, "dry_run", False))
+    eval_mode = (
+        "strict"
+        if getattr(args, "verify_export", False)
+        else "none"
+        if getattr(args, "no_eval", False)
+        else getattr(args, "eval_mode", None) or "fast"
+    )
+    strict_eval = eval_mode == "strict"
+    strict_gate = bool(getattr(args, "strict_gate", False))
+    export_mode = getattr(args, "export_mode", None) or "adapter"
+    canary = bool(getattr(args, "canary", False))
+    raw_eval = getattr(args, "eval", DEFAULT_EVAL) or DEFAULT_EVAL
+    judge = getattr(args, "judge", None)
+    if judge_target(raw_eval) is not None:
+        judge = judge or raw_eval
+        eval_spec = DEFAULT_EVAL
+    else:
+        eval_spec = raw_eval
+
+    env_flag = getattr(args, "environment", None)
+    raw_data = list(getattr(args, "data", None) or ())
+    managed_env: str | None = None
+    if env_flag:
+        managed_env = str(env_flag)
+    elif len(raw_data) == 1 and str(raw_data[0]).startswith(_MANAGED_ENV_PREFIXES):
+        managed_env = str(raw_data[0])
+        raw_data = []
+
+    data = [_example(spec) for spec in raw_data]
+    shown = " and ".join(raw_data) if raw_data else str(managed_env or "")
     weights = _mix_weights(getattr(args, "mix_weights", None), len(data))
     columns = parse_columns(args.columns) if getattr(args, "columns", None) else None
-    goal = GOAL_KINDS.get(args.goal)  # a chosen goal's fields win where a file holds several
-    locals_ = [local_dataset_path(spec) for spec in data]  # flows' one rule; a missing path refuses
+    goal = GOAL_KINDS.get(args.goal)
+    locals_ = [local_dataset_path(spec) for spec in data]
     sources = [
         validate(local, columns=columns, prefer=goal)
         if local is not None
         else hub_validated(spec, columns=columns, prefer=goal)
         for spec, local in zip(data, locals_, strict=True)
     ]
-    shapes = {rows.shape for rows in sources}
-    if len(shapes) > 1:
-        held = "; ".join(
-            f"{spec} holds {_PLAIN_SHAPE[rows.shape]}" for spec, rows in zip(args.data, sources)
+    if managed_env is not None and not sources:
+        rows = Validated(path=Path(managed_env), sha256="", shape="tasks", rows=[])
+        tasks = True
+        images = False
+        trl_rows: str | None = (
+            "managed RL environments run through TRL's environment loop rather than mlx-lm"
         )
-        raise ActuatorRefusal(
-            f"Your datasets hold different kinds of rows ({held}), and one run trains one method "
-            f"on one kind. Mix datasets of one kind. Nothing was written."
+        unused: tuple[str, ...] = ()
+        kind = "grpo"
+        on_policy = False
+    else:
+        shapes = {src.shape for src in sources}
+        if len(shapes) > 1:
+            held = "; ".join(
+                f"{spec} holds {_PLAIN_SHAPE[src.shape]}" for spec, src in zip(raw_data, sources)
+            )
+            raise ActuatorRefusal(
+                f"Your datasets hold different kinds of rows ({held}), and one run trains one method "
+                f"on one kind. Mix datasets of one kind. Nothing was written."
+            )
+        system_prompt = chosen("transform.system_prompt")
+        if system_prompt:
+            sources = [with_system_prompt(src, system_prompt) for src in sources]
+        rows = sources[0]
+        tasks = rows.shape == "tasks"
+        if tasks and len(sources) > 1:
+            raise ActuatorRefusal(
+                f"A container task set trains alone, and you named {shown}: name it and no other "
+                f"data. Nothing was written."
+            )
+        images = any(source.images for source in sources)
+        trl_rows = (
+            "interactive RL environments run on TRL rather than mlx-lm"
+            if (tasks or managed_env is not None)
+            else "multimodal image rows train through TRL's vision path rather than mlx-lm"
+            if images
+            else None
         )
+        unused = tuple(dict.fromkeys(c for source in sources for c in source.unused_columns))
+        kind = "grpo" if managed_env is not None else (goal or _AUTO.get(rows.shape, "sft"))
+        on_policy = kind == "distill" and bool(chosen("training.distill_on_policy", False))
     system_prompt = chosen("transform.system_prompt")
-    if system_prompt:  # written into the rows the split holds
-        sources = [with_system_prompt(rows, system_prompt) for rows in sources]
-    rows = sources[0]  # the shape, the methods and the columns every source shares
-    tasks = rows.shape == "tasks"  # a container task set (harbor:): its tasks are the rows
-    if tasks and len(sources) > 1:
-        raise ActuatorRefusal(
-            f"A container task set trains alone, and you named {shown}: one recipe plays one task "
-            f"set (transform.environment), so name it and no other data. Nothing was written."
-        )
-    images = any(source.images for source in sources)  # rows that carry images
-    # Why these rows train on TRL's own trainer and never on the mlx engine, or None.
-    trl_rows = (
-        "a container task set is played in an environment (TRL's environment_factory), and "
-        "mlx-lm-lora's GRPO answers each prompt with no tools or environment"
-        if tasks
-        else "rows with images train through TRL's own vision path, and mlx-lm trains text rows"
-        if images
-        else None
-    )
-    unused = tuple(dict.fromkeys(c for source in sources for c in source.unused_columns))
-    kind = goal or _AUTO.get(rows.shape, "sft")
-    on_policy = kind == "distill" and bool(chosen("training.distill_on_policy", False))
     unread = ", ".join(unused)
     mapping = (
         f" It does not train on {unread}: if one holds the answers, name the columns to read "
@@ -391,73 +345,66 @@ def compile_train(
     if on_policy and rows.shape not in _ON_POLICY_SHAPES:
         raise ActuatorRefusal(
             f"Your data ({shown}) holds {_PLAIN_SHAPE[rows.shape]}, and distillation on the "
-            f"student's own answers (--distill-on-policy) samples them from prompts: it trains on "
-            f"rows with a prompt (TRL's DistillationTrainer reads the prompt column), prompts "
-            f"alone or prompts with answers.{mapping} Nothing was written."
+            f"student's own answers (--distill-on-policy) requires prompt rows.{mapping} "
+            f"Nothing was written."
         )
-    if kind not in rows.methods and not (on_policy and rows.shape in _ON_POLICY_SHAPES):
-        raise ActuatorRefusal(  # only an explicit --goal reaches this
-            f"Your data ({shown}) holds {_PLAIN_SHAPE[rows.shape]}, which the goal you chose "
-            f"({_PLAIN_GOAL[args.goal]}, --goal {args.goal}) cannot train on.{mapping} Let "
-            f"Actuator choose the method from your data (--goal auto), or bring data of the other "
-            f"kind. Nothing was written."
+    if (
+        managed_env is None
+        and kind not in rows.methods
+        and not (on_policy and rows.shape in _ON_POLICY_SHAPES)
+    ):
+        raise ActuatorRefusal(
+            f"Your data ({shown}) holds {_PLAIN_SHAPE[rows.shape]}, which --goal {args.goal} "
+            f"cannot train on.{mapping} Let Actuator pick the method (--goal auto), or provide "
+            f"matching data. Nothing was written."
         )
-    # Rows with images train through TRL's own vision path, SFT only, on a model that reads them.
     if images and kind != "sft":
         chose = "" if args.goal in ("auto", "sft") else f", not --goal {args.goal}"
         raise ActuatorRefusal(
-            f"Your data ({shown}) holds {_PLAIN_SHAPE[rows.shape]} with images, and Actuator "
-            f"trains rows with images by learning from examples (SFT) only: give them as "
-            f"conversations or as prompts with answers{chose}. Nothing was written."
+            f"Your data ({shown}) holds {_PLAIN_SHAPE[rows.shape]} with images, which trains "
+            f"with SFT only{chose}. Nothing was written."
         )
     if images and not args.model:
         raise ActuatorRefusal(
-            f"Your rows ({shown}) have images, and Actuator does not choose a model for them: name "
-            f"a model that reads images with --model (owner/repo@revision, or a local model "
-            f"directory). Nothing was written."
+            f"Your rows ({shown}) have images: name a vision-language model with --model. "
+            f"Nothing was written."
         )
     reward, picked = args.reward, None
-    if tasks and args.reward:
+    if tasks and managed_env is None and args.reward:
         raise ActuatorRefusal(
-            f"Your data ({shown}) is a container task set, whose tasks' own tests reward the "
-            f"model, so it takes no --reward. Leave out --reward. Nothing was written."
+            f"Your data ({shown}) is a container task set whose own tests score episodes; "
+            f"omit --reward. Nothing was written."
         )
-    # The rows a reward scores: GRPO's, and on-policy distillation's prompts without answers,
-    # whose held-out check scores the student's answers with it (the trainer reads none there).
-    # Not a container task set's, whose tests are its reward.
-    scored = (kind == "grpo" and not tasks) or (on_policy and rows.shape == "prompt-only")
-    if scored and not reward and (kind == "grpo" or args.eval == DEFAULT_EVAL):
-        from actuator.probes.reward import default_for  # the reward the columns name
+    scored = (
+        (kind == "grpo" and not tasks and managed_env is None)
+        or (on_policy and rows.shape == "prompt-only")
+    )
+    if scored and not reward and (kind == "grpo" or eval_spec == DEFAULT_EVAL):
+        from actuator.probes.reward import default_for
 
         found = tuple(dict.fromkeys(key for source in sources for r in source.rows for key in r))
         picked = default_for(found)
         if picked is None and kind == "grpo":
             raise ActuatorRefusal(
-                f"Your data ({shown}) holds prompts without answers. Training on those needs a "
-                f"way to score the answers the model writes, and its columns ({', '.join(found)}) "
-                f"name none Actuator knows (a solution column, or an answer column): name "
-                f"{_REWARD_FORMS}, or have a model write the answers first (the web app's Write "
-                f"examples; `actuator data generate`).{mapping} Nothing was written.",
+                f"Your data ({shown}) holds prompts without answers. Name a reward scorer "
+                f"({_REWARD_FORMS}), or generate answers first (`actuator data generate`)."
+                f"{mapping} Nothing was written.",
                 code="reward_needed",
-                facts={"data": list(args.data), "columns": list(found)},
+                facts={"data": list(raw_data), "columns": list(found)},
                 remedies=({"choose": "reward"}, {"command": "actuator data generate"}),
             )
-        # Distillation with neither: the recipe's check refuses it before anything is spent
-        # (compile._refuse_unscored_prompts), naming both ways out.
         reward = picked[0] if picked is not None else None
-    if args.reward and not scored:
+    if args.reward and not scored and managed_env is None:
         raise ActuatorRefusal(
-            f"A reward (--reward {args.reward}) scores answers the model writes, so it is used "
-            f"only for data that holds prompts without answers; your data holds "
-            f"{_PLAIN_SHAPE[rows.shape]}. Leave out --reward. Nothing was written."
+            f"A reward (--reward {args.reward}) is only used for GRPO or prompt-only "
+            f"on-policy distillation; your data holds {_PLAIN_SHAPE[rows.shape]}. "
+            f"Leave out --reward. Nothing was written."
         )
     rewards = [entry.split("=", 1)[0].strip() for entry in (reward or "").split(",")]
-    if args.eval in rewards:
+    if eval_spec in rewards:
         raise ActuatorRefusal(
-            f"The pack that scores the training (--reward {reward}) cannot also be the "
-            f"test the result is judged on (--eval {args.eval}): the model would be judged by "
-            f"the scorer it was trained to satisfy. Choose another for one of them (the "
-            f"default test, heldout, is your own unseen rows). Nothing was written."
+            f"The training reward (--reward {reward}) cannot also be the evaluation gate "
+            f"(--eval {eval_spec}). Choose another evaluation check. Nothing was written."
         )
 
     full = bool(getattr(args, "full_finetuning", False))
@@ -493,12 +440,6 @@ def compile_train(
                 f"engine (--engine {engine_typed}) trains a LoRA adapter only. Leave out "
                 f"--engine {engine_typed}, or --full-finetuning. Nothing was written."
             )
-    if typed.get("training.vllm_mode") == "async" and gpus > 1:
-        raise ActuatorRefusal(
-            f"--vllm-mode async trains in one process, with vLLM's server on a GPU of its own "
-            f"(two GPUs in all), and --gpus {gpus} asks for {gpus} training processes. Use "
-            f"--gpus 1 with it, or --vllm-mode server. Nothing was written."
-        )
     lengths = [key for key in named.LENGTHS if key in typed]
     if len(lengths) > 1:
         raise ActuatorRefusal(
@@ -508,7 +449,13 @@ def compile_train(
         for key in named.LENGTHS:
             composed.pop(key, None)
     if kind in _TRL_PASSES and composed.get(named.EPOCHS, (None, None))[1] == named.DEFAULT:
-        composed[named.EPOCHS] = (_TRL_PASSES[kind], named.DEFAULT)  # the default's, by method
+        composed[named.EPOCHS] = (_TRL_PASSES[kind], named.DEFAULT)
+    elif (
+        kind in _PREFERENCE_KINDS
+        and composed.get(named.EPOCHS, (None, None))[1] == "best"
+        and named.EPOCHS not in typed
+    ):
+        composed[named.EPOCHS] = (_PREFERENCE_BEST_PASSES, "best")
     by_epochs = named.EPOCHS in typed or named.EPOCHS in composed
     packed = typed.get("training.packing") or composed.get("training.packing", (False,))[0]
     if kind == "sft" and by_epochs and packed:  # the schema refuses packing on other methods
@@ -539,17 +486,49 @@ def compile_train(
             f"Nothing was written."
         )
 
+    total_rows = sum(len(src.rows) for src in sources)
+    split_rec = (
+        recommend_split(total_rows)
+        if (
+            sources
+            and not tasks
+            and eval_mode == "fast"
+            and typed_unseen is None
+        )
+        else None
+    )
+    skip_split = (
+        eval_mode == "none"
+        or (managed_env is not None and not sources)
+        or (split_rec is not None and not split_rec.should_split)
+    )
+    split_advisory = split_rec.advisory if (split_rec is not None and not split_rec.should_split) else None
+
+    def _preview_dataset_spec() -> str | None:
+        if managed_env is not None and not sources:
+            return None
+        if len(data) == 1:
+            return str(locals_[0].resolve()) if locals_[0] is not None else data[0]
+        return str(train_rows.resolve())
+
     def cut(select_best: bool) -> tuple[Validated, dict[str, list[int]], dict | None, dict]:
-        """``(the rows, the split's parts, the mix record, the fractions)``: each source split
-        by the seed, then the sources mixed (:func:`actuator.data.rows.mix`) when there are
-        several."""
+        if not sources:
+            return rows, {"train": [], "unseen": []}, None, {"dev": 0.0, "unseen": 0.0}
+        if skip_split and not select_best:
+            all_idx = list(range(len(sources[0].rows)))
+            if len(sources) == 1:
+                return sources[0], {"train": all_idx, "unseen": []}, None, {"dev": 0.0, "unseen": 0.0}
+            each = [{"train": list(range(len(src.rows))), "unseen": []} for src in sources]
+            mixed, parts, record = mix(sources, each, weights=weights, seed=seed)
+            return mixed, parts, record, {"dev": 0.0, "unseen": 0.0}
         if typed_dev is not None:
             dev = typed_dev
         else:
             dev = SPLIT_DEFAULTS["dev"] if select_best else 0.0
         unseen = typed_unseen if typed_unseen is not None else SPLIT_DEFAULTS["unseen"]
-        each = [split(src.rows, shape=src.shape, seed=seed, dev=dev, unseen=unseen)
-                for src in sources]
+        each = [
+            split(src.rows, shape=src.shape, seed=seed, dev=dev, unseen=unseen) for src in sources
+        ]
         fractions = {"dev": dev, "unseen": unseen}
         if len(sources) == 1:
             return sources[0], each[0], None, fractions
@@ -559,65 +538,71 @@ def compile_train(
     def assemble(
         model: str, refused: tuple[str, str] | None, *, fit: bool = True
     ) -> tuple[dict, list[str], tuple, list[str]]:
-        """The document for ``model`` (``refused``: the engine train chose and why it refuses
-        this document, so ``trl`` is written instead), its comments, the split (``cut``) and the
-        short account's sentences for the warnings among them (``notices``).
-        ``fit``: the batch train chose is fitted to this machine (:func:`_fit_memory`); off for
-        the document the default model is picked by, at the batch train writes by default."""
         comments: list[str] = []
         warned: list[str] = []
+        dataset_target = (
+            _preview_dataset_spec()
+            if (dry_run or (skip_split and len(sources) == 1 and locals_[0] is not None and not system_prompt and not columns))
+            else (None if (managed_env is not None and not sources) else str(train_rows.resolve()))
+        )
+        transform_block: dict[str, Any] = {"kind": kind}
+        if dataset_target is not None:
+            transform_block["dataset"] = dataset_target
+        preserve_block: list[dict[str, Any]] = []
+        if eval_mode != "none" and not (skip_split and eval_spec == DEFAULT_EVAL):
+            preserve_block = [{"probe": eval_spec, "setpoint": "no-regression"}]
         document: dict[str, Any] = {
             "run": {},
             "model": model,
-            "transform": {"kind": kind, "dataset": str(train_rows.resolve())},
-            "budget": {},  # the named recipes' length, or --steps or --epochs
-            "preserve": [{"probe": args.eval, "setpoint": "no-regression"}],
+            "transform": transform_block,
+            "budget": {},
+            "eval_mode": eval_mode,
+            **({"strict_gate": True} if strict_gate else {}),
+            **({"export_mode": export_mode} if export_mode != "adapter" else {}),
+            **({"canary": True} if canary else {}),
+            **({"judge": judge} if judge else {}),
+            "preserve": preserve_block,
         }
-        if tasks:  # as typed until the split is written; then as its record names it (below)
+        if managed_env is not None:
+            document["transform"]["environment"] = managed_env
+        elif tasks:
             document["transform"]["environment"] = data[0]
-        if reward:  # always on GRPO but a task set's; on on-policy distillation of prompts
+        if reward:
             document["transform"]["reward"] = _reward(reward)
             if picked is not None:
                 comments.append(
-                    f"transform.reward={picked[0]}: no --reward given; {picked[1]}"
-                    + (
-                        "; distillation trains toward the teacher, so only the held-out check "
-                        "reads it, scoring the answers to your unseen prompts"
-                        if kind == "distill"
-                        else ""
-                    )
+                    f"transform.reward={picked[0]}: inferred from dataset columns ({picked[1]})"
                 )
         if kind == "distill":
             document["transform"]["teacher_model"] = teacher
             temperature = _ON_POLICY_TEMPERATURE if on_policy else _DISTILL_TEMPERATURE
             document["transform"]["temperature"] = temperature
             comments.append(
-                f"transform.temperature={temperature}: TRL 1.14.2's DistillationConfig default "
-                f"(distillation_config.py:245-246), the temperature the student samples at"
-                if on_policy
-                else f"transform.temperature={temperature}: softens the teacher's and the "
-                f"student's outputs before they are compared; a starting value, not tuned"
+                f"transform.temperature={temperature}: "
+                + ("on-policy sampling temperature" if on_policy else "logit distillation temperature")
             )
         engine = typed.get("training.engine")
         if "training.engine" not in typed:
             if refused is not None:
                 engine = "trl"
-                comments.append(f"training.engine=trl: not {refused[0]}: {refused[1]}")
+                comments.append(f"training.engine=trl: fallback from {refused[0]} ({refused[1]})")
                 warned.append(f"{_OFF_MLX}mlx-lm cannot train this run: {refused[1]}")
             else:
                 engine = _engine(
                     kind, typed, composed, comments, warned, apple=apple, no_cuda=no_cuda,
                     trl_rows=trl_rows or (
-                        "--full-finetuning trains every weight, and the mlx engine trains a LoRA "
-                        "adapter" if full else None
+                        "--full-finetuning trains all weights; MLX trains LoRA only"
+                        if full
+                        else None
                     ),
                 )
             if engine is not None:
                 _put(document, "training.engine", engine)
 
         for key, (value, why) in _ALWAYS.items():
-            if key == "guardrails" and engine == "mlx":
-                value, why = [], "the mlx engine trains outside TRL, where no guardrail attaches"
+            if key == "control" and engine == "mlx":
+                comments.append("control: omitted on MLX engine")
+                continue
             _put(document, key, value)
             comments.append(f"{key}={value}: {why}")
         defaults = training_defaults(kind, lora=not full, on_policy=on_policy)
@@ -667,9 +652,11 @@ def compile_train(
         }
         # The 4-bit base and the 8-bit optimizer need bitsandbytes on a CUDA device
         # (`_fit_memory`'s 4-bit step writes them only where they run).
-        bitsandbytes = lambda: off_cuda or cuda_levers_unavailable(
-            liger=False, bitsandbytes=True, padding_free=False, model=model, engine=engine
-        )
+        def bitsandbytes() -> str | None:
+            return off_cuda or cuda_levers_unavailable(
+                liger=False, bitsandbytes=True, padding_free=False, model=model, engine=engine
+            )
+
         available["quantization"] = available["training.optim"] = bitsandbytes
         if on_policy:  # first, so the levers below are asked of on-policy distillation
             _put(document, "training.distill_on_policy", True)
@@ -681,28 +668,28 @@ def compile_train(
             document["named_recipes"]["chosen"] = {
                 "transform.reward": f"{picked[0]}: {picked[1]}"
             }
+        if tasks:
+            _play_tasks(document, comments, typed, mine)
         _fit_vllm(document, comments, typed, machine, gpus)
         offload = bool(getattr(args, "fsdp_offload", False))
-        if fit:  # the picked model's document (the first pick's is colocated, as it is fitted)
+        if fit:
             _fit_two_gpus(
                 document, comments, typed, machine, gpus, kind=kind, engine=engine,
-                offload=offload, out=out,
+                offload=offload, out=out, strict_eval=strict_eval,
             )
         mode = "vllm_importance_sampling_mode"
         if document.get("training", {}).get("vllm_mode") == "async" and mode not in (
             document.get("trainer_args") or {}
-        ):  # what the recipe's async mode trains with, applied as the recipe is read
+        ):
             comments.append(
-                f"trainer_args.{mode}: undeclared: {ASYNC_IMPORTANCE_SAMPLING_MODE} under "
-                f"training.vllm_mode: async, each token's importance ratio clipped, as Axolotl's "
-                f"asynchronous GRPO trainer defaults; TRL's own default, sequence_mask, drops a "
-                f"whole completion past its bound, which weights one step behind make more frequent"
+                f"trainer_args.{mode}: defaults to {ASYNC_IMPORTANCE_SAMPLING_MODE} under async vLLM"
             )
-        processes = _processes(document, gpus)
+        processes = _processes(document, gpus, typed=typed)
         if fit:
             _fit_memory(
                 document, comments, typed, machine, processes, kind=kind, engine=engine,
                 offload=offload, available=available, out=out, warned=warned,
+                strict_eval=strict_eval,
             )
         split_ = cut(bool(document.get("training", {}).get("select_best")))
         _compile_epochs(
@@ -756,17 +743,14 @@ def compile_train(
                 f"written."
             )
     else:
-        entry, why = hardware.default_model(machine, None, processes=gpus)  # for the levers
+        entry, why = hardware.default_model(
+            machine, None, processes=gpus, strict_eval=strict_eval
+        )
         if entry is None:
             raise ActuatorRefusal(f"No --model given, and {why}. Nothing was written.")
         model = _spec(entry)
-    # The default model is picked at the batch train writes by default, so that
-    # document is not fitted; the model's own is, once it is picked.
     document, comments, split_, warned = assemble(model, None, fit=bool(args.model))
     if not args.model:
-        # GRPO keeps vLLM: where the named recipes' vLLM was left out only
-        # because its copy of the first pick did not fit vLLM's share (_fit_vllm), the model is
-        # picked with vLLM on, the largest whose training and vLLM's copy both fit (hardware.fits).
         training = document.get("training", {})
         keep = (
             kind == "grpo"
@@ -774,17 +758,22 @@ def compile_train(
             and not {"training.use_vllm", "training.vllm_mode"} & set(typed)
             and not training.get("use_vllm")
             and vllm_unavailable() is None
+            and not (
+                document.get("quantization") == "nf4"
+                and hardware.vllm_4bit_unavailable(server=False)
+            )
         )
         picking = {**document, "training": {**training, "use_vllm": True}} if keep else document
-        entry, why = hardware.default_model(machine, picking, processes=gpus)
-        assert entry is not None  # the first pick found the class listed
+        entry, why = hardware.default_model(
+            machine, picking, processes=gpus, strict_eval=strict_eval
+        )
+        assert entry is not None
         model = _spec(entry)
-        document, comments, split_, warned = assemble(model, None)  # now fitted (`_fit_memory`)
+        document, comments, split_, warned = assemble(model, None)
         if keep and document.get("training", {}).get("use_vllm"):
             why = f"{why}; {_GRPO_VLLM_WHY}"
         model_notes.append(f"model={model}: no --model given; {why}")
 
-    # Where the recipe names it, on a dry run too, so the recipe a dry run prints runs as printed.
     folder = train_rows.parent
     source = " + ".join(
         str(local.resolve()) if local is not None else spec
@@ -793,44 +782,66 @@ def compile_train(
 
     def written(split_: tuple, evals: list[str]) -> dict[str, Any]:
         mixed, parts, record, fractions = split_
-        return write_split(mixed, parts, folder, source=source, seed=seed, fractions=fractions,
-                           evals=evals, columns=columns, mix=record, system_prompt=system_prompt)
-
-    if document.get("training", {}).get("engine") == "mlx" and "training.engine" not in typed:
-        written(split_, [])  # the engine's own check reads the split as the run will
-        why = _mlx_refusal(document, folder / "train.jsonl", out / RECIPE_FILENAME)
-        if why:
-            document, comments, split_, warned = assemble(model, ("mlx", why))
-    record = written(split_, [args.eval])  # a kept split is checked against the gate, as a run's
-    _refuse_overlap(record, split_, sources, args.data, args.eval)
-    if tasks:  # the task set as the data step resolved it (a Hub id at its commit, or a folder)
-        document["transform"]["environment"] = record["source"]["path"]
-
-    if args.goal == "auto":
-        head.append(f"transform.kind={kind}: --goal auto: the rows are {rows.shape} ({_RULE})")
-    if tasks:
-        head.append(
-            f"transform.environment={document['transform']['environment']}: the container task "
-            f"set as the data step resolved it (split.json's source); its tasks are the data "
-            f"(transform.dataset holds the training tasks), its containers the environment and its "
-            f"tests the reward, played by TRL's built-in agent in Docker (HarborSpec's own "
-            f"defaults, trl/experimental/harbor/_spec.py:138-147); the GRPO settings below are "
-            f"those train writes for every GRPO run but the length (budget.steps, TRL's own "
-            f"recipe for this route), each with its source, and the tool-calling "
-            f"loop keeps TRL's own defaults: a rollout's turns unlimited (max_tool_calling_"
-            f"iterations, TRL 1.14.2 grpo_config.py:912-919) and its whole length bounded by "
-            f"training.max_length (max_completion_length, :493-496)"
+        return write_split(
+            mixed, parts, folder, source=source, seed=seed, fractions=fractions,
+            evals=evals, columns=columns, mix=record, system_prompt=system_prompt,
         )
-    head.append(_gate_comment(args.eval, tasks=tasks))
-    data_unpinned: list[str] = []
-    head += _data_comments(
-        data, locals_, sources, unused, args, train_rows.parent, split_, data_unpinned,
-        tasks=record["source"]["path"] if tasks else None,
+
+    record: dict[str, Any] | None = None
+    result_dataset_path = (
+        Path(document["transform"]["dataset"])
+        if document["transform"].get("dataset")
+        else folder / "train.jsonl"
     )
+    if not dry_run:
+        if (
+            not skip_split
+            and document.get("training", {}).get("engine") == "mlx"
+            and "training.engine" not in typed
+        ):
+            written(split_, [])
+            why = _mlx_refusal(document, folder / "train.jsonl", out / RECIPE_FILENAME)
+            if why:
+                document, comments, split_, warned = assemble(model, ("mlx", why))
+        if sources and (not skip_split or document["transform"].get("dataset") == str(train_rows.resolve())):
+            eval_checks = [eval_spec] if (eval_mode != "none" and not skip_split) else []
+            record = written(split_, eval_checks)
+            if eval_checks:
+                _refuse_overlap(record, split_, sources, raw_data, eval_spec)
+            if tasks and managed_env is None:
+                document["transform"]["environment"] = record["source"]["path"]
+            result_dataset_path = folder / "train.jsonl"
+
+    if split_advisory:
+        head.append(f"eval_mode={eval_mode}: {split_advisory}")
+        warned.append(split_advisory)
+    if args.goal == "auto" and managed_env is None:
+        head.append(f"transform.kind={kind}: inferred from {rows.shape} data ({_RULE})")
+    if managed_env is not None:
+        head.append(f"transform.environment={managed_env}: interactive RL rollout environment")
+    elif tasks:
+        head.append(
+            f"transform.environment={document['transform']['environment']}: container task set"
+        )
+    if eval_mode == "none":
+        head.append("eval_mode=none: evaluation skipped; training uses 100% of rows")
+    elif not skip_split:
+        head.append(_gate_comment(eval_spec, tasks=tasks))
+    if judge:
+        head.append(f"judge={judge}: blind position-swapped pairwise LLM judge on unseen examples")
+    data_unpinned: list[str] = []
+    if sources:
+        head += _data_comments(
+            data, locals_, sources, unused, args, train_rows.parent, split_, data_unpinned,
+            tasks=record["source"]["path"] if (tasks and record is not None) else None,
+            eval_spec=eval_spec,
+            dry_run=dry_run,
+            skip_split=skip_split,
+        )
     if notices is not None:
         notices += [*data_unpinned, *unpinned, *warned]
-    args.gpus = _processes(document, gpus)  # what the caller launches: async trains in one
-    return document, model_notes + head + comments, folder / "train.jsonl"
+    args.gpus = _processes(document, gpus, typed=typed)
+    return document, model_notes + head + comments, result_dataset_path
 
 
 _KEY = re.compile(r"[A-Za-z_][\w.]*")
@@ -893,7 +904,8 @@ def render_recipe(
     """The recipe as YAML after a header and one comment per default. ``split``: the data
     step split and checked the rows before the recipe was written (``compile_train`` does, on a
     dry run too, into the folder the recipe names)."""
-    gate = str(document.get("preserve", [{}])[0].get("probe", ""))
+    preserve_list = document.get("preserve") or []
+    gate = str(preserve_list[0].get("probe", "")) if preserve_list else ""
     check = (
         "the unseen part held back as the test"
         if gate == DEFAULT_EVAL
@@ -978,7 +990,7 @@ def _engine(
         trl_only = [
             named.flag(name)
             for name, value in typed.items()
-            if (name.removeprefix("training.") in MLX_REFUSED and value not in (False, None))
+            if (name.removeprefix("training.") in MLX_HARD_UNSUPPORTED and value not in (False, None))
             or (name in ("trainer_args", "lora_args", "model_args") and value)
             or (name == "lora.targets" and value not in (None, "all-linear"))
         ]
@@ -1235,9 +1247,14 @@ def _fit_vllm(
         return
     why_not = hardware.vllm_fits(machine, document, processes=gpus)
     if why_not:
-        training.pop("use_vllm")
-        comments[:] = [c for c in comments if not c.startswith("training.use_vllm=")]
-        comments.append(f"training.use_vllm: not written: {why_not}")
+        _leave_out_vllm(document, comments, why_not)
+
+
+def _leave_out_vllm(document: dict[str, Any], comments: list[str], why: str) -> None:
+    """``training.use_vllm`` taken out of ``document``, its comment saying ``why``."""
+    document["training"].pop("use_vllm")
+    comments[:] = [c for c in comments if not c.startswith("training.use_vllm=")]
+    comments.append(f"training.use_vllm: not written: {why}")
 
 
 def _fit_two_gpus(
@@ -1251,6 +1268,7 @@ def _fit_two_gpus(
     engine: str | None,
     offload: bool,
     out: Path,
+    strict_eval: bool = False,
 ) -> None:
     """Under ``--gpus 2`` on GRPO with vLLM and no ``--vllm-mode`` typed,
     ``training.vllm_mode: async`` (:data:`_ASYNC_WHY`), the fastest of the three ways two GPUs
@@ -1285,7 +1303,7 @@ def _fit_two_gpus(
         else f"--gradient-accumulation-steps {typed[steps_key]} sets the rows per optimizer step "
         f"of {gpus} training processes, which one would train only by changing it"
         if steps_key in typed
-        else _one_process(document, machine, gpus, out, accumulation)
+        else _one_process(document, machine, gpus, out, accumulation, strict_eval=strict_eval)
     )
     if why_not:
         comments.append(
@@ -1305,7 +1323,13 @@ def _fit_two_gpus(
 
 
 def _one_process(
-    document: dict[str, Any], machine: Any, gpus: int, out: Path, accumulation: int
+    document: dict[str, Any],
+    machine: Any,
+    gpus: int,
+    out: Path,
+    accumulation: int,
+    *,
+    strict_eval: bool = False,
 ) -> str | None:
     """Why one training process cannot train what ``gpus`` would, or ``None``: one of these GPUs
     does not hold the training by the memory estimate, so a launch on ``gpus`` processes shares
@@ -1328,7 +1352,10 @@ def _one_process(
     )
     try:
         config = memory.read_config(str(document["model"]))
-        e = memory.estimate(config, memory.as_loaded(config, memory.settings_of(recipe)))
+        e = memory.estimate(
+            config,
+            memory.as_loaded(config, memory.settings_of(recipe, strict_eval=strict_eval)),
+        )
     except memory.Unavailable as why:
         return f"the memory estimate cannot say one GPU holds the training ({why})"
     if memory.share(e, gpus, int(min(cards) * memory.GIB)).route != "ddp":
@@ -1337,11 +1364,19 @@ def _one_process(
     return None if problem is None else f"on one TRL would refuse it: {problem.removesuffix(' Nothing was run.')}"
 
 
-def _processes(document: Mapping[str, Any], gpus: int) -> int:
-    """The training processes the run starts: one under ``training.vllm_mode: async``, which
-    trains in one process beside vLLM's server on a GPU of its own (two GPUs in all: typed under
-    ``--gpus 1``, or written by :func:`_fit_two_gpus` under ``--gpus 2``), else ``--gpus``."""
-    return 1 if (document.get("training") or {}).get("vllm_mode") == "async" else gpus
+def _processes(
+    document: Mapping[str, Any], gpus: int, *, typed: Mapping[str, Any] = ()
+) -> int:
+    """The training processes the run starts: 1 when :func:`_fit_two_gpus` auto-selected
+    ``training.vllm_mode: async`` under ``--gpus 2`` (1 trainer + 1 vLLM server GPU),
+    otherwise ``--gpus`` (an explicit ``--vllm-mode async --gpus N`` launches N training ranks
+    plus 1 dedicated vLLM server GPU)."""
+    if (
+        (document.get("training") or {}).get("vllm_mode") == "async"
+        and "training.vllm_mode" not in typed
+    ):
+        return 1
+    return gpus
 
 
 def _fit_memory(
@@ -1357,6 +1392,7 @@ def _fit_memory(
     available: dict[str, Callable[[], str | None]],
     out: Path,
     warned: list[str],
+    strict_eval: bool = False,
 ) -> None:
     """What Actuator chose, Actuator fits: where the memory estimate says each GPU's
     share of the training at the per-device batch train wrote (``memory.share``, on the route the
@@ -1425,7 +1461,7 @@ def _fit_memory(
     try:
         config = memory.read_config(str(document["model"]))
         # A checkpoint stored in 4 bits reads its own quantization (no second one is written).
-        s = memory.as_loaded(config, memory.settings_of(recipe))
+        s = memory.as_loaded(config, memory.settings_of(recipe, strict_eval=strict_eval))
         # The estimate raises Unavailable only from the model's config and its count, which this
         # first call reads; the later calls, on the same config, cannot.
         first = memory.share(memory.estimate(config, s), gpus, card, offload=offload)
@@ -1450,6 +1486,29 @@ def _fit_memory(
     if found is None:  # the 4-bit step
         if "quantization" in typed or s.quantization is not None:
             return  # typed, written, or a checkpoint stored in 4 bits: never a second one
+        training = document.get("training") or {}
+        served = training.get("vllm_mode") in ("server", "async")
+        cannot = (
+            training.get("use_vllm")
+            and memory.bitsandbytes_4bit(config, "nf4")  # not a checkpoint stored in MXFP4
+            and hardware.vllm_4bit_unavailable(server=served)
+        )
+        if cannot:  # vLLM's copy cannot be held in 4 bits here (hardware.vllm_fits)
+            asked = {"training.use_vllm", "training.vllm_mode"} & set(typed)
+            if asked or training.get("vllm_mode"):
+                return  # vLLM as typed, or async as written: the launch names the remedies
+            _leave_out_vllm(
+                document,
+                comments,
+                f"the training fits this GPU only with its base in 4 bits, and {cannot}; GRPO "
+                f"samples with the model being trained instead (several times slower)",
+            )
+            _fit_memory(
+                document, comments, typed, machine, gpus, kind=kind, engine=engine,
+                offload=offload, available=available, out=out, warned=warned,
+                strict_eval=strict_eval,
+            )
+            return
         for key, value in memory.low_keys(s).items():
             if key in typed or _not_taken_by(document, kind, engine, key, value):
                 continue
@@ -1471,11 +1530,11 @@ def _fit_memory(
             found = memory.fit_batch(config, low, gpus, card, room, offload=offload)
         if found is None:
             return
-        if found[1].scoring > int(hardware.spill_bound(cards) * gib):
+        if strict_eval and found[1].scoring > int(hardware.spill_bound(cards) * gib):
             placed = hardware.placement_memory(machine.gpu_ids[:gpus])
             if placed is None or found[1].scoring > sum(placed):
-                return  # unread, or past what the placement may fill: the launch names remedies
-            spill = ", part of it in this computer's memory, so they run slower"
+                return
+            spill = ", part of it in host RAM, so strict evaluation runs slower"
     fitted, _, each = found
     factor = s.batch // fitted.batch
     training = document["training"]
@@ -1604,6 +1663,31 @@ def _floor_batch(
     )
 
 
+def _play_tasks(
+    document: dict[str, Any],
+    comments: list[str],
+    typed: dict[str, Any],
+    composed: dict[str, tuple[Any, str]],
+) -> None:
+    """How a container task set's tasks are played (:data:`_TASK_SET_PLAY`), each key written
+    where the user typed none (a typed ``trainer_args`` mapping keeps its own keys, and this one
+    is added beside them) and no named recipe set it, with its source; the default it replaces
+    (``training.max_length``'s) loses its comment."""
+    for key, (value, source) in _TASK_SET_PLAY.items():
+        mapping, _, leaf = key.partition(".")
+        if mapping == "trainer_args":
+            named_keys = composed.get(mapping, ({},))[0] or {}
+            if leaf in (typed.get(mapping) or {}) or leaf in named_keys:
+                continue
+            document[mapping] = {**(document.get(mapping) or {}), leaf: value}
+        else:
+            if key in typed or key in composed:
+                continue
+            _put(document, key, value)
+        comments[:] = [c for c in comments if not c.startswith(f"{key}=")]
+        comments.append(f"{key}={value}: {_TASK_SET_PLAY_WHY.format(source=source)}")
+
+
 def _compile_epochs(
     document: dict[str, Any],
     comments: list[str],
@@ -1628,14 +1712,13 @@ def _compile_epochs(
     if (
         rows.shape == "tasks"
         and "epochs" in budget
-        and named.EPOCHS not in typed
-        and name == named.DEFAULT
+        and (train_rows == 0 or (named.EPOCHS not in typed and name == named.DEFAULT))
     ):
         budget.pop("epochs")
         budget["steps"] = _TASK_SET_STEPS
         comments[:] = [c for c in comments if not c.startswith(f"{named.EPOCHS}=")]
         comments.append(
-            f"budget.steps={_TASK_SET_STEPS}: named recipe {name}, {_TASK_SET_STEPS_WHY}"
+            f"budget.steps={_TASK_SET_STEPS}: {_TASK_SET_STEPS_WHY}"
         )
     if "epochs" in budget:
         epochs = budget.pop("epochs")
@@ -1726,31 +1809,16 @@ def _refuse_overlap(
 
 
 def _gate_comment(spec: str, *, tasks: bool = False) -> str:
-    """``preserve[0]``'s comment: what the gate compares, in plain words (``tasks``: for a
-    container task set, whose unseen rows are tasks)."""
-    head = f"preserve: probe {spec} with setpoint no-regression is the gate"
+    """Crisp 1-line comment describing the before/after Verdict check."""
+    head = f"preserve: {spec} (no-regression)"
     if spec == DEFAULT_EVAL and tasks:
-        return (
-            f"{head}: the original and the trained model each play the unseen tasks held back "
-            f"from the task set, scored by the tasks' own tests, and the export is blocked if the "
-            f"trained one does worse"
-        )
+        return f"{head}: compares original vs trained on held-out environment tasks (--strict-gate blocks export on regression)"
     if spec == DEFAULT_EVAL:
-        return (
-            f"{head}: the original and the trained model both answer the unseen rows held back "
-            f"from your own data, and the export is blocked if the trained one does worse; "
-            f"--eval also takes a probe pack (format-invariants) or lm-eval:<task>"
-        )
+        return f"{head}: compares original vs trained on unseen held-out rows (--strict-gate blocks export on regression)"
     if spec.startswith("lm-eval:"):
-        return (
-            f"{head}: the benchmark task {spec.removeprefix('lm-eval:')} from "
-            f"lm-evaluation-harness, run on the original and the trained model; the export is "
-            f"blocked if the trained one does worse"
-        )
-    return (
-        f"{head}: the export is blocked if the trained model scores lower on it than the "
-        f"original"
-    )
+        task = spec.removeprefix("lm-eval:")
+        return f"{head}: evaluates original vs trained on lm-eval task {task} (--strict-gate blocks export on regression)"
+    return f"{head}: evaluates original vs trained on probe pack {spec} (--strict-gate blocks export on regression)"
 
 
 def _data_comments(
@@ -1764,6 +1832,9 @@ def _data_comments(
     warned: list[str],
     *,
     tasks: str | None = None,
+    eval_spec: str = DEFAULT_EVAL,
+    dry_run: bool = False,
+    skip_split: bool = False,
 ) -> list[str]:
     """``transform.dataset``'s comments: where the rows came from, how they were mapped,
     split and mixed, and what they were checked against. ``warned`` receives the short
@@ -1804,19 +1875,18 @@ def _data_comments(
     typed = getattr(args, "columns", None)
     renamed = f", read through --columns {typed}" if typed else ""
     held = (
-        f"{fractions['unseen']:.0%} unseen and {fractions['dev']:.0%} development rows held out"
+        "100% of rows (no held-out split)"
+        if skip_split
+        else f"{fractions['unseen']:.0%} unseen and {fractions['dev']:.0%} dev held out"
         if "dev" in parts
-        else f"{fractions['unseen']:.0%} unseen rows held out and every other row trained on "
-        f"(development rows are held out only for training.select_best, or with --dev)"
+        else f"{fractions['unseen']:.0%} unseen held out"
     )
     check = (
-        "the unseen rows are the test, so there is nothing to check them against: they are split "
-        "from the same rows and never trained on"
-        if args.eval == DEFAULT_EVAL
-        else f"the training rows are checked against {args.eval}'s test items (a pack's "
-        f"prompts; an lm-eval task's text it declares for decontamination, else its prompt): "
-        f"an item more than half covered by runs of 8 words from one training prompt is "
-        f"refused (Tulu 3's check)"
+        "dry run: no files written to disk"
+        if dry_run
+        else "unseen rows held back as the held-out test"
+        if eval_spec == DEFAULT_EVAL
+        else f"training rows checked for overlap against {eval_spec}"
     )
     if mixing is None:
         counted = f"{len(mixed.rows)} tasks" if tasks else f"{len(mixed.rows)} {mixed.shape} rows"
@@ -1900,7 +1970,9 @@ def _reward(spec: str | None) -> str | None:
         head, equals, weight = item.rpartition("=")
         entry = (head if equals else item).strip()
         path, colon, function = entry.rpartition(":")
-        if colon and function and path.endswith(".py"):
+        if entry.startswith(("env:", "judge:", "trl:")):
+            pass
+        elif colon and function and path.endswith(".py"):
             entry = f"{Path(path).expanduser().resolve()}:{function}"
         elif entry.startswith("rm:") and entry.removeprefix("rm:").strip():
             local = Path(entry.removeprefix("rm:").strip()).expanduser()
@@ -1929,8 +2001,9 @@ def _not_taken_by(
     offloading only off it), on the mlx engine none of :data:`MLX_REFUSED` (the schema's
     refusals), any other key always."""
     field = key.removeprefix("training.")
-    if engine == "mlx" and ((key == "quantization" and value != "affine4")
-                            or field in MLX_REFUSED):
+    if engine == "mlx" and (
+        (key == "quantization" and value != "affine4") or field in MLX_HARD_UNSUPPORTED
+    ):
         return "the mlx engine"
     if key == "quantization":
         if engine != "mlx" and value == "affine4":

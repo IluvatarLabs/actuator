@@ -74,7 +74,7 @@ FAMILIES: dict[str, Family] = {
         module="transformers.models.qwen3_5.modeling_qwen3_5",
         mlp="Qwen3_5MLP",
         attention="Qwen3_5Attention",
-        layer=None,
+        layer="Qwen3_5DecoderLayer",
         stack=None,
         norm="Qwen3_5RMSNorm",
     ),
@@ -99,11 +99,6 @@ FAMILIES: dict[str, Family] = {
 
 ASIDE: dict[str, dict[str, str]] = {
     "qwen3_5_text": {
-        "layer": (
-            "its decoder layers are of two kinds, a Gated DeltaNet or an attention block "
-            "(transformers 5.15.1 models/qwen3_5/modeling_qwen3_5.py:744-748, read at "
-            ":767-783), so they do not share the one compiled graph a region is written for"
-        ),
         "stack": (
             "its Gated DeltaNet layers mix positions by a short convolution and a recurrence, "
             "never call the attention function, and run in transformers' own code without a "
@@ -144,23 +139,15 @@ Adding a family is its row here and, for each column it leaves ``None``, its cla
 
 
 def family(config: Any) -> str:
-    """The key of the family a transformers configuration belongs to: the model type of its text
-    decoder, ``config.get_text_config().model_type``.
+    """The key of the family a configuration belongs to: the model type of its text decoder.
 
-    One checkpoint reports different model types by how it is loaded, and the key must be the
-    same for all of them. A Qwen3.5 checkpoint declares ``qwen3_5``; ``AutoModelForCausalLM``
-    loads one as ``Qwen3_5ForCausalLM`` with its text configuration (transformers 5.15.1
-    ``models/auto/auto_factory.py:388-396``, in ``from_pretrained``), which reports
-    ``qwen3_5_text`` (``models/qwen3_5/configuration_qwen3_5.py:56``), while its image-text class
-    keeps the configuration that reports ``qwen3_5`` (``:170``). ``PreTrainedConfig.get_text_config``
-    (``configuration_utils.py:1302``) returns the text section of a composite configuration and
-    the configuration itself otherwise, so this gives one key for the checkpoint's configuration,
-    for the text model and for the image-text model: ``qwen3_5_text``, ``gemma4_text``,
-    ``gpt_oss``, ``llama``, ``mistral``, ``qwen2`` and ``qwen3``.
-
-    A reader that holds a ``config.json`` as a mapping, where transformers may not be imported,
-    reads ``config.get("text_config", config)["model_type"]``, which is the same key for every
-    family in :data:`FAMILIES`: ``get_text_config`` also knows the section names ``decoder``,
-    ``generator`` and ``text_encoder`` (``configuration_utils.py:1322-1345``), and none of these
-    families uses one."""
-    return config.get_text_config().model_type
+    Accepts both a transformers ``PretrainedConfig`` (via ``get_text_config().model_type``)
+    and a plain mapping parsed from ``config.json``."""
+    if isinstance(config, dict):
+        text = config.get("text_config")
+        if isinstance(text, dict) and "model_type" in text:
+            return str(text["model_type"])
+        return str(config.get("model_type", ""))
+    getter = getattr(config, "get_text_config", None)
+    text_cfg = getter() if callable(getter) else config
+    return str(getattr(text_cfg, "model_type", ""))

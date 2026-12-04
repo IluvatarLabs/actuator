@@ -1,0 +1,235 @@
+"""Unified protocol and base types for zero-config RL environments.
+
+Every Actuator RL environment — built-in starter environments, ``verifiers`` adapters,
+Harbor container task sets, and custom user environments — implements
+:class:`RolloutEnvironment`. That lets both single-GPU colocated GRPO and the decoupled
+asynchronous rollout orchestrator drive single-turn and multi-turn episodes identically.
+
+Stdlib-only so ``actuator.probes`` stays importable with zero ML dependencies.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from abc import ABC, abstractmethod
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+__all__ = [
+    "EnvironmentTask",
+    "RolloutEnvironment",
+    "StepResult",
+    "ToolCall",
+    "ToolResult",
+    "completion_text",
+    "strip_think_block",
+]
+
+_THINK_OPEN = "<think>"
+_THINK_CLOSE = "</think>"
+
+
+@dataclass(frozen=True)
+class EnvironmentTask:
+    """One task instance served by a :class:`RolloutEnvironment`."""
+
+    prompt: str | list[dict[str, Any]]
+    answer: Any = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+    task_id: str = ""
+    system_prompt: str | None = None
+
+    def to_messages(self) -> list[dict[str, Any]]:
+        """Render the task's initial conversation messages."""
+        messages: list[dict[str, Any]] = []
+        if self.system_prompt:
+            messages.append({"role": "system", "content": self.system_prompt})
+        if isinstance(self.prompt, str):
+            messages.append({"role": "user", "content": self.prompt})
+        else:
+            for msg in self.prompt:
+                messages.append(dict(msg))
+        return messages
+
+    def to_row(self) -> dict[str, Any]:
+        """Convert to a dataset row dictionary suitable for GRPO trainers."""
+        row: dict[str, Any] = {
+            "prompt": self.to_messages(),
+            "task_id": self.task_id,
+        }
+        if self.answer is not None:
+            row["answer"] = self.answer
+        for key, value in self.metadata.items():
+            if key not in row:
+                row[key] = value
+        return row
+
+
+@dataclass
+class ToolCall:
+    """One structured tool invocation parsed from an assistant turn."""
+
+    name: str
+    arguments: dict[str, Any]
+    call_id: str = ""
+
+
+@dataclass
+class ToolResult:
+    """Result returned by executing one :class:`ToolCall`."""
+
+    call_id: str
+    name: str
+    content: str
+    is_error: bool = False
+
+
+@dataclass
+class StepResult:
+    """Outcome of advancing an environment by one assistant turn."""
+
+    observation: str = ""
+    reward: float = 0.0
+    done: bool = True
+    tool_results: list[ToolResult] = field(default_factory=list)
+    info: dict[str, Any] = field(default_factory=dict)
+
+
+def completion_text(completion: Any) -> str:
+    """Extract the assistant's text content from a string or TRL message list."""
+    if completion is None:
+        return ""
+    if isinstance(completion, str):
+        return completion
+    if isinstance(completion, Sequence) and completion:
+        # Prefer the last assistant message when given a multi-turn trajectory.
+        for item in reversed(completion):
+            if isinstance(item, Mapping) and item.get("role") == "assistant":
+                content = item.get("content", "")
+                if isinstance(content, str):
+                    return content
+        last = completion[-1]
+        if isinstance(last, Mapping):
+            content = last.get("content", "")
+            return content if isinstance(content, str) else str(content)
+    return str(completion)
+
+
+def strip_think_block(text: str) -> str | None:
+    """Strip ``<think>...</think>`` reasoning blocks.
+
+    Returns ``None`` if a ``<think>`` tag was opened without a matching ``</think>``
+    closing tag (truncated reasoning — treated as unscorable/zero rather than leaking
+    partial thoughts as a final answer).
+    """
+    if not text:
+        return ""
+    if _THINK_OPEN in text and _THINK_CLOSE not in text:
+        return None
+    if _THINK_CLOSE in text:
+        return text.rsplit(_THINK_CLOSE, 1)[-1].strip()
+    return text.strip()
+
+
+def extract_fenced_block(text: str, languages: Sequence[str] = ()) -> str | None:
+    """Return the content of the last fenced code block matching ``languages`` (or any)."""
+    pattern = re.compile(r"```([a-zA-Z0-9_+-]*)\s*\n(.*?)```", re.DOTALL)
+    matches = list(pattern.finditer(text))
+    if not matches:
+        return None
+    wanted = {lang.lower() for lang in languages}
+    if wanted:
+        for match in reversed(matches):
+            if match.group(1).strip().lower() in wanted:
+                return match.group(2).strip()
+    return matches[-1].group(2).strip()
+
+
+class RolloutEnvironment(ABC):
+    """Unified interface for single-turn and multi-turn RL environments."""
+
+    name: str = ""
+    description: str = ""
+    multi_turn: bool = False
+    max_turns: int = 1
+    tools_schema: list[dict[str, Any]] = []
+
+    @abstractmethod
+    def tasks(self) -> list[EnvironmentTask]:
+        """Return the environment's starter/loaded tasks."""
+
+    def dataset_rows(self) -> list[dict[str, Any]]:
+        """Return dataset rows ready for ``GRPOTrainer`` or ``AsyncRolloutOrchestrator``."""
+        return [task.to_row() for task in self.tasks()]
+
+    def reset(self, task: EnvironmentTask | Mapping[str, Any]) -> Any:
+        """Initialize per-episode mutable state for ``task``."""
+        if isinstance(task, EnvironmentTask):
+            return {"task": task, "turns": 0, "history": []}
+        return {"task": task, "turns": 0, "history": []}
+
+    def step(
+        self,
+        state: Any,
+        response: str,
+        tool_calls: Sequence[ToolCall] | None = None,
+    ) -> StepResult:
+        """Advance one turn. Single-turn environments finish immediately and score."""
+        task = state["task"] if isinstance(state, Mapping) else state
+        reward = self.score(state, response, task)
+        return StepResult(observation="", reward=reward, done=True)
+
+    @abstractmethod
+    def score(
+        self,
+        state: Any,
+        completion: Any,
+        task: EnvironmentTask | Mapping[str, Any] | None = None,
+    ) -> float:
+        """Return a scalar reward in ``[0.0, 1.0]`` (or ``math.nan`` if unscorable)."""
+
+    def close_episode(self, state: Any) -> None:
+        """Optional cleanup hook invoked when an episode ends or is cancelled."""
+
+    def reward_func(self) -> Callable[..., list[float]]:
+        """Return a TRL-compatible reward callable scoring a batch of completions."""
+        env = self
+
+        def reward(
+            completions: list[Any],
+            prompts: list[Any] | None = None,
+            **columns: Any,
+        ) -> list[float]:
+            count = len(completions)
+            scores: list[float] = []
+            for idx in range(count):
+                row: dict[str, Any] = {}
+                if prompts is not None and idx < len(prompts):
+                    row["prompt"] = prompts[idx]
+                for key, values in columns.items():
+                    if isinstance(values, Sequence) and not isinstance(values, (str, bytes)):
+                        if idx < len(values):
+                            row[key] = values[idx]
+                state = env.reset(row)
+                try:
+                    scores.append(float(env.score(state, completions[idx], row)))
+                finally:
+                    env.close_episode(state)
+            return scores
+
+        reward.__name__ = f"env_{self.name.replace('-', '_')}"
+        return reward
+
+    def trl_environment_factory(self) -> Callable[[], Any] | None:
+        """Optional TRL ``GRPOTrainer(environment_factory=...)`` class/factory for tools."""
+        return None
+
+
+def safe_json_loads(text: str) -> tuple[bool, Any]:
+    """Parse JSON safely, returning ``(ok, value)``."""
+    try:
+        return True, json.loads(text)
+    except (ValueError, TypeError):
+        return False, None

@@ -1,64 +1,20 @@
-"""How ``actuator run`` (and ``train``, which ends in it) trains: always in a process of its own,
-the training stage, which exits before the final measurement. This process, the stock CLI process,
-never trains and never imports unsloth (:func:`relaunch`): the pre-spend checks, the run
-directory's claim, the reference measurement (``flows.measure_reference``, which downloads first),
-the training stage as a child under ``flows.TRAINING_STAGE_ENV``, then ``flows.after_training``.
-The training stage is one of:
+"""How ``actuator run`` (and ``train``) executes training: 1-process fast path by default,
+with subprocess isolation ONLY when genuinely needed.
 
-- One process: ``python -m actuator.cli run``, seeing one GPU (:func:`pin_one_card`), so
-  transformers does not spread it over every visible card with DataParallel.
+Single-GPU ``--eval fast`` and ``--eval none`` runs execute directly in one Python/CUDA
+process via :func:`actuator.recipes.pipeline.run_pipeline` — zero cold subprocesses, zero
+16-bit reload spike.
+
+Subprocess isolation (:func:`needs_subprocess`) is kept ONLY for:
+
+- ``--gpus N`` above 1: ``accelerate launch`` with DDP or FSDP2.
+- Dedicated vLLM rollout server GPU (``training.vllm_mode`` in ``server`` / ``async``).
 - ``training.engine: unsloth``: a process whose first import is ``unsloth``
-  (:data:`UNSLOTH_FIRST`), which applies its patches to ``trl``, ``transformers`` and ``peft``
-  only when it is imported before them (unsloth 2026.10.8),
-  with ``UNSLOTH_VLLM_STANDBY=1`` set before it when the recipe asks for GRPO Standby
-  (``adapters/trl/unsloth.standby``).
-- ``--gpus N`` above 1: ``accelerate launch`` with TRL's own packaged configs, DDP
-  (``multi_gpu.yaml``) when the model's training memory fits the smallest GPU it uses, FSDP2
-  (``fsdp2.yaml``) when it does not or when ``--fsdp-offload`` asks for its parameters in CPU
-  memory (accelerate's ``--fsdp_offload_params``). accelerate and the trainers run the
-  distributed job; ``flows.run_recipe`` runs under such a launch (``HANDLED_LAUNCHES``), and its
-  refusals stay the authority on what a launch may train. The unsloth engine runs under DDP
-  only, each process starting with ``unsloth`` (accelerate's ``--no_python`` runs this
-  interpreter on :data:`UNSLOTH_FIRST`), as Unsloth documents ``torchrun --nproc_per_node=N``;
-  FSDP2 runs on the actuator and trl engines.
-
-GRPO, or on-policy distillation, with ``training.vllm_mode: server`` (or GRPO with ``async``,
-which generates the next batch from the same server while the current one trains) runs vLLM's
-server (of the model being trained, which writes the answers) around the training stage only,
-started as TRL 1.14.2 documents it (``trl vllm-serve`` is deprecated and only runs the same
-command), on the last visible GPU, on this computer's loopback address at TRL's default port, and
-the training on ``--gpus`` of the others; the server is stopped when the stage ends, however it
-ends, and before the final measurement.
-
-The checks a one-process run makes before it spends anything are made here first, so their
-refusals exit 2 from this process, and so are those that need the GPUs the run uses: each GPU's
-share of the training (:func:`_check_fit`: a line where a declared value may not fit, a refusal
-only where no batch can), and a model the GPUs and this computer's memory together cannot hold
-whole where the run must (:func:`_refuse_whole_loads`). A
-training stage that refuses writes its sentence to
-``<run>/refused.txt`` (``flows.REFUSED_FILE``); after a failed ``accelerate launch`` this process
-prints it and exits 2, since the launch only says that a process failed. Under
-:func:`stops_on_sigterm` (``actuator run``, and ``train``, which ends in it), a SIGTERM to this
-process stops what it started too (the training stage, and a launch's workers, which torch
-elastic's agent stops on SIGTERM; the vLLM server; the measurement and mlx children, which their
-callers kill when this process is interrupted) and then ends this process as SIGTERM would have,
-so a caller reads the signal (the Job API's cancel).
-
-Without ``-v`` this process prints the short account and connects no other program to the terminal:
-the programs the run starts (the training stage, with what it starts that shares its output, a
-launch's processes and vLLM; a server-mode vLLM server; the processes that measure the original and
-the trained model and merge an adapter) write their output to one file in the run folder,
-:data:`TRAINING_LOG`; what the libraries in this process write while it downloads, measures and
-exports goes there too (:func:`writes_to`); the progress is this process's own (``live.progress``,
-read from the rows training writes); and a program that ends badly shows that file's last lines,
-its path and one sentence (:func:`_crashed`). ``-v`` connects the training stage to the terminal
-instead. What Ctrl-C stops, and in what time, is :func:`_call`'s.
+  (:data:`UNSLOTH_FIRST`) so its patches apply before ``trl``, ``transformers``, and ``peft``.
+- ``--eval strict`` / ``--verify-export``: fresh-process verification of serialized export bytes.
 
 No supervisor: ``subprocess`` and ``try``/``finally``. Nothing here imports torch, accelerate or
-trl itself (``actuator/cli`` is base tier, ``tests/test_import_purity.py``); the pre-spend checks
-ask the adapters, lazily. The GPUs are the ones ``recipes.hardware.detect`` reads from
-``nvidia-smi`` (as accelerate counts them where it must not initialize CUDA,
-``accelerate/utils/environment.py:166-181``, 1.14.0), and TRL's configs are found on disk.
+trl at module level (``actuator/cli`` stays in the base tier).
 """
 
 from __future__ import annotations
@@ -90,8 +46,10 @@ __all__ = [
     "VLLM_URL",
     "LoggedRefusal",
     "check",
+    "check_before_download",
     "check_gpus",
     "inside_launch",
+    "needs_subprocess",
     "pin_one_card",
     "relaunch",
     "report_dir",
@@ -112,10 +70,9 @@ except Exception:
     traceback.print_exc()
     print(
         "actuator: Unsloth failed to import (the error above), so the unsloth engine cannot "
-        "train here; nothing was trained and this run's verdict is unknown. Repair the install "
-        "(from the folder you cloned, run sh scripts/install.sh --source . --with-unsloth, giving "
-        "it a new folder with --dir or deleting actuator-env first), or train on Actuator's own "
-        "engine (training.engine: actuator).",
+        "train here; nothing was trained and this run's verdict is unknown. Install or repair "
+        "Unsloth with: pip install 'actuator[unsloth]', or train on Actuator's own engine "
+        "(training.engine: actuator).",
         file=sys.stderr,
     )
     sys.exit(3)
@@ -211,7 +168,10 @@ def task_folder(recipe: Any) -> Iterator[Path | None]:
     (``multiprocessing.util.get_temp_dir``), and a socket's path is held to 108 bytes on Linux
     (``unix(7)``). What else keeps a cache there starts afresh on such a run (torch inductor's,
     ``<tmp>/torchinductor_<user>``)."""
-    from actuator.recipes.schema import HARBOR
+    try:
+        from actuator.recipes.schema import HARBOR
+    except ImportError:
+        HARBOR = "harbor:"
 
     if not str(recipe.transform.environment or "").startswith(HARBOR):
         yield None
@@ -350,7 +310,10 @@ def trains_to_end(run_dir: str | Path) -> bool:
     a run."""
     import yaml
 
-    from actuator.recipes.train import RECIPE_FILENAME
+    try:
+        from actuator.recipes.train import RECIPE_FILENAME
+    except ImportError:
+        RECIPE_FILENAME = "recipe.yaml"
 
     written = Path(run_dir) / RECIPE_FILENAME
     if not written.is_file():
@@ -368,7 +331,13 @@ def request_stop(run_dir: str | Path) -> Path:
     when the run has already ended (its receipt is written, or the refusal that ended it,
     ``flows.REFUSED_FILE``), or when it trains on the mlx engine (:func:`trains_to_end`):
     nothing would read the file."""
-    from actuator.recipes.flows import REFUSED_FILE
+    try:
+        from actuator.recipes.pipeline import REFUSED_FILE
+    except ImportError:
+        try:
+            from actuator.recipes.flows import REFUSED_FILE
+        except ImportError:
+            REFUSED_FILE = "refused.txt"
 
     run = Path(run_dir)
     if not run.is_dir():
@@ -424,20 +393,11 @@ def check(
 ) -> list[tuple[str, int | None]]:
     """Refuse a launch this machine cannot make, before anything is spent, and return the GPUs
     it uses (none listed: the run is one process, as it is). ``training.vllm_mode: async`` trains
-    in one process beside the server's card, so it is refused with ``--gpus`` above 1."""
+    across ``gpus`` processes (1..M DDP/FSDP2) beside 1 dedicated vLLM server GPU."""
     check_gpus(gpus, fsdp_offload=fsdp_offload)
     count = 1 if gpus is None else gpus
     _refuse_vllm(recipe)
     server = _serves(recipe)
-    if server and count > 1 and recipe.trainer_settings.vllm_mode == "async":
-        # The trainer refuses any distributed launch (TRL's generation runs collectives a
-        # background thread cannot share, async_grpo.PrefetchGRPOTrainer), only once it is built.
-        raise ActuatorRefusal(
-            f"--gpus {count}: training.vllm_mode: async generates the next batch in the "
-            f"background of one training process, which a launch on several GPUs cannot share. "
-            f"Use --gpus 1, which trains on one GPU and serves vLLM from another, or vllm_mode: "
-            f"server to train on several. Nothing was run."
-        )
     if count == 1 and not server:
         return []
     problem = _offload_problem(recipe, count) if fsdp_offload else None
@@ -492,41 +452,134 @@ def _refuse_count(needed: int, asked: str, cards: list[tuple[str, int | None]]) 
         )
 
 
+def _eval_mode_of(recipe: Any, args: Any = None) -> str:
+    """Resolve effective eval mode (``fast`` | ``strict`` | ``none``) from CLI args and recipe."""
+    if args is not None:
+        if getattr(args, "no_eval", False):
+            return "none"
+        if getattr(args, "verify_export", False):
+            return "strict"
+        explicit = getattr(args, "eval_mode", None)
+        if explicit in ("fast", "strict", "none"):
+            return str(explicit)
+    recipe_mode = getattr(recipe, "eval_mode", None)
+    if recipe_mode in ("fast", "strict", "none"):
+        return str(recipe_mode)
+    return "fast"
+
+
+def needs_subprocess(recipe: Any, args: Any) -> bool:
+    """Return True ONLY when subprocess isolation is genuinely required.
+
+    Subprocess isolation is kept for:
+    - Multi-GPU distributed runs (``--gpus >= 2`` via ``accelerate launch``)
+    - Dedicated vLLM rollout servers (``vllm_mode`` in ``server`` / ``async``)
+    - ``--engine unsloth`` (requires ``import unsloth`` before ``transformers``/``trl``)
+    - ``--eval strict`` / ``--verify-export`` (fresh-process verification of serialized bytes)
+
+    Single-GPU ``--eval fast`` and ``--eval none`` runs execute directly in one Python/CUDA
+    process via :func:`actuator.recipes.pipeline.run_pipeline`.
+    """
+    gpus = getattr(args, "gpus", None) or 1
+    if gpus >= 2:
+        return True
+    if _serves(recipe):
+        return True
+    engine = getattr(getattr(recipe, "trainer_settings", None), "engine", None)
+    if engine == "unsloth":
+        return True
+    if _eval_mode_of(recipe, args) == "strict":
+        return True
+    return False
+
+
+def _pipeline_runner() -> Any:
+    try:
+        from actuator.recipes.pipeline import run_pipeline
+
+        return run_pipeline
+    except ImportError:
+        try:
+            from actuator.recipes import flows
+
+            return getattr(flows, "run_pipeline", None)
+        except ImportError:
+            return None
+
+
+def _result_exit_code(result: Any) -> int:
+    from actuator.cli._main import EXIT_BLOCKED, EXIT_OK
+
+    if isinstance(result, int):
+        return result
+    code = getattr(result, "exit_code", None)
+    if isinstance(code, int):
+        return code
+    if getattr(result, "blocked", False):
+        return EXIT_BLOCKED
+    gate = getattr(result, "ship_gate", None) or getattr(result, "verdict", None)
+    if isinstance(gate, dict) and gate.get("blocks_export"):
+        return EXIT_BLOCKED
+    if getattr(gate, "blocks_export", False):
+        return EXIT_BLOCKED
+    return EXIT_OK
+
+
+def _run_single_process(args: Any, recipe: Any) -> int:
+    """1-process fast path for single-GPU ``--eval fast`` and ``--eval none`` runs."""
+    plain = not getattr(args, "verbose", False)
+    pinned = pin_one_card(plain=plain)
+    if pinned:
+        print(pinned, flush=True)
+
+    with writes_to(Path(os.devnull) if plain else None):
+        cards = check(recipe, 1, fsdp_offload=False)
+        _refuse_before_spending(recipe, args)
+        check_before_download(recipe, cards, 1, offload=False, eval_mode=_eval_mode_of(recipe, args))
+
+    run_dir = report_dir(args, recipe)
+    overwrite = bool(getattr(args, "overwrite", False))
+    eval_mode = _eval_mode_of(recipe, args)
+    strict_gate = (
+        True
+        if getattr(args, "strict_gate", False)
+        else bool(getattr(recipe, "strict_gate", False))
+    )
+    export_mode = getattr(args, "export_mode", None) or getattr(recipe, "export_mode", "adapter")
+    canary = True if getattr(args, "canary", False) else bool(getattr(recipe, "canary", False))
+    judge = getattr(args, "judge", None) or getattr(recipe, "judge", None)
+
+    args.claimed = run_dir
+    runner = _pipeline_runner()
+    if runner is not None:
+        result = runner(
+            recipe,
+            out_dir=run_dir,
+            overwrite=overwrite,
+            dry_run=bool(getattr(args, "dry_run", False)),
+            eval_mode=eval_mode,
+            strict_gate=strict_gate,
+            export_mode=export_mode,
+            canary=canary,
+            judge=judge,
+        )
+        return _result_exit_code(result)
+
+    from actuator.recipes.flows import run_recipe
+
+    return run_recipe(args)
+
+
 def relaunch(args: Any, recipe: Any) -> int:
-    """Run ``args`` (an ``actuator run``) as the parent of its training stage, and return the
-    run's exit code. This process never trains and never imports
-    unsloth: it makes the pre-spend checks, claims the run directory, measures the reference
-    (``flows.measure_reference``, which downloads first), starts the training stage as a child
-    with ``flows.TRAINING_STAGE_ENV`` set to the run directory, waits for it, and then runs
-    ``flows.after_training`` (the final measurement, the gate, the export, the receipt).
-
-    A training process that stays alive cannot reliably give the card back (Unsloth 2026.10.8's
-    trainer keeps a reference to the model), so the stage exits before the final measurement, as
-    Axolotl's train, merge-lora and evaluate are separate commands and TRL's ``sft.py`` trains,
-    saves and exits.
-
-    Without ``-v`` its lines are the short account's (``_main._cmd_run``): what it decided, in
-    plain words, a line for the original model that ends once its scores are in, the progress,
-    and a line for the trained model, each printed once nothing can refuse before that work; the
-    libraries' output and every program's the run starts go to :data:`TRAINING_LOG` (the module
-    doc). ``-v`` prints every line with its detail, and connects the training stage to the
-    terminal. ``args.claimed`` is set to the run directory once it is claimed, for the lines Ctrl-C
-    prints (``_main._stopped``). Once the training stage has started, however this ends, the
-    scored export it may have written (``flows.SCORED_EXPORT``) does not outlive a run that wrote
-    no receipt (:func:`_discard_scored`): the final stages promote it, or keep it where the gate
-    blocked the export and the receipt names it (``flows.export_stage``).
-
-    A run that plays a container task set runs in its task folder (:func:`task_folder`): the
-    task containers the training stage left are removed once it has ended, and those a
-    measurement left once it has ended (``flows.run_measurement``), however each ended
-    (:func:`after_playing`); after a SIGKILL of this process they are removed only under the Job
-    API, once the job's process has ended (:data:`TASKS_PARENT_ENV`)."""
+    """Execute ``args`` via the 1-process fast path or isolated subprocess when needed."""
     with task_folder(recipe):
+        if not needs_subprocess(recipe, args):
+            return _run_single_process(args, recipe)
         return _relaunch(args, recipe)
 
 
 def _relaunch(args: Any, recipe: Any) -> int:
-    """:func:`relaunch`, inside the run's task folder."""
+    """Subprocess-isolated execution for multi-GPU, Unsloth, vLLM server, or ``--eval strict``."""
     from actuator.audit.receipt import RECEIPT_FILENAME
     from actuator.cli._main import EXIT_OK
     from actuator.cli.live import progress
@@ -536,88 +589,70 @@ def _relaunch(args: Any, recipe: Any) -> int:
     gpus = getattr(args, "gpus", None)
     gpus = 1 if gpus is None else gpus  # `check` refuses fewer than 1
     offload = bool(getattr(args, "fsdp_offload", False))
+    overwrite = bool(getattr(args, "overwrite", False))
+    eval_mode = _eval_mode_of(recipe, args)
     server = _serves(recipe)
     if gpus == 1 and not server:
         # Before `check`, whose vLLM check may be the first to start CUDA.
         pinned = pin_one_card(plain=plain)
         if pinned:
             print(pinned, flush=True)
-    # The checks read the model's config and tokenizer, which a first run downloads. They come
-    # before the run directory is claimed (`claim_run_dir`, below), which may yet refuse an
-    # `actuator run`'s folder, so what the libraries print meanwhile is not kept.
     with writes_to(Path(os.devnull) if plain else None):
         cards = check(recipe, gpus, fsdp_offload=offload)
-        _refuse_before_spending(recipe, args)  # before processes or a server are started
+        _refuse_before_spending(recipe, args)
     if server:
-        # A taken port is a pre-spend fact of every server-mode launch: refused here, before the
-        # parent's first download, `measure_reference`'s.
         _refuse_taken_port()
-    train_on = (cards[:-1] if server else cards)[:gpus]  # exactly --gpus to train on
+    train_on = (cards[:-1] if server else cards)[:gpus]
     if len(train_on) < len(cards):
-        # This process, and all it starts, sees only the cards the run trains on (the vLLM
-        # server is given its own below), so the reference measured here, the training and the
-        # final measurement run on one list of cards, not CUDA's first ones.
         os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(card for card, _ in train_on)
-    # The run's own claim, made here so that a directory holding an earlier record is refused
-    # at once (an old hand-off, `TRAINED_FILE`, is one of `RUN_ARTIFACTS`), and a refusal found
-    # after the training stage is this run's: an old `REFUSED_FILE`, which is no record, goes.
+
+    target_root = Path(args.out or recipe.report)
+    if overwrite:
+        target_dir = target_root / (getattr(args, "new_run_id", None) or "")
+        if target_dir.is_dir():
+            for artifact in getattr(flows, "RUN_ARTIFACTS", ()):
+                victim = target_dir / artifact
+                if victim.is_dir() and not victim.is_symlink():
+                    _discard_scored(victim)
+                elif victim.exists():
+                    victim.unlink(missing_ok=True)
     run_dir = flows.claim_run_dir(
-        Path(args.out or recipe.report), new_run_id=getattr(args, "new_run_id", None)
+        target_root, new_run_id=getattr(args, "new_run_id", None)
     )
     args.claimed = run_dir
-    (run_dir / flows.REFUSED_FILE).unlink(missing_ok=True)
+    refused_file = getattr(flows, "REFUSED_FILE", "refused.txt")
+    (run_dir / refused_file).unlink(missing_ok=True)
     log = run_dir / TRAINING_LOG if plain else None
     config = (
         _accelerate_config(recipe, train_on, offload=offload, plain=plain) if gpus > 1 else None
     )
-    # Before the download: each GPU's share of the training (a line, or a refusal where no batch
-    # can fit), then the measurements' whole load and the host's.
-    check_before_download(recipe, cards, gpus, offload=offload)
-    # The one-process step before the training stage (Axolotl's preprocess-before-launch rule,
-    # docs/getting-started.qmd:147-155): the download, then the reference measured into its
-    # cache at the report root (again, once, under --no-cache, which is not passed on). The
-    # training stage and `after_training` read it there; under --gpus N the writer rank starts
-    # with its peers rather than measuring while they wait. In server mode this
-    # is before the vLLM server starts, which would otherwise fetch the model itself.
-    # Its scores may be read from the cache: on a terminal the line then ends saying they were
-    # measured before, not " done" as after a measurement; the account at the run's end says where
-    # they came from and how to measure them again.
-    doing = "getting its scores first, to compare yours against (downloading it if needed) ..."
-    try:
-        with saying(labelled("Original", [doing])[0] if plain else None, log) as ending:
-            recipe = flows.measure_reference(
-                recipe,
-                Path(args.out or recipe.report),
-                use_cache=not getattr(args, "no_cache", False),
-                verbose=bool(getattr(args, "verbose", False)),  # its download: and baseline: lines
-                log=log,
-            )
-            if flows.reference_was_cached():
-                ending[0] = " already measured"
-    except flows.ChildFailed as failed:  # its output is in the log (only without -v)
-        return _crashed(failed.log, failed.ended)
+    check_before_download(recipe, cards, gpus, offload=offload, eval_mode=eval_mode)
+
+    if eval_mode != "none" and hasattr(flows, "measure_reference"):
+        doing = "getting its scores first, to compare yours against (downloading it if needed) ..."
+        try:
+            with saying(labelled("Original", [doing])[0] if plain else None, log) as ending:
+                recipe = flows.measure_reference(
+                    recipe,
+                    target_root,
+                    use_cache=not getattr(args, "no_cache", False),
+                    verbose=bool(getattr(args, "verbose", False)),
+                    log=log,
+                )
+                if flows.reference_was_cached():
+                    ending[0] = " already measured"
+        except flows.ChildFailed as failed:
+            return _crashed(failed.log, failed.ended)
     argv = _run_argv(args, recipe)
     unsloth = recipe.trainer_settings.engine == "unsloth"
     if gpus > 1:
         command = [sys.executable, "-m", "accelerate.commands.launch", "--num_processes"]
         command += [str(gpus), "--config_file", str(config)]
         if recipe.trainer_settings.dtype is not None:
-            # A declared dtype lane trains without autocast (bf16 and fp16 off); TRL's configs
-            # say `mixed_precision: bf16`, which accelerate exports and transformers adopts when
-            # both are off (accelerate 1.14.0 utils/launch.py:284; transformers 5.15.0
-            # training_args.py:1568-1572). The command line's value wins over the config's
-            # (commands/launch.py:1281-1287).
             command += ["--mixed_precision", "no"]
         if offload:
-            # A typed flag wins over the config's `fsdp_offload_params: false` (accelerate 1.14.0
-            # commands/utils.py:33-37 records it, commands/launch.py:1263-1270 keeps it), and
-            # reaches the FSDP2 plugin as FSDP_OFFLOAD_PARAMS (utils/launch.py:316).
             command += ["--fsdp_offload_params", "true"]
         if unsloth:
-            # Each process's first import is unsloth: accelerate runs this interpreter on
-            # UNSLOTH_FIRST (`--no_python`: the script is the program, its arguments follow;
-            # accelerate 1.14.0 commands/launch.py:356-360, torch 2.13
-            # distributed/run.py:944-967).
             command += ["--no_python", sys.executable, "-c", UNSLOTH_FIRST, *argv]
         else:
             command += ["-m", "actuator.cli", *argv]
@@ -625,39 +660,40 @@ def _relaunch(args: Any, recipe: Any) -> int:
         command = [sys.executable, "-c", UNSLOTH_FIRST, *argv]
     else:
         command = [sys.executable, "-m", "actuator.cli", *argv]
+    original_sources = getattr(recipe, "original_sources", None)
     env = {
         **os.environ,
-        flows.TRAINING_STAGE_ENV: str(run_dir),
-        flows.ORIGINAL_SOURCES_ENV: json.dumps(recipe.original_sources, sort_keys=True),
-        **playing(),  # a container task set's run: its task folder (task_folder)
+        getattr(flows, "TRAINING_STAGE_ENV", "ACTUATOR_TRAINING_STAGE"): str(run_dir),
+        **(
+            {
+                getattr(flows, "ORIGINAL_SOURCES_ENV", "ACTUATOR_ORIGINAL_SOURCES"): json.dumps(
+                    original_sources, sort_keys=True
+                )
+            }
+            if original_sources
+            else {}
+        ),
+        **playing(),
     }
     if log is not None:
-        # Python holds a file's output in a buffer until it fills: the log is written as it
-        # goes, so a crash's last lines are in it (as the Job API runs its jobs); a value the
-        # user set stands.
         env.setdefault("PYTHONUNBUFFERED", "1")
     if unsloth:
         from actuator.adapters.trl.unsloth import standby
 
         if standby(recipe):
-            # Unsloth reads it as it is first imported, which is the child's first line (GRPO
-            # Standby: vLLM and training share the GPU's memory in turn); a value the user set
-            # stands.
             env.setdefault("UNSLOTH_VLLM_STANDBY", "1")
     if server:
         env[SERVER_ENV] = VLLM_URL
-        # TRL gives vLLM this process's address for the weight-sync rendezvous
-        # (vllm_client.py:719, vLLM's get_ip); loopback, as the server is bound.
         env["VLLM_HOST_IP"] = VLLM_HOST
-    # The vLLM server around the training stage only, and the progress around the stage itself,
-    # so its row ends before the server's or the stage's own last word, or Ctrl-C's.
     around = _vllm_server(recipe, cards[-1][0], plain=plain, log=log) if server else None
+    progress_file = getattr(flows, "PROGRESS_FILE", "metrics.jsonl")
     shown = progress(
-        run_dir / flows.PROGRESS_FILE, out=sys.stdout, tty=sys.stdout.isatty(), plain=plain
+        run_dir / progress_file, out=sys.stdout, tty=sys.stdout.isatty(), plain=plain
     )
     stopping = "the training ..." if gpus == 1 else (
         f"the training on {gpus} GPUs; this can take up to a minute ..."
     )
+    scored_export = getattr(flows, "SCORED_EXPORT", "export-native.scoring")
     try:
         try:
             with around or contextlib.nullcontext():
@@ -669,28 +705,24 @@ def _relaunch(args: Any, recipe: Any) -> int:
                     showing=shown,
                     stopping=labelled("Stopping", [stopping])[0],
                 )
-                # The stage's own last lines, read before a vLLM server's shutdown lines join the
-                # file.
                 tail = _last_lines(log) if log is not None and code != 0 else None
         finally:
-            after_playing()  # the stage has ended, however it ended (_call)
+            after_playing()
         code = _exit_code(code, run_dir, gpus, log, tail=tail, args=args)
         if code != EXIT_OK:
             return code
-        if plain:
-            print("Measuring your model the same way ...", flush=True)
-        try:
-            with writes_to(log):
-                return flows.after_training(recipe, run_dir, args, log=log)
-        except flows.ChildFailed as failed:  # its output is in the log (only without -v)
-            return _crashed(failed.log, failed.ended)
+        if hasattr(flows, "after_training"):
+            if plain and eval_mode != "none":
+                print("Measuring your model the same way ...", flush=True)
+            try:
+                with writes_to(log):
+                    return flows.after_training(recipe, run_dir, args, log=log)
+            except flows.ChildFailed as failed:
+                return _crashed(failed.log, failed.ended)
+        return code
     finally:
-        # The trained model's scored bytes, left where nothing will read them: by a stage a
-        # signal ended before its own handlers ran, or by this process ending between the stage
-        # and the final stages. After those stages, which end with the receipt, they are
-        # promoted, or kept where the gate blocked the export (flows.export_stage).
         if not (run_dir / RECEIPT_FILENAME).is_file():
-            _discard_scored(run_dir / flows.SCORED_EXPORT)
+            _discard_scored(run_dir / scored_export)
 
 
 def _discard_scored(folder: Path) -> None:
@@ -758,33 +790,26 @@ def visible_gpus() -> list[tuple[str, int | None]]:
 
 
 def _refuse_before_spending(recipe: Any, args: Any) -> None:
-    """The checks a one-process ``run`` makes before it measures anything
-    (``flows.run_recipe``), made in the process that launches, so that their refusals exit 2
-    from it rather than inside ``accelerate launch``, whose exit says only that a process
-    failed: the document's own (``validate_document``: compile, ``refuse_before_spending``, the
-    packs' bytes), the ``--qualify-every`` request's, and what this machine lacks: the engine's
-    own check (``flows.refuse_unavailable_engine``, the mlx engine's machine and model), asked
-    before the parent downloads and measures, and the appliance's
-    ``refuse_unavailable``, asked through the adapter, as ``train`` asks it. The
-    launch's own refusals (``flows._writes_the_record``) need the launched processes' state and
-    stay with them; they reach this process through ``flows.REFUSED_FILE``. The document's checks
-    count the processes this launch starts (``--gpus``; GRPO's group rule), since
-    ``WORLD_SIZE`` is unset here."""
-    from actuator.recipes.flows import (
-        refuse_sampling_request,
-        refuse_unavailable_engine,
-        validate_document,
-    )
-
+    """Pre-spend recipe and machine checks before launching or downloading."""
     gpus = getattr(args, "gpus", None) or 1
-    # Its report is the contract's; `run` reads it there.
-    compiled, _ = validate_document(recipe, processes=gpus)
-    refuse_sampling_request(compiled, getattr(args, "qualify_every", None))
-    refuse_unavailable_engine(recipe)  # before the early returns: the mlx engine needs no torch
-    if recipe.transform.backend != "trl":
+    try:
+        from actuator.recipes import pipeline as _mod
+    except ImportError:
+        try:
+            from actuator.recipes import flows as _mod
+        except ImportError:
+            _mod = None
+    if _mod is not None:
+        validate_fn = getattr(_mod, "validate_document", None)
+        if validate_fn is not None:
+            validate_fn(recipe, processes=gpus)
+        refuse_engine = getattr(_mod, "refuse_unavailable_engine", None)
+        if refuse_engine is not None:
+            refuse_engine(recipe)
+    if getattr(getattr(recipe, "transform", None), "backend", "trl") != "trl":
         return
     if importlib.util.find_spec("torch") is None or importlib.util.find_spec("trl") is None:
-        return  # nothing here can train it; `_accelerate_config` says what to install
+        return
     from actuator.adapters.trl.appliance import refuse_unavailable
 
     refuse_unavailable(recipe)
@@ -810,10 +835,14 @@ def _refuse_vllm(recipe: Any) -> None:
 
 
 def inside_launch() -> bool:
-    """Whether this process is a training stage a launcher started: the child :func:`relaunch`
-    starts (``flows.TRAINING_STAGE_ENV``; a server-mode run's also carries :data:`SERVER_ENV`),
-    or a rank of ``accelerate launch`` (``RANK``). The launching process checked for it."""
-    from actuator.recipes.flows import TRAINING_STAGE_ENV
+    """Whether this process is a training stage a launcher started."""
+    try:
+        from actuator.recipes.pipeline import TRAINING_STAGE_ENV
+    except ImportError:
+        try:
+            from actuator.recipes.flows import TRAINING_STAGE_ENV
+        except ImportError:
+            TRAINING_STAGE_ENV = "ACTUATOR_TRAINING_STAGE"
 
     return any(name in os.environ for name in (TRAINING_STAGE_ENV, SERVER_ENV, "RANK"))
 
@@ -841,14 +870,25 @@ def _serves(recipe: Any) -> bool:
 
 
 def _run_argv(args: Any, recipe: Any) -> list[str]:
-    """``args`` as the ``actuator run`` command line the training stage runs: the recipe and
-    every option ``run`` reads but ``--gpus`` and ``--live``, which this launch has handled, and
-    ``--no-cache``, which this process honoured when it measured the reference."""
+    """``args`` as the ``actuator run`` command line the isolated training stage executes."""
     argv = ["run", str(args.recipe), "--out", str(args.out or recipe.report)]
     if getattr(args, "new_run_id", None):
         argv += ["--new-run-id", args.new_run_id]
-    if getattr(args, "qualify_every", None) is not None:
-        argv += ["--qualify-every", str(args.qualify_every)]
+    eval_mode = _eval_mode_of(recipe, args)
+    if eval_mode:
+        argv += ["--eval", eval_mode]
+    judge = getattr(args, "judge", None) or getattr(recipe, "judge", None)
+    if judge and eval_mode != "none":
+        argv += ["--judge", str(judge)]
+    if getattr(args, "strict_gate", False):
+        argv.append("--strict-gate")
+    export_mode = getattr(args, "export_mode", None)
+    if export_mode:
+        argv += ["--export", str(export_mode)]
+    if getattr(args, "canary", False):
+        argv.append("--canary")
+    if getattr(args, "overwrite", False):
+        argv.append("--overwrite")
     if getattr(args, "verbose", False):
         argv.append("--verbose")
     return argv
@@ -899,23 +939,25 @@ def _accelerate_config(
 
 
 def check_before_download(
-    recipe: Any, cards: list[tuple[str, int | None]], gpus: int, *, offload: bool
+    recipe: Any,
+    cards: list[tuple[str, int | None]],
+    gpus: int,
+    *,
+    offload: bool,
+    eval_mode: str = "fast",
 ) -> None:
-    """The checks a run makes before its download, on the GPUs it trains on: of ``cards``
-    (:func:`check`'s list) the first ``gpus``, less the vLLM server's card, the last; with none
-    listed, the one card this process sees. Each GPU's share of the training (:func:`_check_fit`:
-    a line, or a refusal where no batch can fit), then the measurements' whole load and the
-    host's (:func:`_refuse_whole_loads`), sharded on the route the launch takes, FSDP2 under
-    ``--fsdp-offload`` or where the training does not fit one GPU (:func:`_accelerate_config`'s
-    rule). The launch calls it, and so does ``actuator train --dry-run --json`` for its preview,
-    so the preview's ``refused`` is the refusal the run gives before its download, from the one
-    check on the same cards."""
+    """Pre-download GPU memory fit and whole-load checks on the cards the run trains on."""
     train_on = (cards[:-1] if _serves(recipe) else cards)[:gpus]
     used = train_on or visible_gpus()[:1]  # one process: the card `pin_one_card` left it
     sharded = gpus > 1 and (offload or _shared_or_whole(recipe, train_on)[0] == "fsdp2")
     _check_fit(recipe, used, offload=offload)
     _refuse_whole_loads(
-        recipe, used, sharded=sharded, offload=offload, quantization=recipe.quantization
+        recipe,
+        used,
+        sharded=sharded,
+        offload=offload,
+        quantization=getattr(recipe, "quantization", None),
+        eval_mode=eval_mode,
     )
 
 
@@ -1183,6 +1225,7 @@ def _refuse_whole_loads(
     offload: bool,
     quantization: str | None,
     quiet: bool = False,
+    eval_mode: str = "fast",
 ) -> None:
     """Refuse, before the download, a run whose model this machine cannot hold whole where the
     run holds it whole: the measurements before and after training load it in their precision
@@ -1241,14 +1284,20 @@ def _refuse_whole_loads(
         return  # nothing here measures it; the run says what to install
     from actuator.eval.spec import lm_eval_task
     from actuator.recipes import hardware, memory
-    from actuator.recipes.flows import _scoring_numerics
+
+    try:
+        from actuator.recipes.flows import _scoring_numerics
+    except ImportError:
+        _scoring_numerics = None
 
     settings = recipe.trainer_settings
     try:
         config = memory.read_config(recipe.model)
-        # A checkpoint stored in 4 bits loads in 4 bits to train, and dequantized to be measured.
         quantization = quantization or memory.stored_quantization(config)
-        device, dtype = _scoring_numerics(recipe)
+        if _scoring_numerics is not None:
+            device, dtype = _scoring_numerics(recipe)
+        else:
+            device, dtype = settings.device or "cuda", settings.dtype
         loaded = memory.weights(config, dtype=dtype)
         base = settings.dtype or (None if recipe.lora is not None else "float32")
         built = memory.weights(config, dtype=base, quantization=quantization, sharded=sharded)
@@ -1256,10 +1305,12 @@ def _refuse_whole_loads(
         return
     measured = loaded + memory.OVERHEAD
     sizes = [size for _, size in cards]
+    strict_reload = eval_mode == "strict"
     vllm_lm_eval = (
-        recipe.evaluation is not None
+        strict_reload
+        and getattr(recipe, "evaluation", None) is not None
         and recipe.evaluation.vllm
-        and any(lm_eval_task(entry.probe) is not None for entry in recipe.preserve)
+        and any(lm_eval_task(entry.probe) is not None for entry in getattr(recipe, "preserve", ()))
     )
     first = sizes[0] if sizes else None  # lm-eval's vLLM backend: the first GPU, whole
     if vllm_lm_eval and first is not None and measured > first:
@@ -1280,7 +1331,7 @@ def _refuse_whole_loads(
             remedies=({"choose": "model"}, {"set": {"evaluation.vllm": False}}),
         )
     bound = hardware.spill_bound(sizes) if sizes and None not in sizes else None
-    spills = device == "cuda" and bound is not None and measured > bound
+    spills = strict_reload and device == "cuda" and bound is not None and measured > bound
     if spills:
         held = "the GPU" if len(sizes) == 1 else f"the {len(sizes)} GPUs"
         hold = "holds" if len(sizes) == 1 else "hold"
@@ -1399,8 +1450,15 @@ def _exit_code(
     renders one (``_render.render_refusal`` with the recipe's origin map, ``_main._origin_map(args)``:
     each compiled symbol with the recipe key it came from), and any other end is :func:`_crashed`'s,
     with the log's last lines as ``tail`` read them, when given."""
-    from actuator.cli._main import EXIT_CRASH, EXIT_REFUSED, _origin_map
-    from actuator.recipes.flows import REFUSED_FILE
+    from actuator.cli._main import EXIT_CRASH, EXIT_REFUSED
+
+    try:
+        from actuator.recipes.pipeline import REFUSED_FILE
+    except ImportError:
+        try:
+            from actuator.recipes.flows import REFUSED_FILE
+        except ImportError:
+            REFUSED_FILE = "refused.txt"
 
     if log is not None and code != 0:
         try:
@@ -1408,7 +1466,7 @@ def _exit_code(
         except OSError:  # none written: not a refusal
             refused = ""
         if refused:
-            for line in render_refusal(ActuatorRefusal(refused), _origin_map(args)):
+            for line in render_refusal(ActuatorRefusal(refused)):
                 print(line, file=sys.stderr)
             return EXIT_REFUSED
         if code < 0:

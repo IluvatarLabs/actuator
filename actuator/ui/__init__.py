@@ -1,7 +1,6 @@
-"""Actuator's local web app: static files served by ``actuator serve`` from ``static/``.
+"""Actuator Studio frontend package.
 
-The app is plain HTML, CSS and JavaScript with no build step. It talks only to the
-Job API v0 and renders the documents that API returns; it holds no training, evaluation or
-acceptance logic. This package exists so the server can locate ``static/`` through
-``importlib.resources``.
+The React + TypeScript + Vite source lives in ``actuator/ui/web/`` and builds into
+``actuator/ui/static/``, served directly by FastAPI (``actuator serve`` / ``actuator ui``)
+and embedded inside the Tauri 2 desktop application.
 """

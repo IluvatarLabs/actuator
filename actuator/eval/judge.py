@@ -138,6 +138,7 @@ def judge_model(
     evals: list[str],
     data: str | None = None,
     out: str | Path,
+    strict_gate: bool = False,
 ) -> Path:
     """Judge ``model_dir`` against ``against`` (a model directory, or ``owner/repo@revision``)
     on ``evals``, the gate a run's trained model meets, and write ``out/receipt.json`` (and the
@@ -217,7 +218,8 @@ def judge_model(
         {
             name: (held_before, held_after) if name == HELDOUT else (before[name], after[name])
             for name in gated
-        }
+        },
+        strict_gate=strict_gate,
     )
     checks = {check.probe: check for check in gate.checks}
     outcomes = [

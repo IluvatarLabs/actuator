@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 from actuator.audit.provenance import capture_run_provenance
-from actuator.recipes.compile import compile_recipe
-from actuator.recipes.schema import parse_recipe
 
 
 def test_appliance_config_hash_includes_model_dataset_and_document_source() -> None:
@@ -14,15 +12,12 @@ def test_appliance_config_hash_includes_model_dataset_and_document_source() -> N
         "transform": {"kind": "sft", "dataset": "data-a.jsonl"},
         "budget": {"steps": 2},
         "preserve": [{"probe": "format-invariants", "setpoint": "no-regression"}],
-        "guardrails": ["nan_halt"],
-        "report": "out/",
+        "source": "/recipes/a.yaml",
     }
-    first = compile_recipe(parse_recipe(base, source="/recipes/a.yaml"))
     changed = {**base, "model": "model-b"}
-    second = compile_recipe(parse_recipe(changed, source="/recipes/a.yaml"))
-    moved = compile_recipe(parse_recipe(base, source="/recipes/b.yaml"))
+    moved = {**base, "source": "/recipes/b.yaml"}
     hashes = {
-        capture_run_provenance(compiled.config).config_sha256
-        for compiled in (first, second, moved)
+        capture_run_provenance(cfg).config_sha256
+        for cfg in (base, changed, moved)
     }
     assert len(hashes) == 3

@@ -1,31 +1,39 @@
 """A synthetic run directory — one receipt, one append-only log, both real shapes.
 
-Built by hand rather than by running the appliance, for the reason the fast suite
-exists: a brief compiler has to be exercisable in milliseconds with no trainer
-stack. What keeps it honest is that the rows below are the shapes **the audit log
-writer produces** (``actuator/contract/records.py``, ``actuator/contract/knobs.py``),
-not the shapes the dataclasses suggest — including the two that a schema reading
-would have got wrong:
+Built by hand rather than by running training, so the fast suite stays millisecond-fast
+with no trainer stack. The audit log matches :mod:`actuator.audit.log`'s row format:
 
 * an ``outcome`` is a SEPARATE row keyed by ``ref_seq``, never a field on the
   decision it refers to;
 * a **suppressed** write's ``applied`` is the knob's unchanged ``current`` value,
   not the request — so a fixture that set ``applied`` to the request would let a
   broken join look correct.
-
-``tests/adapters/test_appliance_e2e.py`` drives the real thing under ``-m trl``;
-this is the fast half.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from actuator.audit.receipt import write_receipt
+
+def _write_receipt_fixture(root: Path, payload: dict[str, Any]) -> None:
+    """Write ``receipt.json`` and its digest file without eager heavy imports."""
+    try:
+        from actuator.audit.receipt import write_receipt
+
+        write_receipt(root, payload)
+        return
+    except ModuleNotFoundError:
+        pass
+    target = root / "receipt.json"
+    encoded = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+    target.write_text(encoded, encoding="utf-8")
+    digest = hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+    (root / "receipt.json.sha256").write_text(f"{digest}  receipt.json\n", encoding="utf-8")
 
 
 def _decision(
@@ -204,7 +212,7 @@ def run_dir(tmp_path: Path) -> Path:
     (root / "audit.jsonl").write_text(
         "".join(json.dumps(r, sort_keys=True) + "\n" for r in rows), encoding="utf-8"
     )
-    write_receipt(root, _receipt())  # the receipt and its digest, as a run writes them
+    _write_receipt_fixture(root, _receipt())  # the receipt and its digest, as a run writes them
     return root
 
 
