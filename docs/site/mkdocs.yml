@@ -15,10 +15,12 @@ site_name: Actuator
 docs_dir: ../..
 # Site-only text, in the footer of every page (the front page included): the theme
 # prints `copyright` there. Not in README.md, whose links do resolve in the repository.
+# The Iluvatar Labs website's copy points such links at the repository on GitHub; in a
+# plain local build they lead nowhere.
 copyright: >-
   Links from these pages to other repository files (documents not in this site's
-  navigation, source code, recipes, tests) do not resolve on this site; read those
-  files in the repository.
+  navigation, source code, recipes, tests) lead to those files in the repository on
+  GitHub.
 theme:
   name: mkdocs
   highlightjs: false  # the theme's only third-party request (cdnjs); code stays unhighlighted
@@ -31,6 +33,7 @@ nav:
   - Desktop & Web UI: docs/desktop.md
   - Python SDK & API: docs/python-sdk.md
   - Reference Hub: docs/usage.md
+  - Release Notes (v0.2.2): docs/releases/v0.2.2.md
   - Release Notes (v0.2.1): docs/releases/v0.2.1.md
   - Release Notes (v0.2.0): docs/releases/v0.2.0.md
   - Examples: examples/README.md
@@ -48,6 +51,7 @@ exclude_docs: |
   !/docs/desktop.md
   !/docs/python-sdk.md
   !/docs/usage.md
+  !/docs/releases/v0.2.2.md
   !/docs/releases/v0.2.1.md
   !/docs/releases/v0.2.0.md
   !/examples/README.md

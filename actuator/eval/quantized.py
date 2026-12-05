@@ -31,6 +31,7 @@ computer, so the export's folder can be shared as it is. Stdlib: the tools run a
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -67,10 +68,18 @@ _STATISTICS = {
 ``:1984``); "Same top p" is a percentage."""
 
 
-def _tool(name: str) -> Path:
-    """One of llama.cpp's programs where the installer put them, as ``actuator export`` finds
-    ``llama-quantize``: the install's environment, this interpreter's prefix."""
-    path = Path(sys.prefix) / "llama.cpp" / "bin" / name
+def _tool(name: str, *, tools_dir: Path | None = None) -> Path:
+    """One of llama.cpp's programs where the installer or auto-bootstrap put them, as
+    ``actuator export`` finds ``llama-quantize``: ``<sys.prefix>/llama.cpp`` or
+    ``~/.cache/actuator/llama.cpp``."""
+    from actuator.actuators._gguf_tools import locate_tools
+
+    exe = f"{name}.exe" if os.name == "nt" and not name.endswith(".exe") else name
+    if tools_dir is not None:
+        candidate = tools_dir / "bin" / exe
+        if candidate.is_file():
+            return candidate
+    path = locate_tools(need_perplexity=True) / "bin" / exe
     if not path.is_file():
         raise ActuatorRefusal(
             f"The quantized files were not judged: llama.cpp's {name} is not installed beside "
@@ -136,6 +145,7 @@ def judge_export(
     base: Path | None = None,
     speed: bool = True,
     verbose: bool = True,
+    tools_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Judge each quantized GGUF in ``files`` against the 16-bit conversion of ``run_dir``'s
     ``export-native`` on the run's unseen rows, and write the result beside the files.
@@ -156,13 +166,20 @@ def judge_export(
     ``speed`` its
     ``prompt_tokens_per_second`` and ``generated_tokens_per_second``. Refuses, in plain words,
     when it cannot judge; the exported files are left as they are either way."""
+    from actuator.actuators._gguf_tools import locate_tools
+
     run_dir, quantized = Path(run_dir), [Path(file) for file in files]
     if not quantized:
         raise ActuatorRefusal("The quantized files were not judged: none was given.")
     out = quantized[0].parent
     model = run_dir / "export-native"
     run_name = run_dir.resolve().name
-    converter = Path(sys.prefix) / "llama.cpp" / "convert" / "convert_hf_to_gguf.py"
+    conv_root = (
+        tools_dir
+        if tools_dir is not None and (tools_dir / "convert" / "convert_hf_to_gguf.py").is_file()
+        else locate_tools(need_converter=True)
+    )
+    converter = conv_root / "convert" / "convert_hf_to_gguf.py"
     if base is None and not converter.is_file():
         raise ActuatorRefusal(
             f"The quantized files were not judged: llama.cpp's GGUF converter, which makes the "
@@ -171,8 +188,8 @@ def judge_export(
         )
     if base is None:
         refuse_dropped_output(model, "The quantized files were not judged.")
-    perplexity = _tool("llama-perplexity")
-    bench = _tool("llama-bench") if speed else None
+    perplexity = _tool("llama-perplexity", tools_dir=tools_dir)
+    bench = _tool("llama-bench", tools_dir=tools_dir) if speed else None
     text, rows = _text(run_dir)
     judged = []
     # Beside the files, on their disk: a 16-bit file made here is as large as the model.

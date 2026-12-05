@@ -18,7 +18,6 @@ from actuator.adapters.trl.environments import (
 from actuator.errors import ActuatorRefusal
 from actuator.probes.envs import load_environment
 
-
 # ---------------------------------------------------------------------------
 # Fake Prime Intellect verifiers v1 (Taskset / Task) & v0 (SingleTurn / MultiTurn)
 # ---------------------------------------------------------------------------
@@ -225,3 +224,96 @@ def test_callable_environment_adapter_wraps_trl_factory() -> None:
     r3 = adapter.step(state, "Done!")
     assert r3.done is True
     assert r3.reward == 1.0
+
+
+def test_verifiers_upstream_v1_loader_config_and_void_trace_scoring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify upstream verifiers v1 APIs: TasksetConfig loading, Task.setup(trace, runtime),
+    and void Task.score(trace) mutating trace.rewards via record_reward(name, value, weight)."""
+    import sys
+    import types
+
+    @dataclass(frozen=True)
+    class _UpstreamTasksetConfig:
+        id: str
+        split: str = "train"
+
+    class _UpstreamTask:
+        def __init__(self, data: _FakeTaskData) -> None:
+            self.data = data
+            self.key = data.id
+
+        async def setup(self, trace: Any, runtime: Any) -> None:  # requires 2 args like upstream
+            return None
+
+        async def score(self, trace: Any, runtime: Any = None, deployment: Any = None) -> None:
+            # Upstream Task.score returns None and mutates trace via record_reward(name, value, weight).
+            assert isinstance(trace.info, dict)
+            assert isinstance(trace.assistant_messages, list)
+            trace.record_metric("len", float(len(trace.last_reply)))
+            trace.record_metrics({"has_answer": 1.0 if self.data.answer in trace.last_reply else 0.0})
+            if self.data.answer in trace.last_reply:
+                trace.record_reward("accuracy", 0.75, weight=0.8)
+            else:
+                trace.record_reward("accuracy", 0.0, weight=0.8)
+
+    class _UpstreamTaskset:
+        description = "Upstream verifiers v1 taskset"
+
+        def __init__(self, config: _UpstreamTasksetConfig) -> None:
+            self.config = config
+            self._items = [_UpstreamTask(_FakeTaskData(prompt="6*7?", answer="42", id="up-0"))]
+
+        def load(self):
+            raise AssertionError("__iter__ should be preferred over raw load() on v1 Taskset")
+
+        def __iter__(self):
+            return iter(self._items)
+
+    seen_configs: list[Any] = []
+
+    vf_root = types.ModuleType("verifiers")
+    vf_v1 = types.ModuleType("verifiers.v1")
+    vf_v1_utils = types.ModuleType("verifiers.v1.utils")
+    vf_v1_loaders = types.ModuleType("verifiers.v1.utils.loaders")
+
+    def _taskset_config_type(taskset_id: str) -> type[_UpstreamTasksetConfig]:
+        assert taskset_id == "math-demo"
+        return _UpstreamTasksetConfig
+
+    def _load_taskset(cfg: _UpstreamTasksetConfig) -> _UpstreamTaskset:
+        assert isinstance(cfg, _UpstreamTasksetConfig)
+        seen_configs.append(cfg)
+        return _UpstreamTaskset(cfg)
+
+    vf_v1_loaders.taskset_config_type = _taskset_config_type  # type: ignore[attr-defined]
+    vf_v1_loaders.load_taskset = _load_taskset  # type: ignore[attr-defined]
+
+    for mod_name, mod_obj in (
+        ("verifiers", vf_root),
+        ("verifiers.v1", vf_v1),
+        ("verifiers.v1.utils", vf_v1_utils),
+        ("verifiers.v1.utils.loaders", vf_v1_loaders),
+    ):
+        monkeypatch.setitem(sys.modules, mod_name, mod_obj)
+
+    import actuator.adapters.trl.environments as env_mod
+
+    monkeypatch.setattr(
+        env_mod,
+        "_module_exists",
+        lambda name: name in ("verifiers", "verifiers.v1.utils.loaders"),
+    )
+
+    adapter = load_verifiers_environment("vf:math-demo")
+    assert len(seen_configs) == 1 and seen_configs[0].id == "math-demo"
+    tasks = adapter.tasks()
+    assert len(tasks) == 1 and tasks[0].task_id == "up-0"
+
+    # reset() skips runtime-requiring setup(trace, runtime) cleanly without TypeError.
+    state = adapter.reset(tasks[0])
+    assert state["failure"] is None
+    # score() reads weighted reward 0.75 * 0.8 == 0.60 when Task.score returns None.
+    assert adapter.score(state, "The answer is 42", tasks[0]) == pytest.approx(0.60)
+    assert adapter.score(state, "Wrong answer 99", tasks[0]) == pytest.approx(0.0)

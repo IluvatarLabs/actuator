@@ -1,6 +1,7 @@
-# 1-GPU Colocated QLoRA GRPO on GSM8K Math Reasoning
-# Uses ActuatorGRPOTrainer: chunked fp32 LoRA fold into colocated vLLM and
-# zero-advantage group filtering for minimal single-GPU VRAM.
+# 1-GPU QLoRA GRPO on Math Reasoning (DeepMath-103K)
+# Uses ActuatorGRPOTrainer with zero-advantage group filtering and math-verify accuracy
+# rewards on a single 15-24 GB card. (4-bit NF4 QLoRA uses native transformers generation;
+# for colocated vLLM on a 24 GB+ card, drop `quantization: nf4` and set `use_vllm: true`.)
 #
 # Install RL extra:
 #   pip install "actuator-train[cuda,rl] @ git+https://github.com/IluvatarLabs/actuator.git"
@@ -22,7 +23,7 @@ lora:
 
 transform:
   kind: grpo
-  dataset: openai/gsm8k
+  dataset: trl-lib/DeepMath-103K
   reward: trl:accuracy_reward
 
 budget:
@@ -41,15 +42,13 @@ training:
   gradient_accumulation_steps: 2
   optim: paged_adamw_8bit
   gradient_checkpointing: true
-  use_vllm: true
-  vllm_mode: colocate
+  use_vllm: false
   expandable_segments: true
   save_steps: 50
   save_total_limit: 2
 
 trainer_args:
   num_generations: 8
-  vllm_gpu_memory_utilization: 0.45
 
 eval:
   mode: fast
@@ -61,8 +60,6 @@ control:
   safety:
     nan_guard: true
     zclip: true
-  curriculum:
-    filter_zero_variance: true
 
 export:
   format: adapter

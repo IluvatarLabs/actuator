@@ -23,24 +23,40 @@ from actuator.errors import ActuatorRefusal
 __all__ = ["push"]
 
 
-def _what(artifact_dir: Path) -> tuple[Path, Path | None]:
-    """The folder to upload and the run whose receipt writes its card (``None``: no card)."""
-    from actuator.actuators.quantize import run_export
+def _what(artifact_dir: Path, *, export_anyway: bool = False) -> tuple[Path, Path | None, bool]:
+    """The folder to upload, the run whose receipt writes its card (``None``: no card), and
+    whether the upload overrides a blocked ship-gate."""
+    from actuator.actuators.quantize import is_blocked_export, run_export
 
-    associated = run_export(artifact_dir)
+    associated = run_export(artifact_dir, export_anyway=export_anyway)
     if associated is not None:
         run, folder = associated
-        return folder, run
+        blocked = is_blocked_export(run, folder)
+        if export_anyway and not blocked:
+            raise ActuatorRefusal(
+                f"--export-anyway pushes a model a run's gate blocked (that run's "
+                f"export-native.scoring or adapter), and {artifact_dir} is not one. Leave out "
+                f"--export-anyway. Nothing was uploaded."
+            )
+        return folder, run, blocked
+    if export_anyway:
+        raise ActuatorRefusal(
+            f"--export-anyway pushes a model a run's gate blocked, and {artifact_dir} is not a "
+            f"recognized run artifact. Leave out --export-anyway. Nothing was uploaded."
+        )
     if not artifact_dir.is_dir() or not any(artifact_dir.iterdir()):
         raise ActuatorRefusal(
             f"{artifact_dir} is not a directory with a model in it. Give a run's directory, its "
-            f"export-native, or a directory `actuator export` wrote. Nothing was uploaded."
+            f"export-adapter or export-native, or a directory `actuator export` wrote. Nothing was "
+            f"uploaded."
         )
-    return artifact_dir, None
+    return artifact_dir, None, False
 
 
-def _card(run_dir: Path, repo_id: str) -> str:
-    """The model card: TRL's metadata and the receipt's plain sentences, each a paragraph, with
+def _card(
+    run_dir: Path, repo_id: str, *, adapter: bool = False, blocked: bool = False
+) -> str:
+    """The model card: TRL/PEFT metadata and the receipt's plain sentences, each a paragraph, with
     ``explain``'s warning first when the record does not verify."""
     from huggingface_hub import ModelCardData
 
@@ -54,10 +70,11 @@ def _card(run_dir: Path, repo_id: str) -> str:
     name, revision = hub_source(str(run.get("model", "")))
     base = None if not name or Path(name).expanduser().is_dir() else name  # TRL's rule
     method = str(run.get("transform") or "")
+    tags = ["actuator", *(["lora"] if adapter else []), *([method] if method else [])]
     data = ModelCardData(
         base_model=base,
-        library_name="transformers",
-        tags=["actuator", *([method] if method else [])],
+        library_name="peft" if adapter else "transformers",
+        tags=tags,
     )
     origin = (
         f"Trained from [{base}](https://huggingface.co/{base})"
@@ -67,23 +84,42 @@ def _card(run_dir: Path, repo_id: str) -> str:
         if base
         else ""
     )
+    blocked_note = (
+        "Note: this run's ship-gate blocked export; this model was uploaded explicitly with "
+        "`actuator push --export-anyway`."
+        if blocked
+        else ""
+    )
     sentences = [
         *([narrate.PLAIN_UNVERIFIED] if problems else []),
+        *([blocked_note] if blocked_note else []),
         *narrate.render_receipt_plain(document),
     ]
     body = "\n\n".join(part for part in (origin, *sentences) if part)
     return f"---\n{data.to_yaml()}\n---\n\n# {repo_id.split('/')[-1]}\n\n{body}\n"
 
 
-def push(artifact_dir: str | Path, repo_id: str, *, private: bool = True) -> str:
+def push(
+    artifact_dir: str | Path,
+    repo_id: str,
+    *,
+    private: bool = True,
+    export_anyway: bool = False,
+) -> str:
     """Upload ``artifact_dir`` to the Hub repository ``repo_id`` (created when it does not exist,
     private unless ``private=False``), with a model card from the run's receipt when it has one.
     Returns the repository's address."""
     from huggingface_hub import HfApi
     from huggingface_hub.errors import HfHubHTTPError
 
-    folder, run = _what(Path(artifact_dir))
-    card = _card(run, repo_id) if run is not None else None
+    from actuator.actuators.quantize import is_adapter_dir
+
+    folder, run, blocked = _what(Path(artifact_dir), export_anyway=export_anyway)
+    card = (
+        _card(run, repo_id, adapter=is_adapter_dir(folder), blocked=blocked)
+        if run is not None
+        else None
+    )
     api = HfApi()
     try:
         url = api.create_repo(repo_id, private=private, exist_ok=True)

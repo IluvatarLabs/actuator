@@ -11,8 +11,6 @@ import pytest
 from actuator.control import (
     AdaptiveControllerConfig,
     ControlConfig,
-    CurriculumConfig,
-    EarlyStopConfig,
     PreservationAnchorConfig,
     SafetyConfig,
     ZClipConfig,
@@ -30,25 +28,19 @@ def test_control_config_from_dict_and_to_dict_roundtrip() -> None:
         },
         "preserve": {"kl_coef": 0.05, "every_n_steps": 2, "replay_ratio": 0.1},
         "adaptive_kl": {"target": 0.1, "init_value": 0.05, "factor": 1.5},
-        "adaptive_entropy": {"target": 0.4, "init_value": 0.01, "factor": 1.5},
-        "curriculum": {"goldilocks_low": 0.2, "goldilocks_high": 0.8},
-        "early_stop": {"patience": 2, "lr_decay_factor": 0.5},
     }
     cfg = ControlConfig.from_dict(raw)
     assert cfg.is_active
     assert cfg.safety is not None and cfg.safety.zclip_config.warmup_steps == 10
     assert cfg.preserve is not None and cfg.preserve.kl_coef == 0.05
     assert cfg.adaptive_kl is not None and cfg.adaptive_kl.target == 0.1
-    assert cfg.adaptive_entropy is not None and cfg.adaptive_entropy.target == 0.4
-    assert cfg.curriculum is not None and cfg.curriculum.goldilocks_high == 0.8
-    assert cfg.early_stop is not None and cfg.early_stop.patience == 2
     assert isinstance(cfg.to_dict(), dict)
 
     assert not ControlConfig.from_dict(None).is_active
     assert not ControlConfig.from_dict({"enabled": False, "safety": {}}).is_active
 
 
-def test_attach_control_steers_trainer_beta_entropy_and_checkpoints_state() -> None:
+def test_attach_control_steers_trainer_beta_and_checkpoints_state() -> None:
     callbacks: list[object] = []
 
     class MockTrainer:
@@ -61,7 +53,6 @@ def test_attach_control_steers_trainer_beta_entropy_and_checkpoints_state() -> N
             self.accelerator = SimpleNamespace(scaler=None)
             self.state = SimpleNamespace(global_step=0)
             self.beta = 0.05
-            self.entropy_coef = 0.01
 
         def add_callback(self, cb) -> None:
             callbacks.append(cb)
@@ -75,11 +66,6 @@ def test_attach_control_steers_trainer_beta_entropy_and_checkpoints_state() -> N
         adaptive_kl=AdaptiveControllerConfig(
             target=0.1, init_value=0.05, factor=2.0, deadband=0.2
         ),
-        adaptive_entropy=AdaptiveControllerConfig(
-            target=0.5, init_value=0.01, factor=2.0, deadband=0.2
-        ),
-        curriculum=CurriculumConfig(),
-        early_stop=EarlyStopConfig(patience=1, max_lr_decays=0),
     )
     session = attach_control(trainer, cfg)
     assert session.attached
@@ -91,17 +77,9 @@ def test_attach_control_steers_trainer_beta_entropy_and_checkpoints_state() -> N
     control = SimpleNamespace(should_save=False, should_training_stop=False)
     trainer.state.global_step = 1
 
-    # High KL raises trainer.beta; low entropy raises trainer.entropy_coef
-    cb.on_log(trainer.args, trainer.state, control, logs={"kl": 0.3, "entropy": 0.1})
+    # High KL raises trainer.beta
+    cb.on_log(trainer.args, trainer.state, control, logs={"kl": 0.3})
     assert trainer.beta == pytest.approx(0.10)
-    assert trainer.entropy_coef == pytest.approx(0.02)
-
-    # Early-stop callback hooks through unified callback
-    cb.on_evaluate(trainer.args, trainer.state, control, metrics={"eval_loss": 1.0})
-    assert control.should_save
-    trainer.state.global_step = 2
-    cb.on_evaluate(trainer.args, trainer.state, control, metrics={"eval_loss": 1.2})
-    assert control.should_training_stop
 
     # ExportableState checkpoint save & restore into a fresh session
     saved = json.loads(json.dumps(session.state_dict()))
@@ -110,8 +88,6 @@ def test_attach_control_steers_trainer_beta_entropy_and_checkpoints_state() -> N
     session2.callback.control_state = saved
     session2.callback.on_train_begin(trainer2.args, trainer2.state, control)
     assert session2.adaptive_kl.kl_coef == pytest.approx(0.10)
-    assert session2.adaptive_entropy.entropy_coef == pytest.approx(0.02)
-    assert session2.early_stop.stopped is True
 
 
 def test_attach_control_adaptive_kl_with_preserve_updates_only_on_measured_steps() -> None:
@@ -223,7 +199,6 @@ def test_real_transformers_callback_handler_and_exportable_state() -> None:
         ControlConfig(
             safety=SafetyConfig(zclip=True),
             adaptive_kl=AdaptiveControllerConfig(target=0.1, init_value=0.05, factor=2.0),
-            early_stop=EarlyStopConfig(patience=2),
         ),
     )
     cb = session.callback

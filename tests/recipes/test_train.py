@@ -266,3 +266,157 @@ def test_compile_train_skips_split_below_30_rows_with_advisory(
     assert doc["preserve"] == []
     assert doc["transform"]["dataset"] == str(small.resolve())
     assert any("30-row threshold" in note for note in notices)
+
+
+def test_fit_two_gpus_enables_async_for_env_and_vf_but_not_harbor(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """--gpus 2 selects vllm_mode=async for env: and vf: environments, only keeping colocate
+    for harbor: container task sets."""
+    from actuator.recipes.train import _fit_two_gpus
+
+    machine = hardware.Machine("cuda", (24.0, 24.0))
+    monkeypatch.setattr(hardware, "detect", lambda: machine)
+
+    # env:python-exec on 2 GPUs with vLLM available selects vllm_mode=async.
+    env_doc, _, _ = compile_train(
+        _args(tmp_path / "env2", data=["env:python-exec"], gpus=2),
+        mps_available=lambda: False,
+        cuda_levers_unavailable=_no_levers,
+        vllm_unavailable=lambda: None,
+    )
+    assert env_doc["transform"]["environment"] == "env:python-exec"
+    assert env_doc["training"].get("use_vllm") is True
+    assert env_doc["training"].get("vllm_mode") == "async"
+
+    # vf:gsm8k on 2 GPUs with vLLM available selects vllm_mode=async.
+    vf_doc, _, _ = compile_train(
+        _args(tmp_path / "vf2", data=["vf:gsm8k"], gpus=2),
+        mps_available=lambda: False,
+        cuda_levers_unavailable=_no_levers,
+        vllm_unavailable=lambda: None,
+    )
+    assert vf_doc["transform"]["environment"] == "vf:gsm8k"
+    assert vf_doc["training"].get("use_vllm") is True
+    assert vf_doc["training"].get("vllm_mode") == "async"
+
+    # harbor: container task sets still defer to colocate in _fit_two_gpus.
+    harbor_doc: dict[str, Any] = {
+        "run": {"id": "harbor-test", "seed": 42},
+        "model": MODEL,
+        "transform": {"kind": "grpo", "environment": "harbor:terminal-bench-sample"},
+        "training": {
+            "use_vllm": True,
+            "per_device_train_batch_size": 2,
+            "gradient_accumulation_steps": 2,
+        },
+        "lora": {"r": 16, "alpha": 16},
+    }
+    comments: list[str] = []
+    _fit_two_gpus(
+        harbor_doc,
+        comments,
+        {},
+        machine,
+        2,
+        kind="grpo",
+        engine="actuator",
+        offload=False,
+        out=tmp_path / "harbor2",
+    )
+    assert harbor_doc["training"].get("vllm_mode") is None
+    assert any("container task set" in c for c in comments)
+
+
+def test_early_stop_with_no_eval_and_tiny_datasets_and_apple_silicon_fallback(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from actuator.adapters import mlx as mlx_adapter
+    from actuator.errors import ActuatorRefusal
+    from actuator.recipes.pipeline import validate_document
+
+    monkeypatch.setattr(hardware, "detect", lambda: hardware.Machine("cuda", (24.0,)))
+
+    rows_40 = tmp_path / "rows40.jsonl"
+    rows_40.write_text(
+        "".join(json.dumps({"prompt": f"q{i}", "completion": f"a{i}"}) + "\n" for i in range(40)),
+        encoding="utf-8",
+    )
+
+    # 1. --early-stop with --no-eval refuses cleanly before writing anything.
+    with pytest.raises(ActuatorRefusal, match="development split"):
+        compile_train(
+            _args(tmp_path / "no-eval", data=[str(rows_40)], no_eval=True, early_stop=True, dry_run=False),
+            mps_available=lambda: False,
+            cuda_levers_unavailable=_no_levers,
+            vllm_unavailable=lambda: None,
+        )
+    assert not (tmp_path / "no-eval").exists()
+
+    # 2. --early-stop with <10 rows refuses cleanly.
+    rows_8 = tmp_path / "rows8.jsonl"
+    rows_8.write_text(
+        "".join(json.dumps({"prompt": f"q{i}", "completion": f"a{i}"}) + "\n" for i in range(8)),
+        encoding="utf-8",
+    )
+    with pytest.raises(ActuatorRefusal, match="at least 10"):
+        compile_train(
+            _args(tmp_path / "tiny8", data=[str(rows_8)], early_stop=True, dry_run=False),
+            mps_available=lambda: False,
+            cuda_levers_unavailable=_no_levers,
+            vllm_unavailable=lambda: None,
+        )
+
+    # 3. --early-stop on a 15-row dataset writes dev split and passes validate_document.
+    rows_15 = tmp_path / "rows15.jsonl"
+    rows_15.write_text(
+        "".join(json.dumps({"prompt": f"q{i}", "completion": f"a{i}"}) + "\n" for i in range(15)),
+        encoding="utf-8",
+    )
+    out_15 = tmp_path / "early15"
+    doc_15, _, ds_15 = compile_train(
+        _args(out_15, data=[str(rows_15)], early_stop=True, dry_run=False),
+        mps_available=lambda: False,
+        cuda_levers_unavailable=_no_levers,
+        vllm_unavailable=lambda: None,
+    )
+    assert ds_15 == out_15 / "data" / "train.jsonl"
+    assert (out_15 / "data" / "dev.jsonl").is_file()
+    assert doc_15["training"]["select_best"] is True
+    assert doc_15["training"]["early_stopping_patience"] == 3
+    parsed_15 = parse_recipe(doc_15, source="<early15>")
+    validate_document(parsed_15)
+
+    # 4. --early-stop on simulated Apple Silicon (no --engine) falls back from mlx to trl
+    #    and passes parse_recipe; explicit --engine mlx --early-stop refuses cleanly.
+    monkeypatch.setattr(hardware, "detect", lambda: hardware.Machine("mps", (32.0,)))
+    monkeypatch.setattr(mlx_adapter, "mlx_unavailable", lambda recipe=None: None)
+    notices: list[str] = []
+    doc_mac, _, _ = compile_train(
+        _args(tmp_path / "mac-early", data=[str(rows_40)], early_stop=True, dry_run=True),
+        mps_available=lambda: True,
+        cuda_levers_unavailable=_no_levers,
+        vllm_unavailable=lambda: "no vllm on mac",
+        notices=notices,
+    )
+    assert doc_mac["training"]["engine"] == "trl"
+    assert doc_mac["training"]["select_best"] is True
+    assert doc_mac["training"]["early_stopping_patience"] == 3
+    assert any("--early-stop" in n for n in notices)
+    parsed_mac = parse_recipe(doc_mac, source="<mac-early>")
+    assert parsed_mac.trainer_settings.engine == "trl"
+
+    explicit_mlx_args = _args(
+        tmp_path / "mac-mlx-refuse",
+        data=[str(rows_40)],
+        early_stop=True,
+        dry_run=True,
+        **{"training.engine": "mlx"},
+    )
+    with pytest.raises(ActuatorRefusal, match="--early-stop"):
+        compile_train(
+            explicit_mlx_args,
+            mps_available=lambda: True,
+            cuda_levers_unavailable=_no_levers,
+            vllm_unavailable=lambda: "no vllm on mac",
+        )

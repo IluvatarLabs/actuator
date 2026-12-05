@@ -19,7 +19,8 @@ from actuator.audit.narrate import (
     plain_heldout,
     render_receipt_plain,
 )
-from actuator.audit.receipt import build_receipt, heldout_outcome as receipt_heldout_outcome, render_receipt, write_receipt
+from actuator.audit.receipt import build_receipt, render_receipt, write_receipt
+from actuator.audit.receipt import heldout_outcome as receipt_heldout_outcome
 from actuator.audit.shipgate import ship_gate
 from actuator.eval.heldout import HeldoutScore, block
 
@@ -169,3 +170,73 @@ def test_decoupled_audit_log_chain_verification(tmp_path: Path) -> None:
     assert result.chain.chained_rows == 2
     assert result.chain.problems == ()
     assert verify_audit_chain([row0, {**row1, "step": 999}]).status == "invalid"
+
+
+def test_partial_eos_never_claims_all_stopped_and_render_account_shows_canary(tmp_path: Path) -> None:
+    from actuator.cli._render import render_account
+
+    base_vals = tuple([2.0] * 40)
+    better_vals = tuple([1.2] * 40)
+
+    # 3 of 5 trained replies hit EOS (sanity passes because base also had 3/5),
+    # narration MUST report "3 of 5" and NEVER "all 5".
+    base_3 = HeldoutScore(
+        "nll",
+        base_vals,
+        ("a", "b", "c", "d", "e"),
+        answers_eos=(True, True, True, False, False),
+    )
+    trained_3 = HeldoutScore(
+        "nll",
+        better_vals,
+        ("a", "b", "c", "d", "e"),
+        answers_eos=(True, True, True, False, False),
+    )
+    gate_3 = ship_gate({"heldout": (base_3, trained_3)})
+    blk_3 = block(base_3, trained_3, verdict=gate_3.checks[0].verdict, shown=[])
+    text_3 = plain_heldout(blk_3)
+    assert "3 of 5 checked greedy replies stopped cleanly without repetition loops" in text_3
+    assert "all 5" not in text_3
+
+    # 1 of 5 trained replies hit EOS (base also 1/5 -> passes sanity), MUST say "1 of 5".
+    base_1 = HeldoutScore(
+        "nll",
+        base_vals,
+        ("a", "b", "c", "d", "e"),
+        answers_eos=(True, False, False, False, False),
+    )
+    trained_1 = HeldoutScore(
+        "nll",
+        better_vals,
+        ("a", "b", "c", "d", "e"),
+        answers_eos=(True, False, False, False, False),
+    )
+    gate_1 = ship_gate({"heldout": (base_1, trained_1)})
+    blk_1 = block(base_1, trained_1, verdict=gate_1.checks[0].verdict, shown=[])
+    text_1 = plain_heldout(blk_1)
+    assert "1 of 5 checked greedy replies stopped cleanly without repetition loops" in text_1
+    assert "all 5" not in text_1
+
+    # All 5 stopped with 0 loops -> says "all 5".
+    base_5 = HeldoutScore("nll", base_vals, ("a",) * 5, answers_eos=(True,) * 5)
+    trained_5 = HeldoutScore("nll", better_vals, ("a",) * 5, answers_eos=(True,) * 5)
+    gate_5 = ship_gate({"heldout": (base_5, trained_5)})
+    blk_5 = block(base_5, trained_5, verdict=gate_5.checks[0].verdict, shown=[])
+    assert "all 5 checked greedy replies stopped cleanly without repetition loops" in plain_heldout(blk_5)
+
+    # render_account surfaces the 1-line canary result at end of run.
+    doc = {
+        "ship_gate": {"status": "certified"},
+        "preserved": [],
+        "heldout": blk_5,
+        "export": {"performed": True, "formats": ["adapter"], "path": str(tmp_path / "export-adapter")},
+        "canary": {
+            "original": {"n": 48, "hits": 44, "fraction": 44 / 48},
+            "trained": {"n": 48, "hits": 43, "fraction": 43 / 48},
+            "delta": -1 / 48,
+            "summary": "General instruction-following canary held at 43/48 (vs 44/48 original).",
+        },
+    }
+    account = "\n".join(render_account(doc, tmp_path, typed_flags=True))
+    assert "Canary" in account
+    assert "43/48" in account

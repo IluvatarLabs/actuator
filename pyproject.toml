@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "actuator-train"
-version = "0.2.1"
+version = "0.2.2"
 description = "Fine-tune a language model on your own data, on your own machine, and find out whether it got better."
 license = "PolyForm-Noncommercial-1.0.0"
 license-files = ["LICENSE"]
@@ -48,9 +48,11 @@ trl = [
   "sentencepiece>=0.1.98,<0.3.0",
   "datasketch>=2.0,<3",
 ]
-# CUDA acceleration levers on Linux: Liger kernels, prebuilt FlashAttention via `kernels`,
-# bitsandbytes 4-bit NF4 and paged optimizers, flash-linear-attention for hybrid models, and torchao.
+# Core trainer + CUDA acceleration levers on Linux: PyTorch/Transformers/TRL/PEFT (`[trl]`),
+# Liger kernels, prebuilt FlashAttention via `kernels`, bitsandbytes 4-bit NF4 and paged
+# optimizers, flash-linear-attention for hybrid models, and torchao.
 cuda = [
+  "actuator-train[trl]",
   "liger-kernel>=0.8.2,<0.9; platform_system == 'Linux'",
   "kernels>=0.16,<0.17; platform_system == 'Linux'",
   "bitsandbytes>=0.50,<0.51; platform_system == 'Linux'",
@@ -79,6 +81,10 @@ harbor = [
 mlx = [
   "mlx-lm>=0.32.2,<0.33; platform_system == 'Darwin' and platform_machine == 'arm64'",
   "mlx-lm-lora>=5.10,<5.11; platform_system == 'Darwin' and platform_machine == 'arm64'",
+  "datasets>=4.7,<5.1",
+  "huggingface-hub>=1.0",
+  "datasketch>=2.0,<3",
+  "math-verify>=0.5.2",
 ]
 # Grammar-constrained generation.
 grammar = [

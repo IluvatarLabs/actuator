@@ -211,6 +211,9 @@ def render_account(
             f"{again} measures it again."
         )
     out = labelled("Result", result or ["Training completed."])
+    canary_line = narrate.plain_canary(document)
+    if canary_line:
+        out += labelled("Canary", [canary_line])
     training = dict(document.get("training") or {})
     shortened, dropped = training.get("pairs_shortened"), training.get("pairs_dropped")
     if isinstance(shortened, int) and isinstance(dropped, int) and (shortened or dropped):

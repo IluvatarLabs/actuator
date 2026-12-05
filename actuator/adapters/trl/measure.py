@@ -218,7 +218,17 @@ def measure(spec: Mapping[str, Any]) -> dict[str, Any]:
     loader, encoding, unpack = _classes(
         spec["model"], "reward" if classifier else None, shared, images=images
     )
+    from actuator.adapters.inference.transformers import adapter_base
+
     tokenizer_source, tokenizer_revision = hub_source(spec["tokenizer"] or spec["model"])
+    if (
+        spec["tokenizer"] is None
+        and Path(tokenizer_source).is_dir()
+        and not (Path(tokenizer_source) / "tokenizer_config.json").is_file()
+    ):
+        base_info = adapter_base(tokenizer_source, revision=tokenizer_revision)
+        if base_info is not None:
+            tokenizer_source, tokenizer_revision = base_info
     encoder = encoding.from_pretrained(tokenizer_source, revision=tokenizer_revision, **shared)
     if images and not isinstance(encoder, ProcessorMixin):
         # transformers' AutoProcessor hands back a tokenizer where it finds no processor
@@ -377,13 +387,12 @@ def _classes(
     ``kind`` is ``"reward"`` for a reward model and ``None`` for every other load
     here, which loads as a causal language model, as every non-reward kind's does; ``images``:
     the rows scored carry images."""
-    from transformers import AutoConfig
-
+    from actuator.adapters.inference.transformers import model_config
     from actuator.adapters.loading import dequantized, loaders
     from actuator.recipes.schema import hub_source
 
     source, revision = hub_source(model_id)
-    config = AutoConfig.from_pretrained(source, revision=revision, **shared)
+    config, _ = model_config(source, revision=revision, **shared)
     return (*loaders(kind, config, images=images), dequantized(config))
 
 
@@ -445,6 +454,7 @@ def _load(
     refused, plainly."""
     import torch
 
+    from actuator.adapters.inference.transformers import adapter_base
     from actuator.adapters.loading import full_precision
     from actuator.errors import ActuatorRefusal
     from actuator.recipes.schema import hub_source
@@ -454,20 +464,32 @@ def _load(
         options["dtype"] = getattr(torch, dtype)
     options.update(unpack or {})
     source, revision = hub_source(model_id)
+    base_info = adapter_base(source, revision=revision)
     placed: dict[str, Any] = {}  # not in `options`, which _spread loads with its own map
     if device.startswith("cuda"):
         index = torch.device(device).index
         placed["device_map"] = {"": torch.cuda.current_device() if index is None else index}
     try:  # one expression: nothing here holds the model when it runs out of memory
-        model = full_precision(
-            loader.from_pretrained(source, revision=revision, **options, **placed)
-        ).to(device).eval()
+        if base_info is not None:
+            base_name, base_rev = base_info
+            model = full_precision(
+                loader.from_pretrained(base_name, revision=base_rev, **options, **placed)
+            )
+            if template is not None:
+                model = _cloned(model, encoder, template)
+            adapter_kw = {"revision": revision} if revision is not None else None
+            model.load_adapter(source, adapter_kwargs=adapter_kw)
+            model = model.to(device).eval()
+        else:
+            model = full_precision(
+                loader.from_pretrained(source, revision=revision, **options, **placed)
+            ).to(device).eval()
+            if template is not None:
+                model = _cloned(model, encoder, template)
     except torch.OutOfMemoryError:
         if not device.startswith("cuda"):
             raise
     else:
-        if template is not None:
-            model = _cloned(model, encoder, template)
         return model
     spread = _spread(loader, source, revision, options, template=template, tokenizer=encoder)
     if spread is None:
@@ -545,9 +567,9 @@ def _spread(
     import gc
 
     import torch
-    from transformers import AutoConfig
     from transformers.integrations.accelerate import get_max_memory
 
+    from actuator.adapters.inference.transformers import adapter_base, model_config
     from actuator.adapters.loading import full_precision
 
     gc.collect()
@@ -557,8 +579,10 @@ def _spread(
         for device, free in get_max_memory().items()
     }
     shared = {key: options[key] for key in ("trust_remote_code",) if key in options}
+    base_info = adapter_base(source, revision=revision)
+    load_source, load_rev = base_info if base_info is not None else (source, revision)
     stored = getattr(
-        AutoConfig.from_pretrained(source, revision=revision, **shared), "quantization_config", None
+        model_config(source, revision=revision, **shared)[0], "quantization_config", None
     )
     # Stored in bitsandbytes' 4 bits, by transformers' own test (quantizers/auto.py:156-158).
     held = bool(
@@ -569,7 +593,7 @@ def _spread(
     if not held:  # held in 4 bits, its map would be drawn at its 4-bit size: placed below
         try:
             model = loader.from_pretrained(
-                source, revision=revision, **options, device_map="auto", max_memory=room
+                load_source, revision=load_rev, **options, device_map="auto", max_memory=room
             )
         except ValueError:
             return None
@@ -590,10 +614,13 @@ def _spread(
         # With no map, bitsandbytes puts it on the first GPU (quantizer_bnb_4bit.py:102-105).
         whole = {"device_map": {"": "cpu"}} if held else {}
         model = full_precision(
-            loader.from_pretrained(source, revision=revision, **options, **whole)
+            loader.from_pretrained(load_source, revision=load_rev, **options, **whole)
         )
         if template is not None:
             model = _cloned(model, tokenizer, template)
+        if base_info is not None:
+            adapter_kw = {"revision": revision} if revision is not None else None
+            model.load_adapter(source, adapter_kwargs=adapter_kw)
         unsplit = model._no_split_modules
         mapping = infer_auto_device_map(
             model,
@@ -603,8 +630,12 @@ def _spread(
         if "disk" in mapping.values():
             return None
         accelerate_dispatch(model, None, mapping, None, None, False)
-    elif template is not None:  # resized where it sits, on the GPUs
-        model = _cloned(model, tokenizer, template)
+    else:
+        if template is not None:  # resized where it sits, on the GPUs
+            model = _cloned(model, tokenizer, template)
+        if base_info is not None:
+            adapter_kw = {"revision": revision} if revision is not None else None
+            model.load_adapter(source, adapter_kwargs=adapter_kw)
     return model if _placement(model)["gpus"] else None
 
 
@@ -1734,7 +1765,7 @@ def generate_in_process(
     tokenizer: Any,
     rows: Sequence[Mapping[str, Any]],
     *,
-    max_new_tokens: int = 256,
+    max_new_tokens: int = 1024,
     batch_size: int = 4,
     use_adapter: bool = True,
     sampled: bool = False,
@@ -1772,7 +1803,7 @@ def score_in_process(
     metric: str | None = None,
     batch_size: int = 4,
     max_length: int = 1024,
-    max_new_tokens: int = 256,
+    max_new_tokens: int = 1024,
     examples: int = 5,
     use_adapter: bool = True,
     reward: str | Any | None = None,

@@ -50,9 +50,9 @@ import actuator
 # Run any catalog or custom YAML recipe
 run = actuator.run("recipes/catalog/sft/qwen3-4b-qlora.yaml")
 
-# Evaluate any checkpoint against its base model
+# Evaluate any trained LoRA adapter or merged checkpoint against its base model
 verdict = actuator.eval(
-    model="runs/support-bot/export-native",
+    model="runs/support-bot/export-adapter",  # merged export-native directories also work
     against="Qwen/Qwen3-4B",
     data="heldout.jsonl",
 )

@@ -141,7 +141,7 @@ def test_ml_native_control_flags_compile_to_valid_control_config() -> None:
     plain = parser.parse_args(["train", "data.jsonl"])
     assert parse_control_flags(plain) is None
 
-    # All 5 flags -> directly consumable by ControlConfig.from_dict()
+    # Active control flags -> directly consumable by ControlConfig.from_dict()
     ns = parser.parse_args(
         [
             "train",
@@ -152,8 +152,6 @@ def test_ml_native_control_flags_compile_to_valid_control_config() -> None:
             "general.jsonl:0.15",
             "--adaptive-kl",
             "0.08",
-            "--adaptive-entropy",
-            "0.2",
             "--early-stop",
         ]
     )
@@ -167,9 +165,12 @@ def test_ml_native_control_flags_compile_to_valid_control_config() -> None:
     assert cfg.preserve.replay_ratio == pytest.approx(0.15)
     assert cfg.adaptive_kl is not None
     assert cfg.adaptive_kl.target == pytest.approx(0.08)
-    assert cfg.adaptive_entropy is not None
-    assert cfg.adaptive_entropy.target == pytest.approx(0.2)
-    assert cfg.early_stop is not None
+    assert ns.early_stop is True
+
+    # Dead --adaptive-entropy flag was removed and must be rejected by CLI parser
+    with pytest.raises(SystemExit):
+        parser.parse_args(["train", "data.jsonl", "--adaptive-entropy", "0.2"])
+    assert main(["train", "data.jsonl", "--adaptive-entropy", "0.2"]) == EXIT_REFUSED
 
     # Invalid replay ratio or negative preserve-kl refused
     bad_replay = parser.parse_args(["train", "data.jsonl", "--replay-mix", "general.jsonl:1.5"])
@@ -179,6 +180,36 @@ def test_ml_native_control_flags_compile_to_valid_control_config() -> None:
     bad_kl = parser.parse_args(["train", "data.jsonl", "--preserve-kl", "-0.1"])
     with pytest.raises(ActuatorRefusal):
         parse_control_flags(bad_kl)
+
+
+def test_early_stop_flag_wires_real_trl_early_stopping_patience(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    data = tmp_path / "train.jsonl"
+    data.write_text(
+        "".join(
+            json.dumps({"prompt": f"Q{i}", "completion": f"A{i}"}) + "\n" for i in range(40)
+        ),
+        encoding="utf-8",
+    )
+    code = main(
+        [
+            "train",
+            str(data),
+            "--model",
+            "Qwen/Qwen3-4B",
+            "--early-stop",
+            "--out",
+            str(tmp_path / "never-written"),
+            "--dry-run",
+        ]
+    )
+    assert code == EXIT_OK
+    parsed = yaml.safe_load(capsys.readouterr().out)
+    assert parsed["training"]["select_best"] is True
+    assert parsed["training"]["early_stopping_patience"] == 3
+    assert "early_stop" not in (parsed.get("control") or {})
 
 
 # ---------------------------------------------------------------------------
@@ -336,7 +367,6 @@ def test_agent_docs_is_deterministic_and_complete(capsys) -> None:
         "--preserve-kl",
         "--replay-mix",
         "--adaptive-kl",
-        "--adaptive-entropy",
         "--early-stop",
         "--eval fast",
         "--strict-gate",

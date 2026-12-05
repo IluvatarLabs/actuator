@@ -28,9 +28,9 @@ distillation, merging, and refusal removal with paired before/after Verdict.
 - `actuator train DATA [flags]` — Auto-fit hardware, build recipe, train, and compute Verdict.
 - `actuator run RECIPE.yaml [flags]` — Run a YAML recipe end-to-end (`--dry-run` is read-only).
 - `actuator chat MODEL [--compare [BASE]] [--image FILE] [--thinking|--no-thinking] [--json]`
-- `actuator export MODEL --out DIR (--gguf [--quant q4_k_m] [--imatrix] [--ollama NAME] | --vllm SCHEME | --mlx [--q-bits 4|8] | --torchao [SCHEME] | --adapter)`
+- `actuator export MODEL --out DIR (--gguf [--quant q4_k_m] [--imatrix] [--ollama NAME] | --merged | --vllm SCHEME | --mlx [--q-bits 4|8] | --torchao [SCHEME] | --adapter)`
 - `actuator eval MODEL --eval SPEC [--data FILE] [--against BASE --out DIR] [--strict-gate]`
-- `actuator push ARTIFACT --repo OWNER/NAME [--public]`
+- `actuator push ARTIFACT --repo OWNER/NAME [--public] [--export-anyway]`
 - `actuator merge CONFIG.yml --out DIR [--data FILE]`
 - `actuator recipes [list [--category CAT] | fetch ID [--out FILE]]`
 - `actuator doctor [--json]` — Inspect GPUs, VRAM, installed extras, and model fit.
@@ -60,7 +60,7 @@ distillation, merging, and refusal removal with paired before/after Verdict.
 - Presets (`train`): `--fast` (quick check), `--balanced` (default), `--best` (multi-epoch), `--low-memory` (4-bit NF4 QLoRA + paged 8-bit AdamW).
 - Engine: `--engine {actuator,unsloth,trl,mlx}` (default `actuator` on CUDA, `mlx` on Apple Silicon).
 - Evaluation:
-  - `--eval fast` (default): 1-process in-memory `disable_adapter()`/`enable_adapter()` scoring + greedy EOS/repetition check (0 extra VRAM).
+  - `--eval fast` (default): 1-process in-memory `disable_adapter()`/`enable_adapter()` scoring + greedy EOS/repetition check (modest peak VRAM overhead).
   - `--eval strict` / `--verify-export`: Fresh-process verification of serialized export bytes + SHA256 receipt.
   - `--eval none` / `--no-eval`: Train on 100% of rows, skip evaluation.
   - `--eval judge:<model>`: Blind position-swapped pairwise LLM-as-a-judge on unseen generations.
@@ -75,8 +75,7 @@ distillation, merging, and refusal removal with paired before/after Verdict.
   - `--preserve-kl BETA`: Live-batch KL preservation anchor via LoRA `disable_adapter()`.
   - `--replay-mix PATH:RATIO`: Deterministic replay dataset mixing (`0 < ratio < 1`).
   - `--adaptive-kl TARGET`: Multiplicative dual controller steering KL toward `TARGET`.
-  - `--adaptive-entropy FLOOR`: Multiplicative dual controller protecting RL policy entropy.
-  - `--early-stop`: Dev-loss plateau LR backoff and early stop.
+  - `--early-stop`: Stop early on dev-loss plateau via TRL `EarlyStoppingCallback` (`select_best`, `patience=3`).
 
 ## RL Environments & Rewards (`--goal grpo` or environment as `DATA`)
 
@@ -115,7 +114,7 @@ strict_gate: false
 export_mode: adapter               # adapter | merged
 canary: false
 judge: null                        # or "openai/gpt-4o-mini"
-control: null                      # optional: {safety, preserve, adaptive_kl, adaptive_entropy, curriculum, early_stop}
+control: null                      # optional: {safety, preserve, adaptive_kl}
 trainer_args: {}                   # direct HF/TRL Trainer kwargs escape hatch
 lora_args: {}                      # direct PEFT LoraConfig kwargs escape hatch
 model_args: {}                     # direct from_pretrained kwargs escape hatch
@@ -145,7 +144,7 @@ reply = run.chat("Hello")
 exported = run.export(gguf="q4_k_m", imatrix=True, ollama="my-bot", out="runs/my-run-gguf")
 
 run2 = actuator.run("recipes/catalog/sft/qwen3-4b-qlora.yaml", overwrite=True)
-verdict = actuator.evaluate("runs/my-run/export-native", data="heldout.jsonl", against="Qwen/Qwen3-4B")
+verdict = actuator.evaluate("runs/my-run/export-adapter", data="heldout.jsonl", against="Qwen/Qwen3-4B")
 ```
 
 Direct ML-native control attachment for custom TRL trainers:
@@ -204,7 +203,6 @@ def agent_docs_data() -> dict[str, Any]:
             "--preserve-kl",
             "--replay-mix",
             "--adaptive-kl",
-            "--adaptive-entropy",
             "--early-stop",
         ],
         "rl_environments": {

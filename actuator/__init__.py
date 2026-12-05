@@ -159,31 +159,47 @@ class RunResult:
             else [dict(m) for m in prompt]
         )
         from actuator.adapters.inference.chat import load_chat
-
-        answer = load_chat(
-            str(model_dir),
-            temperature=temperature,
-            max_tokens=max_tokens,
-            thinking=thinking,
-        )
-        reply = answer(messages)
-        if not compare:
-            return str(reply.get("content", ""))
         from actuator.cli import chat as chat_cli
+
+        if not compare:
+            answer = load_chat(
+                str(model_dir),
+                temperature=temperature,
+                max_tokens=max_tokens,
+                thinking=thinking,
+                **chat_cli._run_inputs(model_dir),
+            )
+            reply = answer(messages)
+            return str(reply.get("content", ""))
 
         if compare is True:
             other, inputs = chat_cli._original(model_dir)
         else:
             other, inputs = str(compare), {}
         other_model, revision = chat_cli._where(other)
-        base_answer = load_chat(
-            other_model,
-            revision=revision,
-            temperature=0.0 if temperature is None else temperature,
-            max_tokens=max_tokens,
-            thinking=thinking,
-            **inputs,
+        eff_temp = 0.0 if temperature is None else temperature
+        settings = {"temperature": eff_temp, "max_tokens": max_tokens, "thinking": thinking}
+        own_inputs = chat_cli._run_inputs(model_dir)
+        shared = chat_cli._shared_adapter_compare(
+            model_dir,
+            (other_model, revision),
+            False,
+            False,
+            settings,
+            own_inputs,
+            inputs,
         )
+        if shared is not None:
+            answer, base_answer = shared
+        else:
+            answer = load_chat(str(model_dir), **settings, **own_inputs)
+            base_answer = load_chat(
+                other_model,
+                revision=revision,
+                **settings,
+                **inputs,
+            )
+        reply = answer(messages)
         base_reply = base_answer(messages)
         return {
             "model": str(reply.get("content", "")),
@@ -198,6 +214,7 @@ class RunResult:
         quant: str | None = None,
         imatrix: bool = False,
         ollama: str | None = None,
+        merged: bool = False,
         torchao: str | bool | None = None,
         vllm: str | None = None,
         mlx: bool = False,
@@ -208,7 +225,7 @@ class RunResult:
         converter: str | None = None,
         verbose: bool = False,
     ) -> ExportResult:
-        """Export this run's trained model to GGUF/Ollama, vLLM, MLX, torchao, or adapter."""
+        """Export this run's trained model to GGUF/Ollama, merged 16-bit, vLLM, MLX, torchao, or adapter."""
         artifact = self.artifact or _find_artifact(self.out_dir, self.receipt)
         if artifact is None:
             from actuator.errors import ActuatorRefusal
@@ -223,6 +240,7 @@ class RunResult:
             quant=quant,
             imatrix=imatrix,
             ollama=ollama,
+            merged=merged,
             torchao=torchao,
             vllm=vllm,
             mlx=mlx,
@@ -272,8 +290,6 @@ def _normalize_control(
     preserve_kl: float | None = None,
     replay_mix: str | float | None = None,
     adaptive_kl: float | None = None,
-    adaptive_entropy: float | None = None,
-    early_stop: bool = False,
 ) -> dict[str, Any] | None:
     cfg: dict[str, Any] = {}
     if control is not None:
@@ -286,9 +302,7 @@ def _normalize_control(
                 f"control must be a ControlConfig, dict, or None; got {type(control).__name__}"
             )
 
-    if any(
-        x is not None for x in (preserve_kl, replay_mix, adaptive_kl, adaptive_entropy)
-    ) or early_stop:
+    if any(x is not None for x in (preserve_kl, replay_mix, adaptive_kl)):
         from actuator.cli._main import parse_control_flags
 
         cli_ctrl = parse_control_flags(
@@ -296,8 +310,6 @@ def _normalize_control(
                 preserve_kl=preserve_kl,
                 replay_mix=str(replay_mix) if replay_mix is not None else None,
                 adaptive_kl=adaptive_kl,
-                adaptive_entropy=adaptive_entropy,
-                early_stop=early_stop,
             )
         )
         if cli_ctrl:
@@ -374,7 +386,6 @@ def train(
     preserve_kl: float | None = None,
     replay_mix: str | float | None = None,
     adaptive_kl: float | None = None,
-    adaptive_entropy: float | None = None,
     early_stop: bool = False,
     out: str | Path | None = None,
     overwrite: bool = False,
@@ -406,8 +417,6 @@ def train(
         preserve_kl=preserve_kl,
         replay_mix=replay_mix,
         adaptive_kl=adaptive_kl,
-        adaptive_entropy=adaptive_entropy,
-        early_stop=early_stop,
     )
 
     argv: list[str] = ["train", *sources]
@@ -469,8 +478,6 @@ def train(
         argv += ["--replay-mix", str(replay_mix)]
     if adaptive_kl is not None:
         argv += ["--adaptive-kl", str(adaptive_kl)]
-    if adaptive_entropy is not None:
-        argv += ["--adaptive-entropy", str(adaptive_entropy)]
     if early_stop:
         argv.append("--early-stop")
     if verbose:
@@ -692,6 +699,7 @@ def export(
     quant: str | None = None,
     imatrix: bool = False,
     ollama: str | None = None,
+    merged: bool = False,
     torchao: str | bool | None = None,
     vllm: str | None = None,
     mlx: bool = False,
@@ -702,7 +710,7 @@ def export(
     converter: str | None = None,
     verbose: bool = False,
 ) -> ExportResult:
-    """Export a trained model directory to GGUF/Ollama, vLLM, MLX, torchao, or LoRA adapter."""
+    """Export a trained model directory to GGUF/Ollama, merged 16-bit, vLLM, MLX, torchao, or LoRA adapter."""
     from actuator.cli import artifact as artifact_cli
 
     gguf_enabled = bool(gguf)
@@ -719,6 +727,8 @@ def export(
     fmt = (
         "gguf"
         if gguf_enabled
+        else "merged"
+        if merged
         else "torchao"
         if torchao_arg is not None
         else "vllm"
@@ -729,12 +739,13 @@ def export(
         if adapter
         else "gguf"
     )
-    if not any((gguf_enabled, torchao_arg is not None, bool(vllm), mlx, adapter)):
+    if not any((gguf_enabled, merged, torchao_arg is not None, bool(vllm), mlx, adapter)):
         gguf_enabled = True
 
     ns = argparse.Namespace(
         artifact=str(artifact),
         gguf=gguf_enabled,
+        merged=merged,
         torchao=torchao_arg,
         vllm=vllm,
         mlx=mlx,
@@ -831,5 +842,5 @@ def __getattr__(name: str) -> Any:
                 return importlib.metadata.version(dist_name)
             except importlib.metadata.PackageNotFoundError:
                 continue
-        return "0.2.1"
+        return "0.2.2"
     raise AttributeError(f"module 'actuator' has no attribute {name!r}")

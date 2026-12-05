@@ -29,7 +29,7 @@ def test_pyproject_declares_clean_v2_extras_and_no_stale_entry_points() -> None:
     extras = project["optional-dependencies"]
 
     assert project["name"] == "actuator-train"
-    assert project["version"] == "0.2.1"
+    assert project["version"] == "0.2.2"
 
     for name in ("app", "unsloth", "documents", "merge", "heretic", "vllm-export", "rl", "cuda", "mlx", "track", "dev"):
         assert name in extras, f"missing expected optional extra [{name}] in pyproject.toml"
@@ -38,8 +38,17 @@ def test_pyproject_declares_clean_v2_extras_and_no_stale_entry_points() -> None:
     assert any(dep.startswith("uvicorn") for dep in extras["app"])
     assert any(dep.startswith("python-multipart") for dep in extras["app"])
     assert any(dep.startswith("httpx") for dep in extras["dev"])
+    assert any(dep == "actuator-train[trl]" for dep in extras["cuda"]), extras["cuda"]
+    assert any(dep.startswith("datasets") for dep in extras["mlx"]), extras["mlx"]
+    assert any(dep.startswith("huggingface-hub") for dep in extras["mlx"]), extras["mlx"]
     assert all("2026.10.8" not in dep for dep in extras["unsloth"]), extras["unsloth"]
     assert any("unsloth>=2026.11" in dep for dep in extras["unsloth"]), extras["unsloth"]
+
+    lock = tomllib.loads((REPO / "uv.lock").read_text(encoding="utf-8"))
+    locked_pkg = next(p for p in lock["package"] if p["name"] == "actuator-train")
+    locked_cuda = {d["name"] for d in locked_pkg["optional-dependencies"]["cuda"]}
+    for must in ("torch", "transformers", "trl", "peft", "datasets", "accelerate"):
+        assert must in locked_cuda, f"{must} missing from uv.lock [cuda]: {sorted(locked_cuda)}"
 
     entry_points = project.get("entry-points") or {}
     assert not entry_points, f"unexpected entry-points in pyproject.toml: {entry_points}"
@@ -56,7 +65,7 @@ def test_a_wheel_builds_and_carries_all_package_data(tmp_path: Path) -> None:
     builder = WheelBuilder(str(REPO))
     built = list(builder.build(directory=str(tmp_path), versions=["standard"]))
     assert len(built) == 1, built
-    assert Path(built[0]).name.startswith("actuator_train-0.2.1-"), built[0]
+    assert Path(built[0]).name.startswith("actuator_train-0.2.2-"), built[0]
     with zipfile.ZipFile(built[0]) as archive:
         names = set(archive.namelist())
 

@@ -14,17 +14,18 @@ pip install "actuator-train[cuda,rl] @ git+https://github.com/IluvatarLabs/actua
 
 | Setup | Command | Architecture |
 | --- | --- | --- |
-| **1 GPU (`--gpus 1`)** | `actuator train openai/gsm8k --goal grpo --reward trl:accuracy_reward` | **Colocated `ActuatorGRPOTrainer`**: chunked fp32 LoRA fold into colocated vLLM, zero-advantage group dropping, skipped redundant old-policy forwards. Fits 4B–8B QLoRA on a single 15–24 GB card. |
-| **2+ GPUs (`--gpus 2+` or `--async`)** | `actuator train vf:math-python --gpus 2` | **Decoupled Async Rollout Orchestrator**: dedicated vLLM inference GPU(s) + concurrent `asyncio` multi-turn rollout pool + `AdvRangeGate` dynamic oversampling + exact token-level trajectory stitching ↔ DDP/FSDP2 trainer with clipped importance-sampling correction. |
+| **1 GPU (`--gpus 1`)** | `actuator train trl-lib/DeepMath-103K --reward trl:accuracy_reward` | **Single-GPU `ActuatorGRPOTrainer`**: zero-advantage group dropping, skipped redundant old-policy forwards, and chunked fp32 LoRA fold into colocated vLLM for bf16 LoRA (4-bit QLoRA uses native `transformers` generation unless `vllm-bnb-plugin` is installed). Fits 4B–8B QLoRA on a single 15–24 GB card. |
+| **2+ GPUs (`--gpus 2` or `--vllm-mode async`)** *(experimental)* | `actuator train vf:math-python --gpus 2` | **Decoupled Async Rollout Orchestrator** *(experimental — unit-tested; not yet multi-GPU end-to-end live-verified)*: dedicated vLLM inference GPU(s) + concurrent `asyncio` multi-turn rollout pool + `AdvRangeGate` dynamic oversampling + token-level trajectory stitching ↔ DDP/FSDP2 trainer with clipped importance-sampling correction. Requires bf16/fp16 weights (not 4-bit `nf4`). |
 
 ---
 
 ## 2. Quick Start: Math Reasoning on One GPU
 
+GRPO is selected automatically whenever your dataset is prompt-only (such as `trl-lib/DeepMath-103K`, or GSM8K mapped with `--columns question=prompt,answer=answer`) or when you pass an RL environment (`env:`, `vf:`, `harbor:`) — there is no `--goal grpo` flag.
+
 ```bash
-actuator train openai/gsm8k \
+actuator train trl-lib/DeepMath-103K \
   --model Qwen/Qwen3-4B \
-  --goal grpo \
   --reward trl:accuracy_reward \
   --max-length 2048 \
   --no-enable-thinking \
@@ -32,7 +33,20 @@ actuator train openai/gsm8k \
   --out runs/qwen3-4b-math
 ```
 
-Actuator evaluates the untouched base model and the RL-trained model on held-out GSM8K problems using an exact paired **McNemar Verdict** alongside greedy generation health checks.
+Or run on GSM8K directly using Actuator's built-in `env:math-verify` scorer (which parses `#### <answer>` solutions cleanly):
+
+```bash
+actuator train openai/gsm8k/main/train \
+  --columns question=prompt,answer=answer \
+  --model Qwen/Qwen3-4B \
+  --reward env:math-verify \
+  --max-length 2048 \
+  --no-enable-thinking \
+  --low-memory \
+  --out runs/qwen3-4b-gsm8k
+```
+
+Actuator evaluates the untouched base model and the RL-trained model on held-out math problems using an exact paired **McNemar Verdict** alongside greedy generation health checks.
 
 ---
 
@@ -57,9 +71,11 @@ actuator train env:python-exec --model Qwen/Qwen3-4B --low-memory --out runs/pyt
 
 ---
 
-## 4. Prime Intellect `verifiers` Environments (`vf:`)
+## 4. Prime Intellect `verifiers` Environments (`vf:`) *(Experimental)*
 
-Actuator natively loads `verifiers`-compatible single-turn and multi-turn environments via the `vf:` prefix:
+> **Status:** `vf:` loading (both `verifiers` v1 `Taskset`/`Task` and v0 `Rubric`/`Env`) and multi-GPU `AsyncAgenticGRPOTrainer` are **experimental** — unit-tested against upstream `verifiers` APIs, with multi-GPU async rollout runs not yet end-to-end live-verified at scale. Multi-GPU `vllm_mode: async` requires full-precision LoRA/weights (not 4-bit `nf4`), and container-backed `verifiers` tasks that require an external `Runtime` need `verifiers`' own runtime harness.
+
+Actuator loads `verifiers`-compatible single-turn and multi-turn environments via the `vf:` prefix:
 
 ```bash
 actuator train vf:math-python --model Qwen/Qwen3-8B --gpus 2 --out runs/vf-math-python
@@ -71,7 +87,9 @@ See [rl/grpo-verifiers-env.yaml](../recipes/catalog/rl/grpo-verifiers-env.yaml).
 
 ---
 
-## 5. Harbor Docker Container Sandboxes (`harbor:`)
+## 5. Harbor Docker Container Sandboxes (`harbor:`) *(Experimental)*
+
+> **Status:** `harbor:` container sandboxes are **experimental** and require Docker plus the `[harbor]` extra. Harbor runs use per-batch container episodes (`vllm_mode: colocate` or `transformers` generation on bf16/QLoRA, or explicit `vllm_mode: async` with bf16 weights on 2+ GPUs).
 
 Train software-engineering agents inside real Docker containers rewarded by each task's own test suite:
 
@@ -95,7 +113,6 @@ Actuator supports four composable reward sources (combine multiple with `name1=0
 ```bash
 actuator train my-prompts.jsonl \
   --model Qwen/Qwen3-4B \
-  --goal grpo \
   --reward judge:openai/gpt-4o-mini \
   --eval judge:openai/gpt-4o-mini \
   --out runs/rubric-rl
@@ -118,23 +135,26 @@ def concise_json_reward(completions, **kwargs) -> list[float]:
 ```
 
 ```bash
-actuator train prompts.jsonl --goal grpo --reward rewards.py:concise_json_reward
+actuator train prompts.jsonl --reward rewards.py:concise_json_reward
 ```
 
 ---
 
-## 7. Online RL Curriculum & Entropy Control
+## 7. Optional RL Stability & KL Control
 
-Enable Actuator's optional ML-native RL controls in YAML or CLI to eliminate wasted steps and prevent mode collapse:
+Enable Actuator's optional ML-native RL controls in YAML to stabilize long GRPO runs and prevent policy drift:
 
 ```yaml
 control:
-  curriculum:
-    filter_zero_variance: true      # drops 0%-pass and 100%-pass groups before AdamW steps
-    target_pass_rate: [0.2, 0.8]    # prioritizes mid-difficulty prompts with highest learning signal
-  adaptive_entropy:
-    floor: 0.15                     # raises exploration / relaxes KL if policy entropy collapses
-    factor: 1.2
+  safety:
+    nan_guard: true                 # halts / recovers on non-finite loss or grad spikes
+    zclip: true                     # adaptive ZClip gradient clipping
+  adaptive_kl:
+    target: 0.05                    # keeps live KL divergence near target via multiplicative beta control
+    factor: 1.25
+    bounds: [0.005, 0.3]
 ```
 
-For full multi-GPU RL examples, see [recipes/catalog/rl/](../recipes/catalog/README.md#reinforcement-learning--agentic-training-rl) and Notebooks [07](../notebooks/07-grpo-reasoning-gsm8k.ipynb) and [08](../notebooks/08-grpo-tool-calling.ipynb).
+(Zero-advantage row dropping is built directly into `ActuatorGRPOTrainer`, and `AdvRangeGate` dynamic oversampling is built into `AsyncAgenticGRPOTrainer` — no separate `control:` block is needed for them.)
+
+For full RL examples, see [recipes/catalog/rl/](../recipes/catalog/README.md#reinforcement-learning--agentic-training-rl) and Notebooks [07](../notebooks/07-grpo-reasoning-gsm8k.ipynb) and [08](../notebooks/08-grpo-tool-calling.ipynb).

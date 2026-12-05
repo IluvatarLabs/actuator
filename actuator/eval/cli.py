@@ -49,7 +49,7 @@ HELP = "score a saved model, or judge it against another, the way a run judges i
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "artifact",
-        help="a save_pretrained model directory: a run's export-native, or another tool's",
+        help="a model or run directory: a run folder, its export-adapter or export-native, or another tool's",
     )
     parser.add_argument(
         "--eval",
@@ -121,15 +121,54 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--json", action="store_true", help="print the evaluator's whole report")
 
 
+def _resolve_artifact(path: str) -> str:
+    """Resolve a bare run directory to its exported model/adapter folder; leave model dirs as-is."""
+    model = Path(path)
+    if (model / "config.json").is_file() or (model / "adapter_config.json").is_file():
+        return path
+    if model.is_dir():
+        candidates: list[Path] = []
+        if (model / "receipt.json").is_file():
+            from actuator.audit.receipt import read_receipt
+
+            exported = read_receipt(model).get("export") or {}
+            recorded_path = exported.get("path") if exported.get("performed") else None
+            if recorded_path:
+                rec = Path(str(recorded_path))
+                candidates.extend([rec, model / rec.name])
+            kept = exported.get("kept") or {}
+            if kept.get("path"):
+                kept_p = Path(str(kept["path"]))
+                candidates.extend([kept_p, model / kept_p.name])
+        candidates.extend(
+            [
+                model / "export-native",
+                model / "export-adapter",
+                model / "export-native.scoring",
+                model / "adapter",
+            ]
+        )
+        for cand in candidates:
+            if cand.is_dir() and (
+                (cand / "config.json").is_file() or (cand / "adapter_config.json").is_file()
+            ):
+                return str(cand)
+    return path
+
+
 def run(args: argparse.Namespace) -> int:
     from actuator.cli._main import EXIT_BLOCKED, EXIT_OK
     from actuator.eval.spec import is_pack
 
     if not args.evals:
-        raise ActuatorRefusal(
-            "Name what to judge the model on with --eval: heldout (your own rows, with --data), "
-            "a probe pack (format-invariants, refusals) or lm-eval:<task>. Nothing was scored."
-        )
+        if args.data:
+            args.evals = ["heldout"]
+        else:
+            raise ActuatorRefusal(
+                "Name what to judge the model on with --eval: heldout (your own rows, with --data), "
+                "a probe pack (format-invariants, refusals) or lm-eval:<task>. Nothing was scored."
+            )
+    args.artifact = _resolve_artifact(args.artifact)
     if args.against is not None or args.out is not None:
         return _judge(args)
     if not all(map(is_pack, args.evals)) or args.device is None or args.dtype is None:

@@ -8,9 +8,13 @@ Go from raw data to a fine-tuned, verified, ready-to-run model in minutes.
 
 Pick the install path that matches your machine:
 
-### Standard Python (`pip` or `uv`)
+### Standard Python (`pip` or `uv`, Python 3.11+)
+
+Create a virtual environment (Python 3.11 or 3.12 recommended; `requires-python >= 3.11`), then install the extra for your hardware:
 
 ```bash
+python3 -m venv .venv && source .venv/bin/activate
+
 # Linux / WSL2 with an NVIDIA GPU (CUDA 12.x or 13.x, SM 7.5 Turing and newer)
 pip install "actuator-train[cuda] @ git+https://github.com/IluvatarLabs/actuator.git"
 
@@ -24,7 +28,7 @@ pip install "actuator-train @ git+https://github.com/IluvatarLabs/actuator.git"
 Using `uv`:
 
 ```bash
-uv tool install "actuator-train[cuda] @ git+https://github.com/IluvatarLabs/actuator.git"
+uv tool install --python 3.12 "actuator-train[cuda] @ git+https://github.com/IluvatarLabs/actuator.git"
 ```
 
 > **PyPI note (`v0.2.1`+):** Actuator's PyPI package name is `actuator-train` (the CLI command remains `actuator` and Python imports remain `import actuator`). Once `v0.2.1` is published to PyPI, `pip install "actuator-train[cuda]"` and `pip install "actuator-train[mlx]"` also work directly.
@@ -33,7 +37,7 @@ Add optional features anytime without rebuilding your environment:
 
 | Extra | Adds |
 | --- | --- |
-| `cuda` | Model-agnostic Triton kernels, 4-bit NF4 (`bitsandbytes`), `flash-linear-attention`, `torchao` |
+| `cuda` | Core PyTorch/Transformers/TRL/PEFT training stack (`[trl]`) + Triton kernels, 4-bit NF4 (`bitsandbytes`), `flash-linear-attention`, `torchao` |
 | `mlx` | Native Apple Silicon training and evaluation (`mlx-lm`, `mlx-lm-lora`) |
 | `rl` | vLLM rollout generation, `math-verify`, and agentic RL environments |
 | `documents` | PDF, DOCX, Markdown, and text extraction (`markitdown`) |
@@ -64,9 +68,9 @@ actuator doctor
 
 Actuator reads **JSONL, JSON, CSV, Parquet, plain text, PDFs/DOCX, images, and Hugging Face datasets** directly. Formats are detected automatically:
 
-- **Prompt / completion:** `{"prompt": "...", "completion": "..."}`
-- **Multi-turn chat (`messages`):** `{"messages": [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}]}`
-- **ShareGPT, Alpaca, Dolly:** recognized without manual templates
+- **Multi-turn chat (`messages`, recommended for instruct/chat models like `Qwen/Qwen3-4B`):** `{"messages": [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}]}` — applies the model's chat template (matching `actuator chat`).
+- **ShareGPT, Alpaca (`instruction`/`output`), Dolly:** converted to chat `messages` automatically without manual templates.
+- **Prompt / completion (raw text continuation):** `{"prompt": "...", "completion": "..."}` — trains raw text without a chat template (best for base models or exact completion formatting; for instruct models, prefer `messages` or Alpaca `instruction`/`output`).
 - **Vision (images + chat):** rows with `image` / `images` columns (PIL images or file paths)
 - **Preference pairs (DPO / ORPO):** `{"prompt": "...", "chosen": "...", "rejected": "..."}`
 - **Binary feedback (KTO):** `{"prompt": "...", "completion": "...", "label": true}`
@@ -103,7 +107,7 @@ What happens inside a single process:
 
 1. **Auto-fit & recipe generation:** Actuator detects your data shape and method, estimates memory generically from the model's `config.json`, applies coherent defaults, and writes a plain `recipe.yaml` inside `runs/my-first-run/`.
 2. **Held-out split:** Holds back 10% of distinct rows unseen for the Verdict (skipped automatically below 30 rows or with `--no-eval`).
-3. **Single-process baseline scoring (`--eval fast`):** Loads the model once in target precision (4-bit NF4 for QLoRA, bf16 for LoRA), scores unseen rows with the adapter disabled, and records greedy baseline replies (~5–15 seconds, zero extra VRAM).
+3. **Single-process baseline scoring (`--eval fast`):** Loads the model once in target precision (4-bit NF4 for QLoRA, bf16 for LoRA), scores unseen rows with the adapter disabled, and records greedy baseline replies (~30–60 seconds end-to-end with modest peak VRAM overhead).
 4. **Training with rolling checkpoints:** Runs the native trainer with Actuator's model-agnostic fast path and saves rolling checkpoints automatically (`save_total_limit: 2`).
 5. **Trained scoring & Verdict:** Re-enables the adapter in-process, scores the exact same unseen rows, checks greedy replies for EOS termination and repetition loops, saves your adapter, and prints the Verdict.
 
@@ -133,7 +137,7 @@ Actuator reports:
 | `--eval fast` *(default)* | In-process `disable_adapter()` / `enable_adapter()` scoring + greedy EOS/loop check | Everyday training and fast iteration |
 | `--eval strict` | Fresh-process scoring of serialized merged/quantized artifact + SHA-256 receipt | Release certification and audits |
 | `--eval judge:<model>` | Blind position-swapped pairwise LLM judge on unseen generations | Open-ended writing, tone, and style tasks |
-| `--canary` | Adds a 50-item general-capability canary alongside held-out scoring | Guarding against catastrophic forgetting |
+| `--canary` | Adds a 48-prompt general-capability canary alongside held-out scoring | Guarding against catastrophic forgetting |
 | `--no-eval` | Trains on 100% of rows with zero evaluation overhead | Rapid prototyping or external eval pipelines |
 
 ---
@@ -143,7 +147,14 @@ Actuator reports:
 Talk to your trained model or compare it side-by-side against the untouched base model (loaded once with instant adapter toggling):
 
 ```bash
-actuator chat runs/my-first-run/export-native --compare
+# Works with the run folder or its default export-adapter/ directory directly
+actuator chat runs/my-first-run/export-adapter --compare
+
+# Export to auto-judged GGUF (auto-merges LoRA adapters and fetches llama.cpp tools on first use)
+actuator export runs/my-first-run/export-adapter --gguf --out my-model-gguf
+
+# With Ollama installed, add --ollama <name> to register immediately:
+# actuator export runs/my-first-run/export-adapter --gguf --ollama my-model --out my-model-gguf
 ```
 
 Add `--image photo.jpg` for vision models, or `--thinking` / `--no-thinking` for reasoning models.

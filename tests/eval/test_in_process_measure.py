@@ -246,3 +246,12 @@ def test_real_peft_lora_model_disable_adapter_in_process() -> None:
     assert base_score.values != trained_score.values
     assert len(base_score.answers) == 2
     assert len(trained_score.answers) == 2
+
+
+def test_default_greedy_sanity_cap_is_1024_tokens() -> None:
+    import inspect
+
+    from actuator.adapters.trl.measure import generate_in_process, score_in_process
+
+    assert inspect.signature(generate_in_process).parameters["max_new_tokens"].default == 1024
+    assert inspect.signature(score_in_process).parameters["max_new_tokens"].default == 1024

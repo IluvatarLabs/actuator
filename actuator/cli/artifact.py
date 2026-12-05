@@ -64,10 +64,20 @@ from, so the verdict travels with the bytes the receipt's own does not reach."""
 
 
 def add_export_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("artifact", help="a model directory: a run's export-native, or any")
+    parser.add_argument(
+        "artifact",
+        help="a model or run directory: a run folder, its export-adapter or export-native, or any saved model/adapter",
+    )
     form = parser.add_mutually_exclusive_group(required=True)
     form.add_argument(
         "--gguf", action="store_true", help="GGUF, the file Ollama, LM Studio and llama.cpp run"
+    )
+    form.add_argument(
+        "--merged",
+        "--merge",
+        dest="merged",
+        action="store_true",
+        help="a standalone 16-bit merged Hugging Face checkpoint (auto-merges LoRA adapters)",
     )
     form.add_argument(
         "--torchao",
@@ -156,9 +166,8 @@ def add_export_arguments(parser: argparse.ArgumentParser) -> None:
         "--export-anyway",
         action="store_true",
         help=(
-            "export a model the run's gate blocked: ARTIFACT is that run's export-native.scoring, "
-            "the weights its final measurement scored, which it keeps; the export says it was "
-            "blocked"
+            "export a model the run's gate blocked: ARTIFACT is that run's folder, "
+            "export-native.scoring, or adapter; the export says it was blocked"
         ),
     )
     parser.add_argument("--out", required=True, metavar="DIR", help="a new or empty directory")
@@ -177,8 +186,8 @@ def add_export_arguments(parser: argparse.ArgumentParser) -> None:
 def add_push_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "artifact",
-        help="a run's directory (its export-native is pushed), its export-native, or a "
-        "directory `actuator export` wrote",
+        help="a run's directory (its export-adapter or export-native is pushed), its "
+        "export-adapter or export-native, or a directory `actuator export` wrote",
     )
     parser.add_argument(
         "--repo",
@@ -191,14 +200,23 @@ def add_push_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="make a new repository public (default: private)",
     )
+    parser.add_argument(
+        "--export-anyway",
+        action="store_true",
+        help=(
+            "push a model a run's gate blocked (that run's folder, export-native.scoring, "
+            "or adapter); the uploaded model card records that the gate blocked it"
+        ),
+    )
 
 
 def _model_dir(path: str, flag: str) -> Path:
     model = Path(path)
-    if not (model / "config.json").is_file():
+    if not ((model / "config.json").is_file() or (model / "adapter_config.json").is_file()):
         raise ActuatorRefusal(
-            f"{flag} {model} is not a model directory (no config.json). Give a run's "
-            f"export-native directory, or any save_pretrained model directory."
+            f"{flag} {model} is not a model directory (no config.json or adapter_config.json). "
+            f"Give a run directory, its export-adapter or export-native directory, or any "
+            f"save_pretrained model or LoRA adapter directory."
         )
     return model
 
@@ -216,7 +234,6 @@ def export(args: Any) -> int:
     """Write ARTIFACT in the one format asked, into ``--out``."""
     from actuator.actuators import quantize
 
-    model = _model_dir(args.artifact, "the artifact")
     given = {"--quant": args.quant, "--imatrix": args.imatrix, "--ollama": args.ollama}
     given["--converter"] = args.converter
     gguf_only = [flag for flag, value in given.items() if value]
@@ -237,37 +254,48 @@ def export(args: Any) -> int:
             f"new one and never replaces a model. Pass a new --out."
         )
     try:
-        from actuator.recipes.pipeline import SCORED_EXPORT
+        from actuator.recipes.pipeline import ADAPTER_DIR, EXPORT_ADAPTER_DIR, SCORED_EXPORT
     except ImportError:
         try:
-            from actuator.recipes.flows import SCORED_EXPORT
+            from actuator.recipes.flows import ADAPTER_DIR, EXPORT_ADAPTER_DIR, SCORED_EXPORT
         except ImportError:
+            ADAPTER_DIR = "adapter"
+            EXPORT_ADAPTER_DIR = "export-adapter"
             SCORED_EXPORT = "export-native.scoring"
 
-    candidate = model.expanduser().absolute()
+    raw_path = Path(args.artifact)
+    candidate = raw_path.expanduser().absolute()
     has_receipt = (candidate / "receipt.json").is_file() or (
-        candidate.name in ("export-native", SCORED_EXPORT)
+        candidate.name in ("export-native", EXPORT_ADAPTER_DIR, SCORED_EXPORT, ADAPTER_DIR)
         and (candidate.parent / "receipt.json").is_file()
     )
-    associated = (
-        quantize.run_export(model, export_anyway=args.export_anyway) if has_receipt else None
-    )
-    run = associated[0] if associated is not None else None
-    blocked = associated is not None and associated[1].name == SCORED_EXPORT
+    if has_receipt:
+        associated = quantize.run_export(candidate, export_anyway=args.export_anyway)
+        assert associated is not None
+        run, model = associated
+        blocked = quantize.is_blocked_export(run, model)
+        if not quantize.is_model_dir(model):
+            _model_dir(str(model), "the artifact")
+    else:
+        model = _model_dir(args.artifact, "the artifact")
+        run = None
+        blocked = False
+
     if args.export_anyway and not blocked:
         raise ActuatorRefusal(
             f"--export-anyway exports a model a run's gate blocked (that run's "
-            f"export-native.scoring), and {model} is not one. Leave out --export-anyway. Nothing "
-            f"was exported."
+            f"export-native.scoring or adapter), and {model} is not one. Leave out "
+            f"--export-anyway. Nothing was exported."
         )
     if args.gguf:
         return _gguf(args, model, out, run, blocked=blocked)
-    if args.adapter and run is None:
+    if args.adapter and run is None and not quantize.is_adapter_dir(model):
         raise ActuatorRefusal(
-            f"--adapter copies the LoRA adapter a run keeps beside its export-native, and {model} "
-            f"is not a run's export-native. Give a run's export-native. Nothing was exported."
+            f"--adapter copies a LoRA adapter, and {model} is neither a LoRA adapter directory "
+            f"nor a run's export. Give a run directory, its export-adapter, or an adapter "
+            f"directory. Nothing was exported."
         )
-    if args.adapter and _blended(run):
+    if args.adapter and run is not None and _blended(run):
         raise ActuatorRefusal(
             f"This run blended its trained model back toward the original (transform.merge_back), "
             f"so the model its gate judged is the blend, and an adapter alone is not that model: "
@@ -277,7 +305,11 @@ def export(args: Any) -> int:
         )
     if out.exists():  # empty: the checkpoint directory takes its place
         out.rmdir()
-    if args.torchao is not None:
+    if getattr(args, "merged", False):
+        artifact = quantize.merged(model, out, run=run)
+        what = "your merged 16-bit Hugging Face model"
+        then = f"AutoModelForCausalLM.from_pretrained({str(out)!r}) loads it"
+    elif args.torchao is not None:
         # Without a scheme, the one the run trained for, as Unsloth's save_pretrained_torchao
         # quantizes a model trained with qat_scheme when it is given no config.
         trained = quantize.qat_scheme(run) if run is not None else None
@@ -288,7 +320,7 @@ def export(args: Any) -> int:
                 f"the scheme a run trained for (training.qat_scheme), and {model} is not the "
                 f"export of such a run. Nothing was exported."
             )
-        artifact = quantize.torchao(model, out, scheme, as_trained=scheme == trained)
+        artifact = quantize.torchao(model, out, scheme, as_trained=scheme == trained, run=run)
         what = f"your model, quantized to {scheme} by torchao"
         then = f"AutoModelForCausalLM.from_pretrained({str(out)!r}) loads it; so does vllm serve"
     elif args.vllm:
@@ -296,19 +328,21 @@ def export(args: Any) -> int:
         # decides which schemes need them, and refuses one without them (runner.py).
         rows = quantize.training_rows(run) if run is not None else None
         calibration = quantize.calibration_texts(model, rows) if rows is not None else None
-        artifact = quantize.vllm(model, out, args.vllm, calibration=calibration)
+        artifact = quantize.vllm(model, out, args.vllm, calibration=calibration, run=run)
         what = f"your model, quantized to {args.vllm} for vLLM"
         then = f"vllm serve {out}"
     elif args.mlx:
-        artifact = quantize.mlx(model, out, args.q_bits)
+        artifact = quantize.mlx(model, out, args.q_bits, run=run)
         bits = f", quantized to {args.q_bits} bits" if args.q_bits is not None else ""
         what = f"your model for MLX{bits}"
         then = f"mlx_lm.generate --model {out} --prompt 'Hello' (or open it in LM Studio)"
     else:
-        artifact = quantize.adapter(run, out)
+        source_adapter = model if quantize.is_adapter_dir(model) else run
+        assert source_adapter is not None
+        artifact = quantize.adapter(source_adapter, out)
         what = "the LoRA adapter, to load beside the original model"
         then = f"PEFT's PeftModel.from_pretrained(original_model, {str(out)!r}) loads it"
-        if quantize.adapter_takes_template(run, model):
+        if run is not None and quantize.adapter_takes_template(run, model):
             what += " once this run's chat template is copied onto it"
             then = (
                 f"first copy this run's chat template onto the original model, as training did: "
@@ -403,6 +437,7 @@ def _gguf(args: Any, model: Path, out: Path, run: Path | None, *, blocked: bool 
         judge_run=None if run is None or args.no_judge else run,
         log=log,
         making=making,
+        run=run,
     )
     _record_blocked(out, run, model, blocked)
 
@@ -527,7 +562,12 @@ def push(args: Any) -> int:
     try:
         from actuator.actuators.hub import push as upload
 
-        url = upload(args.artifact, args.repo, private=not args.public)
+        url = upload(
+            args.artifact,
+            args.repo,
+            private=not args.public,
+            export_anyway=bool(getattr(args, "export_anyway", False)),
+        )
     except ModuleNotFoundError as exc:
         if not (exc.name or "").startswith("huggingface_hub"):
             raise

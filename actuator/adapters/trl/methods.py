@@ -1284,6 +1284,123 @@ def _merged(model: Any) -> Any:
         ) from None
 
 
+def merge_adapter_to_dir(
+    adapter_dir: str | Path,
+    out_dir: str | Path,
+    *,
+    base_model: str | None = None,
+    revision: str | None = None,
+    model_args: Mapping[str, Any] | None = None,
+    dtype: str | None = None,
+    chat_template: str | None = None,
+    tokenizer: str | None = None,
+    kind: str | None = None,
+) -> Path:
+    """Merge a saved LoRA adapter directory onto its 16-bit base model and write a standalone
+    ``save_pretrained`` checkpoint (weights + tokenizer/processor) into ``out_dir``.
+
+    Works on CUDA (spreading across GPUs + host RAM if needed) as well as CPU/MPS, handles
+    pinned ``owner/repo@sha`` base strings cleanly, and releases model memory before returning.
+    """
+    import gc
+
+    import torch
+    from peft import PeftModel
+    from transformers import AutoConfig
+
+    from actuator.adapters.inference.transformers import adapter_base
+    from actuator.adapters.loading import (
+        dequantized,
+        full_precision,
+        holds_processor,
+        loaders,
+        unquantized,
+    )
+    from actuator.errors import ActuatorRefusal
+    from actuator.recipes.flows import save_model_and_tokenizer
+
+    adp = Path(adapter_dir)
+    if base_model is not None:
+        base_source, base_rev = hub_source(base_model)
+        if base_rev is None:
+            base_rev = revision
+    else:
+        resolved = adapter_base(str(adp))
+        if resolved is None:
+            raise ActuatorRefusal(
+                f"{adp} is not a LoRA adapter directory with a base_model_name_or_path. "
+                f"Nothing was exported."
+            )
+        base_source, base_rev = resolved
+        if base_rev is None:
+            base_rev = revision
+
+    shared = {k: v for k, v in (model_args or {}).items() if k == "trust_remote_code"}
+    options: dict[str, Any] = dict(model_args or {})
+    if dtype:
+        options["dtype"] = getattr(torch, dtype)
+    else:
+        options.setdefault("dtype", "auto")
+    config = AutoConfig.from_pretrained(base_source, revision=base_rev, **shared)
+    unpack = dequantized(config)
+    options.update(unpack)
+    images = holds_processor(adp)
+    loader, encoder_cls = loaders("reward" if kind == "reward" else None, config, images=images)
+
+    template_tok = None
+    if chat_template is not None:
+        tok_source, tok_rev = (
+            hub_source(tokenizer) if tokenizer is not None else (base_source, base_rev)
+        )
+        template_tok = encoder_cls.from_pretrained(tok_source, revision=tok_rev, **shared)
+
+    base = None
+    if torch.cuda.is_available():
+        from accelerate.hooks import remove_hook_from_submodules
+
+        from actuator.adapters.trl.measure import _spread
+
+        base = _spread(
+            loader,
+            base_source,
+            base_rev,
+            options,
+            template=str(pinned_snapshot(chat_template, ())) if chat_template is not None else None,
+            tokenizer=template_tok,
+        )
+        if base is not None:
+            remove_hook_from_submodules(base)
+            base.__dict__.pop("hf_device_map", None)
+    if base is None:
+        base = full_precision(
+            loader.from_pretrained(base_source, revision=base_rev, **options)
+        )
+        if chat_template is not None:
+            from actuator.adapters.trl.measure import _cloned
+
+            base = _cloned(base, template_tok, str(pinned_snapshot(chat_template, ())))
+
+    if unpack:
+        base = unquantized(base)
+
+    peft_model = PeftModel.from_pretrained(base, str(adp))
+    merged = _merged(peft_model)
+    merged.config._name_or_path = base_source
+
+    if (adp / "tokenizer_config.json").is_file():
+        encoder = encoder_cls.from_pretrained(str(adp), **shared)
+    else:
+        encoder = encoder_cls.from_pretrained(base_source, revision=base_rev, **shared)
+
+    target = Path(out_dir)
+    save_model_and_tokenizer((merged, encoder), target)
+    del merged, peft_model, base, encoder, template_tok
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    return target
+
+
 def merge_lora(model: Any) -> Any:
     """A one-process 16-bit run's trained adapter merged into the weights it adapted, on the
     GPU it trained on (PEFT's ``merge_and_unload``, :func:`_merged`). A 4-bit run's and a sharded

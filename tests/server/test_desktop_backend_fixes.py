@@ -726,10 +726,22 @@ def test_train_preview_and_validate_roundtrip_overrides_and_control(tmp_path, mo
         assert parsed["control"]["preserve"]["kl_coef"] == pytest.approx(0.1)
         assert parsed["control"]["preserve"]["replay_ratio"] == pytest.approx(0.1)
         assert parsed["control"]["adaptive_kl"]["target"] == pytest.approx(0.15)
-        assert "early_stop" in parsed["control"]
+        assert parsed["training"]["select_best"] is True
+        assert parsed["training"]["early_stopping_patience"] == 3
 
-        # Validate round-trip on the previewed YAML
-        validated = client.post("/v0/validate", json={"source_text": recipe_yaml}, headers=AUTH)
+        # Preview YAML with select_best=true rightly needs a split dataset when fed to /v0/validate
+        # directly; disabling select_best (or splitting data first) validates cleanly end-to-end.
+        parsed_nosplit = dict(parsed)
+        parsed_nosplit["training"] = {
+            k: v
+            for k, v in parsed["training"].items()
+            if k not in ("select_best", "early_stopping_patience")
+        }
+        validated = client.post(
+            "/v0/validate",
+            json={"source_text": yaml.safe_dump(parsed_nosplit, sort_keys=False)},
+            headers=AUTH,
+        )
         assert validated.status_code == 200
         assert validated.json()["ok"] is True, validated.json()
 

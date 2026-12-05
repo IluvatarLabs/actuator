@@ -7,8 +7,11 @@ the fraction of passing unit tests in ``[0.0, 1.0]``.
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
+import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -32,33 +35,84 @@ __all__ = [
 ]
 
 _RUNNER_SCRIPT = """
-import json
-import sys
-import traceback
+def _run():
+    import io
+    import json
+    import sys
 
-code_path, tests_path = sys.argv[1], sys.argv[2]
-with open(code_path, "r", encoding="utf-8") as fh:
-    source = fh.read()
-with open(tests_path, "r", encoding="utf-8") as fh:
-    tests = json.load(fh)
+    _open = open
+    _int = int
+    _str = str
+    _len = len
+    _type = type
+    _compile = compile
+    _exec = exec
+    _enumerate = enumerate
+    _loads = json.loads
+    _dumps = json.JSONEncoder().encode
+    _exit = sys.exit
 
-namespace = {}
-try:
-    exec(compile(source, "<solution>", "exec"), namespace)
-except Exception as exc:
-    print(json.dumps({"passed": 0, "total": len(tests), "error": f"{type(exc).__name__}: {exc}"}))
-    sys.exit(0)
+    code_path, tests_path = sys.argv[1], sys.argv[2]
+    sys.argv = ["<solution>"]
 
-passed = 0
-errors = []
-for idx, test_stmt in enumerate(tests):
+    _raw_cfg = sys.stdin.read()
     try:
-        exec(compile(test_stmt, f"<test_{idx}>", "exec"), namespace)
-        passed += 1
-    except Exception as exc:
-        errors.append(f"test {idx}: {type(exc).__name__}: {exc}")
+        sys.stdin.close()
+    except Exception:
+        pass
+    sys.stdin = io.StringIO("")
+    sys.__stdin__ = sys.stdin
 
-print(json.dumps({"passed": passed, "total": len(tests), "error": "; ".join(errors[:3])}))
+    _cfg = _loads(_raw_cfg)
+    _result_path = _str(_cfg.get("result_path", ""))
+    _nonce = _str(_cfg.get("nonce", ""))
+    del _raw_cfg, _cfg
+    if not _result_path or not _nonce:
+        _exit(2)
+
+    with _open(code_path, "r", encoding="utf-8") as _fh:
+        source = _fh.read()
+    with _open(tests_path, "r", encoding="utf-8") as _fh:
+        tests = tuple(_loads(_fh.read()))
+
+    def _write_result(passed, total, error):
+        payload = _dumps(
+            {
+                "nonce": _nonce,
+                "passed": _int(passed),
+                "total": _int(total),
+                "error": _str(error),
+            }
+        )
+        with _open(_result_path, "w", encoding="utf-8") as _out:
+            _out.write(payload)
+
+    def _safe_err(exc):
+        try:
+            return f"{_type(exc).__name__}: {_str(exc)}"
+        except BaseException:
+            return _type(exc).__name__
+
+    ns = {}
+    try:
+        _exec(_compile(source, "<solution>", "exec"), ns)
+    except BaseException as exc:
+        _write_result(0, _len(tests), _safe_err(exc))
+        return
+
+    passed = 0
+    errors = []
+    for idx, test_stmt in _enumerate(tests):
+        try:
+            _exec(_compile(test_stmt, f"<test_{idx}>", "exec"), ns)
+            passed += 1
+        except BaseException as exc:
+            errors.append(f"test {idx}: {_safe_err(exc)}")
+
+    _write_result(passed, _len(tests), "; ".join(errors[:3]))
+
+if __name__ == "__main__":
+    _run()
 """.strip()
 
 
@@ -73,7 +127,10 @@ class ExecOutcome:
 
     @property
     def pass_rate(self) -> float:
-        return (self.passed / self.total) if self.total > 0 else 0.0
+        if self.total <= 0:
+            return 0.0
+        clamped = max(0, min(int(self.passed), int(self.total)))
+        return max(0.0, min(1.0, clamped / self.total))
 
 
 def extract_python_code(completion: str) -> str | None:
@@ -132,6 +189,7 @@ def run_python_tests(
     if not code or not code.strip():
         return ExecOutcome(passed=0, total=len(test_list), error="empty code")
 
+    total = len(test_list)
     with tempfile.TemporaryDirectory(prefix="actuator-pyexec-") as tmpdir:
         runner_path = os.path.join(tmpdir, "runner.py")
         code_path = os.path.join(tmpdir, "solution.py")
@@ -143,41 +201,78 @@ def run_python_tests(
         with open(tests_path, "w", encoding="utf-8") as fh:
             json.dump(test_list, fh)
 
+        # Keep harness results in a dedicated private 0700 temp directory outside cwd and
+        # pass its path + a fresh per-run nonce over stdin (never in env, never opened before
+        # exec) so untrusted code cannot forge rewards via stdout, fd 3, env, or globals.
+        result_dir = tempfile.mkdtemp(prefix="actuator_pyexec_")
+        if os.name == "posix":
+            try:
+                os.chmod(result_dir, 0o700)
+            except OSError:
+                pass
+        expected_nonce = secrets.token_hex(16)
+        result_path = os.path.join(result_dir, f"res-{secrets.token_hex(8)}.json")
+        stdin_payload = json.dumps({"result_path": result_path, "nonce": expected_nonce})
+
         clean_env = {
             "PATH": os.environ.get("PATH", ""),
             "PYTHONNOUSERSITE": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
         }
         try:
-            proc = subprocess.run(
-                [sys.executable, "-I", runner_path, code_path, tests_path],
-                cwd=tmpdir,
-                env=clean_env,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                preexec_fn=_make_preexec(memory_mb, max(1, int(timeout) + 1)),
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            return ExecOutcome(
-                passed=0, total=len(test_list), timed_out=True, error="execution timed out"
-            )
-        except OSError as exc:
-            return ExecOutcome(passed=0, total=len(test_list), error=f"launch failed: {exc}")
+            try:
+                proc = subprocess.run(
+                    [sys.executable, "-I", runner_path, code_path, tests_path],
+                    cwd=tmpdir,
+                    env=clean_env,
+                    input=stdin_payload,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    preexec_fn=_make_preexec(memory_mb, max(1, int(timeout) + 1)),
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                return ExecOutcome(
+                    passed=0, total=total, timed_out=True, error="execution timed out"
+                )
+            except OSError as exc:
+                return ExecOutcome(passed=0, total=total, error=f"launch failed: {exc}")
 
-        stdout = (proc.stdout or "").strip()
-        if not stdout:
-            err = (proc.stderr or "").strip().splitlines()[-1:] or ["no output"]
-            return ExecOutcome(passed=0, total=len(test_list), error=err[0])
-        last_line = stdout.splitlines()[-1]
+            if proc.returncode != 0:
+                err = (proc.stderr or "").strip().splitlines()[-1:] or [
+                    f"runner exited with code {proc.returncode}"
+                ]
+                return ExecOutcome(passed=0, total=total, error=err[0])
+
+            try:
+                with open(result_path, encoding="utf-8") as fh:
+                    raw_result = fh.read().strip()
+            except OSError:
+                raw_result = ""
+        finally:
+            shutil.rmtree(result_dir, ignore_errors=True)
+
+        if not raw_result:
+            err = (proc.stderr or "").strip().splitlines()[-1:] or ["no test result written"]
+            return ExecOutcome(passed=0, total=total, error=err[0])
         try:
-            payload = json.loads(last_line)
+            payload = json.loads(raw_result)
         except ValueError:
-            return ExecOutcome(passed=0, total=len(test_list), error="unparseable test output")
+            return ExecOutcome(passed=0, total=total, error="unparseable test output")
+        if not isinstance(payload, dict):
+            return ExecOutcome(passed=0, total=total, error="invalid test result payload")
+        got_nonce = payload.get("nonce")
+        if not isinstance(got_nonce, str) or not hmac.compare_digest(got_nonce, expected_nonce):
+            return ExecOutcome(passed=0, total=total, error="invalid test result nonce")
+        try:
+            raw_passed = int(payload.get("passed", 0))
+        except (TypeError, ValueError):
+            raw_passed = 0
+        passed = max(0, min(raw_passed, total))
         return ExecOutcome(
-            passed=int(payload.get("passed", 0)),
-            total=int(payload.get("total", len(test_list))),
+            passed=passed,
+            total=total,
             error=str(payload.get("error", "")),
         )
 
@@ -402,4 +497,4 @@ class PythonExecEnvironment(RolloutEnvironment):
             timeout=self.timeout,
             memory_mb=self.memory_mb,
         )
-        return outcome.pass_rate
+        return max(0.0, min(1.0, outcome.pass_rate))

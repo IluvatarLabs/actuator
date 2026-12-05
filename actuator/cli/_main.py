@@ -310,16 +310,9 @@ def _add_v2_execution_flags(parser: argparse.ArgumentParser, *, is_train: bool) 
         help="multiplicative dual controller steering KL divergence toward TARGET",
     )
     ctrl.add_argument(
-        "--adaptive-entropy",
-        type=float,
-        default=None,
-        metavar="FLOAT",
-        help="multiplicative dual controller protecting policy entropy above FLOOR (RL)",
-    )
-    ctrl.add_argument(
         "--early-stop",
         action="store_true",
-        help="decay learning rate and stop early on dev-loss plateau, keeping best checkpoint",
+        help="stop early on dev-loss plateau via TRL EarlyStoppingCallback (enables select_best, patience=3)",
     )
 
 
@@ -683,21 +676,15 @@ def resolve_eval_flags(args: Any) -> tuple[str, str | None, str | None]:
 def parse_control_flags(args: Any) -> dict[str, Any] | None:
     """Translate optional CLI ML-native control flags into a ``ControlConfig.from_dict`` dict.
 
-    Returns ``None`` when no control flags were passed (complete omission).
+    Returns ``None`` when no control flags were passed (complete omission). Note that
+    ``--early-stop`` maps directly to TRL's ``training.select_best`` +
+    ``training.early_stopping_patience`` rather than ``control``.
     """
     preserve_kl = getattr(args, "preserve_kl", None)
     replay_mix = getattr(args, "replay_mix", None)
     adaptive_kl = getattr(args, "adaptive_kl", None)
-    adaptive_entropy = getattr(args, "adaptive_entropy", None)
-    early_stop = bool(getattr(args, "early_stop", False))
 
-    if (
-        preserve_kl is None
-        and replay_mix is None
-        and adaptive_kl is None
-        and adaptive_entropy is None
-        and not early_stop
-    ):
+    if preserve_kl is None and replay_mix is None and adaptive_kl is None:
         return None
 
     cfg: dict[str, Any] = {"enabled": True}
@@ -747,16 +734,6 @@ def parse_control_flags(args: Any) -> dict[str, Any] | None:
             )
         init_kl = float(preserve_kl) if preserve_kl is not None and preserve_kl > 0 else 0.05
         cfg["adaptive_kl"] = {"target": float(adaptive_kl), "init_value": init_kl}
-
-    if adaptive_entropy is not None:
-        if not math.isfinite(adaptive_entropy) or adaptive_entropy < 0.0:
-            raise ActuatorRefusal(
-                f"--adaptive-entropy must be a finite number >= 0, got {adaptive_entropy!r}."
-            )
-        cfg["adaptive_entropy"] = {"target": float(adaptive_entropy), "init_value": 0.01}
-
-    if early_stop:
-        cfg["early_stop"] = {}
 
     return cfg
 
@@ -1819,7 +1796,10 @@ def _train_dry_run(
                     source=str(out / recipe_filename),
                 )
                 if validate_document is not None:
-                    validate_document(recipe, processes=args.gpus)
+                    if "split_pending" in inspect.signature(validate_document).parameters:
+                        validate_document(recipe, processes=args.gpus, split_pending=True)
+                    else:
+                        validate_document(recipe, processes=args.gpus)
                 _refuse_unavailable(recipe)
                 try:
                     cards = launch.check(recipe, args.gpus, fsdp_offload=args.fsdp_offload)
@@ -2118,7 +2098,7 @@ def _cuda_levers_unavailable(
     *, liger: bool, bitsandbytes: bool, model: str, padding_free: bool = False, **shared: Any
 ) -> str | None:
     if importlib.util.find_spec("torch") is None or importlib.util.find_spec("trl") is None:
-        return "the trl extra is not installed here: pip install 'actuator-train[trl,cuda]'"
+        return "the trl extra is not installed here: pip install 'actuator-train[cuda]'"
     from actuator.adapters.trl.appliance import cuda_levers_unavailable
 
     return cuda_levers_unavailable(
@@ -2140,6 +2120,7 @@ def _apply_cli_overrides_to_recipe(
     canary: bool,
     judge: str | None,
     control: dict[str, Any] | None,
+    early_stop: bool = False,
 ) -> Any:
     """Return recipe updated with explicit CLI v2 flags when supported."""
     updates: dict[str, Any] = {}
@@ -2155,6 +2136,20 @@ def _apply_cli_overrides_to_recipe(
         updates["judge"] = judge
     if control is not None:
         updates["control"] = control
+    if early_stop:
+        from actuator.recipes.schema import TrainingSettings
+
+        current_training = getattr(recipe, "training", None)
+        if current_training is None:
+            updates["training"] = TrainingSettings(select_best=True, early_stopping_patience=3)
+        elif hasattr(current_training, "model_copy"):
+            t_upd: dict[str, Any] = {}
+            if not current_training.select_best:
+                t_upd["select_best"] = True
+            if current_training.early_stopping_patience is None:
+                t_upd["early_stopping_patience"] = 3
+            if t_upd:
+                updates["training"] = current_training.model_copy(update=t_upd)
     if not updates:
         return recipe
     if hasattr(recipe, "model_copy"):
@@ -2195,6 +2190,7 @@ def _cmd_run(args: Any) -> int:
     strict_gate = bool(getattr(args, "strict_gate", False))
     export_mode = getattr(args, "export_mode", None)
     canary = bool(getattr(args, "canary", False))
+    early_stop = bool(getattr(args, "early_stop", False))
     control = getattr(args, "control", None) or parse_control_flags(args)
     args.control = control
 
@@ -2207,6 +2203,7 @@ def _cmd_run(args: Any) -> int:
             canary=canary,
             judge=judge,
             control=control,
+            early_stop=early_stop,
         )
 
     if getattr(args, "live", False):
@@ -2234,6 +2231,7 @@ def _cmd_run(args: Any) -> int:
         canary=canary,
         judge=judge,
         control=control,
+        early_stop=early_stop,
     )
     owned = getattr(args, "owned", None)
     plain = not (getattr(args, "verbose", False) or launch.inside_launch())
@@ -2247,11 +2245,7 @@ def _cmd_run(args: Any) -> int:
         try:
             code = _run(args, recipe)
         except BaseException as exc:
-            if (
-                owned is not None
-                and not isinstance(exc, launch.LoggedRefusal)
-                and (isinstance(exc, ActuatorRefusal) or plain_error(exc))
-            ):
+            if owned is not None and not isinstance(exc, launch.LoggedRefusal):
                 _discard_untrained(owned, run_dir)
             raise
     if code == EXIT_REFUSED:
@@ -2282,6 +2276,7 @@ def _cmd_run_dry_run(
     canary: bool,
     judge: str | None,
     control: dict[str, Any] | None,
+    early_stop: bool = False,
 ) -> int:
     """Strictly read-only ``actuator run RECIPE.yaml --dry-run`` (zero disk mutation)."""
     import yaml
@@ -2304,6 +2299,11 @@ def _cmd_run_dry_run(
         raw["judge"] = judge
     if control is not None:
         raw["control"] = control
+    if early_stop:
+        training_block = dict(raw.get("training") or {})
+        training_block.setdefault("select_best", True)
+        training_block.setdefault("early_stopping_patience", 3)
+        raw["training"] = training_block
     if args.out is not None:
         raw["report"] = str(args.out)
 
@@ -2365,7 +2365,10 @@ def _discard_untrained(owned: dict[str, Any], run_dir: Path) -> None:
         except ImportError:
             RUN_ARTIFACTS = ("receipt.json", "audit.jsonl", "metrics.jsonl", "trained.json")
 
-    if not any((run_dir / name).exists() for name in RUN_ARTIFACTS):
+    if (
+        not any((run_dir / name).exists() for name in RUN_ARTIFACTS)
+        and not (run_dir / "checkpoints").exists()
+    ):
         _discard(Path(owned["dir"]), created=bool(owned["created"]))
 
 
@@ -2497,18 +2500,21 @@ def _doctor() -> dict[str, Any]:
         )
         places.append(Path(constants.HF_HUB_CACHE))
     names = _gpu_names() if machine.kind == "cuda" else {}
-    tools = beside / "llama.cpp"
+    from actuator.actuators._gguf_tools import locate_tools
+
+    tools = locate_tools()
+    exe = ".exe" if os.name == "nt" else ""
     missing = [
         f"llama.cpp's {what} (looked for {path})"
         for what, path in (
             ("GGUF converter", tools / "convert" / "convert_hf_to_gguf.py"),
-            ("llama-quantize", tools / "bin" / "llama-quantize"),
+            ("llama-quantize", tools / "bin" / f"llama-quantize{exe}"),
         )
         if not path.is_file()
     ]
     gguf = (
-        f"{' and '.join(missing)} {'is' if len(missing) == 1 else 'are'} not installed beside "
-        f"this Actuator. {INSTALLER}."
+        f"{' and '.join(missing)} {'is' if len(missing) == 1 else 'are'} not installed yet "
+        f"(downloaded automatically on first `actuator export --gguf` when online). {INSTALLER}."
         if missing
         else None
     )
@@ -2547,7 +2553,7 @@ def _doctor() -> dict[str, Any]:
             "vllm": _vllm_unavailable(),
         },
         "tools": {
-            "llama.cpp": str(beside / "llama.cpp") if (beside / "llama.cpp").is_dir() else None,
+            "llama.cpp": str(tools) if tools.is_dir() else None,
             "ollama": shutil.which("ollama"),
             "llm-compressor": (
                 str(beside / "llm-compressor") if (beside / "llm-compressor").is_dir() else None

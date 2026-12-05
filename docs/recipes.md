@@ -161,23 +161,30 @@ Closed-loop control is **strictly optional** (omit the `control:` block complete
 ```yaml
 control:
   safety:
-    nan_guard: true          # detects NaN/Inf gradients before optimizer step
+    interlock: true          # detects NaN/Inf gradients before optimizer step
     zclip: true              # EMA z-score adaptive gradient clipping
-    rollback_on_spike: true  # reloads last healthy rolling checkpoint on sustained loss spikes
-  preserve_kl:
-    beta: 0.05               # live-batch KL anchor via disable_adapter() (no separate ref model)
-    every_steps: 4
-  replay_mix: 0.1            # optional general-instruct replay ratio to prevent forgetting
+    halt_on_rollback: true   # halts cleanly if loss spikes persist past backoff
+  preserve:
+    kl_coef: 0.05            # live-batch KL anchor via disable_adapter() (no separate ref model)
+    every_n_steps: 4
+    replay_ratio: 0.1        # optional general-instruct replay ratio to prevent forgetting
+    replay_dataset: general.jsonl
   adaptive_kl:
     target: 0.06             # multiplicative dual update (PPO/TRL pattern)
-    factor: 1.25
-    bounds: [0.01, 0.4]
-  early_stop:
-    patience: 3              # stop or decay LR on dev-loss plateau, keeping best checkpoint
+    init_value: 0.05
+    factor: 1.5
+    min_value: 0.01
+    max_value: 10.0
+
+training:
+  select_best: true          # evaluate rolling checkpoints on held-out dev split
+  early_stopping_patience: 3 # stop early on dev-loss plateau (--early-stop)
 ```
+
+For early stopping on a development split, set `training.select_best: true` and `training.early_stopping_patience: 3` (or pass `--early-stop` to `actuator train`).
 
 From the CLI, enable preservation with a single flag:
 
 ```bash
-actuator train domain-qa.jsonl --model Qwen/Qwen3-4B --preserve-kl 0.05 --replay-mix 0.1 --canary
+actuator train domain-qa.jsonl --model Qwen/Qwen3-4B --preserve-kl 0.05 --replay-mix general.jsonl:0.1 --canary
 ```

@@ -324,53 +324,28 @@ def normalize_control_dict(raw: Mapping[str, Any] | None) -> dict[str, Any]:
         preserve_sec.setdefault("replay_ratio", float(raw["replay_ratio"]))
         out["preserve"] = preserve_sec
 
-    for key, default_init in (("adaptive_kl", 0.1), ("adaptive_entropy", 0.01)):
-        if key in raw and raw[key] is not None:
-            sec = raw[key]
-            if isinstance(sec, Mapping):
-                mapped = {}
-                for k, v in sec.items():
-                    if k == "floor":
-                        mapped["target"] = float(v)
-                    elif k == "bounds" and isinstance(v, Sequence) and len(v) == 2:
-                        mapped["min_value"] = float(v[0])
-                        mapped["max_value"] = float(v[1])
-                    else:
-                        mapped[k] = v
-                if "init_value" not in mapped:
-                    if key == "adaptive_kl" and isinstance(out.get("preserve"), Mapping):
-                        mapped["init_value"] = float(out["preserve"].get("kl_coef", default_init))
-                    elif "min_value" in mapped and "max_value" in mapped:
-                        mapped["init_value"] = max(
-                            mapped["min_value"], min(default_init, mapped["max_value"])
-                        )
-                    else:
-                        mapped["init_value"] = default_init
-                out[key] = mapped
-            else:
-                out[key] = sec
-
-    if "curriculum" in raw and raw["curriculum"] is not None:
-        sec = raw["curriculum"]
+    if "adaptive_kl" in raw and raw["adaptive_kl"] is not None:
+        sec = raw["adaptive_kl"]
         if isinstance(sec, Mapping):
             mapped = {}
             for k, v in sec.items():
-                if k == "filter_zero_variance":
-                    if not v:
-                        mapped["min_reward_std"] = 0.0
-                elif k == "target_pass_rate" and isinstance(v, Sequence) and len(v) == 2:
-                    mapped["goldilocks_low"] = float(v[0])
-                    mapped["goldilocks_high"] = float(v[1])
+                if k == "floor":
+                    mapped["target"] = float(v)
+                elif k == "bounds" and isinstance(v, Sequence) and len(v) == 2:
+                    mapped["min_value"] = float(v[0])
+                    mapped["max_value"] = float(v[1])
                 else:
                     mapped[k] = v
-            out["curriculum"] = mapped
+            if "init_value" not in mapped:
+                if isinstance(out.get("preserve"), Mapping):
+                    mapped["init_value"] = float(out["preserve"].get("kl_coef", 0.1))
+                elif "min_value" in mapped and "max_value" in mapped:
+                    mapped["init_value"] = max(mapped["min_value"], min(0.1, mapped["max_value"]))
+                else:
+                    mapped["init_value"] = 0.1
+            out["adaptive_kl"] = mapped
         else:
-            out["curriculum"] = sec
-
-    if "early_stop" in raw and raw["early_stop"] is not None:
-        out["early_stop"] = (
-            dict(raw["early_stop"]) if isinstance(raw["early_stop"], Mapping) else raw["early_stop"]
-        )
+            out["adaptive_kl"] = sec
 
     known_top = {
         "enabled",
@@ -380,9 +355,6 @@ def normalize_control_dict(raw: Mapping[str, Any] | None) -> dict[str, Any]:
         "replay_dataset",
         "replay_ratio",
         "adaptive_kl",
-        "adaptive_entropy",
-        "curriculum",
-        "early_stop",
     }
     unknown = sorted(set(raw) - known_top)
     if unknown:

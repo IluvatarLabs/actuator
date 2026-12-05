@@ -52,6 +52,7 @@ __all__ = [
     "chosen_thinking",
     "image_part",
     "load_chat",
+    "load_chat_adapter_compare",
     "mps_available",
     "require_settings",
     "thinking_of",
@@ -217,20 +218,21 @@ lock, so a read that hangs (a lost network mount) holds its own request alone.""
 def _encoder(model: Path) -> Any:
     """What renders a conversation for the model folder ``model``, loaded: its processor when it
     holds one (:func:`chat_images`' rule for a folder), its tokenizer otherwise, the class
-    :func:`~actuator.adapters.loading.loaders` gives. It is what ``transformers serve`` renders
-    with (it loads ``AutoProcessor``, which is the tokenizer for a text model,
-    ``cli/serving/model_manager.py:225-234``, and renders with it, ``chat_completion.py:139``) and
-    what :func:`load_chat` renders with for the same folder. The server's chat routes reach
-    transformers here first (:data:`_IMPORTING`)."""
+    :func:`~actuator.adapters.loading.loaders` gives. Supports both merged model directories and
+    LoRA adapter directories (resolving base config via ``model_config``)."""
     with _IMPORTING:
         import transformers  # noqa: F401 - the whole package, before any name of it
-    from transformers import AutoConfig
 
+    from actuator.adapters.inference.transformers import adapter_base, model_config
     from actuator.adapters.loading import holds_processor, loaders
 
-    _, encoder = loaders(
-        None, AutoConfig.from_pretrained(str(model)), images=holds_processor(model)
-    )
+    config, _ = model_config(str(model))
+    _, encoder = loaders(None, config, images=holds_processor(model))
+    if (model / "tokenizer_config.json").is_file():
+        return encoder.from_pretrained(str(model))
+    base_info = adapter_base(str(model))
+    if base_info is not None:
+        return encoder.from_pretrained(base_info[0], revision=base_info[1])
     return encoder.from_pretrained(str(model))
 
 
@@ -322,114 +324,23 @@ def _left(model: str | Path, config: Any, prompt: int, asked: int) -> int:
     return left
 
 
-def load_chat(
+def _make_answer_fn(
+    model: Any,
+    encoder: Any,
     model_dir: str | Path,
     *,
-    revision: str | None = None,
-    temperature: float | None = None,
-    max_tokens: int | None = None,
-    thinking: bool | None = None,
-    images: bool = False,
-    tokenizer: str | None = None,
-    chat_template: str | None = None,
-    model_args: Mapping[str, Any] | None = None,
+    images: bool,
+    temperature: float | None,
+    max_tokens: int | None,
+    thinking: bool | None,
+    adapter_active: bool | None = None,
 ) -> Callable[[list[dict[str, Any]]], dict[str, Any]]:
-    """``answer(messages) -> {"role": "assistant", "content": ...}`` for the model at
-    ``model_dir``, or the Hub model it names at ``revision``. Raises ``OSError`` when no
-    loadable model is there, and refuses a directory with no tokenizer or a tokenizer with no
-    chat template, before the model's weights load.
-
-    ``tokenizer``: where what renders a conversation loads from instead of the model's own place
-    (``owner/repo@revision`` or a path, split by ``recipes.schema.hub_source``), as the run's
-    measurement loads it (``adapters/trl/measure.py`` ``hub_source(spec["tokenizer"] or
-    spec["model"])``).
-
-    ``model_args``: a run's load options for the model's ``from_pretrained``, as the run's
-    measurement passes them (``adapters/trl/measure._load``: they, with the dtype chat sets over
-    them, as the measurement's dtype is set over them), and :func:`shared_options` of them to the
-    configuration and the tokenizer.
-
-    ``chat_template``: a run's chat template, as its receipt names the source preparation
-    resolved (``owner/repo@commit`` or a path), cloned onto the model and its tokenizer once the
-    model loads, as the run's measurement clones it onto the model the run started from before it
-    scores it: that template's files resolved as the measurement resolves them
-    (``adapters/trl/methods.pinned_snapshot``, the call ``appliance.template_source`` makes), and
-    cloned by the measurement's own ``adapters/trl/measure._cloned`` (TRL's
-    ``clone_chat_template``: the template, its tokens and end token, the embeddings resized). So
-    ``actuator chat --compare`` talks to the original in the format its verdict scored it in.
-
-    Generated as ``transformers serve`` generates a turn for :class:`ChatServer`
-    (``cli/serving/utils.py:1149-1157``, ``chat_completion.py:347-348``): with the model's own
-    generation config, copied, its longest reply raised to :data:`MAX_NEW_TOKENS_FLOOR` when it
-    gives a shorter one or none; ``max_tokens`` sets the longest reply; where the model's context
-    has an end, either is cut to what the conversation, rendered as the pipeline renders it, leaves
-    of it, and one that fills it is refused (:func:`_left`); ``temperature`` 0 decodes
-    greedily, and above it the reply is sampled at that temperature (transformers'
-    ``do_sample``). That config is handed to every turn, so the pipeline's own generation
-    defaults (sampling at 0.7, 256 tokens: ``_default_generation_config`` of each pipeline, merged
-    in ``pipelines/base.py:886-898``) never apply: a config given with the call is the one
-    generation uses (``text_generation.py:399-401``, ``image_text_to_text.py:389-391``), its unset
-    values filled from the model's own (``generation/utils.py:1806-1808``). ``thinking`` on or off
-    is given to the chat template as :data:`THINKING` where the template reads it
-    (:func:`chosen_thinking` decides what the caller passes): to the tokenizer's
-    ``apply_chat_template`` through the text pipeline's ``tokenizer_encode_kwargs``
-    (``text_generation.py:284-286``, ``:324``, ``:332-341``), and to the processor's through the
-    image-text pipeline's own keyword arguments (``image_text_to_text.py:151``, ``:337-356``),
-    each a variable of the template (``tokenization_utils_base.py:3107``,
-    ``processing_utils.py:2173``). Where the template does not read it, it is not given: the
-    processor would hand a variable its template does not read to the processor itself
-    (``processing_utils.py:2044-2049``). ``None`` leaves the template's own default.
-
-    The model and what encodes its input load with the classes
-    :func:`~actuator.adapters.loading.loaders` gives for a load that belongs to no run, with the
-    arguments transformers' pipeline gives them when it loads a model by name (``revision`` and
-    ``dtype="auto"``, ``pipelines/__init__.py:1004-1040`` and ``pipelines/base.py:221-241``; the
-    tokenizer with ``revision``, ``pipelines/__init__.py:507-516``), and the pipeline places the
-    model as it places one it loads itself (``pipelines/base.py`` ``Pipeline.__init__``).
-    Without ``images``: the text-generation pipeline over the model and its tokenizer, the
-    classes that pipeline loads by name. With ``images`` (:func:`chat_images`): the
-    image-text class and its processor, answering through the image-text-to-text pipeline,
-    transformers' documented chat with such a model, where a user message's content may hold
-    :func:`image_part` beside its text (``pipelines/image_text_to_text.py:74-104``); it hands
-    the same generation settings over as ``generate_kwargs`` (``:159-179``) and returns the
-    assistant's message in the same place (``:443-481``).
-
-    A model named by its LoRA adapter alone (no ``config.json`` of its own) is read as the
-    pipeline reads it: its configuration and what encodes its input are its base's, the base
-    its adapter configuration names (``pipelines/__init__.py:908-933``, ``:1028``, ``:1053-1062``;
-    :func:`~actuator.adapters.inference.transformers.model_config`), and the model loads from
-    the adapter's own path, which transformers resolves to the base and the adapter
-    (``models/auto/auto_factory.py:299-322``)."""
-    from actuator.recipes.schema import hub_source
-
-    words, words_revision = (model_dir, revision) if tokenizer is None else hub_source(tokenizer)
-    if Path(words).is_dir():
-        _require_tokenizer(words)
-    from transformers import logging, pipeline
+    """Build an ``answer(messages)`` callable over ``model`` and ``encoder``."""
+    from transformers import pipeline
     from transformers.utils.chat_template_utils import Chat
 
-    from actuator.adapters.inference.transformers import context, model_config
-    from actuator.adapters.loading import loaders
+    from actuator.adapters.inference.transformers import context
 
-    logging.set_verbosity_error()  # load and generation notices are not replies
-    logging.disable_progress_bar()
-    source = str(model_dir)
-    shared = shared_options(model_args)
-    config, base = model_config(source, revision=revision, **shared)
-    model_class, encoder_class = loaders(None, config, images=images)
-    encoder = encoder_class.from_pretrained(
-        base if tokenizer is None else words, revision=words_revision, **shared
-    )
-    if encoder.chat_template is None and chat_template is None:
-        raise _no_chat_template(model_dir)
-    model = model_class.from_pretrained(
-        source, revision=revision, **{**(model_args or {}), "dtype": "auto"}
-    )
-    if chat_template is not None:
-        from actuator.adapters.trl.measure import _cloned
-        from actuator.adapters.trl.methods import pinned_snapshot
-
-        model = _cloned(model, encoder, str(pinned_snapshot(chat_template, ())))
     settings = copy.deepcopy(model.generation_config)
     _set_longest(settings, max_tokens)
     if temperature == 0:
@@ -455,15 +366,215 @@ def load_chat(
             if left < settings.max_new_tokens:
                 turn = copy.deepcopy(settings)
                 turn.max_new_tokens = left
-        # generate copies the config it is given (generation/utils.py:1798), so one serves every
-        # turn; a new dict each turn, which the pipeline adds to (image_text_to_text.py:390-392).
-        if images:
-            out = reply(text=messages, generate_kwargs={"generation_config": turn}, **rendering)
-        else:
-            out = reply(messages, generation_config=turn, **rendering)
-        return dict(out[0]["generated_text"][-1])
+        toggle_off = adapter_active is False and hasattr(model, "disable_adapters")
+        if adapter_active is True and hasattr(model, "enable_adapters"):
+            model.enable_adapters()
+        elif toggle_off:
+            model.disable_adapters()
+        try:
+            # generate copies the config it is given (generation/utils.py:1798), so one serves every
+            # turn; a new dict each turn, which the pipeline adds to (image_text_to_text.py:390-392).
+            if images:
+                out = reply(text=messages, generate_kwargs={"generation_config": turn}, **rendering)
+            else:
+                out = reply(messages, generation_config=turn, **rendering)
+            msg = dict(out[0]["generated_text"][-1])
+            limit = getattr(turn, "max_new_tokens", None)
+            tok = getattr(encoder, "tokenizer", encoder)
+            content = msg.get("content")
+            if isinstance(limit, int) and limit > 0 and isinstance(content, str) and hasattr(tok, "encode"):
+                try:
+                    n_tok = len(tok.encode(content, add_special_tokens=False))
+                except Exception:  # noqa: BLE001
+                    n_tok = 0
+                answer.last_truncated = limit if n_tok >= limit else None  # type: ignore[attr-defined]
+            else:
+                answer.last_truncated = None  # type: ignore[attr-defined]
+            return msg
+        finally:
+            if toggle_off and hasattr(model, "enable_adapters"):
+                model.enable_adapters()
 
+    answer.last_truncated = None  # type: ignore[attr-defined]
     return answer
+
+
+def load_chat(
+    model_dir: str | Path,
+    *,
+    revision: str | None = None,
+    base_revision: str | None = None,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+    thinking: bool | None = None,
+    images: bool = False,
+    tokenizer: str | None = None,
+    chat_template: str | None = None,
+    model_args: Mapping[str, Any] | None = None,
+) -> Callable[[list[dict[str, Any]]], dict[str, Any]]:
+    """``answer(messages) -> {"role": "assistant", "content": ...}`` for the model at
+    ``model_dir`` (a merged model directory, a LoRA adapter directory, or a Hub model at
+    ``revision``). Raises ``OSError`` when no loadable model is there, and refuses a directory
+    with no tokenizer or a tokenizer with no chat template, before the model's weights load."""
+    from actuator.adapters.inference.transformers import adapter_base, model_config
+    from actuator.recipes.schema import hub_source
+
+    source = str(model_dir)
+    base_info = adapter_base(source, revision=revision)
+    if tokenizer is not None:
+        words, words_revision = hub_source(tokenizer)
+    elif Path(source).is_dir() and (Path(source) / "tokenizer_config.json").is_file():
+        words, words_revision = source, None
+    elif base_info is not None:
+        words, words_revision = base_info[0], base_info[1] or base_revision
+    else:
+        words, words_revision = source, revision
+    if Path(words).is_dir():
+        _require_tokenizer(words)
+
+    from transformers import logging
+
+    from actuator.adapters.loading import loaders
+
+    logging.set_verbosity_error()  # load and generation notices are not replies
+    logging.disable_progress_bar()
+    shared = shared_options(model_args)
+    if base_info is not None:
+        config, _ = model_config(
+            base_info[0],
+            revision=base_info[1] if base_info[1] is not None else base_revision,
+            **shared,
+        )
+    else:
+        config, _ = model_config(source, revision=revision, **shared)
+    model_class, encoder_class = loaders(None, config, images=images)
+    encoder = encoder_class.from_pretrained(words, revision=words_revision, **shared)
+    if encoder.chat_template is None and chat_template is None:
+        raise _no_chat_template(model_dir)
+    if base_info is not None:
+        base_name, resolved_base_rev = base_info
+        effective_base_rev = resolved_base_rev if resolved_base_rev is not None else base_revision
+        model = model_class.from_pretrained(
+            base_name, revision=effective_base_rev, **{**(model_args or {}), "dtype": "auto"}
+        )
+        if chat_template is not None:
+            from actuator.adapters.trl.measure import _cloned
+            from actuator.adapters.trl.methods import pinned_snapshot
+
+            model = _cloned(model, encoder, str(pinned_snapshot(chat_template, ())))
+        adapter_kw = {"revision": revision} if revision is not None else None
+        model.load_adapter(source, adapter_kwargs=adapter_kw)
+    else:
+        model = model_class.from_pretrained(
+            source, revision=revision, **{**(model_args or {}), "dtype": "auto"}
+        )
+        if chat_template is not None:
+            from actuator.adapters.trl.measure import _cloned
+            from actuator.adapters.trl.methods import pinned_snapshot
+
+            model = _cloned(model, encoder, str(pinned_snapshot(chat_template, ())))
+    model.eval()
+    return _make_answer_fn(
+        model,
+        encoder,
+        model_dir,
+        images=images,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        thinking=thinking,
+    )
+
+
+def load_chat_adapter_compare(
+    adapter_dir: str | Path,
+    *,
+    base_model: str,
+    base_revision: str | None = None,
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+    thinking: bool | None = None,
+    images: bool = False,
+    original_tokenizer: str | None = None,
+    chat_template: str | None = None,
+    model_args: Mapping[str, Any] | None = None,
+) -> tuple[
+    Callable[[list[dict[str, Any]]], dict[str, Any]],
+    Callable[[list[dict[str, Any]]], dict[str, Any]],
+]:
+    """Load a base model + LoRA adapter ONCE and return ``(answer_trained, answer_original)``.
+
+    ``answer_trained`` runs with the adapter enabled and ``answer_original`` toggles it off via
+    ``disable_adapters()``/``enable_adapters()``, avoiding a second copy of the base weights.
+    """
+    from actuator.adapters.inference.transformers import model_config
+    from actuator.recipes.schema import hub_source
+
+    source = str(adapter_dir)
+    if Path(source).is_dir() and (Path(source) / "tokenizer_config.json").is_file():
+        trained_words, trained_rev = source, None
+    else:
+        trained_words, trained_rev = base_model, base_revision
+    if original_tokenizer is not None:
+        orig_words, orig_rev = hub_source(original_tokenizer)
+    else:
+        orig_words, orig_rev = base_model, base_revision
+    for path_candidate in (trained_words, orig_words):
+        if Path(path_candidate).is_dir():
+            _require_tokenizer(path_candidate)
+
+    from transformers import logging
+
+    from actuator.adapters.loading import loaders
+
+    logging.set_verbosity_error()
+    logging.disable_progress_bar()
+    shared = shared_options(model_args)
+    config, _ = model_config(base_model, revision=base_revision, **shared)
+    model_class, encoder_class = loaders(None, config, images=images)
+    trained_encoder = encoder_class.from_pretrained(trained_words, revision=trained_rev, **shared)
+    orig_encoder = (
+        trained_encoder
+        if (orig_words, orig_rev) == (trained_words, trained_rev) and chat_template is None
+        else encoder_class.from_pretrained(orig_words, revision=orig_rev, **shared)
+    )
+    if trained_encoder.chat_template is None and chat_template is None:
+        raise _no_chat_template(adapter_dir)
+    if orig_encoder.chat_template is None and chat_template is None:
+        raise _no_chat_template(base_model)
+    model = model_class.from_pretrained(
+        base_model, revision=base_revision, **{**(model_args or {}), "dtype": "auto"}
+    )
+    if chat_template is not None:
+        from actuator.adapters.trl.measure import _cloned
+        from actuator.adapters.trl.methods import pinned_snapshot
+
+        snap = str(pinned_snapshot(chat_template, ()))
+        model = _cloned(model, orig_encoder, snap)
+        if trained_encoder is not orig_encoder and trained_encoder.chat_template is None:
+            trained_encoder.chat_template = orig_encoder.chat_template
+    model.load_adapter(source)
+    model.eval()
+    answer = _make_answer_fn(
+        model,
+        trained_encoder,
+        adapter_dir,
+        images=images,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        thinking=thinking,
+        adapter_active=True,
+    )
+    compare = _make_answer_fn(
+        model,
+        orig_encoder,
+        base_model,
+        images=images,
+        temperature=temperature,
+        max_tokens=max_tokens,
+        thinking=thinking,
+        adapter_active=False,
+    )
+    return answer, compare
 
 
 class ChatServer:
@@ -490,8 +601,10 @@ class ChatServer:
                 f"a model's name as a version on the Hugging Face Hub. Rename the folder without "
                 f"the @, then chat again."
             )
-        from transformers import AutoConfig, GenerationConfig, logging
+        from transformers import GenerationConfig, logging
         from transformers.utils import is_serve_available
+
+        from actuator.adapters.inference.transformers import model_config
 
         if not is_serve_available():
             raise ActuatorRefusal(
@@ -505,7 +618,7 @@ class ChatServer:
         self._model = model
         # What a turn is measured with before the model server is asked (_prompt), where the
         # model's context has an end.
-        self._encoder, self._config = encoder, AutoConfig.from_pretrained(str(model))
+        self._encoder, self._config = encoder, model_config(str(model))[0]
         # (offered, trained), as thinking_of reads them, for each turn's chosen_thinking.
         self._thinking = (_reads_thinking(encoder), _trained_thinking(model))
         # The generation config the model server's model holds, read as transformers' own load

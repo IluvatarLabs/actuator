@@ -637,13 +637,9 @@ def test_replay_mix_cli_refuses_missing_dataset_path() -> None:
     from actuator.cli import _main
 
     args = SimpleNamespace(
-        safety=False,
         preserve_kl=None,
         replay_mix="0.1",
         adaptive_kl=None,
-        adaptive_entropy=None,
-        curriculum=False,
-        early_stop=None,
     )
     with pytest.raises(ActuatorRefusal, match="PATH:RATIO"):
         _main.parse_control_flags(args)
@@ -1057,11 +1053,10 @@ def test_control_on_train_begin_pushes_restored_coefficients_and_attaches_for_pr
     assert session_p.callback is not None
     assert len(callbacks) == 1
 
-    # 2. Restored adaptive_kl + adaptive_entropy push coefficients onto trainer in on_train_begin.
+    # 2. Restored adaptive_kl pushes beta coefficient onto trainer in on_train_begin.
     callbacks2: list[Any] = []
     trainer_rl = SimpleNamespace(
         beta=0.01,
-        entropy_coef=0.01,
         args=SimpleNamespace(restore_callback_states_from_checkpoint=False),
         add_callback=callbacks2.append,
     )
@@ -1069,18 +1064,15 @@ def test_control_on_train_begin_pushes_restored_coefficients_and_attaches_for_pr
         trainer_rl,
         ControlConfig(
             adaptive_kl=AdaptiveControllerConfig(target=0.05, init_value=0.02),
-            adaptive_entropy=AdaptiveControllerConfig(target=0.5, init_value=0.03),
         ),
     )
     assert session_rl.callback is not None
-    # Simulate checkpoint restore with updated coefficients.
+    # Simulate checkpoint restore with updated coefficient.
     session_rl.callback.control_state = {
         "adaptive_kl": {"value": 0.123, "steps": 10},
-        "adaptive_entropy": {"value": 0.077, "steps": 10},
     }
     session_rl.callback.on_train_begin(None, None, None)
     assert trainer_rl.beta == pytest.approx(0.123)
-    assert trainer_rl.entropy_coef == pytest.approx(0.077)
 
     # 3. Restored adaptive_kl paired with preserve pushes kl_coef onto preserve.kl_coef.
     trainer_both = SimpleNamespace(

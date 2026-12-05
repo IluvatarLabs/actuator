@@ -1,16 +1,17 @@
-# Harbor Docker Container Coding-Agent RL
+# Harbor Docker Container Coding-Agent RL (bf16 LoRA, Experimental)
 # Runs each coding task inside an isolated Docker container and rewards passing tests.
 # Requires Docker and the harbor extra: pip install "actuator-train[cuda,rl,harbor] @ git+https://github.com/IluvatarLabs/actuator.git"
+# Note: vllm_mode: async requires full-precision base weights (bf16 LoRA, not 4-bit nf4).
 #
-# Run:
-#   actuator run recipes/catalog/rl/grpo-harbor-coding-agent.yaml --gpus 2
+# Run (vllm_mode: async allocates 1 trainer GPU via default --gpus 1 + 1 vLLM rollout GPU = 2 GPUs total;
+# pass --gpus 2 only on a 3+ GPU host for 2 trainer GPUs + 1 vLLM GPU):
+#   actuator run recipes/catalog/rl/grpo-harbor-coding-agent.yaml
 
 run:
   id: grpo-harbor-coding-agent
   seed: 42
 
 model: Qwen/Qwen3-8B
-quantization: nf4
 
 lora:
   r: 16
@@ -36,7 +37,7 @@ training:
   enable_thinking: false
   per_device_train_batch_size: 2
   gradient_accumulation_steps: 4
-  optim: paged_adamw_8bit
+  optim: adamw_torch_fused
   gradient_checkpointing: true
   use_vllm: true
   vllm_mode: async
@@ -51,8 +52,6 @@ distributed:
 
 trainer_args:
   num_generations: 4
-  max_turns: 8
-  max_off_policy_steps: 2
 
 eval:
   mode: fast
@@ -63,8 +62,6 @@ control:
   safety:
     nan_guard: true
     zclip: true
-  curriculum:
-    filter_zero_variance: true
 
 export:
   format: adapter

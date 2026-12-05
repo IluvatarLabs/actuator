@@ -159,6 +159,176 @@ def _needs_preservation_logits(recipe: ApplianceRecipe) -> bool:
     return ctrl.preserve.kl_coef > 0.0 or ctrl.adaptive_kl is not None
 
 
+_SHAREGPT_ROLES: dict[str, str] = {
+    "human": "user",
+    "user": "user",
+    "gpt": "assistant",
+    "assistant": "assistant",
+    "model": "assistant",
+    "system": "system",
+    "tool": "tool",
+    "function_call": "assistant",
+    "observation": "tool",
+}
+
+
+def _normalize_hub_dataset(recipe: ApplianceRecipe, dataset: Any) -> Any:
+    """Normalize common Hugging Face Hub dataset column layouts into TRL's native format.
+
+    ``actuator train`` runs every Hub dataset through ``actuator.data.rows``, which writes
+    TRL-formatted JSONL splits. ``actuator run`` reads ``transform.dataset`` directly via
+    :func:`actuator.data.rows.load_hub`, so popular Hub datasets (``no_robots`` with a stray
+    ``prompt`` column beside ``messages``, ShareGPT ``conversations``, Alpaca ``instruction`` /
+    ``output``, Dolly ``instruction`` / ``context`` / ``response``, or preference datasets like
+    ``ultrafeedback_binarized`` / ``orpo-dpo-mix-40k`` carrying a string ``prompt`` beside
+    conversational ``chosen`` / ``rejected`` lists) would otherwise fail inside TRL's trainer.
+    Native TRL datasets pass through untouched.
+    """
+    col_names = getattr(dataset, "column_names", None)
+    if not col_names:
+        return dataset
+    if hasattr(dataset, "__len__") and len(dataset) == 0:
+        return dataset
+
+    cols = set(col_names)
+    kind = recipe.transform.kind
+    on_policy_distill = kind == "distill" and bool(recipe.trainer_settings.distill_on_policy)
+
+    if kind == "sft" or (kind == "distill" and not on_policy_distill):
+        if "messages" in cols:
+            if "prompt" in cols and "completion" not in cols:
+                return dataset.remove_columns(["prompt"])
+            return dataset
+        if "conversations" in cols:
+            has_system = "system" in cols
+            in_cols = ["conversations", "system"] if has_system else ["conversations"]
+
+            def _from_sharegpt(*vals: Any) -> dict[str, Any]:
+                conv = vals[0]
+                sys_val = vals[1] if has_system else None
+                msgs: list[dict[str, str]] = []
+                if sys_val:
+                    msgs.append({"role": "system", "content": str(sys_val)})
+                for turn in conv:
+                    if not isinstance(turn, Mapping):
+                        continue
+                    raw_role = str(turn.get("role") or turn.get("from") or "").strip().lower()
+                    role = _SHAREGPT_ROLES.get(raw_role, raw_role or "user")
+                    content = turn.get("content")
+                    if content is None:
+                        content = turn.get("value", "")
+                    msgs.append({"role": role, "content": str(content)})
+                return {"messages": msgs}
+
+            drop = [c for c in ("conversations", "system") if c in cols]
+            if "prompt" in cols and "completion" not in cols:
+                drop.append("prompt")
+            return dataset.map(_from_sharegpt, input_columns=in_cols, remove_columns=drop)
+        if not ({"text", "completion"} & cols):
+            if {"instruction", "context", "response"} <= cols:
+
+                def _from_dolly(instruction: Any, context: Any, response: Any) -> dict[str, Any]:
+                    inst = str(instruction or "").strip()
+                    ctx = str(context or "").strip()
+                    user = f"{inst}\n\n{ctx}" if ctx else inst
+                    return {
+                        "messages": [
+                            {"role": "user", "content": user},
+                            {"role": "assistant", "content": str(response or "")},
+                        ]
+                    }
+
+                drop = [c for c in ("instruction", "context", "response", "prompt") if c in cols]
+                return dataset.map(
+                    _from_dolly,
+                    input_columns=["instruction", "context", "response"],
+                    remove_columns=drop,
+                )
+            if {"instruction", "output"} <= cols:
+                in_cols = [
+                    c for c in ("instruction", "input", "output", "system", "history") if c in cols
+                ]
+
+                def _from_alpaca(*vals: Any) -> dict[str, Any]:
+                    row = dict(zip(in_cols, vals, strict=True))
+                    msgs: list[dict[str, str]] = []
+                    sys_text = str(row.get("system") or "").strip()
+                    if sys_text:
+                        msgs.append({"role": "system", "content": sys_text})
+                    for pair in row.get("history") or ():
+                        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                            msgs.append({"role": "user", "content": str(pair[0])})
+                            msgs.append({"role": "assistant", "content": str(pair[1])})
+                    inst = str(row.get("instruction") or "").strip()
+                    inp = str(row.get("input") or "").strip()
+                    user = f"{inst}\n\n{inp}" if inp else inst
+                    msgs.append({"role": "user", "content": user})
+                    msgs.append({"role": "assistant", "content": str(row.get("output") or "")})
+                    return {"messages": msgs}
+
+                drop = [
+                    c
+                    for c in ("instruction", "input", "output", "system", "history", "prompt")
+                    if c in cols
+                ]
+                return dataset.map(_from_alpaca, input_columns=in_cols, remove_columns=drop)
+        if (
+            ({"image", "images"} & cols)
+            and "text" in cols
+            and not ({"messages", "prompt", "completion"} & cols)
+            and hasattr(dataset, "__len__")
+            and hasattr(dataset, "select_columns")
+        ):
+            sample_text = str(dataset.select_columns(["text"])[0].get("text") or "")
+            if not any(tok in sample_text for tok in ("<image>", "<|image", "<img>")):
+                # Unmarked image + text pairs (e.g. LaTeX_OCR): build conversational
+                # prompt/completion using only `text` so images are never decoded during map.
+                def _from_image_text(text: Any) -> dict[str, Any]:
+                    return {
+                        "prompt": [{"role": "user", "content": [{"type": "image"}]}],
+                        "completion": [{"role": "assistant", "content": str(text or "")}],
+                    }
+
+                return dataset.map(
+                    _from_image_text, input_columns=["text"], remove_columns=["text"]
+                )
+        return dataset
+
+    if kind in ("dpo", "orpo", "reward", "kto"):
+        if {"chosen", "rejected", "prompt"} <= cols:
+            first = (
+                dataset.select_columns(["chosen", "rejected", "prompt"])[0]
+                if hasattr(dataset, "select_columns") and hasattr(dataset, "__len__")
+                else next(iter(dataset), None)
+            )
+            if (
+                isinstance(first, Mapping)
+                and isinstance(first.get("chosen"), list)
+                and isinstance(first.get("rejected"), list)
+                and isinstance(first.get("prompt"), str)
+            ):
+                chosen0 = first["chosen"][0] if first["chosen"] else None
+                if isinstance(chosen0, Mapping) and chosen0.get("role") != "assistant":
+                    # Prompt is already implicit inside chosen/rejected message lists; drop the
+                    # redundant string prompt so TRL extracts the shared conversational prefix.
+                    return dataset.remove_columns(["prompt"])
+                return dataset.map(
+                    lambda prompt: {"prompt": [{"role": "user", "content": str(prompt)}]},
+                    input_columns=["prompt"],
+                )
+        return dataset
+
+    if kind == "grpo" or on_policy_distill:
+        if "prompt" in cols and "messages" in cols:
+            dataset = dataset.remove_columns(["messages"])
+            cols.discard("messages")
+        if "prompt" not in cols and "question" in cols:
+            dataset = dataset.rename_column("question", "prompt")
+        return dataset
+
+    return dataset
+
+
 def load_dataset_for(recipe: ApplianceRecipe) -> Any:
     """``transform.dataset`` as a Hub id or a path to a local JSONL file.
 
@@ -188,13 +358,15 @@ def load_dataset_for(recipe: ApplianceRecipe) -> Any:
         return _decoded(_thinking(recipe, _dataset(rows, recipe=recipe)))
     from actuator.data.rows import load_hub
 
-    ds = load_hub(recipe.transform.dataset)
+    ds = _normalize_hub_dataset(recipe, load_hub(recipe.transform.dataset))
     replay = _replay_spec(recipe)
     if replay is not None:
         from actuator.control.preserve import mix_replay_dataset
 
         replay_dataset, ratio, seed = replay
         replay_src = _load_replay_source(replay_dataset)
+        if hasattr(replay_src, "column_names"):
+            replay_src = _normalize_hub_dataset(recipe, replay_src)
         if hasattr(replay_src, "select"):
             try:
                 ds = mix_replay_dataset(ds, replay_src, ratio, seed=seed)
@@ -1073,6 +1245,19 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe) -> None:
             raise FlowError(f"quantization: nf4: {exc} {extra} Nothing was run.") from None
     # The model's config reads take model_args' trust_remote_code, as _tokenizer's load does.
     shared = {k: v for k, v in recipe.model_args.items() if k == "trust_remote_code"}
+    if settings.use_liger_kernel or (settings.padding_free and settings.engine == "actuator"):
+        # Surface gated/private/missing/offline Hub access failures cleanly through plain_error
+        # instead of wrapping them under training.use_liger_kernel or training.padding_free.
+        from transformers import AutoConfig
+
+        from actuator.recipes.schema import hub_source
+
+        source, revision = hub_source(recipe.model)
+        try:
+            AutoConfig.from_pretrained(source, revision=revision, **shared)
+        except Exception as exc:
+            if plain_error(exc) is not None:
+                raise
     if settings.use_liger_kernel:
         why_not = liger_unavailable(recipe.model, **shared)
         if why_not:
@@ -1654,7 +1839,7 @@ def build_trainer(
                 * settings.gradient_accumulation_steps
                 * max(1, int(os.environ.get("WORLD_SIZE", "1"))),
             )
-            budget = max(1, int(round(epochs * max(1, n_rows / eff_batch))))
+            budget = max(1, round(epochs * max(1, n_rows / eff_batch)))
 
         on_policy = kind == "distill" and bool(settings.distill_on_policy)
         if kind == "dpo":
@@ -2726,7 +2911,16 @@ def run_single_process(
 
     packs = dict(packs or {})
     stages: list[StageRecord] = []
+    load_started = time.perf_counter()
     trainer, tokenizer = build_trainer(recipe, run_dir=run_dir)
+    stages.append(
+        StageRecord(
+            "load model",
+            "completed",
+            time.perf_counter() - load_started,
+            recipe.model,
+        )
+    )
     trainer.add_callback(ProgressCallback(run_dir / PROGRESS_FILE))
 
     eval_profile = recipe.evaluation
@@ -2798,7 +2992,7 @@ def run_single_process(
                     "baseline (in-process)",
                     "measured",
                     time.perf_counter() - started,
-                    f"{reading.device}/{reading.dtype}, 0 extra VRAM",
+                    f"{reading.device}/{reading.dtype}, in-process",
                 )
             )
 
@@ -3008,8 +3202,9 @@ def _save_single_process_artifact(
             base["performed"] = True
             base["formats"] = ["adapter"]
             base["note"] = (
-                f"saved 4-bit QLoRA adapter at {report.path} (run `actuator export --merge` or "
-                f"`--verify-export` for a merged 16-bit checkpoint)."
+                f"saved 4-bit QLoRA adapter at {report.path} (run "
+                f"`actuator export {report.path} --merged --out <dir>` or "
+                f"`--verify-export --export merged` for a merged 16-bit checkpoint)."
             )
             return base
         if getattr(trainer, "optimizer", None) is not None:

@@ -83,6 +83,7 @@ __all__ = [
     "compile_brief",
     "heldout_outcome",
     "kept_path",
+    "plain_canary",
     "plain_gate",
     "plain_heldout",
     "plain_results",
@@ -1185,6 +1186,31 @@ def _tested(better: int, worse: int, alpha: float) -> str:
     return "the data cannot tell this apart from no change"
 
 
+def plain_canary(document: Mapping[str, Any]) -> str | None:
+    """One plain-English summary line for the optional general-capability canary, when present."""
+    canary = document.get("canary")
+    if not isinstance(canary, Mapping):
+        return None
+    if canary.get("summary"):
+        return str(canary["summary"])
+    orig = canary.get("original")
+    trained = canary.get("trained")
+    if isinstance(orig, Mapping) and isinstance(trained, Mapping):
+        n_orig = orig.get("n")
+        hits_orig = orig.get("hits")
+        n_tr = trained.get("n")
+        hits_tr = trained.get("hits")
+        if all(isinstance(v, int) for v in (n_orig, hits_orig, n_tr, hits_tr)) and n_tr:
+            delta = canary.get("delta")
+            if isinstance(delta, (int, float)):
+                return (
+                    f"General-capability canary: {hits_tr}/{n_tr} "
+                    f"(vs {hits_orig}/{n_orig} original, {100.0 * delta:+.1f}%)."
+                )
+            return f"General-capability canary: {hits_tr}/{n_tr} (vs {hits_orig}/{n_orig} original)."
+    return None
+
+
 def render_receipt_plain(document: Mapping[str, Any]) -> list[str]:
     """A receipt as plain sentences: one for where the settings came from when ``actuator
     train`` recorded its named recipes (the record, not a claim about the training) and one per
@@ -1208,9 +1234,9 @@ def render_receipt_plain(document: Mapping[str, Any]) -> list[str]:
         out.append(f"Actuator chose the {what} {pick} from your data, because {why}.")
     out += plain_results(document)
     out.append(plain_gate(document))
-    canary = document.get("canary")
-    if isinstance(canary, Mapping) and canary.get("summary"):
-        out.append(str(canary["summary"]))
+    canary_line = plain_canary(document)
+    if canary_line:
+        out.append(canary_line)
     judge = document.get("judge")
     if isinstance(judge, Mapping) and judge.get("n"):
         out.append(
@@ -1390,13 +1416,45 @@ def heldout_outcome(block: Mapping[str, Any], *, alpha: float = ALPHA) -> str:
     return "same"
 
 
-def _sanity_detail(block: Mapping[str, Any]) -> tuple[bool, int, str]:
-    """Return ``(checked, n_examples, warning_text)`` from ``generation_sanity``."""
+def _sanity_detail(block: Mapping[str, Any]) -> tuple[bool, int, int | None, int, str]:
+    """Return ``(checked, n_examples, clean_stopped, loop_count, warning_text)`` from
+    ``generation_sanity``."""
     sanity = block.get("generation_sanity")
     if not isinstance(sanity, Mapping) or not sanity.get("n_examples"):
-        return False, 0, ""
+        return False, 0, None, 0, ""
+    n_gen = int(sanity["n_examples"])
+    loops = int(sanity.get("loop_count_trained") or 0)
+    empties = int(sanity.get("empty_count_trained") or 0)
+    garbage = int(sanity.get("garbage_count_trained") or 0)
     warnings = [str(w) for w in (sanity.get("warnings") or ()) if w]
-    return True, int(sanity["n_examples"]), "; ".join(warnings)
+    per_example = sanity.get("per_example")
+    clean_stopped: int | None
+    if (
+        isinstance(per_example, Sequence)
+        and len(per_example) == n_gen
+        and all(
+            isinstance(item, Mapping)
+            and isinstance((item.get("trained") or {}).get("eos_stopped"), bool)
+            for item in per_example
+        )
+    ):
+        clean_stopped = sum(
+            1
+            for item in per_example
+            if (t := item.get("trained") or {})
+            and t.get("eos_stopped") is True
+            and not t.get("loop")
+            and not t.get("empty")
+            and not t.get("garbage")
+        )
+    elif isinstance(sanity.get("eos_count"), int):
+        clean_stopped = max(0, min(int(sanity["eos_count"]), n_gen - max(loops, empties, garbage)))
+    elif isinstance(sanity.get("eos_rate_trained"), (int, float)):
+        eos_count = round(float(sanity["eos_rate_trained"]) * n_gen)
+        clean_stopped = max(0, min(eos_count, n_gen - max(loops, empties, garbage)))
+    else:
+        clean_stopped = None
+    return True, n_gen, clean_stopped, loops, "; ".join(warnings)
 
 
 def plain_heldout(
@@ -1426,7 +1484,7 @@ def plain_heldout(
         )
 
     lead = f"On the {block['n']} {unit} you held back{left_out}, "
-    checked_gen, n_gen, warn_text = _sanity_detail(block)
+    checked_gen, n_gen, clean_stopped, loops, warn_text = _sanity_detail(block)
 
     if metric == "nll":
         mean_raw = block.get("mean_raw_delta")
@@ -1453,9 +1511,34 @@ def plain_heldout(
             return f"{lead}{counts}; that is too few {unit} to tell a real change from chance."
         if outcome == "better":
             if checked_gen:
+                if clean_stopped is not None:
+                    if clean_stopped == n_gen and loops == 0:
+                        gen_clause = (
+                            f"and all {n_gen} checked greedy replies stopped cleanly without "
+                            f"repetition loops"
+                        )
+                    elif loops == 0:
+                        gen_clause = (
+                            f"and {clean_stopped} of {n_gen} checked greedy replies stopped "
+                            f"cleanly without repetition loops"
+                        )
+                    else:
+                        gen_clause = (
+                            f"and {clean_stopped} of {n_gen} checked greedy replies stopped "
+                            f"cleanly without repetition loops ({loops} had repetition loops)"
+                        )
+                elif loops == 0:
+                    gen_clause = (
+                        f"and none of the {n_gen} checked greedy replies had repetition loops "
+                        f"(EOS termination was not recorded)"
+                    )
+                else:
+                    gen_clause = (
+                        f"and {loops} of {n_gen} checked greedy replies had repetition loops "
+                        f"(EOS termination was not recorded)"
+                    )
                 return (
-                    f"{lead}{counts}; that is a real token-fit improvement, and all {n_gen} "
-                    f"checked greedy replies stopped cleanly without repetition loops "
+                    f"{lead}{counts}; that is a real token-fit improvement, {gen_clause} "
                     f"(NLL measures token fit on reference answers, not open-ended answer quality)."
                 )
             return (

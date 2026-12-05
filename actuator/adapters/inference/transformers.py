@@ -11,7 +11,6 @@ from __future__ import annotations
 import importlib.metadata
 import json
 import math
-import os
 import platform
 import resource
 import subprocess
@@ -44,34 +43,67 @@ a measurement or a data step samples the way GRPO will: the held-out ``reward`` 
 (:mod:`actuator.data.generate`)."""
 
 
+def adapter_base(
+    model: str, *, revision: str | None = None, local_files_only: bool = False
+) -> tuple[str, str | None] | None:
+    """``(base_model, base_revision)`` when ``model`` is a LoRA adapter without its own
+    ``config.json``, else ``None``.
+
+    Splits pinned ``owner/repo@sha`` strings via :func:`actuator.recipes.schema.hub_source` so
+    ``AutoConfig.from_pretrained`` and ``from_pretrained`` never crash with ``HFValidationError``.
+    """
+    from actuator.recipes.schema import hub_source
+
+    source, rev = (model, revision) if revision is not None else hub_source(model)
+    local = Path(source)
+    cfg: Mapping[str, Any] | None = None
+    if local.is_dir():
+        if (local / "config.json").is_file():
+            return None
+        cfg_file = local / "adapter_config.json"
+        if not cfg_file.is_file():
+            return None
+        with cfg_file.open(encoding="utf-8") as stream:
+            cfg = json.load(stream)
+    else:
+        from transformers.utils import is_peft_available
+        from transformers.utils.peft_utils import find_adapter_config_file
+
+        if is_peft_available():
+            found = find_adapter_config_file(
+                source, revision=rev, local_files_only=local_files_only
+            )
+            if found is not None:
+                with open(found, encoding="utf-8") as stream:
+                    cfg = json.load(stream)
+    if not isinstance(cfg, Mapping) or not cfg.get("base_model_name_or_path"):
+        return None
+    base_source, base_rev = hub_source(str(cfg["base_model_name_or_path"]))
+    if base_rev is None and cfg.get("revision"):
+        base_rev = str(cfg["revision"])
+    return base_source, base_rev
+
+
 def model_config(
     model: str, *, revision: str | None = None, local_files_only: bool = False, **shared: Any
 ) -> tuple[Any, str]:
     """``(the configuration model loads with, where it was read)``, for the classes
     :func:`~actuator.adapters.loading.loaders` gives. ``model`` itself, or, for a LoRA adapter
     (a folder or Hub repository holding an adapter configuration) with no ``config.json`` of its
-    own, the base its adapter configuration names, as transformers' auto classes resolve it
-    before they load the base and the adapter together (5.15.1
-    ``models/auto/auto_factory.py:299-343``, through its own ``find_adapter_config_file``) and as
-    its pipeline does (``pipelines/__init__.py:908-933``): only with PEFT installed, as there,
-    since without it transformers loads no adapter. ``model`` itself is still what loads.
+    own, the base its adapter configuration names (with any ``@revision`` split via
+    :func:`~actuator.recipes.schema.hub_source`). ``model`` itself is still what loads.
     ``shared``: the load option the configuration shares with the model (``trust_remote_code``,
     :func:`~actuator.adapters.inference.chat.shared_options`)."""
     from transformers import AutoConfig
-    from transformers.utils import CONFIG_NAME, is_peft_available
-    from transformers.utils.peft_utils import find_adapter_config_file
 
-    source = model
-    if is_peft_available():
-        adapter = find_adapter_config_file(
-            model, revision=revision, local_files_only=local_files_only
-        )
-        holds_config = os.path.exists(model) and os.path.exists(os.path.join(model, CONFIG_NAME))
-        if adapter is not None and not holds_config:
-            with open(adapter, encoding="utf-8") as stream:
-                source = json.load(stream)["base_model_name_or_path"]
+    from actuator.recipes.schema import hub_source
+
+    source, rev = (model, revision) if revision is not None else hub_source(model)
+    resolved_base = adapter_base(source, revision=rev, local_files_only=local_files_only)
+    if resolved_base is not None:
+        source, rev = resolved_base
     config = AutoConfig.from_pretrained(
-        source, revision=revision, local_files_only=local_files_only, **shared
+        source, revision=rev, local_files_only=local_files_only, **shared
     )
     return config, source
 
@@ -458,9 +490,18 @@ def _evaluate_loaded(
         # adapter alone loads from its own path, which transformers resolves to its base and it.
         model_class, tokenizer_class = loaders(None, None)
         tokenizer = tokenizer_class.from_pretrained(tokenizer_artifact.path, local_files_only=True)
-        model = model_class.from_pretrained(
-            artifact.path, local_files_only=True, dtype=getattr(torch, profile.dtype),
-        ).to(profile.device).eval()
+        base_info = adapter_base(artifact.path, local_files_only=True)
+        if base_info is not None:
+            base_name, base_rev = base_info
+            model = model_class.from_pretrained(
+                base_name, revision=base_rev, local_files_only=True, dtype=getattr(torch, profile.dtype),
+            )
+            model.load_adapter(artifact.path, local_files_only=True)
+            model = model.to(profile.device).eval()
+        else:
+            model = model_class.from_pretrained(
+                artifact.path, local_files_only=True, dtype=getattr(torch, profile.dtype),
+            ).to(profile.device).eval()
         _sync(profile.device)
         report["load_seconds"] = time.perf_counter() - tick
         report["artifact_generation_config"] = model.generation_config.to_dict()

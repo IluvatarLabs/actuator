@@ -2,15 +2,13 @@
 
 Each test pins a concrete failure mode that silently breaks training loops:
 
-1. Polarity inversion between direct-acting KL control and reverse-acting
-   entropy control (plus min vs max early-stopping modes).
+1. Polarity inversion on direct-acting KL control vs reverse-acting multiplicative dual control.
 2. Multiplicative zero-trap where ``0.0 * factor == 0.0`` leaves a controller
    stuck at zero permanently.
 3. Silent ``0.0`` substitution on unmeasurable or partially non-finite
    gradients, or division-by-epsilon on flat ZClip warm-up.
 4. Blind gradient-norm sensing behind a trainer's fixed clip or loss-scaled fp16.
-5. LR scheduler overwriting an emergency LR backoff or plateau decay on the
-   very next scheduler step.
+5. LR scheduler overwriting an emergency LR backoff on the very next scheduler step.
 6. Control omission leaking hooks or mutating the trainer.
 """
 
@@ -22,12 +20,11 @@ from types import SimpleNamespace
 import pytest
 
 from actuator.control import (
-    AdaptiveEntropyController,
+    AdaptiveControllerConfig,
     AdaptiveKLController,
     ControlConfig,
-    EarlyStopConfig,
+    MultiplicativeDualController,
     NonFiniteSensor,
-    PlateauEarlyStop,
     SafetyConfig,
     SafetyGuard,
     ZClip,
@@ -37,8 +34,8 @@ from actuator.control import (
 )
 
 
-def test_trap_polarity_kl_direct_vs_entropy_reverse() -> None:
-    """High KL raises kl_coef; low entropy raises entropy_coef (opposite signs)."""
+def test_trap_polarity_kl_direct_vs_reverse_acting() -> None:
+    """High KL raises kl_coef; reverse-acting dual controller flips polarity cleanly."""
     kl = AdaptiveKLController(target=0.1, init_value=0.1, factor=2.0, deadband=0.2)
     step_high_kl = kl.update(0.25)
     assert step_high_kl.action == "increase"
@@ -47,35 +44,26 @@ def test_trap_polarity_kl_direct_vs_entropy_reverse() -> None:
     assert step_low_kl.action == "decrease"
     assert kl.kl_coef == pytest.approx(0.1)
 
-    ent = AdaptiveEntropyController(target=0.5, init_value=0.02, factor=2.0, deadband=0.2)
-    step_collapse = ent.update(0.1)
-    assert step_collapse.action == "increase"
-    assert ent.entropy_coef == pytest.approx(0.04)
-    step_healthy = ent.update(0.9)
-    assert step_healthy.action == "decrease"
-    assert ent.entropy_coef == pytest.approx(0.02)
-
-    es_min = PlateauEarlyStop(EarlyStopConfig(mode="min", min_delta=0.01, patience=2))
-    assert es_min.observe(1.0, step=1).improved
-    assert es_min.observe(0.95, step=2).improved
-    assert not es_min.observe(0.98, step=3).improved
-
-    es_max = PlateauEarlyStop(EarlyStopConfig(mode="max", min_delta=0.01, patience=2))
-    assert es_max.observe(0.5, step=1).improved
-    assert es_max.observe(0.6, step=2).improved
-    assert not es_max.observe(0.55, step=3).improved
+    rev = MultiplicativeDualController(
+        AdaptiveControllerConfig(target=0.5, init_value=0.02, factor=2.0, deadband=0.2),
+        direct_acting=False,
+    )
+    assert rev.update(0.1).action == "increase"
+    assert rev.value == pytest.approx(0.04)
+    assert rev.update(0.9).action == "decrease"
+    assert rev.value == pytest.approx(0.02)
 
 
 def test_trap_multiplicative_zero_stickiness() -> None:
     """A controller starting at 0.0 must still step up via zero_step when triggered."""
-    ent = AdaptiveEntropyController(
-        target=0.5, init_value=0.0, min_value=0.0, max_value=1.0, factor=2.0, zero_step=1e-3
+    kl = AdaptiveKLController(
+        target=0.1, init_value=0.0, min_value=0.0, max_value=1.0, factor=2.0, zero_step=1e-3
     )
-    res = ent.update(0.05)
+    res = kl.update(0.5)
     assert res.action == "increase"
-    assert ent.entropy_coef == pytest.approx(1e-3)
-    ent.update(0.05)
-    assert ent.entropy_coef == pytest.approx(2e-3)
+    assert kl.kl_coef == pytest.approx(1e-3)
+    kl.update(0.5)
+    assert kl.kl_coef == pytest.approx(2e-3)
 
 
 def test_trap_never_substitute_zero_for_unmeasurable_or_partial_nan() -> None:
@@ -164,15 +152,6 @@ def test_trap_lr_scheduler_cannot_undo_lr_backoff_or_plateau_decay() -> None:
     opt.step()
     sched.step()
     assert opt.param_groups[0]["lr"] == pytest.approx(5e-3)
-
-    es = PlateauEarlyStop(EarlyStopConfig(patience=1, lr_decay_factor=0.5, max_lr_decays=1))
-    es.observe(1.0, step=1, optimizer=opt, lr_scheduler=sched)
-    dec = es.observe(1.1, step=2, optimizer=opt, lr_scheduler=sched)
-    assert dec.action == "decay_lr"
-    assert opt.param_groups[0]["lr"] == pytest.approx(2.5e-3)
-    opt.step()
-    sched.step()
-    assert opt.param_groups[0]["lr"] == pytest.approx(2.5e-3)
 
 
 def test_trap_complete_omission_leaves_trainer_untouched() -> None:

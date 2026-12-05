@@ -244,46 +244,46 @@
     {
       "id": "rl/grpo-qwen3-4b-math-1gpu",
       "category": "rl",
-      "title": "1-GPU Colocated QLoRA GRPO Math Reasoning (GSM8K)",
+      "title": "1-GPU QLoRA GRPO Math Reasoning (DeepMath-103K)",
       "model": "Qwen/Qwen3-4B",
       "method": "grpo",
       "min_vram_gb": 15,
       "hardware": "1x 15-24 GB CUDA GPU (free Colab 15 GB GPU, RTX 3090, 24 GB L4)",
       "path": "recipes/catalog/rl/grpo-qwen3-4b-math-1gpu.yaml",
-      "description": "Single-GPU colocated QLoRA GRPO using chunked LoRA folding into vLLM, zero-advantage drop, and math-verify accuracy rewards."
+      "description": "Single-GPU 4-bit QLoRA GRPO using ActuatorGRPOTrainer, zero-advantage drop, and math-verify accuracy rewards on DeepMath-103K."
     },
     {
       "id": "rl/grpo-qwen3-8b-async-2gpu",
       "category": "rl",
-      "title": "2-GPU Decoupled Async GRPO (vLLM Server + Async Pool)",
+      "title": "2-GPU Decoupled Async GRPO (bf16 LoRA, Experimental)",
       "model": "Qwen/Qwen3-8B",
       "method": "grpo",
       "min_vram_gb": 24,
       "hardware": "2x 24 GB+ CUDA GPUs (2x RTX 3090, 2x RTX 4090, 2x 80 GB GPU)",
       "path": "recipes/catalog/rl/grpo-qwen3-8b-async-2gpu.yaml",
-      "description": "True decoupled asynchronous GRPO: GPU 0 serves vLLM rollouts with AdvRangeGate oversampling while GPU 1 trains with clipped importance-sampling correction."
+      "description": "Experimental decoupled asynchronous bf16 LoRA GRPO on DeepMath-103K: one GPU serves vLLM rollouts with AdvRangeGate oversampling while another trains with clipped importance-sampling correction."
     },
     {
       "id": "rl/grpo-verifiers-env",
       "category": "rl",
-      "title": "Multi-Turn Agentic RL on Verifiers Environment (vf:)",
+      "title": "Multi-Turn Agentic RL on Verifiers Environment (vf:, Experimental)",
       "model": "Qwen/Qwen3-8B",
       "method": "grpo",
       "min_vram_gb": 24,
       "hardware": "2x 24 GB+ CUDA GPUs (or 1x 48-80 GB GPU)",
       "path": "recipes/catalog/rl/grpo-verifiers-env.yaml",
-      "description": "Train multi-turn tool-using agents directly on Prime Intellect verifiers-compatible environments (vf:<env>) with token-level trajectory stitching."
+      "description": "Experimental bf16 LoRA multi-turn RL on Prime Intellect verifiers-compatible environments (vf:<env>) with token-level trajectory stitching."
     },
     {
       "id": "rl/grpo-harbor-coding-agent",
       "category": "rl",
-      "title": "Harbor Docker Container Coding-Agent RL",
+      "title": "Harbor Docker Container Coding-Agent RL (Experimental)",
       "model": "Qwen/Qwen3-8B",
       "method": "grpo",
       "min_vram_gb": 24,
       "hardware": "2x 24 GB+ CUDA GPUs + Docker",
       "path": "recipes/catalog/rl/grpo-harbor-coding-agent.yaml",
-      "description": "Train software-engineering agents inside isolated Harbor Docker containers rewarded by real unit test suites, with container-timeout resilience."
+      "description": "Experimental bf16 LoRA software-engineering agent RL inside isolated Harbor Docker containers rewarded by real unit test suites, with container-timeout resilience."
     },
     {
       "id": "rl/grpo-python-code-exec",

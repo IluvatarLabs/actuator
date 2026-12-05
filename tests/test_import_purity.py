@@ -2,7 +2,7 @@
 
 Enforces three architectural invariants:
 
-1. Pure-stdlib control modules (``adaptive``, ``curriculum``, ``early_stop``)
+1. Pure-stdlib control modules (``adaptive``)
    import nothing outside the Python standard library.
 2. ``actuator/control`` never imports other ``actuator`` packages and never
    imports ``torch``, ``transformers``, or ``datasets`` at module import time.
@@ -25,8 +25,6 @@ CONTROL = ACTUATOR / "control"
 
 STDLIB_ONLY_CONTROL_MODULES = (
     CONTROL / "adaptive.py",
-    CONTROL / "curriculum.py",
-    CONTROL / "early_stop.py",
 )
 
 
@@ -120,7 +118,7 @@ def test_importing_actuator_control_stays_lightweight() -> None:
     """Importing ``actuator.control`` and all submodules must not pull heavy ML stacks."""
     code = (
         "import sys, actuator.control, actuator.control.safety, actuator.control.preserve, "
-        "actuator.control.adaptive, actuator.control.curriculum, actuator.control.early_stop; "
+        "actuator.control.adaptive; "
         "loaded = [m for m in ('torch', 'transformers', 'datasets', 'trl') if m in sys.modules]; "
         "assert not loaded, f'heavy modules imported eagerly: {loaded}'"
     )

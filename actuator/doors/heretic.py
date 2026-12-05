@@ -26,6 +26,7 @@ precedence over the file (``config.py:590-593``) and reach heretic unchanged.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -37,8 +38,10 @@ __all__ = ["abliterate", "program", "settings"]
 
 def program() -> Path:
     """heretic's command in its installer-made environment: the console script heretic declares
-    (``pyproject.toml:70``, ``heretic = "heretic.main:main"``) in that environment's ``bin``."""
-    return Path(sys.prefix) / "heretic" / "bin" / "heretic"
+    (``pyproject.toml:70``, ``heretic = "heretic.main:main"``) in that environment's ``Scripts``
+    (Windows) or ``bin`` (POSIX)."""
+    base = Path(sys.prefix) / "heretic"
+    return base / "Scripts" / "heretic.exe" if os.name == "nt" else base / "bin" / "heretic"
 
 
 def settings(model: str, saved: Path) -> dict[str, str | int]:

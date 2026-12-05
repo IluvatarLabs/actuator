@@ -9,7 +9,6 @@ import pytest
 
 from actuator.control.adaptive import (
     AdaptiveControllerConfig,
-    AdaptiveEntropyController,
     AdaptiveKLController,
 )
 
@@ -51,8 +50,8 @@ def test_adaptive_kl_band_clamping_and_hold() -> None:
     assert ctrl.kl_coef == pytest.approx(0.02)
 
 
-def test_adaptive_entropy_ema_non_finite_and_state_roundtrip() -> None:
-    ctrl = AdaptiveEntropyController(
+def test_adaptive_kl_ema_non_finite_and_state_roundtrip() -> None:
+    ctrl = AdaptiveKLController(
         target=0.5,
         init_value=0.01,
         min_value=0.0,
@@ -61,32 +60,32 @@ def test_adaptive_entropy_ema_non_finite_and_state_roundtrip() -> None:
         deadband=0.2,
         ema_alpha=0.5,
     )
-    # First reading low -> raises entropy bonus
-    s0 = ctrl.update(0.2, step=0)
+    # First reading high -> raises KL penalty
+    s0 = ctrl.update(0.8, step=0)
     assert s0.action == "increase"
-    assert ctrl.entropy_coef == pytest.approx(0.02)
+    assert ctrl.kl_coef == pytest.approx(0.02)
 
     # Non-finite reading -> skipped cleanly without corrupting EMA or value
     sn = ctrl.update(float("nan"), step=1)
     assert sn.action == "skip_non_finite"
     assert math.isfinite(ctrl.ema or 0.0)
-    assert ctrl.entropy_coef == pytest.approx(0.02)
+    assert ctrl.kl_coef == pytest.approx(0.02)
 
-    # EMA smooths sudden spike: 0.5*0.2 + 0.5*0.8 = 0.5 (inside deadband -> hold)
-    s2 = ctrl.update(0.8, step=2)
+    # EMA smooths sudden drop: 0.5*0.8 + 0.5*0.2 = 0.5 (inside deadband -> hold)
+    s2 = ctrl.update(0.2, step=2)
     assert s2.smoothed == pytest.approx(0.5)
     assert s2.action == "hold"
 
     # JSON round-trip preserves exact state
     blob = json.dumps(ctrl.state_dict())
-    restored = AdaptiveEntropyController(ctrl.config)
+    restored = AdaptiveKLController(ctrl.config)
     restored.load_state_dict(json.loads(blob))
     assert restored.state_dict() == ctrl.state_dict()
 
     # apply_to updates target attribute
     class Box:
-        entropy_coef = 0.0
+        kl_coef = 0.0
 
     box = Box()
-    restored.apply_to(box, "entropy_coef")
-    assert box.entropy_coef == pytest.approx(restored.entropy_coef)
+    restored.apply_to(box, "kl_coef")
+    assert box.kl_coef == pytest.approx(restored.kl_coef)

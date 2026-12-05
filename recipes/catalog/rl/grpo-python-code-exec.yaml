@@ -1,6 +1,6 @@
 # Sandboxed Python Code-Execution RL (Built-In Starter Environment)
 # Zero external accounts or Docker required — runs Actuator's built-in python-exec
-# sandboxed test runner with adaptive entropy-floor control.
+# sandboxed test runner with NaN safety interlock and ZClip gradient clipping.
 #
 # Run:
 #   actuator run recipes/catalog/rl/grpo-python-code-exec.yaml
@@ -38,15 +38,13 @@ training:
   gradient_accumulation_steps: 2
   optim: paged_adamw_8bit
   gradient_checkpointing: true
-  use_vllm: true
-  vllm_mode: colocate
+  use_vllm: false
   expandable_segments: true
   save_steps: 50
   save_total_limit: 2
 
 trainer_args:
   num_generations: 8
-  max_turns: 4
 
 eval:
   mode: fast
@@ -57,11 +55,6 @@ control:
   safety:
     nan_guard: true
     zclip: true
-  adaptive_entropy:
-    floor: 0.12
-    factor: 1.2
-  curriculum:
-    filter_zero_variance: true
 
 export:
   format: adapter

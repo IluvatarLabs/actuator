@@ -958,6 +958,18 @@ def _run_maybe_async(value: Any) -> Any:
         return pool.submit(asyncio.run, value).result()
 
 
+class _MinimalVerifiersReward:
+    """Lightweight reward entry matching ``verifiers.v1.trace.Reward``."""
+
+    def __init__(self, score: float, weight: float = 1.0) -> None:
+        self.score = float(score)
+        self.weight = float(weight)
+
+    @property
+    def value(self) -> float:
+        return self.score * self.weight
+
+
 class _MinimalVerifiersTrace:
     """Lightweight trace view matching the attributes ``verifiers`` v1 task scorers read."""
 
@@ -975,12 +987,58 @@ class _MinimalVerifiersTrace:
         )
         self.task_data = task_data
         self.has_error = False
-        self.reward: float | None = None
-        self.metrics: dict[str, float] = {}
+        self._explicit_reward: float | None = None
+        self.rewards: dict[str, _MinimalVerifiersReward | None] = {}
+        self.metrics: dict[str, float | None] = {}
+        self.info: dict[str, Any] = {}
+        self.extra_usage: list[Any] = []
+        self.dropped: Any = None
 
-    def record_reward(self, value: float, name: str = "reward") -> None:
-        self.reward = float(value)
-        self.metrics[name] = float(value)
+    @property
+    def assistant_messages(self) -> list[dict[str, Any]]:
+        return [m for m in self.messages if m.get("role") == "assistant"]
+
+    @property
+    def reward(self) -> float | None:
+        if self._explicit_reward is not None:
+            return self._explicit_reward
+        recorded = [r for r in self.rewards.values() if r is not None]
+        if recorded:
+            return float(sum(r.value for r in recorded))
+        return None
+
+    @reward.setter
+    def reward(self, value: float | None) -> None:
+        self._explicit_reward = None if value is None else float(value)
+
+    def record_reward(
+        self,
+        name_or_value: str | float,
+        value_or_name: float | str | None = None,
+        weight: float = 1.0,
+    ) -> None:
+        """Record a reward under upstream ``(name, value, weight=1.0)`` or value-first ``(value, name)``."""
+        if isinstance(name_or_value, str):
+            name = name_or_value
+            if value_or_name is None:
+                self.rewards[name] = None
+                return
+            score = float(value_or_name)
+            self.rewards[name] = _MinimalVerifiersReward(score, weight=float(weight))
+            self.metrics[name] = score
+        else:
+            score = float(name_or_value)
+            name = value_or_name if isinstance(value_or_name, str) else "reward"
+            self.rewards[name] = _MinimalVerifiersReward(score, weight=float(weight))
+            self._explicit_reward = score
+            self.metrics[name] = score
+
+    def record_metric(self, name: str, value: float | None) -> None:
+        self.metrics[name] = None if value is None else float(value)
+
+    def record_metrics(self, mapping: Mapping[str, float | None]) -> None:
+        for k, v in mapping.items():
+            self.record_metric(str(k), v)
 
 
 def _normalize_vf_module_name(spec_name: str) -> str:
@@ -1050,11 +1108,34 @@ def _import_verifiers_target(target: str, **kwargs: Any) -> Any:
         if _module_exists(v1_loaders_name):
             v1_loaders = importlib.import_module(v1_loaders_name)
             load_taskset = getattr(v1_loaders, "load_taskset", None)
+            taskset_config_type = getattr(v1_loaders, "taskset_config_type", None)
             if callable(load_taskset):
                 try:
+                    if callable(taskset_config_type):
+                        cfg_cls = taskset_config_type(clean)
+                        cfg = (
+                            cfg_cls.model_validate({"id": clean, **kwargs})
+                            if hasattr(cfg_cls, "model_validate")
+                            else cfg_cls(id=clean, **kwargs)
+                        )
+                        return load_taskset(cfg)
                     return load_taskset(clean)
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("verifiers v1 load_taskset(%r) fell through: %s", clean, exc)
+            v1_load_env = getattr(v1_loaders, "load_environment", None)
+            env_config_type = getattr(v1_loaders, "env_config_type", None)
+            if callable(v1_load_env) and callable(env_config_type):
+                try:
+                    env_cfg_cls = env_config_type(clean)
+                    payload = {"taskset": {"id": clean}, **kwargs}
+                    env_cfg = (
+                        env_cfg_cls.model_validate(payload)
+                        if hasattr(env_cfg_cls, "model_validate")
+                        else env_cfg_cls(**payload)
+                    )
+                    return v1_load_env(env_cfg)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("verifiers v1 load_environment(%r) fell through: %s", clean, exc)
 
     # 4. Try direct package import (`verifiers.v1.tasksets.<pkg>` or `<pkg>`).
     pkg = _normalize_vf_module_name(clean)
@@ -1114,14 +1195,15 @@ def _instantiate_vf_class(cls: type, **kwargs: Any) -> Any:
         if params and params[0].annotation is not inspect.Parameter.empty:
             try:
                 return cls(None)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("verifiers class %s(None) instantiation fell through: %s", cls.__name__, exc)
         return cls()
 
 
 def _extract_vf_tasks(vf_obj: Any, *, max_tasks: int | None = None) -> list[EnvironmentTask]:
     """Extract :class:`EnvironmentTask` items from a ``verifiers`` v0 Env or v1 Taskset/Env."""
-    # v1 Env exposes `.taskset`; a Taskset itself is iterable or defines `.load()`.
+    # v1 Env exposes `.taskset`; a v1 Taskset implements `__iter__` (which sets `idx` and
+    # `system_prompt` and applies views) while `load()` is its subclass hook.
     source = getattr(vf_obj, "taskset", None)
     if source is not None and hasattr(source, "__iter__"):
         iterable: Any = source
@@ -1129,12 +1211,16 @@ def _extract_vf_tasks(vf_obj: Any, *, max_tasks: int | None = None) -> list[Envi
         iterable = vf_obj.get_dataset()
     elif getattr(vf_obj, "dataset", None) is not None:
         iterable = vf_obj.dataset
-    elif hasattr(vf_obj, "load") and callable(vf_obj.load):
-        iterable = vf_obj.load()
     elif hasattr(vf_obj, "__iter__") and not isinstance(vf_obj, (str, bytes, Mapping)):
         iterable = vf_obj
+    elif hasattr(vf_obj, "load") and callable(vf_obj.load):
+        iterable = vf_obj.load()
     else:
         return []
+
+    if max_tasks is None and getattr(iterable, "INFINITE", False):
+        max_tasks = 1024
+        logger.debug("verifiers infinite taskset capped at %d tasks for dataset materialization", max_tasks)
 
     default_system = getattr(vf_obj, "system_prompt", None)
     tasks: list[EnvironmentTask] = []
@@ -1337,9 +1423,24 @@ class VerifiersEnvironmentAdapter(RolloutEnvironment):
             if isinstance(task, EnvironmentTask)
             else task.get("_vf_task")
         )
-        if vf_task is not None and callable(getattr(vf_task, "setup", None)):
+        setup_fn = getattr(vf_task, "setup", None) if vf_task is not None else None
+        if callable(setup_fn):
             try:
-                _run_maybe_async(vf_task.setup())
+                required_params = [
+                    p
+                    for p in inspect.signature(setup_fn).parameters.values()
+                    if p.default is inspect.Parameter.empty
+                    and p.kind
+                    in (
+                        inspect.Parameter.POSITIONAL_ONLY,
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        inspect.Parameter.KEYWORD_ONLY,
+                    )
+                ]
+                # Real upstream verifiers v1 Task.setup(self, trace, runtime) requires a container
+                # Runtime; invoke zero-arg setup() hooks and skip runtime-bound no-op/container hooks.
+                if not required_params:
+                    _run_maybe_async(setup_fn())
             except Exception as exc:  # noqa: BLE001
                 self._record_failure(state, exc, stage="setup")
         return state
@@ -1462,8 +1563,11 @@ class VerifiersEnvironmentAdapter(RolloutEnvironment):
                     return float(result["reward"])
                 if trace.reward is not None:
                     return float(trace.reward)
-                if trace.metrics:
-                    return float(sum(trace.metrics.values()))
+                numeric_metrics = [
+                    float(v) for v in trace.metrics.values() if isinstance(v, (int, float))
+                ]
+                if numeric_metrics:
+                    return float(sum(numeric_metrics))
                 return 0.0
 
             # 2. verifiers v0 Rubric on the env object
@@ -1513,9 +1617,12 @@ class VerifiersEnvironmentAdapter(RolloutEnvironment):
                 if prompts is not None and idx < len(prompts):
                     row["prompt"] = prompts[idx]
                 for key, col_vals in columns.items():
-                    if isinstance(col_vals, Sequence) and not isinstance(col_vals, (str, bytes)):
-                        if idx < len(col_vals):
-                            row[key] = col_vals[idx]
+                    if (
+                        isinstance(col_vals, Sequence)
+                        and not isinstance(col_vals, (str, bytes))
+                        and idx < len(col_vals)
+                    ):
+                        row[key] = col_vals[idx]
                 state = adapter.reset(row)
                 values.append(float(adapter.score(state, completions[idx], row)))
 
@@ -1642,8 +1749,8 @@ class HarborEnvironmentAdapter(RolloutEnvironment):
         if env is not None and hasattr(env, "_run") and hasattr(env, "_stop"):
             try:
                 env._run(env._stop())
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("harbor episode close ignored error: %s", exc)
 
     def reward_func(self) -> Callable[..., list[float]]:
         return self.spec.reward_funcs

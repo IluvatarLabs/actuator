@@ -13,20 +13,9 @@ from typing import Any
 
 from actuator.control.adaptive import (
     AdaptiveControllerConfig,
-    AdaptiveEntropyController,
     AdaptiveKLController,
     AdaptiveStep,
     MultiplicativeDualController,
-)
-from actuator.control.curriculum import (
-    CurriculumConfig,
-    GroupDecision,
-    OnlineDifficultyCurriculum,
-)
-from actuator.control.early_stop import (
-    EarlyStopConfig,
-    EarlyStopDecision,
-    PlateauEarlyStop,
 )
 from actuator.control.preserve import (
     PreservationAnchor,
@@ -52,23 +41,16 @@ from actuator.control.safety import (
 
 __all__ = [
     "AdaptiveControllerConfig",
-    "AdaptiveEntropyController",
     "AdaptiveKLController",
     "AdaptiveStep",
     "ClipMode",
     "ControlConfig",
     "ControlSession",
-    "CurriculumConfig",
-    "EarlyStopConfig",
-    "EarlyStopDecision",
     "GradWalk",
     "GradientInterlock",
-    "GroupDecision",
     "MultiplicativeDualController",
     "NonFiniteReading",
     "NonFiniteSensor",
-    "OnlineDifficultyCurriculum",
-    "PlateauEarlyStop",
     "PreservationAnchor",
     "PreservationAnchorConfig",
     "RollbackRequest",
@@ -85,8 +67,7 @@ __all__ = [
 ]
 
 _KL_LOG_KEYS = ("kl", "objective/kl", "train/kl")
-_ENTROPY_LOG_KEYS = ("entropy", "policy/entropy", "train/entropy")
-_COMPONENTS = ("safety", "preserve", "adaptive_kl", "adaptive_entropy", "curriculum", "early_stop")
+_COMPONENTS = ("safety", "preserve", "adaptive_kl")
 
 
 def _noop_hook(args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
@@ -115,9 +96,6 @@ class ControlConfig:
     safety: SafetyConfig | None = None
     preserve: PreservationAnchorConfig | None = None
     adaptive_kl: AdaptiveControllerConfig | None = None
-    adaptive_entropy: AdaptiveControllerConfig | None = None
-    curriculum: CurriculumConfig | None = None
-    early_stop: EarlyStopConfig | None = None
 
     @classmethod
     def none(cls) -> ControlConfig:
@@ -141,11 +119,6 @@ class ControlConfig:
             safety=_coerce_subconfig(data.get("safety"), SafetyConfig),
             preserve=_coerce_subconfig(preserve_raw, PreservationAnchorConfig),
             adaptive_kl=_coerce_subconfig(data.get("adaptive_kl"), AdaptiveControllerConfig),
-            adaptive_entropy=_coerce_subconfig(
-                data.get("adaptive_entropy"), AdaptiveControllerConfig
-            ),
-            curriculum=_coerce_subconfig(data.get("curriculum"), CurriculumConfig),
-            early_stop=_coerce_subconfig(data.get("early_stop"), EarlyStopConfig),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -175,9 +148,6 @@ class ControlSession:
     safety: SafetyGuard | None = None
     preserve: PreservationAnchor | None = None
     adaptive_kl: AdaptiveKLController | None = None
-    adaptive_entropy: AdaptiveEntropyController | None = None
-    curriculum: OnlineDifficultyCurriculum | None = None
-    early_stop: PlateauEarlyStop | None = None
     callback: Any = None
     trainer: Any = None
 
@@ -228,9 +198,6 @@ class _ControlCallbackCore:
                 self.session.preserve.kl_coef = self.session.adaptive_kl.kl_coef
             elif trainer is not None and hasattr(trainer, "beta"):
                 trainer.beta = self.session.adaptive_kl.kl_coef
-        if self.session.adaptive_entropy is not None:
-            if trainer is not None and hasattr(trainer, "entropy_coef"):
-                trainer.entropy_coef = self.session.adaptive_entropy.entropy_coef
 
     def on_train_begin(self, args, state, control, **kwargs):
         if self.control_state is not None and not self._restored:
@@ -266,17 +233,6 @@ class _ControlCallbackCore:
                 self.session.adaptive_kl.update(kl, step=step)
                 if trainer is not None and hasattr(trainer, "beta"):
                     trainer.beta = self.session.adaptive_kl.kl_coef
-        if self.session.adaptive_entropy is not None:
-            entropy = _extract_metric(logs, _ENTROPY_LOG_KEYS)
-            if entropy is not None:
-                self.session.adaptive_entropy.update(entropy, step=step)
-                if trainer is not None and hasattr(trainer, "entropy_coef"):
-                    trainer.entropy_coef = self.session.adaptive_entropy.entropy_coef
-        return control
-
-    def on_evaluate(self, args, state, control, **kwargs):
-        if self.session.early_stop is not None:
-            return self.session.early_stop.on_evaluate(args, state, control, **kwargs)
         return control
 
     def on_save(self, args, state, control, **kwargs):
@@ -329,24 +285,15 @@ def attach_control(
     adaptive_kl = (
         AdaptiveKLController(resolved.adaptive_kl) if resolved.adaptive_kl is not None else None
     )
-    adaptive_entropy = (
-        AdaptiveEntropyController(resolved.adaptive_entropy)
-        if resolved.adaptive_entropy is not None
-        else None
-    )
-    curriculum = (
-        OnlineDifficultyCurriculum(resolved.curriculum)
-        if resolved.curriculum is not None
-        else None
-    )
-    early_stop = PlateauEarlyStop(resolved.early_stop) if resolved.early_stop is not None else None
 
     if adaptive_kl is not None and preserve is not None:
         preserve.kl_coef = adaptive_kl.kl_coef
 
     session = ControlSession(
-        config=resolved, safety=safety, preserve=preserve, adaptive_kl=adaptive_kl,
-        adaptive_entropy=adaptive_entropy, curriculum=curriculum, early_stop=early_stop,
+        config=resolved,
+        safety=safety,
+        preserve=preserve,
+        adaptive_kl=adaptive_kl,
         trainer=trainer,
     )
 
@@ -356,9 +303,7 @@ def attach_control(
         if preserve is not None and (preserve.kl_coef > 0.0 or adaptive_kl is not None):
             preserve.wrap_compute_loss(trainer, ref_model=ref_model)
 
-        needs_cb = any(
-            x is not None for x in (safety, preserve, adaptive_kl, adaptive_entropy, early_stop)
-        )
+        needs_cb = any(x is not None for x in (safety, preserve, adaptive_kl))
         if needs_cb and hasattr(trainer, "add_callback"):
             args = getattr(trainer, "args", None)
             if args is not None and hasattr(args, "restore_callback_states_from_checkpoint"):

@@ -1,7 +1,7 @@
 # Build the static MkDocs documentation site as a strict check. This workflow does not
 # publish it. The Iluvatar Labs website serves a copy of the guides under
-# https://iluvatarlabs.com/actuator/, and its maintainers refresh that copy by hand after
-# a release or a documentation change here.
+# https://iluvatarlabs.com/actuator/ and refreshes that copy from this repository's main
+# branch every day.
 # GitHub Pages stays off for this repository, because a Pages site for a repository named
 # "actuator" is served at that same address and replaces the website's Actuator page.
 # docs/site/mkdocs.yml sets docs_dir to the repository root, so the output directory must

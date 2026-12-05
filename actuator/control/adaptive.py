@@ -1,4 +1,4 @@
-"""Model-free multiplicative dual controllers for KL and entropy steering.
+"""Model-free multiplicative dual controller for adaptive KL steering.
 
 Uses deadband multiplicative updates (multiply by ``factor`` outside one bound,
 divide by ``factor`` outside the other, clamped to ``[min_value, max_value]``).
@@ -14,7 +14,6 @@ from typing import Any
 
 __all__ = [
     "AdaptiveControllerConfig",
-    "AdaptiveEntropyController",
     "AdaptiveKLController",
     "AdaptiveStep",
     "MultiplicativeDualController",
@@ -177,31 +176,4 @@ class AdaptiveKLController(MultiplicativeDualController):
 
     @property
     def kl_coef(self) -> float:
-        return self.value
-
-
-class AdaptiveEntropyController(MultiplicativeDualController):
-    """Reverse-acting multiplicative entropy controller for mode-collapse defense."""
-
-    def __init__(
-        self,
-        config: AdaptiveControllerConfig | None = None,
-        *,
-        target: float = 0.5,
-        init_value: float = 0.01,
-        min_value: float = 0.0,
-        max_value: float = 1.0,
-        factor: float = 1.5,
-        deadband: float = 0.2,
-        ema_alpha: float = 1.0,
-        zero_step: float = 1e-4,
-    ) -> None:
-        cfg = config or AdaptiveControllerConfig(
-            target=target, init_value=init_value, min_value=min_value, max_value=max_value,
-            factor=factor, deadband=deadband, ema_alpha=ema_alpha, zero_step=zero_step,
-        )
-        super().__init__(cfg, direct_acting=False)
-
-    @property
-    def entropy_coef(self) -> float:
         return self.value

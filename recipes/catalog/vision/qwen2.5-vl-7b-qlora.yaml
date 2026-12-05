@@ -19,7 +19,7 @@ lora:
 
 transform:
   kind: sft
-  dataset: HuggingFaceM4/DocVQA
+  dataset: unsloth/LaTeX_OCR
 
 budget:
   epochs: 1

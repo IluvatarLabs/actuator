@@ -58,6 +58,7 @@ from actuator.recipes.schema import (
     DENSE_UNSCALED_MODEL_TYPES,
     ENGINE_KINDS,
     FAST_PATH_PARTS,
+    HARBOR,
     MLX_HARD_UNSUPPORTED,
     TOGGLE_KINDS,
     TrainingSettings,
@@ -486,7 +487,23 @@ def compile_train(
             f"Nothing was written."
         )
 
+    early_stop = bool(getattr(args, "early_stop", False))
+    if early_stop and typed.get("training.engine") == "mlx":
+        raise ActuatorRefusal(
+            "--early-stop uses TRL's EarlyStoppingCallback on a development split, which the mlx "
+            "engine (mlx-lm) does not support. Omit --engine mlx (to train with TRL) or omit "
+            "--early-stop. Nothing was written."
+        )
+    wants_select_best = early_stop or bool(chosen("training.select_best", False))
     total_rows = sum(len(src.rows) for src in sources)
+    if sources and wants_select_best:
+        flag = "--early-stop" if early_stop else "training.select_best"
+        if eval_mode == "none" or total_rows < 10:
+            raise ActuatorRefusal(
+                f"{flag} needs a development split to monitor dev loss; omit --no-eval and "
+                f"provide at least 10 examples (got {total_rows}), or omit {flag}. Nothing was "
+                f"written."
+            )
     split_rec = (
         recommend_split(total_rows)
         if (
@@ -494,6 +511,7 @@ def compile_train(
             and not tasks
             and eval_mode == "fast"
             and typed_unseen is None
+            and not wants_select_best
         )
         else None
     )
@@ -595,6 +613,7 @@ def compile_train(
                         if full
                         else None
                     ),
+                    early_stop=early_stop,
                 )
             if engine is not None:
                 _put(document, "training.engine", engine)
@@ -691,7 +710,25 @@ def compile_train(
                 offload=offload, available=available, out=out, warned=warned,
                 strict_eval=strict_eval,
             )
+        if getattr(args, "early_stop", False):
+            if "training.select_best" not in typed:
+                _put(document, "training.select_best", True)
+                comments.append(
+                    "training.select_best=True: enabled by --early-stop so a dev split is evaluated"
+                )
+            if "training.early_stopping_patience" not in typed:
+                _put(document, "training.early_stopping_patience", 3)
+                comments.append(
+                    "training.early_stopping_patience=3: TRL EarlyStoppingCallback patience for "
+                    "--early-stop"
+                )
         split_ = cut(bool(document.get("training", {}).get("select_best")))
+        if document.get("training", {}).get("select_best") and sources and "dev" not in split_[1]:
+            raise ActuatorRefusal(
+                "training.select_best keeps the checkpoint scoring best on development rows, "
+                "and --dev 0 left no development split. Drop --dev 0 or switch select_best off. "
+                "Nothing was written."
+            )
         _compile_epochs(
             document, comments, typed, mine, kind, rows, len(split_[1]["train"]), processes
         )
@@ -951,6 +988,7 @@ def _engine(
     apple: bool,
     no_cuda: str | None,
     trl_rows: str | None = None,
+    early_stop: bool = False,
 ) -> str | None:
     """The ``training.engine`` train writes for this machine and method, with its reason:
     ``mlx`` on Apple Silicon for the methods it trains (:data:`ENGINE_KINDS`), where it runs,
@@ -983,6 +1021,16 @@ def _engine(
                 f"the mlx engine holds it in mlx-lm's (quantization: affine4)"
             )
             return None
+        if early_stop:
+            comments.append(
+                f"{key}=trl: --early-stop uses TRL's EarlyStoppingCallback on a development "
+                f"split, which the mlx engine (mlx-lm) does not support"
+            )
+            warned.append(
+                f"{_OFF_MLX}--early-stop uses TRL's EarlyStoppingCallback, which mlx-lm does not "
+                f"support; leave it out to train with mlx-lm"
+            )
+            return "trl"
         # What the schema refuses beside engine: mlx (ApplianceRecipe._engine_is_meaningful), as
         # typed: so train's own pick builds on TRL instead, as it does where the mlx engine
         # refuses the written document; a typed --engine mlx never reaches here and is refused
@@ -1291,11 +1339,12 @@ def _fit_two_gpus(
     correction = (document.get("trainer_args") or {}).get("vllm_importance_sampling_correction")
     steps_key = "training.gradient_accumulation_steps"
     accumulation = int(training.get("gradient_accumulation_steps") or 1) * gpus
+    env_spec = document["transform"].get("environment")
     why_not = (
         "the unsloth engine generates with vLLM inside its training process"
         if engine == "unsloth"
         else "a container task set's episodes are played as each batch is generated"
-        if document["transform"].get("environment") is not None
+        if isinstance(env_spec, str) and env_spec.startswith(HARBOR)
         else "trainer_args.vllm_importance_sampling_correction is off, which async needs"
         if correction is not None and not correction
         else "--fsdp-offload shares the model between the GPUs"

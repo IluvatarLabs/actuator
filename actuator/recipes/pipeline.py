@@ -405,12 +405,15 @@ def refuse_sampling_request(recipe: Any, qualify_every: int | None) -> None:
 
 
 def validate_document(
-    recipe: ApplianceRecipe, *, processes: int | None = None
+    recipe: ApplianceRecipe,
+    *,
+    processes: int | None = None,
+    split_pending: bool = False,
 ) -> tuple[ApplianceRecipe, ValidationReport]:
     """Validate *recipe* before spending compute. Returns ``(recipe, ValidationReport)``."""
     if recipe.transform.dataset is not None:
         local_dataset_path(recipe.transform.dataset)
-    refuse_before_spending(recipe, processes=processes)
+    refuse_before_spending(recipe, processes=processes, split_pending=split_pending)
     for name in dict.fromkeys(recipe.probes):
         if is_pack(name):
             load_pack(name)
@@ -423,7 +426,10 @@ def validate_document(
 
 
 def refuse_before_spending(
-    recipe: ApplianceRecipe, *, processes: int | None = None
+    recipe: ApplianceRecipe,
+    *,
+    processes: int | None = None,
+    split_pending: bool = False,
 ) -> None:
     """Check every refusal knowable from *recipe* and local inputs before loading models."""
     # Accept a wrapper with `.recipe` attribute if passed by older callers.
@@ -440,7 +446,7 @@ def refuse_before_spending(
             hub_source(name)
 
     _refuse_unmeasurable_checks(recipe)
-    _refuse_unrunnable_document(recipe, processes)
+    _refuse_unrunnable_document(recipe, processes, split_pending=split_pending)
 
     transform = recipe.transform
     if transform.dataset is not None:
@@ -514,7 +520,12 @@ def _refuse_unmeasurable_checks(recipe: ApplianceRecipe) -> None:
                 raise FlowError(f"{problem} Nothing was run.")
 
 
-def _refuse_unrunnable_document(recipe: ApplianceRecipe, processes: int | None) -> None:
+def _refuse_unrunnable_document(
+    recipe: ApplianceRecipe,
+    processes: int | None,
+    *,
+    split_pending: bool = False,
+) -> None:
     import importlib.util
 
     if (
@@ -534,19 +545,20 @@ def _refuse_unrunnable_document(recipe: ApplianceRecipe, processes: int | None) 
 
     dataset = recipe.transform.dataset
     parts = split_parts(dataset) if dataset is not None else None
-    if recipe.trainer_settings.select_best and (parts is None or "dev" not in parts):
-        raise FlowError(
-            f"training.select_best keeps the checkpoint scoring best on development rows, "
-            f"and transform.dataset ({dataset}) has no dev split beside it. Split the data "
-            f"first (actuator data split or actuator train), or switch select_best off. "
-            f"Nothing was run."
-        )
-    if _engine(recipe) == "mlx" and parts is None and recipe.eval_mode == "strict":
-        raise FlowError(
-            f"The MLX engine in strict mode expects a split dataset, and transform.dataset "
-            f"({dataset}) is not one. Split it with `actuator data split` or train with "
-            f"`actuator train`. Nothing was run."
-        )
+    if not split_pending:
+        if recipe.trainer_settings.select_best and (parts is None or "dev" not in parts):
+            raise FlowError(
+                f"training.select_best keeps the checkpoint scoring best on development rows, "
+                f"and transform.dataset ({dataset}) has no dev split beside it. Split the data "
+                f"first (actuator data split or actuator train), or switch select_best off. "
+                f"Nothing was run."
+            )
+        if _engine(recipe) == "mlx" and parts is None and recipe.eval_mode == "strict":
+            raise FlowError(
+                f"The MLX engine in strict mode expects a split dataset, and transform.dataset "
+                f"({dataset}) is not one. Split it with `actuator data split` or train with "
+                f"`actuator train`. Nothing was run."
+            )
 
 
 def _refuse_mismatched_rows(path: Path, spec: str, kind: str) -> None:

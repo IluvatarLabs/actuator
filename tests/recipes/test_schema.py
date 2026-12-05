@@ -234,8 +234,26 @@ def test_catalog_lists_and_fetches_all_34_recipes(tmp_path: Path) -> None:
 
 
 def test_all_34_catalog_yaml_files_parse_cleanly() -> None:
-    """Every Actuator recipe in recipes/catalog/ parses via load_recipe(), and
-    every merge/export config in recipes/catalog/ is valid YAML with expected keys."""
+    """Every Actuator recipe in recipes/catalog/ parses via load_recipe() AND satisfies strict
+    runtime rules (real TRL config fields, PEFT LoraConfig args, GRPO group arithmetic, no
+    invalid nf4+use_vllm combinations, valid Hub split specs), and every merge/export door
+    config is valid YAML with its required keys."""
+    from dataclasses import fields
+
+    from actuator.adapters.trl.appliance import _config_class
+    from actuator.adapters.trl.methods import group_size_problem, lora_args_problem
+    from actuator.data.rows import hub_parts
+    from actuator.recipes.schema import trainer_args_problem
+
+    # Known broken Hub specs that lack a default `train` split, lack a default config,
+    # do not exist on Hub, or have incompatible raw column layouts.
+    broken_hub_specs = {
+        "HuggingFaceH4/ultrafeedback_binarized",
+        "openai/gsm8k",
+        "HuggingFaceM4/DocVQA",
+        "HuggingFaceM4/ChartQA",
+    }
+
     entries = list_catalog()
     assert len(entries) == 34
 
@@ -246,13 +264,299 @@ def test_all_34_catalog_yaml_files_parse_cleanly() -> None:
         assert path.is_file(), f"missing catalog file for {entry['id']}"
         raw = yaml.safe_load(path.read_text(encoding="utf-8"))
         assert isinstance(raw, dict), f"{entry['id']} did not parse as a YAML mapping"
-        if entry["method"] in ("merge", "export"):
+        if entry["method"] == "merge":
+            assert entry["category"] == "transform"
+            assert "merge_method" in raw and "base_model" in raw and "dtype" in raw
+            assert "slices" in raw or "models" in raw
             door_configs += 1
             continue
+        if entry["method"] == "export":
+            assert entry["category"] == "transform"
+            assert isinstance(raw.get("export"), dict)
+            assert raw["export"].get("format") in ("gguf", "vllm", "torchao", "mlx")
+            assert raw["export"].get("artifact")
+            door_configs += 1
+            continue
+
         parsed = load_recipe(path)
-        _ = parsed.trainer_settings
+        ts = parsed.trainer_settings
         _ = parsed.control_config()
         actuator_parsed += 1
 
+        if parsed.transform.kind == "abliterate":
+            continue
+
+        # 0. Never reference removed/dead control keys (curriculum, adaptive_entropy, early_stop).
+        raw_control = raw.get("control")
+        if isinstance(raw_control, dict):
+            dead_control_keys = set(raw_control) & {"curriculum", "adaptive_entropy", "early_stop"}
+            assert not dead_control_keys, (
+                f"{entry['id']} declares removed control keys: {sorted(dead_control_keys)}"
+            )
+
+        # 1. Verify Hub dataset string parses cleanly and does not use known-broken bare IDs.
+        if parsed.transform.dataset:
+            ds_spec = parsed.transform.dataset
+            assert ds_spec not in broken_hub_specs, (
+                f"{entry['id']} uses broken Hub spec {ds_spec!r}"
+            )
+            hub_parts(ds_spec)
+
+        # 2. Verify every trainer_args key is a real field on the installed TRL config class.
+        if parsed.trainer_args:
+            cfg_cls = _config_class(parsed)
+            prob = trainer_args_problem(
+                parsed, {f.name for f in fields(cfg_cls)}, config=cfg_cls.__name__
+            )
+            assert prob is None, f"{entry['id']} invalid trainer_args: {prob}"
+
+        # 3. Verify lora_args against PEFT LoraConfig.
+        lprob = lora_args_problem(parsed)
+        assert lprob is None, f"{entry['id']} invalid lora_args: {lprob}"
+
+        # 4. Never combine 4-bit nf4 quantization with use_vllm (refused in async/server and on
+        # vLLM >= 0.28 without vllm-bnb-plugin).
+        assert not (parsed.quantization == "nf4" and ts.use_vllm), (
+            f"{entry['id']} combines quantization: nf4 with use_vllm: true (vllm_mode={ts.vllm_mode})"
+        )
+
+        # 5. Verify GRPO generation batch arithmetic for the recipe's training process count.
+        gpus = int((raw.get("distributed") or {}).get("gpus") or 1)
+        procs = max(1, gpus - 1) if ts.use_vllm and ts.vllm_mode in ("server", "async") else gpus
+        gprob = group_size_problem(parsed, procs)
+        assert gprob is None, f"{entry['id']} group_size_problem(procs={procs}): {gprob}"
+
     assert actuator_parsed == 30
     assert door_configs == 4
+
+
+def test_normalize_hub_dataset_handles_all_catalog_layouts() -> None:
+    """_normalize_hub_dataset transforms Hub dataset layouts into TRL-compatible columns."""
+    from datasets import Dataset
+
+    from actuator.adapters.trl.appliance import _normalize_hub_dataset
+
+    # 1. no_robots for SFT drops stray prompt column.
+    no_robots = Dataset.from_list(
+        [
+            {
+                "prompt": "Hi",
+                "messages": [
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "content": "Hello!"},
+                ],
+                "category": "chat",
+            }
+        ]
+    )
+    sft_r = parse_recipe(recipe(), source="<sft>")
+    norm_sft = _normalize_hub_dataset(sft_r, no_robots)
+    assert "messages" in norm_sft.column_names and "prompt" not in norm_sft.column_names
+
+    # 2. no_robots for GRPO drops stray messages column and keeps prompt.
+    grpo_r = parse_recipe(
+        recipe(
+            transform={
+                "kind": "grpo",
+                "dataset": "HuggingFaceH4/no_robots",
+                "reward": "env:format-follow",
+            }
+        ),
+        source="<grpo>",
+    )
+    norm_grpo = _normalize_hub_dataset(grpo_r, no_robots)
+    assert "prompt" in norm_grpo.column_names and "messages" not in norm_grpo.column_names
+
+    # 3. Alpaca instruction/input/output converts to messages.
+    alpaca = Dataset.from_list([{"instruction": "Add 2+2", "input": "", "output": "4"}])
+    norm_alpaca = _normalize_hub_dataset(sft_r, alpaca)
+    assert norm_alpaca.column_names == ["messages"]
+    assert norm_alpaca[0]["messages"] == [
+        {"role": "user", "content": "Add 2+2"},
+        {"role": "assistant", "content": "4"},
+    ]
+
+    # 4. ShareGPT FineTome conversations converts human/gpt -> user/assistant messages.
+    finetome = Dataset.from_list(
+        [
+            {
+                "conversations": [
+                    {"from": "human", "value": "Explain gravity"},
+                    {"from": "gpt", "value": "Mass attracts mass."},
+                ],
+                "source": "demo",
+            }
+        ]
+    )
+    norm_ft = _normalize_hub_dataset(sft_r, finetome)
+    assert "messages" in norm_ft.column_names and "conversations" not in norm_ft.column_names
+    assert norm_ft[0]["messages"] == [
+        {"role": "user", "content": "Explain gravity"},
+        {"role": "assistant", "content": "Mass attracts mass."},
+    ]
+
+    # 5. Ultrafeedback / orpo-dpo-mix-40k drops redundant string prompt beside conversational chosen/rejected.
+    dpo_r = parse_recipe(
+        recipe(
+            transform={
+                "kind": "dpo",
+                "dataset": "HuggingFaceH4/ultrafeedback_binarized/default/train_prefs",
+            }
+        ),
+        source="<dpo>",
+    )
+    uf = Dataset.from_list(
+        [
+            {
+                "prompt": "Hi",
+                "chosen": [
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "content": "Good"},
+                ],
+                "rejected": [
+                    {"role": "user", "content": "Hi"},
+                    {"role": "assistant", "content": "Bad"},
+                ],
+            }
+        ]
+    )
+    norm_uf = _normalize_hub_dataset(dpo_r, uf)
+    assert "prompt" not in norm_uf.column_names
+    assert set(norm_uf.column_names) == {"chosen", "rejected"}
+
+
+def test_all_12_notebooks_valid_json_ast_and_cli_flags() -> None:
+    """Every notebook in notebooks/ is valid JSON + Python AST and every `actuator ...`
+    CLI invocation parses cleanly through build_parser() + resolve_eval_flags()."""
+    import ast
+    import json
+
+    from actuator.cli._main import build_parser, resolve_eval_flags
+
+    parser = build_parser()
+    nb_dir = ROOT / "notebooks"
+    nbs = sorted(nb_dir.glob("*.ipynb"))
+    assert len(nbs) == 12
+
+    total_cmds = 0
+    for nb_path in nbs:
+        raw = nb_path.read_text(encoding="utf-8")
+        nb = json.loads(raw)
+        assert "cells" in nb and "nbformat" in nb
+
+        for forbidden in (
+            "verdict_samples.json",
+            '"--goal", "dpo"',
+            '"--goal", "grpo"',
+            "HuggingFaceM4/ChartQA",
+            "HuggingFaceM4/DocVQA",
+            '"HuggingFaceH4/ultrafeedback_binarized"',
+            '"openai/gsm8k"',
+        ):
+            assert forbidden not in raw, f"{nb_path.name} contains broken token {forbidden!r}"
+
+        env_vars: dict[str, str] = {}
+        loop_vars: dict[str, list[str]] = {}
+        for cidx, cell in enumerate(nb["cells"]):
+            if cell["cell_type"] != "code":
+                continue
+            src = "".join(cell["source"])
+            tree = ast.parse(src, filename=f"{nb_path.name}:cell_{cidx}")
+
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Assign)
+                    and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name)
+                ):
+                    tname = node.targets[0].id
+                    if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                        env_vars[tname] = node.value.value
+                    elif (
+                        isinstance(node.value, ast.List)
+                        and node.value.elts
+                        and all(
+                            isinstance(e, ast.Constant) and isinstance(e.value, str)
+                            for e in node.value.elts
+                        )
+                    ):
+                        loop_vars[tname] = [str(e.value) for e in node.value.elts]
+                if (
+                    isinstance(node, ast.For)
+                    and isinstance(node.target, ast.Name)
+                    and isinstance(node.iter, ast.Name)
+                    and node.iter.id in loop_vars
+                ):
+                    env_vars[node.target.id] = loop_vars[node.iter.id][0]
+
+            # Validate every list literal passed to run_cmd(...) or subprocess.run(...)
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call) or not node.args:
+                    continue
+                is_cmd_call = (
+                    isinstance(node.func, ast.Name) and node.func.id == "run_cmd"
+                ) or (
+                    isinstance(node.func, ast.Attribute) and node.func.attr == "run"
+                )
+                if not is_cmd_call:
+                    continue
+                arg0 = node.args[0]
+                if not isinstance(arg0, ast.List) or not arg0.elts:
+                    continue
+                first = arg0.elts[0]
+                if not (isinstance(first, ast.Constant) and first.value == "actuator"):
+                    continue
+                argv: list[str] = []
+                for elt in arg0.elts[1:]:
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                        argv.append(elt.value)
+                    elif isinstance(elt, ast.Name) and elt.id in env_vars:
+                        argv.append(env_vars[elt.id])
+                    else:
+                        argv.append("runs/placeholder")
+                total_cmds += 1
+                ns = parser.parse_args(argv)
+                if argv and argv[0] in ("train", "run"):
+                    resolve_eval_flags(ns)
+
+    assert total_cmds >= 60
+
+
+def test_refuse_unavailable_surfaces_gated_repo_instead_of_padding_free(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When AutoConfig.from_pretrained hits a gated/401 Hub error on a recipe with
+    padding_free or use_liger_kernel, refuse_unavailable re-raises the Hub error cleanly
+    (so plain_error formats it as a gated-repo refusal) instead of blaming padding_free."""
+    import torch
+    from huggingface_hub.errors import GatedRepoError
+    from transformers import AutoConfig
+
+    from actuator.adapters.trl.appliance import refuse_unavailable
+
+    class _FakeResponse:
+        status_code = 401
+        request = None
+
+        def __init__(self) -> None:
+            self.headers: dict[str, str] = {}
+
+    gated = GatedRepoError("401 Client Error: Gated repo", response=_FakeResponse())  # type: ignore[arg-type]
+
+    def _raise_gated(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("You are trying to access a gated repo.") from gated
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(AutoConfig, "from_pretrained", staticmethod(_raise_gated))
+
+    r = parse_recipe(
+        recipe(
+            model="meta-llama/Llama-3.2-3B-Instruct",
+            lora={},
+            training={"engine": "actuator", "padding_free": True, "device": "cuda", "dtype": "bfloat16"},
+        ),
+        source="<gated-padding-free>",
+    )
+    with pytest.raises(OSError) as exc_info:
+        refuse_unavailable(r)
+    assert isinstance(exc_info.value.__cause__, GatedRepoError)

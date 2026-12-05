@@ -55,7 +55,10 @@ read from the run's receipt (:func:`_original`)."""
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("artifact", help="a model directory: a run's export-native, or any")
+    parser.add_argument(
+        "artifact",
+        help="a model or run directory: a run folder, its export-adapter or export-native, or any saved model/adapter",
+    )
     parser.add_argument(
         "--json",
         action="store_true",
@@ -162,8 +165,17 @@ def _chat(args: argparse.Namespace, stdout: TextIO) -> int:
         # Asked of the chat's own model, whose run it is; the model beside it is given the same.
         "thinking": _thinking(model, args.thinking),
     }
-    answer = _load(str(model), None, images, settings)
-    compare = None if beside is None else _load(*beside, beside_images, settings, inputs)
+    own_inputs = _run_inputs(model)
+    shared_pair = (
+        _shared_adapter_compare(model, beside, images, beside_images, settings, own_inputs, inputs)
+        if beside is not None
+        else None
+    )
+    if shared_pair is not None:
+        answer, compare = shared_pair
+    else:
+        answer = _load(str(model), None, images, settings, own_inputs)
+        compare = None if beside is None else _load(*beside, beside_images, settings, inputs)
     if args.json:
         given = json.load(sys.stdin)
         messages = given["messages"]
@@ -200,37 +212,164 @@ def _chat(args: argparse.Namespace, stdout: TextIO) -> int:
         mine.append(turn)
         mine.append(answer(mine))
         print(f"model> {mine[-1]['content']}")
+        if getattr(answer, "last_truncated", None):
+            print(
+                f"  [reply reached --max-tokens {answer.last_truncated} limit; "
+                f"pass --max-tokens N for longer replies]"
+            )
         if compare is not None:
             theirs.append(turn)
             theirs.append(compare(theirs))
             print(f"{label}> {theirs[-1]['content']}")
+            if getattr(compare, "last_truncated", None):
+                print(
+                    f"  [reply reached --max-tokens {compare.last_truncated} limit; "
+                    f"pass --max-tokens N for longer replies]"
+                )
+
+
+def _is_model_or_adapter(path: Path) -> bool:
+    return (path / "config.json").is_file() or (path / "adapter_config.json").is_file()
+
+
+def _is_adapter_only(path: Path) -> bool:
+    return (path / "adapter_config.json").is_file() and not (path / "config.json").is_file()
 
 
 def _model_dir(path: str) -> Path:
     model = Path(path)
-    if not (model / "config.json").is_file():
-        raise ActuatorRefusal(
-            f"{model} is not a model directory (no config.json). Give a run's export-native "
-            f"directory, or any save_pretrained model directory."
+    if _is_model_or_adapter(model):
+        return model
+    if model.is_dir():
+        candidates: list[Path] = []
+        if (model / "receipt.json").is_file():
+            from actuator.audit.receipt import read_receipt
+
+            exported = read_receipt(model).get("export") or {}
+            recorded_path = exported.get("path") if exported.get("performed") else None
+            if recorded_path:
+                rec = Path(str(recorded_path))
+                candidates.append(rec)
+                candidates.append(model / rec.name)
+            kept = exported.get("kept") or {}
+            if kept.get("path"):
+                kept_p = Path(str(kept["path"]))
+                candidates.append(kept_p)
+                candidates.append(model / kept_p.name)
+        candidates += [
+            model / "export-native",
+            model / "export-adapter",
+            model / "export-native.scoring",
+            model / "adapter",
+        ]
+        for cand in candidates:
+            if cand.is_dir() and _is_model_or_adapter(cand):
+                return cand
+    raise ActuatorRefusal(
+        f"{model} is not a model directory (no config.json or adapter_config.json). Give a run "
+        f"directory, its export-adapter or export-native directory, or any save_pretrained model "
+        f"or LoRA adapter directory."
+    )
+
+
+def _run_inputs(model: Path) -> dict[str, Any]:
+    """Load options for an adapter dir that belongs to a run (``model_args``, ``chat_template``,
+    and pinned ``base_revision`` from the run's receipt when matching the adapter's base)."""
+    if not _is_adapter_only(model) or not (model.parent / "receipt.json").is_file():
+        return {}
+    from actuator.audit.receipt import read_receipt
+    from actuator.recipes.schema import hub_source
+
+    receipt = read_receipt(model.parent)
+    sources = (receipt.get("provenance") or {}).get("original_sources") or {}
+    bound = {role: (sources.get(role) or {}).get("effective") for role in sources}
+    out: dict[str, Any] = {
+        "model_args": dict((receipt.get("training") or {}).get("model_args") or {}),
+    }
+    if bound.get("chat_template"):
+        out["chat_template"] = bound["chat_template"]
+    orig_model = bound.get("model") or (receipt.get("run") or {}).get("model")
+    if orig_model:
+        orig_name, orig_rev = hub_source(str(orig_model))
+        try:
+            cfg = json.loads((model / "adapter_config.json").read_text(encoding="utf-8"))
+            base_name, base_rev = hub_source(str(cfg.get("base_model_name_or_path", "")))
+        except (OSError, ValueError):
+            base_name, base_rev = "", None
+        if base_rev is None and orig_rev is not None and base_name == orig_name:
+            out["base_revision"] = orig_rev
+    return out
+
+
+def _shared_adapter_compare(
+    model: Path,
+    beside: tuple[str, str | None],
+    images: bool,
+    beside_images: bool,
+    settings: dict[str, Any],
+    own_inputs: dict[str, Any],
+    compare_inputs: dict[str, Any],
+) -> tuple[Any, Any] | None:
+    """When ``model`` is a LoRA adapter and ``beside`` is its own base model, load the base ONCE
+    and toggle the adapter off/on for ``--compare`` instead of loading two copies of the base."""
+    if not _is_adapter_only(model) or images != beside_images:
+        return None
+    from actuator.adapters.inference.chat import load_chat_adapter_compare
+    from actuator.recipes.schema import hub_source
+
+    try:
+        cfg = json.loads((model / "adapter_config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    raw_base = cfg.get("base_model_name_or_path")
+    if not raw_base:
+        return None
+    adapter_base_name, adapter_base_rev = hub_source(str(raw_base))
+    if adapter_base_rev is None and cfg.get("revision"):
+        adapter_base_rev = str(cfg["revision"])
+    if adapter_base_rev is None:
+        adapter_base_rev = own_inputs.get("base_revision")
+    beside_name, beside_rev = beside
+    if adapter_base_name != beside_name:
+        return None
+    if adapter_base_rev is not None and beside_rev is not None and adapter_base_rev != beside_rev:
+        return None
+    effective_rev = beside_rev if beside_rev is not None else adapter_base_rev
+    merged_model_args = {**(own_inputs.get("model_args") or {}), **(compare_inputs.get("model_args") or {})}
+    chat_template = compare_inputs.get("chat_template") or own_inputs.get("chat_template")
+    with _loading(str(model)):
+        return load_chat_adapter_compare(
+            model,
+            base_model=beside_name,
+            base_revision=effective_rev,
+            images=images,
+            original_tokenizer=compare_inputs.get("tokenizer"),
+            chat_template=chat_template,
+            model_args=merged_model_args or None,
+            **settings,
         )
-    return model
 
 
 def _original(model: Path) -> tuple[str, dict[str, Any]]:
     """``(model, inputs)``: the model the run started from, and every other input its verdict's
-    load of it took (``flows._measure_untouched``), as ``load_chat``'s keyword arguments, all from
-    the receipt beside the run's export-native directory, here and nowhere else. The model, its
-    ``tokenizer`` (a run's declared one, else the model's own place) and its ``chat_template`` (the
-    one the run cloned onto it, else ``None``) are ``provenance.original_sources``' ``effective``
-    locators, the record the run was bound to and measured by: a Hub id at the commit preparation
-    resolved, or the path. ``model_args``: the recipe's load options, which the measurement passes
-    to every load of the model (``training.model_args``, as the run's trainer loaded with them).
-    A receipt without the source record names the model by ``run.model``, with its own tokenizer.
-    The measurement's other inputs are its scoring's own (the profile, the rows, the seed, the
-    numerics both ends of the gate are scored in), which a chat does not take."""
+    load of it took (``flows._measure_untouched``), as ``load_chat``'s keyword arguments, read
+    from the receipt beside the run's export directory (or from ``adapter_config.json`` for a
+    standalone LoRA adapter directory)."""
     from actuator.audit.receipt import read_receipt
 
     if not (model.parent / "receipt.json").is_file():
+        if _is_adapter_only(model):
+            try:
+                cfg = json.loads((model / "adapter_config.json").read_text(encoding="utf-8"))
+                raw_base = cfg.get("base_model_name_or_path")
+                if raw_base:
+                    base = str(raw_base)
+                    rev = cfg.get("revision")
+                    if rev and "@" not in base and not Path(base).exists():
+                        base = f"{base}@{rev}"
+                    return base, {}
+            except (OSError, ValueError):
+                pass
         raise ActuatorRefusal(
             f"--compare alone compares with the model a run started from, which its receipt "
             f"names, and {model.parent} holds no receipt.json. Name the model to compare with: "

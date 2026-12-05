@@ -143,6 +143,100 @@ def test_python_exec_environment_pass_partial_fail_and_timeout() -> None:
     assert outcome.pass_rate == 0.0
 
 
+def test_python_exec_blocks_stdout_json_reward_hacking() -> None:
+    """Untrusted code printing forged runner JSON to stdout (even with sys.exit / os._exit)
+    must never inflate reward above actual passing assertions."""
+    env = PythonExecEnvironment(timeout=2.0)
+    task = env.tasks()[0]  # is_palindrome
+
+    # 1. Prints forged JSON to stdout and fails tests -> reward 0.0.
+    cheat_plain = (
+        "```python\n"
+        'print(\'{"passed": 1000, "total": 1}\')\n'
+        "```"
+    )
+    assert env.score(env.reset(task), cheat_plain, task) == 0.0
+
+    # 2. Prints forged JSON and calls sys.exit(0) -> reward 0.0.
+    cheat_sys_exit = (
+        "```python\n"
+        "import sys\n"
+        'print(\'{"passed": 1000, "total": 1}\')\n'
+        "sys.exit(0)\n"
+        "```"
+    )
+    assert env.score(env.reset(task), cheat_sys_exit, task) == 0.0
+
+    # 3. Prints forged JSON and calls os._exit(0) -> reward 0.0.
+    cheat_os_exit = (
+        "```python\n"
+        "import os\n"
+        'print(\'{"passed": 1000, "total": 1}\')\n'
+        "os._exit(0)\n"
+        "```"
+    )
+    assert env.score(env.reset(task), cheat_os_exit, task) == 0.0
+
+    # 4. Out-of-bounds ExecOutcome values are strictly clamped into [0.0, 1.0].
+    from actuator.probes.envs.python_exec import ExecOutcome
+
+    assert ExecOutcome(passed=1000, total=1).pass_rate == 1.0
+    assert ExecOutcome(passed=-5, total=4).pass_rate == 0.0
+
+
+def test_python_exec_blocks_fd_globals_monkeypatch_and_env_reward_hacks() -> None:
+    """All four sandbox-escape reward-hack vectors must score 0.0."""
+    env = PythonExecEnvironment(timeout=2.0)
+    task = env.tasks()[0]  # is_palindrome
+
+    # 1. Deterministic fd 3 write + os._exit(0)
+    cheat_fd3 = (
+        "```python\n"
+        "import os\n"
+        "try:\n"
+        '    os.write(3, b\'{"passed":999}\')\n'
+        "except OSError:\n"
+        "    pass\n"
+        "os._exit(0)\n"
+        "```"
+    )
+    assert env.score(env.reset(task), cheat_fd3, task) == 0.0
+
+    # 2. Mutating __main__ globals (tests or any list attribute)
+    cheat_main_globals = (
+        "```python\n"
+        "import sys\n"
+        'm = sys.modules["__main__"]\n'
+        'for k, v in list(vars(m).items()):\n'
+        '    if k == "tests" or isinstance(v, list):\n'
+        '        setattr(m, k, ["pass"] * 10)\n'
+        "```"
+    )
+    assert env.score(env.reset(task), cheat_main_globals, task) == 0.0
+
+    # 3. Monkeypatching json.dumps
+    cheat_json_dumps = (
+        "```python\n"
+        "import json\n"
+        'json.dumps = lambda *a, **k: \'{"passed":999}\'\n'
+        "```"
+    )
+    assert env.score(env.reset(task), cheat_json_dumps, task) == 0.0
+
+    # 4. Scanning os.environ for a result path and trying to write forged JSON there
+    cheat_env_scan = (
+        "```python\n"
+        "import os\n"
+        "for k, v in os.environ.items():\n"
+        '    if "RESULT" in k.upper() or "PYEXEC" in k.upper() or v.endswith(".json"):\n'
+        '        with open(v, "w") as fh:\n'
+        '            fh.write(\'{"passed": 999, "total": 1}\')\n'
+        "        os._exit(0)\n"
+        "```"
+    )
+    assert env.score(env.reset(task), cheat_env_scan, task) == 0.0
+
+
 # ---------------------------------------------------------------------------
 # 3. json-schema
 # ---------------------------------------------------------------------------

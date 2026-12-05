@@ -38,9 +38,12 @@ Try Actuator right now on a **free 15 GB Colab GPU** — zero setup, instant Bef
 
 Download the lightweight native **Actuator Desktop** installer (`.exe` for Windows — 1.8 MB, `.dmg` for Apple Silicon macOS — 4.0 MB, `.deb` / `.AppImage` for Linux) from [GitHub Releases](https://github.com/IluvatarLabs/actuator/releases/latest), or read the [Desktop & Web UI Guide](docs/desktop.md). No terminal needed: drop files or PDFs, click **Train**, read the Verdict, compare answers live, and export to Ollama.
 
-### Option B: Python (`pip` or `uv`)
+### Option B: Python (`pip` or `uv`, Python 3.11+)
 
 ```bash
+# Create a virtual environment (Python 3.11 or 3.12 recommended)
+python3 -m venv .venv && source .venv/bin/activate
+
 # NVIDIA GPU (Linux / WSL2)
 pip install "actuator-train[cuda] @ git+https://github.com/IluvatarLabs/actuator.git"
 
@@ -48,7 +51,7 @@ pip install "actuator-train[cuda] @ git+https://github.com/IluvatarLabs/actuator
 pip install "actuator-train[mlx] @ git+https://github.com/IluvatarLabs/actuator.git"
 
 # Or install isolated as a CLI tool with uv
-uv tool install "actuator-train[cuda] @ git+https://github.com/IluvatarLabs/actuator.git"
+uv tool install --python 3.12 "actuator-train[cuda] @ git+https://github.com/IluvatarLabs/actuator.git"
 ```
 
 > **PyPI note (`v0.2.1`+):** Actuator's PyPI distribution name is `actuator-train` (the CLI stays `actuator` and the Python import stays `import actuator`). Once `v0.2.1` is published to PyPI, `pip install "actuator-train[cuda]"` and `pip install "actuator-train[mlx]"` also work directly without the `@ git+...` suffix.
@@ -71,14 +74,18 @@ Opens locally in your browser (or connect to a remote GPU box over SSH/LAN). Dro
 
 ```bash
 # Train any model on your data (auto-detects format, hardware, and method)
-actuator train my-data.jsonl --model Qwen/Qwen3-4B
+actuator train my-data.jsonl --model Qwen/Qwen3-4B --out runs/my-data
 
 # Compare your trained model side-by-side against the original
-actuator chat runs/my-data/export-native --compare
+# (accepts runs/my-data or runs/my-data/export-adapter directly)
+actuator chat runs/my-data/export-adapter --compare
 
-# Export to auto-judged GGUF and register directly in Ollama
-actuator export runs/my-data/export-native --gguf --ollama my-model --out my-model-gguf
-ollama run my-model
+# Export to auto-judged GGUF (auto-merges LoRA adapters and fetches llama.cpp tools on first use)
+actuator export runs/my-data/export-adapter --gguf --out my-model-gguf
+
+# Have Ollama installed? Add --ollama <name> to register it directly:
+# actuator export runs/my-data/export-adapter --gguf --ollama my-model --out my-model-gguf
+# ollama run my-model
 ```
 
 ### 3. Python SDK
@@ -101,12 +108,13 @@ run.export(gguf="q4_k_m", ollama="my-model", out="my-model-gguf")
 
 ## The Verdict: Proof That Your Model Actually Improved
 
-Every training run holds out an unseen slice of your data, scores the base model **before** training (`disable_adapter()`) and your trained model **after** training (`enable_adapter()`) in the exact same loaded process (~5–15 seconds, zero extra VRAM), and prints an honest plain-English Verdict:
+Every training run holds out an unseen slice of your data, scores the base model **before** training (`disable_adapter()`) and your trained model **after** training (`enable_adapter()`) in the exact same loaded process (~30–60 seconds end-to-end with modest peak VRAM overhead), and prints an honest plain-English Verdict:
 
 ```text
-Verdict: IMPROVED (advisory pass)
-  Held-out score: improved on 178 of 200 unseen examples (Wilcoxon p < 0.001, mean delta -0.34 nats, 95% CI [-0.41, -0.27])
-  Generation check: 8/8 greedy samples terminated cleanly with EOS; 0 repetition loops detected.
+Result    On the 200 examples you held back, token-fit (NLL) improved on 178 and worsened on 22 (mean NLL change -0.340); that is a real token-fit improvement, and all 5 checked greedy replies stopped cleanly without repetition loops (NLL measures token fit on reference answers, not open-ended answer quality).
+Saved     runs/my-data/export-adapter (your model)
+Next      actuator chat runs/my-data/export-adapter
+          actuator explain runs/my-data --plain   (how the run went, in plain words)
 ```
 
 - **Fast by default (`--eval fast`):** In-process scoring + greedy EOS/repetition-loop detection so broken looping models are caught immediately.
@@ -129,18 +137,21 @@ Measured on a single **NVIDIA RTX PRO 6000 (96 GB)** against **Unsloth `2026.11.
 
 \* *`Qwen3-4B` LoRA `--no-eval` warm low-load seed finished in 126.9s (-19.7%); two seeds saw cold compile or host CPU contention. `Qwen2.5-7B` DPO steady step and `--eval fast` overhead are open optimization targets.*
 
-### Closed-Loop Catastrophic Forgetting Protection (`Qwen/Qwen2.5-7B-Instruct` LoRA SFT)
+### Catastrophic Forgetting Study (`Qwen/Qwen2.5-7B-Instruct` LoRA SFT, 2 Seeds)
 
-Fine-tuning `Qwen/Qwen2.5-7B-Instruct` on `Alpaca` (64 steps, default LoRA SFT) improves held-out Alpaca NLL (`1.2424 → 0.9690`) but drops full **541-prompt `lm-eval 0.4.13` `ifeval`** accuracy by **-8.13 points** (`0.7172 → 0.6359`, paired `p = 1.55e-5`). Actuator's optional ML-native live-batch **Adaptive KL** runs in the same process with zero calibration runs and zero external replay data:
+Fine-tuning `Qwen/Qwen2.5-7B-Instruct` on `Alpaca` (64 steps, default LoRA SFT at `lr=2e-4`) improves held-out Alpaca-256 NLL (`1.2428 → 0.9690`) but drops full **541-prompt `lm-eval 0.4.13` `ifeval`** accuracy by **-8.96 points** (`0.7338 → 0.6442`, pooled McNemar `p = 1.25e-13`). We compared Actuator's optional live-batch **Adaptive KL** head-to-head against plain hyperparameter baselines across **2 seeds (12 runs on RTX 3090 24 GB)**:
 
-| Configuration | Flags | Held-out Alpaca-256 NLL | 541-Prompt `ifeval` | Change vs. Uncontrolled (Paired `p`) | Peak VRAM |
+| Configuration | Setting | Alpaca-256 NLL (Mean ± SD) | 541-Prompt `ifeval` (Mean ± SD) | Pooled vs. Uncontrolled (`p`) | Peak VRAM |
 | --- | --- | ---: | ---: | --- | ---: |
-| **Untouched Base** | *(none)* | 1.2424 | **0.7172** (388/541) | baseline | — |
-| **Uncontrolled SFT** | *(none)* | **0.9690** | 0.6359 (344/541) | -8.13 pts vs. base (`p = 1.55e-5`) | 16,602 MiB |
-| **Balanced Adaptive KL** | `--preserve-kl 0.1 --adaptive-kl 0.15` | **0.9740** (98.2% gain kept) | **0.6784** (367/541) | **+4.25 pts** (`p = 0.0032`) | 20,982 MiB |
-| **Tight Adaptive KL** | `--preserve-kl 0.2 --adaptive-kl 0.05` | **1.0462** (256/256 rows improved) | **0.7153** (387/541) | **+7.95 pts** (`p = 5.69e-6`; `p = 1.000` vs. base) | 20,982 MiB |
+| **Untouched Base** | *(none)* | 1.2428 | **0.7338** (397/541) | baseline | — |
+| **Uncontrolled SFT** | 64 steps, `lr=2e-4` | **0.9690 ± 0.0001** | 0.6442 ± 0.0144 | -8.96 pts vs. base (`1.25e-13`) | 15.8 GiB |
+| **Lower LR (Plain)** | 64 steps, `lr=5e-5` | **0.9866 ± 0.0010** | **0.7126 ± 0.0039** | **+74 hits (`5.86e-8`) — Pareto best** | **15.8 GiB** |
+| **Fewer Steps (Plain)** | 24 steps, `lr=2e-4` | 0.9817 ± 0.0010 | 0.6941 ± 0.0091 | +54 hits (`1.07e-5`) | 15.8 GiB |
+| **Static KL (Plain)** | `--preserve-kl 2.0` | 1.0519 ± 0.0057 | 0.6987 ± 0.0000 | +59 hits (`8.57e-6`) | 21.1 GiB |
+| **Balanced Adaptive KL** | `--preserve-kl 0.1 --adaptive-kl 0.15` | 0.9734 ± 0.0014 | 0.6553 ± 0.0170 | +12 hits (`0.261`, not sig.) | 21.1 GiB |
+| **Tight Adaptive KL** | `--preserve-kl 0.2 --adaptive-kl 0.05` | 1.0327 ± 0.0124 | **0.7107 ± 0.0013** | **+72 hits (`1.76e-8`)** | 21.1 GiB |
 
-See full tables and caveats in [docs/releases/v0.2.0.md](docs/releases/v0.2.0.md).
+**Honest takeaway:** Tight Adaptive KL reliably prevents forgetting versus default `lr=2e-4` (`p = 1.76e-8`) and outperforms strong static KL (`2.0`) on both axes, **but plain lower LR (`5e-5`) strictly dominates current Adaptive KL on short 64-step SFT** (matching `ifeval` at `p = 0.916` with significantly better Alpaca NLL, `-5.2 GiB` VRAM, and `32%` faster training), and Balanced Adaptive KL was not significant across 2 seeds. Per-step telemetry traced the gap to unsmoothed single-micro-batch KL steering (`ema_alpha=1.0`, `factor=1.5`) causing mid-run KL weight overshoots; fixing step-mean EMA smoothing and chunked KL is a `v0.3` engineering target. See historical `v0.2.0` notes in [docs/releases/v0.2.0.md](docs/releases/v0.2.0.md).
 
 ---
 
@@ -150,7 +161,7 @@ See full tables and caveats in [docs/releases/v0.2.0.md](docs/releases/v0.2.0.md
 - **Every Method:** SFT (LoRA, QLoRA, full weights), Vision-Language SFT, Preference Alignment (DPO, KTO, ORPO), Reinforcement Learning (1-GPU colocated QLoRA GRPO + multi-GPU decoupled Async GRPO), On-Policy & Off-Policy Distillation, Reward Models, Model Merging (`mergekit`), and Refusal Removal (`heretic`).
 - **Agentic RL & Environments:** Six built-in zero-config environments (`env:math-verify`, `env:python-exec`, `env:json-schema`, `env:tool-call`, `env:sql-exec`, `env:format-follow`), native Prime Intellect `verifiers` support (`vf:<env>`), Harbor Docker coding sandboxes (`harbor:<dataset>`), and first-class LLM-as-a-judge rewards (`--reward judge:<model>`).
 - **34 Production YAML Recipes:** Ready-to-run configs from 3B to 70B FSDP2 in [recipes/catalog/](recipes/catalog/README.md), browseable with `actuator recipes list` and `actuator recipes fetch <id>`.
-- **Optional ML-Native Closed-Loop Control:** Strictly optional PyTorch/TRL hooks with zero calibration passes — gradient NaN/ZClip safety guard, live-batch KL preservation anchor (`--preserve-kl`), replay mixing (`--replay-mix`), adaptive KL/entropy steering, online RL zero-variance curriculum, and plateau early-stopping.
+- **Optional ML-Native Closed-Loop Control:** Strictly optional PyTorch/TRL hooks with zero calibration passes — gradient NaN/ZClip safety guard, live-batch KL preservation anchor (`--preserve-kl`), replay mixing (`--replay-mix`), adaptive KL steering (`--adaptive-kl`), and dev-set early stopping (`--early-stop`).
 - **Deploy Anywhere:** Auto-judged GGUF (`q4_k_m`, `q5_k_m`, `q8_0`, `--imatrix`) + Ollama, vLLM (`FP8_DYNAMIC`, `W4A16`), MLX, `torchao`, unmerged LoRA adapters, and Hugging Face Hub push with auto-generated model cards.
 
 ---

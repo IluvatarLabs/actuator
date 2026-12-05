@@ -168,6 +168,12 @@ def attention_model_problem(
     try:
         config = AutoConfig.from_pretrained(source, revision=revision, **shared)
     except (OSError, ValueError) as exc:
+        from actuator.errors import ActuatorRefusal, _diagnosis
+
+        found = _diagnosis(exc, f"the model {model}")
+        if found is not None:
+            code, msg, facts, remedies = found
+            raise ActuatorRefusal(msg, code=code, facts=facts, remedies=remedies) from exc
         return f"the model's config cannot be read here ({' '.join(str(exc).split())})"
     if include_sink and family(config) in attention.SINK_MODEL_TYPES:
         return None

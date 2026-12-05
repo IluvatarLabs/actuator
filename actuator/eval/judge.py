@@ -96,6 +96,13 @@ def _spec(
     }
 
 
+def _resolve_model_dir(model: str | Path) -> str:
+    """Resolve a bare run directory to its exported model/adapter folder if applicable."""
+    from actuator.eval.cli import _resolve_artifact
+
+    return _resolve_artifact(str(model))
+
+
 def measure_model(
     model: str | Path,
     *,
@@ -111,10 +118,11 @@ def measure_model(
     CPU) and ``dtype`` (``None``: the checkpoint's own, float32 on Apple's GPU)."""
     from actuator.recipes.flows import _scored, run_measurement
 
+    resolved_model = _resolve_model_dir(model)
     packs, scorers = _scorers(evals, data)
     measured = run_measurement(
-        _spec(str(model), scorers, device=device, dtype=dtype, batch_size=batch_size),
-        f"the model {model}",
+        _spec(resolved_model, scorers, device=device, dtype=dtype, batch_size=batch_size),
+        f"the model {resolved_model}",
     )
     scores, held = _scored(None, packs, scorers, measured)
     return {
@@ -169,6 +177,7 @@ def judge_model(
             f"{out} already holds files; a judgement is written into a new directory and never "
             f"replaces one. Name a new one with --out. Nothing was judged."
         )
+    model_dir = _resolve_model_dir(model_dir)
     if not Path(model_dir).is_dir():
         raise ActuatorRefusal(f"{model_dir} is not a model directory. Nothing was judged.")
     packs, scorers = _scorers(evals, data)

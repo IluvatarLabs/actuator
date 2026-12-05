@@ -19,7 +19,7 @@ lora:
 
 transform:
   kind: sft
-  dataset: HuggingFaceM4/ChartQA
+  dataset: HuggingFaceH4/llava-instruct-mix-vsft
 
 budget:
   epochs: 1

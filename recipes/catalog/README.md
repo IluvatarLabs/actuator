@@ -61,11 +61,11 @@ Machine-readable metadata for every recipe lives in [index.json](index.json).
 
 | Recipe | Model | Setup | Min VRAM | Highlights |
 | --- | --- | --- | --- | --- |
-| [grpo-qwen3-4b-math-1gpu.yaml](rl/grpo-qwen3-4b-math-1gpu.yaml) | `Qwen/Qwen3-4B` | 1-GPU colocated GRPO | 15 GB | Colocated vLLM + `trl:accuracy_reward` (`math-verify`) |
-| [grpo-qwen3-8b-async-2gpu.yaml](rl/grpo-qwen3-8b-async-2gpu.yaml) | `Qwen/Qwen3-8B` | 2-GPU decoupled Async GRPO | 24 GB × 2 | Dedicated vLLM server + async rollout pool + curriculum |
-| [grpo-verifiers-env.yaml](rl/grpo-verifiers-env.yaml) | `Qwen/Qwen3-8B` | `vf:` environment RL | 24 GB × 2 | Native Prime Intellect `verifiers` adapter + token stitching |
-| [grpo-harbor-coding-agent.yaml](rl/grpo-harbor-coding-agent.yaml) | `Qwen/Qwen3-8B` | `harbor:` Docker coding RL | 24 GB × 2 | Isolated container tests + timeout resilience |
-| [grpo-python-code-exec.yaml](rl/grpo-python-code-exec.yaml) | `Qwen/Qwen3-4B` | Built-in `env:python-exec` | 15 GB | Zero-config sandboxed Python runner + adaptive entropy |
+| [grpo-qwen3-4b-math-1gpu.yaml](rl/grpo-qwen3-4b-math-1gpu.yaml) | `Qwen/Qwen3-4B` | 1-GPU QLoRA GRPO | 15 GB | Zero-advantage drop + `trl:accuracy_reward` (`DeepMath-103K`) |
+| [grpo-qwen3-8b-async-2gpu.yaml](rl/grpo-qwen3-8b-async-2gpu.yaml) | `Qwen/Qwen3-8B` | 2-GPU Async bf16 LoRA *(exp.)* | 24 GB × 2 | Dedicated vLLM server + async rollout pool + adaptive KL |
+| [grpo-verifiers-env.yaml](rl/grpo-verifiers-env.yaml) | `Qwen/Qwen3-8B` | `vf:` bf16 LoRA *(exp.)* | 24 GB × 2 | Prime Intellect `verifiers` adapter + token stitching |
+| [grpo-harbor-coding-agent.yaml](rl/grpo-harbor-coding-agent.yaml) | `Qwen/Qwen3-8B` | `harbor:` Docker RL *(exp.)* | 24 GB × 2 | Isolated container tests + timeout resilience |
+| [grpo-python-code-exec.yaml](rl/grpo-python-code-exec.yaml) | `Qwen/Qwen3-4B` | Built-in `env:python-exec` | 15 GB | Zero-config sandboxed Python runner + safety interlock |
 | [grpo-llm-judge-rubric.yaml](rl/grpo-llm-judge-rubric.yaml) | `Qwen/Qwen3-4B` | `judge:` rubric RL | 16 GB | Async LLM-as-a-judge reward + blind A/B Verdict |
 
 ## Knowledge Distillation (`distill/`)
