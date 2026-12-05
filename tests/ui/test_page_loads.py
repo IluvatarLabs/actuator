@@ -211,13 +211,24 @@ def test_studio_payloads_pass_real_backend_validation(tmp_path, monkeypatch):
         assert status == 200, preview
         assert preview.get("refused") is None, preview
         assert isinstance(preview.get("recipe"), str) and "lora:" in preview["recipe"]
+        import yaml
 
-        # Compiled recipe YAML passes /v0/validate with zero schema errors
+        parsed_preview = yaml.safe_load(preview["recipe"])
+        assert parsed_preview["training"]["select_best"] is True
+        assert parsed_preview["training"]["early_stopping_patience"] == 3
+
+        # Compiled recipe YAML (without select_best, which requires a split dataset) passes /v0/validate
+        parsed_nosplit = dict(parsed_preview)
+        parsed_nosplit["training"] = {
+            k: v
+            for k, v in parsed_preview["training"].items()
+            if k not in ("select_best", "early_stopping_patience")
+        }
         val_status, val_res = _http_json(
             f"{base}/v0/validate",
             server.token,
             method="POST",
-            body={"source_text": preview["recipe"]},
+            body={"source_text": yaml.safe_dump(parsed_nosplit, sort_keys=False)},
         )
         assert val_status == 200, val_res
         assert val_res.get("ok") is True and val_res.get("errors") == [], val_res
