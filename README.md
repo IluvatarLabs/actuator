@@ -157,7 +157,7 @@ See full tables and caveats in [docs/releases/v0.2.0.md](docs/releases/v0.2.0.md
 
 ## Documentation
 
-Browse the live documentation site at **[iluvatarlabs.com/actuator](https://iluvatarlabs.com/actuator/)** or jump directly to any guide:
+Browse the documentation at **[iluvatarlabs.com/actuator/docs/quickstart](https://iluvatarlabs.com/actuator/docs/quickstart/)** or jump directly to any guide:
 
 | Guide | What You'll Learn |
 | --- | --- |
