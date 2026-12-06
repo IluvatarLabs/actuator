@@ -36,7 +36,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
@@ -60,7 +60,16 @@ from actuator.errors import (
 )
 from actuator.eval import heldout as heldout_check
 from actuator.eval.heldout import HeldoutScore
-from actuator.eval.spec import HELDOUT, LM_EVAL, REFUSALS, is_pack, lm_eval_task
+from actuator.eval.spec import (
+    CANARY,
+    HELDOUT,
+    LM_EVAL,
+    REFUSALS,
+    canary_as_check,
+    canary_unscored,
+    is_pack,
+    lm_eval_task,
+)
 from actuator.probes import ProbePack, load_pack
 from actuator.probes.pack import PackScore
 from actuator.recipes.schema import (
@@ -105,16 +114,21 @@ __all__ = [
     "baseline_cache_dir",
     "claim_run_dir",
     "download",
+    "download_phase",
+    "early_stopped",
     "export_stage",
     "local_dataset_path",
     "looks_like_local_dataset_path",
+    "mac_cannot",
     "measure_reference",
     "reference_cache_dir",
     "reference_was_cached",
     "refuse_before_spending",
     "refuse_sampling_request",
     "refuse_unavailable_engine",
+    "unmade_check",
     "refuse_unresumable",
+    "refuse_unscorable_rows",
     "run_measurement",
     "run_pipeline",
     "run_recipe",
@@ -186,6 +200,9 @@ _DISTRIBUTED_PREFIXES = ("TORCHELASTIC_", "ACCELERATE_", "FSDP_")
 
 _CLAIMED: list[Path] = []
 _PREPARED: list[StageRecord] = []
+_ADVISED: list[str | None] = []
+"""Why the run makes no check where nothing asked for one (:func:`write_held_out`), kept for the
+receipt this process writes."""
 
 
 class FlowError(ActuatorRefusal, RuntimeError):
@@ -275,6 +292,18 @@ class PipelineResult:
 # ---------------------------------------------------------------------------
 
 
+def refuse_claimed(run_dir: Path, *, overwrite: bool = False) -> None:
+    """Refuse *run_dir* where it holds a prior run's record and ``overwrite`` is off, as
+    :func:`claim_run_dir` refuses it: asked before a run writes its split there."""
+    existing = [name for name in RUN_ARTIFACTS if (Path(run_dir) / name).exists()]
+    if existing and not overwrite:
+        raise FlowError(
+            f"{run_dir} already holds a prior run's record ({', '.join(existing)}). "
+            f"Use --overwrite to replace it, --new-run-id <name> to branch into a "
+            f"subdirectory, or --out <dir> to write elsewhere. Nothing was run."
+        )
+
+
 def claim_run_dir(
     run_dir: Path, *, new_run_id: str | None = None, overwrite: bool = False
 ) -> Path:
@@ -317,7 +346,7 @@ def _phase(
     row = {
         "phase": phase,
         "state": state,
-        "at": datetime.now(timezone.utc).isoformat(),
+        "at": datetime.now(UTC).isoformat(),
         "bytes_done": done,
         "bytes_total": total,
     }
@@ -338,8 +367,35 @@ def looks_like_local_dataset_path(spec: str) -> bool:
     return spec.endswith((*SUFFIXES, ".json")) or spec.startswith(("/", "./", "../", "~"))
 
 
+EXAMPLE = "example:"
+"""``example:<name>``: a dataset shipped with Actuator (``actuator/examples``), the sample
+``actuator train example:tiny-sft`` and the app's Try the Sample train on."""
+SELECT_BEST_ROWS = 10
+"""The fewest rows a run splits development rows from for ``training.select_best``, as
+``actuator train --early-stop`` requires (``recipes/train``)."""
+
+
 def local_dataset_path(spec: str) -> Path | None:
-    """Resolve *spec* to a local :class:`Path`, or ``None`` if it is a Hub dataset ID."""
+    """Resolve *spec* to a local :class:`Path`, or ``None`` if it is a Hub dataset ID. An
+    ``example:<name>`` (:data:`EXAMPLE`) is the file of that dataset shipped with Actuator, so a
+    recipe that names one trains on the rows ``actuator train`` reads for it."""
+    if spec.startswith(EXAMPLE):
+        from importlib import resources
+
+        shipped = resources.files("actuator.examples")
+        name = spec.removeprefix(EXAMPLE)
+        found = shipped / f"{name}.jsonl"
+        if not found.is_file():
+            names = sorted(
+                part.name.removesuffix(".jsonl")
+                for part in shipped.iterdir()
+                if part.name.endswith(".jsonl")
+            )
+            raise FlowError(
+                f"transform.dataset: {spec!r} names no dataset shipped with Actuator; shipped: "
+                f"{', '.join(EXAMPLE + each for each in names)}. Nothing was run."
+            )
+        return Path(str(found))
     path = Path(spec).expanduser()
     if path.exists():
         return path
@@ -383,11 +439,11 @@ def _engine(recipe: ApplianceRecipe) -> str:
 def refuse_unavailable_engine(recipe: ApplianceRecipe) -> None:
     """Refuse when the requested engine cannot run on this machine or recipe."""
     if _engine(recipe) == "mlx":
-        from actuator.adapters.mlx import mlx_unavailable
+        from actuator.adapters.mlx import mlx_missing, mlx_unavailable
 
         reason = mlx_unavailable(recipe)
         if reason is not None:
-            raise FlowError(f"{reason} Nothing was run.")
+            raise mlx_missing(recipe) or FlowError(f"{reason} Nothing was run.")
 
 
 def refuse_sampling_request(recipe: Any, qualify_every: int | None) -> None:
@@ -408,12 +464,11 @@ def validate_document(
     recipe: ApplianceRecipe,
     *,
     processes: int | None = None,
-    split_pending: bool = False,
 ) -> tuple[ApplianceRecipe, ValidationReport]:
     """Validate *recipe* before spending compute. Returns ``(recipe, ValidationReport)``."""
     if recipe.transform.dataset is not None:
         local_dataset_path(recipe.transform.dataset)
-    refuse_before_spending(recipe, processes=processes, split_pending=split_pending)
+    refuse_before_spending(recipe, processes=processes)
     for name in dict.fromkeys(recipe.probes):
         if is_pack(name):
             load_pack(name)
@@ -429,7 +484,6 @@ def refuse_before_spending(
     recipe: ApplianceRecipe,
     *,
     processes: int | None = None,
-    split_pending: bool = False,
 ) -> None:
     """Check every refusal knowable from *recipe* and local inputs before loading models."""
     # Accept a wrapper with `.recipe` attribute if passed by older callers.
@@ -446,15 +500,16 @@ def refuse_before_spending(
             hub_source(name)
 
     _refuse_unmeasurable_checks(recipe)
-    _refuse_unrunnable_document(recipe, processes, split_pending=split_pending)
+    _refuse_unrunnable_document(recipe, processes)
+    _refuse_unrun_on_mac(recipe)
 
     transform = recipe.transform
+    path = None
     if transform.dataset is not None:
         path = local_dataset_path(transform.dataset)
         if path is not None and path.is_file():
             _refuse_mismatched_rows(path, transform.dataset, transform.kind)
-            if transform.reward is not None:
-                _refuse_ungradable_rows(path, str(transform.reward))
+    refuse_unscorable_rows(recipe, path)
 
     ctrl = recipe.control_config()
     if (
@@ -466,7 +521,118 @@ def refuse_before_spending(
         local_dataset_path(ctrl.preserve.replay_dataset)
 
 
+def mac_cannot(recipe: ApplianceRecipe) -> list[tuple[str, str, str, str]]:
+    """What ``recipe`` asks that the general engine makes and the Mac engine cannot
+    (``adapters.mlx.MLX_CANNOT``), as ``adapters.mlx.mlx_refusal`` takes it, each named by its
+    recipe key: the canary in the one-process check (the only check that reads it, on any
+    engine); a training control; scoring probe packs while it trains; keeping the best checkpoint
+    or stopping early; and, in the one-process check, a probe pack named beside the held-back
+    examples (a run judged on the saved file scores packs on any engine)."""
+    from actuator.adapters.mlx import MLX_CANNOT, mlx_cannot_check
+
+    asked: list[tuple[str, str, str, str]] = []
+    if recipe.canary and recipe.eval_mode == "fast":
+        asked.append((MLX_CANNOT["canary"], "canary: true", "remove", "canary"))
+    control = recipe.control_config()
+    for part in ("safety", "preserve", "adaptive_kl"):
+        if control.enabled and getattr(control, part) is not None:
+            key = f"control.{part}"
+            asked.append((MLX_CANNOT[part], key, "remove", key))
+    if recipe.eval_mode == "fast":
+        asked += [
+            (mlx_cannot_check(probe), probe, "remove", probe)
+            for probe in dict.fromkeys(recipe.probes)
+            if is_pack(probe)
+        ]
+    if recipe.probe_scores is not None:
+        asked.append((MLX_CANNOT["probe_scores"], "probe_scores", "remove", "probe_scores"))
+    settings = recipe.trainer_settings
+    if settings.select_best:
+        key = "training.select_best"
+        asked.append((MLX_CANNOT["select_best"], f"{key}: true", "remove", key))
+    if settings.early_stopping_patience is not None:
+        key = "training.early_stopping_patience"
+        shown = f"{key}: {settings.early_stopping_patience}"
+        asked.append((MLX_CANNOT["early_stopping_patience"], shown, "remove", key))
+    return asked
+
+
+def _refuse_unrun_on_mac(recipe: ApplianceRecipe) -> None:
+    """A requested check or control is made or refused, never dropped: a recipe naming the Mac
+    engine is refused before anything is downloaded where it asks for what the general engine
+    makes and that engine cannot (:func:`mac_cannot`). ``actuator run``'s own flags are refused
+    as typed before this (``cli/_main._refuse_typed_on_mac``); ``actuator train`` chooses the
+    general engine for them where it chooses the engine (``recipes/train._engine``)."""
+    if _engine(recipe) != "mlx":
+        return
+    from actuator.adapters.mlx import mlx_refusal
+
+    asked = mac_cannot(recipe)
+    if asked:
+        raise FlowError(
+            mlx_refusal(asked, engine="Remove training.engine: mlx", ends="Nothing was run.")
+        )
+
+
+def unmade_check(
+    recipe: ApplianceRecipe, *, canary_as: str | None = None, mode_as: str | None = None
+) -> str | None:
+    """What ``recipe`` asks of its check that the check it makes does not do, as the sentence
+    that refuses it, else ``None``: a requested check is made or refused, never dropped. The
+    general-skills canary named as a check, which no check scores (it is asked for by itself,
+    ``canary: true``); the canary beside a check that does not score it
+    (:func:`actuator.eval.spec.canary_unscored`); and an lm-eval task beside the default check,
+    which scores held-back examples and probe packs (:func:`_run_fast_pipeline`), where the check
+    on the saved model alone makes it (``adapters/trl/measure._lm_eval``). Each is named as the
+    recipe writes it, or as typed on ``actuator run`` (``canary_as``: ``--canary``; ``mode_as``:
+    ``--eval strict``, ``--no-eval``, ...: ``cli/_main._refuse_typed``), with how to leave it
+    out there."""
+    probes = list(dict.fromkeys(recipe.probes))
+    checks = recipe.eval.checks if recipe.eval is not None else ()
+    if CANARY in probes:
+        where = "eval.checks" if CANARY in checks else "preserve"
+        return canary_as_check(
+            where, "remove it, and set canary: true to have the default check make it"
+        )
+    mode = recipe.eval_mode
+    if recipe.canary:
+        refusal = canary_unscored(
+            canary_as or "canary: true",
+            mode,
+            mode_as or f"eval_mode: {mode}",
+            leave_mode=(
+                f"Pass --eval fast in place of {mode_as}"
+                if mode_as
+                else "Pass --eval fast"
+                if canary_as
+                else "Set eval_mode: fast"
+            ),
+            leave_canary="leave out --canary" if canary_as else "remove canary: true",
+        )
+        if refusal is not None:
+            return refusal
+    tasks = [probe for probe in probes if lm_eval_task(probe) is not None]
+    if tasks and mode == "fast":
+        from actuator.adapters.mlx import joined
+
+        where = "eval.checks" if set(tasks) <= set(checks) else "preserve"
+        one = len(tasks) == 1
+        them = "it" if one else "them"
+        return (
+            f"The check on the saved model (eval_mode: strict) alone makes "
+            f"{'an lm-eval task' if one else 'lm-eval tasks'} ({joined(tasks, 'and')}, in "
+            f"{where}), and {f'{mode_as} asks for' if mode_as else 'this recipe makes'} the "
+            f"default check (eval_mode: fast), which scores held-back examples and probe packs. "
+            f"{f'Pass --eval strict in place of {mode_as}' if mode_as else 'Set eval_mode: strict'}"
+            f" to have {them} made, or remove {them} from {where}."
+        )
+    return None
+
+
 def _refuse_unmeasurable_checks(recipe: ApplianceRecipe) -> None:
+    unmade = unmade_check(recipe)
+    if unmade is not None:
+        raise FlowError(f"{unmade} Nothing was run.")
     probes = set(recipe.probes)
     if recipe.transform.kind == "reward":
         others = sorted(probe for probe in probes if probe != HELDOUT)
@@ -495,20 +661,18 @@ def _refuse_unmeasurable_checks(recipe: ApplianceRecipe) -> None:
             "preserve has none. Add a pack to preserve or drop probe_scores. Nothing was run."
         )
 
-    # In eval_mode="strict", an explicit heldout check requires an existing unseen split.
-    # In eval_mode="fast", local unsplit datasets can be auto-split (or skipped with advisory
-    # below 30 rows) and managed RL environments (env:/vf:/harbor:) with dataset=None run
-    # cleanly without a dataset split; Hub datasets without a split still require one if
-    # heldout is explicitly declared in preserve.
-    is_managed_env = bool(recipe.transform.environment) and str(
-        recipe.transform.environment
-    ).startswith(MANAGED_ENV_PREFIXES)
-    if recipe.eval_mode != "none" and HELDOUT in probes:
-        dataset = recipe.transform.dataset
-        if heldout_check.unseen(dataset) is None:
-            is_local_file = dataset is not None and (local_dataset_path(dataset) is not None)
-            if recipe.eval_mode == "strict" or (not is_local_file and not is_managed_env):
-                raise FlowError(heldout_check.no_split(dataset))
+    # A check on held-back examples is made wherever the run has examples to hold back: the
+    # process that launches the run writes the split before anything is spent
+    # (plan_held_out, write_held_out), whatever kind of run it launches. A run that trains in
+    # an environment alone has none.
+    asked = asked_check(recipe)
+    if asked is not None and recipe.transform.dataset is None:
+        raise FlowError(
+            f"{asked} judges the trained model on examples held back from its data, and this "
+            f"run trains in {recipe.transform.environment} with no examples of its own to hold "
+            f"back. Name a dataset of prompts beside it (transform.dataset), or remove that "
+            f"check. Nothing was run."
+        )
 
     tasks = sorted(task for task in map(lm_eval_task, probes) if task is not None)
     if tasks and recipe.eval_mode != "none":
@@ -520,12 +684,7 @@ def _refuse_unmeasurable_checks(recipe: ApplianceRecipe) -> None:
                 raise FlowError(f"{problem} Nothing was run.")
 
 
-def _refuse_unrunnable_document(
-    recipe: ApplianceRecipe,
-    processes: int | None,
-    *,
-    split_pending: bool = False,
-) -> None:
+def _refuse_unrunnable_document(recipe: ApplianceRecipe, processes: int | None) -> None:
     import importlib.util
 
     if (
@@ -540,34 +699,32 @@ def _refuse_unrunnable_document(
         if problem is not None:
             raise FlowError(problem)
 
+    if recipe.transform.kind == "abliterate":
+        raise FlowError(
+            f"transform.kind: abliterate removes a model's refusals with heretic, which "
+            f"`actuator abliterate {recipe.model} --out DIR` runs and judges; a recipe run trains, "
+            f"and has no step that removes refusals. Run that command instead. Nothing was run."
+        )
     if recipe.trainer_settings.resume_from_checkpoint is not None:
         refuse_unresumable(recipe.trainer_settings.resume_from_checkpoint)
 
+    # Development rows for training.select_best, and the split the Mac engine trains from, are
+    # written by the run itself when its dataset is not a split (plan_held_out); a split the
+    # recipe names already must hold them.
     dataset = recipe.transform.dataset
     parts = split_parts(dataset) if dataset is not None else None
-    if not split_pending:
-        if recipe.trainer_settings.select_best and (parts is None or "dev" not in parts):
-            raise FlowError(
-                f"training.select_best keeps the checkpoint scoring best on development rows, "
-                f"and transform.dataset ({dataset}) has no dev split beside it. Split the data "
-                f"first (actuator data split or actuator train), or switch select_best off. "
-                f"Nothing was run."
-            )
-        if _engine(recipe) == "mlx" and parts is None and recipe.eval_mode == "strict":
-            raise FlowError(
-                f"The MLX engine in strict mode expects a split dataset, and transform.dataset "
-                f"({dataset}) is not one. Split it with `actuator data split` or train with "
-                f"`actuator train`. Nothing was run."
-            )
+    if recipe.trainer_settings.select_best and parts is not None and "dev" not in parts:
+        raise FlowError(
+            f"training.select_best keeps the checkpoint scoring best on development rows, "
+            f"and transform.dataset ({dataset}) is a split with no development part. Split the "
+            f"data again with development rows (actuator data split, or actuator train), name "
+            f"the unsplit data, or switch select_best off. Nothing was run."
+        )
 
 
 def _refuse_mismatched_rows(path: Path, spec: str, kind: str) -> None:
-    try:
-        with path.open(encoding="utf-8") as stream:
-            row = json.loads(next((line for line in stream if line.strip()), "null"))
-    except (OSError, ValueError):
-        return
-    if not isinstance(row, dict):
+    row = _first_row(path, kind)
+    if row is None:
         return
     pair = "chosen" in row and "rejected" in row
     if (kind in _SFT_ROW_KINDS and pair) or (kind in _PAIR_KINDS and not pair):
@@ -581,77 +738,622 @@ def _refuse_mismatched_rows(path: Path, spec: str, kind: str) -> None:
         )
 
 
-def _refuse_ungradable_rows(path: Path, reward: str) -> None:
+def refuse_unscorable_rows(recipe: ApplianceRecipe, path: Path | None) -> None:
+    """Refuse rows the recipe's reward or built-in environment cannot score, before anything is
+    spent; ``path`` is :func:`local_dataset_path` of its dataset. Asked by
+    :func:`refuse_before_spending` and by ``actuator run --dry-run``."""
+    transform = recipe.transform
+    environment = str(transform.environment or "")
+    builtin_env = environment if environment.startswith("env:") else None
+    if transform.dataset is None:
+        if builtin_env is not None:
+            _refuse_unscorable_tasks(builtin_env)
+        return
+    if path is not None and path.is_file():
+        for spec in (transform.reward, builtin_env):
+            if spec is not None:
+                _refuse_ungradable_rows(path, str(spec), transform.kind)
+    _refuse_unscorable_rows(transform.dataset, path, (transform.reward, builtin_env))
+
+
+def _refuse_unscorable_tasks(environment: str) -> None:
+    """A built-in environment's own tasks, checked as its rows are (``env:python-exec`` also
+    proves here that this computer lets it limit the model's code)."""
+    from actuator.probes.envs import load_environment
     from actuator.probes.reward import reward_problem
 
-    try:
-        lines = path.read_text(encoding="utf-8").split("\n")
-        rows = [json.loads(line) for line in lines if line.strip()]
-    except (OSError, ValueError):
+    problem = reward_problem(environment, load_environment(environment).dataset_rows())
+    if problem is not None:
+        raise FlowError(f"{problem}. Nothing was run.")
+
+
+def _refuse_unscorable_rows(
+    dataset: str, path: Path | None, specs: tuple[str | None, ...]
+) -> None:
+    """The rows a built-in environment that checks every row (``env:python-exec``) scores and
+    the check of the training file above does not read, checked before any model loads: a
+    split's development and held-out files, and a Hub dataset's rows, which the trainer first
+    reads after it has loaded the model (``build_trainer``)."""
+    import importlib.util
+
+    from actuator.probes.reward import reward_problem, row_checking_environments
+
+    entries = list(
+        dict.fromkeys(e for spec in specs if spec for e in row_checking_environments(str(spec)))
+    )
+    if not entries:
+        return
+    named: dict[str, Any] = {}
+    if path is None:
+        if dataset.startswith("harbor:") or importlib.util.find_spec("datasets") is None:
+            return  # a task set's tests are its own; without datasets nothing here can train
+        from actuator.data.rows import load_hub
+
+        named[dataset] = load_hub(dataset)
+    else:
+        for name, file in (split_parts(dataset) or {}).items():
+            if name != "train":
+                lines = file.read_text(encoding="utf-8").split("\n")
+                named[str(file)] = [json.loads(line) for line in lines if line.strip()]
+    for entry in entries:
+        for where, rows in named.items():
+            problem = reward_problem(entry, [row for row in rows if isinstance(row, dict)])
+            if problem is not None:
+                raise FlowError(f"In {where}: {problem}. Nothing was run.")
+
+
+def _refuse_ungradable_rows(path: Path, reward: str, kind: str) -> None:
+    from actuator.probes.reward import reward_problem
+
+    rows = _file_rows(path, kind)
+    if rows is None:
         return
     problem = reward_problem(reward, [row for row in rows if isinstance(row, dict)])
     if problem is not None:
         raise FlowError(f"{problem}. Nothing was run.")
 
 
-# ---------------------------------------------------------------------------
-# Auto-splitting for eval_mode="fast"
-# ---------------------------------------------------------------------------
-
-
-def _prepare_fast_split(
-    recipe: ApplianceRecipe, run_dir: Path
-) -> tuple[ApplianceRecipe, str | None]:
-    """Auto-split a local unsplit dataset when ``eval_mode == 'fast'``.
-
-    Uses :func:`actuator.eval.heldout.recommend_split`: below 30 rows, skips
-    splitting and returns ``(recipe, advisory)`` so 100% of rows train without
-    producing a guaranteed-indeterminate 2-row held-out set.
-    """
-    dataset = recipe.transform.dataset
-    if dataset is None:
-        return recipe, None
-    if split_parts(dataset) is not None:
-        return recipe, None
-    local = local_dataset_path(dataset)
-    if local is None or not local.is_file():
-        return recipe, None
-
-    from actuator.data.rows import split as split_rows
-    from actuator.data.rows import validate as validate_rows
-    from actuator.data.rows import write_split
+def _file_rows(path: Path, kind: str) -> list[Any] | None:
+    """The rows of ``transform.dataset``'s local file as the trainer is given them, read by the
+    data step's reader for the file's format (``actuator.data.rows.rows_as_trained``, as the
+    training engine reads them); ``None`` where it refuses the file, which the training engine
+    does in its words before anything is spent."""
+    from actuator.data.rows import DataRefusal, rows_as_trained
 
     try:
-        validated = validate_rows(local)
-    except ActuatorRefusal:
+        return rows_as_trained(path, kind)[0]
+    except DataRefusal:
+        return None
+
+
+def _first_row(path: Path, kind: str) -> dict[str, Any] | None:
+    rows = _file_rows(path, kind)
+    return rows[0] if rows else None
+
+
+# ---------------------------------------------------------------------------
+# The examples a run holds back, and the split it trains from
+# ---------------------------------------------------------------------------
+
+
+UNPLANNED = object()
+"""``run_pipeline``'s ``held`` when its caller made no plan: it makes its own."""
+
+SPLIT_ENV = "ACTUATOR_SPLIT"
+"""The training split (its ``train.jsonl``) the launching process wrote for this run
+(:func:`write_held_out`), handed to the training it launches, which reads the recipe from its
+file again (:func:`run_recipe`)."""
+
+_LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
+
+
+def asked_check(recipe: ApplianceRecipe) -> str | None:
+    """What in ``recipe`` asks for a check on examples held back from its own data, as the
+    subject of a sentence, or ``None`` when nothing does: ``preserve`` naming ``heldout``, the
+    ``eval`` block's ``heldout_fraction``, or a judge (it compares the two models' answers to
+    held-back examples). ``eval_mode: none`` asks for none. Where nothing asks, a run still holds
+    examples back and judges on them when its data allows (the default verdict), and says why
+    where it does not; where something asks and the data cannot give the check, the run is
+    refused before anything is spent (:func:`plan_held_out`)."""
+    if recipe.eval_mode == "none":
+        return None
+    if HELDOUT in recipe.probes:
+        return "The held-out check the recipe declares (preserve: heldout)"
+    if recipe.eval is not None and recipe.eval.heldout_fraction is not None:
+        return (
+            f"The recipe's check on held-back examples "
+            f"(eval.heldout_fraction: {recipe.eval.heldout_fraction:g})"
+        )
+    if recipe.judge:
+        return f"The judge the recipe names ({recipe.judge})"
+    return None
+
+
+@dataclass(frozen=True)
+class HeldOut:
+    """What a run holds back from its own examples, decided before anything is spent
+    (:func:`plan_held_out`) and written into its folder as it starts (:func:`write_held_out`).
+
+    ``rows`` are the examples as the split writes them (the recipe's system prompt in each,
+    on-policy distillation's prompts), ``parts`` their indices (``unseen`` empty where nothing is
+    held back but the rows still need writing: the Mac engine trains from a split, and a system
+    prompt is written into the rows), ``fractions`` the shares asked of :func:`rows.split`;
+    ``advisory`` says why nothing is held back where nothing asked for a check. ``rows`` is
+    ``None`` where the run trains on its data as given (``advisory`` then says why it makes no
+    check). ``deferred``: a Hub dataset a dry run did not read; the run reads it as it starts."""
+
+    source: str
+    rows: Any = None
+    parts: Mapping[str, list[int]] | None = None
+    fractions: Mapping[str, float] | None = None
+    advisory: str | None = None
+    deferred: bool = False
+
+    def counts(self) -> dict[str, int] | None:
+        """Examples in each part, and ``copies_set_aside`` (copies of a held-back example,
+        neither trained on nor judged); ``None`` where nothing is written."""
+        if self.rows is None or self.parts is None:
+            return None
+        counts = {name: len(indices) for name, indices in self.parts.items()}
+        kept = len({i for indices in self.parts.values() for i in indices})
+        return {**counts, "rows": len(self.rows.rows), "copies_set_aside": len(self.rows.rows) - kept}
+
+
+def plan_held_out(recipe: ApplianceRecipe, *, read_hub: bool = True) -> HeldOut | None:
+    """What this run holds back from its data, read and cut, with nothing written (``None``:
+    the run trains on its dataset as it is named: a split already, no dataset, or a run that
+    makes no check and needs no rows written). Every kind of run gets the same split, made by
+    the process that launches it: one process or several, any engine, with or without vLLM's
+    server, ``eval_mode`` fast or strict.
+
+    Where something asks for a check (:func:`asked_check`) or ``training.select_best`` asks for
+    development rows, and the data cannot give them (too few examples, or distinct examples;
+    rows the data step cannot read; prompts without answers and no reward to score answers
+    with), the run is refused here, before anything is spent, saying why and what to do. Where
+    nothing asks, the default check is made when the data allows it and is otherwise skipped,
+    the reason kept as ``advisory`` for the plan and the receipt. A check scored by a judge
+    outside this computer (a ``judge:`` reward) is made only where something asks for one.
+
+    The rows are read as the method trains them (``validate``'s ``prefer``: the recipe's kind);
+    on-policy distillation reads each example's prompt (``rows.prompted``), and its check scores
+    the example's own answer where it has one, as ``actuator train`` judges it.
+    ``read_hub=False`` (a dry run) leaves a Hub dataset unread (``deferred``)."""
+    from actuator.data.rows import DataRefusal, distinct_examples, prompted, with_system_prompt
+    from actuator.data.rows import split as split_rows
+
+    dataset = recipe.transform.dataset
+    if dataset is None:
+        return None
+    asked = asked_check(recipe)
+    settings = recipe.trainer_settings
+    select_best = bool(settings.select_best)
+    parts = split_parts(dataset)
+    if parts is not None:
+        _refuse_unframed_split(recipe, Path(parts["train"]))
+        if asked is not None and not parts["unseen"].read_text(encoding="utf-8").strip():
+            raise FlowError(
+                f"{asked} judges the trained model on examples held back from its data, and "
+                f"the split it names ({dataset}) holds none back. Split the data again with a "
+                f"share held back, name the unsplit data, or remove that check. Nothing was run."
+            )
+        return None
+    if select_best and recipe.eval_mode == "none":
+        raise FlowError(
+            "training.select_best keeps the checkpoint scoring best on development rows held "
+            "back from the examples, and a run that makes no check (eval_mode: none) holds none "
+            "back. Switch one of them off. Nothing was run."
+        )
+    checks = recipe.eval_mode != "none"
+    writes = _engine(recipe) == "mlx" or bool(recipe.transform.system_prompt)
+    if not checks and not writes:
+        return None
+    local = local_dataset_path(dataset)
+    if local is not None and not local.is_file():
+        raise FlowError(
+            f"transform.dataset: {local} is a folder, not a file of examples. Name the file. "
+            f"Nothing was run."
+        )
+    source = str(local.resolve()) if local is not None else str(dataset)
+    if local is None and not read_hub:
+        return HeldOut(source=source, deferred=True)
+    from actuator.data.rows import hub_validated
+    from actuator.data.rows import validate as validate_rows
+
+    kind = recipe.transform.kind
+    on_policy = kind == "distill" and bool(settings.distill_on_policy)
+    try:
+        read = (
+            validate_rows(local, prefer=kind)
+            if local is not None
+            else hub_validated(dataset, prefer=kind)
+        )
+        if on_policy:
+            read = prompted(read)
+        if recipe.transform.system_prompt:
+            read = with_system_prompt(read, recipe.transform.system_prompt)
+    except DataRefusal as exc:
+        reason = str(exc).rstrip(".")
+        if asked is not None:
+            raise FlowError(
+                f"{asked} judges the trained model on examples held back from its data, and the "
+                f"examples in {dataset} could not be read to hold some back: {reason}. Fix the "
+                f"data, or remove that check. Nothing was run."
+            ) from None
+        if writes or select_best:
+            raise FlowError(f"transform.dataset: {reason}. Nothing was run.") from None
+        return HeldOut(
+            source=source,
+            advisory=(
+                f"The examples could not be read to hold some back ({reason}), so this run "
+                f"trains on them as they are and makes no check."
+            ),
+        )
+
+    total = len(read.rows)
+    why = _unjudged(recipe, read.shape, asked) if checks else None
+    fractions = {"dev": 0.0, "unseen": 0.0}
+    cut: dict[str, list[int]] | None = None
+    if checks and why is None:
+        from actuator.data.cli import SPLIT_DEFAULTS
+
+        declared = recipe.eval.heldout_fraction if recipe.eval is not None else None
+        # The split cuts distinct examples (copies of one land on one side), so they are what
+        # is counted: heldout.held_back, the rule every route sizes its split by.
+        distinct = distinct_examples(read.rows, read.shape)
+        held = heldout_check.held_back(distinct, declared)
+        if select_best:
+            if distinct < SELECT_BEST_ROWS:
+                raise FlowError(
+                    f"training.select_best keeps the checkpoint scoring best on development rows "
+                    f"held back from the examples, and transform.dataset ({dataset}) has "
+                    f"{distinct} distinct, too few to hold any back: give at least "
+                    f"{SELECT_BEST_ROWS}, or switch select_best off. Nothing was run."
+                )
+            dev = SPLIT_DEFAULTS["dev"]
+            # Below MIN_SPLIT_ROWS distinct the rule holds none back for the check; development
+            # rows still need a split, which holds back a tenth beside them (judged indeterminate).
+            unseen = held / distinct if held else (declared or SPLIT_DEFAULTS["unseen"])
+            n_dev = round(distinct * dev)
+            most = (distinct - n_dev - 1) / distinct
+            if dev + unseen >= 1.0 or unseen > most:
+                unseen = most if most > 0 else SPLIT_DEFAULTS["unseen"]
+            if round(distinct * unseen) < 1:
+                unseen = max(unseen, 1.0 / distinct)
+            fractions = {"dev": dev, "unseen": unseen}
+        elif held:
+            fractions = {"dev": 0.0, "unseen": held / distinct}
+        elif declared is not None:  # too few to hold the share back: the split says why
+            fractions = {"dev": 0.0, "unseen": declared}
+        else:
+            copies = f" ({distinct} distinct)" if distinct < total else ""
+            why = (
+                f"{dataset} has {total} examples{copies}, and holding some back for a verdict "
+                f"takes at least {heldout_check.MIN_SPLIT_ROWS} distinct ones"
+            )
+        if why is None:
+            try:
+                cut = split_rows(
+                    read.rows,
+                    shape=read.shape,
+                    seed=recipe.run.seed,
+                    dev=fractions["dev"],
+                    unseen=fractions["unseen"],
+                )
+            except DataRefusal:
+                distinct = distinct_examples(read.rows, read.shape)
+                why = (
+                    f"its {total} examples hold {distinct} distinct ones, too few to hold "
+                    f"some back and train on the rest"
+                    if distinct < total
+                    else f"its {total} examples are too few to hold some back and train on the rest"
+                )
+    if why is not None:
+        if asked is not None or select_best:
+            what = asked or "training.select_best (development rows to choose the best checkpoint)"
+            remedy = (
+                "Name a reward (transform.reward), give examples with answers, or remove that "
+                "check."
+                if why == _NO_REWARD
+                else "Add examples, or remove that check to train on all of them without one."
+            )
+            raise FlowError(
+                f"{what} needs examples held back from the data, and {why}. {remedy} "
+                f"Nothing was run."
+            )
+        advisory = (
+            f"No check: {why}, so this run trains on all of its examples and cannot say whether "
+            f"the model improved."
+        )
+        if not writes:
+            return HeldOut(source=source, advisory=advisory)
+        return HeldOut(
+            source=source,
+            rows=read,
+            parts={"train": list(range(total)), "unseen": []},
+            fractions={"dev": 0.0, "unseen": 0.0},
+            advisory=advisory,
+        )
+    if cut is None:  # no check (eval_mode none), the rows written for the engine or the prompt
+        cut = {"train": list(range(total)), "unseen": []}
+    return HeldOut(source=source, rows=read, parts=cut, fractions=fractions)
+
+
+_NO_REWARD = (
+    "the check scores the model's answers to its prompts with the recipe's reward, and the "
+    "examples are prompts without answers and the recipe names no reward"
+)
+
+
+def _unjudged(recipe: ApplianceRecipe, shape: str, asked: str | None) -> str | None:
+    """Why the held-out check has nothing it may score on rows of ``shape``, or ``None``: prompts
+    without answers judged by a reward the recipe does not name, and a reward that calls a judge
+    outside this computer where nothing asked for a judged check (it is paid for by the call)."""
+    metric = heldout_check.PAIRWISE if recipe.transform.kind == "reward" else heldout_check.METRICS[shape]
+    if metric != "reward" or recipe.transform.environment:
+        return None
+    if recipe.transform.reward is None:
+        return _NO_REWARD
+    outside = _outside_judges(recipe.transform.reward)
+    if outside and asked is None:
+        return (
+            f"the check would score the model's answers with {', '.join(outside)}, a service "
+            f"outside this computer that is paid by the call, and nothing in the recipe asks for "
+            f"a judged check"
+        )
+    return None
+
+
+def _outside_judges(spec: str | None, *, pairwise: bool = False) -> list[str]:
+    """The judges ``spec`` calls outside this computer, each as ``model at host``: a ``judge:``
+    reward's entries (``probes.judge``), or with ``pairwise`` the pairwise judge
+    (``eval.judge_llm``), whose endpoint is not this computer's own."""
+    import urllib.parse
+
+    if not spec:
+        return []
+    found: list[tuple[str, str]] = []
+    if pairwise:
+        from actuator.eval.judge_llm import parse_judge_spec as pairwise_spec
+
+        config = pairwise_spec(spec)
+        found.append((config.model or spec, config.base_url))
+    else:
+        from actuator.probes.judge import parse_judge_spec
+
+        for entry in spec.split(","):
+            entry = entry.strip()
+            if entry.startswith("judge:"):
+                config = parse_judge_spec(entry)
+                found.append((config.model, config.base_url))
+    out = []
+    for model, url in found:
+        host = urllib.parse.urlparse(url).hostname or url
+        if host not in _LOOPBACK:
+            out.append(f"{model} at {host}")
+    return out
+
+
+def check_summary(recipe: ApplianceRecipe, held: HeldOut | None) -> list[str]:
+    """What the run will judge, in plain sentences, for a dry run: on how many held-back
+    examples (``held``, :func:`plan_held_out`; else the split the recipe names), or why it makes
+    no check."""
+    dataset = recipe.transform.dataset
+    if recipe.eval_mode == "none":
+        return ["No check: the recipe turns checks off (eval_mode: none)."]
+    if dataset is None:
+        return [
+            (
+                f"No check: this run trains in {recipe.transform.environment}, which holds no "
+                f"examples of its own to hold back."
+            )
+        ]
+    if held is not None and held.deferred:
+        declared = recipe.eval.heldout_fraction if recipe.eval is not None else None
+        share = (
+            f"{declared:.0%} of its distinct examples (at least {heldout_check.MIN_HELDOUT_ROWS})"
+            if declared is not None
+            else f"a tenth of its distinct examples (from {heldout_check.MIN_HELDOUT_ROWS} to "
+            f"{heldout_check.MAX_ROWS})"
+        )
+        return [
+            (
+                f"Judged: as it starts, the run reads {dataset} and holds back {share}, then "
+                f"judges the trained model against the original on up to "
+                f"{heldout_check.MAX_ROWS} of them; data that cannot give that check is refused "
+                f"then, before training."
+            )
+        ]
+    counts = held.counts() if held is not None else None
+    if counts is None:
+        parts = split_parts(dataset)
+        if parts is None:
+            return [held.advisory] if held is not None and held.advisory else []
+        unseen = sum(
+            1 for line in parts["unseen"].read_text(encoding="utf-8").splitlines() if line.strip()
+        )
+        total = None
+    else:
+        unseen, total = counts.get("unseen", 0), counts["rows"]
+    if not unseen:
+        return [held.advisory] if held is not None and held.advisory else ["No check."]
+    judged = min(unseen, heldout_check.MAX_ROWS)
+    of = f" of its {total:,} examples" if total is not None else ""
+    copies = counts.get("copies_set_aside") if counts is not None else 0
+    aside = (
+        f" ({copies:,} repeated example{'s' if copies != 1 else ''} set aside, so each is judged "
+        f"once)"
+        if copies
+        else ""
+    )
+    on = "all of them" if judged == unseen else f"{judged} of them"
+    return [
+        (
+            f"Judged: the run holds back {unseen:,}{of}{aside} and judges the trained model "
+            f"against the original on {on}."
+        )
+    ]
+
+
+def outside_calls(
+    recipe: ApplianceRecipe, held: HeldOut | None, *, judged: int | None = None
+) -> list[str]:
+    """One plain sentence for each service outside this computer the run calls (a judge, paid
+    by the call): what is called and about how many times, training and judging apart. The plan
+    says them before the run (``cli._main._plan``, the dry run, the app's preview). ``judged``:
+    the held-back examples judged, where the caller knows them (the preview's split counts)."""
+    said: list[str] = []
+    settings = recipe.trainer_settings
+    rewards = _outside_judges(recipe.transform.reward)
+    if rewards and recipe.transform.kind == "grpo":
+        per_step = int(settings.per_device_train_batch_size or 1) * int(
+            settings.gradient_accumulation_steps or 1
+        )
+        steps = recipe.budget.steps if recipe.budget is not None else None
+        if steps is None and held is not None and held.parts is not None and recipe.budget:
+            from actuator.recipes.schema import steps_for_epochs
+
+            steps, _ = steps_for_epochs(
+                len(held.parts["train"]),
+                int(recipe.budget.epochs or 1),
+                kind="grpo",
+                batch=int(settings.per_device_train_batch_size or 1),
+                accumulation=int(settings.gradient_accumulation_steps or 1),
+                trainer_args=recipe.trainer_args,
+            )
+        how_many = (
+            f"about {steps * per_step:,} times (one call for each answer the model writes, "
+            f"{per_step} a step for {steps:,} steps)"
+            if steps
+            else "once for each answer the model writes"
+        )
+        said.append(f"Training calls {', '.join(rewards)} to score answers, {how_many}.")
+    counts = held.counts() if held is not None else None
+    up_to = held is not None and held.deferred  # a Hub dataset not read yet: at most MAX_ROWS
+    if counts is not None:
+        unseen = counts.get("unseen", 0)
+    elif up_to:
+        unseen = heldout_check.MAX_ROWS
+    else:  # the split the recipe names, or none
+        parts = split_parts(recipe.transform.dataset) if recipe.transform.dataset else None
+        unseen = (
+            0
+            if parts is None
+            else sum(1 for line in parts["unseen"].read_text(encoding="utf-8").splitlines() if line.strip())
+        )
+    judged = min(unseen, heldout_check.MAX_ROWS) if judged is None else judged
+    if rewards and judged and recipe.eval_mode != "none":
+        samples = recipe.evaluation.samples if recipe.evaluation is not None else 1
+        about = "up to" if up_to else "about"
+        said.append(
+            f"Judging the result calls {', '.join(rewards)} {about} {2 * judged * samples:,} "
+            f"times (each of {about} {judged} held-back prompts, {samples} answer(s) each, for "
+            f"the original model and for yours)."
+        )
+    pairwise = _outside_judges(recipe.judge, pairwise=True) if recipe.judge else []
+    if pairwise and recipe.eval_mode != "none":
+        shown = (
+            recipe.eval.generation_samples
+            if recipe.eval is not None and recipe.eval.generation_samples is not None
+            else heldout_check.EXAMPLES
+        )
+        said.append(
+            f"The judge calls {', '.join(pairwise)} about {2 * shown} times (each of {shown} "
+            f"held-back examples, both answers shown in both orders)."
+        )
+    return said
+
+
+def _refuse_unframed_split(recipe: ApplianceRecipe, train: Path) -> None:
+    """Refuse a recipe's ``transform.system_prompt`` that the split it names does not carry: the
+    rows are trained and judged as the split wrote them, and the data step writes the system
+    prompt into them (``rows.with_system_prompt``), recording it in ``split.json``."""
+    wanted = recipe.transform.system_prompt
+    if not wanted:
+        return
+    try:
+        record = json.loads((train.parent / "split.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        record = {}
+    written = record.get("system_prompt") if isinstance(record, dict) else None
+    if written != wanted:
+        how = "with another system prompt" if written else "without a system prompt"
+        raise FlowError(
+            f"transform.system_prompt is set, and the split this recipe names ({train}) was "
+            f"written {how}, so its examples do not carry it. Name the unsplit data (the run "
+            f"writes the system prompt into each example), or remove transform.system_prompt. "
+            f"Nothing was run."
+        )
+
+
+def write_held_out(
+    recipe: ApplianceRecipe,
+    held: HeldOut | None,
+    run_dir: Path,
+    *,
+    processes: int | None = None,
+) -> tuple[ApplianceRecipe, str | None]:
+    """Write ``held`` (:func:`plan_held_out`) as the data step's split in ``run_dir/data`` and
+    return the recipe that trains on its training part, with the advisory; the recipe as it is
+    where nothing is written. A deferred plan is read and cut first."""
+    if held is not None and held.deferred:
+        held = plan_held_out(recipe)
+    if held is None:
         return recipe, None
+    if held.rows is None:
+        return recipe, held.advisory
+    from actuator.data.rows import write_split
 
-    total = len(validated.rows)
-    rec = heldout_check.recommend_split(total)
-    if not rec.should_split:
-        return recipe, rec.advisory
-
-    unseen_frac = rec.heldout_rows / total
-    split_dir = run_dir / "data"
-    parts = split_rows(
-        validated.rows,
-        shape=validated.shape,
-        seed=recipe.run.seed,
-        dev=0.0,
-        unseen=unseen_frac,
-    )
+    folder = Path(run_dir) / "data"
     write_split(
-        validated,
-        parts,
-        split_dir,
-        source=str(local.resolve()),
+        held.rows,
+        held.parts,
+        folder,
+        source=held.source,
         seed=recipe.run.seed,
-        fractions={"dev": 0.0, "unseen": unseen_frac},
+        fractions=dict(held.fractions or {}),
+        system_prompt=recipe.transform.system_prompt,
     )
-    train_path = str(split_dir / "train.jsonl")
-    updated_transform = recipe.transform.model_copy(update={"dataset": train_path})
-    updated = recipe.model_copy(update={"transform": updated_transform})
-    return updated, None
+    return with_split(recipe, folder / "train.jsonl", processes=processes), held.advisory
+
+
+def with_split(
+    recipe: ApplianceRecipe, train: Path, *, processes: int | None = None
+) -> ApplianceRecipe:
+    """``recipe`` training on ``train``, a split's training part, its ``budget.epochs``, where it
+    declares them, counted again over that part's rows (on ``processes``, else ``WORLD_SIZE``):
+    what the run trains on is the training part, not the whole dataset."""
+    updates: dict[str, Any] = {
+        "transform": recipe.transform.model_copy(update={"dataset": str(train)})
+    }
+    budget = recipe.budget
+    if budget is not None and budget.epochs is not None:
+        from actuator.recipes.schema import steps_for_epochs
+
+        settings = recipe.trainer_settings
+        lines = train.read_text(encoding="utf-8").splitlines()
+        try:
+            shape = json.loads((train.parent / "split.json").read_text(encoding="utf-8"))["shape"]
+        except (OSError, ValueError, KeyError, TypeError):
+            shape = None
+        steps, _ = steps_for_epochs(
+            sum(1 for line in lines if line.strip()),
+            int(budget.epochs),
+            kind=recipe.transform.kind,
+            batch=int(settings.per_device_train_batch_size or 1),
+            accumulation=int(settings.gradient_accumulation_steps or 1),
+            processes=processes or int(os.environ.get("WORLD_SIZE", "1")),
+            shape=shape,
+            trainer_args=recipe.trainer_args,
+        )
+        updates["budget"] = budget.model_copy(update={"steps": steps})
+    return recipe.model_copy(update=updates)
+
+
+def _with_handed_split(recipe: ApplianceRecipe) -> ApplianceRecipe:
+    """Inside a launched training stage: the split the launching process wrote
+    (:data:`SPLIT_ENV`), which the recipe's file does not name."""
+    train = os.environ.get(SPLIT_ENV)
+    return recipe if not train else with_split(recipe, Path(train))
 
 
 # ---------------------------------------------------------------------------
@@ -660,17 +1362,20 @@ def _prepare_fast_split(
 
 
 def _scorers(recipe: ApplianceRecipe, packs: Mapping[str, ProbePack]) -> dict[str, Any]:
+    """What the measurement process scores on the original and the trained model: the packs,
+    the held-back examples wherever the run's split holds some (declared in preserve or not, as
+    the one-process path judges them), and the lm-eval tasks."""
     probes = dict.fromkeys(recipe.probes)
-    planned = heldout_check.plan(recipe) if HELDOUT in probes else None
-    is_managed_env = bool(recipe.transform.environment) and str(
-        recipe.transform.environment
-    ).startswith(MANAGED_ENV_PREFIXES)
-    if HELDOUT in probes and planned is None:
-        if not (is_managed_env and recipe.transform.dataset is None and recipe.eval_mode != "strict"):
-            raise FlowError(
-                f"{recipe.transform.dataset}: the split this run started with is no longer intact, "
-                f"so there are no held-out rows to judge on. Re-run `actuator data split` and try again."
-            )
+    planned = (
+        heldout_check.plan(recipe)
+        if recipe.transform.dataset is not None and recipe.eval_mode != "none"
+        else None
+    )
+    if planned is None and recipe.transform.dataset is not None and asked_check(recipe):
+        raise FlowError(
+            f"{recipe.transform.dataset}: the split this run started with is no longer intact, "
+            f"so there are no held-out rows to judge on. Re-run `actuator data split` and try again."
+        )
     return {
         "packs": list(packs),
         "heldout": planned,
@@ -873,25 +1578,28 @@ def baseline(
 
 
 def _byte_rows(
-    run_dir: Path | None, fetched: dict[str, tuple[int, int]]
+    run_dir: Path | None, fetched: dict[str, tuple[int, int]], total: int | None
 ) -> Callable[[str, int, int], None] | None:
     if run_dir is None:
         return None
     lock = threading.Lock()
     last = [time.monotonic()]
 
-    def on_bytes(role: str, done: int, total: int) -> None:
+    def on_bytes(role: str, done: int, bars_total: int) -> None:
         with lock:
-            fetched[role] = (done, total)
+            fetched[role] = (done, bars_total)
             if time.monotonic() - last[0] >= 1:
                 last[0] = time.monotonic()
-                _phase(run_dir, "download", "started", _summed(fetched))
+                _phase(run_dir, "download", "started", _summed(fetched, total))
 
     return on_bytes
 
 
-def _summed(fetched: Mapping[str, tuple[int, int]]) -> tuple[int, int]:
-    return sum(done for done, _ in fetched.values()), sum(total for _, total in fetched.values())
+def _summed(fetched: Mapping[str, tuple[int, int]], total: int | None) -> tuple[int, int]:
+    done = sum(done for done, _ in fetched.values())
+    if total is None:  # not told up front: the bars' own, which grow as each file starts
+        return done, sum(bars_total for _, bars_total in fetched.values())
+    return min(done, total), total
 
 
 def _models(recipe: ApplianceRecipe) -> list[tuple[str, str]]:
@@ -908,20 +1616,34 @@ def _download_detail(recipe: ApplianceRecipe) -> str:
     )
 
 
+def _weights(recipe: ApplianceRecipe) -> tuple[str, ...]:
+    from actuator.adapters.trl.methods import HF_WEIGHTS
+
+    if _engine(recipe) == "mlx":
+        from actuator.adapters.mlx import MLX_WEIGHTS
+
+        return MLX_WEIGHTS
+    return HF_WEIGHTS
+
+
+def _download_total(recipe: ApplianceRecipe) -> int | None:
+    from actuator.adapters.trl.methods import snapshot_bytes
+
+    models = dict.fromkeys(model for _role, model in _models(recipe))  # a teacher fetched once
+    sizes = [snapshot_bytes(model, _weights(recipe)) for model in models]
+    return None if None in sizes else sum(size or 0 for size in sizes)
+
+
 def download(
     recipe: ApplianceRecipe, *, on_bytes: Callable[[str, int, int], None] | None = None
 ) -> None:
     """Fetch pinned model (and optional teacher) files into the local Hub cache."""
-    from actuator.adapters.trl.methods import HF_WEIGHTS, pinned_snapshot
+    from actuator.adapters.trl.methods import pinned_snapshot
 
-    if _engine(recipe) == "mlx":
-        from actuator.adapters.mlx import MLX_WEIGHTS as weights
-    else:
-        weights = HF_WEIGHTS
     for role, model in _models(recipe):
         try:
             report = None if on_bytes is None else functools.partial(on_bytes, role)
-            pinned_snapshot(model, weights, on_bytes=report)
+            pinned_snapshot(model, _weights(recipe), on_bytes=report)
         except ActuatorRefusal:
             raise
         except Exception as exc:
@@ -939,6 +1661,35 @@ def download(
                 facts={**record["facts"], role: model},
                 remedies=record["remedies"],
             ) from exc
+
+
+def download_phase(recipe: ApplianceRecipe, run_dir: Path | None) -> None:
+    """The run's ``download`` phase in ``phases.jsonl``: a ``started`` row, at most one more a
+    second while bytes arrive (:func:`_byte_rows`), then ``done``, each with ``bytes_done`` and
+    ``bytes_total`` (both 0 where everything was on disk already) around :func:`download`, which
+    fetches the model and teacher (offline, reads the cache alone) and says a failure plainly.
+    ``bytes_total`` is told before the first row (:func:`_download_total`) and kept, and
+    ``bytes_done`` never falls nor passes it; where the total cannot be told it is the
+    library's own, which grows as each file starts.
+    Every run that trains has it once, before ``train``, in the one process that downloads:
+    :func:`measure_reference` (strict, and a launch that measures the original first), the fast
+    and no-evaluation paths of :func:`run_pipeline`, and a launch with no evaluation
+    (``cli/launch``), whose training processes then read the cache.
+    A stop while it fetches, where the stop is a SIGTERM raised by ``cli/launch.stops_on_sigterm``
+    (the command line and the Job API's cancel on Linux and macOS), ends the transfers under way
+    first (``cli/launch.first_on_sigterm`` with ``methods.abort_fetch``, which says what it cannot
+    end): the run then ends in seconds and the library removes its part-written files, where the
+    run used to go on downloading until the files it had started were whole or it was killed. On
+    Windows the Job API ends a job's processes at once, which leaves those files."""
+    from actuator.adapters.trl.methods import abort_fetch
+    from actuator.cli.launch import first_on_sigterm
+
+    fetched: dict[str, tuple[int, int]] = {}
+    total = None if run_dir is None else _download_total(recipe)
+    _phase(run_dir, "download", "started", (0, total or 0))
+    with first_on_sigterm(abort_fetch):
+        download(recipe, on_bytes=_byte_rows(run_dir, fetched, total))
+    _phase(run_dir, "download", "done", _summed(fetched, None) if total is None else (total, total))
 
 
 def _bind_original_sources(recipe: ApplianceRecipe) -> ApplianceRecipe:
@@ -1034,10 +1785,7 @@ def measure_reference(
         (run_dir / PHASES_FILE).write_text("", encoding="utf-8")
 
     started = time.perf_counter()
-    fetched: dict[str, tuple[int, int]] = {}
-    _phase(run_dir, "download", "started", (0, 0))
-    download(recipe, on_bytes=_byte_rows(run_dir, fetched))
-    _phase(run_dir, "download", "done", _summed(fetched))
+    download_phase(recipe, run_dir)
     recipe = _bind_original_sources(recipe)
     stages = [
         StageRecord("download", "completed", time.perf_counter() - started, _download_detail(recipe))
@@ -1423,6 +2171,28 @@ def _apply_overrides(
     return updated
 
 
+def early_stopped(recipe: ApplianceRecipe) -> ApplianceRecipe:
+    """``recipe`` as ``--early-stop`` asks: TRL's EarlyStoppingCallback on the dev split, which
+    keeps the best checkpoint (``training.select_best``), with a patience of 3 evaluations where
+    the recipe sets none. Read by the process that launches the run (``cli/_main._cmd_run``) and
+    by a training it launches, which reads the recipe file again (:func:`run_recipe`)."""
+    from actuator.recipes.schema import TrainingSettings
+
+    training = recipe.training
+    if training is None:
+        return recipe.model_copy(
+            update={"training": TrainingSettings(select_best=True, early_stopping_patience=3)}
+        )
+    update: dict[str, Any] = {}
+    if not training.select_best:
+        update["select_best"] = True
+    if training.early_stopping_patience is None:
+        update["early_stopping_patience"] = 3
+    if not update:
+        return recipe
+    return recipe.model_copy(update={"training": training.model_copy(update=update)})
+
+
 def run_pipeline(
     recipe: ApplianceRecipe | str | Path,
     *,
@@ -1437,6 +2207,7 @@ def run_pipeline(
     verbose: bool = False,
     use_cache: bool = True,
     new_run_id: str | None = None,
+    held: HeldOut | None | object = UNPLANNED,
 ) -> PipelineResult:
     """Execute a complete Actuator training + Verdict + export run.
 
@@ -1445,6 +2216,10 @@ def run_pipeline(
     closed-loop control, and fast adapter export. ``eval_mode="strict"`` runs opt-in
     fresh-process exact-artifact certification. ``eval_mode="none"`` trains on 100% of
     rows without evaluation overhead. ``dry_run=True`` validates without writing files.
+
+    The examples the run holds back are ``held``, the plan its caller made
+    (:func:`plan_held_out`, ``None`` where it writes nothing; made here when not given), written
+    into the run's folder before anything else is (:func:`write_held_out`).
     """
     loaded = load_recipe(recipe) if isinstance(recipe, (str, Path)) else recipe
     active = _apply_overrides(
@@ -1460,6 +2235,9 @@ def run_pipeline(
 
     validate_document(active)
     refuse_unavailable_engine(active)
+    if held is UNPLANNED:
+        held = plan_held_out(active, read_hub=not dry_run)
+    assert held is None or isinstance(held, HeldOut)
 
     if dry_run:
         return PipelineResult(
@@ -1475,6 +2253,11 @@ def run_pipeline(
         from actuator.adapters.trl.appliance import refuse_unavailable
 
         refuse_unavailable(active)
+
+    if held is not None and (held.rows is not None or held.deferred):
+        refuse_claimed(planned_dir, overwrite=overwrite)  # before its folder is written to
+    active, advisory = write_held_out(active, held, planned_dir)
+    _ADVISED[:] = [advisory]
 
     if active.eval_mode == "strict":
         return _run_strict_pipeline(
@@ -1500,6 +2283,7 @@ def _run_no_eval_pipeline(
 ) -> PipelineResult:
     """``eval_mode == 'none'``: 100% of user data trains, no split/eval overhead."""
     stages: list[StageRecord] = []
+    download_phase(recipe, run_dir)
     started = time.perf_counter()
     _phase(run_dir, "train", "started")
 
@@ -1625,7 +2409,15 @@ def _run_fast_mlx(
     stages.append(
         StageRecord("train (mlx)", "completed", time.perf_counter() - started, str(staged.path))
     )
-    training = {**training, "mlx_notes": mlx_key_notes(recipe)}
+    # The thinking setting it is judged and chats with (appliance.thinking_setting), recorded as
+    # the TRL engines' read-back records it, where actuator chat reads it.
+    from actuator.adapters.trl.appliance import thinking_setting
+
+    training = {
+        **training,
+        "mlx_notes": mlx_key_notes(recipe),
+        "enable_thinking": thinking_setting(recipe),
+    }
 
     baseline_heldout: HeldoutScore | None = None
     trained_heldout: HeldoutScore | None = None
@@ -1669,9 +2461,22 @@ def _run_fast_mlx(
             trained_heldout,
             verdict=checks[HELDOUT].verdict,
             shown=heldout_check.examples(heldout_plan["rows"], baseline_heldout, trained_heldout),
+            rows=heldout_plan["rows"],
             alpha=gate.alpha,
         )
     )
+    if heldout_block is not None:
+        # Which two models were scored (the estimate counts them: memory.Estimate.after).
+        stored = (base_raw.get("numerics") or {}).get("dtype")
+        fused = (trained_raw.get("numerics") or {}).get("dtype")
+        heldout_block["scored"] = {
+            "original": f"{recipe.model}, as stored ({stored})",
+            "trained": (
+                f"{Path(staged.path).name}, the adapter fused into the model as stored ({fused})"
+                if recipe.lora is not None
+                else f"{Path(staged.path).name}, the trained model ({fused})"
+            ),
+        }
 
     if recipe.judge and heldout_block and heldout_block.get("examples"):
         from actuator.eval.judge_llm import evaluate_pairwise
@@ -1732,8 +2537,9 @@ def _run_fast_mlx(
 def _run_fast_pipeline(
     recipe: ApplianceRecipe, *, run_dir: Path, verbose: bool
 ) -> PipelineResult:
-    """``eval_mode == 'fast'``: unified 1-process train + in-process Verdict."""
-    recipe, split_advisory = _prepare_fast_split(recipe, run_dir)
+    """``eval_mode == 'fast'``: unified 1-process train + in-process Verdict, on the split
+    :func:`run_pipeline` wrote."""
+    split_advisory = _ADVISED.pop() if _ADVISED else None
     heldout_plan = heldout_check.plan(recipe) if recipe.transform.dataset is not None else None
     is_managed_env = bool(recipe.transform.environment) and str(
         recipe.transform.environment
@@ -1744,6 +2550,7 @@ def _run_fast_pipeline(
             f"dataset split; pass a prompt dataset or probe pack to score held-out metrics."
         )
     packs = {name: load_pack(name) for name in dict.fromkeys(recipe.probes) if is_pack(name)}
+    download_phase(recipe, run_dir)
 
     if _engine(recipe) == "mlx":
         return _run_fast_mlx(
@@ -1825,9 +2632,24 @@ def _run_fast_pipeline(
             trained_heldout,
             verdict=checks[HELDOUT].verdict,
             shown=heldout_check.examples(heldout_plan["rows"], baseline_heldout, trained_heldout),
+            rows=heldout_plan["rows"],
             alpha=gate.alpha,
         )
     )
+    if heldout_block is not None:
+        # Which two models were scored: the model as it trains, before and after.
+        held = "4-bit nf4" if recipe.quantization else numerics.get("dtype")
+        heldout_block["scored"] = (
+            {
+                "original": f"{recipe.model} as it trains ({held}), with the adapter off",
+                "trained": f"the same model with the trained adapter on ({held})",
+            }
+            if recipe.lora is not None
+            else {
+                "original": f"{recipe.model} as loaded for training ({held}), before training",
+                "trained": f"the trained model ({held})",
+            }
+        )
 
     outcomes = []
     if HELDOUT in checks:
@@ -2009,7 +2831,7 @@ def run_recipe(args: Any) -> int:
             )
         recipe = load_recipe(args.recipe)
         if stage:
-            recipe = _bind_handed_off_sources(recipe)
+            recipe = _with_handed_split(_bind_handed_off_sources(recipe))
         eval_override = getattr(args, "eval_mode", None)
         strict_override = getattr(args, "strict_gate", None)
         export_override = getattr(args, "export_mode", None)
@@ -2029,6 +2851,8 @@ def run_recipe(args: Any) -> int:
             judge=judge_override,
             control=getattr(args, "control", None),
         )
+        if getattr(args, "early_stop", False):
+            recipe = early_stopped(recipe)
 
         # Inside a launched training stage (multi-GPU or strict launcher): run training stage only.
         if stage:
@@ -2311,6 +3135,7 @@ def _after_training(
     staged_record = trained["staged"]
     stages = [*_PREPARED, *(StageRecord(**stage) for stage in trained["stages"])]
     _PREPARED.clear()
+    advisory = _ADVISED.pop() if _ADVISED else None
     verbose = bool(getattr(args, "verbose", False))
 
     effective_eval_mode = (
@@ -2409,7 +3234,7 @@ def _after_training(
             evidence=(),
             export=export,
             training=training,
-            data=_data_block(recipe),
+            data=_data_block(recipe, advisory=advisory),
             control_summary=control_summary,
         )
         document["eval_mode"] = "none"
@@ -2519,12 +3344,14 @@ def _after_training(
     _phase(run_dir, "export", "started")
     strict_flag = bool(getattr(args, "strict_gate", recipe.strict_gate))
     gate_pairs: dict[str, tuple[Any, Any]] = {}
+    # The held-back examples are judged wherever the run held some back, declared in preserve
+    # or not, as the one-process path judges them (_run_fast_pipeline).
+    if reference.heldout is not None and final_heldout is not None:
+        gate_pairs[HELDOUT] = (reference.heldout, final_heldout)
     for entry in recipe.preserve:
-        if entry.probe == REFUSALS:
+        if entry.probe in (REFUSALS, HELDOUT):
             continue
-        if entry.probe == HELDOUT and reference.heldout is not None and final_heldout is not None:
-            gate_pairs[HELDOUT] = (reference.heldout, final_heldout)
-        elif entry.probe in reference.scores and entry.probe in final_scores:
+        if entry.probe in reference.scores and entry.probe in final_scores:
             gate_pairs[entry.probe] = (reference.scores[entry.probe], final_scores[entry.probe])
 
     gate = ship_gate(gate_pairs, strict_gate=strict_flag)
@@ -2536,16 +3363,15 @@ def _after_training(
 
     checks = {check.probe: check for check in gate.checks}
     outcomes = []
+    if HELDOUT in checks:
+        declared = next(
+            (e.setpoint.text for e in recipe.preserve if e.probe == HELDOUT), "no-regression"
+        )
+        outcomes.append(heldout_outcome(declared=declared, kind="no_regression", check=checks[HELDOUT]))
     for entry in recipe.preserve:
-        if entry.probe == REFUSALS:
+        if entry.probe in (REFUSALS, HELDOUT):
             continue
-        if entry.probe == HELDOUT and HELDOUT in checks:
-            outcomes.append(
-                heldout_outcome(
-                    declared=entry.setpoint.text, kind=entry.setpoint.kind, check=checks[HELDOUT]
-                )
-            )
-        elif entry.probe in reference.scores and entry.probe in final_scores:
+        if entry.probe in reference.scores and entry.probe in final_scores:
             outcomes.append(
                 outcome_for(
                     probe=entry.probe,
@@ -2569,9 +3395,22 @@ def _after_training(
             shown=heldout_check.examples(
                 scorers["heldout"]["rows"], reference.heldout, final_heldout
             ),
+            rows=scorers["heldout"]["rows"],
             alpha=gate.alpha,
         )
     )
+
+    if heldout is not None:
+        # Which two models were scored, each loaded on its own in a fresh process.
+        dtype = _scoring_numerics(recipe, reference)[1]
+        heldout = {
+            **heldout,
+            "scored": {
+                "original": f"{recipe.model}, loaded on its own ({dtype})",
+                "trained": f"{Path(staged.path).name}, the exported weights, loaded on its own "
+                f"({dtype})",
+            },
+        }
 
     judge_block = None
     judge_model = getattr(args, "judge", None) or recipe.judge
@@ -2607,7 +3446,7 @@ def _after_training(
         export=export,
         training=training,
         heldout=heldout,
-        data=_data_block(recipe),
+        data=_data_block(recipe, advisory=advisory),
         kl=(None if not kl else {**kl, "against": _declared_source(recipe, "model")}),
         refusals=_refusals_block(reference.scores, final_scores),
         control_summary=control_summary,
@@ -2660,12 +3499,20 @@ def _data_block(
         except (OSError, ValueError):
             record = None
         if isinstance(record, dict):
+            # what the rows were written with, and the copies of held-back examples set aside
+            # (judged once, never trained on)
+            if record.get("system_prompt"):
+                block["system_prompt"] = str(record["system_prompt"])
+            if record.get("copies_set_aside"):
+                block["copies_set_aside"] = int(record["copies_set_aside"])
             if record.get("unused_columns") is not None:
                 block["unused_columns"] = [str(name) for name in record["unused_columns"]]
             if "revision_verified" in record:
                 block["revision_verified"] = bool(record["revision_verified"])
             if record.get("mix") is not None:
                 block["mix"] = record["mix"]
+            if isinstance(record.get("unseen"), list):  # the result names it beside those judged
+                block["held_back"] = len(record["unseen"])
     return block or None
 
 

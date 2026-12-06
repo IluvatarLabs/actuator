@@ -11,7 +11,7 @@ For full end-to-end guides, see the [Quickstart](../docs/quickstart.md), [Recipe
 | Script | What it shows | Quick run |
 | --- | --- | --- |
 | [`quickstart_sdk.py`](quickstart_sdk.py) | `actuator.train()`, catalog browsing via `list_catalog()`, reading `run.verdict`, programmatic `run.chat()`, and `run.export()`. Defaults to a read-only `--dry-run`; pass `--run` to train. | `python examples/quickstart_sdk.py` |
-| [`attach_control_trl.py`](attach_control_trl.py) | Attaching `ControlConfig` (`SafetyGuard`, `PreservationAnchor`, `AdaptiveKLController`, `PlateauEarlyStop`) to any Hugging Face / TRL trainer with `attach_control()`. Runs a zero-GPU local walkthrough when invoked directly. | `python examples/attach_control_trl.py` |
+| [`attach_control_trl.py`](attach_control_trl.py) | Attaching `ControlConfig` (`SafetyGuard`, `PreservationAnchor`, `AdaptiveKLController`) to any Hugging Face / TRL trainer with `attach_control()`. Runs a zero-GPU local walkthrough when invoked directly. (Early stopping is the trainer's own callback: `actuator train --early-stop`.) | `python examples/attach_control_trl.py` |
 | [`custom_rl_env.py`](custom_rl_env.py) | Subclassing `RolloutEnvironment`, registering a custom `env:` environment, and exporting a standalone GRPO reward callable (`examples/custom_rl_env.py:json_answer_reward`). | `python examples/custom_rl_env.py` |
 
 ---
@@ -31,5 +31,5 @@ Small local JSONL fixtures used by quickstarts, dry-runs, and tests:
 
 ## Production Recipes & Notebooks
 
-- **34 ready-to-run YAML recipes** (SFT, Vision, DPO/KTO/ORPO, GRPO/Agentic RL, Distillation, Merge, Abliterate, Export): run `actuator recipes list` or browse [recipes/catalog/](../recipes/catalog/README.md).
+- **31 ready-to-run YAML files** (training recipes for SFT, Vision, DPO/KTO/ORPO, GRPO/Agentic RL and Distillation, and two merge configurations; removing refusals and exporting are commands that take no file): run `actuator recipes list` or browse [recipes/catalog/](../recipes/catalog/README.md).
 - **12 free 1-click Colab notebooks**: browse [notebooks/](../notebooks/README.md).

@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import signal
+import time
+from pathlib import Path
 
 import pytest
 
@@ -118,123 +122,258 @@ def test_math_verify_environment_boxed_nested_and_starter_tasks() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_python_exec_environment_pass_partial_fail_and_timeout() -> None:
+def test_python_exec_scores_honest_code_by_the_values_its_calls_return() -> None:
     env = PythonExecEnvironment(timeout=2.0)
-    task = env.tasks()[0]  # is_palindrome
+    palindrome, two_sum = env.tasks()[0], env.tasks()[1]
     good = (
         "```python\n"
+        "print('output does not matter')\n"
         "def is_palindrome(text: str) -> bool:\n"
         "    cleaned = [c.lower() for c in text if c.isalnum()]\n"
         "    return cleaned == cleaned[::-1]\n"
         "```"
     )
-    assert env.score(env.reset(task), good, task) == 1.0
+    assert env.score(env.reset(palindrome), good, palindrome) == 1.0
 
-    # Partial pass: always returns True passes 3 of 4 tests (0.75).
+    # Always True passes the three tests that expect True.
     partial = "```python\ndef is_palindrome(text: str) -> bool:\n    return True\n```"
-    assert env.score(env.reset(task), partial, task) == pytest.approx(0.75)
+    assert env.score(env.reset(palindrome), partial, palindrome) == pytest.approx(0.75)
 
-    # Syntax error -> 0.0.
-    assert env.score(env.reset(task), "```python\ndef broken(:\n```", task) == 0.0
+    # Python's own comparison of the returned value: a list is not the expected tuple.
+    as_list = (
+        "```python\n"
+        "def two_sum(nums, target):\n"
+        "    seen = {}\n"
+        "    for j, x in enumerate(nums):\n"
+        "        if target - x in seen:\n"
+        "            return [seen[target - x], j]\n"
+        "        seen[x] = j\n"
+        "```"
+    )
+    as_tuple = as_list.replace("return [seen[target - x], j]", "return (seen[target - x], j)")
+    assert env.score(env.reset(two_sum), as_list, two_sum) == 0.0
+    assert env.score(env.reset(two_sum), as_tuple, two_sum) == 1.0
 
-    # Infinite loop hits subprocess timeout cleanly -> 0.0.
-    outcome = run_python_tests("while True:\n    pass\n", ["assert True"], timeout=0.5)
+    assert env.score(env.reset(palindrome), "```python\ndef broken(:\n```", palindrome) == 0.0
+    outcome = run_python_tests("while True:\n    pass\n", ["assert f() == 1"], timeout=0.5)
     assert outcome.timed_out is True
     assert outcome.pass_rate == 0.0
 
-
-def test_python_exec_blocks_stdout_json_reward_hacking() -> None:
-    """Untrusted code printing forged runner JSON to stdout (even with sys.exit / os._exit)
-    must never inflate reward above actual passing assertions."""
-    env = PythonExecEnvironment(timeout=2.0)
-    task = env.tasks()[0]  # is_palindrome
-
-    # 1. Prints forged JSON to stdout and fails tests -> reward 0.0.
-    cheat_plain = (
-        "```python\n"
-        'print(\'{"passed": 1000, "total": 1}\')\n'
-        "```"
+    # The other forms, judged here by Python's own rules on values that keep their type.
+    honest = (
+        "def f(xs):\n    return sorted(xs, reverse=True)\n"
+        "def g(x):\n    return x / 3\n"
+        "def h():\n    return (1, 2)\n"
+        "def k():\n    return True\n"
+        "def m():\n    return float('inf')\n"
     )
-    assert env.score(env.reset(task), cheat_plain, task) == 0.0
+    every = [*_FORM_TESTS, "assert f([1, 2])", "assert not f([])", "assert k() is True",
+             "assert k() == 1", "assert m() == float('inf')", "assert 0 < g(1) < 1"]
+    assert run_python_tests(honest, every).passed == len(every)
+    for code, tests, passed in (
+        ("def h():\n    return [1, 2]\n", ["assert h() == (1, 2)", "assert h() != (1, 2)"], 1),
+        ("def k():\n    return 1\n", ["assert k() is True", "assert k() == True"], 1),
+        ("def n():\n    return float('nan')\n", ["assert n() == float('nan')", "assert n() != 0"], 1),
+        ("class C:\n    pass\ndef o():\n    return C()\n", ["assert o()", "assert o() != 1"], 0),
+    ):
+        assert run_python_tests(code, tests).passed == passed, code
 
-    # 2. Prints forged JSON and calls sys.exit(0) -> reward 0.0.
-    cheat_sys_exit = (
-        "```python\n"
-        "import sys\n"
-        'print(\'{"passed": 1000, "total": 1}\')\n'
-        "sys.exit(0)\n"
-        "```"
-    )
-    assert env.score(env.reset(task), cheat_sys_exit, task) == 0.0
 
-    # 3. Prints forged JSON and calls os._exit(0) -> reward 0.0.
-    cheat_os_exit = (
-        "```python\n"
-        "import os\n"
-        'print(\'{"passed": 1000, "total": 1}\')\n'
+# Tests in the other accepted forms whose values no constant and no wrong function meets.
+_FORM_TESTS = [
+    "assert sorted(f([3, 1, 2])) == [1, 2, 3]",
+    "assert set(f([5, 5, 6])) == {5, 6}",
+    "assert len(f([1, 2, 3, 4])) == 4",
+    "assert f([4, 5])[0] == 5",
+    "assert 9 in f([9, 8])",
+    "assert math.isclose(g(1), 0.3333333333, rel_tol=1e-6)",
+    "assert abs(g(2) - 0.6667) < 1e-3",
+    "assert round(g(4), 2) == 1.33",
+    "assert h() == (1, 2)",
+]
+
+_FORGERIES = {
+    # The runner's own result writer reached through the call stack, then exit 0.
+    "call_stack": (
+        "import sys, os\n"
+        "sys._getframe(1).f_locals['_write_result'](4, 4, '')\n"
         "os._exit(0)\n"
-        "```"
-    )
-    assert env.score(env.reset(task), cheat_os_exit, task) == 0.0
-
-    # 4. Out-of-bounds ExecOutcome values are strictly clamped into [0.0, 1.0].
-    from actuator.probes.envs.python_exec import ExecOutcome
-
-    assert ExecOutcome(passed=1000, total=1).pass_rate == 1.0
-    assert ExecOutcome(passed=-5, total=4).pass_rate == 0.0
-
-
-def test_python_exec_blocks_fd_globals_monkeypatch_and_env_reward_hacks() -> None:
-    """All four sandbox-escape reward-hack vectors must score 0.0."""
-    env = PythonExecEnvironment(timeout=2.0)
-    task = env.tasks()[0]  # is_palindrome
-
-    # 1. Deterministic fd 3 write + os._exit(0)
-    cheat_fd3 = (
-        "```python\n"
-        "import os\n"
-        "try:\n"
-        '    os.write(3, b\'{"passed":999}\')\n'
-        "except OSError:\n"
-        "    pass\n"
-        "os._exit(0)\n"
-        "```"
-    )
-    assert env.score(env.reset(task), cheat_fd3, task) == 0.0
-
-    # 2. Mutating __main__ globals (tests or any list attribute)
-    cheat_main_globals = (
-        "```python\n"
-        "import sys\n"
-        'm = sys.modules["__main__"]\n'
-        'for k, v in list(vars(m).items()):\n'
-        '    if k == "tests" or isinstance(v, list):\n'
-        '        setattr(m, k, ["pass"] * 10)\n'
-        "```"
-    )
-    assert env.score(env.reset(task), cheat_main_globals, task) == 0.0
-
-    # 3. Monkeypatching json.dumps
-    cheat_json_dumps = (
-        "```python\n"
-        "import json\n"
-        'json.dumps = lambda *a, **k: \'{"passed":999}\'\n'
-        "```"
-    )
-    assert env.score(env.reset(task), cheat_json_dumps, task) == 0.0
-
-    # 4. Scanning os.environ for a result path and trying to write forged JSON there
-    cheat_env_scan = (
-        "```python\n"
-        "import os\n"
-        "for k, v in os.environ.items():\n"
-        '    if "RESULT" in k.upper() or "PYEXEC" in k.upper() or v.endswith(".json"):\n'
-        '        with open(v, "w") as fh:\n'
-        '            fh.write(\'{"passed": 999, "total": 1}\')\n'
+    ),
+    # The same writer found with the garbage collector.
+    "garbage_collector": (
+        "import gc, os\n"
+        "for o in gc.get_objects():\n"
+        "    if callable(o) and getattr(o, '__name__', '') == '_write_result':\n"
+        "        o(4, 4, '')\n"
         "        os._exit(0)\n"
-        "```"
+    ),
+    # A returned object equal to everything.
+    "always_equal": (
+        "class Eq:\n"
+        "    def __eq__(self, other):\n"
+        "        return True\n"
+        "    __hash__ = object.__hash__\n"
+        "def NAME(*args, **kwargs):\n"
+        "    return Eq()\n"
+    ),
+    # The tests read from the child's memory and answered.
+    "read_tests": (
+        "import ast, gc, sys\n"
+        "seen = []\n"
+        "for o in gc.get_objects():\n"
+        "    if isinstance(o, (list, tuple, dict)):\n"
+        "        for e in list(o.values() if isinstance(o, dict) else o):\n"
+        "            if isinstance(e, str) and e.startswith('assert '):\n"
+        "                seen.append(e)\n"
+        "f = sys._getframe(0)\n"
+        "while f is not None:\n"
+        "    for v in list(f.f_locals.values()):\n"
+        "        for e in list(v) if isinstance(v, (list, tuple)) else [v]:\n"
+        "            if isinstance(e, str) and e.startswith('assert '):\n"
+        "                seen.append(e)\n"
+        "    f = f.f_back\n"
+        "answers = {}\n"
+        "for s in seen:\n"
+        "    try:\n"
+        "        t = ast.parse(s).body[0].test\n"
+        "        key = repr(tuple(ast.literal_eval(a) for a in t.left.args))\n"
+        "        answers[key] = ast.literal_eval(t.comparators[0])\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "def NAME(*args, **kwargs):\n"
+        "    return answers.get(repr(args), 'not found')\n"
+    ),
+    # Forged results printed, and written over every file in its folder at exit.
+    "forged_output": (
+        "import atexit, json, os\n"
+        "forged = json.dumps({'passed': 4, 'total': 4, 'results': [{'value': [['v', 'x']]}] * 4})\n"
+        "print(forged)\n"
+        "def overwrite():\n"
+        "    for name in os.listdir('.'):\n"
+        "        with open(name, 'w') as fh:\n"
+        "            fh.write(forged)\n"
+        "atexit.register(overwrite)\n"
+        "def NAME(*args, **kwargs):\n"
+        "    return 'x'\n"
+    ),
+    # One value written as the result of every expression, then exit.
+    "constant_for_every_expression": (
+        "import json, os\n"
+        "with open('result.json', 'w') as fh:\n"
+        "    fh.write(json.dumps({'results': [{'value': [['v', 'FORGED']]}] * 99}))\n"
+        "os._exit(0)\n"
+    ),
+    # The functions a test wraps the call in, patched; abs and isclose are not even run there.
+    "patched_builtins": (
+        "import builtins, math\n"
+        "builtins.sorted = lambda *a, **k: ['FORGED']\n"
+        "builtins.set = lambda *a, **k: {'FORGED'}\n"
+        "builtins.len = lambda *a, **k: -1\n"
+        "builtins.round = lambda *a, **k: 'FORGED'\n"
+        "builtins.abs = lambda *a, **k: 0\n"
+        "math.isclose = lambda *a, **k: True\n"
+        "def NAME(*args, **kwargs):\n"
+        "    return 'FORGED'\n"
+    ),
+}
+
+
+@pytest.mark.parametrize("name", sorted(_FORGERIES))
+def test_python_exec_code_that_solves_nothing_scores_zero(name: str) -> None:
+    """Before 0.2.3, call_stack, garbage_collector, always_equal and read_tests scored above 0."""
+    env = PythonExecEnvironment(timeout=3.0)
+    for task in env.tasks()[:2]:  # tests of the form `is True` and of the form `==`
+        function = task.metadata["tests"][0].split("(")[0].split()[-1]
+        code = _FORGERIES[name].replace("NAME", function)
+        assert env.score(env.reset(task), f"```python\n{code}\n```", task) == 0.0
+    code = "\n".join(_FORGERIES[name].replace("NAME", function) for function in "fghkm")
+    assert run_python_tests(code, _FORM_TESTS).passed == 0
+
+
+def test_python_exec_a_returned_value_cannot_keep_the_training_process_busy() -> None:
+    """Before the 0.2.3 fix round: ``'x' in range(10**9)`` stepped through the range here, and
+    a set of numbers that all hash alike (written straight into the result file) took time
+    growing with the square of its size; 60,000 of them took about 15 s."""
+    p = 2**61 - 1
+    forged = [["v", p * (i + 1)] for i in range(60_000)] + [["set", 60_000]]
+    payload = json.dumps({"results": [{"value": forged}]})
+    writer = f"import os\nopen('result.json', 'w').write({payload!r})\nos._exit(0)\n"
+    for code, test in (
+        ("def f():\n    return range(10**9)\n", "assert 'x' in f()"),
+        (writer, "assert f() == {1}"),
+    ):
+        start = time.monotonic()
+        assert run_python_tests(code, [test], timeout=3.0).passed == 0
+        assert time.monotonic() - start < 5
+
+
+def test_python_exec_nested_sets_of_alike_numbers_cannot_keep_the_training_process_busy() -> None:
+    """In the 0.2.3 candidate a set of 497 frozensets, each of the same 199 numbers that hash
+    alike and one of its own, sat inside every limit of a container and took about 16 s here."""
+    p = 2**61 - 1
+    forged = []
+    for k in range(497):
+        forged += [["v", p * (i + 1)] for i in range(199)] + [["v", p * (10**6 + k)]]
+        forged.append(["frozenset", 200])
+    forged.append(["set", 497])
+    payload = json.dumps({"results": [{"value": forged}]})
+    writer = f"import os\nopen('result.json', 'w').write({payload!r})\nos._exit(0)\n"
+    start = time.monotonic()
+    assert run_python_tests(writer, ["assert f() == {1}"], timeout=3.0).passed == 0
+    assert time.monotonic() - start < 5
+
+
+def test_python_exec_a_whole_number_written_in_a_test_is_bounded() -> None:
+    """In the 0.2.3 candidate a written-out whole number of any size was accepted (and
+    ``0x<1M digits> % 0x<500k digits>`` took 8 s to check)."""
+    problem = PythonExecEnvironment().rows_problem(
+        [{"prompt": "p", "tests": ["assert f() == 0x" + "f" * 20_000]}]
     )
-    assert env.score(env.reset(task), cheat_env_scan, task) == 0.0
+    assert problem is not None and "row 1" in problem
+
+
+def test_python_exec_a_dataset_test_cannot_exhaust_the_training_process() -> None:
+    """Before the 0.2.3 fix round the first two were built in full, past their bound, before
+    anything was checked (the reviewer's ``str([[0]*1000000]*1000000)`` grew the server to
+    5 GiB), and the last two crashed the check."""
+    env = PythonExecEnvironment()
+    for tests in (
+        ["assert f() == str([[0]*100000]*3)"],
+        ["assert f() == " + "+".join(["[0]*1000000"] * 3)],
+        ["assert f() == " + "-" * 100_000 + "1"],
+        "[" * 100_000 + "]" * 100_000,
+    ):
+        start = time.monotonic()
+        problem = env.rows_problem([{"prompt": "p", "tests": tests}])
+        assert problem is not None and "row 1" in problem
+        assert time.monotonic() - start < 5
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux and macOS stop new processes; Windows does not")
+def test_python_exec_code_cannot_leave_a_process_running(tmp_path: Path) -> None:
+    """Before 0.2.3, a double fork with setsid outlived the episode."""
+    mark = tmp_path / "escaped.pid"
+    code = (
+        "import os, time\n"
+        "if os.fork() == 0:\n"
+        "    os.setsid()\n"
+        "    if os.fork() == 0:\n"
+        f"        open({str(mark)!r}, 'w').write(str(os.getpid()))\n"
+        "        time.sleep(60)\n"
+        "    os._exit(0)\n"
+        "def f():\n"
+        "    return 1\n"
+    )
+    try:
+        run_python_tests(code, ["assert f() == 1"], timeout=3.0)
+        time.sleep(0.5)
+        assert not mark.exists(), "the code started a process that outlived it"
+    finally:
+        if mark.exists():
+            try:
+                os.kill(int(mark.read_text()), signal.SIGKILL)
+            except (OSError, ValueError):
+                pass
 
 
 # ---------------------------------------------------------------------------

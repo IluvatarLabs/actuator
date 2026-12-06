@@ -4,21 +4,22 @@ Lightweight native desktop shell wrapping Actuator Studio (`actuator/ui/static/`
 
 ## What the Desktop Shell Adds
 
-- **Single-instance lock:** Opening Actuator a second time focuses the existing window rather than spawning a duplicate server.
-- **Managed backend + auto-token handshake:** Binds a free loopback port with a fresh cryptographic bearer token and injects the connection into the WebView automatically.
-- **First-launch environment bootstrap:** Provisions an isolated Actuator Python environment (bundling the lightweight `documents` reader by default) and streams real-time progress to the UI.
-- **Keep-running on window close:** Closing the window while training or exporting is active keeps the job running in the background with system tray status until it completes.
-- **Sleep inhibition:** Prevents idle system sleep while a GPU or Apple Silicon training job is active, and releases the lock immediately once jobs finish.
-- **Remote GPU attach:** Connect the desktop app directly to a remote workstation running `actuator serve --host 0.0.0.0 --allow-remote` from **Server & Hardware**.
+- **One window, one server:** Opening Actuator a second time brings back the window it already has. The app starts its own local server on a free loopback port with a fresh key, and after a crash the next launch comes back to that server and any run it is training, also when the projects folder was changed meanwhile.
+- **Nothing to install first:** On first launch the app sets up its own Python environment, downloading a pinned, checksum-checked `uv` when the computer has none. Each step and its output show as it runs; a failed step says why (no internet, the version not published, a full disk, or the installer's last line) and offers Try Again and Copy Diagnostics. A new version of the app updates that environment in place and keeps its add-ons.
+- **Closing and quitting:** On macOS, closing the window leaves training running and the Dock icon brings the window back. On Windows and Linux, closing during a run asks whether to keep it running or stop and quit; Keep Running hides the window to the notification area on Windows and minimizes it on Linux (where a desktop may show no tray icon even with the indicator library installed). Quitting during a run asks first, with Keep Running as the default; Stop and Quit stops the server and its runs, also a run it took over from a server that had stopped, and says so if one cannot be stopped.
+- **Tray:** An item in the notification area (Windows), the tray (Linux, on desktops that show tray icons) or the menu bar (macOS) says whether a run is training, with Show Actuator and Quit Actuator.
+- **The desktop's own ways:** Native menus, including Project and Run; the training run's progress on the Dock or taskbar icon; a notification when a run ends while the window is in the background; Show in Finder or File Explorer; and on macOS, a data file dropped on the Dock icon starts a project from it, without Actuator becoming the default app for that kind of file.
+- **Sleep inhibition:** Keeps the computer from idle sleep while a job is queued or running, until it ends, also after the app has quit or crashed: a small helper process (the app started with `--keep-awake`) holds it and ends itself when the server says nothing is running.
+- **Remote GPU attach:** Connect the desktop app directly to a remote workstation running `actuator serve --host 0.0.0.0 --allow-remote` from **This Computer** › **Train on Another Computer**.
 
 ## Prerequisites
 
-- **Rust toolchain** (`rustup` / `cargo` 1.77+)
+- **Rust toolchain** (`rustup` / `cargo` 1.94+)
 - **Node.js 20+** and `npm`
 - **Platform SDKs:**
   - **macOS:** Xcode Command Line Tools (`xcode-select --install`)
   - **Windows:** Visual Studio Build Tools (C++ workload) + WebView2 Runtime (pre-installed on Windows 11)
-  - **Linux (Debian/Ubuntu):** `libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf`
+  - **Linux (Debian/Ubuntu):** `libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf` (`libappindicator3-dev` is for the tray: the build finds it with `pkg-config`, the `.deb` depends on `libappindicator3-1` and the AppImage carries it)
 
 ## Development
 
@@ -33,7 +34,26 @@ npm install
 npm run dev
 ```
 
+### A build between releases
+
+The app keeps its Python environment while the version installed there is the app's own, so a build made between releases, which carries the same version as the one before it, would run the server a previous build installed. After installing such a build, quit Actuator (Stop and Quit, if a run is going), then reinstall the Python side from the checkout the app was built from into the app's environment, which keeps the Training Engine and other add-ons:
+
+```bash
+# From the checkout's root; the environment's Python is
+#   macOS:   ~/Library/Application Support/ai.iluvatarlabs.actuator/env/bin/python
+#   Linux:   ~/.local/share/ai.iluvatarlabs.actuator/env/bin/python
+#   Windows: %APPDATA%\ai.iluvatarlabs.actuator\env\Scripts\python.exe
+uv pip install --python "$HOME/Library/Application Support/ai.iluvatarlabs.actuator/env/bin/python" \
+  --reinstall-package actuator-train ".[app,documents]"
+```
+
 ## Production Installers
+
+The build scripts keep the building machine's folder and account names out of the app. The release workflow builds nothing unless `desktop/src-tauri/tauri.conf.json`, `desktop/src-tauri/Cargo.toml` (and its lock), `desktop/package.json` and `pyproject.toml` name one version and a pushed tag is `v` + that version, since the app installs its Python side from that tag:
+
+```bash
+python3 desktop/scripts/check_versions.py --tag v0.2.3
+```
 
 ### macOS (`arm64` `.dmg`)
 

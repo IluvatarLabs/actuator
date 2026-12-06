@@ -26,22 +26,21 @@ precedence over the file (``config.py:590-593``) and reach heretic unchanged.
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 import sys
 from pathlib import Path
 
-from actuator.errors import ActuatorRefusal
+from actuator.errors import ActuatorRefusal, installer_command
 
 __all__ = ["abliterate", "program", "settings"]
 
 
 def program() -> Path:
     """heretic's command in its installer-made environment: the console script heretic declares
-    (``pyproject.toml:70``, ``heretic = "heretic.main:main"``) in that environment's ``Scripts``
-    (Windows) or ``bin`` (POSIX)."""
-    base = Path(sys.prefix) / "heretic"
-    return base / "Scripts" / "heretic.exe" if os.name == "nt" else base / "bin" / "heretic"
+    (``pyproject.toml:70``, ``heretic = "heretic.main:main"``) among that environment's programs."""
+    from actuator.engine import program as in_environment
+
+    return in_environment(Path(sys.prefix) / "heretic", "heretic")
 
 
 def settings(model: str, saved: Path) -> dict[str, str | int]:
@@ -85,16 +84,15 @@ def abliterate(model: str, out: Path) -> Path:
     if not heretic.is_file():
         raise ActuatorRefusal(
             f"actuator abliterate runs heretic, which is not installed beside this Actuator "
-            f"(looked for {heretic}). Actuator's installer installs it when asked: from the "
-            f"folder you cloned, run sh scripts/install.sh --source . --with-heretic, giving it a "
-            f"new folder with --dir or deleting actuator-env first. Nothing was run.",
-            code="export_tools_missing",
-            facts={"tool": "heretic", "path": str(heretic)},
+            f"(looked for {heretic}). Install Refusal Removal from the app, or make an "
+            f"Actuator environment that has it with Actuator's installer "
+            f"({installer_command('--with-heretic')}) and run the actuator in "
+            f"actuator/actuator-env/bin. Nothing was run.",
+            code="addon_missing",
+            facts={"addon": "heretic", "tool": "heretic", "path": str(heretic)},
             remedies=(
-                {
-                    "command": "sh scripts/install.sh --source . --with-heretic "
-                    "--dir actuator-env-heretic"
-                },
+                {"addon": "heretic"},
+                {"command": installer_command("--with-heretic")},
             ),
         )
     work, saved = out / "heretic", out / "model"

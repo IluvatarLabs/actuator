@@ -1,8 +1,10 @@
 # SLERP Model Merge Configuration (mergekit format, used directly by `actuator merge`)
-# Replace the two model paths below with your own checkpoints or Hub model IDs.
+# Replace the two model paths below with your own merged checkpoints or Hub model IDs.
 #
 # Install merge extra:
 #   pip install "actuator-train[merge] @ git+https://github.com/IluvatarLabs/actuator.git"
+# Merge full checkpoints (export any LoRA adapter run first):
+#   actuator export runs/qwen3-8b-lora --merged --out runs/qwen3-8b-lora/merged
 # Run (automatically judges the merged model against both input models):
 #   actuator merge recipes/catalog/transform/merge-slerp-qwen3-8b.yaml \
 #     --out runs/qwen3-8b-slerp-merge --data my-eval.jsonl
@@ -11,7 +13,7 @@ slices:
   - sources:
       - model: Qwen/Qwen3-8B
         layer_range: [0, 36]
-      - model: runs/qwen3-8b-lora/export-native
+      - model: runs/qwen3-8b-lora/merged
         layer_range: [0, 36]
 
 merge_method: slerp

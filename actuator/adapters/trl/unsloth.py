@@ -25,9 +25,13 @@ import os
 import sys
 from typing import Any
 
+from actuator.errors import install_command
+
 __all__ = ["engine_args_problem", "is_vision_run", "load", "standby", "unsloth_unavailable", "versions"]
 
 _NEXT = "or train on Actuator's own engine (training.engine: actuator)"
+INSTALL = install_command("unsloth")
+"""The terminal command that installs Unsloth, as the refusal names it and its remedy carries it."""
 
 STANDBY = "unsloth_vllm_standby"
 """Unsloth's switch for Standby, its memory-saving vLLM mode for GRPO (vLLM sleep mode on
@@ -83,9 +87,9 @@ def unsloth_unavailable(recipe: Any = None) -> str | None:
     config (``FastLanguageModel`` sends an unknown type to ``FastModel``)."""
     if importlib.util.find_spec("unsloth") is None:
         return (
-            "Unsloth is not installed here. Install it with: pip install 'actuator-train[unsloth]' "
-            "(or uv pip install 'actuator-train[unsloth]', or update your environment in place with "
-            f"sh scripts/install.sh --source . --with-unsloth); {_NEXT}."
+            "Unsloth is not installed here. Install the Unsloth Engine from the app, or install "
+            f"it with: {INSTALL} (or uv {INSTALL}, or, in an environment Actuator's installer "
+            f"made, run it again from its folder with --with-unsloth); {_NEXT}."
         )
     import torch
 

@@ -73,7 +73,13 @@ CHUNK_CHARACTERS = 4000
 """synthetic-data-kit's ``generation.chunk_size`` (``config.yaml:52``)."""
 
 PAIRS_PER_DOCUMENT = 25
-"""synthetic-data-kit's ``generation.num_pairs`` (``config.yaml:59``)."""
+"""synthetic-data-kit's ``generation.num_pairs`` (``config.yaml:59``): the questions written from
+each document when ``--count`` does not say."""
+
+DOCUMENT_TOKENS = 4096
+"""synthetic-data-kit's ``generation.max_tokens`` (``config.yaml``): the longest answer of the
+model writing one piece's questions, where a request gives none (the Job API's documents-to-
+examples job writes its spec with it)."""
 
 # Asks for {pairs} question-and-answer pairs about the facts that matter in one piece of a
 # document, each answer taken from the piece itself, returned as nothing but a JSON list of
@@ -103,11 +109,13 @@ def generate(
     best_of: int = 1,
     reward: str | None = None,
     pairs: bool = False,
+    count: int | None = None,
 ) -> dict[str, Any]:
     """Write ``<out>/generated.jsonl`` and ``<out>/generation.json``; return the record.
 
     ``documents``: a document, or a folder of them, read by ``data.documents.texts``, whose
-    question-and-answer rows the model writes, in place of ``spec.prompts``. ``best_of`` (2 or
+    question-and-answer rows the model writes, in place of ``spec.prompts``; ``count``, the
+    questions asked of each document (:data:`PAIRS_PER_DOCUMENT` when ``None``). ``best_of`` (2 or
     more) with ``reward`` (the reward grammar, ``transform.reward``'s): the best of that many
     answers a prompt; ``pairs``, the best and the worst as a preference pair."""
     if documents is not None and spec.prompts:
@@ -116,6 +124,11 @@ def generate(
         )
     if documents is None and not spec.prompts:
         raise DataRefusal("the spec names no prompts; list them, or give --documents")
+    if count is not None and (documents is None or count < 1):
+        raise DataRefusal(
+            "--count is how many questions to write from each document: 1 or more, with "
+            "--documents"
+        )
     if (best_of > 1) != (reward is not None) or (pairs and best_of < 2):
         raise DataRefusal(
             "--best-of N (2 or more) and --reward SPEC go together: the reward picks the best "
@@ -126,7 +139,7 @@ def generate(
             "--best-of asks each prompt N times and keeps one answer; it takes the spec's "
             "prompts with samples: 1"
         )
-    asked, origins = _asks(spec, documents)
+    asked, origins = _asks(spec, documents, PAIRS_PER_DOCUMENT if count is None else count)
     if reward is not None:  # refused before any model is loaded, as `train` refuses it
         from actuator.probes.reward import reward_problem, spec_problem
 
@@ -146,6 +159,7 @@ def generate(
         "source": source,
         "spec": spec.model_dump(mode="json"),
         **({"documents": str(documents)} if documents is not None else {}),
+        **({"count": count} if count is not None else {}),
         **({"best_of": best_of, "reward": reward, "pairs": pairs} if best_of > 1 else {}),
         "rows": 0,
         "asked": 0,
@@ -318,11 +332,11 @@ def filter_record(out: str | Path) -> Path:
 
 
 def _asks(
-    spec: GenerateSpec, documents: str | Path | None
+    spec: GenerateSpec, documents: str | Path | None, count: int = PAIRS_PER_DOCUMENT
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """What the model is asked (``prompt`` and any other columns), and each ask's provenance
     beyond the sample: the spec's prompts, or one question-writing prompt per piece of each
-    document."""
+    document, the ``count`` questions of a document shared among its pieces."""
     if documents is None:
         asked = [
             dict(entry) if isinstance(entry, dict) else {"prompt": entry} for entry in spec.prompts
@@ -334,7 +348,7 @@ def _asks(
     for number, text in enumerate(texts(documents)):
         pieces = _pieces(text)
         for piece_number, piece in enumerate(pieces):
-            share = max(1, PAIRS_PER_DOCUMENT // len(pieces))
+            share = max(1, count // len(pieces))
             asked.append({"prompt": QUESTIONS.format(pairs=share, text=piece)})
             origins.append({"document": number, "piece": piece_number})
     if not asked:

@@ -72,6 +72,10 @@ def run(args: argparse.Namespace) -> int:
     from urllib.parse import urlencode
 
     os.environ.setdefault("DO_NOT_TRACK", "1")
+    from actuator.server import settings
+
+    # The person's settings, as the environment every part reads, before any part reads it.
+    settings.apply(args.root)
 
     from actuator.cli._main import EXIT_OK, EXIT_REFUSED
     from actuator.recipes.hardware import home
@@ -95,6 +99,8 @@ def run(args: argparse.Namespace) -> int:
         return EXIT_REFUSED
 
     root = (home() if args.root is None else Path(args.root)).expanduser()
+    # Set by the desktop app, which keeps this output in a log file and has the key already: the
+    # address that carries the key is never printed into it.
     desktop_managed = os.environ.get("ACTUATOR_DESKTOP_MANAGED") == "1"
     _prune_stale_runtime_files(runtime_dir())
     try:

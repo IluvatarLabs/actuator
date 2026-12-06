@@ -74,7 +74,8 @@ class Verdict:
         blocks_export = bool(gate.get("blocks_export", False))
         summary = str(gate.get("reason") or "")
         heldout = dict(receipt.get("heldout") or {})
-        raw_samples = heldout.get("samples") or gate.get("samples") or ()
+        # The held-out block keeps its greedy replies under "examples" (eval/heldout.py).
+        raw_samples = heldout.get("examples") or ()
         samples = tuple(dict(s) for s in raw_samples if isinstance(s, Mapping))
         return cls(
             status=status,
@@ -214,6 +215,7 @@ class RunResult:
         quant: str | None = None,
         imatrix: bool = False,
         ollama: str | None = None,
+        ollama_replace: bool = False,
         merged: bool = False,
         torchao: str | bool | None = None,
         vllm: str | None = None,
@@ -240,6 +242,7 @@ class RunResult:
             quant=quant,
             imatrix=imatrix,
             ollama=ollama,
+            ollama_replace=ollama_replace,
             merged=merged,
             torchao=torchao,
             vllm=vllm,
@@ -251,6 +254,33 @@ class RunResult:
             converter=converter,
             verbose=verbose,
         )
+
+
+DISTRIBUTION = "actuator-train"
+"""This product's name on the package index. A distribution named ``actuator`` there is another
+project, so its version is never read as this one's."""
+
+
+def version() -> str | None:
+    """This product's version: its installed distribution's (:data:`DISTRIBUTION`), else, where
+    Actuator runs in place from its checkout, that checkout's own ``pyproject.toml``; ``None``
+    where neither says."""
+    import importlib.metadata
+
+    try:
+        return importlib.metadata.version(DISTRIBUTION)
+    except importlib.metadata.PackageNotFoundError:
+        pass
+    import tomllib
+
+    try:
+        project = tomllib.loads(
+            (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
+        ).get("project") or {}
+    except (OSError, ValueError):
+        return None
+    found = project.get("version") if project.get("name") == DISTRIBUTION else None
+    return found if isinstance(found, str) else None
 
 
 def _find_artifact(out_dir: Path, receipt: Mapping[str, Any] | None = None) -> Path | None:
@@ -375,7 +405,7 @@ def train(
     *,
     model: str | None = None,
     method: str | None = None,
-    engine: str = "actuator",
+    engine: str | None = None,  # None: the engine `actuator train` picks for this computer
     preset: str = "balanced",
     eval_mode: str = "fast",
     strict_gate: bool = False,
@@ -699,6 +729,7 @@ def export(
     quant: str | None = None,
     imatrix: bool = False,
     ollama: str | None = None,
+    ollama_replace: bool = False,
     merged: bool = False,
     torchao: str | bool | None = None,
     vllm: str | None = None,
@@ -753,6 +784,7 @@ def export(
         quant=effective_quant,
         imatrix=imatrix,
         ollama=ollama,
+        ollama_replace=ollama_replace,
         converter=converter,
         q_bits=q_bits,
         no_judge=no_judge,
@@ -835,12 +867,5 @@ def __getattr__(name: str) -> Any:
     if name == "eval":
         return evaluate
     if name == "__version__":
-        import importlib.metadata
-
-        for dist_name in ("actuator-train", "actuator"):
-            try:
-                return importlib.metadata.version(dist_name)
-            except importlib.metadata.PackageNotFoundError:
-                continue
-        return "0.2.2"
+        return version() or "unknown"
     raise AttributeError(f"module 'actuator' has no attribute {name!r}")

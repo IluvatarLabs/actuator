@@ -3,7 +3,7 @@
 Exposes six zero-setup built-in environments (``env:<name>``):
 
 1. ``math-verify`` — exact symbolic and numeric math equivalence (GSM8K / MATH)
-2. ``python-exec`` — sandboxed subprocess Python execution + unit-test pass rate
+2. ``python-exec`` — model-written Python run in a separate local process, scored by unit-test pass rate checked outside it (not isolated from files or the network)
 3. ``json-schema`` — strict JSON validity and recursive JSON Schema conformance
 4. ``tool-call`` — multi-turn calculator, search, and KV-store tool calling
 5. ``sql-exec`` — in-memory SQLite execution + result-set equivalence
@@ -84,6 +84,7 @@ def list_environments() -> list[dict[str, Any]]:
         out.append(
             {
                 "name": name,
+                "title": env.title or name,
                 "spec": f"env:{name}",
                 "description": env.description,
                 "multi_turn": bool(env.multi_turn),

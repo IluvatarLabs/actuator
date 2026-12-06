@@ -28,7 +28,7 @@ distillation, merging, and refusal removal with paired before/after Verdict.
 - `actuator train DATA [flags]` — Auto-fit hardware, build recipe, train, and compute Verdict.
 - `actuator run RECIPE.yaml [flags]` — Run a YAML recipe end-to-end (`--dry-run` is read-only).
 - `actuator chat MODEL [--compare [BASE]] [--image FILE] [--thinking|--no-thinking] [--json]`
-- `actuator export MODEL --out DIR (--gguf [--quant q4_k_m] [--imatrix] [--ollama NAME] | --merged | --vllm SCHEME | --mlx [--q-bits 4|8] | --torchao [SCHEME] | --adapter)`
+- `actuator export MODEL --out DIR (--gguf [--quant q4_k_m] [--imatrix] [--ollama NAME [--replace]] | --merged | --vllm SCHEME | --mlx [--q-bits 4|8] | --torchao [SCHEME] | --adapter)`
 - `actuator eval MODEL --eval SPEC [--data FILE] [--against BASE --out DIR] [--strict-gate]`
 - `actuator push ARTIFACT --repo OWNER/NAME [--public] [--export-anyway]`
 - `actuator merge CONFIG.yml --out DIR [--data FILE]`
@@ -77,13 +77,16 @@ distillation, merging, and refusal removal with paired before/after Verdict.
   - `--adaptive-kl TARGET`: Multiplicative dual controller steering KL toward `TARGET`.
   - `--early-stop`: Stop early on dev-loss plateau via TRL `EarlyStoppingCallback` (`select_best`, `patience=3`).
 
-## RL Environments & Rewards (`--goal grpo` or environment as `DATA`)
+## RL Environments & Rewards (prompt-only rows or an environment as `DATA`)
+
+`--goal auto` (the default) trains GRPO on prompt rows without a completion and on environments;
+`--goal` takes `auto`, `sft`, `preference`, `distill` or `reward`, and has no `grpo` choice.
 
 - Built-in zero-config environments (`env:`):
   `env:math-verify`, `env:python-exec`, `env:json-schema`, `env:tool-call`, `env:sql-exec`, `env:format-follow`.
 - External environments:
   - `vf:<name>`: Prime Intellect `verifiers`-compatible single/multi-turn environments.
-  - `harbor:<dataset>`: Docker-sandboxed Harbor coding-agent task sets (`pip install "actuator-train[harbor]"`).
+  - `harbor:<dataset>`: Docker-sandboxed Harbor coding-agent task sets (`HARBOR_INSTALL`).
 - Rewards (`--reward`, composable via `name1=0.7,name2=0.3`):
   - `trl:accuracy_reward` (`math-verify`), `format-invariants`
   - `judge:<model>` (async OpenAI-compatible LLM-as-a-judge; reads `OPENAI_BASE_URL` / `OPENAI_API_KEY`)
@@ -156,7 +159,7 @@ session = attach_control(trainer, ControlConfig.from_dict({"safety": {}, "preser
 
 ## Local HTTP + SSE API (`actuator serve`)
 
-- `POST /v0/train/preview` — In-process recipe & memory-fit preview (`<50 ms`).
+- `POST /v0/train/preview` — In-process recipe & memory-fit preview.
 - `POST /v0/validate` — In-process YAML recipe validation.
 - `POST /v0/uploads` — Binary multipart upload (JSONL, CSV, Parquet, PDF, DOCX, images).
 - `POST /v0/jobs` / `GET /v0/jobs/{id}/stream` / `GET /v0/events` — Isolated GPU jobs + SSE streaming.
@@ -232,8 +235,11 @@ def agent_docs_data() -> dict[str, Any]:
 
 
 def render_agent_docs() -> str:
-    """Return the deterministic compact Markdown reference for coding agents."""
-    return _DOCS_MARKDOWN
+    """Return the deterministic compact Markdown reference for coding agents, its install line
+    the one Actuator prints everywhere (``errors.install_command``)."""
+    from actuator.errors import install_command
+
+    return _DOCS_MARKDOWN.replace("HARBOR_INSTALL", install_command("harbor"))
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:

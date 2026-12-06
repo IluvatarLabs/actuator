@@ -25,7 +25,8 @@ changes it:
 * loss on a chat row's **last** message only (``tuner/datasets.py:67-77``), where TRL's
   assistant-only loss covers every assistant turn; the same on one-answer conversations;
 * every row but plain text framed by the model's chat template (``tuner/datasets.py:58-129``),
-  where the TRL engine trains a text prompt and its answers as text, as TRL does; so a model
+  where the TRL engine frames a text prompt and completion so on SFT and distillation alone
+  (``appliance.frames_as_chat``) and trains other text prompts and answers as text; so a model
   with no template is refused here (:func:`mlx_unavailable`): its prompt and completion rows
   train on the TRL engine, and its conversation rows on none. The gate scores this engine's
   held-out rows framed as it trains them (``eval.heldout.plan``);
@@ -70,21 +71,27 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from actuator.adapters.mlx.eval import evaluate_heldout, evaluate_pair
-from actuator.errors import ActuatorDefect, ActuatorRefusal
+from actuator.errors import ActuatorDefect, ActuatorRefusal, install_command
 
 if TYPE_CHECKING:
     from actuator.data.rows import Validated
     from actuator.recipes.schema import ApplianceRecipe
 
 __all__ = [
+    "MLX_CANNOT",
     "MLX_HARD_UNSUPPORTED",
     "MLX_IGNORED_KEYS",
     "MLX_MAPPED_KEYS",
     "evaluate_heldout",
     "evaluate_pair",
     "grpo_rewards",
+    "joined",
+    "mlx_cannot_check",
     "mlx_key_notes",
+    "mlx_missing",
+    "mlx_refusal",
     "mlx_unavailable",
+    "parts_refusal",
     "train_to_artifact",
 ]
 
@@ -106,14 +113,74 @@ MLX_IGNORED_KEYS: dict[str, str] = {
     "save_total_limit": "checkpoint rotation is not enforced by mlx-lm; ignored",
     "report_to": "external logger integrations are ignored by mlx-lm (metrics.jsonl is still written)",
     "enable_thinking": "template thinking toggle is left to the model's chat template on mlx-lm",
-    "select_best": "best-checkpoint selection is not supported natively in mlx-lm; final weights are kept",
-    "early_stopping_patience": "early stopping callback is ignored on mlx-lm",
     "chat_template": "custom chat template cloning is left to the tokenizer on mlx-lm",
 }
 """Recipe ``training:`` keys safely ignored on MLX with a transparent note in the receipt."""
 
 MLX_HARD_UNSUPPORTED: tuple[str, ...] = ("use_vllm", "vllm_mode", "qat_scheme")
 """Keys that genuinely cannot execute on Apple Silicon MLX (CUDA-only vLLM / torchao QAT)."""
+
+MLX_CANNOT: dict[str, str] = {
+    "canary": "run the general-skills check",
+    "safety": "guard training against broken or spiking gradients",
+    "preserve": "keep the model close to what it already knew",
+    "preserve_kl": "keep the model close to what it already knew",
+    "replay_mix": "mix general examples into training",
+    "adaptive_kl": "adjust how closely the model keeps to what it already knew",
+    "control": "run the training controls",
+    "probe_scores": "score the checks while training runs",
+    "select_best": "keep the best checkpoint",
+    "early_stopping_patience": "stop training early when the model stops improving",
+    "early_stop": "stop training early when the model stops improving",
+}
+"""What a run may ask that the general engine makes and the Mac engine cannot, each said as what
+it does (the app shows it as is): mlx-lm's own loop has no canary pass, no hook for the training
+controls or for scoring while it trains, keeps its last adapter and trains to its end. A run
+that asks for one trains on the general engine where the engine is chosen for it
+(``recipes/train._engine``) and is refused where the Mac engine is named, before anything is
+downloaded (:func:`mlx_refusal`): a requested check is made or refused, never dropped. Only what
+the general engine makes in the run's own check counts: the canary in the one-process check
+alone (``pipeline._run_fast_pipeline``; beside any other check it is refused on every engine,
+``pipeline.unmade_check``), and of the checks named beside the held-back examples only a probe
+pack (:func:`mlx_cannot_check`)."""
+
+
+def mlx_cannot_check(pack: str) -> str:
+    """What the Mac engine cannot make of a probe pack named beside the held-back examples
+    (``preserve``, ``eval.checks``, ``actuator train --eval``) in its one-process check, which
+    judges the held-back examples alone (``pipeline._run_fast_mlx``) where the general engine's
+    scores the pack too. A run judged on the saved file (``eval_mode: strict``) scores packs in
+    its measurement process, on any engine; an lm-eval task, which that check alone makes, and
+    ``canary`` named as a check, which no check scores, are refused in the one-process check on
+    every engine (``pipeline.unmade_check``), so neither is a reason to change engines."""
+    return f"run the {pack} check"
+
+
+def joined(items: list[str], last: str) -> str:
+    """``a``, ``a or b``, ``a, b or c`` (``last`` the word before the last item)."""
+    return items[0] if len(items) == 1 else f"{', '.join(items[:-1])} {last} {items[-1]}"
+
+
+def mlx_refusal(asked: list[tuple[str, str, str, str]], *, engine: str, ends: str) -> str:
+    """The refusal of a run that names the Mac engine and asks for what it cannot do: ``asked``
+    holds ``(what it does, the flag or key as written, how it is left out, the flag or key)``,
+    a flag left out of the command (``leave out``) and a key removed from the recipe
+    (``remove``). The first sentence names each by what it does, with every form it was asked in
+    (the app shows it as is); the second gives both ways on: ``engine`` without the Mac engine,
+    or each flag left out and each key removed to keep it."""
+    shown: dict[str, list[str]] = {}
+    ways: dict[str, list[str]] = {}
+    for what, written, verb, name in asked:
+        shown.setdefault(what, [])
+        ways.setdefault(verb, [])
+        shown[what] += [] if written in shown[what] else [written]
+        ways[verb] += [] if name in ways[verb] else [name]
+    cannot = joined([f"{what} ({', '.join(forms)})" for what, forms in shown.items()], "or")
+    keep = " and ".join(f"{verb} {joined(names, 'and')}" for verb, names in ways.items())
+    return (
+        f"The Mac engine cannot {cannot}. {engine} to train with the general engine, or {keep} "
+        f"to keep the Mac engine. {ends}"
+    )
 
 _OPTIM_MAP: dict[str, str] = {
     "adamw": "adamw",
@@ -266,6 +333,31 @@ stacking itself: ``models/mixtral.py:208-222``, ``models/qwen3_moe.py:270-276``.
 may declare 0 (``models/qwen3_5.py:48``), so only a positive count is experts."""
 
 
+def mlx_missing(recipe: ApplianceRecipe | None = None) -> ActuatorRefusal | None:
+    """Where :func:`mlx_unavailable` refuses a Mac engine run, the refusal of it for want of
+    what the engine add-on installs, coded, else ``None`` (its reason stands): off an Apple
+    Silicon Mac, the engine that runs everywhere instead (``engine.unrunnable``); mlx-lm not
+    installed, the engine add-on (``engine.refusal``); and, for DPO, ORPO and GRPO, mlx-lm-lora,
+    a part of it."""
+    from actuator import engine
+
+    refused = engine.unavailable("mlx")
+    if refused is not None:
+        return refused
+    if recipe is not None and recipe.transform.kind in LORA_KINDS and (
+        importlib.util.find_spec("mlx_lm_lora") is None
+    ):
+        return ActuatorRefusal(
+            "The Mac engine (training.engine: mlx) trains DPO, ORPO and GRPO with mlx-lm-lora, "
+            f"which is not installed. Install it with: {install_command('mlx')}. "
+            "Nothing was run.",
+            code="engine_missing",
+            facts={"engine": "mlx", "for": engine.for_words(), "part": True},
+            remedies=({"addon": engine.ADDON}, {"command": engine.command()}),
+        )
+    return None
+
+
 def mlx_unavailable(recipe: ApplianceRecipe | None = None) -> str | None:
     """Why the Mac engine cannot train here, in plain words, or ``None``: the engine's own
     check, which ``actuator train`` asks of the document it is about to write before it
@@ -287,6 +379,9 @@ def mlx_unavailable(recipe: ApplianceRecipe | None = None) -> str | None:
     every chat, prompt/completion, preference and prompt row (``tuner/datasets.py:58-129``;
     mlx-lm-lora ``trainer/datasets.py:17-49``, ``:184-245``, ``:299-414``), asked as the TRL
     engine asks it (``appliance.has_chat_template``).
+    A model with vision or audio parts is no reason but a refusal, raised (:func:`parts_refusal`),
+    so that no caller writes another engine in this one's place: asked after this machine's
+    reasons and mlx-lm-lora's, before the model's others.
     The document's own refusals beside this engine are refused before this is asked: a method
     other than SFT, DPO, ORPO and GRPO, a setting the engine has no counterpart for or anything
     attached (the schema's ``ApplianceRecipe._engine_is_meaningful``), a dataset that is not a
@@ -302,7 +397,7 @@ def mlx_unavailable(recipe: ApplianceRecipe | None = None) -> str | None:
     if importlib.util.find_spec("mlx_lm") is None:
         return (
             "The Mac engine (training.engine: mlx) needs mlx-lm, which is not installed. "
-            "Install it with: pip install 'actuator-train[mlx]'"
+            f"Install it with: {install_command('mlx')}"
         )
     if recipe is None:
         return None
@@ -310,8 +405,11 @@ def mlx_unavailable(recipe: ApplianceRecipe | None = None) -> str | None:
     if kind in LORA_KINDS and importlib.util.find_spec("mlx_lm_lora") is None:
         return (
             "The Mac engine (training.engine: mlx) trains DPO, ORPO and GRPO with mlx-lm-lora, "
-            "which is not installed. Install it with: pip install 'actuator-train[mlx]'"
+            f"which is not installed. Install it with: {install_command('mlx')}"
         )
+    refused = parts_refusal(recipe.model)
+    if refused is not None:
+        raise refused
     experts = _experts(recipe.model)
     if experts is not None:
         return (
@@ -390,10 +488,9 @@ def mlx_unavailable(recipe: ApplianceRecipe | None = None) -> str | None:
     )
 
 
-def _experts(model: str) -> str | None:
-    """``key: count`` for the first expert count the model's ``config.json`` declares, or
-    ``None``. Reads ``config.json`` directly (local path or Hugging Face Hub) without importing
-    PyTorch or TRL."""
+def _config(model: str) -> dict[str, Any]:
+    """The model's ``config.json``, read directly (local path, the Hugging Face cache, else the
+    Hub, as ``recipes/memory.read_config`` reads it) without importing PyTorch or TRL."""
     from actuator.recipes.schema import hub_source
 
     source, revision = hub_source(model)
@@ -401,10 +498,69 @@ def _experts(model: str) -> str | None:
     if local.exists():
         path = local / "config.json"
     else:
-        from huggingface_hub import hf_hub_download
+        from huggingface_hub import hf_hub_download, try_to_load_from_cache
 
-        path = Path(hf_hub_download(source, "config.json", revision=revision))
-    config = json.loads(path.read_text(encoding="utf-8"))
+        cached = try_to_load_from_cache(source, "config.json", revision=revision)
+        path = Path(
+            cached if isinstance(cached, str)
+            else hf_hub_download(source, "config.json", revision=revision)
+        )
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+_PARTS = {"vision_config": "vision", "audio_config": "audio"}
+"""The ``config.json`` keys that declare a part beside the language model (a model of pictures
+or sound and text: ``google/gemma-4-E2B-it`` declares both, ``Qwen/Qwen3.5-4B`` the first, and
+``Qwen/Qwen2.5-Omni-7B`` both inside its ``thinker_config``), each with its part's name in
+:func:`parts_refusal`'s facts."""
+
+
+def parts_refusal(model: str) -> ActuatorRefusal | None:
+    """The refusal (``model_parts_unsupported``, facts ``{"model", "parts"}``) of a model whose
+    ``config.json`` declares a vision or audio part (:data:`_PARTS`, at any depth; read by
+    :func:`_config`, nothing else fetched), else ``None``. mlx-lm trains and saves the language
+    model alone, under its own weight names, so the result could be neither scored nor exported
+    (the post-fuse name check, :func:`_foreign_layout`, is the backstop for any other layout). No
+    other engine is chosen for such a model by itself, and none is offered as a remedy: the
+    general engine trains it on a Mac, but its memory estimate there fell short of a measured peak
+    (32.2 GiB against 22.7 GiB for ``google/gemma-4-E2B-it``), so a Mac would be told it fits and
+    then fail after a long download; the message names it, with that shortfall, for someone who
+    chooses it."""
+    found: list[tuple[str, str]] = []
+
+    def walk(node: Any, path: str) -> None:
+        if isinstance(node, dict):
+            for key, value in node.items():
+                if key in _PARTS and value is not None:
+                    found.append((path + key, _PARTS[key]))
+                walk(value, f"{path}{key}.")
+        elif isinstance(node, list):
+            for value in node:
+                walk(value, path)
+
+    walk(_config(model), "")
+    if not found:
+        return None
+    parts = [part for part in _PARTS.values() if any(part == seen for _key, seen in found)]
+    keys = " and ".join(key for key, _part in found)
+    return ActuatorRefusal(
+        f"{model} has {' and '.join(parts)} parts beside its language model ({keys} in its "
+        f"config.json), and the Mac engine (training.engine: mlx) trains the language model "
+        f"alone, so the trained model could not be scored or exported. Choose a text model, "
+        f"train this one on a computer with an NVIDIA GPU, or train it on this Mac with "
+        f"--engine trl (training.engine: trl), which needs much more memory than the estimate "
+        f"shown for it on a Mac (32 GiB measured against an estimate of 23 GiB for "
+        f"google/gemma-4-E2B-it). The model was not downloaded.",
+        code="model_parts_unsupported",
+        facts={"model": model, "parts": parts},
+        remedies=({"choose": "model"},),
+    )
+
+
+def _experts(model: str) -> str | None:
+    """``key: count`` for the first expert count the model's ``config.json`` declares
+    (:func:`_config`), or ``None``."""
+    config = _config(model)
     for block in (config, config.get("text_config") or {}):
         for key in _EXPERT_KEYS:
             if isinstance(block.get(key), int) and block[key] > 0:
@@ -873,7 +1029,7 @@ def _train(
     ``trainer/dpo_trainer.py:90-92``, ``grpo_trainer.py:429-432``, ``:513``), where the TRL rows count
     every input token, so the one key would mean two things; the receipt leaves ``tokens_seen``
     out for the same reason."""
-    from actuator.adapters.trl.progress import TimeLeft
+    from actuator.adapters._time_left import TimeLeft
 
     command = [sys.executable, "-c", _CHILD, *command]
     # Unbuffered, so each report reaches the progress file as it is printed.

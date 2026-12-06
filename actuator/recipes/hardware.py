@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any
 
 __all__ = [
+    "Fit",
     "Machine",
     "colocated_share",
     "default_model",
@@ -49,6 +50,8 @@ __all__ = [
     "fits",
     "home",
     "host_memory",
+    "judge",
+    "mac_room",
     "placement_memory",
     "training_cards",
     "vllm_4bit_unavailable",
@@ -111,6 +114,43 @@ def host_memory() -> int | None:
     except (OSError, ValueError):  # the names are POSIX's; absent, the memory is unknown
         return None
     return total if total > 0 else None
+
+
+_METAL_READING = """\
+import importlib.util
+if importlib.util.find_spec("mlx") is not None:
+    import mlx.core as mx
+    info = mx.device_info() if hasattr(mx, "device_info") else mx.metal.device_info()
+    print(int(info["max_recommended_working_set_size"]))
+else:
+    import torch
+    print(int(torch.mps.recommended_max_memory()))
+"""
+_MAC_ROOM: list[int] = []
+
+
+def mac_room() -> int | None:
+    """The memory, in bytes, an Apple Silicon Mac lets its graphics work in: Metal's recommended
+    working set (``recommendedMaxWorkingSetSize``, about three quarters of the unified memory),
+    which mlx-lm's training sets as its wired limit (mlx-lm 0.32.2 ``tuner/trainer.py:231``,
+    ``utils.py:74-83``) and PyTorch reads as ``torch.mps.recommended_max_memory``; past it the Mac
+    pages memory out and training crawls (mlx-lm warns at 90% of it, ``generate.py:254-263``). The
+    room a plan is judged against on a Mac (``cli/launch._check_fit``, :func:`_mps_fit`). Read in a
+    process of its own (``recipes/`` imports neither library), of mlx where the engine installed
+    it, else of torch, and kept once read; ``None`` where neither is here."""
+    if not _MAC_ROOM:
+        try:
+            done = subprocess.run(
+                [sys.executable, "-c", _METAL_READING],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=120,
+            )
+            _MAC_ROOM.append(int(done.stdout.split()[-1]))
+        except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+            return None
+    return _MAC_ROOM[0]
 
 
 _PLACEMENT_READING = """\
@@ -244,34 +284,59 @@ def default_model(
     *,
     processes: int = 1,
     strict_eval: bool = False,
+    plain: bool = False,
 ) -> tuple[dict[str, Any] | None, str]:
     """``(the models.json entry, why)``: the model ``train`` trains when no ``--model`` is given,
-    and the one the web app preselects: the largest listed model whose fit (:func:`fits`) is
-    ``fits`` by a whole figure, an estimate with its activations or a measured peak; never one
-    whose fit rests on the floor alone, which stays listed with its fit for the user to choose.
-    ``document`` is the recipe being written (its ``model`` is replaced by each candidate);
-    ``None`` is LoRA SFT at ``train``'s defaults, the web app's train job. ``processes``: how
-    many the run trains in (``train --gpus``; the server's train job, 1). ``strict_eval``: when
-    True, also require a standalone 16-bit full-precision reload to fit (``--eval strict``); by
+    and the one the web app preselects: the largest listed model that can train the examples
+    (:func:`_trains`) whose fit (:func:`fits`) is ``fits`` by a whole figure, an estimate with
+    its activations; never one whose fit rests on the floor alone, which stays listed with its
+    fit for the user to choose. ``document`` is the recipe being written (its ``model`` is
+    replaced by each candidate; its ``transform.kind`` says what the model must train as);
+    ``None`` is LoRA SFT at ``train``'s defaults on text examples, the web app's train job (rows
+    with images name their model: ``train`` refuses them without one). ``processes``: how many
+    the run trains in (``train --gpus``; the server's train job, 1). ``strict_eval``: when True,
+    also require a standalone 16-bit full-precision reload to fit (``--eval strict``); by
     default (False) evaluation runs in-process in loaded precision with zero extra VRAM.
-    Never raises: the entry is ``None`` only when the list names no model for this machine's
-    class, and the reason then says so. On the CPU, and where none fits or none could be
-    checked, the smallest listed model, with the reason."""
+    ``plain``: ``why`` in words for a person using the app (no flag, no ``owner/repo@revision``),
+    else the command line's. Never raises: the entry is ``None`` only when the list names no
+    model for this machine's class that can train the examples, and the reason then says so. On
+    the CPU, and where none fits or none could be checked, the smallest such model, with the
+    reason."""
     words = _WORDS[machine.kind]
-    judged = _fits(machine, document, processes, strict_eval=strict_eval)
+    kind = ((document or {}).get("transform") or {}).get("kind")
+    judged = [
+        (row, whole)
+        for row, whole in _fits(machine, document, processes, strict_eval=strict_eval)
+        if _trains(row, kind)
+    ]
     listed = [row for row, _whole in judged]
+    here = {"mps": "this Mac", "cuda": "this computer's graphics card", "cpu": "this computer"}[
+        machine.kind
+    ]
     if not listed:
         return None, (
-            f"Actuator lists no model for {words}; choose one (--model "
-            f"owner/repo@revision, a Hugging Face model, pinned, or a local model directory)"
+            "Actuator lists no model for this computer that can train these examples; choose one."
+            if plain
+            else f"Actuator lists no model for {words} that can train these examples; choose one "
+            f"(--model owner/repo@revision, a Hugging Face model, pinned, or a local model "
+            f"directory)"
         )
     entries = {entry["id"]: entry for entry in _candidates(machine)}
     smallest = entries[listed[-1]["id"]]
     other = "--model owner/repo@revision trains another"
     if machine.kind == "cpu":
-        return smallest, f"the smallest of the models Actuator lists for {words}; {other}"
+        return smallest, (
+            "The smallest model Actuator lists, since this computer trains on its processor."
+            if plain
+            else f"the smallest of the models Actuator lists for {words}; {other}"
+        )
     for index, (row, whole) in enumerate(judged):
         if row["fit"] == "fits" and whole:
+            if plain:
+                return entries[row["id"]], (
+                    f"The largest model Actuator lists whose training, by the memory estimate, "
+                    f"fits {here} (about {row['peak_gib']:g} GiB)."
+                )
             # Larger ones that fit on the floor alone, said, since the list shows them as fitting.
             floor = [r["id"] for r, w in judged[:index] if r["fit"] == "fits" and not w]
             passed = (
@@ -283,6 +348,21 @@ def default_model(
                 f"the largest of the models Actuator lists for {words} whose "
                 f"{row['reason']}{passed}; {other}"
             )
+    # What Low Memory makes fit, said only where true: a larger listed model (``listed`` runs
+    # from the largest), or only this smallest one.
+    larger_low = any(row["fit"] == "fits_low_memory" for row in listed[:-1])
+    this_low = listed[-1]["fit"] == "fits_low_memory"
+    if plain:
+        return smallest, (
+            f"The smallest model Actuator lists, since none is known to fit {here}"
+            + (
+                " (a larger one fits with Low Memory)."
+                if larger_low
+                else " (it fits with Low Memory)."
+                if this_low
+                else "."
+            )
+        )
     reasons = {row["reason"] for row in listed}
     said = (
         next(iter(reasons))
@@ -291,13 +371,34 @@ def default_model(
     )
     low = (
         "; --low-memory makes a larger one fit"
-        if any(row["fit"] == "fits_low_memory" for row in listed)
+        if larger_low
+        else "; --low-memory makes it fit"
+        if this_low
         else ""
     )
     return smallest, (
         f"the smallest of the models Actuator lists for {words}: none is known to fit "
         f"({said}){low}; {other}"
     )
+
+
+def _trains(row: Mapping[str, Any], kind: str | None) -> bool:
+    """Whether the listed model of ``row`` can train examples by ``kind`` (``None``: SFT), as the
+    run's own check before anything is spent asks it (``adapters/trl/appliance``,
+    ``_refuse_quantized_base``): transformers' class for that kind takes the model's
+    configuration (``adapters.loading.trains``). A vision-language model with no text-only class
+    (``Qwen/Qwen2.5-VL-7B-Instruct``) cannot train text examples. Taken to train where that
+    cannot be asked (its configuration not readable here, or transformers not installed): the
+    run's own check reads it before anything is spent, and refuses it then."""
+    from actuator.recipes import memory
+
+    try:
+        config = memory.read_config(_spec(row))
+    except memory.Unavailable:
+        return True
+    from actuator.adapters.loading import trains
+
+    return trains(config, kind) is not False
 
 
 def fits(
@@ -317,11 +418,67 @@ def fits(
       (``strict_eval=False``), so 7B/8B QLoRA fits comfortably on 8-16 GiB consumer GPUs.
       When ``strict_eval=True`` (``--eval strict``), also checks that a standalone 16-bit
       full-precision evaluation reload fits within :func:`spill_bound`.
-    - ``mps``: uses the entry's measured peak on Apple Silicon when present, or estimates
-      unified-memory footprint generically via :func:`actuator.recipes.memory.estimate` for MLX.
+    - ``mps``: the plan's unified-memory estimate against the Mac's memory, by :func:`judge`,
+      the run's own check's rule (:func:`_mps_fit`).
     - ``cpu``: ``not_checked``: training on the CPU is slow, and its memory is not estimated.
     """
     return [row for row, _whole in _fits(machine, document, processes, strict_eval=strict_eval)]
+
+
+@dataclass(frozen=True)
+class Fit:
+    """:func:`judge`'s answer: ``fit`` (``fits``, ``fits_low_memory``, ``too_big`` or
+    ``not_checked``), ``here`` what each GPU (or the Mac) holds of the plan as written, and
+    ``low`` the same under ``--low-memory``'s levers (``None`` where they change nothing), each a
+    ``memory.Share``."""
+
+    fit: str
+    here: Any
+    low: Any | None
+
+
+def judge(
+    config: Mapping[str, Any],
+    s: Any,
+    card: int,
+    room: int,
+    processes: int = 1,
+    *,
+    offload: bool = False,
+) -> Fit:
+    """The one memory rule a plan is judged by, here and before it starts
+    (``cli/launch._check_fit``, the run's own check, which the plan preview asks): the
+    estimate's share of each of ``processes`` GPUs whose smallest holds ``card`` bytes
+    (``memory.share``), against ``room`` (the card, less a colocated vLLM's share; on a Mac its
+    unified memory). ``fits`` where the share at the plan's batch is within it; ``not_checked``
+    where the estimate counts no activations for the model and the least any batch needs
+    (``Share.floor``) is within it, so whether the batch fits is found when training starts;
+    otherwise ``fits_low_memory`` where ``--low-memory``'s levers bring a whole figure within it,
+    else ``too_big``. ``s`` is the plan's ``memory.Settings`` as loaded (``memory.as_loaded``)."""
+    from actuator.recipes import memory
+
+    here = memory.share(memory.estimate(config, s), processes, card, offload=offload)
+    low = (
+        memory.share(
+            memory.estimate(config, memory.low_memory(s)), processes, card, offload=offload
+        )
+        if memory.low_keys(s)
+        else None
+    )
+    if here.need is not None and here.need <= room:
+        fit = "fits"
+    elif here.need is None and here.floor <= room:
+        fit = "not_checked"
+    elif low is not None and low.need is not None and low.need <= room:
+        fit = "fits_low_memory"
+    else:
+        fit = "too_big"
+    return Fit(fit, here, low)
+
+
+def _spec(entry: Mapping[str, Any]) -> str:
+    """The model an entry names, as the Hub reads it: ``id@revision``, or ``id`` without one."""
+    return f"{entry['id']}@{entry['revision']}" if entry.get("revision") else str(entry["id"])
 
 
 def _fits(
@@ -331,8 +488,8 @@ def _fits(
     *,
     strict_eval: bool = False,
 ) -> list[tuple[dict[str, Any], bool]]:
-    """:func:`fits`' rows, each with whether its figure is whole: a measured peak, or an estimate
-    with its activation term; ``False`` for one that rests on the floor alone or was not checked
+    """:func:`fits`' rows, each with whether its figure is whole, an estimate with its activation
+    term; ``False`` for one that rests on the floor alone or was not checked
     (:func:`default_model`'s rule)."""
     candidates = _candidates(machine)
     if machine.kind == "cpu":
@@ -352,7 +509,10 @@ def _fits(
             for e in candidates
         ]
     if machine.kind == "mps":
-        return [_mps_fit(e, document, memory_gib, strict_eval=strict_eval) for e in candidates]
+        # This Mac is judged against what Metal lets its graphics use; a Mac described to this
+        # function (a test, another computer) against the memory described.
+        graphics = mac_room() if machine == detect() else int(memory_gib * _GIB)
+        return [_mps_fit(e, document, memory_gib, graphics) for e in candidates]
     return _cuda_fits(
         candidates,
         document,
@@ -380,7 +540,7 @@ def _row(entry: Mapping[str, Any], fit: str, peak: float | None, reason: str) ->
         "fit": fit,
         "peak_gib": None if peak is None else round(peak, 1),
         "reason": reason,
-        "downloaded": memory.downloaded(f"{entry['id']}@{entry['revision']}"),
+        "downloaded": memory.downloaded(_spec(entry)),
     }
 
 
@@ -388,127 +548,64 @@ def _mps_fit(
     entry: Mapping[str, Any],
     document: Mapping[str, Any] | None,
     memory_gib: float,
-    *,
-    strict_eval: bool = False,
+    graphics: int | None,
 ) -> tuple[dict[str, Any], bool]:
+    """An entry on this Mac, by :func:`judge`, the rule the run's own check uses
+    (``cli/launch._check_fit``): the estimate of the plan ``train`` writes with that model
+    (``document``'s settings; ``None``, LoRA SFT at ``train``'s defaults on the mlx engine)
+    against ``graphics``, the bytes the Mac lets its graphics use (:func:`mac_room`), at the batch
+    as written, since ``train`` fits no batch on a Mac (``train._fit_memory``). A figure
+    ``models.json`` lists for a model names no settings it was measured at, so it is never this
+    plan's figure."""
     from actuator.recipes import memory
 
-    peak = entry.get("peak_memory_gib")
-    if isinstance(peak, int | float):
-        where = entry.get("measured_on", "on Apple Silicon")
-        training = (document or {}).get("training") or {}
-        kind = ((document or {}).get("transform") or {}).get("kind")
-        plus = ""
-        if training.get("engine") == "mlx" and kind in ("dpo", "grpo"):
-            quantization = (document or {}).get("quantization")
-            try:
-                copy = (
-                    memory.weights(
-                        memory.read_config(f"{entry['id']}@{entry['revision']}"),
-                        quantization=quantization,
-                    )
-                    / _GIB
-                )
-            except memory.Unavailable as why:
-                return (
-                    _row(
-                        entry,
-                        "not_checked",
-                        None,
-                        f"its reference copy could not be counted ({why})",
-                    ),
-                    False,
-                )
-            peak += copy
-            plus = (
-                f" plus the {copy:.1f} GiB reference copy of the base mlx-lm-lora's {kind} holds"
-            )
-        measured = f"measured peak of a run ({entry['peak_memory_gib']:.1f} GiB, {where}){plus}"
-        if peak <= memory_gib:
-            return (
-                _row(
-                    entry,
-                    "fits",
-                    peak,
-                    f"{measured} fits this Mac's {memory_gib:.1f} GiB of unified memory",
-                ),
-                True,
-            )
-        return (
-            _row(
-                entry,
-                "too_big",
-                peak,
-                f"{measured} does not fit this Mac's {memory_gib:.1f} GiB of unified memory",
-            ),
-            True,
+    if graphics is None:
+        # The reading asks the training engine's libraries (`mac_room`: mlx, else torch); with
+        # neither installed that, not the Mac, is why it has no answer.
+        engine = any(importlib.util.find_spec(name) is not None for name in ("mlx", "torch"))
+        why = (
+            "this Mac did not say how much of its memory its graphics may use"
+            if engine
+            else "how much memory each model needs is known once the training engine is "
+            "installed: the app's Training Engine, or pip install 'actuator-train[mlx]'"
         )
-    # Generic unified-memory estimation for Apple Silicon models without a stored measurement.
+        return _row(entry, "not_checked", None, why), False
     try:
         settings = (
-            memory.train_default_settings(engine="mlx", device="mps", strict_eval=strict_eval)
+            memory.train_default_settings(engine="mlx", device="mps")
             if document is None
-            else memory.settings_of(_parsed(document), strict_eval=strict_eval)
+            else memory.settings_of(_parsed(document))
         )
-        config = memory.read_config(f"{entry['id']}@{entry['revision']}")
+        config = memory.read_config(_spec(entry))
         loaded = memory.as_loaded(config, settings)
-        e = memory.estimate(config, loaded)
+        judged = judge(config, loaded, graphics, graphics)
     except memory.Unavailable as why:
         return _row(entry, "not_checked", None, f"no estimate ({why})"), False
-    whole = e.activations is not None
-    room = memory_gib * _GIB
-    can_refit = (not _explicit_batch(document)) and memory.refittable(
-        loaded.kind, (document or {}).get("trainer_args")
+    here, low = judged.here, judged.low
+    figure = here.floor if here.need is None else here.need
+    least = "at least " if here.need is None else ""
+    said = (
+        f"estimated unified-memory peak, {least}{figure / _GIB:.1f} GiB ({memory.basis(loaded)}"
+        + ("; its activations are not counted" if here.need is None else "")
+        + ")"
     )
-
-    def mps_best(s: Any, est: Any) -> tuple[Any, int]:
-        used = est.peak if strict_eval else (est.floor if est.training is None else est.training)
-        if used <= room or not can_refit:
-            return s, used
-        found = memory.fit_batch(config, s, 1, int(room), int(room))
-        if found is None:
-            return s, used
-        fs, fe, _ = found
-        return fs, (fe.peak if strict_eval else (fe.floor if fe.training is None else fe.training))
-
-    eff_s, need_bytes = mps_best(loaded, e)
-    est_gib = need_bytes / _GIB
-    said = f"estimated unified-memory peak, {est_gib:.1f} GiB ({memory.basis(eff_s)})"
-    if need_bytes <= room:
-        return (
-            _row(
-                entry,
-                "fits",
-                est_gib,
-                f"{said}, fits this Mac's {memory_gib:.1f} GiB of unified memory",
-            ),
-            whole,
+    mac = (
+        f"the {graphics / _GIB:.1f} GiB of its {memory_gib:.1f} GiB of unified memory this Mac "
+        f"lets its graphics use"
+    )
+    if judged.fit == "fits":
+        reason = f"{said}, fits {mac}"
+    elif judged.fit == "not_checked":
+        reason = f"{said}, within {mac}; whether its batch fits is found when training starts"
+    elif judged.fit == "fits_low_memory" and low is not None and low.need is not None:
+        reason = (
+            f"{said}, does not fit {mac}; with --low-memory "
+            f"({memory.basis(memory.low_memory(loaded))}) it is {low.need / _GIB:.1f} GiB, "
+            f"which fits"
         )
-    lowered = memory.low_memory(loaded)
-    if lowered != loaded:
-        low_e = memory.estimate(config, lowered)
-        low_s, low_bytes = mps_best(lowered, low_e)
-        if low_bytes <= room:
-            return (
-                _row(
-                    entry,
-                    "fits_low_memory",
-                    est_gib,
-                    f"{said}, does not fit this Mac's {memory_gib:.1f} GiB of unified memory; "
-                    f"with --low-memory ({memory.basis(low_s)}) it is {low_bytes / _GIB:.1f} GiB, "
-                    f"which fits",
-                ),
-                whole,
-            )
-    return (
-        _row(
-            entry,
-            "too_big",
-            est_gib,
-            f"{said}, does not fit this Mac's {memory_gib:.1f} GiB of unified memory",
-        ),
-        whole,
-    )
+    else:
+        reason = f"{said}, does not fit {mac}"
+    return _row(entry, judged.fit, figure / _GIB, reason), here.need is not None
 
 
 def _explicit_batch(document: Mapping[str, Any] | None) -> bool:
@@ -586,7 +683,7 @@ def _cuda_fits(
     whole: dict[str, bool] = {}  # by id: whether the estimate has its activation term
     for entry in candidates:
         try:
-            config = memory.read_config(f"{entry['id']}@{entry['revision']}")
+            config = memory.read_config(_spec(entry))
             loaded = memory.as_loaded(config, settings)  # a 4-bit checkpoint's own quantization
             e = memory.estimate(config, loaded)
             # vLLM's copy of the model, as vllm_fits counts it, must fit the share it is given.

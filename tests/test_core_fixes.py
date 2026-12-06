@@ -15,6 +15,16 @@ import pytest
 
 from actuator.errors import ActuatorRefusal
 
+
+@pytest.fixture(autouse=True)
+def _no_model_download(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every run's download phase fetches the model first; these runs train nothing."""
+    from actuator.recipes import pipeline
+
+    monkeypatch.setattr(pipeline, "download", lambda recipe, *, on_bytes=None: None)
+    monkeypatch.setattr(pipeline, "_download_total", lambda recipe: 0)
+
+
 # ---------------------------------------------------------------------------
 # 1. Subprocess-launched runs: inside_launch routing, eval_mode=none, --judge
 # ---------------------------------------------------------------------------
@@ -277,7 +287,7 @@ def test_managed_env_cli_train_does_not_inject_fake_dataset_path(
         ),
     )
 
-    monkeypatch.setattr(_main, "_refuse_unavailable", lambda _r: None)
+    monkeypatch.setattr(_main, "_refuse_unavailable", lambda _r, **_: None)
     out_dir = tmp_path / "math-run"
     parser = _main.build_parser()
     args = parser.parse_args(
@@ -323,11 +333,11 @@ def test_managed_env_fast_pipeline_runs_without_split_refusal(
             "transform": {"kind": "grpo", "environment": "env:math-verify", "dataset": None},
             "budget": {"steps": 3},
             "eval_mode": "fast",
-            "preserve": [{"probe": "heldout", "setpoint": "no-regression"}],
         }
     )
 
-    # Validation must NOT refuse saying dataset (None) is not a training split.
+    # Validation must NOT refuse saying dataset (None) is not a training split. (A recipe that
+    # declares the held-out check beside an environment alone is refused: it has no examples.)
     pipeline.validate_document(recipe)
 
     captured: dict[str, Any] = {}

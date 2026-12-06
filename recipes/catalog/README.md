@@ -2,7 +2,7 @@
 
 Ready-to-run YAML recipes across **1B to 70B** models, single consumer GPUs, multi-GPU FSDP2 clusters, and Apple Silicon Macs.
 
-Every recipe uses validated defaults (`r=16, alpha=16, dropout=0.0, weight_decay=0.01`, effective batch 8 for SFT; safe `1e-5` learning rate for DPO/KTO/ORPO; `2048`-token completions for GRPO), rolling checkpoints enabled out of the box, and Actuator's single-process **Before/After Verdict**.
+Every recipe uses validated defaults (`r=16, alpha=16, dropout=0.0, weight_decay=0.01`, effective batch 8 for SFT; safe `1e-5` learning rate for DPO/KTO/ORPO; `2048`-token completions for GRPO), rolling checkpoints enabled out of the box, and, wherever a recipe trains on a dataset, Actuator's **Before/After Verdict** on examples held back from it, on one GPU or several (`actuator run RECIPE --dry-run` says on how many).
 
 ## Browse & Fetch from the CLI
 
@@ -13,8 +13,9 @@ actuator recipes list
 # Copy a recipe into your working directory so you can customize it
 actuator recipes fetch sft/qwen3-4b-qlora --out my-recipe.yaml
 
-# Run any recipe directly
-actuator run recipes/catalog/sft/qwen3-4b-qlora.yaml
+# Preview what a recipe will do (and on how many held-back examples it will be judged), then run it
+actuator run my-recipe.yaml --dry-run
+actuator run my-recipe.yaml
 ```
 
 Machine-readable metadata for every recipe lives in [index.json](index.json).
@@ -65,7 +66,7 @@ Machine-readable metadata for every recipe lives in [index.json](index.json).
 | [grpo-qwen3-8b-async-2gpu.yaml](rl/grpo-qwen3-8b-async-2gpu.yaml) | `Qwen/Qwen3-8B` | 2-GPU Async bf16 LoRA *(exp.)* | 24 GB × 2 | Dedicated vLLM server + async rollout pool + adaptive KL |
 | [grpo-verifiers-env.yaml](rl/grpo-verifiers-env.yaml) | `Qwen/Qwen3-8B` | `vf:` bf16 LoRA *(exp.)* | 24 GB × 2 | Prime Intellect `verifiers` adapter + token stitching |
 | [grpo-harbor-coding-agent.yaml](rl/grpo-harbor-coding-agent.yaml) | `Qwen/Qwen3-8B` | `harbor:` Docker RL *(exp.)* | 24 GB × 2 | Isolated container tests + timeout resilience |
-| [grpo-python-code-exec.yaml](rl/grpo-python-code-exec.yaml) | `Qwen/Qwen3-4B` | Built-in `env:python-exec` | 15 GB | Zero-config sandboxed Python runner + safety interlock |
+| [grpo-python-code-exec.yaml](rl/grpo-python-code-exec.yaml) | `Qwen/Qwen3-4B` | Built-in `env:python-exec` | 15 GB | Zero-config local Python subprocess runner + safety interlock |
 | [grpo-llm-judge-rubric.yaml](rl/grpo-llm-judge-rubric.yaml) | `Qwen/Qwen3-4B` | `judge:` rubric RL | 16 GB | Async LLM-as-a-judge reward + blind A/B Verdict |
 
 ## Knowledge Distillation (`distill/`)
@@ -75,15 +76,16 @@ Machine-readable metadata for every recipe lives in [index.json](index.json).
 | [distill-on-policy-14b-to-4b.yaml](distill/distill-on-policy-14b-to-4b.yaml) | `Qwen3-4B` ← `Qwen3-14B` | On-policy JSD | 48 GB | Student samples via vLLM; frozen teacher scores logits |
 | [distill-qlora-8b-to-3b.yaml](distill/distill-qlora-8b-to-3b.yaml) | `Llama-3.2-3B` ← `Llama-3.1-8B` | Off-policy QLoRA | 24 GB | Supervised + teacher KL on a single 24 GB card |
 
-## Merge, Remove Refusals & Export (`transform/`)
+## Merge (`transform/`)
 
-| Recipe | Tool / Target | Command | Highlights |
+These two files are mergekit configurations, read unchanged by `actuator merge`, not training recipes: check one with `actuator validate FILE`, then run `actuator merge FILE --out DIR [--data my-eval.jsonl]`, which merges the models it names and judges the result against each of them. Export each LoRA run as a merged model first (`actuator export RUN --merged --out RUN/merged`).
+
+| File | Tool | Command | Highlights |
 | --- | --- | --- | --- |
 | [merge-slerp-qwen3-8b.yaml](transform/merge-slerp-qwen3-8b.yaml) | SLERP (`mergekit`) | `actuator merge ...` | Layer-wise attention/MLP interpolation + parent Verdict |
 | [merge-ties-llama3.1-8b.yaml](transform/merge-ties-llama3.1-8b.yaml) | TIES (`mergekit`) | `actuator merge ...` | Sign-consensus multi-model merge + parent Verdict |
-| [abliterate-qwen3-8b.yaml](transform/abliterate-qwen3-8b.yaml) | Refusal removal (`heretic`) | `actuator abliterate ...` | Reports refusal drop, KL drift, and format preservation |
-| [export-gguf-ollama.yaml](transform/export-gguf-ollama.yaml) | GGUF + Ollama | `actuator export --gguf ...` | Multi-level quantization + imatrix + auto-judged against 16-bit |
-| [export-vllm-fp8.yaml](transform/export-vllm-fp8.yaml) | vLLM (`llm-compressor`) | `actuator export --vllm ...` | `FP8_DYNAMIC` or `W4A16` production serving checkpoint |
+
+Removing refusals and exporting take no file: `actuator abliterate MODEL --out DIR [--data FILE]` removes refusals with heretic and judges the result, and `actuator export RUN --gguf` (with `--quant`, `--imatrix`, `--ollama NAME`) or `actuator export RUN --vllm FP8_DYNAMIC` writes a quantized model; see the [export guide](../../docs/export.md).
 
 ## Customizing Any Recipe
 

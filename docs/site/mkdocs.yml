@@ -33,6 +33,7 @@ nav:
   - Desktop & Web UI: docs/desktop.md
   - Python SDK & API: docs/python-sdk.md
   - Reference Hub: docs/usage.md
+  - Release Notes (v0.2.3): docs/releases/v0.2.3.md
   - Release Notes (v0.2.2): docs/releases/v0.2.2.md
   - Release Notes (v0.2.1): docs/releases/v0.2.1.md
   - Release Notes (v0.2.0): docs/releases/v0.2.0.md
@@ -51,6 +52,7 @@ exclude_docs: |
   !/docs/desktop.md
   !/docs/python-sdk.md
   !/docs/usage.md
+  !/docs/releases/v0.2.3.md
   !/docs/releases/v0.2.2.md
   !/docs/releases/v0.2.1.md
   !/docs/releases/v0.2.0.md

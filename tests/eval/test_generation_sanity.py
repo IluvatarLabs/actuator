@@ -7,6 +7,8 @@ automatically and block certification even when teacher-forced NLL improves.
 
 from __future__ import annotations
 
+import pytest
+
 from actuator.audit.shipgate import ship_gate
 from actuator.eval.heldout import HeldoutScore, block, recommend_split
 from actuator.eval.sanity import (
@@ -53,7 +55,7 @@ class TestRepetitionAndGarbageDetection:
 
 class TestGenerationSanityBlocksCertification:
     def test_looping_model_with_improved_nll_never_certifies(self) -> None:
-        """Teacher-forced NLL drops cleanly on 50/50 rows, yet trained greedy reply loops infinitely.
+        """Teacher-forced NLL drops cleanly on 50/50 rows, yet every trained greedy reply loops.
 
         Verdict MUST mark status='generation_warning' and certified=False!
         """
@@ -67,19 +69,12 @@ class TestGenerationSanityBlocksCertification:
             "Python uses indentation to define code blocks.",
             "Mars is the fourth planet from the Sun.",
         )
-        looping_reply = "The capital of France is Paris. " * 120
-        trained_answers = (
-            looping_reply,
-            "Water boils at 100 degrees Celsius.",
-            "Two plus two equals four.",
-            "Python uses indentation to define code blocks.",
-            "Mars is the fourth planet from the Sun.",
-        )
+        trained_answers = tuple((answer + " ") * 120 for answer in base_answers)
         base_score = HeldoutScore(
-            "nll", tuple(base_nll), base_answers, answers_eos=(True, True, True, True, True)
+            "nll", tuple(base_nll), base_answers, answers_eos=(True,) * 5
         )
         trained_score = HeldoutScore(
-            "nll", tuple(trained_nll), trained_answers, answers_eos=(False, True, True, True, True)
+            "nll", tuple(trained_nll), trained_answers, answers_eos=(False,) * 5
         )
 
         sanity = check_generation_sanity(
@@ -89,10 +84,10 @@ class TestGenerationSanityBlocksCertification:
             eos_trained=trained_score.answers_eos,
         )
         assert sanity.passed is False
-        assert sanity.loop_count_trained == 1
+        assert sanity.loop_count_trained == 5
+        assert sanity.failed_only_trained == 5
         assert sanity.eos_rate_base == 1.0
-        assert sanity.eos_rate_trained == 0.8
-        assert sanity.warnings
+        assert sanity.eos_rate_trained == 0.0
 
         verdict = ship_gate({"heldout": (base_score, trained_score)})
         assert verdict.status == "generation_warning"
@@ -113,7 +108,47 @@ class TestGenerationSanityBlocksCertification:
             shown=[],
         )
         assert held_block["generation_sanity"]["passed"] is False
-        assert held_block["generation_sanity"]["loop_count_trained"] == 1
+        assert held_block["generation_sanity"]["loop_count_trained"] == 5
+
+    def test_one_more_looping_reply_than_the_original_is_not_a_verdict(self) -> None:
+        """The 0.2.3 audit's run: 3 of 8 trained replies looped against 2 of 8 original ones
+        (two of them on the same prompts). A one-reply difference at eight replies is what
+        greedy decoding gives by chance, so it must not decide the outcome."""
+        loop = "Turkey and bacon and egg and cheese wrap. " * 40
+        base = [loop, loop, *[f"A clean answer number {i}." for i in range(6)]]
+        trained = [loop, loop, loop, *[f"Another clean answer {i}." for i in range(5)]]
+        sanity = check_generation_sanity(
+            base, trained, eos_base=[True] * 8, eos_trained=[False, True, True, *[True] * 5]
+        )
+        assert (sanity.loop_count_base, sanity.loop_count_trained) == (2, 3)
+        assert sanity.passed is True
+
+    @pytest.mark.parametrize(
+        ("n", "trained", "original", "flagged"),
+        [
+            (5, 4, 0, True),  # main's "EOS collapsed from 100% to 20%": must still be caught
+            (5, 3, 1, True),
+            (5, 3, 2, False),
+            (5, 2, 1, False),  # notebook 01's run in the 0.2.3 audit
+            (8, 4, 2, True),
+            (8, 6, 1, True),
+            (8, 7, 2, True),
+            (8, 3, 2, False),  # the shipped recipe's run in the 0.2.3 audit
+        ],
+    )
+    def test_replies_that_do_not_stop_on_half_or_more(
+        self, n: int, trained: int, original: int, flagged: bool
+    ) -> None:
+        """Half or more of the checked replies not stopping, and two more than the original's,
+        is a collapse at any count of replies; a reply more than the original is not."""
+        answers = [f"A clean answer number {i}." for i in range(n)]
+        sanity = check_generation_sanity(
+            answers,
+            answers,
+            eos_base=[i >= original for i in range(n)],
+            eos_trained=[i >= trained for i in range(n)],
+        )
+        assert sanity.passed is not flagged
 
     def test_eos_collapse_without_loops_still_blocks_certification(self) -> None:
         base_answers = tuple(f"Clean concise answer number {i}." for i in range(5))
@@ -131,7 +166,7 @@ class TestGenerationSanityBlocksCertification:
         assert sanity.passed is False
         assert sanity.eos_rate_base == 1.0
         assert sanity.eos_rate_trained == 0.0
-        assert any("EOS" in w for w in sanity.warnings)
+        assert sanity.failed_only_trained == 5
 
     def test_empty_reply_collapse_detected(self) -> None:
         base_answers = ("Hello world.", "Another reply.", "Third reply.", "Fourth reply.", "Fifth reply.")

@@ -31,8 +31,22 @@ __all__ = [
     "score_plan_with_backend",
 ]
 
-DEFAULT_ANSWER_FLOOR = 128
-"""Default minimum greedy generation token limit for held-out answer previews."""
+def answer_bound(model_path: str | Path) -> int:
+    """How long a checked reply may run when the plan sets no bound (the ``nll`` and ``margin``
+    checks): the model's own longest reply (its ``generation_config.json``'s
+    ``max_new_tokens``), raised to ``heldout.ANSWER_FLOOR`` where it sets less or none, the
+    NVIDIA scorer's rule (``measure._heldout``), so a reply is cut where it is cut there and the
+    stop check (``answers_eos``) means the same on both engines."""
+    from actuator.eval.heldout import ANSWER_FLOOR
+
+    path = Path(model_path) / "generation_config.json"
+    own = None
+    if path.is_file():
+        try:
+            own = json.loads(path.read_text(encoding="utf-8")).get("max_new_tokens")
+        except (OSError, ValueError):
+            own = None
+    return max(own if isinstance(own, int) else 0, ANSWER_FLOOR)
 
 
 def render_row_pairs(row: Mapping[str, Any], metric: str) -> list[tuple[Any, Any]]:
@@ -68,24 +82,31 @@ def score_plan_with_backend(
     plan: Mapping[str, Any],
     *,
     score_pair: Callable[[Any, Any, Mapping[str, Any]], tuple[float, int]],
-    generate_text: Callable[[Sequence[Mapping[str, Any]], int], list[str]],
+    generate_text: Callable[[Sequence[Mapping[str, Any]], int], tuple[list[str], list[bool]]],
     tokenize_ids: Callable[[str], list[int]] | None = None,
+    default_bound: int | None = None,
 ) -> dict[str, Any]:
     """Evaluate a held-out ``plan`` using injected ``(score_pair, generate_text)`` callables.
 
     ``score_pair(prompt, answer, row)`` returns ``(sum_logprob, token_count)`` over the answer
     tokens (matching ``measure._heldout``'s sign convention: negative NLL sum).
+    ``generate_text(rows, bound)`` returns each row's reply and whether it ended on the model's
+    end token (``True``) or ran to ``bound`` (``False``), recorded as ``answers_eos`` as the
+    NVIDIA scorer records them (``measure._heldout``), for the reply check's stop test.
+    ``bound``: the plan's ``max_new_tokens``, else ``default_bound`` (:func:`answer_bound`).
     """
     rows = list(plan.get("rows") or ())
     metric = str(plan.get("metric", "nll"))
     examples = int(plan.get("examples", 0) or 0)
     shown = rows[:examples]
-    bound = int(plan.get("max_new_tokens") or DEFAULT_ANSWER_FLOOR)
+    from actuator.eval.heldout import ANSWER_FLOOR
+
+    bound = int(plan.get("max_new_tokens") or default_bound or ANSWER_FLOOR)
 
     if metric == "reward":
         samples = int(plan.get("samples") or 1)
         expanded = [row for row in rows for _ in range(samples)]
-        completions = generate_text(expanded, bound) if expanded else []
+        completions, stopped = generate_text(expanded, bound) if expanded else ([], [])
         ids = (
             [tokenize_ids(text) for text in completions]
             if tokenize_ids is not None
@@ -96,6 +117,7 @@ def score_plan_with_backend(
             "completions": completions,
             "completion_ids": ids,
             "answers": completions[: len(shown) * samples : samples],
+            "answers_eos": stopped[: len(shown) * samples : samples],
             "samples": samples,
             "scorer": "mlx_native",
         }
@@ -124,11 +146,12 @@ def score_plan_with_backend(
             else:
                 values.append(logp if row.get("label", True) else -logp)
 
-    answers = generate_text(shown, bound) if shown else []
+    answers, stopped = generate_text(shown, bound) if shown else ([], [])
     return {
         "metric": metric,
         "values": values,
         "answers": answers,
+        "answers_eos": stopped,
         "scorer": "mlx_native",
     }
 
@@ -161,25 +184,54 @@ def _render_text(tokenizer, item, *, add_generation_prompt=False, tools=None, te
     return str(item)
 
 
+def _common_prefix(a, b):
+    idx = 0
+    while idx < min(len(a), len(b)) and a[idx] == b[idx]:
+        idx += 1
+    return idx
+
+
 def _encode_pair(tokenizer, prompt, answer, row, max_length):
     tools = row.get("tools")
     tkw = row.get("chat_template_kwargs")
     eos = getattr(tokenizer, "eos_token", "") or ""
+    own = None
+    # Text the chat template wrote holds its own special tokens (a Llama or Mistral template
+    # writes the beginning-of-text token), so it is encoded without adding them again, as
+    # mlx-lm's trainer encodes it (apply_chat_template's tokenize=True); a plain text row is
+    # encoded with them, as mlx-lm's trainer encodes a text row.
+    templated = not (isinstance(prompt, str) and isinstance(answer, str))
     if isinstance(prompt, list) and isinstance(answer, list):
         prompt_text = _render_text(tokenizer, prompt, add_generation_prompt=True, tools=tools, template_kwargs=tkw)
         full_text = _render_text(tokenizer, list(prompt) + list(answer), add_generation_prompt=False, tools=tools, template_kwargs=tkw)
-    elif isinstance(prompt, str) and isinstance(answer, str):
+        # Where the answer's own tokens start (measure._own_start): the first token that changes
+        # when the answer is replaced by a stand-in, so what the template writes before every
+        # answer (an empty thinking block) is never scored.
+        role = answer[0].get("role", "assistant") if answer else "assistant"
+        own = [
+            tokenizer.encode(_render_text(tokenizer, list(prompt) + [{"role": role, "content": probe}], tools=tools, template_kwargs=tkw), add_special_tokens=False)
+            for probe in ("A", "B")
+        ]
+    elif not templated:
         prompt_text = prompt
         full_text = prompt + answer + ("" if not eos or answer.endswith(eos) else eos)
     else:
         prompt_text = _render_text(tokenizer, prompt, add_generation_prompt=True, tools=tools, template_kwargs=tkw)
         ans_text = _render_text(tokenizer, answer, add_generation_prompt=False, tools=tools, template_kwargs=tkw)
         full_text = prompt_text + ans_text
-    prompt_ids = tokenizer.encode(prompt_text) if prompt_text else []
-    full_ids = tokenizer.encode(full_text) if full_text else []
+    prompt_ids = tokenizer.encode(prompt_text, add_special_tokens=not templated) if prompt_text else []
+    full_ids = tokenizer.encode(full_text, add_special_tokens=not templated) if full_text else []
     if len(full_ids) < 2:
         return [], 0
     prompt_len = min(len(prompt_ids), len(full_ids))
+    if own is not None:
+        # From where the prompt and the full rendering part (a template may render the prompt
+        # alone differently, as Mistral's places the system prompt only in a final user turn),
+        # moved on past what the template writes before every answer: measure._own_start.
+        prompt_len = max(
+            _common_prefix(prompt_ids, full_ids),
+            min(_common_prefix(full_ids, probe) for probe in own),
+        )
     if max_length and len(full_ids) > max_length:
         cut = len(full_ids) - max_length
         full_ids = full_ids[cut:]
@@ -222,24 +274,52 @@ def _question_prompt(tokenizer, row):
     return ""
 
 
-def _generate_mlx(model, tokenizer, rows, max_tokens):
+def _generate_mlx(model, tokenizer, rows, max_tokens, context=None):
+    # Each reply and whether it ended on one of the model's end tokens ("stop") or ran to
+    # max_tokens ("length"): mlx-lm's own finish_reason (generate.py stream_generate). No reply
+    # runs past what the model's context leaves after its prompt (measure.greedy's rule).
     sampler = make_sampler(temp=0.0)
-    out = []
+    out, stopped = [], []
     for row in rows:
         prompt_text = _question_prompt(tokenizer, row)
         if not prompt_text:
             out.append("")
+            stopped.append(True)
             continue
-        text = mlx_lm.generate(
+        room = max_tokens
+        if context:
+            # The prompt's tokens as stream_generate encodes them (mlx-lm generate.py): the
+            # beginning-of-text token added only where the text does not start with it.
+            bos = getattr(tokenizer, "bos_token", None)
+            ids = tokenizer.encode(prompt_text, add_special_tokens=bos is None or not prompt_text.startswith(bos))
+            room = min(max_tokens, context - len(ids))
+        if room <= 0:  # the prompt fills the context: an empty answer, as measure.greedy gives
+            out.append("")
+            stopped.append(False)
+            continue
+        text, reason = "", None
+        for response in mlx_lm.stream_generate(
             model,
             tokenizer,
             prompt=prompt_text,
-            max_tokens=max_tokens,
+            max_tokens=room,
             sampler=sampler,
-            verbose=False,
-        )
+        ):
+            text += response.text
+            reason = response.finish_reason
         out.append(text)
-    return out
+        stopped.append(reason == "stop")
+    return out, stopped
+
+
+def _context(model_path):
+    cfg_path = Path(model_path) / "config.json"
+    if not cfg_path.is_file():
+        return None
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg = cfg.get("text_config") or cfg
+    value = cfg.get("max_position_embeddings")
+    return value if isinstance(value, int) and value > 0 else None
 
 
 def _detect_dtype(model_path):
@@ -254,15 +334,18 @@ def _detect_dtype(model_path):
     return "bfloat16"
 
 
-def _run_one(model, tokenizer, plan, dtype_name):
-    from actuator.adapters.mlx.eval import score_plan_with_backend
+def _run_one(model, tokenizer, plan, dtype_name, model_path):
+    from actuator.adapters.mlx.eval import answer_bound, score_plan_with_backend
 
     max_length = int(plan.get("max_length") or 2048)
     heldout = score_plan_with_backend(
         plan,
         score_pair=lambda p, a, r: _score_pair_mlx(model, tokenizer, p, a, r, max_length),
-        generate_text=lambda rs, bound: _generate_mlx(model, tokenizer, rs, bound),
-        tokenize_ids=lambda text: list(tokenizer.encode(text)),
+        generate_text=lambda rs, bound: _generate_mlx(model, tokenizer, rs, bound, _context(model_path)),
+        # A reply's own tokens, with no beginning-of-text token added: the general engine's
+        # completion_ids (measure.py, add_special_tokens=False), the reward functions' input.
+        tokenize_ids=lambda text: list(tokenizer.encode(text, add_special_tokens=False)),
+        default_bound=answer_bound(model_path),
     )
     if hasattr(mx, "clear_cache"):
         mx.clear_cache()
@@ -283,17 +366,17 @@ def main():
     dtype_name = _detect_dtype(model_path)
     if pair_mode and adapter_path:
         base_model, tokenizer = mlx_lm.load(model_path)
-        baseline = _run_one(base_model, tokenizer, plan, dtype_name)
+        baseline = _run_one(base_model, tokenizer, plan, dtype_name, model_path)
         del base_model
         if hasattr(mx, "clear_cache"):
             mx.clear_cache()
         trained_model, tokenizer = mlx_lm.load(model_path, adapter_path=adapter_path)
-        trained = _run_one(trained_model, tokenizer, plan, dtype_name)
+        trained = _run_one(trained_model, tokenizer, plan, dtype_name, model_path)
         result = {"baseline": baseline, "trained": trained}
     else:
         kwargs = {"adapter_path": adapter_path} if adapter_path else {}
         model, tokenizer = mlx_lm.load(model_path, **kwargs)
-        result = _run_one(model, tokenizer, plan, dtype_name)
+        result = _run_one(model, tokenizer, plan, dtype_name, model_path)
     out_path.write_text(json.dumps(result), encoding="utf-8")
 
 

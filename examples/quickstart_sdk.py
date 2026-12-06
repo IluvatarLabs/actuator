@@ -10,6 +10,9 @@ Pass ``--run`` with a local or Hub model to execute the single-process training
 and Before/After Verdict pipeline end to end:
 
     python examples/quickstart_sdk.py --run --model Qwen/Qwen3-4B --out runs/sdk-quickstart
+
+Without ``--model`` it trains a tiny random-weight test model: the whole pipeline runs in
+about a minute, and its sample reply is noise.
 """
 
 from __future__ import annotations
@@ -22,8 +25,7 @@ from actuator.recipes.catalog import list_catalog
 
 DEFAULT_DATA = Path(__file__).resolve().parent / "data" / "tiny-sft.jsonl"
 DEFAULT_MODEL = (
-    "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
-    "@4b10ebee6e13a2669155516652960f50984399fd"
+    "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5@4b10ebee6e13a2669155516652960f50984399fd"
 )
 
 
@@ -47,9 +49,9 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--engine",
-        default="actuator",
+        default=None,
         choices=("actuator", "unsloth", "trl", "mlx"),
-        help="Training engine.",
+        help="Training engine (default: the one for this computer, actuator on NVIDIA, mlx on a Mac).",
     )
     parser.add_argument(
         "--out",
@@ -82,7 +84,6 @@ def main() -> int:
         preset=args.preset,
         engine=args.engine,
         eval_mode="fast",
-        preserve_kl=0.05,
         out=args.out,
         overwrite=True,
         dry_run=not args.run,

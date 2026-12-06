@@ -490,6 +490,7 @@ class JsonSchemaEnvironment(RolloutEnvironment):
     """Strict JSON validity + JSON Schema conformance RL environment."""
 
     name = "json-schema"
+    title = "JSON Output"
     description = "Strict JSON validity, required fields, and recursive JSON Schema conformance."
     multi_turn = False
     max_turns = 1

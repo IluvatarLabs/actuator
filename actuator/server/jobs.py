@@ -7,17 +7,41 @@ cleanly when a job ends and worker faults cannot take down the server.
 Each job's state is mirrored atomically to ``<root>/<id>/job.json``. On startup, any
 corrupt ``job.json`` is quarantined into ``<root>/corrupt/`` with a warning instead of
 preventing the server from booting.
+
+A job's process outlives a server that dies (it runs in a session of its own), so the next
+server on the same folder takes it up: each job's process (``server/runner.py``, which runs the
+command and writes down its exit code) is recorded in ``<root>/<id>/process.json`` with its
+start time, and a job found running whose process is still the one recorded (the same id, the
+same start time and, where recorded (Linux), the same boot, so a reused id is never taken for it)
+and is this job's runner (its command line holds ``actuator.server.runner`` and
+``<job id>/exit_code`` or ``<job id>\\exit_code``, :func:`_runner_line`) is shown running, with
+its progress, can be stopped and kept or cancelled, and its record is finished with the code it
+ended with, at the time its runner wrote that code. A process that is not the job's runner is
+never adopted or signalled. A job is ``lost`` where its process has gone without a code, or
+where a process of it could not be ended. A record whose id is not a canonical UUID, or not its
+folder's name, is set aside as a broken one is, and nothing is done on its word.
+
+A job's command never outlives its runner unseen: on Linux the kernel sends it SIGTERM when the
+runner ends (``server/runner.py``); on every POSIX system, once the server finds the runner gone
+it ends what is left of the job's process group (:func:`_end_group`) and the job's log says so.
+
+Each run (:data:`NUMBERED`) is given its number in its project when it is created
+(``run_number``: one more than the highest that project has ever given, kept in
+``<root>/projects.json`` so a number is never given twice, after a removal or a restart).
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
+import functools
 import json
 import logging
 import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -28,23 +52,22 @@ from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import suppress
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from actuator.data.rows import SUFFIXES
 from actuator.errors import ActuatorRefusal
-from actuator.recipes import named
+from actuator.recipes import named, train
 
 try:
     import fcntl
 except ImportError:  # Windows
     fcntl = None  # type: ignore[assignment]
 
-#: Job kind -> CLI tokens before its source.
+#: Job kind -> CLI words before its source.
 COMMANDS: dict[str, list[str]] = {
     "recipe": ["run"],
-    "workflow": ["run-workflow"],
     "search": ["search"],
     "train": ["train", "--data"],
     "generate": ["data", "generate"],
@@ -57,13 +80,10 @@ COMMANDS: dict[str, list[str]] = {
     "data-validate": ["data", "validate"],
     "data-split": ["data", "split"],
     "data-filter": ["data", "filter"],
-    "import-native-run": ["import-native-run"],
 }
 
 #: Flag that receives the server-chosen report directory (None when the command writes none).
 REPORT_FLAGS: dict[str, str | None] = {kind: "--out" for kind in COMMANDS} | {
-    "workflow": "--report",
-    "import-native-run": "--output",
     "push": None,
     "data-validate": None,
 }
@@ -75,128 +95,44 @@ SOURCE_KEYS: dict[str, str] = {
     "push": "artifact",
     "eval": "artifact",
     "abliterate": "model",
-    "import-native-run": "artifact",
 }
 
 FOLDER_SOURCES = ("export", "push", "eval")
 ROWS_KINDS = ("train", "data-validate", "data-split", "data-filter")
-FORMATS = ("gguf", "torchao", "vllm", "mlx", "adapter")
+FORMATS = ("gguf", "merged", "torchao", "vllm", "mlx", "adapter")
 AGAIN_KINDS = ("train", "recipe")
 DOORS = ("merge", "abliterate")
-BY_JOB = ("export", "push")
-RUNS = (
-    "train",
-    "recipe",
-    "resume",
-    "search",
-    "workflow",
-    "merge",
-    "abliterate",
-    "import-native-run",
+BY_JOB = ("export", "push", "eval")
+RUNS = ("train", "recipe", "resume", "search", "merge", "abliterate")
+NUMBERED = tuple(
+    kind
+    for kind in COMMANDS
+    if kind not in ("export", "push", "generate", "data-validate", "data-split", "data-filter")
 )
+"""The kinds a project lists as its runs (the app's ``isRun``: every attempt at a model, a judging
+on another test among them), each given a ``run_number`` when it is created; the others are jobs
+on a run, numbered ``null``."""
 PROJECT_LIMIT = 80
 
-OPTIONS: dict[str, dict[str, Any]] = {
-    "train": {
-        "model": "--model",
-        "goal": "--goal",
-        "mode": {name: f"--{name}" for name in named.modes()},
-        "recipe": {name: f"--recipe={name}" for name in named.available()},
-        "reward": "--reward",
-        "teacher": "--teacher",
-        "eval": "--eval",
-        "gpus": "--gpus",
-        "dev": "--dev",
-        "unseen": "--unseen",
-        "engine": "--engine",
-        "export": "--export",
-        "preserve_kl": "--preserve-kl",
-        "adaptive_kl": "--adaptive-kl",
-        "adaptive_entropy": "--adaptive-entropy",
-        "replay_mix": "--replay-mix",
-        "judge": "--judge",
-    },
-    "export": {
-        "converter": "--converter",
-        "ollama": "--ollama",
-        "quant": "--quant",
-        "bits": "--bits",
-        "group_size": "--group-size",
-        "method": "--method",
-        "base": "--base",
-        "dtype": "--dtype",
-    },
-    "generate": {
-        "documents": "--documents",
-        "best_of": "--best-of",
-        "reward": "--reward",
-    },
-    "push": {
-        "repo": "--repo",
-        "commit_message": "--commit-message",
-    },
-    "eval": {
-        "data": "--data",
-        "against": "--against",
-        "tokenizer": "--tokenizer",
-        "device": "--device",
-        "dtype": "--dtype",
-        "max_new_tokens": "--max-new-tokens",
-        "batch_size": "--batch-size",
-    },
-    "merge": {"data": "--data"},
-    "abliterate": {"data": "--data"},
-    "data-validate": {"method": "--method", "model": "--model"},
-    "data-split": {
-        "method": "--method",
-        "seed": "--seed",
-        "dev": "--dev",
-        "unseen": "--unseen",
-        "near_duplicates": "--near-duplicates",
-    },
-    "data-filter": {"model": "--model", "reward": "--reward", "samples": "--samples"},
-    "import-native-run": {
-        "host": "--host",
-        "input_model": "--input-model",
-        "input_tokenizer": "--input-tokenizer",
-        "artifact_kind": "--artifact-kind",
-        "tokenizer": "--tokenizer",
-        "reason": "--reason",
-        "budget_seconds": "--budget-seconds",
-    },
-}
-
-LISTS: dict[str, dict[str, str]] = {
-    "eval": {"task": "--task"},
-}
-
-SWITCHES: dict[str, dict[str, str]] = {
-    "train": {
-        "fsdp_offload": "--fsdp-offload",
-        "verbose": "--verbose",
-        "full_finetuning": "--full-finetuning",
-        "no_eval": "--no-eval",
-        "verify_export": "--verify-export",
-        "strict_gate": "--strict-gate",
-        "early_stop": "--early-stop",
-        "canary": "--canary",
-    },
-    "generate": {
-        "pairs": "--pairs",
-    },
-    "export": {
-        "imatrix": "--imatrix",
-        "export_anyway": "--export-anyway",
-        "no_judge": "--no-judge",
-    },
-    "push": {
-        "private": "--private",
-        "export_anyway": "--export-anyway",
-    },
-    "eval": {
-        "no_thinking": "--no-thinking",
-    },
-}
+SERVER_FLAGS = frozenset(
+    {"--out", "--output", "--report", "--dry-run", "--json", "--overwrite", "--live", "--new-run-id"}
+)
+"""Flags the server sets itself, so no request sets them: the report folder (a new one for each
+job, so nothing is ever overwritten), the preview's read-only dry run, and the terminal's own
+display."""
+OWNED: dict[str, frozenset[str]] = {"train": frozenset({"--data"})}
+"""Per kind, a flag the request sets by another field: train's ``--data`` carries the source
+(``source_path``, ``source_text``, ``source_hub``) and ``more_sources``."""
+RESERVED = frozenset(
+    {
+        "kind", "project", "again_from", "source_path", "source_text", "source_name",
+        "source_hub", "artifact", "job", "out", "format", "mode", "overrides", "more_sources",
+    }
+)
+"""Request fields that are the server's own, never read as a command's option."""
+SPEC_FIELDS = ("backend", "model", "endpoint", "max_new_tokens")
+"""Documents to examples: the generation spec the server writes from these fields
+(``recipes.data.GenerateSpec``), with ``documents`` and ``count`` passed as flags."""
 
 TRAIN_SUFFIXES = tuple(s for s in SUFFIXES if s != ".parquet")
 
@@ -213,8 +149,9 @@ SUMMARY_KEYS = (
     "started_at",
     "finished_at",
     "request",
+    "run_number",
 )
-LATER_KEYS: dict[str, Any] = {"request": None}
+LATER_KEYS: dict[str, Any] = {"request": None, "run_number": None}
 OPTIONAL_KEYS: dict[str, Any] = {
     "lost": False,
     "stop_requested": False,
@@ -224,10 +161,36 @@ OPTIONAL_KEYS: dict[str, Any] = {
 
 LOG_NAME = "stdout.log"
 REFUSAL_NAME = "refusal.json"
+PROCESS_NAME = "process.json"
+"""A running job's process, ``{"pid", "started", "tasks", "boot_id"}``: the runner's process id,
+its start time as :func:`_started` reads it, the job's task folder and, on Linux, the boot it
+started in (:func:`_boot_id`; absent elsewhere and in records written before it was kept), so the
+next server can take the job up (:meth:`JobStore._take_up`). The desktop shell reads the
+process id, the start time and the boot to stop a run on quitting, holds the process to the same
+checks as :func:`_is_runner` and :func:`_running` before any signal, and computes the start time
+exactly as :func:`_started` does (on macOS, ``ps`` run with :data:`_PS_ENV`)."""
+EXIT_NAME = "exit_code"
+"""The exit code of a job's command, written by ``server/runner.py`` when it ends."""
+PROJECTS_NAME = "projects.json"
+"""Each project's own record, ``{name: {"last_run_number": N}}``: the highest run number the
+project has given (:meth:`JobStore._number`)."""
+TASKS_PREFIX = "actuator-job-"
+"""A job's task folder is ``<temp>/actuator-job-<job id>-<random>`` (``tempfile.mkdtemp``): the
+only folder the server deletes by a path read from a job's files (:func:`_own_tasks`)."""
+RUNNER = "actuator.server.runner"
+WATCH_EVERY = 1.0
+_UNENDED = (
+    "Actuator could not end every process of this job: one still ran after it was sent the "
+    "signal no process can refuse. Restart the computer to end it."
+)
+"""Seconds between looks at a taken-up job's process."""
 LOCK_NAME = ".serve.lock"
 REMOVING = ".removing-"
 QUARANTINE_DIR = "corrupt"
 EXIT_WAIT = 5.0
+KILL_WAIT = 10.0
+"""Seconds a process group is given to be gone after SIGKILL, which no process can refuse; one
+still there after this is stuck in the system (a driver, a disk that does not answer)."""
 KEEPS = ("train", "recipe", "resume")
 
 logger = logging.getLogger(__name__)
@@ -288,227 +251,6 @@ def columns_flag(columns: Any) -> str:
     return "--columns=" + ",".join(f"{key}={value}" for key, value in columns.items())
 
 
-_CONTROL_KEYS = frozenset(
-    {"preserve_kl", "adaptive_kl", "adaptive_entropy", "replay_mix", "early_stop", "safety"}
-)
-_GENERATE_BODY_KEYS = frozenset(
-    {
-        "kind",
-        "project",
-        "again_from",
-        "out",
-        "documents",
-        "source_path",
-        "source_text",
-        "source_name",
-        "backend",
-        "model",
-        "endpoint",
-        "max_new_tokens",
-        "count",
-        "max_examples",
-        "samples",
-        "seed",
-        "best_of",
-        "reward",
-        "pairs",
-    }
-)
-_GENERATE_SPEC_KEYS = frozenset(
-    {"backend", "model", "endpoint", "prompts", "samples", "seed", "max_new_tokens"}
-)
-_GENERATE_COUNT_ALIASES = frozenset({"count", "max_examples"})
-DEFAULT_GENERATE_MAX_NEW_TOKENS = 512
-
-
-def _validate_positive_int(name: str, value: Any) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ActuatorRefusal(f"{name} must be a positive integer, not {value!r}")
-    return value
-
-
-def _train_control_options(body: dict[str, Any]) -> list[str]:
-    """Translate an optional nested ``control`` mapping into ``actuator train`` CLI flags."""
-    raw = body.get("control")
-    if raw is None:
-        return []
-    if not isinstance(raw, dict):
-        raise ActuatorRefusal("control must be a JSON object of control settings")
-    unknown = sorted(set(raw) - _CONTROL_KEYS)
-    if unknown:
-        raise ActuatorRefusal(
-            f"Unknown control key(s) {unknown}; accepted keys are {sorted(_CONTROL_KEYS)}"
-        )
-
-    flags: list[str] = []
-
-    def _num(key: str, val: Any, nested_keys: tuple[str, ...]) -> float | None:
-        if val is None or val is False:
-            return None
-        if isinstance(val, dict):
-            for nk in nested_keys:
-                if nk in val and val[nk] is not None:
-                    val = val[nk]
-                    break
-            else:
-                raise ActuatorRefusal(f"control.{key} needs a numeric value")
-        if isinstance(val, bool) or not isinstance(val, (int, float)):
-            raise ActuatorRefusal(f"control.{key} must be a number, not {val!r}")
-        return float(val)
-
-    if body.get("preserve_kl") is None and "preserve_kl" in raw:
-        val = _num("preserve_kl", raw["preserve_kl"], ("kl_coef", "beta"))
-        if val is not None:
-            flags += ["--preserve-kl", str(val)]
-
-    if body.get("adaptive_kl") is None and "adaptive_kl" in raw:
-        val = _num("adaptive_kl", raw["adaptive_kl"], ("target",))
-        if val is not None:
-            flags += ["--adaptive-kl", str(val)]
-
-    if body.get("adaptive_entropy") is None and "adaptive_entropy" in raw:
-        val = _num("adaptive_entropy", raw["adaptive_entropy"], ("target", "floor"))
-        if val is not None:
-            flags += ["--adaptive-entropy", str(val)]
-
-    if body.get("replay_mix") is None and raw.get("replay_mix") is not None:
-        rm = raw["replay_mix"]
-        if isinstance(rm, dict):
-            ds = rm.get("dataset") or rm.get("replay_dataset") or rm.get("path")
-            ratio = rm.get("ratio") or rm.get("replay_ratio")
-            if not isinstance(ds, str) or not ds.strip() or ratio is None:
-                raise ActuatorRefusal(
-                    "control.replay_mix needs 'PATH:RATIO' (e.g. 'general.jsonl:0.1')"
-                )
-            rm = f"{ds.strip()}:{ratio}"
-        if not isinstance(rm, str) or not rm.strip():
-            raise ActuatorRefusal(
-                "control.replay_mix must be a 'PATH:RATIO' string (e.g. 'general.jsonl:0.1')"
-            )
-        flags += ["--replay-mix", rm.strip()]
-
-    if not body.get("early_stop") and "early_stop" in raw:
-        es = raw["early_stop"]
-        if isinstance(es, dict):
-            flags.append("--early-stop")
-        elif isinstance(es, bool):
-            if es:
-                flags.append("--early-stop")
-        elif es is not None:
-            raise ActuatorRefusal(f"control.early_stop must be true or false, not {es!r}")
-
-    if "safety" in raw and raw["safety"] is not None:
-        safety = raw["safety"]
-        if not isinstance(safety, (bool, dict)):
-            raise ActuatorRefusal(f"control.safety must be true, false, or an object, not {safety!r}")
-
-    return flags
-
-
-def _normalize_generate_request(
-    body: dict[str, Any], folder: Path
-) -> tuple[str, str | None]:
-    """Validate and normalize a ``generate`` job into ``(spec_path, spec_yaml_text)``."""
-    import yaml
-
-    from actuator.recipes.data import GenerateSpec
-    from actuator.recipes.schema import _problems
-
-    unknown_body = sorted(set(body) - _GENERATE_BODY_KEYS)
-    if unknown_body:
-        raise ActuatorRefusal(
-            f"Unknown generate field(s) {unknown_body}; accepted fields are "
-            f"{sorted(_GENERATE_BODY_KEYS - {'kind'})}"
-        )
-
-    docs_val = body.get("documents")
-    if docs_val is not None:
-        docs_path = Path(str(docs_val)).expanduser()
-        if not docs_path.exists():
-            raise ActuatorRefusal(f"documents {docs_val!r} is not a path this server can read")
-
-    for alias in _GENERATE_COUNT_ALIASES:
-        if body.get(alias) is not None:
-            _validate_positive_int(alias, body[alias])
-
-    path = body.get("source_path")
-    raw_text = body.get("source_text")
-    if path is not None and raw_text is not None:
-        raise ActuatorRefusal("give at most one of source_path and source_text")
-
-    if path is not None:
-        resolved = Path(str(path))
-        if not resolved.is_file():
-            raise ActuatorRefusal(f"source_path {path!r} is not a file this server can read")
-        return str(resolved.resolve()), None
-
-    if raw_text is not None:
-        if not isinstance(raw_text, str):
-            raise ActuatorRefusal("source_text must be a YAML string")
-        try:
-            parsed = yaml.safe_load(raw_text)
-        except yaml.YAMLError as exc:
-            raise ActuatorRefusal(f"Invalid generation spec YAML: {exc}") from None
-        if not isinstance(parsed, dict):
-            raise ActuatorRefusal("generation spec must be a YAML mapping (key: value object)")
-        spec_dict = dict(parsed)
-        unknown_spec = sorted(set(spec_dict) - _GENERATE_SPEC_KEYS - _GENERATE_COUNT_ALIASES)
-        if unknown_spec:
-            raise ActuatorRefusal(
-                f"Unknown generation spec key(s) {unknown_spec}; accepted keys are "
-                f"{sorted(_GENERATE_SPEC_KEYS | _GENERATE_COUNT_ALIASES)}"
-            )
-        for alias in _GENERATE_COUNT_ALIASES:
-            if alias in spec_dict:
-                val = spec_dict.pop(alias)
-                if val is not None:
-                    _validate_positive_int(alias, val)
-        if spec_dict.get("max_new_tokens") is None:
-            spec_dict["max_new_tokens"] = (
-                body.get("max_new_tokens")
-                if body.get("max_new_tokens") is not None
-                else DEFAULT_GENERATE_MAX_NEW_TOKENS
-            )
-    else:
-        if docs_val is None:
-            raise ActuatorRefusal(
-                "give source_path, source_text, or documents (with model) to generate examples"
-            )
-        model = body.get("model")
-        if not isinstance(model, str) or not model.strip():
-            raise ActuatorRefusal("give model, the local Ollama or transformers model to generate examples")
-        spec_dict = {
-            "backend": body.get("backend") or "ollama",
-            "model": model.strip(),
-            "max_new_tokens": (
-                body.get("max_new_tokens")
-                if body.get("max_new_tokens") is not None
-                else DEFAULT_GENERATE_MAX_NEW_TOKENS
-            ),
-        }
-        if body.get("endpoint") is not None:
-            spec_dict["endpoint"] = body["endpoint"]
-        if body.get("samples") is not None:
-            spec_dict["samples"] = body["samples"]
-        if body.get("seed") is not None:
-            spec_dict["seed"] = body["seed"]
-
-    try:
-        validated = GenerateSpec(**spec_dict)
-    except ValueError as exc:
-        if hasattr(exc, "errors"):
-            problems = "; ".join(f"{p.path}: {p.message}" for p in _problems(exc))  # type: ignore[arg-type]
-        else:
-            problems = str(exc)
-        raise ActuatorRefusal(f"Invalid generation spec: {problems}") from None
-
-    dump_data = validated.model_dump(mode="json")
-    if not dump_data.get("prompts"):
-        dump_data.pop("prompts", None)
-    rendered = yaml.safe_dump(dump_data, sort_keys=False)
-    return str(folder / "source.yaml"), rendered
-
-
 def _train_options(body: dict[str, Any]) -> list[str]:
     options: list[str] = []
     more, weights = body.get("more_sources"), body.get("mix_weights")
@@ -520,10 +262,8 @@ def _train_options(body: dict[str, Any]) -> list[str]:
             )
         for source in more:
             options += ["--data", source]
-    if weights is not None:
-        if not isinstance(weights, list) or not all(
-            isinstance(w, (int, float)) and not isinstance(w, bool) for w in weights
-        ):
+    if isinstance(weights, list):
+        if not all(isinstance(w, (int, float)) and not isinstance(w, bool) for w in weights):
             raise ActuatorRefusal(
                 "mix_weights lists one number per dataset, in order, for example [0.7, 0.3]"
             )
@@ -531,15 +271,233 @@ def _train_options(body: dict[str, Any]) -> list[str]:
     return options
 
 
+class _Refused(Exception):
+    """A parser's error, raised instead of argparse's exit."""
+
+
+def _refuse(message: str) -> None:
+    raise _Refused(message)
+
+
+@functools.cache
+def _parser() -> argparse.ArgumentParser:
+    """``actuator``'s own parser, built once, every parser in it raising its error instead of
+    exiting (so a request is checked in this process, by the command line's own rules)."""
+    from actuator.cli._main import build_parser
+
+    parser = build_parser()
+    stack = [parser]
+    while stack:
+        each = stack.pop()
+        each.error = _refuse  # type: ignore[method-assign]
+        for action in each._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                stack.extend(action.choices.values())
+    return parser
+
+
+def _command_parser(kind: str) -> argparse.ArgumentParser:
+    parser = _parser()
+    for word in (w for w in COMMANDS[kind] if not w.startswith("-")):
+        found = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+        parser = found.choices[word]
+    return parser
+
+
+def parse_argv(argv: list[str]) -> argparse.Namespace:
+    """``argv`` (the words after ``actuator``) as the command line reads it, refused where the
+    command line would refuse it, with its own reason."""
+    try:
+        return _parser().parse_args(argv)
+    except _Refused as exc:
+        raise ActuatorRefusal(f"The command line does not take this request: {exc}") from None
+
+
+def _kind_of(action: argparse.Action) -> tuple[str, list[Any] | None]:
+    """An option's ``type`` (``number``, ``text``, ``choice``, ``switch``) and its choices; a
+    recipe key's from its schema field."""
+    if action.nargs == 0:
+        return "switch", None
+    if action.dest in named.KEYS:
+        schema = named.KEYS[action.dest].json_schema()
+        branches = [b for b in schema.get("anyOf", [schema]) if b.get("type") != "null"]
+        if branches and all("enum" in b or "const" in b for b in branches):
+            return "choice", [v for b in branches for v in b.get("enum", [b.get("const")])]
+        types = {branch.get("type") for branch in branches}
+        return ("number" if types and types <= {"integer", "number"} else "text"), None
+    if action.choices:
+        return "choice", list(action.choices)
+    if action.type in (int, float):
+        return "number", None
+    return "text", None
+
+
+def _plain_default(value: Any) -> Any:
+    if value is argparse.SUPPRESS:
+        return None
+    if isinstance(value, tuple):
+        value = list(value)
+    try:
+        json.dumps(value)
+    except (TypeError, ValueError):
+        return str(value)
+    return value
+
+
+@functools.cache
+def _options(kind: str) -> dict[str, tuple[argparse.Action, dict[str, Any]]]:
+    """``name`` -> (the action, its listing) for every option of ``kind``'s command a request
+    sets: each flag the command takes, but help, the server's own (:data:`SERVER_FLAGS`,
+    :data:`OWNED`) and hidden ones."""
+    parser = _command_parser(kind)
+    titles = {id(a): group.title for group in parser._action_groups for a in group._group_actions}
+    formatter = parser._get_formatter()
+    found: dict[str, tuple[argparse.Action, dict[str, Any]]] = {}
+    for action in parser._actions:
+        if (
+            not action.option_strings
+            or action.help is argparse.SUPPRESS
+            or isinstance(action, argparse._HelpAction)
+        ):
+            continue
+        longs = [
+            o
+            for o in action.option_strings
+            if o.startswith("--")
+            and not (isinstance(action, argparse.BooleanOptionalAction) and o.startswith("--no-"))
+        ]
+        flag = longs[0] if longs else action.option_strings[0]
+        if flag in SERVER_FLAGS or flag in OWNED.get(kind, ()):
+            continue
+        name = flag.lstrip("-").replace("-", "_")
+        kind_of, choices = _kind_of(action)
+        found[name] = (
+            action,
+            {
+                "name": name,
+                "flag": flag,
+                "type": kind_of,
+                "choices": choices,
+                "default": _plain_default(action.default),
+                "help": " ".join(formatter._expand_help(action).split()) if action.help else None,
+                "group": titles.get(id(action)),
+            },
+        )
+    if kind == "train" and "goal" in found:
+        from actuator.recipes.train import GOAL_WORDS
+
+        found["goal"][1]["choice_words"] = dict(GOAL_WORDS)
+    return found
+
+
+def options(kind: str) -> list[dict[str, Any]]:
+    """``GET /v0/train/options``' list for ``kind``: every flag of its command a request sets,
+    named by the flag (dashes as underscores), in the command's own order."""
+    if kind not in COMMANDS:
+        raise ActuatorRefusal(f"unknown kind {kind!r}; a job is one of {sorted(COMMANDS)}")
+    return [dict(entry) for _, entry in _options(kind).values()]
+
+
+def _option_argv(action: argparse.Action, flag: str, name: str, value: Any) -> list[str]:
+    if action.nargs == 0:
+        if not isinstance(value, bool):
+            raise ActuatorRefusal(f"{name} is true or false, not {value!r}")
+        if isinstance(action, argparse.BooleanOptionalAction):
+            return [flag if value else "--no-" + flag[2:]]
+        return [flag] if value else []
+    if action.nargs == "?" and isinstance(value, bool):
+        return [flag] if value else []
+    many = isinstance(action, argparse._AppendAction) or action.nargs in ("*", "+")
+    if isinstance(value, list) and not many:
+        raise ActuatorRefusal(f"{name} takes one value, not a list")
+    texts = [
+        json.dumps(item)
+        if action.dest in named.KEYS or isinstance(item, (bool, dict, list))
+        else str(item)
+        for item in (value if isinstance(value, list) else [value])
+    ]
+    if action.nargs in ("*", "+"):
+        return [flag, *texts]
+    return [f"{flag}={text}" for text in texts]
+
+
+def option_argv(kind: str, body: dict[str, Any]) -> list[str]:
+    """The request's options as ``kind``'s flags: a field named as a listed option
+    (:func:`options`) sets that flag; a switch is true or false (``false`` writes ``--no-X``
+    where the command has it); a list repeats a flag that takes several. ``null`` leaves an
+    option unset. Fields the server owns (:data:`RESERVED`, the kind's source field and, for
+    documents to examples, :data:`SPEC_FIELDS`) are not options; any other field is refused by
+    name, so a setting the request meant is never dropped in silence."""
+    known = _options(kind)
+    own = RESERVED | {SOURCE_KEYS.get(kind)} | (set(SPEC_FIELDS) if kind == "generate" else set())
+    unknown = sorted(name for name in body if name not in known and name not in own)
+    if unknown:
+        article = "An" if kind[0] in "aeiou" else "A"
+        named = " or ".join(map(repr, unknown))
+        raise ActuatorRefusal(
+            f"{article} {kind} job does not take the setting{'s' if len(unknown) > 1 else ''} "
+            f"{named}, so nothing was started. The settings {article.lower()} {kind} job takes "
+            f"are listed by GET /v0/jobs/options?kind={kind}.",
+            code="setting_unknown",
+            facts={"kind": kind, "settings": unknown},
+        )
+    argv: list[str] = []
+    for name, value in body.items():
+        if name in own or value is None:
+            continue
+        action, entry = known[name]
+        if name == "columns" and isinstance(value, dict):
+            argv.append(columns_flag(value))
+        elif kind == "train" and name == "mix_weights" and isinstance(value, list):
+            continue  # _train_options
+        else:
+            argv += _option_argv(action, entry["flag"], name, value)
+    return argv
+
+
+def _named_form(body: dict[str, Any]) -> str | None:
+    """The export form the request names by its own option (``gguf: true``, ``vllm: "W4A16"``)."""
+    return next((form for form in FORMATS if body.get(form) not in (None, False)), None)
+
+
+def export_form(body: dict[str, Any]) -> str:
+    """An export's form: the one its own option names, else ``format``, else ``gguf``."""
+    form = _named_form(body) or body.get("format") or "gguf"
+    if form not in FORMATS:
+        raise ActuatorRefusal(f"format {form!r} is not one of {list(FORMATS)}")
+    return form
+
+
 def command_words(kind: str, body: dict[str, Any]) -> list[str]:
-    """CLI words before the source argument for ``kind``."""
+    """CLI words before the source argument for ``kind``: an export's form is ``format``
+    (``gguf`` when no form is given at all) unless the request names the form's own option."""
     words = list(COMMANDS[kind])
-    if kind == "export":
-        fmt = body.get("format") or "gguf"
-        if fmt not in FORMATS:
-            raise ActuatorRefusal(f"format {fmt!r} is not one of {list(FORMATS)}")
-        words.append(f"--{fmt}")
+    if kind == "export" and _named_form(body) is None:
+        words.append(f"--{export_form(body)}")
     return words
+
+
+def _generation_spec(body: dict[str, Any]) -> str:
+    """Documents to examples from its fields alone: the generation spec, as YAML."""
+    import yaml
+
+    from actuator.data.generate import DOCUMENT_TOKENS
+    from actuator.recipes.data import GenerateSpec
+
+    spec = {key: body[key] for key in ("backend", "model", "endpoint") if body.get(key) is not None}
+    spec["max_new_tokens"] = body.get("max_new_tokens") or DOCUMENT_TOKENS
+    try:
+        GenerateSpec(**spec)
+    except ValueError as exc:  # pydantic's ValidationError
+        problems = "; ".join(
+            f"{'.'.join(str(p) for p in error['loc'])}: {error['msg']}"
+            for error in getattr(exc, "errors", list)()
+        ) or " ".join(str(exc).split())
+        raise ActuatorRefusal(
+            f"Writing examples from documents needs backend (ollama or transformers), model and, "
+            f"for Ollama, an endpoint on this computer: {problems}"
+        ) from None
+    return yaml.safe_dump(spec, sort_keys=False)
 
 
 def job_request(
@@ -563,8 +521,17 @@ def job_request(
             candidate = Path(raw).expanduser()
             source = str(candidate.resolve()) if candidate.exists() else raw
         text: str | None = None
-    elif kind == "generate":
-        source, text = _normalize_generate_request(body, folder)
+    elif (
+        kind == "generate"
+        and body.get("documents") is not None
+        and body.get("source_path") is None
+        and body.get("source_text") is None
+    ):
+        docs_path = Path(str(body["documents"])).expanduser()
+        if not docs_path.exists():
+            raise ActuatorRefusal(f"documents {body['documents']!r} is not a path this server can read")
+        text = _generation_spec(body)
+        source = str(folder / "source.yaml")
     else:
         path = body.get("source_path")
         text = body.get("source_text")
@@ -589,39 +556,106 @@ def job_request(
         )
 
     options: list[str] = []
-    for name, flag in OPTIONS.get(kind, {}).items():
-        value = body.get(name)
-        if isinstance(flag, dict) and value is not None:
-            if value not in flag:
-                raise ActuatorRefusal(f"{name} {value!r} is not one of {sorted(flag)}")
-            options.append(flag[value])
-        elif value is not None:
-            options += [flag, str(value)]
-
-    for name, flag in LISTS.get(kind, {}).items():
-        values = body.get(name)
-        if values is not None:
-            if not isinstance(values, list) or not all(isinstance(v, str) and v for v in values):
-                raise ActuatorRefusal(f"{name} must be a list of non-empty strings")
-            for item in values:
-                options += [flag, item]
-
-    for name, flag in SWITCHES.get(kind, {}).items():
-        value = body.get(name)
-        if value not in (None, True, False):
-            raise ActuatorRefusal(f"{name} is true or false, not {value!r}")
-        if value:
-            options.append(flag)
-
     if kind == "train":
-        named.compose([name for name in (body.get("mode"), body.get("recipe")) if name])
+        mode = body.get("mode")
+        if mode is not None and mode not in named.modes():
+            raise ActuatorRefusal(f"mode {mode!r} is not one of {sorted(named.modes())}")
+        named.compose([name for name in (mode, body.get("recipe")) if isinstance(name, str)])
+        if mode is not None:
+            options.append(f"--{mode}")
         options += named.override_argv(body.get("overrides") or {})
-        if body.get("columns"):
-            options.append(columns_flag(body["columns"]))
         options += _train_options(body)
-        options += _train_control_options(body)
-
+    options += option_argv(kind, body)
     return source, text, options
+
+
+def engine_needed(kind: str, body: dict[str, Any], text: str | None) -> tuple[bool, str | None]:
+    """Whether a ``kind`` job needs the training engine, and which (``None``: the one the run's
+    recipe or ``actuator train`` chooses): every run, and every command that loads a model with
+    torch (eval, merge and refusal removal judge against the original; a filter and a
+    transformers generation answer with the model; a validation with a model reads its
+    tokenizer; an export converts, quantizes or merges it, ``merged`` included, which the app
+    offers only for a LoRA adapter kept alone). An adapter's copy, a GGUF export of a whole
+    model with a converter of the person's own (``converter``), a push, a split and an Ollama
+    generation do not."""
+    if kind == "train":
+        typed = (body.get("overrides") or {}).get("training.engine")
+        return True, body.get("engine") or (typed if isinstance(typed, str) else None)
+    if kind in ("recipe", "resume", "search"):
+        return True, None
+    if kind in ("eval", "merge", "abliterate", "data-filter"):
+        return True, "trl"
+    if kind == "export":
+        form = export_form(body)
+        if form == "adapter":
+            return False, None
+        if form == "gguf" and body.get("converter") and not body.get("imatrix"):
+            # A converter given runs as given, on a whole model: only an adapter kept alone,
+            # merged first, and the importance matrix, read with the model's tokenizer, need it.
+            from actuator.actuators.quantize import is_adapter
+
+            return bool(body.get("artifact")) and is_adapter(str(body["artifact"])), "trl"
+        return True, "mlx" if form == "mlx" else "trl"
+    if kind == "data-validate":
+        return body.get("model") is not None, "trl"
+    if kind == "generate":
+        backend = body.get("backend")
+        if backend is None and text is None and body.get("source_path"):
+            with suppress(OSError):
+                text = Path(str(body["source_path"])).read_text(encoding="utf-8")
+        if backend is None and text is not None:
+            import yaml
+
+            with suppress(yaml.YAMLError):
+                spec = yaml.safe_load(text)
+                backend = spec.get("backend") if isinstance(spec, dict) else None
+        return backend == "transformers", "trl"
+    return False, None
+
+
+def refuse_unequipped(kind: str, body: dict[str, Any], text: str | None) -> None:
+    """Refuse, before any process starts, a job this computer cannot run for want of the
+    training engine (``engine.refusal``), naming that add-on as the remedy; a GGUF export for
+    want of llama.cpp's tools where the export cannot fetch them itself because offline mode is
+    on (``_gguf_tools.offline``; online, the export downloads them the first time,
+    ``_gguf_tools.ensure_tools``), by ``quantize.tools_refusal``; adding a model to Ollama
+    where Ollama is not installed (``quantize.refuse_without_ollama``), or under a name Ollama
+    already has without ``ollama_replace: true`` (``quantize.refuse_taken_ollama``)."""
+    from actuator import engine
+
+    needed, which = engine_needed(kind, body, text)
+    if needed:
+        refused = engine.unavailable(which)
+        if refused is not None:
+            raise refused
+    gguf = kind == "export" and export_form(body) == "gguf"
+    if gguf and body.get("ollama"):
+        from actuator.actuators.quantize import (
+            GGUF_DEFAULT,
+            ollama_names,
+            refuse_taken_ollama,
+            refuse_without_ollama,
+        )
+
+        refuse_without_ollama()
+        # A name Ollama already has is replaced only when the request says so (ollama_replace);
+        # the export asks again before it adds the model.
+        asked = body.get("quant") if isinstance(body.get("quant"), str) else GGUF_DEFAULT
+        types = list(dict.fromkeys(t.strip().lower() for t in asked.split(",") if t.strip()))
+        refuse_taken_ollama(
+            ollama_names(str(body["ollama"]), types or [GGUF_DEFAULT]),
+            replace=body.get("ollama_replace") is True,
+        )
+    if gguf and not body.get("converter") and engine.tools_missing():
+        from actuator.actuators import _gguf_tools
+        from actuator.actuators.quantize import tools_refusal
+
+        if _gguf_tools.offline():
+            raise tools_refusal(
+                f"Exporting a GGUF file (and adding it to Ollama) needs llama.cpp's converter "
+                f"and llama-quantize, which are not on this computer (looked in "
+                f"{engine.tools_dir()})."
+            )
 
 
 @dataclass
@@ -642,9 +676,17 @@ class Job:
     project: str | None = None
     again_from: str | None = None
     request: dict[str, Any] | None = None
+    run_number: int | None = None
     process: subprocess.Popen | None = field(default=None, repr=False)
     future: Future | None = field(default=None, repr=False)
     stopping: bool = field(default=False, repr=False)
+    pid: int | None = field(default=None, repr=False)
+    started: str | None = field(default=None, repr=False)
+    tasks: str | None = field(default=None, repr=False)
+    exit_file: str | None = field(default=None, repr=False)
+    boot: str | None = field(default=None, repr=False)
+    unended: bool = field(default=False, repr=False)
+    """A process of the job still ran after this server ended its process group."""
 
     def summary(self) -> dict[str, Any]:
         summary = {key: getattr(self, key) for key in SUMMARY_KEYS}
@@ -652,6 +694,8 @@ class Job:
             value = getattr(self, key)
             if value != unset:
                 summary[key] = value
+        if self.stopping and self.status != "finished":  # a cancel accepted, its process ending
+            summary["cancel_requested"] = True
         if self.status == "running" and self.kind in KEEPS:
             with suppress(Exception):
                 from actuator.cli.launch import trains_to_end
@@ -659,6 +703,10 @@ class Job:
                 if trains_to_end(self.report):
                     summary["trains_to_end"] = True
         return summary
+
+
+SAMPLE_PROJECT = "Sample"
+"""The project a run from a built-in example is filed under when none is named."""
 
 
 def _derive_project(job: Job) -> str:
@@ -669,60 +717,414 @@ def _derive_project(job: Job) -> str:
     if isinstance(req.get("project"), str) and req["project"].strip():
         return re.sub(r"\s+", " ", req["project"]).strip()[:PROJECT_LIMIT]
     name = req.get("source_name") or req.get("source_hub") or req.get("source_path")
-    if isinstance(name, str) and name.strip():
-        stem = Path(name.split("@")[0]).stem
-        if stem and stem != "source":
-            return stem[:PROJECT_LIMIT]
-    if job.source:
-        stem = Path(job.source.split("@")[0]).stem
+    for given in (name, job.source):
+        if not isinstance(given, str) or not given.strip():
+            continue
+        if given.startswith(train.EXAMPLE):  # a built-in example, which carries no title
+            return SAMPLE_PROJECT
+        stem = Path(given.split("@")[0]).stem
         if stem and stem != "source":
             return stem[:PROJECT_LIMIT]
     return "Default Project"
 
 
-def _stop(job: Job) -> None:
-    """Terminate a job's process group with graceful wait before SIGKILL."""
+_PS_ENV = {"LC_ALL": "C", "TZ": "UTC"}
+"""``ps``'s environment beside this process's: its times in UTC and its words in the C locale, so
+what it prints of a process never changes with the time zone or language it runs under."""
+
+
+def _ps(*arguments: str) -> str | None:
+    """``ps``'s output for ``arguments`` (:data:`_PS_ENV`), or ``None`` where it failed."""
+    try:
+        done = subprocess.run(
+            ["ps", *arguments],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=30,
+            check=False,
+            env={**os.environ, **_PS_ENV},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def _boot_id() -> str:
+    """Linux: this boot's id (``/proc/sys/kernel/random/boot_id``, ``random(4)``), new at every
+    boot; empty elsewhere and where it cannot be read."""
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def _started(pid: int) -> str | None:
+    """When process ``pid`` started, as this system records it, or ``None`` where no such process
+    is running (a zombie, waiting to be reaped, is not running): with the id, the process's
+    identity, since an id is reused once its process has gone. Linux: the start time in clock
+    ticks after boot (``/proc/<pid>/stat``, field 22, ``proc(5)``), which start again at every
+    boot, so the boot is recorded beside it (:func:`_boot_id`); Windows: the creation time
+    (``GetProcessTimes``), while ``GetExitCodeProcess`` says it is still active; elsewhere (macOS)
+    the words after ``ps -o stat=,lstart= -p PID``'s state, joined by single spaces, ``ps`` run
+    with ``LC_ALL=C`` and ``TZ=UTC`` (:data:`_PS_ENV`), so the value never changes with the time
+    zone or language the server runs under."""
+    if pid <= 0:
+        return None
+    if sys.platform.startswith("linux"):
+        try:
+            line = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        fields = line.rpartition(")")[2].split()  # the name, in parentheses, may hold spaces
+        if len(fields) < 20 or fields[0] in ("Z", "X"):
+            return None
+        return fields[19]
+    if os.name == "nt":
+        return _started_windows(pid)
+    words = (_ps("-o", "stat=,lstart=", "-p", str(pid)) or "").split()
+    if len(words) < 2 or words[0].startswith("Z"):
+        return None
+    return " ".join(words[1:])
+
+
+def _command_line(pid: int) -> str | None:
+    """Process ``pid``'s command line, its arguments joined by spaces, or ``None`` where it cannot
+    be read. Linux: ``/proc/<pid>/cmdline``; Windows: ``Win32_Process.CommandLine``; elsewhere
+    (macOS) ``ps -ww -o command=`` (:data:`_PS_ENV`)."""
+    if pid <= 0:
+        return None
+    if sys.platform.startswith("linux"):
+        try:
+            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            return None
+        return " ".join(os.fsdecode(part) for part in raw.split(b"\0") if part) or None
+    if os.name == "nt":
+        try:
+            done = subprocess.run(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                 f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine"],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=60,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return (done.stdout.strip() or None) if done.returncode == 0 else None
+    found = _ps("-ww", "-o", "command=", "-p", str(pid))
+    return (found.strip() or None) if found is not None else None
+
+
+def _runner_line(line: str, job_id: str) -> bool:
+    """Whether command line ``line`` is the runner of job ``job_id`` (``JobStore._run``): it holds
+    the text ``actuator.server.runner`` and the text ``<job_id>/exit_code`` or
+    ``<job_id>\\exit_code``. Only the job's id (a canonical UUID, so plain ASCII) and the file's
+    name are compared, never the rest of the path, which a system may print otherwise (macOS
+    ``ps`` in the C locale escapes every byte outside ASCII). The desktop shell applies the same
+    rule (``desktop/src-tauri/src/process.rs``)."""
+    return RUNNER in line and any(f"{job_id}{sep}{EXIT_NAME}" in line for sep in ("/", "\\"))
+
+
+def _is_runner(pid: int, job_id: str) -> bool:
+    """Whether process ``pid`` is the runner of job ``job_id`` (:func:`_runner_line`)."""
+    line = _command_line(pid)
+    return line is not None and _runner_line(line, job_id)
+
+
+def _command_of(line: str, job_id: str) -> bool:
+    """Whether command line ``line`` runs job ``job_id``'s own command (``JobStore.create``): it
+    holds ``actuator.cli`` and the job's id, which every job's report folder carries
+    (``<root>/<id>/report``, or ``<out>/<id>``; a push and a data check write none, so theirs is
+    not recognised); as :func:`_runner_line`, nothing else of a path."""
+    return "actuator.cli" in line and job_id in line
+
+
+def _left_group(pgid: int, job_id: str) -> bool:
+    """Whether job ``job_id``'s runner, which led process group ``pgid``, has gone while the job's
+    command still runs in that group (POSIX): no process holds the id ``pgid`` (an id is never
+    given again while a process group it names lives, so one that holds it means the group has
+    ended), and a process of the group runs the job's command (:func:`_command_of`)."""
+    return (
+        os.name == "posix"
+        and _started(pgid) is None
+        and any(_command_of(line, job_id) for line in _group_commands(pgid))
+    )
+
+
+def _started_windows(pid: int) -> str | None:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        code = wintypes.DWORD()
+        if not kernel.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value != 259:
+            return None  # 259: STILL_ACTIVE
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not kernel.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+            return None
+        return str((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime)
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _started_as_before(pid: int) -> str | None:
+    """macOS: ``pid``'s start time as servers before :data:`_PS_ENV` recorded it (``ps``'s
+    ``lstart`` in the server's own time zone and language), so a run recorded by one and still
+    running when the server is updated is still known; ``None`` elsewhere, where the recorded
+    value did not change."""
+    if sys.platform.startswith("linux") or os.name == "nt" or pid <= 0:
+        return None
+    try:
+        done = subprocess.run(
+            ["ps", "-o", "stat=,lstart=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    words = done.stdout.split()
+    if done.returncode != 0 or len(words) < 2 or words[0].startswith("Z"):
+        return None
+    return " ".join(words[1:])
+
+
+def _running(job: Job) -> bool:
+    """Whether ``job``'s recorded process is running: the same id, started at the same time (as
+    :func:`_started` reads it, or as a server before it did, :func:`_started_as_before`) and, where
+    the boot was recorded (Linux), in this boot."""
+    if job.pid is None or job.started is None or (job.boot and job.boot != _boot_id()):
+        return False
+    now = _started(job.pid)
+    return now is not None and (now == job.started or _started_as_before(job.pid) == job.started)
+
+
+def _ours(job: Job) -> bool:
+    """Whether ``job``'s recorded process is running and is this job's runner
+    (:func:`_running`, :func:`_is_runner`): the only process the server takes up as a job, or
+    signals, that it did not start itself."""
+    return _running(job) and job.pid is not None and _is_runner(job.pid, job.id)
+
+
+def _grace() -> float:
     try:
         from actuator.cli.launch import STOP_GRACE
     except Exception:
-        STOP_GRACE = 10.0
+        return 10.0
+    return float(STOP_GRACE)
 
-    if job.process is None:
-        return
-    pid = job.process.pid
-    if os.name == "posix":
-        with suppress(ProcessLookupError, PermissionError):
-            os.killpg(pid, signal.SIGTERM)
-        deadline = time.monotonic() + STOP_GRACE
-        while time.monotonic() < deadline:
+
+def _group_alive(pgid: int) -> bool:
+    """Whether process group ``pgid`` still has a process this server may signal (POSIX)."""
+    if os.name != "posix" or pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return True
+
+
+def _group_commands(pgid: int) -> list[str]:
+    """The command lines of the processes in group ``pgid`` (POSIX; zombies left out). Linux:
+    ``/proc/<pid>/stat``'s group (field 5) and ``cmdline``; elsewhere ``ps -A -ww -o
+    pgid=,command=`` (:data:`_PS_ENV`)."""
+    if os.name != "posix":
+        return []
+    if sys.platform.startswith("linux"):
+        found = []
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
             try:
-                os.killpg(pid, 0)
-            except (ProcessLookupError, PermissionError):
-                break
-            time.sleep(0.05)
+                fields = (entry / "stat").read_text(errors="replace").rpartition(")")[2].split()
+            except OSError:
+                continue
+            if len(fields) > 2 and fields[0] not in ("Z", "X") and fields[2] == str(pgid):
+                line = _command_line(int(entry.name))
+                if line is not None:
+                    found.append(line)
+        return found
+    listed = _ps("-A", "-ww", "-o", "pgid=,command=") or ""
+    rows = (line.strip().partition(" ") for line in listed.splitlines())
+    return [rest.strip() for group, _, rest in rows if group == str(pgid)]
+
+
+def _end_group(pgid: int, *, terminate: bool = True) -> bool:
+    """End what is left of process group ``pgid`` (POSIX): SIGTERM (``terminate``; ``False``
+    where the kernel has already sent the command SIGTERM, ``server/runner.py``, so it is not
+    stopped twice while it stops what it started), a grace (``launch.STOP_GRACE``) for it to end,
+    then SIGKILL. ``True`` where anything was left; ``False`` at once where nothing was."""
+    if not _group_alive(pgid):
+        return False
+    if terminate:
         with suppress(ProcessLookupError, PermissionError):
-            os.killpg(pid, signal.SIGKILL)
+            os.killpg(pgid, signal.SIGTERM)
+    deadline = time.monotonic() + _grace()
+    while time.monotonic() < deadline and _group_alive(pgid):
+        time.sleep(0.05)
+    with suppress(ProcessLookupError, PermissionError):
+        os.killpg(pgid, signal.SIGKILL)
+    return True
+
+
+def _gone_after_kill(pgid: int) -> bool:
+    """Whether process group ``pgid`` has no process left (POSIX), waiting up to
+    :data:`KILL_WAIT` for it once it has been sent SIGKILL (:func:`_end_group`)."""
+    deadline = time.monotonic() + KILL_WAIT
+    while _group_alive(pgid):
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(0.05)
+    return True
+
+
+def _signal_name(number: int) -> str:
+    try:
+        return signal.Signals(number).name
+    except ValueError:
+        return f"signal {number}"
+
+
+def _origin(job: Job, jobs: dict[str, Job], reports: list[tuple[str, Path]]) -> str | None:
+    """The id of the job that ``job``, an export, a push or a judging (:data:`BY_JOB`), was made
+    from: the one its request named by ``job``, else the one whose report folder holds the model
+    it took (its ``source``; the app's exports name the model itself, not the job), the innermost
+    where report folders nest (``reports``: each job's absolute report folder). ``None`` for any
+    other job, and where no listed job is its origin."""
+    if job.kind not in BY_JOB:
+        return None
+    named = (job.request or {}).get("job")
+    if isinstance(named, str) and named in jobs:
+        return named
+    if not isinstance(job.source, str) or not Path(job.source).is_absolute():
+        return None
+    source = Path(job.source)
+    held = [
+        (len(report.parts), ident)
+        for ident, report in reports
+        if ident != job.id and source.is_relative_to(report)
+    ]
+    return max(held)[1] if held else None
+
+
+def _stop(job: Job) -> None:
+    """End a job's whole process tree. On POSIX its process group (the runner leads it, and the
+    command and everything it starts share it): SIGTERM, a grace (``launch.STOP_GRACE``) for the
+    command to stop what it started, then SIGKILL (:func:`_end_group`). On Windows, which has no
+    such signal for a tree, ``taskkill /T /F`` ends the runner and every process under it at once.
+    A job taken up from the server that started it is signalled only while its recorded process
+    is still the one running and is this job's runner (:func:`_ours`), or, where that runner has
+    gone, while its process group still runs the job's command (:func:`_left_group`, POSIX)."""
+    if job.process is not None:
+        pid = job.process.pid
+    elif _ours(job):
+        assert job.pid is not None
+        pid = job.pid
+    elif (
+        job.pid is not None
+        and (not job.boot or job.boot == _boot_id())
+        and _left_group(job.pid, job.id)
+    ):
+        pid = job.pid
     else:
-        with suppress(OSError):
-            job.process.terminate()
-        with suppress(subprocess.TimeoutExpired):
-            job.process.wait(timeout=STOP_GRACE)
-        with suppress(OSError):
-            job.process.kill()
-    if job.future is not None:
+        return
+    if os.name == "posix":
+        _end_group(pid)
+    else:
+        with suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                timeout=60,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        if job.process is not None:
+            with suppress(subprocess.TimeoutExpired):
+                job.process.wait(timeout=_grace())
+            with suppress(OSError):
+                job.process.kill()
+    if job.future is not None and not job.future.cancelled():  # a cancelled one never runs
         wait([job.future], timeout=EXIT_WAIT)
 
 
-def _remove_tasks(tasks: Path) -> None:
+def _canonical_id(job_id: Any) -> bool:
+    """Whether ``job_id`` is an id this server gives a job: a UUID in its canonical form
+    (``str(uuid.uuid4())``, ``JobStore.create``)."""
     try:
-        if any(tasks.iterdir()):
+        return isinstance(job_id, str) and str(uuid.UUID(job_id)) == job_id
+    except ValueError:
+        return False
+
+
+def _own_tasks(tasks: str | None, job_id: str) -> Path | None:
+    """``tasks`` (read from the job's ``process.json``) where it is the task folder this server
+    made for job ``job_id`` (``JobStore._run``: ``tempfile.mkdtemp`` in this computer's temporary
+    folder), as that folder resolved: ``job_id`` a canonical UUID (:func:`_canonical_id`);
+    ``tasks`` already in its normal form (no ``.``, ``..`` or doubled separator), its parent
+    exactly the temporary folder (as ``tempfile`` names it, or that resolved), its name
+    ``actuator-job-<job_id>-`` and ``mkdtemp``'s random letters (:data:`TASKS_PREFIX`); and there
+    a folder, not a link, owned on POSIX by this user. Else ``None``, with the path left alone
+    and said in the server's log."""
+    if not tasks:
+        return None
+    temp = tempfile.gettempdir()
+    path = Path(tasks)
+    named = (
+        _canonical_id(job_id)
+        and path.is_absolute()
+        and os.path.normpath(tasks) == tasks
+        and str(path.parent) in (temp, os.path.realpath(temp))
+        and re.fullmatch(rf"{re.escape(TASKS_PREFIX + job_id)}-[a-z0-9_]+", path.name) is not None
+    )
+    resolved = Path(os.path.realpath(temp)) / path.name
+    try:
+        found = os.lstat(resolved) if named else None
+    except (OSError, ValueError):
+        return None  # nothing there
+    ours = (
+        found is not None
+        and stat.S_ISDIR(found.st_mode)
+        and (os.name != "posix" or found.st_uid == os.getuid())
+    )
+    if ours:
+        return resolved
+    logger.warning(
+        "job %s names %s as its task folder, which is not one this server made for it, so it is "
+        "left alone",
+        job_id,
+        tasks,
+    )
+    return None
+
+
+def _remove_tasks(tasks: str | None, job_id: str) -> None:
+    """Delete job ``job_id``'s task folder, and the task containers a run left in it, only where it
+    is the folder this server made for that job (:func:`_own_tasks`)."""
+    folder = _own_tasks(tasks, job_id)
+    if folder is None:
+        return
+    try:
+        if any(folder.iterdir()):
             with suppress(Exception):
                 from actuator.cli.launch import remove_task_containers
 
-                remove_task_containers(tasks)
-        shutil.rmtree(tasks)
+                remove_task_containers(folder)
+        shutil.rmtree(folder)
     except OSError as exc:
-        logger.warning("could not remove the job's task folder %s: %s", tasks, exc)
+        logger.warning("could not remove the job's task folder %s: %s", folder, exc)
 
 
 def tail_file(path: Path, offset: int) -> tuple[bytes, int]:
@@ -783,44 +1185,90 @@ class EventBus:
                 loop.call_soon_threadsafe(_put)
 
 
+class Stopping(Exception):
+    """The server is stopping, so a live stream ends now."""
+
+
+class ShutdownSignal:
+    """Set once, from any thread, when the server begins to stop. A live stream waits through
+    :meth:`wait`, so it ends at once instead of holding the server's shutdown open."""
+
+    def __init__(self) -> None:
+        self._flag = threading.Event()
+        self._lock = threading.Lock()
+        self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
+
+    def trigger(self) -> None:
+        self._flag.set()
+        with self._lock:
+            waiters = list(self._waiters)
+        for loop, event in waiters:
+            if not loop.is_closed():
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(event.set)
+
+    async def wait(self, work: Any = None, timeout: float | None = None) -> Any:
+        """``work``'s result (an awaitable; with none, ``None`` once ``timeout`` has passed).
+        Raises ``TimeoutError`` when ``work`` takes longer than ``timeout``, and
+        :class:`Stopping` when the server stops first."""
+        loop = asyncio.get_running_loop()
+        event = asyncio.Event()
+        entry = (loop, event)
+        with self._lock:
+            self._waiters.append(entry)
+        if self._flag.is_set():
+            event.set()
+        task = asyncio.ensure_future(work if work is not None else asyncio.sleep(timeout or 0))
+        halt = asyncio.ensure_future(event.wait())
+        try:
+            done, _ = await asyncio.wait(
+                (task, halt), timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
+        finally:
+            for pending in (task, halt):
+                if not pending.done():
+                    pending.cancel()
+            with self._lock, suppress(ValueError):
+                self._waiters.remove(entry)
+        if halt in done:
+            raise Stopping
+        if task in done:
+            return task.result()
+        if work is None:
+            return None
+        raise TimeoutError
+
+
 class JobStore:
     """In-memory job registry mirrored atomically to disk, resilient to corrupt records."""
 
     def __init__(self, root: str | Path, *, max_jobs: int = 1) -> None:
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
-        lock_path = self.root / LOCK_NAME
+        self._root_lock = open(self.root / LOCK_NAME, "a+")  # noqa: SIM115 - held until close()
+        in_use = RootInUse(
+            f"{self.root} is in use by another `actuator serve`; stop that server, or "
+            "pass another --root"
+        )
         if fcntl is not None:
-            self._root_lock = open(lock_path, "a+")  # noqa: SIM115 - held until close()
             try:
                 fcntl.flock(self._root_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 self._root_lock.close()
-                raise RootInUse(
-                    f"{self.root} is in use by another `actuator serve`; stop that server, or "
-                    "pass another --root"
-                ) from None
-            with suppress(OSError):
-                self._root_lock.seek(0)
-                self._root_lock.truncate()
-                self._root_lock.write(f"{os.getpid()}\n")
-                self._root_lock.flush()
+                raise in_use from None
         else:
-            # Windows fallback: detect live PID in lockfile and overwrite stale dead-PID lockfiles.
-            if lock_path.is_file():
-                with suppress(OSError, ValueError):
-                    existing_pid = int(lock_path.read_text(encoding="utf-8").strip())
-                    if existing_pid > 0 and existing_pid != os.getpid():
-                        try:
-                            os.kill(existing_pid, 0)
-                        except OSError:
-                            pass
-                        else:
-                            raise RootInUse(
-                                f"{self.root} is in use by another `actuator serve` "
-                                f"(pid {existing_pid}); stop that server, or pass another --root"
-                            )
-            self._root_lock = open(lock_path, "w", encoding="utf-8")  # noqa: SIM115
+            # Windows: the system's own lock on the file's first byte, freed when the process ends.
+            import msvcrt
+
+            try:
+                self._root_lock.seek(0)
+                msvcrt.locking(self._root_lock.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                self._root_lock.close()
+                raise in_use from None
+        with suppress(OSError):  # which process holds it, for a person who looks
+            self._root_lock.seek(0)
+            self._root_lock.truncate()
             self._root_lock.write(f"{os.getpid()}\n")
             self._root_lock.flush()
 
@@ -832,13 +1280,20 @@ class JobStore:
 
         for leftover in self.root.glob(f"{REMOVING}*"):
             try:
-                shutil.rmtree(leftover)
+                # A link moved aside: only the link goes, never what it points to.
+                if leftover.is_symlink():
+                    leftover.unlink()
+                else:
+                    shutil.rmtree(leftover)
             except OSError as exc:
                 logger.warning("could not delete %s left by removal (%s)", leftover, exc)
 
-        self._load_recorded()
+        # Before the records are read: a job taken up holds a worker, as it held one before.
         self._executor = ThreadPoolExecutor(max_workers=max_jobs)
+        self._load_recorded()
         self.before_start: Callable[[], str | None] | None = None
+        self.before_remove: Callable[[list[Path]], None] | None = None
+        """Given the folders a removal deletes, before it moves them (the admission lock held)."""
 
     def _quarantine(self, job_dir: Path, reason: str) -> None:
         """Move a corrupt job directory into ``<root>/corrupt/`` instead of crashing boot."""
@@ -874,15 +1329,223 @@ class JobStore:
                     **{key: raw.get(key, unset) for key, unset in LATER_KEYS.items()},
                     **{key: raw.get(key, unset) for key, unset in OPTIONAL_KEYS.items()},
                 )
+                # Every id this server gives is a canonical UUID, and its record is in the folder
+                # of that name: any other is not its record, and nothing is done on its word.
+                if not _canonical_id(job.id) or job.id != parent.name:
+                    raise ValueError(
+                        f"its id {job.id!r} is not one this server gives to the job in "
+                        f"{parent.name}"
+                    )
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 self._quarantine(parent, f"{type(exc).__name__}: {exc}")
                 continue
-            if job.status != "finished":
+            number = job.run_number
+            if not isinstance(number, int) or isinstance(number, bool) or number < 1:
+                job.run_number = None
+            job.exit_file = str(self.root / job.id / EXIT_NAME)
+            if job.status == "running" and self._take_up(job):
+                job.future = self._executor.submit(self._watch, job)
+            elif job.status != "finished":
                 job.status, job.exit_code, job.lost = "finished", None, True
                 if job.started_at is None:
                     self._note(job, "the server stopped while it was queued")
                 self._mirror(job)
             self._jobs[job.id] = job
+        with self._lock:
+            self._numbers = self._read_projects()
+            # Runs recorded before run numbers were kept are numbered once, in creation order.
+            for job in sorted(self._jobs.values(), key=lambda j: j.created_at):
+                if job.kind in NUMBERED and job.run_number is None:
+                    self._number(job)
+                    self._mirror(job)
+                elif job.run_number is not None:
+                    project = _derive_project(job)
+                    self._numbers[project] = max(self._numbers.get(project, 0), job.run_number)
+            self._write_projects()
+
+    def _read_projects(self) -> dict[str, int]:
+        """Each project's highest run number given (:data:`PROJECTS_NAME`); a file that cannot
+        be read is said in the log, and numbers then go on from the runs listed."""
+        path = self.root / PROJECTS_NAME
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            logger.warning(
+                "could not read %s (%s); run numbers go on from the runs listed", path, exc
+            )
+            return {}
+        if not isinstance(raw, dict):
+            logger.warning("%s holds no object; run numbers go on from the runs listed", path)
+            return {}
+        return {
+            name: entry["last_run_number"]
+            for name, entry in raw.items()
+            if isinstance(entry, dict)
+            and isinstance(entry.get("last_run_number"), int)
+            and not isinstance(entry["last_run_number"], bool)
+        }
+
+    def _write_projects(self) -> None:
+        """Write each project's record (:data:`PROJECTS_NAME`) whole. Caller holds ``_lock``."""
+        target = self.root / PROJECTS_NAME
+        temporary = target.with_suffix(".json.tmp")
+        listed = {name: {"last_run_number": n} for name, n in sorted(self._numbers.items())}
+        try:
+            temporary.write_text(json.dumps(listed, indent=2) + "\n", encoding="utf-8")
+            os.replace(temporary, target)
+        except OSError as exc:
+            logger.warning("could not record the projects' run numbers in %s: %s", target, exc)
+
+    def _number(self, job: Job) -> None:
+        """Give run ``job`` (:data:`NUMBERED`) its number: one more than the highest its project
+        has given, or than any of its listed runs holds. Caller holds ``_lock``."""
+        if job.kind not in NUMBERED or job.run_number is not None:
+            return
+        project = _derive_project(job)
+        held = [
+            other.run_number
+            for other in self._jobs.values()
+            if other.run_number is not None and _derive_project(other) == project
+        ]
+        job.run_number = max([self._numbers.get(project, 0), *held]) + 1
+        self._numbers[project] = job.run_number
+
+    def _take_up(self, job: Job) -> bool:
+        """For a job the server that started it recorded running: whether this server watches it
+        (:meth:`_watch`): its recorded process (:data:`PROCESS_NAME`) is still running and is this
+        job's runner (:func:`_running`, :func:`_is_runner`), or its runner has gone and its
+        command is still running (:meth:`_left_running`), which the watch ends. A recorded process
+        that runs but is not this job's runner is never watched or signalled. Where the job
+        ended with its exit code written (:data:`EXIT_NAME`), its record is finished here with
+        that code, at the time the code was written. Otherwise ``False``: it is lost."""
+        try:
+            recorded = json.loads((self.root / job.id / PROCESS_NAME).read_text(encoding="utf-8"))
+            job.pid, job.started = int(recorded["pid"]), str(recorded["started"])
+            tasks, boot = recorded.get("tasks"), recorded.get("boot_id")
+            job.tasks = tasks if isinstance(tasks, str) else None
+            job.boot = boot if isinstance(boot, str) and boot else None
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+        if _running(job):
+            if job.pid is not None and _is_runner(job.pid, job.id):
+                logger.info("job %s is still running (process %s); watching it", job.id, job.pid)
+                return True
+            logger.warning(
+                "job %s: process %s is running but is not this job's runner, so it is neither "
+                "taken up nor signalled",
+                job.id,
+                job.pid,
+            )
+            job.pid = job.started = None
+        elif self._left_running(job):
+            logger.info("job %s: its runner has gone and its command still runs; ending it", job.id)
+            return True
+        code = self._exit_code(job)
+        if code is None:
+            return False
+        job.status, job.exit_code, job.finished_at = "finished", code, self._ended_at(job)
+        self._note(job, "it ended while no server was watching it")
+        self._mirror(job)
+        _remove_tasks(job.tasks, job.id)
+        return False
+
+    def _left_running(self, job: Job) -> bool:
+        """Whether ``job``'s runner has gone while its command still runs (:func:`_left_group`:
+        no process holds the runner's id, and a process of the group it led holds
+        ``actuator.cli`` and the job's id), in the boot recorded where one was (Linux)."""
+        if job.pid is None or (job.boot and job.boot != _boot_id()):
+            return False
+        return _left_group(job.pid, job.id)
+
+    def _exit_code(self, job: Job) -> int | None:
+        try:
+            return int((self.root / job.id / EXIT_NAME).read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            return None
+
+    def _ended_at(self, job: Job) -> str:
+        """When ``job``'s command ended: the time its runner wrote its exit code
+        (:data:`EXIT_NAME`), else now."""
+        try:
+            written = (self.root / job.id / EXIT_NAME).stat().st_mtime
+        except OSError:
+            return _now()
+        return datetime.fromtimestamp(written, UTC).isoformat(timespec="microseconds")
+
+    def _runner_gone(self, job: Job, *, recorded: int | None, waited: int | None) -> None:
+        """Once ``job``'s runner has gone, unless this server is cancelling it (whose stop ends
+        the group itself): end what is left of its process group (:func:`_end_group`; on Linux,
+        where the runner ended without writing the code, the kernel has already sent the
+        command SIGTERM, so it is not sent again), and say in the job's log what its own output
+        cannot: that it was ended from outside by a signal, and that what it left was ended.
+        ``recorded`` is the code the runner wrote, ``waited`` how the runner itself ended
+        (``None`` for a job taken up, whose runner this server did not start). Where this server
+        is cancelling it, its stop (:func:`_stop`) ends the group: this only waits until nothing
+        of it runs (``job.unended`` where something still does), so the record says cancelled
+        only then."""
+        group = job.process.pid if job.process is not None else job.pid
+        if job.stopping:
+            if group is not None and os.name == "posix":
+                _end_group(group, terminate=False)
+                job.unended = not _gone_after_kill(group)
+            return
+        linux = sys.platform.startswith("linux")
+        left = group is not None and _end_group(group, terminate=not (linux and recorded is None))
+        ended_too = "; what it had started was ended with it" if left else ""
+        if recorded is None and waited is not None and waited < 0:
+            self._note(
+                job,
+                f"The job's process was ended from outside Actuator by the signal "
+                f"{_signal_name(-waited)} before its command finished{ended_too}.",
+            )
+        elif recorded is None and waited is None:
+            self._note(
+                job,
+                f"The job's process ended without writing down how its command ended: it was "
+                f"ended from outside Actuator{ended_too}.",
+            )
+        elif recorded is not None and recorded < 0:
+            name = _signal_name(-recorded)
+            why = (
+                ": the system sends it when this computer runs out of memory, and a person or "
+                "another program can send it too"
+                if -recorded == signal.SIGKILL
+                else ", from outside Actuator"
+            )
+            self._note(job, f"Its command was ended by the signal {name} before it finished{why}.")
+            if left:
+                self._note(job, "What it had started was ended with it.")
+        elif left:
+            self._note(job, "Actuator ended the processes it had left running.")
+
+    def _watch(self, job: Job) -> None:
+        """Watch a job taken up from the server that started it (:meth:`_take_up`) until its process
+        ends, then end what is left of it (:meth:`_runner_gone`) and finish its record with the
+        code its runner wrote, at the time it wrote it: cancelled where this server cancelled it,
+        and lost where it ended with no code written that this server did not end."""
+        while _running(job):
+            time.sleep(WATCH_EVERY)
+        self._runner_gone(job, recorded=self._exit_code(job), waited=None)
+        self._finish_taken_up(job)
+
+    def _finish_taken_up(self, job: Job) -> None:
+        """Finish the record of a job taken up (:meth:`_watch`, or a cancel that came before its
+        watch began, :meth:`cancel`) with the code its runner wrote, at the time it wrote it:
+        cancelled where this server cancelled it and nothing of it runs; lost where it ended with
+        no code written that this server did not end, or where a process of it still runs."""
+        code = self._exit_code(job)
+        if job.unended:
+            self._note(job, _UNENDED)
+        with self._lock:
+            job.status, job.exit_code, job.finished_at = "finished", code, self._ended_at(job)
+            job.cancelled = job.stopping and code != 0 and not job.unended
+            job.lost = (code is None and not job.stopping) or job.unended
+            self._mirror(job)
+            shown = self._shown(job)
+        self.events.publish("job.updated", {"job": shown})
+        _remove_tasks(job.tasks, job.id)
 
     def log_path(self, job_id: str) -> Path:
         return self.root / job_id / LOG_NAME
@@ -990,47 +1653,42 @@ class JobStore:
             for job, tmp, target in staged:
                 os.replace(tmp, target)
                 job.project = new
+            # The runs keep their numbers; the new name goes on from the higher of the two, and
+            # the old keeps its own, so no name a person has seen is given to another run.
+            self._numbers[new] = max(self._numbers.get(new, 0), self._numbers.get(name, 0))
+            self._write_projects()
         self.events.publish("project.renamed", {"from": name, "to": new})
         return {"name": new, "previous": name, "count": len(members)}
 
-    def door_model(self, job_id: str) -> str:
-        """Locate the saved model directory of a finished job (export, adapter, merge, or abliterate)."""
+    def run_model(self, job_id: str) -> tuple[Path, bool]:
+        """The model a finished job kept, ``(folder, held)`` (``summary.kept``): the one rule
+        chat, export, the export's options and judging find it by. Refused ``no_model`` where
+        there is none."""
+        from actuator.server.summary import kept
+
         with self._lock:
             job = self._jobs.get(job_id)
             if job is None:
-                raise ActuatorRefusal(f"no job {job_id}")
+                raise ActuatorRefusal(
+                    f"no job {job_id}", code="no_model", facts={"why": "unknown_job"}
+                )
             if job.status != "finished":
-                raise ActuatorRefusal(f"job {job_id} is {job.status}, not finished")
-            report = Path(job.report)
-        candidates = []
-        receipt_path = report / "receipt.json"
-        if receipt_path.is_file():
-            with suppress(OSError, ValueError):
-                receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-                export_path = (receipt.get("export") or {}).get("path")
-                if export_path:
-                    candidates.append(Path(export_path))
-                adapter_path = (receipt.get("export") or {}).get("adapter_path") or (
-                    receipt.get("training") or {}
-                ).get("adapter_path")
-                if adapter_path:
-                    candidates.append(Path(adapter_path))
-        candidates.extend(
-            [
-                report / "adapter",
-                report / "export-native",
-                report / "model",
-                report,
-            ]
-        )
-        for path in candidates:
-            if path.is_dir() and (
-                (path / "adapter_config.json").is_file() or (path / "config.json").is_file()
-            ):
-                return str(path.resolve())
-        raise ActuatorRefusal(
-            f"job {job_id} has no saved model or adapter directory in {report}"
-        )
+                raise ActuatorRefusal(
+                    f"job {job_id} is {job.status}, not finished",
+                    code="no_model",
+                    facts={"why": "unfinished"},
+                )
+            summary = job.summary()
+        found = kept(summary)
+        if found is None:
+            raise ActuatorRefusal(
+                "This search chose no try whose model was saved, so there is no model to use."
+                if job.kind == "search"
+                else "This job kept no model to use.",
+                code="no_model",
+                facts={"why": "search_none"} if job.kind == "search" else {},
+            )
+        return found
 
     def has_active_jobs(self) -> bool:
         with self._lock:
@@ -1047,15 +1705,39 @@ class JobStore:
         job_id = str(uuid.uuid4())
         directory = self.root / job_id
 
-        # Support targeting a merge/abliterate/train job by id for export/push.
+        # A finished job named by id is its saved model, for export, push and eval; an eval judges
+        # it against the model its run started from (Compare Chat's original) unless told another.
         resolved_body = dict(body)
         if kind in BY_JOB and not resolved_body.get("artifact") and resolved_body.get("job"):
-            resolved_body["artifact"] = self.door_model(str(resolved_body["job"]))
+            model, held = self.run_model(str(resolved_body["job"]))
+            resolved_body["artifact"] = str(model)
+            # A model its run's gate held back leaves only by the person's choice, as `actuator
+            # export` and `actuator push` refuse it otherwise: refused here, before any process.
+            if kind in ("export", "push") and held and not resolved_body.get("export_anyway"):
+                raise ActuatorRefusal(
+                    f"The gate of job {resolved_body['job']} held its model back, so it is "
+                    f"{'exported' if kind == 'export' else 'uploaded'} only when you choose to "
+                    f"({'Export' if kind == 'export' else 'Push'} Anyway: export_anyway in the "
+                    "request). Nothing was started."
+                )
+            if kind == "eval" and not resolved_body.get("against"):
+                from actuator.server.chat import _resolve_base_model
+
+                original = _resolve_base_model(Path(resolved_body["artifact"]))
+                if original is None:
+                    raise ActuatorRefusal(
+                        f"Could not tell which model job {resolved_body['job']} started from, so "
+                        "there is nothing to judge it against: give against, the original model "
+                        "(a model folder or owner/name). Nothing was started.",
+                        code="no_original_model",
+                    )
+                resolved_body["against"] = original
 
         if kind == "resume":
-            source, text, options = None, None, []
+            source, text, options = None, None, option_argv(kind, resolved_body)
         else:
             source, text, options = job_request(kind, resolved_body, directory)
+        refuse_unequipped(kind, resolved_body, text)
 
         out = resolved_body.get("out")
         if out is not None:
@@ -1074,8 +1756,10 @@ class JobStore:
             report = directory / "report"
 
         request = {key: value for key, value in resolved_body.items() if key != "source_text"}
+        made = False
         try:
             directory.mkdir()
+            made = True
             if text is not None and source is not None:
                 Path(source).write_text(text, encoding="utf-8")
             with self.admission_lock, self._lock:
@@ -1090,6 +1774,7 @@ class JobStore:
                 if report_flag is not None:
                     target = report / FILTERED if kind == "data-filter" else report
                     command += [report_flag, str(target)]
+                parse_argv(command[3:])
                 job = Job(
                     job_id,
                     kind,
@@ -1101,12 +1786,16 @@ class JobStore:
                     again_from=again_from,
                     request=request,
                 )
+                job.exit_file = str(directory / EXIT_NAME)
+                if kind in NUMBERED:
+                    self._number(job)
+                    self._write_projects()
                 job.future = self._executor.submit(self._run, job)
                 self._jobs[job_id] = job
                 self._mirror(job)
                 shown = self._shown(job)
         except BaseException:
-            if job_id not in self._jobs:
+            if made and job_id not in self._jobs:  # only the folder this request made
                 shutil.rmtree(directory, ignore_errors=True)
             raise
         self.events.publish("job.created", {"job": shown})
@@ -1124,10 +1813,20 @@ class JobStore:
                 f"job {earlier} is {job.status}, so its run is not resumed; a run resumes "
                 "once its job has ended (cancel it first)"
             )
+        from actuator.cli._main import resume_point
+
+        # The resume command's own rule and sentence, before any process starts.
+        resume_point(Path(job.report))
         return job.report
 
     def stop(self, job_id: str) -> dict[str, Any] | None:
+        """Stop and Keep: ask the running run to stop at the end of its step and keep its model
+        (``launch.request_stop``). Refused until the run has logged its first training step (the
+        summary's ``progress.step``), since before that there is nothing worth keeping. Once its
+        training has ended (it is judging or saving its model) a stop changes nothing: nothing is
+        asked of the run, ``stop_requested`` stays false, and the job's log says so."""
         from actuator.cli.launch import request_stop
+        from actuator.server.summary import progress, training_ended
 
         with self._lock:
             job = self._jobs.get(job_id)
@@ -1143,11 +1842,20 @@ class JobStore:
                     "Only a running job can be stopped and kept: this one is "
                     f"{job.status}. To drop a waiting job, cancel it."
                 )
-            if not Path(job.report).is_dir():
+            report = Path(job.report)
+            if not report.is_dir() or progress(report)["step"] is None:
                 raise ActuatorRefusal(
-                    "This job has not started its run yet, so there is no model to keep. To end "
-                    "it, cancel it."
+                    "This run has not finished its first training steps yet, so there is nothing "
+                    "to keep: cancel it to end it now, or stop and keep it once its progress shows."
                 )
+            if training_ended(report):
+                if not job.stop_requested:
+                    self._note(
+                        job,
+                        "Stop and Keep came after training had ended, so it changed nothing: the "
+                        "run finishes checking and saving its model as planned.",
+                    )
+                return self._shown(job)
             request_stop(job.report)
             job.stop_requested = True
             self._mirror(job)
@@ -1169,16 +1877,54 @@ class JobStore:
             elif job.status == "running" and not job.stopping:
                 job.stopping, stop = True, True
         if stop:
+            # Said at once (cancel_requested), since the process can take a while to end.
+            accepted = self.get(job_id)
+            if accepted is not None:
+                self.events.publish("job.updated", {"job": accepted})
+            # A job taken up whose watch has not begun (every worker busy with another job) is
+            # finished here, once its stop has ended its process group and nothing of it runs.
+            unwatched = job.process is None and job.future is not None and job.future.cancel()
             _stop(job)
-        if job.future is not None:
+            if unwatched:
+                if job.pid is not None and os.name == "posix":
+                    job.unended = not _gone_after_kill(job.pid)
+                self._finish_taken_up(job)
+        if job.future is not None and not job.future.cancelled():
             wait([job.future], timeout=EXIT_WAIT)
         shown = self.get(job_id)
         if shown is not None:
             self.events.publish("job.updated", {"job": shown})
         return shown
 
+    def _made_from(self, job: Job) -> list[Job]:
+        """``job`` and every job made from it (:func:`_origin`), then every job made from those,
+        which go with it: its exports, pushes and judgings. A run made from it (Train Again,
+        Resume, a merge) is a run of its own and never among them. Caller holds ``_lock``."""
+        reports = [
+            (each.id, Path(each.report))
+            for each in self._jobs.values()
+            if isinstance(each.report, str) and Path(each.report).is_absolute()
+        ]
+        origins = {each.id: _origin(each, self._jobs, reports) for each in self._jobs.values()}
+        going, ids = [job], {job.id}
+        grew = True
+        while grew:
+            grew = False
+            for other in self._jobs.values():
+                if other.id not in ids and origins[other.id] in ids:
+                    going.append(other)
+                    ids.add(other.id)
+                    grew = True
+        return going
+
     def remove(self, job_id: str) -> bool:
-        with self._lock:
+        """Remove ``job_id`` and every job made from it (:meth:`_made_from`), each with its folder
+        in the root: all of them, or none where one folder cannot be moved aside. An event for
+        each removed. Refused while anything is queued or running, for a record this server did
+        not write, and for a job whose folder in the root is a link (only the person can say what
+        the folder it points to holds). A report folder outside the root (a request's ``out``) is
+        not the job's folder and stays, with every file in it."""
+        with self.admission_lock, self._lock:
             job = self._jobs.get(job_id)
             if job is None:
                 return False
@@ -1187,29 +1933,63 @@ class JobStore:
                     "Runs are removed while nothing is queued or running: let what is running "
                     "end, or cancel it, then remove this one."
                 )
-            try:
-                named_here = str(uuid.UUID(job.id)) == job.id
-            except ValueError:
-                named_here = False
-            if not named_here:
-                raise ActuatorRefusal(
-                    f"{self.root / job.id} holds a job record this server did not write (its id "
-                    f"{job.id!r} is not one the server makes), so nothing is removed; delete the "
-                    "folder yourself if you do not need it."
-                )
-            directory = self.root / job.id
-            aside: Path | None = self.root / f"{REMOVING}{job.id}"
-            try:
-                os.rename(directory, aside)
-            except FileNotFoundError:
-                aside = None
-            except OSError as exc:
-                raise ActuatorRefusal(
-                    f"{directory} could not be deleted ({exc.strerror or exc}), so the job is "
-                    "still listed. Free it, then remove the job again."
-                ) from None
-            del self._jobs[job_id]
-        if aside is not None:
+            going = self._made_from(job)
+            for each in going:
+                try:
+                    named_here = str(uuid.UUID(each.id)) == each.id
+                except ValueError:
+                    named_here = False
+                if not named_here:
+                    made = "" if each is job else f", made from {job_id},"
+                    raise ActuatorRefusal(
+                        f"{self.root / each.id}{made} holds a job record this server did not write "
+                        f"(its id {each.id!r} is not one the server makes), so nothing is removed; "
+                        "delete the folder yourself if you do not need it."
+                    )
+                link = self.root / each.id
+                if link.is_symlink():
+                    raise ActuatorRefusal(
+                        f"Nothing was removed: {link} is a link to {os.readlink(link)}, not a "
+                        "folder this server made, so delete the link yourself if you no longer "
+                        "need this run, and the folder it points to stays as it is."
+                    )
+            if self.before_remove is not None:
+                self.before_remove([self.root / each.id for each in going])
+            moved: list[tuple[Path, Path]] = []
+            for each in going:
+                directory = self.root / each.id
+                aside = self.root / f"{REMOVING}{each.id}"
+                try:
+                    os.rename(directory, aside)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    stuck = []
+                    for back, held in reversed(moved):
+                        try:
+                            os.rename(held, back)
+                        except OSError as again:
+                            stuck.append(f"{held} ({again.strerror or 'the system refused'})")
+                    listed = (
+                        "the job is" if len(going) == 1 else "the job and the jobs made from it are"
+                    )
+                    left = (
+                        f" {', '.join(stuck)} could not be put back, so the server deletes "
+                        f"{'it' if len(stuck) == 1 else 'them'} when it next starts."
+                        if stuck
+                        else ""
+                    )
+                    raise ActuatorRefusal(
+                        f"{directory} could not be moved aside to be deleted "
+                        f"({exc.strerror or 'the system refused'}), so nothing is "
+                        f"removed and {listed} still listed. Free it, then remove the job again."
+                        f"{left}"
+                    ) from None
+                moved.append((directory, aside))
+            for each in going:
+                del self._jobs[each.id]
+        unfinished = []
+        for _, aside in moved:
             try:
                 shutil.rmtree(aside)
             except OSError as exc:
@@ -1218,13 +1998,17 @@ class JobStore:
                     aside,
                     exc,
                 )
-                where = f" at {exc.filename}" if exc.filename else ""
-                raise ActuatorRefusal(
-                    f"The run is removed from the list, but its folder {aside} could not be fully "
-                    f"deleted ({exc.strerror or exc}{where}); the server tries again when it next "
-                    "starts."
-                ) from None
-        self.events.publish("job.removed", {"id": job_id})
+                inside = exc.filename and str(exc.filename) != str(aside)
+                where = f" at {exc.filename}" if inside else ""
+                unfinished.append(f"{aside} ({exc.strerror or 'it could not be deleted'}{where})")
+        for each in going:
+            self.events.publish("job.removed", {"id": each.id})
+        if unfinished:
+            raise ActuatorRefusal(
+                f"The {'job is' if len(going) == 1 else 'job and the jobs made from it are'} "
+                f"removed from the list, but {'; '.join(unfinished)} could not be fully deleted; "
+                "the server tries again when it next starts."
+            )
         return True
 
     def close(self) -> None:
@@ -1233,6 +2017,12 @@ class JobStore:
             if summary["status"] != "finished":
                 self.cancel(summary["id"])
         self._executor.shutdown()
+        if fcntl is None:  # Windows: unlock the byte locked at the file's start, then close
+            import msvcrt
+
+            with suppress(OSError):
+                self._root_lock.seek(0)
+                msvcrt.locking(self._root_lock.fileno(), msvcrt.LK_UNLCK, 1)
         self._root_lock.close()
 
     def _run(self, job: Job) -> None:
@@ -1250,13 +2040,18 @@ class JobStore:
             shown_started = self._shown(job)
             tasks: Path | None = None
             try:
-                tasks = Path(tempfile.mkdtemp(prefix="actuator-job-"))
-                with open(self.log_path(job.id), "wb") as log:
+                tasks = Path(tempfile.mkdtemp(prefix=f"{TASKS_PREFIX}{job.id}-"))
+                # Appended to by every writer (O_APPEND), so a line the server adds while the job
+                # runs (_note) is never written over by the job's own output.
+                with open(self.log_path(job.id), "ab") as log:
                     if note:
                         log.write(f"{note}\n".encode())
                         log.flush()
+                    # The runner runs the command and writes down how it ended, so a server
+                    # started after this one can finish the job's record (server/runner.py).
+                    job.exit_file = str(self.root / job.id / EXIT_NAME)
                     job.process = subprocess.Popen(
-                        job.command,
+                        [sys.executable, "-m", RUNNER, job.exit_file, *job.command],
                         stdin=subprocess.DEVNULL,
                         stdout=log,
                         stderr=subprocess.STDOUT,
@@ -1268,9 +2063,12 @@ class JobStore:
                             TASKS_PARENT_ENV: str(tasks),
                         },
                     )
+                job.pid, job.tasks = job.process.pid, str(tasks)
+                job.started, job.boot = _started(job.pid), _boot_id() or None
+                self._record_process(job)
             except OSError as exc:
                 if tasks is not None:
-                    _remove_tasks(tasks)
+                    _remove_tasks(str(tasks), job.id)
                 job.started_at = None
                 self._not_started(
                     job, f"its process could not be started: {type(exc).__name__}: {exc}"
@@ -1279,14 +2077,33 @@ class JobStore:
                 return
         self.events.publish("job.updated", {"job": shown_started})
         code = job.process.wait()
+        self._runner_gone(job, recorded=self._exit_code(job), waited=code)
+        if job.unended:
+            self._note(job, _UNENDED)
         with self._lock:
             job.status, job.exit_code, job.finished_at = "finished", code, _now()
-            job.cancelled = job.stopping and code < 0
+            # Cancelled because this server cancelled it, however the process then ended: a
+            # signal's death on POSIX, taskkill's code 1 on Windows; a command that had already
+            # finished (0) is not.
+            job.cancelled = job.stopping and code != 0 and not job.unended
+            job.lost = job.unended
             self._mirror(job)
             shown_finished = self._shown(job)
         self.events.publish("job.updated", {"job": shown_finished})
         if tasks is not None:
-            _remove_tasks(tasks)
+            _remove_tasks(str(tasks), job.id)
+
+    def _record_process(self, job: Job) -> None:
+        target = self.root / job.id / PROCESS_NAME
+        temporary = target.with_suffix(".json.tmp")
+        record: dict[str, Any] = {"pid": job.pid, "started": job.started, "tasks": job.tasks}
+        if job.boot:
+            record["boot_id"] = job.boot
+        try:
+            temporary.write_text(json.dumps(record) + "\n", encoding="utf-8")
+            os.replace(temporary, target)
+        except OSError as exc:
+            logger.warning("could not record job %s's process in %s: %s", job.id, target, exc)
 
     def _not_started(self, job: Job, reason: str) -> None:
         job.status, job.finished_at = "finished", _now()

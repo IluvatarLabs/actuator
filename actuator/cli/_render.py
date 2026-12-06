@@ -70,7 +70,7 @@ def _model_name(model: str) -> str:
         from actuator.recipes.schema import hub_source
 
         return hub_source(model)[0]
-    except Exception:
+    except Exception:  # noqa: BLE001 - shown only: a name it cannot parse is shown as given
         return str(model).split("@", 1)[0]
 
 
@@ -271,7 +271,9 @@ def render_account(
             scores = "PROMPTS: a file of prompts; your model scores the answers written to them"
             commands = [f"actuator train PROMPTS --reward rm:{model}   ({scores})", loads]
         else:
-            commands = [f"actuator chat {model}", loads]
+            # The run's folder, as the guides give it: chat finds the model the run kept in it
+            # (``quantize.kept_model``), export-adapter or export-native alike.
+            commands = [f"actuator chat {run_dir}", loads]
     return out + labelled("Next", [*commands, explain_plain(run_dir)])
 
 

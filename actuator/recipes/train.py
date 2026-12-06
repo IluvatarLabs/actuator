@@ -39,18 +39,20 @@ from actuator.data.cli import SPLIT_DEFAULTS
 from actuator.data.rows import (
     GOAL_KINDS,
     Validated,
+    distinct_examples,
     hub_parts,
     hub_validated,
     mix,
     parse_columns,
+    prompted,
     split,
     validate,
     with_system_prompt,
     write_split,
 )
-from actuator.errors import ActuatorRefusal
-from actuator.eval.heldout import recommend_split
-from actuator.eval.spec import HELDOUT, judge_target
+from actuator.errors import ActuatorRefusal, install_command
+from actuator.eval.heldout import held_back, recommend_split
+from actuator.eval.spec import HELDOUT, is_pack, judge_target
 from actuator.recipes import hardware, named
 from actuator.recipes.flows import local_dataset_path, looks_like_local_dataset_path
 from actuator.recipes.schema import (
@@ -145,6 +147,13 @@ FULL_FINETUNING_WHY = (
 )
 _FULL_LORA_ENGINES = ("unsloth", "mlx")
 _OFF_MLX = "trains with TRL instead of MLX because "
+_OFF_MLX_PLAIN = (
+    "This run trains with the general engine instead of the Mac engine, which cannot train it as "
+    "it is set up."
+)
+Note = tuple[str, str]
+"""A note for the short account: the command line's sentence, then the app's, which names no
+flag, command or library (``compile_train``'s ``notices``)."""
 _MANAGED_ENV_PREFIXES = ("env:", "vf:")
 """The start of the short account's note where ``train`` writes TRL on an Apple Silicon Mac in
 place of the mlx engine (``compile_train``'s ``notices``); the reason and what to do follow."""
@@ -164,6 +173,8 @@ _PLAIN_GOAL = {
     "distill": "learning from a teacher model",
     "reward": "learning to score answers (a reward model)",
 }
+GOAL_WORDS = {"auto": "chosen from your examples", **_PLAIN_GOAL}
+"""Each ``--goal`` in plain words, as the app lists them (``GET /v0/train/options``)."""
 _REWARD_FORMS = (
     "a probe pack that scores them (--reward PACK), one of TRL's reward functions (--reward "
     "trl:accuracy_reward), or your own function (--reward file.py:function)"
@@ -176,7 +187,8 @@ def compile_train(
     mps_available: Callable[[], bool | None],
     cuda_levers_unavailable: Callable[..., str | None],
     vllm_unavailable: Callable[[], str | None],
-    notices: list[str] | None = None,
+    notices: list[Note] | None = None,
+    split_counts: dict[str, int] | None = None,
 ) -> tuple[dict[str, Any], list[str], Path]:
     """``(recipe document, one comment per default, the training split as written)``.
 
@@ -203,7 +215,9 @@ def compile_train(
     ``--engine unsloth`` is written as typed and checked with every other lever by the
     appliance's ``refuse_unavailable``. Where ``train`` chooses the
     mlx engine, the engine is then asked about the document itself (``mlx_unavailable(recipe)``)
-    and, where it would refuse it, ``training.engine: trl`` is written with its reason. Every
+    and, where it would refuse it, ``training.engine: trl`` is written with its reason; a model
+    with vision or audio parts is refused there instead (``adapters/mlx.parts_refusal``), with
+    no engine written in the mlx engine's place. Every
     lever the document holds is checked again by the appliance's own ``refuse_unavailable``,
     which ``actuator train`` calls before it runs the recipe.
 
@@ -221,6 +235,11 @@ def compile_train(
     the engine's refusal of the document (:func:`_engine`). The data step's own facts
     (columns not trained on, a revision it could not verify) are in ``split.json``, where the
     account reads them.
+
+    ``split_counts``, when given, receives the rows in each part of the split this run trains
+    on (``train``, ``unseen`` and, beside ``training.select_best``, ``dev``), on ``--dry-run``
+    too, where the split is cut but not written; left empty where the run reads no rows of its
+    own (a managed environment).
     """
     if (args.goal == "distill") != bool(args.teacher):
         raise ActuatorRefusal(
@@ -271,6 +290,43 @@ def compile_train(
         eval_spec = DEFAULT_EVAL
     else:
         eval_spec = raw_eval
+
+    # What was asked that the general engine makes and the Mac engine cannot
+    # (adapters.mlx.MLX_CANNOT), as mlx_refusal takes it: train chooses the general engine for it
+    # (_engine), and a typed --engine mlx is refused here, before anything is read or downloaded,
+    # on any machine, as the recipe's check refuses training.engine: mlx with it
+    # (pipeline.mac_cannot). The canary counts in the one-process check alone, the only check
+    # that reads it on any engine; of the gates --eval names, a probe pack alone, the only one the
+    # general engine's one-process check scores beside the held-back examples.
+    from actuator.adapters.mlx import MLX_CANNOT, mlx_cannot_check, mlx_refusal
+
+    mac_lacks = [
+        (MLX_CANNOT[name], flag, "leave out", flag)
+        for name, flag, asked in (
+            ("canary", "--canary", canary and eval_mode == "fast"),
+            *(
+                (name, f"--{name.replace('_', '-')}", getattr(args, name, None) is not None)
+                for name in ("preserve_kl", "replay_mix", "adaptive_kl")
+            ),
+            ("early_stop", "--early-stop", bool(getattr(args, "early_stop", False))),
+            *(
+                (key, named.flag(f"training.{key}"), typed.get(f"training.{key}") not in (None, False))
+                for key in ("select_best", "early_stopping_patience")
+            ),
+        )
+        if asked
+    ]
+    if getattr(args, "control", None) and not any(
+        flag in ("--preserve-kl", "--replay-mix", "--adaptive-kl") for _, flag, _, _ in mac_lacks
+    ):
+        mac_lacks.append((MLX_CANNOT["control"], "control", "leave out", "control"))  # SDK control=
+    if eval_mode == "fast" and is_pack(eval_spec):
+        gate = f"--eval {eval_spec}"
+        mac_lacks.append((mlx_cannot_check(eval_spec), gate, "leave out", gate))
+    if mac_lacks and typed.get("training.engine") == "mlx":
+        raise ActuatorRefusal(
+            mlx_refusal(mac_lacks, engine="Leave out --engine mlx", ends="Nothing was written.")
+        )
 
     env_flag = getattr(args, "environment", None)
     raw_data = list(getattr(args, "data", None) or ())
@@ -334,6 +390,11 @@ def compile_train(
         unused = tuple(dict.fromkeys(c for source in sources for c in source.unused_columns))
         kind = "grpo" if managed_env is not None else (goal or _AUTO.get(rows.shape, "sft"))
         on_policy = kind == "distill" and bool(chosen("training.distill_on_policy", False))
+        if on_policy and rows.shape == "messages":
+            # The student answers each conversation's question and the check scores the
+            # conversation's own answer: the rule a recipe's run follows (pipeline.plan_held_out).
+            sources = [prompted(src) for src in sources]
+            rows = sources[0]
     system_prompt = chosen("transform.system_prompt")
     unread = ", ".join(unused)
     mapping = (
@@ -407,6 +468,19 @@ def compile_train(
             f"The training reward (--reward {reward}) cannot also be the evaluation gate "
             f"(--eval {eval_spec}). Choose another evaluation check. Nothing was written."
         )
+    # A built-in environment's check of every row (env:python-exec: each row's tests), by its
+    # number in the person's data, before any split is cut or anything is written or loaded.
+    checked = [entry for entry in rewards if entry.startswith("env:")]
+    if managed_env is not None and managed_env.startswith("env:"):
+        checked.append(managed_env)
+    if checked and sources:
+        from actuator.probes.reward import reward_problem
+
+        for entry in dict.fromkeys(checked):
+            for spec, source in zip(raw_data, sources, strict=True):
+                problem = reward_problem(entry, source.rows)
+                if problem is not None:
+                    raise ActuatorRefusal(f"In {spec}: {problem}. Nothing was written.")
 
     full = bool(getattr(args, "full_finetuning", False))
     if full:
@@ -469,7 +543,7 @@ def compile_train(
 
     out = Path(args.out)
     train_rows = out / "data" / "train.jsonl"  # where the recipe finds its training split
-    unpinned: list[str] = []  # the short account's sentence for each model given without a pin
+    unpinned: list[Note] = []  # the short account's sentence for each model given without a pin
     teacher = _model("teacher", args.teacher, head, unpinned) if kind == "distill" else None
 
     seed = SPLIT_DEFAULTS["seed"]
@@ -487,40 +561,78 @@ def compile_train(
             f"Nothing was written."
         )
 
-    early_stop = bool(getattr(args, "early_stop", False))
-    if early_stop and typed.get("training.engine") == "mlx":
-        raise ActuatorRefusal(
-            "--early-stop uses TRL's EarlyStoppingCallback on a development split, which the mlx "
-            "engine (mlx-lm) does not support. Omit --engine mlx (to train with TRL) or omit "
-            "--early-stop. Nothing was written."
-        )
+    early_stop = bool(getattr(args, "early_stop", False))  # with --engine mlx: refused above
     wants_select_best = early_stop or bool(chosen("training.select_best", False))
     total_rows = sum(len(src.rows) for src in sources)
     if sources and wants_select_best:
-        flag = "--early-stop" if early_stop else "training.select_best"
-        if eval_mode == "none" or total_rows < 10:
+        what = (
+            "Stopping early (--early-stop)"
+            if early_stop
+            else "Keeping the best checkpoint (training.select_best)"
+        )
+        if eval_mode == "none":
             raise ActuatorRefusal(
-                f"{flag} needs a development split to monitor dev loss; omit --no-eval and "
-                f"provide at least 10 examples (got {total_rows}), or omit {flag}. Nothing was "
-                f"written."
+                f"{what} watches the loss on a development split held back from your examples, "
+                f"and a run that skips the verdict (--no-eval) holds none back: turn one of them "
+                f"off. Nothing was written."
             )
+        if total_rows < 10:
+            raise ActuatorRefusal(
+                f"{what} watches the loss on a development split held back from your examples, "
+                f"and {total_rows} examples are too few to hold any back: give at least 10, or "
+                f"turn it off. Nothing was written."
+            )
+    # The split cuts distinct examples (copies of one land on one side), so they are what is
+    # counted, by the one rule every route sizes its split by (heldout.held_back).
+    distinct = [distinct_examples(src.rows, src.shape) for src in sources]
+    total_distinct = sum(distinct)
+    # The default check (fast, or strict: the same check judged on the saved file) holds
+    # examples back only where enough are given to reach a verdict.
     split_rec = (
-        recommend_split(total_rows)
+        recommend_split(total_distinct)
         if (
             sources
             and not tasks
-            and eval_mode == "fast"
+            and eval_mode in ("fast", "strict")
             and typed_unseen is None
             and not wants_select_best
         )
         else None
     )
+    # On-policy distillation on prompts without answers, with no reward to score the model's
+    # answers by: the check has nothing to score, so no example is held back for it (rows are
+    # held back only where they are judged), as a recipe's run decides (pipeline._unjudged).
+    unjudged = (
+        on_policy and rows.shape == "prompt-only" and not reward and eval_mode != "none"
+    )
+    if unjudged and typed_unseen is not None:
+        raise ActuatorRefusal(
+            f"--unseen {typed_unseen} holds examples back to judge the trained model, and your "
+            f"data ({shown}) holds prompts without answers, with no reward named to score the "
+            f"model's answers (--reward). Name a reward, give examples with answers, or leave "
+            f"out --unseen. Nothing was written."
+        )
     skip_split = (
         eval_mode == "none"
         or (managed_env is not None and not sources)
         or (split_rec is not None and not split_rec.should_split)
+        or unjudged
     )
     split_advisory = split_rec.advisory if (split_rec is not None and not split_rec.should_split) else None
+    copies = f" ({total_distinct} distinct)" if total_distinct < total_rows else ""
+    plain_advisory = (
+        None
+        if split_advisory is None
+        else f"These {total_rows} examples{copies} are too few to hold some back for a verdict, "
+        f"so this run trains on all of them and cannot say whether the model improved. Add "
+        f"examples to get a verdict."
+    )
+    if unjudged:
+        split_advisory = plain_advisory = (
+            "Your examples are prompts without answers, and no reward is named to score the "
+            "model's answers, so this run trains on all of them and cannot say whether the model "
+            "improved. Give examples with answers, or name a reward, to get a verdict."
+        )
 
     def _preview_dataset_spec() -> str | None:
         if managed_env is not None and not sources:
@@ -543,9 +655,17 @@ def compile_train(
             dev = typed_dev
         else:
             dev = SPLIT_DEFAULTS["dev"] if select_best else 0.0
-        unseen = typed_unseen if typed_unseen is not None else SPLIT_DEFAULTS["unseen"]
+        held = held_back(total_distinct, typed_unseen)
+        if held:
+            shares = _shares(distinct, held)
+            unseen = held / total_distinct
+        else:  # a share too large for the data (the split says so), or development rows from
+            # fewer than heldout.MIN_SPLIT_ROWS distinct, held back beside a tenth (indeterminate)
+            unseen = typed_unseen if typed_unseen is not None else SPLIT_DEFAULTS["unseen"]
+            shares = [unseen] * len(sources)
         each = [
-            split(src.rows, shape=src.shape, seed=seed, dev=dev, unseen=unseen) for src in sources
+            split(src.rows, shape=src.shape, seed=seed, dev=dev, unseen=share)
+            for src, share in zip(sources, shares, strict=True)
         ]
         fractions = {"dev": dev, "unseen": unseen}
         if len(sources) == 1:
@@ -557,7 +677,7 @@ def compile_train(
         model: str, refused: tuple[str, str] | None, *, fit: bool = True
     ) -> tuple[dict, list[str], tuple, list[str]]:
         comments: list[str] = []
-        warned: list[str] = []
+        warned: list[Note] = []
         dataset_target = (
             _preview_dataset_spec()
             if (dry_run or (skip_split and len(sources) == 1 and locals_[0] is not None and not system_prompt and not columns))
@@ -604,16 +724,18 @@ def compile_train(
             if refused is not None:
                 engine = "trl"
                 comments.append(f"training.engine=trl: fallback from {refused[0]} ({refused[1]})")
-                warned.append(f"{_OFF_MLX}mlx-lm cannot train this run: {refused[1]}")
+                warned.append(
+                    (f"{_OFF_MLX}mlx-lm cannot train this run: {refused[1]}", _OFF_MLX_PLAIN)
+                )
             else:
                 engine = _engine(
-                    kind, typed, composed, comments, warned, apple=apple, no_cuda=no_cuda,
+                    kind, typed, comments, warned, apple=apple, no_cuda=no_cuda,
                     trl_rows=trl_rows or (
                         "--full-finetuning trains all weights; MLX trains LoRA only"
                         if full
                         else None
                     ),
-                    early_stop=early_stop,
+                    mac_lacks=mac_lacks,
                 )
             if engine is not None:
                 _put(document, "training.engine", engine)
@@ -680,6 +802,20 @@ def compile_train(
         if on_policy:  # first, so the levers below are asked of on-policy distillation
             _put(document, "training.distill_on_policy", True)
         mine = dict(composed)
+        if engine == "mlx" and "low-memory" in names:
+            # The recipe's own keys are its CUDA levers; on this engine it is the engine's own,
+            # the ones the memory estimate's "fits with --low-memory" counts (memory.low_keys).
+            from actuator.recipes import memory
+
+            for key in [key for key, (_, name) in mine.items() if name == "low-memory"]:
+                del mine[key]
+            mine.update({key: (value, "low-memory") for key, value in memory.MLX_LOW.items()})
+            comments.append(
+                "named recipe low-memory on the mlx engine: the base held in mlx-lm's 4 bits "
+                "(quantization: affine4) and gradient checkpointing, in place of its CUDA levers "
+                "(bitsandbytes' nf4, the paged 8-bit optimizer, Liger), which this engine does "
+                "not take"
+            )
         _put_named(
             document, comments, mine, names, typed, kind, engine, available, warned, images=images
         )
@@ -760,6 +896,30 @@ def compile_train(
                 if engine == "mlx"
                 else "training.assistant_only_loss: undeclared: trains on the assistant's turns "
                 "only wherever TRL can, as Axolotl and Unsloth do; the receipt records it"
+            )
+        if kind in ("sft", "distill") and not on_policy:  # appliance.thinking_setting, frames_as_chat
+            if rows is not None and rows.shape == "prompt-completion" and not images:
+                comments.append(
+                    "your prompts and completions train and are judged as chat turns (one user "
+                    "turn, one assistant turn) through the model's chat template, the form chat "
+                    "and every export ask it in; a model with no chat template, or a file whose "
+                    "prompts were mostly written with its chat markup, trains them as written"
+                )
+            if "training.enable_thinking" not in typed:
+                comments.append(
+                    "training.enable_thinking: undeclared: where the model's chat template can "
+                    "turn thinking on and off and no answer in your data holds reasoning, the run "
+                    "is judged and chats with thinking off, so both models answer directly, and "
+                    "trains with thinking off too, on exactly what it is judged on; where the "
+                    "template's default writes that same text (Qwen3's), it trains at the default, "
+                    "on each whole answer as the template writes it, its empty thinking block "
+                    "included, so the model answers directly however it is asked; otherwise the "
+                    "template's own default; the receipt records it"
+                )
+            comments.append(
+                "the verdict's checked replies: greedy (the most likely next token each time), "
+                "the same for both models, up to each model's own longest reply (at least 1024 "
+                "tokens)"
             )
         if "training" in document:  # the schema's order, whatever order the keys arrived in
             order = list(TrainingSettings.model_fields)
@@ -848,10 +1008,16 @@ def compile_train(
             if tasks and managed_env is None:
                 document["transform"]["environment"] = record["source"]["path"]
             result_dataset_path = folder / "train.jsonl"
+    elif len(sources) > 1:
+        # Several datasets are mixed into one split, which the recipe names: a dry run writes it
+        # into its own scratch folder (``OUT`` is that folder there), so the recipe it checks
+        # names rows that exist, as the run's does.
+        record = written(split_, [])
+        result_dataset_path = folder / "train.jsonl"
 
     if split_advisory:
         head.append(f"eval_mode={eval_mode}: {split_advisory}")
-        warned.append(split_advisory)
+        warned.append((split_advisory, plain_advisory or split_advisory))
     if args.goal == "auto" and managed_env is None:
         head.append(f"transform.kind={kind}: inferred from {rows.shape} data ({_RULE})")
     if managed_env is not None:
@@ -866,7 +1032,7 @@ def compile_train(
         head.append(_gate_comment(eval_spec, tasks=tasks))
     if judge:
         head.append(f"judge={judge}: blind position-swapped pairwise LLM judge on unseen examples")
-    data_unpinned: list[str] = []
+    data_unpinned: list[Note] = []
     if sources:
         head += _data_comments(
             data, locals_, sources, unused, args, train_rows.parent, split_, data_unpinned,
@@ -877,6 +1043,8 @@ def compile_train(
         )
     if notices is not None:
         notices += [*data_unpinned, *unpinned, *warned]
+    if split_counts is not None and sources:
+        split_counts.update({part: len(rows_in) for part, rows_in in split_[1].items()})
     args.gpus = _processes(document, gpus, typed=typed)
     return document, model_notes + head + comments, result_dataset_path
 
@@ -981,14 +1149,13 @@ def render_recipe(
 def _engine(
     kind: str,
     typed: dict[str, Any],
-    composed: dict[str, tuple[Any, str]],
     comments: list[str],
-    warned: list[str],
+    warned: list[Note],
     *,
     apple: bool,
     no_cuda: str | None,
     trl_rows: str | None = None,
-    early_stop: bool = False,
+    mac_lacks: Sequence[tuple[str, str, str, str]] = (),
 ) -> str | None:
     """The ``training.engine`` train writes for this machine and method, with its reason:
     ``mlx`` on Apple Silicon for the methods it trains (:data:`ENGINE_KINDS`), where it runs,
@@ -1004,11 +1171,13 @@ def _engine(
     ``warned`` receives the short account's sentence (``compile_train``'s ``notices``) where TRL
     is written on Apple Silicon in place of the mlx engine because of keys the user typed or
     mlx-lm not installed. A method the mlx engine does not train has no sentence (TRL is this
-    Mac's engine for it), nor ``quantization: nf4``, which nothing trains on a Mac: the
+    Mac's engine for it), nor a typed ``quantization: nf4``, which nothing trains on a Mac: the
     appliance's ``refuse_unavailable`` refuses it (CUDA only) before ``actuator train`` prints its
-    account."""
+    account. The ``nf4`` the named recipe ``low-memory`` composes does not keep the mlx engine
+    out: on that engine the recipe is the engine's own levers (``memory.MLX_LOW``, written in
+    :func:`compile_train`)."""
     key = "training.engine"
-    quantized = typed.get("quantization", composed.get("quantization", (None,))[0])
+    quantized = typed.get("quantization")
     if apple:
         if kind not in ENGINE_KINDS["mlx"][0]:
             return None
@@ -1021,14 +1190,22 @@ def _engine(
                 f"the mlx engine holds it in mlx-lm's (quantization: affine4)"
             )
             return None
-        if early_stop:
-            comments.append(
-                f"{key}=trl: --early-stop uses TRL's EarlyStoppingCallback on a development "
-                f"split, which the mlx engine (mlx-lm) does not support"
-            )
+        if mac_lacks:  # a requested check is made, never dropped: the engine that makes it
+            from actuator.adapters.mlx import joined
+
+            shown = joined([f"{what} ({flag})" for what, flag, _, _ in mac_lacks], "or")
+            flags = joined(list(dict.fromkeys(name for _, _, _, name in mac_lacks)), "and")
+            said = list(dict.fromkeys(what for what, _, _, _ in mac_lacks))
+            comments.append(f"{key}=trl: the mlx engine (mlx-lm's own loop) cannot {shown}")
             warned.append(
-                f"{_OFF_MLX}--early-stop uses TRL's EarlyStoppingCallback, which mlx-lm does not "
-                f"support; leave it out to train with mlx-lm"
+                (
+                    f"{_OFF_MLX}mlx-lm cannot {shown}; leave out {flags} to train with mlx-lm",
+                    (
+                        f"This run trains with the general engine instead of the Mac engine, "
+                        f"because the Mac engine cannot {joined(said, 'or')}; turn "
+                        f"{'them' if len(said) > 1 else 'it'} off to train with the Mac engine."
+                    ),
+                )
             )
             return "trl"
         # What the schema refuses beside engine: mlx (ApplianceRecipe._engine_is_meaningful), as
@@ -1048,8 +1225,17 @@ def _engine(
                 f"own loop) has no counterpart for"
             )
             warned.append(
-                f"{_OFF_MLX}you typed {', '.join(trl_only)}, which mlx-lm has no counterpart for; "
-                f"leave {'them' if len(trl_only) > 1 else 'it'} out to train with mlx-lm"
+                (
+                    (
+                        f"{_OFF_MLX}you typed {', '.join(trl_only)}, which mlx-lm has no counterpart "
+                        f"for; leave {'them' if len(trl_only) > 1 else 'it'} out to train with mlx-lm"
+                    ),
+                    (
+                        "This run trains with the general engine instead of the Mac engine, because "
+                        "some of its settings have no counterpart there; leave them at their defaults "
+                        "to train with the Mac engine."
+                    ),
+                )
             )
             return None
         from actuator.adapters.mlx import mlx_unavailable
@@ -1058,7 +1244,16 @@ def _engine(
         if why:  # on Apple Silicon (`apple`), the one reason it gives is mlx-lm not installed
             comments.append(f"{key}: not mlx: {why}")
             warned.append(
-                f"{_OFF_MLX}mlx-lm is not installed here; pip install 'actuator-train[mlx]' installs it"
+                (
+                    (
+                        f"{_OFF_MLX}mlx-lm is not installed here; {install_command('mlx')} "
+                        f"installs it"
+                    ),
+                    (
+                        "This run trains with the general engine instead of the Mac engine, which is "
+                        "not installed on this Mac."
+                    ),
+                )
             )
             return None
         comments.append(f"{key}=mlx: {_MLX_WHY}")
@@ -1089,7 +1284,7 @@ def _put_named(
     kind: str,
     engine: str | None,
     available: dict[str, Callable[[], str | None]],
-    warned: list[str],
+    warned: list[Note],
     *,
     images: bool = False,
 ) -> None:
@@ -1243,9 +1438,17 @@ def _put_named(
             f"to truncate (--packing keeps a length; --no-padding-free writes the default)"
         )
         warned.append(
-            f"rows are not cut to a length (padding-free batching without packing on the "
-            f"{engine or 'trl'} engine), so shorten any row longer than the model can read; "
-            f"--packing or --no-padding-free keeps a length"
+            (
+                (
+                    f"rows are not cut to a length (padding-free batching without packing on the "
+                    f"{engine or 'trl'} engine), so shorten any row longer than the model can read; "
+                    f"--packing or --no-padding-free keeps a length"
+                ),
+                (
+                    "Examples are not cut to a length with these settings, so shorten any example "
+                    "longer than the model can read."
+                ),
+            )
         )
     document["named_recipes"] = {"names": names, "overrides": typed}
     overrides = ", ".join(f"{key}={value}" for key, value in typed.items()) or "none"
@@ -1440,7 +1643,7 @@ def _fit_memory(
     offload: bool,
     available: dict[str, Callable[[], str | None]],
     out: Path,
-    warned: list[str],
+    warned: list[Note],
     strict_eval: bool = False,
 ) -> None:
     """What Actuator chose, Actuator fits: where the memory estimate says each GPU's
@@ -1605,15 +1808,24 @@ def _fit_memory(
     where = "this GPU" if gpus == 1 else "these GPUs"
     if levers:
         warned.append(
-            f"training does not fit {where} in 16 bits, so the model's weights are held in 4 "
-            f"bits while it trains (QLoRA); --quant null keeps 16 bits"
+            (
+                (
+                    f"training does not fit {where} in 16 bits, so the model's weights are held in 4 "
+                    f"bits while it trains (QLoRA); --quant null keeps 16 bits"
+                ),
+                (
+                    f"Training does not fit {where} at full precision, so the model is held in 4 bits "
+                    f"while it trains."
+                ),
+            )
         )
     if factor > 1:
-        warned.append(
+        said = (
             f"to fit {where}, it trains on {fitted.batch} examples at a time"
             f"{' on each GPU' if gpus > 1 else ''} instead of {s.batch}, {steps} times for each "
             f"step, so each step still learns from {rows} examples"
         )
+        warned.append((said, said[0].upper() + said[1:] + "."))
 
     # Under --fsdp-offload every share here is the offload figure, which can fall below the
     # process's peak (cause unknown): the comments then state the fit, not how much it takes.
@@ -1666,7 +1878,7 @@ def _fit_memory(
 
 
 def _floor_batch(
-    document: dict[str, Any], comments: list[str], warned: list[str], s: Any, kind: str, gpus: int
+    document: dict[str, Any], comments: list[str], warned: list[Note], s: Any, kind: str, gpus: int
 ) -> None:
     """The ladder's bottom rung (:func:`_fit_memory`), where the memory estimate counts no
     activations for the model's layers and its floor fits: the method's least per-device batch
@@ -1704,12 +1916,13 @@ def _floor_batch(
         f"rate and the step count are unchanged (--per-device-train-batch-size and "
         f"--gradient-accumulation-steps set them yourself)"
     )
-    warned.append(
+    said = (
         f"how much memory this model's activations take is not estimated, so it trains on "
         f"{batch} example{'' if batch == 1 else 's'} at a time"
         f"{' on each GPU' if gpus > 1 else ''} instead of {s.batch}, {steps} times for each "
         f"step, so each step still learns from {rows} examples"
     )
+    warned.append((said, said[0].upper() + said[1:] + "."))
 
 
 def _play_tasks(
@@ -1878,7 +2091,7 @@ def _data_comments(
     args: Any,
     folder: Path,
     split_: tuple,
-    warned: list[str],
+    warned: list[Note],
     *,
     tasks: str | None = None,
     eval_spec: str = DEFAULT_EVAL,
@@ -1910,8 +2123,16 @@ def _data_comments(
                 f"day, so this run may not reproduce; pin it as {spec}@<revision>"
             )
             warned.append(
-                f"{spec} is not pinned to a revision, so a later run may read different rows: "
-                f"give it as {spec}@<revision>"
+                (
+                    (
+                        f"{spec} is not pinned to a revision, so a later run may read different "
+                        f"rows: give it as {spec}@<revision>"
+                    ),
+                    (
+                        f"The dataset {repo} is read as it is on Hugging Face today, so a later run "
+                        f"may read different examples."
+                    ),
+                )
             )
         if not rows.revision_verified:  # pinned, and read from the copy datasets already held
             notes.append(
@@ -1920,15 +2141,16 @@ def _data_comments(
                 f"computer was read, and it may not be revision {revision}; split.json records "
                 f"revision_verified: false"
             )
-    mixed, parts, mixing, fractions = split_
+    mixed, parts, mixing, _fractions = split_
     typed = getattr(args, "columns", None)
     renamed = f", read through --columns {typed}" if typed else ""
+    unseen = len(parts.get("unseen") or ())
     held = (
         "100% of rows (no held-out split)"
         if skip_split
-        else f"{fractions['unseen']:.0%} unseen and {fractions['dev']:.0%} dev held out"
+        else f"{unseen} unseen and {len(parts['dev'])} dev held out"
         if "dev" in parts
-        else f"{fractions['unseen']:.0%} unseen held out"
+        else f"{unseen} unseen held out"
     )
     check = (
         "dry run: no files written to disk"
@@ -1974,6 +2196,24 @@ def _data_comments(
         )
         out.append(f"not trained on: the column(s) {', '.join(unused)} of your data ({rides})")
     return out + notes
+
+
+def _shares(distinct: Sequence[int], held: int) -> list[float]:
+    """Each dataset's share of its distinct examples to hold back, so that ``held`` are held back
+    in all (:func:`heldout.held_back`), apportioned by size, the largest remainders first, each
+    dataset at least one and never all of its own; a dataset of one example gets the default
+    share, which the split refuses, saying why. One dataset: ``held`` of its own."""
+    total = sum(distinct)
+    quotas = [d * held / total for d in distinct]
+    counts = [min(max(1, math.floor(q)), d - 1) for q, d in zip(quotas, distinct, strict=True)]
+    for i in sorted(range(len(distinct)), key=lambda i: math.floor(quotas[i]) - quotas[i]):
+        if sum(counts) >= held:
+            break
+        if counts[i] < distinct[i] - 1:
+            counts[i] += 1
+    return [
+        c / d if c > 0 else SPLIT_DEFAULTS["unseen"] for c, d in zip(counts, distinct, strict=True)
+    ]
 
 
 def _mix_weights(text: str | None, sources: int) -> list[float] | None:
@@ -2107,7 +2347,7 @@ def _example(spec: str) -> str:
     return str(shipped / f"{name}.jsonl")
 
 
-def _model(flag: str, spec: str, comments: list[str], warned: list[str]) -> str:
+def _model(flag: str, spec: str, comments: list[str], warned: list[Note]) -> str:
     """``--model``/``--teacher`` as the recipe holds it: an existing local path written
     absolute, a missing path-shaped one refused, anything else a Hub id. ``warned`` receives the
     short account's sentence for a Hub id not pinned to a revision (``compile_train``'s
@@ -2130,7 +2370,15 @@ def _model(flag: str, spec: str, comments: list[str], warned: list[str]) -> str:
             f"owner/repo@<revision> to keep runs on one revision"
         )
         warned.append(
-            f"{'the teacher ' if flag == 'teacher' else ''}{spec} is not pinned to a revision, so "
-            f"a later run may get a changed model: give it as {spec}@<revision>"
+            (
+                (
+                    f"{'the teacher ' if flag == 'teacher' else ''}{spec} is not pinned to a "
+                    f"revision, so a later run may get a changed model: give it as {spec}@<revision>"
+                ),
+                (
+                    f"{'The teacher' if flag == 'teacher' else 'The model'} {hub_source(spec)[0]} is "
+                    f"used as it is on Hugging Face today, so a later run may get a changed model."
+                ),
+            )
         )
     return spec

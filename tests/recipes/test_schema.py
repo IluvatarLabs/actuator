@@ -205,13 +205,13 @@ def test_hub_source_never_splits_existing_local_path(tmp_path: Path, monkeypatch
 
 
 # ---------------------------------------------------------------------------
-# Catalog API & verification of all 34 production catalog YAML recipes
+# Catalog API & verification of all 31 production catalog YAML files
 # ---------------------------------------------------------------------------
 
 
-def test_catalog_lists_and_fetches_all_34_recipes(tmp_path: Path) -> None:
+def test_catalog_lists_and_fetches_every_recipe(tmp_path: Path) -> None:
     entries = list_catalog()
-    assert len(entries) == 34
+    assert len(entries) == 31
 
     sft_entries = list_catalog("sft")
     assert len(sft_entries) == 12
@@ -233,11 +233,11 @@ def test_catalog_lists_and_fetches_all_34_recipes(tmp_path: Path) -> None:
     assert into_dir.is_file()
 
 
-def test_all_34_catalog_yaml_files_parse_cleanly() -> None:
+def test_every_catalog_yaml_file_parses_cleanly() -> None:
     """Every Actuator recipe in recipes/catalog/ parses via load_recipe() AND satisfies strict
     runtime rules (real TRL config fields, PEFT LoraConfig args, GRPO group arithmetic, no
-    invalid nf4+use_vllm combinations, valid Hub split specs), and every merge/export door
-    config is valid YAML with its required keys."""
+    invalid nf4+use_vllm combinations, valid Hub split specs), and every mergekit configuration
+    (read by `actuator merge`) is valid YAML with its required keys."""
     from dataclasses import fields
 
     from actuator.adapters.trl.appliance import _config_class
@@ -255,7 +255,7 @@ def test_all_34_catalog_yaml_files_parse_cleanly() -> None:
     }
 
     entries = list_catalog()
-    assert len(entries) == 34
+    assert len(entries) == 31
 
     actuator_parsed = 0
     door_configs = 0
@@ -270,21 +270,11 @@ def test_all_34_catalog_yaml_files_parse_cleanly() -> None:
             assert "slices" in raw or "models" in raw
             door_configs += 1
             continue
-        if entry["method"] == "export":
-            assert entry["category"] == "transform"
-            assert isinstance(raw.get("export"), dict)
-            assert raw["export"].get("format") in ("gguf", "vllm", "torchao", "mlx")
-            assert raw["export"].get("artifact")
-            door_configs += 1
-            continue
 
         parsed = load_recipe(path)
         ts = parsed.trainer_settings
         _ = parsed.control_config()
         actuator_parsed += 1
-
-        if parsed.transform.kind == "abliterate":
-            continue
 
         # 0. Never reference removed/dead control keys (curriculum, adaptive_entropy, early_stop).
         raw_control = raw.get("control")
@@ -326,8 +316,8 @@ def test_all_34_catalog_yaml_files_parse_cleanly() -> None:
         gprob = group_size_problem(parsed, procs)
         assert gprob is None, f"{entry['id']} group_size_problem(procs={procs}): {gprob}"
 
-    assert actuator_parsed == 30
-    assert door_configs == 4
+    assert actuator_parsed == 29
+    assert door_configs == 2
 
 
 def test_normalize_hub_dataset_handles_all_catalog_layouts() -> None:
@@ -452,9 +442,12 @@ def test_all_12_notebooks_valid_json_ast_and_cli_flags() -> None:
             "HuggingFaceM4/DocVQA",
             '"HuggingFaceH4/ultrafeedback_binarized"',
             '"openai/gsm8k"',
+            'doc.get("gate")',
         ):
             assert forbidden not in raw, f"{nb_path.name} contains broken token {forbidden!r}"
 
+        install_cell_idx: int | None = None
+        first_torch_or_actuator_idx: int | None = None
         env_vars: dict[str, str] = {}
         loop_vars: dict[str, list[str]] = {}
         for cidx, cell in enumerate(nb["cells"]):
@@ -462,6 +455,22 @@ def test_all_12_notebooks_valid_json_ast_and_cli_flags() -> None:
                 continue
             src = "".join(cell["source"])
             tree = ast.parse(src, filename=f"{nb_path.name}:cell_{cidx}")
+            if install_cell_idx is None and "actuator-train" in src and "pip" in src:
+                install_cell_idx = cidx
+            if first_torch_or_actuator_idx is None:
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Import) and any(
+                        alias.name.split(".")[0] in ("torch", "actuator") for alias in node.names
+                    ):
+                        first_torch_or_actuator_idx = cidx
+                        break
+                    if (
+                        isinstance(node, ast.ImportFrom)
+                        and node.module
+                        and node.module.split(".")[0] in ("torch", "actuator")
+                    ):
+                        first_torch_or_actuator_idx = cidx
+                        break
 
             for node in ast.walk(tree):
                 if (
@@ -518,6 +527,13 @@ def test_all_12_notebooks_valid_json_ast_and_cli_flags() -> None:
                 ns = parser.parse_args(argv)
                 if argv and argv[0] in ("train", "run"):
                     resolve_eval_flags(ns)
+
+        assert install_cell_idx is not None, f"{nb_path.name} is missing an install cell"
+        if first_torch_or_actuator_idx is not None:
+            assert install_cell_idx < first_torch_or_actuator_idx, (
+                f"{nb_path.name} imports torch/actuator (cell {first_torch_or_actuator_idx}) "
+                f"before install cell ({install_cell_idx})"
+            )
 
     assert total_cmds >= 60
 

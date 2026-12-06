@@ -1,0 +1,367 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useApp, usePrimary } from "../context";
+import { projectRuns, readRun, runName } from "../run";
+import { KindOptionRows, useKindOptions } from "../components/KindOptions";
+import { Failure, RecipeCheck } from "../components/Refusal";
+import { listedValues, optionMap } from "../settings";
+import { formatBytes, lastPart } from "../strings";
+import type { RunKind, ValidateResponse } from "../types";
+
+interface KindSetupViewProps {
+  kind: Exclude<RunKind, "train">;
+  project: string | null;
+  /** The run it starts from: the one judged (Judge on Another Test), or the recipe file's run
+   * run again (Train Again). */
+  from: string | null;
+}
+
+const KINDS: Record<Exclude<RunKind, "train">, { title: string; about: string; start: string }> = {
+  search: {
+    title: "Search",
+    about: "Tries settings from a search file and keeps the best, judged on examples held back for it.",
+    start: "Start Search",
+  },
+  eval: {
+    title: "Judge on Another Test",
+    about: "Scores a trained model on examples it has not seen, or on a standard benchmark, against the original.",
+    start: "Start Judging",
+  },
+  merge: { title: "Merge Models", about: "Combines models as a merge file says, and judges the result.", start: "Merge" },
+  abliterate: { title: "Remove Refusals", about: "Removes a model's tendency to refuse, then checks what else changed.", start: "Remove Refusals" },
+  recipe: { title: "Run a Recipe File", about: "Runs a recipe file as written, the same as `actuator run`.", start: "Run Recipe" },
+};
+
+/** YAML read in the page (uploads take examples and documents, not recipe files). */
+function YamlSource({
+  label,
+  text,
+  onText,
+  validate,
+}: {
+  label: string;
+  text: string;
+  onText: (t: string, name: string | null) => void;
+  validate?: boolean;
+}) {
+  const { client, usable } = useApp();
+  const ref = useRef<HTMLInputElement | null>(null);
+  const [name, setName] = useState<string | null>(null);
+  const [result, setResult] = useState<ValidateResponse | null>(null);
+  const [error, setError] = useState<unknown>(null);
+  useEffect(() => {
+    setResult(null);
+    setError(null);
+  }, [usable]);
+  return (
+    <div className="stack-sm">
+      <div className="row-actions">
+        <span className="field-label">{label}</span>
+        <span className="spacer" />
+        {name && <span className="muted">{name}</span>}
+        <button type="button" className="btn btn-sm" onClick={() => ref.current?.click()}>
+          Open File…
+        </button>
+        {validate && (
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={!text.trim()}
+            onClick={() => {
+              setError(null);
+              client.validateRecipe(text).then(setResult, setError);
+            }}
+          >
+            Validate
+          </button>
+        )}
+      </div>
+      <textarea
+        className="input code-edit"
+        rows={14}
+        spellCheck={false}
+        aria-label={label}
+        placeholder="Open a file, or paste it here"
+        value={text}
+        onChange={(e) => {
+          setResult(null);
+          onText(e.target.value, name);
+        }}
+      />
+      <input
+        ref={ref}
+        type="file"
+        hidden
+        accept=".yaml,.yml"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (!file) return;
+          void file.text().then((t) => {
+            setName(file.name);
+            setResult(null);
+            onText(t, file.name);
+          });
+        }}
+      />
+      {result && <RecipeCheck result={result} />}
+      {error !== null && <Failure error={error} where={{ failed: "Can't check the recipe" }} />}
+    </div>
+  );
+}
+
+/** A file of examples sent to the server, for the kinds that read one. */
+function ExamplesFile({ label, value, onValue }: { label: string; value: { path: string; name: string; size: number } | null; onValue: (v: { path: string; name: string; size: number } | null) => void }) {
+  const { client } = useApp();
+  const ref = useRef<HTMLInputElement | null>(null);
+  const [sending, setSending] = useState<number | null>(null);
+  const [error, setError] = useState<unknown>(null);
+  return (
+    <>
+    <div className="g-row">
+      <span className="g-label">{label}</span>
+      <div>
+        <div className="g-val">{sending !== null ? `Sending… ${Math.round(sending * 100)}%` : value ? value.name : "None chosen"}</div>
+        <div className="g-meta">{value ? formatBytes(value.size) : ""}</div>
+      </div>
+      <div className="g-actions">
+        {value && (
+          <button type="button" className="btn btn-sm" onClick={() => onValue(null)}>
+            Clear
+          </button>
+        )}
+        <button type="button" className="btn btn-sm" onClick={() => ref.current?.click()}>
+          Choose…
+        </button>
+      </div>
+      <input
+        ref={ref}
+        type="file"
+        hidden
+        accept=".jsonl,.json,.csv,.parquet,.txt"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (!file) return;
+          setError(null);
+          setSending(0);
+          client.uploadFile(file, setSending).then(
+            (rec) => {
+              setSending(null);
+              onValue({ path: rec.path, name: rec.filename, size: rec.size_bytes });
+            },
+            (err) => {
+              setSending(null);
+              setError(err);
+            },
+          );
+        }}
+      />
+    </div>
+    {error !== null && <Failure error={error} where={{ failed: "Can't send that file" }} />}
+    </>
+  );
+}
+
+/** The setup for each other kind of run, and the recipe catalog. */
+export function KindSetupView({ kind, project: initialProject, from }: KindSetupViewProps) {
+  const { client, jobs, catalog, recipes, usable, go, upsertJob } = useApp();
+  const again = kind === "recipe" && from ? jobs.find((j) => j.id === from) ?? null : null;
+  const meta = KINDS[kind];
+  // A recipe file is run as written; every other kind's settings come from the server's list.
+  const { options, error: optionsError } = useKindOptions(kind === "recipe" ? null : kind);
+  const listed = optionMap(options);
+  const [project, setProject] = useState(initialProject ?? "");
+  const [text, setText] = useState("");
+  const [examples, setExamples] = useState<{ path: string; name: string; size: number } | null>(null);
+  const [model, setModel] = useState("");
+  const [runId, setRunId] = useState<string>(from ?? "");
+  const [values, setValues] = useState<Record<string, unknown>>({});
+  /** The recipe file run by its path: one from the catalog, or the file a run ran (Train Again). */
+  const [recipePath, setRecipePath] = useState<string | null>(again?.source || null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  // A refusal for want of an add-on is over once it installs: Start is pressed again on a clean page.
+  useEffect(() => setError(null), [usable]);
+
+  const modelRuns = useMemo(
+    () => (initialProject ? projectRuns(jobs, initialProject) : jobs).filter((j) => readRun(j).hasModel),
+    [jobs, initialProject],
+  );
+
+  let body: Record<string, unknown> | null = null;
+  let missing: string | null = null;
+  const base: Record<string, unknown> = { kind };
+  if (project.trim()) base.project = project.trim();
+  // The file of examples is the `data` setting when the server lists one.
+  const settings = listedValues({ ...values, ...(examples ? { data: examples.path } : {}) }, options);
+  if (kind === "search" || kind === "merge") {
+    if (!text.trim()) missing = kind === "search" ? "Open or paste a search file." : "Open or paste a merge file.";
+    else body = { ...base, ...settings, source_text: text };
+  } else if (kind === "recipe") {
+    if (recipePath) body = { ...base, source_path: recipePath };
+    else if (!text.trim()) missing = "Open or paste a recipe file, or choose one from the catalog.";
+    else body = { ...base, source_text: text };
+  } else if (kind === "abliterate") {
+    if (!model.trim()) missing = "Name the model to change.";
+    else body = { ...base, ...settings, model: model.trim() };
+  } else if (kind === "eval") {
+    const named = (v: unknown) => (Array.isArray(v) ? v.length > 0 : typeof v === "string" ? v.trim() !== "" : v != null);
+    if (!runId) missing = "Choose the trained model to judge.";
+    else if (!named(settings.eval) && !named(settings.pack)) missing = "Say what to judge it on.";
+    else body = { ...base, ...settings, job: runId };
+  }
+
+  const start = async () => {
+    if (!body) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const created = await client.createJob(body);
+      upsertJob(created);
+      go({ to: "run", jobId: created.id, stage: "training" });
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+  usePrimary(meta.start, start, missing || (busy ? "Starting…" : null));
+
+  const catalogEntries = recipes?.catalog ?? null;
+  const fromCatalog = Boolean(recipePath && catalogEntries?.some((c) => c.path === recipePath));
+
+  return (
+    <div className="view">
+      <header className="view-head">
+        <div>
+          <h1>{meta.title}</h1>
+          <p className="subline">{meta.about}</p>
+        </div>
+      </header>
+
+      <div className="group">
+        <div className="g-row">
+          <label className="g-label" htmlFor="kind-project">
+            Project
+          </label>
+          <input id="kind-project" className="input" maxLength={80} placeholder="Named after its file" value={project} onChange={(e) => setProject(e.target.value)} />
+        </div>
+        {kind === "eval" && (
+          <>
+            <div className="g-row">
+              <label className="g-label" htmlFor="eval-run">
+                Trained model
+              </label>
+              <select id="eval-run" className="select" value={runId} onChange={(e) => setRunId(e.target.value)}>
+                <option value="">Choose a run</option>
+                {modelRuns.map((j) => (
+                  <option key={j.id} value={j.id}>
+                    {j.project} · {runName(j)}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </>
+        )}
+        {kind === "abliterate" && (
+          <>
+            <div className="g-row">
+              <label className="g-label" htmlFor="abl-model">
+                Model
+              </label>
+              <input id="abl-model" className="input mono" list="abl-models" spellCheck={false} placeholder="owner/name" value={model} onChange={(e) => setModel(e.target.value)} />
+              <datalist id="abl-models">
+                {(catalog?.models || []).map((m) => (
+                  <option key={m.id} value={m.id} />
+                ))}
+              </datalist>
+            </div>
+          </>
+        )}
+        {listed.has("data") && <ExamplesFile label={kind === "eval" ? "Test examples" : "Examples"} value={examples} onValue={setExamples} />}
+        {options && (
+          <KindOptionRows
+            options={options}
+            values={values}
+            onChange={(name, v) => setValues((x) => ({ ...x, [name]: v }))}
+            skip={[
+              "data", "artifact", "job", "model", "spec", "config",
+              // Judging against the original scores both as a run does, so the core reads none of these.
+              ...(kind === "eval" ? ["tokenizer", "device", "dtype", "batch_size", "chat_template", "max_new_tokens"] : []),
+            ]}
+          />
+        )}
+        {kind === "recipe" && recipePath && !fromCatalog && (
+          <div className="g-row">
+            <span className="g-label">Recipe file</span>
+            <span className="g-val truncate" title={recipePath}>
+              {lastPart(recipePath)}
+            </span>
+            <div className="g-actions">
+              <button type="button" className="btn btn-sm" onClick={() => setRecipePath(null)}>
+                Use Another…
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+      {optionsError && <div className="banner banner-bad">{optionsError}</div>}
+
+      {(kind === "search" || kind === "merge" || kind === "recipe") && !recipePath && (
+        <section className="panel">
+          <YamlSource
+            label={kind === "search" ? "Search file" : kind === "merge" ? "Merge file" : "Recipe file"}
+            text={text}
+            onText={(t) => setText(t)}
+            validate={kind === "recipe"}
+          />
+        </section>
+      )}
+
+      {kind === "recipe" && catalogEntries && catalogEntries.length > 0 && (
+        <section className="panel">
+          <div className="panel-head">
+            <h2>From the Recipe Catalog</h2>
+            {fromCatalog && (
+              <button type="button" className="link" onClick={() => setRecipePath(null)}>
+                Use a File Instead
+              </button>
+            )}
+          </div>
+          <div className="table-wrap">
+            <table className="table">
+              <thead>
+                <tr>
+                  <th>Recipe</th>
+                  <th>Model</th>
+                  <th>Method</th>
+                  <th className="num">Needs</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {catalogEntries.map((c) => (
+                  <tr key={c.id} className={recipePath === c.path ? "is-chosen" : ""}>
+                    <td className="cell-text">
+                      <strong>{c.title || c.id}</strong>
+                      {c.description && <div className="muted">{c.description}</div>}
+                    </td>
+                    <td className="mono">{c.model}</td>
+                    <td>{c.method}</td>
+                    <td className="num">{c.min_vram_gb != null ? `${c.min_vram_gb} GiB` : ""}</td>
+                    <td>
+                      <button type="button" className="btn btn-sm" disabled={!c.path} onClick={() => c.path && setRecipePath(c.path)}>
+                        {recipePath === c.path ? "Chosen" : "Use"}
+                      </button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {missing && <p className="muted note">{missing}</p>}
+      {error !== null && <Failure error={error} where="start" />}
+    </div>
+  );
+}

@@ -1,16 +1,19 @@
 # TIES Multi-Model Merge Configuration (mergekit format, used directly by `actuator merge`)
 # Combines two specialized fine-tunes back onto a shared Llama-3.1-8B base.
 #
+# Merge full checkpoints (export each LoRA adapter run first):
+#   actuator export runs/llama3.1-8b-domain --merged --out runs/llama3.1-8b-domain/merged
+#   actuator export runs/llama3.1-8b-style --merged --out runs/llama3.1-8b-style/merged
 # Run:
 #   actuator merge recipes/catalog/transform/merge-ties-llama3.1-8b.yaml \
 #     --out runs/llama3.1-8b-ties-merge --data my-eval.jsonl
 
 models:
-  - model: runs/llama3.1-8b-domain/export-native
+  - model: runs/llama3.1-8b-domain/merged
     parameters:
       density: 0.6
       weight: 0.5
-  - model: runs/llama3.1-8b-style/export-native
+  - model: runs/llama3.1-8b-style/merged
     parameters:
       density: 0.6
       weight: 0.5

@@ -39,7 +39,7 @@ from actuator.adapters.inference.chat import (
     image_part,
     require_settings,
 )
-from actuator.errors import ActuatorRefusal
+from actuator.errors import ActuatorRefusal, install_command
 
 __all__ = ["COMMAND", "HELP", "add_arguments", "run"]
 
@@ -236,35 +236,38 @@ def _is_adapter_only(path: Path) -> bool:
     return (path / "adapter_config.json").is_file() and not (path / "config.json").is_file()
 
 
+def _run_export_sibling(model: Path) -> Path | None:
+    """When ``model`` is a missing ``export-adapter`` or ``export-native`` inside a run folder
+    that saved the other one, return that existing sibling path."""
+    expanded = model.expanduser()
+    if expanded.exists() or expanded.name not in ("export-adapter", "export-native"):
+        return None
+    if not (expanded.parent / "receipt.json").is_file():
+        return None
+    other = "export-native" if expanded.name == "export-adapter" else "export-adapter"
+    sibling_expanded = expanded.parent / other
+    return (model.parent / other) if _is_model_or_adapter(sibling_expanded) else None
+
+
 def _model_dir(path: str) -> Path:
+    """The model ``path`` names: a model or LoRA adapter folder as it is; a run's folder, the
+    model it kept (``quantize.kept_model``, the one rule export, push, judging and the app find a
+    run's model by)."""
     model = Path(path)
     if _is_model_or_adapter(model):
         return model
     if model.is_dir():
-        candidates: list[Path] = []
-        if (model / "receipt.json").is_file():
-            from actuator.audit.receipt import read_receipt
+        from actuator.actuators.quantize import kept_model
 
-            exported = read_receipt(model).get("export") or {}
-            recorded_path = exported.get("path") if exported.get("performed") else None
-            if recorded_path:
-                rec = Path(str(recorded_path))
-                candidates.append(rec)
-                candidates.append(model / rec.name)
-            kept = exported.get("kept") or {}
-            if kept.get("path"):
-                kept_p = Path(str(kept["path"]))
-                candidates.append(kept_p)
-                candidates.append(model / kept_p.name)
-        candidates += [
-            model / "export-native",
-            model / "export-adapter",
-            model / "export-native.scoring",
-            model / "adapter",
-        ]
-        for cand in candidates:
-            if cand.is_dir() and _is_model_or_adapter(cand):
-                return cand
+        found = kept_model(model)
+        if found is not None:
+            return found[0]
+    sibling = _run_export_sibling(model)
+    if sibling is not None:
+        raise ActuatorRefusal(
+            f"{model} does not exist (this run saved {sibling}); "
+            f"pass {model.parent} or {sibling} instead."
+        )
     raise ActuatorRefusal(
         f"{model} is not a model directory (no config.json or adapter_config.json). Give a run "
         f"directory, its export-adapter or export-native directory, or any save_pretrained model "
@@ -273,12 +276,12 @@ def _model_dir(path: str) -> Path:
 
 
 def _run_inputs(model: Path) -> dict[str, Any]:
-    """Load options for an adapter dir that belongs to a run (``model_args``, ``chat_template``,
-    and pinned ``base_revision`` from the run's receipt when matching the adapter's base)."""
+    """Load options for an adapter dir that belongs to a run (``model_args`` and
+    ``chat_template`` from the run's receipt). The original it goes onto, pinned, is the one
+    rule's (``inference.transformers.adapter_base``)."""
     if not _is_adapter_only(model) or not (model.parent / "receipt.json").is_file():
         return {}
     from actuator.audit.receipt import read_receipt
-    from actuator.recipes.schema import hub_source
 
     receipt = read_receipt(model.parent)
     sources = (receipt.get("provenance") or {}).get("original_sources") or {}
@@ -288,16 +291,6 @@ def _run_inputs(model: Path) -> dict[str, Any]:
     }
     if bound.get("chat_template"):
         out["chat_template"] = bound["chat_template"]
-    orig_model = bound.get("model") or (receipt.get("run") or {}).get("model")
-    if orig_model:
-        orig_name, orig_rev = hub_source(str(orig_model))
-        try:
-            cfg = json.loads((model / "adapter_config.json").read_text(encoding="utf-8"))
-            base_name, base_rev = hub_source(str(cfg.get("base_model_name_or_path", "")))
-        except (OSError, ValueError):
-            base_name, base_rev = "", None
-        if base_rev is None and orig_rev is not None and base_name == orig_name:
-            out["base_revision"] = orig_rev
     return out
 
 
@@ -315,20 +308,12 @@ def _shared_adapter_compare(
     if not _is_adapter_only(model) or images != beside_images:
         return None
     from actuator.adapters.inference.chat import load_chat_adapter_compare
-    from actuator.recipes.schema import hub_source
+    from actuator.adapters.inference.transformers import adapter_base
 
-    try:
-        cfg = json.loads((model / "adapter_config.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    found = adapter_base(str(model))
+    if found is None:
         return None
-    raw_base = cfg.get("base_model_name_or_path")
-    if not raw_base:
-        return None
-    adapter_base_name, adapter_base_rev = hub_source(str(raw_base))
-    if adapter_base_rev is None and cfg.get("revision"):
-        adapter_base_rev = str(cfg["revision"])
-    if adapter_base_rev is None:
-        adapter_base_rev = own_inputs.get("base_revision")
+    adapter_base_name, adapter_base_rev = found
     beside_name, beside_rev = beside
     if adapter_base_name != beside_name:
         return None
@@ -358,18 +343,12 @@ def _original(model: Path) -> tuple[str, dict[str, Any]]:
     from actuator.audit.receipt import read_receipt
 
     if not (model.parent / "receipt.json").is_file():
-        if _is_adapter_only(model):
-            try:
-                cfg = json.loads((model / "adapter_config.json").read_text(encoding="utf-8"))
-                raw_base = cfg.get("base_model_name_or_path")
-                if raw_base:
-                    base = str(raw_base)
-                    rev = cfg.get("revision")
-                    if rev and "@" not in base and not Path(base).exists():
-                        base = f"{base}@{rev}"
-                    return base, {}
-            except (OSError, ValueError):
-                pass
+        if _is_adapter_only(model):  # an adapter of no run: the base its configuration names
+            from actuator.adapters.inference.transformers import adapter_base, named
+
+            found = adapter_base(str(model))
+            if found is not None:
+                return named(found), {}
         raise ActuatorRefusal(
             f"--compare alone compares with the model a run started from, which its receipt "
             f"names, and {model.parent} holds no receipt.json. Name the model to compare with: "
@@ -403,7 +382,7 @@ def _loading(model: str) -> Iterator[None]:
     except ModuleNotFoundError as exc:
         raise ActuatorRefusal(
             f"actuator chat needs the [trl] extra ({exc.name} is not installed): "
-            f'pip install "actuator-train[trl]"'
+            f"{install_command('trl')}"
         ) from exc
     except OSError as exc:
         raise ActuatorRefusal(f"{model} cannot be loaded for chat: {exc}") from exc

@@ -366,6 +366,7 @@ class ToolCallEnvironment(RolloutEnvironment):
     """Multi-turn calculator / search / KV-store mock tool RL environment."""
 
     name = "tool-call"
+    title = "Tool Calling"
     description = "Multi-turn tool-calling environment (calculator, search, per-episode KV store)."
     multi_turn = True
     max_turns = 6

@@ -1,67 +1,54 @@
-import { IconCheck, IconPuzzle } from "../components/Icons";
-import type { AddonInfo } from "../types";
+import { useApp } from "../context";
+import { addonTitle } from "../components/AddonSheet";
+import { formatBytes, stripPaths } from "../strings";
 
-interface AddonsViewProps {
-  addons: AddonInfo[];
-  onInstall: (addonName: string) => void;
-  onRefresh: () => void;
-}
+const STATUS_WORDS: Record<string, string> = {
+  installed: "Installed",
+  installing: "Installing…",
+  failed: "Install failed",
+  not_installed: "Not installed",
+};
 
-export function AddonsView({ addons, onInstall, onRefresh }: AddonsViewProps) {
+/** Optional parts installed with one click, each with what it is for and its size. */
+export function AddonsView() {
+  const { addons, requestAddon, everySetting } = useApp();
   return (
-    <div className="workspace-page">
-      <div className="page-header">
+    <div className="view">
+      <header className="view-head">
         <div>
-          <h1 className="page-title">Add-ons</h1>
-          <p className="page-sub">
-            Install optional tools in one click with live progress — no terminal commands needed.
-          </p>
+          <h1>Add-ons</h1>
+          <p className="subline">Parts installed only when you need what they do.</p>
         </div>
-        <button type="button" className="btn btn-secondary" onClick={onRefresh}>
-          Refresh Status
-        </button>
-      </div>
-
-      <div className="addons-grid">
-        {addons.map((addon) => (
-          <section key={addon.name} className="panel addon-card">
-            <div className="panel-head">
-              <div className="modal-title-row">
-                <IconPuzzle size={16} />
-                <h2>{addon.title}</h2>
+      </header>
+      {addons.length === 0 ? (
+        <div className="empty-card">Actuator lists no add-ons here.</div>
+      ) : (
+        <div className="list list-cards">
+          {addons.map((a) => (
+            <div key={a.name} className="list-row">
+              <div className="list-main">
+                <div className="cell-strong">{a.name === "engine" ? "Training Engine" : a.title}</div>
+                <div className="muted">{a.description}</div>
+                <div className="muted">
+                  {[a.for ? `For ${a.for}` : null, !a.installed && a.download_bytes ? `${formatBytes(a.download_bytes)} to download` : null, a.version ? `Version ${a.version}` : null]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </div>
+                {a.status === "failed" && a.error && <div className="tone-bad">{stripPaths(a.error)}</div>}
+                {everySetting && a.packages.length > 0 && <code className="flag">{a.packages.join(" ")}</code>}
               </div>
-              <span className={`pill ${addon.installed ? "pill-good" : "pill-neutral"}`}>
-                {addon.installed
-                  ? addon.version && addon.version !== "installed"
-                    ? `Installed (${addon.version})`
-                    : "Installed"
-                  : addon.status === "installing"
-                    ? "Installing..."
-                    : addon.category}
+              <span className={a.installed ? "tone-good" : a.status === "failed" ? "tone-bad" : "muted"}>
+                {a.ready && !a.installed && a.status === "not_installed" ? "Partly installed" : (STATUS_WORDS[a.status] ?? a.status)}
               </span>
-            </div>
-            <p className="muted">{addon.description}</p>
-            <div className="row-between">
-              <span className="muted">
-                {addon.bundled_desktop ? "Bundled in desktop app" : "Optional install"}
-              </span>
-              {addon.installed ? (
-                <span className="status-inline status-good">
-                  <IconCheck size={14} /> Ready
-                </span>
-              ) : (
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  onClick={() => onInstall(addon.name)}
-                >
-                  {addon.status === "installing" ? "View Progress" : "Install Add-on"}
+              {!a.installed && (
+                <button type="button" className="btn btn-sm" onClick={() => requestAddon(a.name)} aria-label={`Install ${addonTitle(a)}`}>
+                  {a.status === "installing" ? "Show Progress" : a.status === "failed" ? "Try Again…" : "Install…"}
                 </button>
               )}
             </div>
-          </section>
-        ))}
-      </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

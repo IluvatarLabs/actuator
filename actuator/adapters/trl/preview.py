@@ -40,11 +40,21 @@ def masked_tokens(
     engines tokenize it: TRL 1.14.2's SFT (``tokenize_fn`` and its labels,
     ``sft_trainer.py:1544-1663``), whose template and masks Unsloth's own tokenizing takes too
     (unsloth_zoo 2026.10.8). The row is read in its own form, as TRL reads it
-    (``sft_trainer.py:1552-1615``): turns through the chat template, its ``tools`` passed as TRL
-    passes them (a JSON string read), and text as text; a prompt and answer are the prompt's
-    tokens, untrained, then the answer's, the answer starting where the two tokenizations
-    diverge (TRL's ``common_prefix_length``), a text answer ended with the end-of-sequence token
-    TRL appends; plain text trains on every token, with that token too.
+    (``sft_trainer.py:1552-1615``): turns through the chat template, its ``tools`` and
+    ``chat_template_kwargs`` passed as TRL passes them (a JSON string read), and text as text.
+    As the appliance trains SFT and distillation where the model has a chat template, a prompt
+    and completion given as text are one user and one assistant turn
+    (``appliance.frames_as_chat``), unless the prompt was written with the template's own
+    markup (``appliance.written_with``: the preview reads no recipe, and judges by this row
+    alone), which trains as written, holding the tokenizer's beginning-of-text token once
+    (``appliance.as_written``); where no ``training.enable_thinking`` is set, the template's
+    thinking is off where the template reads the switch and the answer holds no reasoning, as
+    the check asks, unless the template's default writes that same sequence with a clean start
+    to the answer turn, where it is the default, as training's is (``appliance._thinking``,
+    ``appliance.trains_at_default``); a prompt and answer are
+    the prompt's tokens, untrained, then the answer's, the answer starting where the two
+    tokenizations diverge (TRL's ``common_prefix_length``), a text answer ended with the
+    end-of-sequence token TRL appends; plain text trains on every token, with that token too.
 
     SFT (``method`` ``sft``, or none named) on conversation rows trains the assistant's turns
     only wherever TRL can mark them, as the appliance resolves ``training.assistant_only_loss``
@@ -86,8 +96,44 @@ def masked_tokens(
                 f"training.chat_template)"
             ) from None
 
+    options.update(row.get("chat_template_kwargs") or {})  # sft_trainer.py:1547-1551
+    framed = row
+    answers = method in (None, "sft", "distill") and isinstance(template, str)
+    written = answers and _templated(row, tokenizer)
+    if answers and shape == "prompt-completion" and not written:
+        from actuator.data.rows import conversational
+
+        framed = conversational(row, shape)  # appliance.frames_as_chat: a text prompt in turns
+    elif written:  # appliance.as_written: the beginning-of-text token the tokenizer adds, once
+        from actuator.adapters.trl.appliance import beginning_of_text
+
+        start = beginning_of_text(tokenizer)
+        if start and row["prompt"].startswith(start):
+            framed = {**row, "prompt": row["prompt"][len(start):]}
+    if (
+        answers
+        and shape in ("messages", "prompt-completion")
+        and "enable_thinking" not in options
+        and (shape == "messages" or isinstance(framed["prompt"], list))
+    ):
+        from actuator.adapters.trl.appliance import (
+            _holds_reasoning,
+            reads_thinking,
+            trains_at_default,
+        )
+
+        # appliance._thinking, undeclared: off where the check asks with it off (the template
+        # reads the switch, the row's answer holds no reasoning), unless the default writes the
+        # same sequence with a clean start to the answer turn
+        if (
+            reads_thinking(template)
+            and not _holds_reasoning(tokenizer, [framed])
+            and not trains_at_default(tokenizer, template, False)
+        ):
+            options["enable_thinking"] = False
+
     def answered(answer: str, *, entire: bool = False) -> list[dict[str, Any]]:
-        prompt, reply = row["prompt"], row[answer]
+        prompt, reply = framed["prompt"], framed[answer]
         marks = None
         if isinstance(prompt, list):  # turns
             head = chat(prompt, add_generation_prompt=True)["input_ids"]
@@ -139,6 +185,19 @@ def masked_tokens(
     else:  # prompt-completion, unpaired preference
         out["tokens"] = answered("completion")
     return out
+
+
+def _templated(row: dict[str, Any], tokenizer: Any) -> bool:
+    """Whether a text prompt (of a text prompt and completion) was written with the chat
+    template (``appliance.written_with``: it starts with what the template writes before a
+    user's words, or ends with its generation prompt), as most prompts of a file the appliance
+    trains as written were (``appliance._kept_as_written``)."""
+    from actuator.adapters.trl.appliance import template_frame, written_with
+
+    prompt, completion = row.get("prompt"), row.get("completion")
+    if not (isinstance(prompt, str) and isinstance(completion, str)):
+        return False
+    return bool(written_with(prompt, template_frame(tokenizer, tokenizer.chat_template)))
 
 
 def _shown(tokenizer: Any, ids: Sequence[int], trained: Sequence[bool]) -> list[dict[str, Any]]:

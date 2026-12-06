@@ -52,12 +52,12 @@ Actuator evaluates the untouched base model and the RL-trained model on held-out
 
 ## 3. Built-In Starter RL Environments (Zero Config)
 
-Start training agents immediately without writing environment glue or provisioning sandboxes:
+Start training agents immediately without writing environment glue:
 
 | Environment | Description |
 | --- | --- |
 | `env:math-verify` | Exact symbolic and numeric math reasoning verified with `math-verify` |
-| `env:python-exec` | Sandboxed Python code execution against hidden unit tests |
+| `env:python-exec` | Runs the model's Python on your computer, with your account's permissions, and rewards the fraction of each task's tests it passes. That code can read, change or delete your files, Actuator's included (see below): use it only with models and data you trust, and `harbor:` for anything else |
 | `env:json-schema` | Strict JSON validity and recursive JSON Schema conformance |
 | `env:tool-call` | Multi-turn calculator, search, and KV-store function calling |
 | `env:sql-exec` | In-memory SQLite query generation verified against real query results |
@@ -68,6 +68,22 @@ Run any built-in environment directly:
 ```bash
 actuator train env:python-exec --model Qwen/Qwen3-4B --low-memory --out runs/python-agent
 ```
+
+### How `env:python-exec` runs and scores code
+
+**Scoring.** Each test is one `assert` line, which Actuator splits into the part that runs the model's code and the value it must match. These forms are accepted:
+
+- `assert EXPRESSION == VALUE`, and likewise `!=`, `<`, `<=`, `>`, `>=`, `in` and `not in` (the value may come first, as in `assert 3 in f(x)`, and comparisons may chain, as in `assert 0 < f(x) < 10`); `is` and `is not` with `None`, `True` or `False`;
+- `assert EXPRESSION` and `assert not EXPRESSION`;
+- `assert math.isclose(EXPRESSION, VALUE)` (with `rel_tol` and `abs_tol` if given) and `assert abs(EXPRESSION - VALUE) < TOLERANCE` (or `<=`).
+
+`EXPRESSION` is any Python expression over the model's code, such as `f(x)`, `sorted(f(x))`, `set(f(x))`, `len(f(x))`, `f(x)[0]`, `round(f(x), 2)`, `f(g(x))` or `Solution().f(x)`, as long as it does not compare anything or call `isclose` itself. `VALUE` is written out in plain Python: numbers, text, bytes, lists, tuples, sets, dicts, `True`, `False`, `None`, and `set(...)`, `frozenset(...)`, `tuple(...)`, `float("inf")`, `math.pi` or arithmetic over them.
+
+The model's code runs in a separate Python process that gets the code and the expressions, never the values. It sends back what each expression produced, as plain data, and the training process makes every comparison itself by Python's own rules: a value keeps its type (a tuple is not a list, `1 is True` is false, NaN equals nothing), and an object of a class the model wrote fails its test. So nothing the code does inside its own process (printing, exiting early, patching modules or builtins such as `sorted` or `len`, writing over the file it sends back, returning an object that claims to equal anything) earns its answer more than the values its expressions produce would. That holds for each answer as it is scored; it does not stop the code changing files on your computer, which can change how later answers are scored (see **What the code can reach**, below). Your own rows can carry their tests in a `tests` column, a list of such lines, with the reward named as `--reward env:python-exec`. Every row's tests are read before any model is downloaded or loaded, also by `--dry-run`: a row without tests, or a test in another form, stops the run (exit 2) with the row's number and the test quoted. Tests in other forms (several statements, loops, both sides needing the model's code) need a Docker task set (`harbor:`, below), which runs each task's own test files.
+
+**Limits.** On Linux and macOS, before the code runs: it may not start any other program (the system's per-process limit on new processes is set to zero, and a test start must fail; on Linux this also means it cannot start threads), so nothing it starts can outlive it; loading the code and evaluating all of an answer's expressions share one time limit (3 seconds, backed by a 4-second limit on CPU time); each file it writes is capped at 10 MiB, and the training process reads at most 4 MiB of the file holding all the values it sends back (past that, every test of the answer fails); on Linux it is capped at 512 MiB of memory (macOS has no such cap). A value nested more than 100 levels deep fails its test, and so does a value past what is left of either of the answer's two allowances: 100,000 items for all of its values together (a `range` counts its length), and 500 items hashed while they are rebuilt, which is every member of a set or frozenset and every dict key, at any depth, each counted with everything it holds. So nothing an answer sends back keeps the training process busy for more than a fraction of a second. A value written out in a test may hold up to about a million items, a set or dict up to 500 items and whole numbers up to 65,536 bits; a test past that stops the run like a test in another form. The code runs in an empty temporary folder that is deleted afterwards, and gets none of your environment variables except `PATH`. When Actuator runs as the administrator account (root), the code runs as the unprivileged account `nobody` (user 65534), because the limit on new programs does not bind root; Python's folders must then be readable by `nobody`, and where one is not, the run stops and names it. Where any of this cannot be set up, the run stops before any model is downloaded or loaded, with a message, rather than run the code without it. On Windows only the time limit applies, and programs the code starts are not stopped.
+
+**What the code can reach.** The code runs with your user account's permissions, so it can read, change or delete anything you can: your files, saved tokens, your dataset, and Actuator's own installed files. It can import Actuator itself and read the built-in tasks' expected answers, so on the built-in tasks a model can score well by looking the answers up instead of solving them; your own rows' tests are in your dataset file, which it can read too. It can use the network, ask programs that are already running to start others for it, and stop your other programs, including the training run. A file it changes takes effect wherever that file is loaded next: in every later run, and in the running one when the run first loads that file afterwards (a run first loads part of PyTorch when it saves a checkpoint). That way it can change how later answers are scored, or run anything as you. When Actuator runs as root, the code runs as the account `nobody` (user 65534), which other programs on the computer share: it can do what that account can, and stop or signal any program running as `nobody`. Use `env:python-exec` only with models and data you trust; for anything else, use a Docker task set (`harbor:`, below).
 
 ---
 

@@ -1,17 +1,22 @@
 import type {
   AddonInfo,
+  CacheReport,
   ChatMessage,
   DataPreviewResponse,
   DoctorReport,
   ExplainResponse,
+  ExportOptions,
   JobDocuments,
   JobSummary,
   LocalModelsResponse,
   ModelsResponse,
   ProjectSummary,
+  BuiltinEnvironment,
   RecipeListing,
   RefusalRecord,
   ServerConnection,
+  SettingsState,
+  TrainOption,
   TrainPreviewResponse,
   UploadRecord,
   ValidateResponse,
@@ -33,57 +38,88 @@ export class ApiError extends Error {
   }
 }
 
+interface InjectedServer {
+  baseUrl?: string;
+  token?: string;
+  ready?: boolean;
+}
+
 export function loadConnection(): ServerConnection {
-  // Desktop Tauri shell can inject initial local backend connection info.
-  const injected = (window as unknown as { __ACTUATOR_SERVER__?: { baseUrl?: string; token?: string } })
-    .__ACTUATOR_SERVER__;
+  const injected = (window as unknown as { __ACTUATOR_SERVER__?: InjectedServer }).__ACTUATOR_SERVER__;
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<ServerConnection>;
       if (parsed.mode === "remote" && parsed.baseUrl) {
-        return {
-          mode: "remote",
-          baseUrl: parsed.baseUrl.replace(/\/+$/, ""),
-          token: parsed.token || "",
-        };
+        return { mode: "remote", baseUrl: parsed.baseUrl.replace(/\/+$/, ""), token: parsed.token || "" };
       }
     }
   } catch {
-    // Ignore unavailable storage.
+    // Storage unavailable: use the local server.
   }
   if (injected?.baseUrl) {
-    return {
-      mode: "local",
-      baseUrl: injected.baseUrl.replace(/\/+$/, ""),
-      token: injected.token || "",
-    };
+    return { mode: "local", baseUrl: injected.baseUrl.replace(/\/+$/, ""), token: injected.token || "" };
   }
   return { mode: "local", baseUrl: "", token: "" };
 }
 
+/** The server on this computer: the desktop app's own, or the page's origin in a browser. */
+export function localConnection(): ServerConnection {
+  const injected = (window as unknown as { __ACTUATOR_SERVER__?: InjectedServer }).__ACTUATOR_SERVER__;
+  return { mode: "local", baseUrl: (injected?.baseUrl || "").replace(/\/+$/, ""), token: injected?.token || "" };
+}
+
 export function saveConnection(conn: ServerConnection): void {
   try {
-    if (conn.mode === "local") {
-      localStorage.removeItem(STORAGE_KEY);
-    } else {
+    if (conn.mode === "local") localStorage.removeItem(STORAGE_KEY);
+    else
       localStorage.setItem(
         STORAGE_KEY,
-        JSON.stringify({
-          mode: "remote",
-          baseUrl: conn.baseUrl.replace(/\/+$/, ""),
-          token: conn.token,
-        }),
+        JSON.stringify({ mode: "remote", baseUrl: conn.baseUrl.replace(/\/+$/, ""), token: conn.token }),
       );
-    }
   } catch {
-    // Ignore storage errors.
+    // Storage unavailable: the connection lasts this session.
   }
 }
 
 export interface SseEvent {
   event: string;
   data: unknown;
+}
+
+/** Quitting (`actuator:quitting`) aborts every request and stream at once, and any started after it. */
+const quitting = new AbortController();
+
+export function abortEverything(): void {
+  quitting.abort();
+}
+
+/** A signal that aborts on the caller's own signal or on quitting; `release` drops the links once the request is done. */
+function linked(signal?: AbortSignal | null): { signal: AbortSignal; release: () => void } {
+  const ctrl = new AbortController();
+  const forward = () => ctrl.abort();
+  if (quitting.signal.aborted || signal?.aborted) ctrl.abort();
+  quitting.signal.addEventListener("abort", forward);
+  signal?.addEventListener("abort", forward);
+  return {
+    signal: ctrl.signal,
+    release: () => {
+      quitting.signal.removeEventListener("abort", forward);
+      signal?.removeEventListener("abort", forward);
+    },
+  };
+}
+
+/** `fetch`, with a server that cannot be reached at all said plainly: `fetch` itself rejects with
+ * the browser's own words then ("Failed to fetch", "Load failed"), which no one should read. An
+ * abort (the caller's, or quitting) stays an abort. */
+async function reach(url: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (err) {
+    if ((err as Error)?.name === "AbortError") throw err;
+    throw new ApiError(0, "network", "Actuator did not answer.");
+  }
 }
 
 export class ActuatorClient {
@@ -94,33 +130,31 @@ export class ActuatorClient {
   }
 
   private url(path: string): string {
-    const base = this.connection.baseUrl.replace(/\/+$/, "");
-    return `${base}${path}`;
+    return `${this.connection.baseUrl.replace(/\/+$/, "")}${path}`;
   }
 
   private headers(extra?: Record<string, string>): Record<string, string> {
     const out: Record<string, string> = { ...(extra || {}) };
-    if (this.connection.token) {
-      out.Authorization = `Bearer ${this.connection.token}`;
-    }
+    if (this.connection.token) out.Authorization = `Bearer ${this.connection.token}`;
     return out;
   }
 
   async request<T>(path: string, init?: RequestInit): Promise<T> {
-    const headers = this.headers(
-      init?.body && !(init.body instanceof FormData)
-        ? { "Content-Type": "application/json" }
-        : undefined,
-    );
-    const resp = await fetch(this.url(path), {
-      ...init,
-      credentials: this.connection.mode === "local" ? "same-origin" : "omit",
-      headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) },
-    });
-    if (resp.status === 204) {
-      return undefined as T;
+    const link = linked(init?.signal);
+    let resp: Response;
+    let text: string;
+    try {
+      resp = await reach(this.url(path), {
+        ...init,
+        signal: link.signal,
+        credentials: this.connection.mode === "local" ? "same-origin" : "omit",
+        headers: this.headers(init?.body ? { "Content-Type": "application/json" } : undefined),
+      });
+      if (resp.status === 204) return undefined as T;
+      text = await resp.text();
+    } finally {
+      link.release();
     }
-    const text = await resp.text();
     let parsed: Record<string, unknown> | null = null;
     try {
       parsed = text ? (JSON.parse(text) as Record<string, unknown>) : null;
@@ -128,216 +162,125 @@ export class ActuatorClient {
       parsed = null;
     }
     if (!resp.ok) {
-      const errObj = (parsed?.error as { code?: string; reason?: string } | undefined) || {};
-      const refusal = parsed?.refusal as RefusalRecord | undefined;
+      const err = (parsed?.error as { code?: string; reason?: string } | undefined) || {};
       throw new ApiError(
         resp.status,
-        errObj.code || "http_error",
-        errObj.reason || text || `Request failed (${resp.status})`,
-        refusal,
+        err.code || "http_error",
+        err.reason || `Actuator answered with an error (${resp.status}).`,
+        parsed?.refusal as RefusalRecord | undefined,
       );
     }
     return parsed as T;
   }
 
-  // ------------------------------------------------------------------ core endpoints
-  version() {
-    return this.request<{ actuator: string; api: string; streaming?: boolean; features?: string[] }>(
-      "/v0/version",
-    );
+  private post<T>(path: string, body: unknown = {}): Promise<T> {
+    return this.request<T>(path, { method: "POST", body: JSON.stringify(body) });
   }
 
+  version() {
+    return this.request<{ actuator: string; api: string }>("/v0/version");
+  }
   doctor(refresh = false) {
     return this.request<DoctorReport>(`/v0/doctor${refresh ? "?refresh=true" : ""}`);
   }
-
   projects() {
     return this.request<{ projects: ProjectSummary[] }>("/v0/projects");
   }
-
   renameProject(name: string, to: string) {
-    return this.request<{ name: string; previous: string; count: number }>("/v0/projects/rename", {
-      method: "POST",
-      body: JSON.stringify({ name, to }),
-    });
+    return this.post<{ name: string }>("/v0/projects/rename", { name, to });
   }
-
-  jobs(project?: string) {
-    const q = project ? `?project=${encodeURIComponent(project)}` : "";
-    return this.request<{ jobs: JobSummary[]; quarantined?: unknown[] }>(`/v0/jobs${q}`);
+  jobs() {
+    return this.request<{ jobs: JobSummary[] }>("/v0/jobs");
   }
-
-  job(id: string) {
-    return this.request<JobSummary>(`/v0/jobs/${encodeURIComponent(id)}`);
-  }
-
   createJob(body: Record<string, unknown>) {
-    return this.request<JobSummary>("/v0/jobs", {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
+    return this.post<JobSummary>("/v0/jobs", body);
   }
-
   cancelJob(id: string) {
-    return this.request<JobSummary>(`/v0/jobs/${encodeURIComponent(id)}/cancel`, {
-      method: "POST",
-      body: "{}",
-    });
+    return this.post<JobSummary>(`/v0/jobs/${encodeURIComponent(id)}/cancel`);
   }
-
   stopJob(id: string) {
-    return this.request<JobSummary>(`/v0/jobs/${encodeURIComponent(id)}/stop`, {
-      method: "POST",
-      body: "{}",
-    });
+    return this.post<JobSummary>(`/v0/jobs/${encodeURIComponent(id)}/stop`);
   }
-
   deleteJob(id: string) {
     return this.request<void>(`/v0/jobs/${encodeURIComponent(id)}`, { method: "DELETE" });
   }
-
   jobDocuments(id: string) {
     return this.request<JobDocuments>(`/v0/jobs/${encodeURIComponent(id)}/documents`);
   }
-
   jobExplain(id: string) {
     return this.request<ExplainResponse>(`/v0/jobs/${encodeURIComponent(id)}/explain`);
   }
-
-  jobMetrics(id: string, after = 0) {
-    return this.request<{ rows: Record<string, unknown>[]; next: number }>(
-      `/v0/jobs/${encodeURIComponent(id)}/metrics?after=${after}`,
-    );
+  jobMetrics(id: string) {
+    return this.request<{ rows: Record<string, unknown>[] }>(`/v0/jobs/${encodeURIComponent(id)}/metrics?after=0`);
   }
-
-  jobLog(id: string, after = 0) {
-    return this.request<{ lines: string[]; next: number }>(
-      `/v0/jobs/${encodeURIComponent(id)}/log?after=${after}`,
-    );
+  jobLog(id: string) {
+    return this.request<{ lines: string[] }>(`/v0/jobs/${encodeURIComponent(id)}/log?after=0`);
   }
-
+  exportOptions(id: string) {
+    return this.request<ExportOptions>(`/v0/jobs/${encodeURIComponent(id)}/export/options`);
+  }
   models() {
     return this.request<ModelsResponse>("/v0/models");
   }
-
   localModels() {
     return this.request<LocalModelsResponse>("/v0/local-models");
   }
-
   recipes() {
     return this.request<RecipeListing>("/v0/recipes");
   }
-
-  exportTypes() {
-    return this.request<{ default: string; gguf: { type: string; label: string }[] }>(
-      "/v0/export/types",
-    );
+  trainOptions() {
+    return this.request<{ options: TrainOption[]; environments?: BuiltinEnvironment[] }>("/v0/train/options");
   }
-
+  /** The settings of every other kind of job, in the same shape as training's. */
+  jobOptions(kind: string) {
+    return this.request<{ options: TrainOption[] }>(`/v0/jobs/options?kind=${encodeURIComponent(kind)}`);
+  }
   dataPreview(body: Record<string, unknown>) {
-    return this.request<DataPreviewResponse>("/v0/data/preview", {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
+    return this.post<DataPreviewResponse>("/v0/data/preview", body);
   }
-
   trainPreview(body: Record<string, unknown>) {
-    return this.request<TrainPreviewResponse>("/v0/train/preview", {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
+    return this.post<TrainPreviewResponse>("/v0/train/preview", body);
   }
-
-  validateRecipe(body: { source_text?: string; source_path?: string }) {
-    return this.request<ValidateResponse>("/v0/validate", {
-      method: "POST",
-      body: JSON.stringify(body),
-    });
+  validateRecipe(sourceText: string) {
+    return this.post<ValidateResponse>("/v0/validate", { source_text: sourceText });
   }
-
-  hubModels(search: string, filter?: string) {
-    const params = new URLSearchParams({ search });
-    if (filter) params.set("filter", filter);
+  hubModels(search: string) {
     return this.request<{
-      models: {
-        id: string;
-        revision: string | null;
-        downloads: number | null;
-        likes: number | null;
-        gated: boolean;
-        parameters: number | null;
-        size_bytes: number | null;
-      }[];
-    }>(`/v0/hub/models?${params.toString()}`);
+      models: { id: string; revision: string | null; downloads: number | null; gated: boolean; size_bytes: number | null }[];
+    }>(`/v0/hub/models?${new URLSearchParams({ search, filter: "safetensors" }).toString()}`);
   }
-
   hubDatasets(search: string) {
-    return this.request<{
-      datasets: {
-        id: string;
-        revision: string | null;
-        downloads: number | null;
-        likes: number | null;
-        gated: boolean;
-      }[];
-    }>(`/v0/hub/datasets?search=${encodeURIComponent(search)}`);
-  }
-
-  hubDatasetParts(id: string, revision?: string) {
-    const params = new URLSearchParams({ id });
-    if (revision) params.set("revision", revision);
-    return this.request<{ configs: { config: string; splits: string[] }[] }>(
-      `/v0/hub/datasets/parts?${params.toString()}`,
+    return this.request<{ datasets: { id: string; downloads: number | null; gated: boolean }[] }>(
+      `/v0/hub/datasets?search=${encodeURIComponent(search)}`,
     );
   }
-
   hubToken() {
     return this.request<{ saved: boolean; name: string | null }>("/v0/hub/token");
   }
-
   saveHubToken(token: string) {
-    return this.request<{ saved: boolean; name: string | null }>("/v0/hub/token", {
-      method: "POST",
-      body: JSON.stringify({ token }),
-    });
+    return this.post<{ saved: boolean; name: string | null }>("/v0/hub/token", { token });
   }
-
   deleteHubToken() {
     return this.request<void>("/v0/hub/token", { method: "DELETE" });
   }
-
   cache() {
-    return this.request<{
-      cache: string;
-      size_bytes: number;
-      models: { id: string; size_bytes: number; revisions: string[]; downloaded: string[] }[];
-      disks: {
-        downloads: { path: string; free_bytes: number; total_bytes: number };
-        jobs: { path: string; free_bytes: number; total_bytes: number };
-      };
-    }>("/v0/cache");
+    return this.request<CacheReport>("/v0/cache");
   }
-
+  settings() {
+    return this.request<SettingsState>("/v0/settings");
+  }
+  saveSettings(changes: Partial<{ offline: boolean | null; models_folder: string | null; runs_folder: string | null }>) {
+    return this.post<SettingsState>("/v0/settings", changes);
+  }
   deleteCachedModel(id: string) {
-    return this.request<Record<string, unknown>>("/v0/cache/delete", {
-      method: "POST",
-      body: JSON.stringify({ id }),
-    });
+    return this.post<CacheReport>("/v0/cache/delete", { id });
   }
-
   addons() {
     return this.request<{ addons: AddonInfo[] }>("/v0/addons");
   }
-
   installAddon(name: string) {
-    return this.request<{
-      addon: string;
-      status: string;
-      already_installed: boolean;
-      install_id: string | null;
-    }>(`/v0/addons/${encodeURIComponent(name)}/install`, { method: "POST", body: "{}" });
+    return this.post<{ already_installed: boolean }>(`/v0/addons/${encodeURIComponent(name)}/install`);
   }
-
   chatInfo(params: { artifact?: string; job_id?: string }) {
     const q = new URLSearchParams();
     if (params.artifact) q.set("artifact", params.artifact);
@@ -351,34 +294,26 @@ export class ActuatorClient {
       warm: boolean;
     }>(`/v0/chat?${q.toString()}`);
   }
-
   unloadChat() {
-    return this.request<{ unloaded: boolean }>("/v0/chat/unload", { method: "POST", body: "{}" });
+    return this.post<{ unloaded: boolean }>("/v0/chat/unload");
   }
 
-  // ------------------------------------------------------------------ multipart binary upload
-  uploadFile(
-    file: File,
-    project?: string,
-    onProgress?: (fraction: number) => void,
-  ): Promise<UploadRecord> {
+  uploadFile(file: File, onProgress?: (fraction: number) => void): Promise<UploadRecord> {
     return new Promise((resolve, reject) => {
       const form = new FormData();
       form.append("file", file);
-      if (project) form.append("project", project);
-
       const xhr = new XMLHttpRequest();
       xhr.open("POST", this.url("/v0/uploads"), true);
       xhr.withCredentials = this.connection.mode === "local";
-      if (this.connection.token) {
-        xhr.setRequestHeader("Authorization", `Bearer ${this.connection.token}`);
-      }
+      if (this.connection.token) xhr.setRequestHeader("Authorization", `Bearer ${this.connection.token}`);
       xhr.upload.onprogress = (ev) => {
-        if (ev.lengthComputable && onProgress) {
-          onProgress(ev.loaded / ev.total);
-        }
+        if (ev.lengthComputable && onProgress) onProgress(ev.loaded / ev.total);
       };
-      xhr.onerror = () => reject(new ApiError(0, "network", "Upload failed due to network error."));
+      const link = linked();
+      link.signal.addEventListener("abort", () => xhr.abort());
+      xhr.onloadend = () => link.release();
+      xhr.onabort = () => reject(new ApiError(0, "aborted", "The app is quitting."));
+      xhr.onerror = () => reject(new ApiError(0, "network", "The file could not be sent to Actuator."));
       xhr.onload = () => {
         let parsed: Record<string, unknown> | null = null;
         try {
@@ -389,21 +324,21 @@ export class ActuatorClient {
         if (xhr.status >= 200 && xhr.status < 300 && parsed) {
           resolve(parsed as unknown as UploadRecord);
         } else {
-          const errObj = (parsed?.error as { code?: string; reason?: string } | undefined) || {};
+          const err = (parsed?.error as { code?: string; reason?: string } | undefined) || {};
           reject(
-            new ApiError(
-              xhr.status,
-              errObj.code || "upload_failed",
-              errObj.reason || xhr.responseText || `Upload failed (${xhr.status})`,
-            ),
+            new ApiError(xhr.status, err.code || "upload_failed", err.reason || "The file was not accepted.", parsed?.refusal as RefusalRecord | undefined),
           );
         }
       };
+      if (link.signal.aborted) {
+        link.release();
+        reject(new ApiError(0, "aborted", "The app is quitting."));
+        return;
+      }
       xhr.send(form);
     });
   }
 
-  // ------------------------------------------------------------------ SSE streaming helpers
   async consumeSse(
     path: string,
     options: {
@@ -413,81 +348,76 @@ export class ActuatorClient {
       onEvent: (ev: SseEvent) => void;
     },
   ): Promise<void> {
-    const method = options.method || "GET";
-    const resp = await fetch(this.url(path), {
-      method,
-      credentials: this.connection.mode === "local" ? "same-origin" : "omit",
-      headers: this.headers(
-        method === "POST"
-          ? { "Content-Type": "application/json", Accept: "text/event-stream" }
-          : { Accept: "text/event-stream" },
-      ),
-      body: options.body ? JSON.stringify(options.body) : undefined,
-      signal: options.signal,
-    });
-
-    if (!resp.ok) {
-      const txt = await resp.text();
-      let parsed: Record<string, unknown> | null = null;
-      try {
-        parsed = JSON.parse(txt) as Record<string, unknown>;
-      } catch {
-        parsed = null;
-      }
-      const errObj = (parsed?.error as { code?: string; reason?: string } | undefined) || {};
-      throw new ApiError(
-        resp.status,
-        errObj.code || "stream_error",
-        errObj.reason || txt || `Stream failed (${resp.status})`,
-      );
-    }
-
-    if (!resp.body) return;
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = "";
-
-    const flushBlock = (block: string) => {
-      if (!block.trim() || block.startsWith(":")) return;
-      let eventName = "message";
-      const dataLines: string[] = [];
-      for (const rawLine of block.split(/\r?\n/)) {
-        if (rawLine.startsWith(":")) continue;
-        if (rawLine.startsWith("event:")) {
-          eventName = rawLine.slice(6).trim();
-        } else if (rawLine.startsWith("data:")) {
-          dataLines.push(rawLine.slice(5).trimStart());
-        }
-      }
-      if (dataLines.length === 0) return;
-      const joined = dataLines.join("\n");
-      let data: unknown = joined;
-      try {
-        data = JSON.parse(joined);
-      } catch {
-        // Keep string payload if not JSON.
-      }
-      options.onEvent({ event: eventName, data });
-    };
-
+    if (quitting.signal.aborted) return;
+    const link = linked(options.signal);
     try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        let splitIdx = buffer.indexOf("\n\n");
-        while (splitIdx !== -1) {
-          const block = buffer.slice(0, splitIdx);
-          buffer = buffer.slice(splitIdx + 2);
-          flushBlock(block);
-          splitIdx = buffer.indexOf("\n\n");
+      const method = options.method || "GET";
+      const resp = await reach(this.url(path), {
+        method,
+        credentials: this.connection.mode === "local" ? "same-origin" : "omit",
+        headers: this.headers(
+          method === "POST"
+            ? { "Content-Type": "application/json", Accept: "text/event-stream" }
+            : { Accept: "text/event-stream" },
+        ),
+        body: options.body ? JSON.stringify(options.body) : undefined,
+        signal: link.signal,
+      });
+      if (!resp.ok) {
+        const txt = await resp.text();
+        let parsed: Record<string, unknown> | null = null;
+        try {
+          parsed = JSON.parse(txt) as Record<string, unknown>;
+        } catch {
+          parsed = null;
         }
+        const err = (parsed?.error as { code?: string; reason?: string } | undefined) || {};
+        throw new ApiError(
+          resp.status,
+          err.code || "stream_error",
+          err.reason || `Actuator answered with an error (${resp.status}).`,
+          parsed?.refusal as RefusalRecord | undefined,
+        );
       }
-      if (buffer.trim()) {
-        flushBlock(buffer);
+      if (!resp.body) return;
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      const flush = (block: string) => {
+        if (!block.trim() || block.startsWith(":")) return;
+        let name = "message";
+        const data: string[] = [];
+        for (const line of block.split(/\r?\n/)) {
+          if (line.startsWith("event:")) name = line.slice(6).trim();
+          else if (line.startsWith("data:")) data.push(line.slice(5).trimStart());
+        }
+        if (data.length === 0) return;
+        let payload: unknown = data.join("\n");
+        try {
+          payload = JSON.parse(payload as string);
+        } catch {
+          // A plain text payload stays text.
+        }
+        options.onEvent({ event: name, data: payload });
+      };
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let at = buffer.indexOf("\n\n");
+          while (at !== -1) {
+            flush(buffer.slice(0, at));
+            buffer = buffer.slice(at + 2);
+            at = buffer.indexOf("\n\n");
+          }
+        }
+        if (buffer.trim()) flush(buffer);
+      } finally {
+        reader.releaseLock();
       }
     } finally {
-      reader.releaseLock();
+      link.release();
     }
   }
 

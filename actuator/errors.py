@@ -106,11 +106,17 @@ from typing import Any
 __all__ = [
     "CODES",
     "OUTPUT_LAYER",
+    "PACKAGE_SOURCE",
     "REFUSAL_FILE",
     "REMEDIES",
+    "REPOSITORY",
     "ActuatorDefect",
     "ActuatorRefusal",
+    "as_refusal",
+    "install_command",
+    "installer_command",
     "own_refusal_file",
+    "plain",
     "plain_error",
     "refusal_record",
     "relay_refusal",
@@ -129,18 +135,71 @@ CODES = (
     "no_chat_template",
     "export_tools_missing",
     "ollama_missing",
+    "ollama_name_taken",
+    "ollama_name_invalid",
+    "engine_missing",
+    "engine_unavailable",
+    "addon_missing",
+    "model_unsupported",
+    "model_parts_unsupported",
+    "chat_busy",
+    "no_model",
+    "images_unsupported",
+    "images_in_compare",
+    "image_unreadable",
+    "no_original_model",
+    "thinking_unsupported",
+    "conversation_full",
+    "setting_unknown",
     "refused",
 )
 """Every code a refusal's record carries, one per cause: the GPU or this Mac out of memory, a
 gated model, the Hub refusing access (private, gated or a wrong name), the Hub out of reach,
 offline mode with something not downloaded, a full disk, rows whose columns name no format
 Actuator reads, prompt-only rows with nothing to score their answers, a model with no chat
-template, the export's tools not installed, Ollama not installed; ``refused`` for any other."""
+template, the export's tools not installed, Ollama not installed, a name Ollama already has, a
+name Ollama does not take, the training engine (or a part of it) not installed, an engine that cannot run on this computer at all, an add-on not installed,
+a model that cannot train or answer as asked (one transformers has no class of the kind for, or
+cannot read), a model with vision or audio parts for the Mac engine, which trains the language
+model alone; and chat's own: a job running (chat waits for it), no model to chat with (none saved,
+or the run unfinished), a picture for a model that reads text only, a picture in a side-by-side
+compare, a picture that cannot be read, no original model recorded to compare with, a thinking
+switch the template lacks, a conversation that fills the model's context; a job request holding a
+setting its kind does not take; ``refused`` for any other."""
 
-REMEDIES = ("recipe", "set", "choose", "command")
+REMEDIES = ("recipe", "set", "choose", "command", "addon")
 """The closed set of remedies, each a one-key object: ``{"recipe": NAME}`` (a named recipe to
 apply), ``{"set": {KEY: VALUE}}`` (recipe keys to set), ``{"choose": "model" | "data" |
-"reward"}`` (pick another), ``{"command": "..."}`` (a command to run)."""
+"reward"}`` (pick another), ``{"command": "..."}`` (a command to run), ``{"addon": NAME}`` (the
+add-on of ``actuator serve`` to install, ``POST /v0/addons/NAME/install``)."""
+
+REPOSITORY = "https://github.com/IluvatarLabs/actuator"
+"""Actuator's public source; its installer (``scripts/install.sh``) installs from a clone."""
+
+PACKAGE_SOURCE = f" @ git+{REPOSITORY}.git"
+"""Where pip fetches Actuator from in every install line Actuator prints (:func:`install_command`),
+as the README's install line has it. Once the package is on PyPI this is ``""``, the one change."""
+
+
+def install_command(*extras: str) -> str:
+    """The pip line that adds Actuator's ``extras`` here, in the README's form
+    (:data:`PACKAGE_SOURCE`): ``pip install "actuator-train[trl] @ git+https://..."``."""
+    return f'pip install "actuator-train[{",".join(extras)}]{PACKAGE_SOURCE}"'
+
+
+def installer_command(*flags: str) -> str:
+    """The installer's line, from a fresh clone of :data:`REPOSITORY`, that makes an Actuator
+    environment (``actuator/actuator-env``) with what ``flags`` add."""
+    return (
+        f"git clone {REPOSITORY} && cd actuator && sh scripts/install.sh --source ."
+        + "".join(f" {flag}" for flag in flags)
+    )
+
+
+OFFLINE_SET_IN = "ACTUATOR_OFFLINE_SET_IN"
+"""The environment variable ``actuator serve`` sets to ``Settings`` beside ``HF_HUB_OFFLINE`` when
+the person turned Offline on in its Settings, so the refusal for want of a download says where to
+turn it off."""
 
 REFUSAL_FILE = "ACTUATOR_REFUSAL_FILE"
 """The environment variable naming the file the CLI writes a refusal's record to
@@ -238,9 +297,24 @@ def plain_error(exc: BaseException, *, subject: str | None = None) -> str | None
     return None if found is None else found[1]
 
 
+def as_refusal(exc: BaseException, *, subject: str | None = None) -> ActuatorRefusal | None:
+    """The refusal for a failure :func:`plain_error` names, carrying the code, facts and remedies
+    of the same mapping, so a caller that raises it in place of the failure (the web app's routes)
+    keeps what :func:`refusal_record` would have written; an :class:`ActuatorRefusal` is itself;
+    ``None`` for anything else, which keeps the crash path."""
+    if isinstance(exc, ActuatorRefusal):
+        return exc
+    found = _diagnosis(exc, subject)
+    if found is None:
+        return None
+    code, message, facts, remedies = found
+    return ActuatorRefusal(message, code=code, facts=facts, remedies=remedies)
+
+
 def refusal_record(exc: BaseException) -> dict[str, Any]:
     """The refusal's record, ``{"schema": "actuator.refusal/v1", "code", "message", "facts",
-    "remedies"}``: for an :class:`ActuatorRefusal`, its own message and what its raise site
+    "remedies", "plain"}`` (``plain``, :func:`plain`'s sentence, on every coded refusal; absent on
+    ``refused``, whose ``message`` is all there is): for an :class:`ActuatorRefusal`, its own message and what its raise site
     declared (``refused`` where it declared no code); for a failure :func:`plain_error` names,
     that sentence with the code, facts and remedies of the same mapping. Anything else has no
     plain sentence, so no record: :class:`TypeError`, a caller's defect."""
@@ -253,13 +327,278 @@ def refusal_record(exc: BaseException) -> dict[str, Any]:
                 f"{type(exc).__name__} is neither a refusal nor a failure plain_error names"
             )
         code, message, facts, remedies = found
-    return {
+    record = {
         "schema": SCHEMA,
         "code": code,
         "message": message,
         "facts": dict(facts),
         "remedies": [dict(remedy) for remedy in remedies],
     }
+    said = plain(code, facts)
+    if said is not None:
+        record["plain"] = said
+    return record
+
+
+_NEEDS = {
+    "merge": "Merging models",
+    "heretic": "Removing refusals",
+    "unsloth": "Training on the Unsloth engine",
+    "documents": "Reading documents",
+}
+"""What each add-on a refusal names (``addon_missing``'s ``addon`` fact) makes possible, in words."""
+
+_UNSUPPORTED = {
+    "no_model_type": "This is not a model Actuator can use: it has no description of what kind "
+    "of model it is.",
+    "unknown_type": "This model is newer than the libraries installed here can read.",
+    "remote_code": "This model loads with code of its own, which Actuator runs only for a model "
+    "you train and only when you allow it.",
+    "no_classifier": "This model has no form that gives one score per answer, which reward "
+    "training needs.",
+    "no_language_model": "This model has no plain language-model form (it may be a model for "
+    "pictures and text together), so Actuator cannot use it for text alone.",
+    "bad_config": "This model's description file is damaged.",
+}
+"""``model_unsupported``'s sentence for each ``cause`` fact (:data:`_UNREADABLE`'s causes), true
+of training and of a chat alike."""
+
+_NO_MODEL = {
+    "unknown_job": "There is no such run.",
+    "unfinished": "This run has not finished, so there is no model to use yet.",
+    "search_none": "This search chose no try whose model was saved, so there is no model to use.",
+    "not_a_model": "This folder holds no model.",
+}
+"""``no_model``'s sentence for each ``why`` fact; without one, the run kept none."""
+
+
+def _gib(value: Any) -> str:
+    """A size the facts give in GiB, as the core rounds it: one decimal, a trailing ``.0`` dropped."""
+    return f"{float(value):.1f}".removesuffix(".0")
+
+
+def plain(code: str, facts: Mapping[str, Any]) -> str | None:
+    """The refusal of ``code`` in one sentence for a person using the app, from its code and
+    facts alone, so it is written once, here: no flag, command, environment variable, library or
+    file path, and only what is true of this computer, which the facts say (the remedies are the
+    actions; this says what happened and the way forward). ``None`` for ``refused``, which has
+    only its message. The command line prints the message, unchanged. A chat's failure carries
+    the fact ``during``: ``chat`` (``server/chat.coded``), so its sentence is said of a chat."""
+    if code == "out_of_memory":
+        if facts.get("during") == "chat":
+            where = "this Mac's memory" if facts.get("device") == "mps" else "graphics card memory"
+            return (
+                f"Answering ran out of {where}. Start a new chat, or lower the longest answer in "
+                f"Chat Settings, then try again."
+            )
+        need = facts.get("need_gib")
+        if "gpu_free_gib" in facts:
+            return (
+                f"Measuring the model before and after training needs about {_gib(need)} GiB, more "
+                f"than the graphics cards and this computer's memory can hold together. Choose a "
+                f"smaller model."
+            )
+        if "host_gib" in facts:
+            return (
+                f"This run would hold the whole model in this computer's memory, about "
+                f"{_gib(need)} GiB, more than its {_gib(facts['host_gib'])} GiB. Choose a smaller "
+                f"model."
+            )
+        if "memory_gib" in facts:
+            return (
+                f"By the memory estimate this needs at least {_gib(need)} GiB, more than the "
+                f"{_gib(facts['memory_gib'])} GiB of memory this Mac lets its graphics use. "
+                f"Choose a smaller model."
+            )
+        if "gpu_gib" in facts:
+            if need is None:
+                return (
+                    "By the memory estimate this does not fit the graphics cards' memory, even "
+                    "with the model shared between them. Choose a smaller model."
+                )
+            return (
+                f"By the memory estimate this needs {_gib(need)} GiB of graphics card memory, "
+                f"and the card has {_gib(facts['gpu_gib'])} GiB. Choose a smaller model."
+            )
+        if facts.get("device") == "mps":
+            return (
+                "Training ran out of this Mac's memory. Choose a smaller model, shorter examples "
+                "or fewer examples at a time."
+            )
+        return (
+            "Training ran out of graphics card memory. Choose a smaller model, shorter examples "
+            "or fewer examples at a time, or use Low Memory."
+        )
+    if code == "gated_model":
+        repo = facts.get("repo_id") or "this model"
+        return (
+            f"Hugging Face keeps {repo} gated. Ask for access on its page there, then sign in to "
+            f"Hugging Face and try again."
+        )
+    if code == "hub_denied":
+        repo = facts.get("repo_id") or "this model"
+        return (
+            f"Hugging Face would not give access to {repo}: it is private or gated, or its name "
+            f"is wrong. Check the name, or ask for access on its page and sign in to Hugging Face."
+        )
+    if code == "hub_unreachable":
+        return (
+            "Actuator could not reach Hugging Face to download what this needs. Check the "
+            "internet connection and try again."
+        )
+    if code == "offline_missing":
+        if facts.get("set_in") == "Settings":
+            return (
+                "Offline is on in Settings, and something this needs is not downloaded yet. "
+                "Connect to the internet, turn Offline off in Settings, and try again."
+            )
+        return (
+            "Actuator was started offline, and something this needs is not downloaded yet. "
+            "Connect to the internet and start Actuator again without offline mode."
+        )
+    if code == "disk_full":
+        return "The disk is full. Free some space, then try again."
+    if code == "columns_unknown":
+        return (
+            "Actuator cannot tell which columns of these examples hold what. Say which column "
+            "holds what, or choose other examples."
+        )
+    if code == "reward_needed":
+        return (
+            "This training learns from answers it writes itself, and nothing says how to score "
+            "them. Choose how answers are scored."
+        )
+    if code == "no_chat_template":
+        return (
+            "This model has no chat template to lay out a conversation with: it is a base model, "
+            "not a chat one. Choose a chat model."
+        )
+    if code == "export_tools_missing":
+        if facts.get("tool") == "llm-compressor":
+            return (
+                "Quantizing for vLLM needs an add-on that is not installed on this computer yet."
+            )
+        if facts.get("published") is False:
+            return (
+                "Actuator cannot fetch the tools that make a model file for Ollama and other "
+                "apps on this kind of computer yet: make that file on Linux or an Apple Silicon "
+                "Mac (on Windows, in WSL)."
+            )
+        if facts.get("error"):
+            return (
+                "Actuator could not download the tools that make a model file for Ollama and "
+                "other apps. Check the internet connection and try again."
+            )
+        if facts.get("offline"):
+            return (
+                "The tools that make a model file for Ollama and other apps are downloaded the "
+                "first time one is made, and Actuator is offline. Connect to the internet, turn "
+                "offline mode off, and try again."
+            )
+        return (
+            "This needs the export tools that come with the Training Engine, which are not "
+            "installed on this computer yet."
+        )
+    if code == "ollama_missing":
+        return (
+            "Ollama is not installed on this computer, so the model cannot be added to it. Save "
+            "the file instead (it opens in Ollama once Ollama is installed), or install Ollama "
+            "and try again."
+        )
+    if code == "ollama_name_taken":
+        names = [str(name) for name in facts.get("names") or ()]
+        one = len(names) <= 1
+        named = f"a model named {', '.join(names)}" if names else "a model of that name"
+        return (
+            f"Ollama already has {named}, so nothing was added to it. Choose another name, or "
+            f"choose to replace {'that model' if one else 'those models'}."
+        )
+    if code == "setting_unknown":
+        names = [str(name) for name in facts.get("settings") or ()]
+        named = (
+            f"the setting {names[0]}"
+            if len(names) == 1
+            else f"the settings {', '.join(names[:-1])} and {names[-1]}"
+            if names
+            else "a setting"
+        )
+        return (
+            f"Nothing was started: the request held {named}, which this kind of job does not "
+            f"take, and a setting is never dropped without a word."
+        )
+    if code == "ollama_name_invalid":
+        name = facts.get("name")
+        return (
+            f"Ollama does not take the name {name if name else 'given'}: a name is letters, "
+            f"digits, _, - and ., starting with a letter, a digit or _, at most 80 characters. "
+            f"Choose another name."
+        )
+    if code == "engine_missing":
+        if facts.get("part"):
+            return (
+                "Part of the Training Engine that this needs is not installed on this computer "
+                "yet."
+            )
+        where = facts.get("for") or "this computer"
+        return f"The Training Engine for {where} is not installed yet."
+    if code == "engine_unavailable":
+        if facts.get("engine") == "mlx":
+            return (
+                "The Mac engine trains only on a Mac with Apple silicon. Train on Actuator's own "
+                "engine instead."
+            )
+        return (
+            "The Unsloth engine trains only on an NVIDIA graphics card, and this computer has "
+            "none. Train on Actuator's own engine instead."
+        )
+    if code == "addon_missing":
+        if facts.get("addon") == "engine":
+            return (
+                "Part of the Training Engine that this needs is not installed on this computer "
+                "yet."
+            )
+        doing = _NEEDS.get(str(facts.get("addon")), "This")
+        return f"{doing} needs an add-on that is not installed on this computer yet."
+    if code == "model_unsupported":
+        said = _UNSUPPORTED.get(str(facts.get("cause")), "Actuator cannot use this model here.")
+        return f"{said} Choose another model."
+    if code == "model_parts_unsupported":
+        # The model by its name: a Hub id without its revision, a local folder by its own name.
+        spec = str(facts.get("model") or "").split("@")[0].rstrip("/\\")
+        local = spec.startswith(("/", "~", ".", "\\")) or ":" in spec or "\\" in spec
+        name = spec.replace("\\", "/").rsplit("/", 1)[-1] if local else spec
+        kinds = [
+            {"vision": "picture", "audio": "sound"}.get(str(part), str(part))
+            for part in facts.get("parts") or ()
+        ]
+        return (
+            f"{name or 'This model'} has {' and '.join(kinds) or 'other'} parts as well as its "
+            "language model, and on a Mac Actuator trains the language model alone, so the "
+            "trained model could not be judged or exported. Choose a text model, or train this "
+            "one on a computer with an NVIDIA graphics card. The model was not downloaded."
+        )
+    if code == "chat_busy":
+        if facts.get("stopping"):
+            return "Actuator is stopping. Start it again to chat."
+        return "Chat waits while a run or an export is using this computer. Chat again when it ends."
+    if code == "no_model":
+        return _NO_MODEL.get(str(facts.get("why")), "This run kept no model to use.")
+    if code == "images_unsupported":
+        return "This chat reads text only, so it cannot be shown a picture."
+    if code == "images_in_compare":
+        return "A picture cannot be sent while comparing with the original. Send it in a chat with one model."
+    if code == "image_unreadable":
+        return "The picture could not be read. Try another picture."
+    if code == "no_original_model":
+        return (
+            "Actuator cannot tell which model this run started from, so there is nothing to "
+            "compare it with. Choose the model to compare with."
+        )
+    if code == "thinking_unsupported":
+        return "This model cannot turn its thinking on or off. Leave thinking as it is."
+    if code == "conversation_full":
+        return "This conversation is longer than the model can read at once. Start a new chat."
+    return None
 
 
 _OWNED: list[str] = []
@@ -434,6 +773,17 @@ def _diagnosis(
         # its is_offline_mode): HF_HUB_OFFLINE, else TRANSFORMERS_OFFLINE (1.32.0
         # constants.py:194; 1.27.0 :203).
         which = "HF_HUB_OFFLINE" if os.environ.get("HF_HUB_OFFLINE") else "TRANSFORMERS_OFFLINE"
+        if which == "HF_HUB_OFFLINE" and os.environ.get(OFFLINE_SET_IN) == "Settings":
+            return (
+                "offline_missing",
+                (
+                    "Offline is on (Settings › Offline), and something this run needs is not "
+                    "downloaded on this computer. Connect to the internet, turn off Settings › "
+                    "Offline, and run again."
+                ),
+                {"variable": which, "set_in": "Settings"},
+                (),
+            )
         if os.environ.get(which, "").upper() in _TRUE:
             return (
                 "offline_missing",
@@ -499,7 +849,8 @@ def _diagnosis(
         return "refused", refusal, {}, ()
     unread = next((said for e in chain if (said := _unreadable(e, subject)) is not None), None)
     if unread is not None:
-        return "refused", unread, {}, ()
+        sentence, cause = unread
+        return "model_unsupported", sentence, {"cause": cause}, ({"choose": "model"},)
     if any(type(e) is RuntimeError and "Failed to find C compiler" in str(e) for e in chain):
         return "refused", _NO_COMPILER, {}, ()
     return None
@@ -655,46 +1006,68 @@ def _adapter_refused(error: BaseException) -> str | None:
 
 _UNREADABLE = {
     "Should have a `model_type` key in its config.json": (
-        "{model} is not a model transformers can load: it holds no config.json, or one that names no "
-        "model_type (a repository of GGUF files or a diffusers model, for one). Name the original "
-        "model instead."
+        "no_model_type",
+        (
+            "{model} is not a model transformers can load: it holds no config.json, or one that names no "
+            "model_type (a repository of GGUF files or a diffusers model, for one). Name the original "
+            "model instead."
+        ),
     ),
     "but Transformers does not recognize this architecture": (
-        "transformers {version} does not know `{word}`, the model type of {model}: the model may be "
-        "newer than that version. Choose another model."
+        "unknown_type",
+        (
+            "transformers {version} does not know `{word}`, the model type of {model}: the model may be "
+            "newer than that version. Choose another model."
+        ),
     ),
     "must be executed to correctly load the model": (
-        "{model} loads with code of its own. Actuator runs such code only for the model it trains, on "
-        "any engine but mlx, and only where `--model-args` (`model_args` in the recipe) sets "
-        "`trust_remote_code: true`. Read that code before you allow it, or choose another model."
+        "remote_code",
+        (
+            "{model} loads with code of its own. Actuator runs such code only for the model it trains, on "
+            "any engine but mlx, and only where `--model-args` (`model_args` in the recipe) sets "
+            "`trust_remote_code: true`. Read that code before you allow it, or choose another model."
+        ),
     ),
-    "for this kind of AutoModel: RewardModel": "transformers has no classifier of its own for {model}, "
-    "and a reward model's own code is not used. Choose another model.",
-    "for this kind of AutoModel": "transformers has no language model class of its own for {model}. "
-    "Choose another model.",
-    "is not a valid JSON file": "{model}'s config file is not valid JSON. Fix it or choose another model.",
+    "for this kind of AutoModel: RewardModel": (
+        "no_classifier",
+        (
+            "transformers has no classifier of its own for {model}, and a reward model's own code is "
+            "not used. Choose another model."
+        ),
+    ),
+    "for this kind of AutoModel": (
+        "no_language_model",
+        "transformers has no language model class of its own for {model}. Choose another model.",
+    ),
+    "is not a valid JSON file": (
+        "bad_config",
+        "{model}'s config file is not valid JSON. Fix it or choose another model.",
+    ),
 }
 """The fixed texts by which transformers 5.15.1 refuses to read a model's ``config.json``, each with
-its sentence: none, or no ``model_type`` in it (``configuration_auto.py:433``), one it does not know
-(``:421``), one only the model's own code reads (``dynamic_module_utils.py:735-792``), one it has no
-class of the kind asked for (``auto_factory.py:405``), and a file that is not JSON, an ``OSError``
+its cause (the record's ``cause`` fact, code ``model_unsupported``) and sentence: none, or no
+``model_type`` in it (``configuration_auto.py:433``), one it does not know (``:421``), one only the
+model's own code reads (``dynamic_module_utils.py:735-792``), one it has no class of the kind asked
+for (``auto_factory.py:405``), and a file that is not JSON, an ``OSError``
 (``configuration_utils.py:838``)."""
 
 
-def _unreadable(error: BaseException, subject: str | None) -> str | None:
-    """The sentence for a model transformers cannot read (:data:`_UNREADABLE`), a builtin
+def _unreadable(error: BaseException, subject: str | None) -> tuple[str, str] | None:
+    """``(sentence, cause)`` for a model transformers cannot read (:data:`_UNREADABLE`), a builtin
     ``ValueError`` or ``OSError`` raised while transformers is loaded; ``None`` for anything else.
     The model is ``subject``, else what transformers' load was given: not every one of its texts
     names it."""
     transformers, text = sys.modules.get("transformers"), str(error)
     text = text if type(error) in (ValueError, OSError) else ""
-    said = next((said for part, said in _UNREADABLE.items() if part in text), None)
-    if transformers is None or said is None:
+    found = next((found for part, found in _UNREADABLE.items() if part in text), None)
+    if transformers is None or found is None:
         return None
+    cause, said = found
     frames = [frame.f_locals for frame, _ in traceback.walk_tb(error.__traceback__)]
     given = ("pretrained_model_name_or_path", "path_or_repo_id")
     model = subject or next((str(f[key]) for f in frames for key in given if key in f), "this model")
-    return said.format(model=model, version=transformers.__version__, word=(text + "``").split("`")[1])
+    word = (text + "``").split("`")[1]
+    return said.format(model=model, version=transformers.__version__, word=word), cause
 
 
 def _causes(exc: BaseException) -> list[BaseException]:

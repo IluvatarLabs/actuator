@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from actuator.errors import ActuatorRefusal
+from actuator.errors import ActuatorRefusal, install_command
 
 __all__ = [
     "EvalConfig",
@@ -417,8 +417,8 @@ def task_problem(task: str, include_path: str | None = None) -> str | None:
 
 
 _NO_LM_EVAL = (
-    "Judging with an lm-eval task needs lm-eval, which is not installed: "
-    "pip install 'actuator-train[eval]'."
+    "Judging with an lm-eval task needs lm-eval, which the training engine installs: install "
+    f"the training engine from the app, or run {install_command('eval')}."
 )
 
 
@@ -542,7 +542,14 @@ def _loaded_task(task: str, include_path: str | None) -> Any:
     try:
         manager = _task_index(include_path)
     except ImportError:
-        raise EvalRefusal(_NO_LM_EVAL) from None
+        from actuator import engine
+
+        raise EvalRefusal(
+            _NO_LM_EVAL,
+            code="engine_missing",
+            facts={"engine": None, "for": engine.for_words(), "part": True},
+            remedies=({"addon": engine.ADDON}, {"command": install_command("eval")}),
+        ) from None
     problem = _problem(manager, task, include_path)
     if problem is not None:
         raise EvalRefusal(problem)

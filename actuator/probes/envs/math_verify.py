@@ -491,6 +491,7 @@ class MathVerifyEnvironment(RolloutEnvironment):
     """Zero-config symbolic & numeric math verifier environment."""
 
     name = "math-verify"
+    title = "Math Answers"
     description = "Symbolic and numeric math equivalence verifier (GSM8K / MATH style)."
     multi_turn = False
     max_turns = 1

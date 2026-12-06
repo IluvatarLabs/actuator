@@ -1,727 +1,409 @@
-import { useEffect, useMemo, useState } from "react";
-import type { ActuatorClient } from "../api";
-import { IconAlert, IconCheck, IconExport } from "../components/Icons";
-import { OUTCOME_META } from "../strings";
-import type { AddonInfo, JobDocuments, JobSummary, ModelCatalogEntry } from "../types";
-import {
-  estimateGgufSizeLabel,
-  extractGenerationSanity,
-  inferModelParameters,
-  isReceiptTampered,
-  resolveEffectiveOutcome,
-} from "../utils/verdict";
+import { useKindOptions } from "../components/KindOptions";
+import { listedValues, optionMap } from "../settings";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useApp, usePrimary } from "../context";
+import { PathAction } from "../components/PathAction";
+import { belongsTo, countsSentence, readRun, runName } from "../run";
+import { formatBytes, formatWhen, productName, stripPaths } from "../strings";
+import { Failure, type Where } from "../components/Refusal";
+import { ApiError } from "../api";
+import type { ExportEntry, ExportOptions, JobSummary } from "../types";
 
 interface ExportViewProps {
-  client: ActuatorClient;
-  job: JobSummary | null;
-  jobDocs?: JobDocuments | null;
-  models?: ModelCatalogEntry[];
-  project: string;
-  addons: AddonInfo[];
-  recentExports: JobSummary[];
-  onRequestAddon: (addonName: string, onReady?: () => void) => void;
-  onJobStarted: (created: JobSummary) => void;
+  job: JobSummary;
+  /** Open with Push to Hugging Face in view (the Run menu's Push). */
+  focus: "push" | null;
+  onFocused: () => void;
 }
 
-type ExportFormat = "ollama" | "gguf" | "mlx" | "hub";
+const STATE_WORDS: Record<ExportOptions["state"], { word: string; tone: string }> = {
+  ready: { word: "Ready", tone: "is-good" },
+  held: { word: "Held back", tone: "is-warn" },
+  unverified: { word: "Record does not verify", tone: "is-bad" },
+  no_model: { word: "No model to export", tone: "is-bad" },
+};
 
-const CURATED_QUANT_TYPES: { type: string; note?: string }[] = [
-  { type: "q3_k_m", note: "Smallest" },
-  { type: "q4_k_m", note: "Recommended" },
-  { type: "q5_k_m", note: "Balanced" },
-  { type: "q8_0", note: "Near-lossless" },
-  { type: "f16", note: "Full precision" },
-];
+function slug(text: string): string {
+  return text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60);
+}
 
-export function ExportView({
-  client,
-  job,
-  jobDocs,
-  models = [],
-  project,
-  addons,
-  recentExports,
-  onRequestAddon,
-  onJobStarted,
-}: ExportViewProps) {
-  const [section, setSection] = useState<"export" | "transform">("export");
-  const [format, setFormat] = useState<ExportFormat>("ollama");
-  const [ggufTypes, setGgufTypes] = useState<{ type: string; label: string }[]>([]);
-  const [quant, setQuant] = useState("q4_k_m");
-  const [ollamaName, setOllamaName] = useState("");
-  const [imatrix, setImatrix] = useState(false);
-  const [mlxBits, setMlxBits] = useState("4");
-  const [vllmMethod, setVllmMethod] = useState("fp8");
-  const [hfRepo, setHfRepo] = useState("");
-  const [hfPrivate, setHfPrivate] = useState(true);
-  const [overrideGate, setOverrideGate] = useState(false);
-  const [fetchedDocs, setFetchedDocs] = useState<JobDocuments | null>(null);
-  const [mergeConfig, setMergeConfig] = useState(
-    "merge_method: slerp\ndtype: bfloat16\nbase_model: Qwen/Qwen3-4B\nmodels:\n  - model: Qwen/Qwen3-4B\n",
-  );
-  const [abliterateModel, setAbliterateModel] = useState("");
+/** A name Ollama takes, `[[host/]namespace/]model[:tag]`: the rule the export itself checks
+ * (`quantize._OLLAMA_NAME`, after Ollama's own), so a name it would refuse is said here first. */
+const OLLAMA_PART = "[A-Za-z0-9_][A-Za-z0-9_.\\-]{0,79}";
+const OLLAMA_NAME = new RegExp(
+  `^(?:(?:(?:[A-Za-z]+://)?[A-Za-z0-9_][A-Za-z0-9_.:\\-]{0,349}/)?[A-Za-z0-9_][A-Za-z0-9_\\-]{0,79}/)?${OLLAMA_PART}(?::${OLLAMA_PART})?$`,
+);
+
+/** One model's name as Ollama lists it: without its default registry, with its default tag. */
+function ollamaKey(name: string): string {
+  const n = name.trim().toLowerCase().replace(/^(?:[a-z]+:\/\/)?registry\.ollama\.ai\/library\//, "");
+  const last = n.slice(n.lastIndexOf("/") + 1);
+  return last.includes(":") ? n : `${n}:latest`;
+}
+
+/** The "Add to Ollama" way out: its request names the model Ollama is to have. */
+const addsToOllama = (entry: ExportEntry) => typeof entry.request.ollama === "string";
+
+/** The fields an export request names its way out by (the server's export options' `request`). */
+const WAY_OUT = ["gguf", "quant", "ollama", "merged", "mlx", "q_bits", "torchao", "vllm", "adapter"];
+
+/** The forms `actuator export` writes, by their flags (`jobs.FORMATS`). */
+const FORMS = ["gguf", "merged", "torchao", "vllm", "mlx", "adapter"];
+
+/** An export job's own words: the label of the way out it took, as the server lists it; else
+ * what it wrote, from its request and the command it ran (which always names its form, `format`
+ * or the server's default included). */
+export function exportLabel(job: JobSummary, ways: ExportEntry[]): string {
+  const r = (job.request || {}) as Record<string, unknown>;
+  if (job.kind === "push") return `Pushed to ${typeof r.repo === "string" ? r.repo : "Hugging Face"}`;
+  const way = ways.find((e) => WAY_OUT.every((k) => (e.request[k] ?? null) === (r[k] ?? null)));
+  if (way) return way.label;
+  if (typeof r.ollama === "string") return `Ollama, ${r.ollama}`;
+  const ran = (job.command || []).find((w) => FORMS.includes(w.replace(/^--/, "")) && w.startsWith("--"));
+  const form = FORMS.find((f) => r[f] !== undefined && r[f] !== null && r[f] !== false) ?? (ran ? ran.slice(2) : null);
+  const level = r.quant;
+  if (form === "gguf") return typeof level === "string" ? `GGUF ${level.toUpperCase()}` : "GGUF";
+  if (form === "mlx") return typeof r.q_bits === "number" ? `MLX, ${r.q_bits}-bit` : "MLX";
+  if (form === "torchao") return typeof r.torchao === "string" ? `torchao ${r.torchao}` : "torchao";
+  if (form === "vllm") return typeof r.vllm === "string" ? `vLLM ${r.vllm}` : "vLLM";
+  if (form === "merged") return "Hugging Face model, merged";
+  if (form === "adapter") return "LoRA adapter";
+  return form ? productName(form) : "Export";
+}
+
+export function ExportView({ job, focus, onFocused }: ExportViewProps) {
+  const { client, jobs, go, upsertJob, ask, everySetting, openRun, usable, removeRun } = useApp();
+  const anyActive = jobs.some((j) => j.status !== "finished");
+  const reading = readRun(job);
+  const [opts, setOpts] = useState<ExportOptions | null>(null);
+  const [optsError, setOptsError] = useState<unknown>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const [err, setErr] = useState<string | null>(null);
+  // A refused export or push, with the add-on it needs (llama.cpp's tools, vLLM Quantization) offered.
+  const [error, setError] = useState<{ error: unknown; where: Where } | null>(null);
+  const [hub, setHub] = useState<{ saved: boolean; name: string | null } | null>(null);
+  // Signing in cannot be read here (Hugging Face's library not installed yet): its refusal, not "sign in".
+  const [hubError, setHubError] = useState<unknown>(null);
+  const [repo, setRepo] = useState("");
+  const [privateRepo, setPrivateRepo] = useState(true);
+  const pushRef = useRef<HTMLElement | null>(null);
+  const repoRef = useRef<HTMLInputElement | null>(null);
 
+  // Asked again once an add-on can be used: the ways out an install brings are then offered.
   useEffect(() => {
-    setOverrideGate(false);
-    setErr(null);
-    setFetchedDocs(null);
-    if (!job || jobDocs) return;
-    let active = true;
-    client
-      .jobDocuments(job.id)
-      .then((res) => {
-        if (active) setFetchedDocs(res);
-      })
-      .catch(() => {});
+    let live = true;
+    setError(null);
+    client.exportOptions(job.id).then(
+      (o) => live && (setOpts(o), setOptsError(null)),
+      (err) => live && setOptsError(err),
+    );
+    client.hubToken().then(
+      (h) => {
+        if (!live) return;
+        setHub(h);
+        setHubError(null);
+        if (h.name && job.project) setRepo((prev) => prev || `${h.name}/${slug(job.project!)}`);
+      },
+      (err) => live && (setHub(null), setHubError(err)),
+    );
     return () => {
-      active = false;
+      live = false;
     };
-  }, [client, job?.id, jobDocs]);
+  }, [client, job.id, job.project, usable]);
 
   useEffect(() => {
-    client
-      .exportTypes()
-      .then((res) => {
-        if (Array.isArray(res?.gguf)) setGgufTypes(res.gguf);
-        if (res?.default) setQuant(res.default);
-      })
-      .catch(() => {});
-  }, [client]);
+    if (focus !== "push") return;
+    pushRef.current?.scrollIntoView({ block: "start", behavior: "smooth" });
+    repoRef.current?.focus();
+    onFocused();
+  }, [focus, onFocused]);
 
-  const effectiveDocs = jobDocs || fetchedDocs;
-  const receipt = (effectiveDocs?.receipt as Record<string, unknown> | undefined) || null;
-  const heldout =
-    (receipt?.heldout as Record<string, unknown> | undefined) ||
-    (job?.heldout as Record<string, unknown> | undefined) ||
-    null;
-  const shipGate = (receipt?.ship_gate as Record<string, unknown> | undefined) || null;
-  const tampered = isReceiptTampered(receipt, job, effectiveDocs);
-  const sanity = extractGenerationSanity(heldout, job);
-  const effectiveOutcome = resolveEffectiveOutcome(job, receipt, effectiveDocs);
-  const outcomeMeta = effectiveOutcome ? OUTCOME_META[effectiveOutcome] : null;
-
-  const isRunning = Boolean(job && (job.status === "running" || job.status === "queued"));
-  const isFailed = Boolean(
-    job &&
-      (job.cancelled ||
-        (job.exit_code !== null && job.exit_code !== 0 && !receipt) ||
-        effectiveOutcome === "failed" ||
-        effectiveOutcome === "cancelled"),
+  const exports = useMemo(
+    () =>
+      jobs
+        .filter((j) => (j.kind === "export" || j.kind === "push") && belongsTo(j, job, jobs))
+        .sort((a, b) => b.created_at.localeCompare(a.created_at)),
+    [jobs, job],
   );
 
-  const gateBlocked = Boolean(
-    job &&
-      !isRunning &&
-      !isFailed &&
-      (tampered ||
-        sanity.hasWarning ||
-        effectiveOutcome === "worse" ||
-        effectiveOutcome === "generation_warning" ||
-        shipGate?.blocks_export === true ||
-        shipGate?.status === "blocked" ||
-        shipGate?.status === "regressed" ||
-        shipGate?.status === "generation_warning"),
-  );
+  const pushOptions = useKindOptions("push");
+  const pushListed = optionMap(pushOptions.options);
+  const held = opts?.state === "held";
+  const canExport = opts?.state === "ready" || held;
 
-  const exportDisabled = !job || isRunning || isFailed || (gateBlocked && !overrideGate) || busy !== null;
+  // The name the model gets in Ollama: the server's default for this run until the person types another.
+  const ollamaDefault = useMemo(() => {
+    const entry = opts?.main.find(addsToOllama);
+    return entry ? String(entry.request.ollama) : null;
+  }, [opts]);
+  const [ollamaName, setOllamaName] = useState<string | null>(null);
+  const name = (ollamaName ?? ollamaDefault ?? "").trim();
+  const nameOk = OLLAMA_NAME.test(name);
+  const taken = nameOk && (opts?.ollama?.names ?? []).some((n) => ollamaKey(n) === ollamaKey(name));
 
-  const statusBadge = useMemo(() => {
-    if (!job) return null;
-    if (isRunning) return { tone: "accent", label: "Training in progress" };
-    if (isFailed) {
-      return {
-        tone: effectiveOutcome === "cancelled" ? "warn" : "bad",
-        label: effectiveOutcome === "cancelled" ? "Stopped — incomplete" : "Run failed",
-      };
-    }
-    if (tampered) return { tone: "bad", label: "Unverified receipt" };
-    if (effectiveOutcome === "generation_warning" || sanity.hasWarning) {
-      return { tone: "warn", label: "Generation warning" };
-    }
-    if (
-      effectiveOutcome === "worse" ||
-      shipGate?.status === "regressed" ||
-      shipGate?.status === "blocked"
-    ) {
-      return { tone: "bad", label: "Regressed — review before export" };
-    }
-    if (effectiveOutcome === "better") return { tone: "good", label: "Improved · Ready to ship" };
-    if (effectiveOutcome === "same") return { tone: "neutral", label: "Held · Ready to ship" };
-    if (effectiveOutcome === "too_few") return { tone: "warn", label: "Small held-out split" };
-    if (effectiveOutcome === "not_checked") return { tone: "neutral", label: "Not checked" };
-    return { tone: outcomeMeta?.tone || "neutral", label: outcomeMeta?.short || "Finished" };
-  }, [job, isRunning, isFailed, tampered, effectiveOutcome, sanity.hasWarning, shipGate?.status, outcomeMeta]);
-
-  const modelId = String(
-    (receipt?.model as string | undefined) ||
-      (job?.request as Record<string, unknown> | null)?.model ||
-      "",
-  );
-  const modelParams = useMemo(() => inferModelParameters(modelId, models), [modelId, models]);
-
-  const { curatedChoices, extraChoices } = useMemo(() => {
-    const curatedSet = new Set(CURATED_QUANT_TYPES.map((p) => p.type));
-    const curated = CURATED_QUANT_TYPES.map((preset) => {
-      const size = estimateGgufSizeLabel(modelParams, preset.type);
-      const parts = [size, preset.note].filter(Boolean);
-      return {
-        type: preset.type,
-        label: preset.type.toUpperCase(),
-        meta: parts.join(" · "),
-      };
+  const askReplace = (model: string, replace: () => void) =>
+    ask({
+      title: `Replace ${model} in Ollama?`,
+      message: `Ollama already has a model named ${model}. Adding this one under the same name replaces it, and the model Ollama has under that name now is gone. To keep both, choose Cancel and type another name.`,
+      confirm: "Replace It",
+      danger: true,
+      run: replace,
     });
-    const extras = ggufTypes
-      .filter((g) => !curatedSet.has(g.type.toLowerCase()))
-      .map((g) => {
-        const size = estimateGgufSizeLabel(modelParams, g.type);
-        return {
-          type: g.type,
-          label: g.type.toUpperCase(),
-          meta: size || g.label || "",
-        };
-      });
-    return { curatedChoices: curated, extraChoices: extras };
-  }, [ggufTypes, modelParams]);
 
-  const selectedExtra = extraChoices.find((e) => e.type === quant) || null;
-
-  const addonInstalled = (name: string) =>
-    Boolean(addons.find((a) => a.name === name)?.installed);
-
-  const launch = async (label: string, body: Record<string, unknown>, requiredAddon?: string) => {
-    if (requiredAddon && !addonInstalled(requiredAddon)) {
-      onRequestAddon(requiredAddon, () => void launch(label, body));
-      return;
+  const start = async (entry: ExportEntry, anyway: boolean, replace = false) => {
+    setBusy(entry.id);
+    setError(null);
+    const body: Record<string, unknown> = { ...entry.request };
+    if (addsToOllama(entry)) {
+      body.ollama = name;
+      if (replace) body.ollama_replace = true;
     }
-    setBusy(label);
-    setErr(null);
     try {
-      const created = await client.createJob({ project, ...body });
-      onJobStarted(created);
-    } catch (e) {
-      setErr((e as Error).message);
+      if (job.project && body.project === undefined) body.project = job.project;
+      if (anyway) body.export_anyway = true;
+      upsertJob(await client.createJob(body));
+    } catch (err) {
+      // Ollama gained a model of that name since the list was read: asked, as when it was listed.
+      if (err instanceof ApiError && err.code === "ollama_name_taken" && addsToOllama(entry) && !replace) {
+        askReplace(name, () => void start(entry, anyway, true));
+      } else {
+        setError({ error: err, where: { failed: "Can't export" } });
+      }
+    } finally {
+      setBusy(null);
+    }
+  };
+  const choose = (entry: ExportEntry) => {
+    if (addsToOllama(entry) && !nameOk) return;
+    const named = (anyway: boolean) => (addsToOllama(entry) && taken ? askReplace(name, () => void start(entry, anyway, true)) : void start(entry, anyway));
+    if (!held) return named(false);
+    ask({
+      title: "Export a model that was held back?",
+      message: opts?.reason ? stripPaths(opts.reason) : "This model was held back from export.",
+      confirm: "Export Anyway",
+      danger: true,
+      run: () => named(true),
+    });
+  };
+
+  const push = async (anyway: boolean) => {
+    setBusy("push");
+    setError(null);
+    try {
+      // Only the names the server lists for push are sent; the run, the project and the person's
+      // choice to push a held-back model are the job's own fields, sent whether or not it lists them.
+      const body: Record<string, unknown> = {
+        kind: "push",
+        job: job.id,
+        // The command line takes `--public` (private is its default); an older list may name `private` instead.
+        ...listedValues({ repo: repo.trim(), private: privateRepo, public: privateRepo ? undefined : true }, pushOptions.options),
+      };
+      if (anyway) body.export_anyway = true;
+      if (job.project) body.project = job.project;
+      upsertJob(await client.createJob(body));
+    } catch (err) {
+      setError({ error: err, where: { failed: "Can't push" } });
     } finally {
       setBusy(null);
     }
   };
 
-  const targetRef = job ? { job: job.id } : {};
-  const overridePayload = gateBlocked && overrideGate ? { export_anyway: true } : {};
-  const defaultSlug = project.toLowerCase().replace(/[^a-z0-9-]+/g, "-") || "my-model";
-  const effectiveOllamaName = ollamaName.trim() || defaultSlug;
+  const first = canExport && opts?.main[0] ? opts.main[0] : null;
+  usePrimary(first ? first.label : null, () => first && choose(first), busy ? "Starting…" : first && addsToOllama(first) && !nameOk ? "Choose a name Ollama takes" : null);
+
+  const stateWords = opts ? STATE_WORDS[opts.state] : null;
+  const counts = reading.counts;
 
   return (
-    <div className="workspace-page">
-      <div className="page-header">
+    <div className="view">
+      <header className="view-head">
         <div>
-          <h1 className="page-title">
-            {section === "export" ? "Export & Package" : "Merge & Transform"}
-          </h1>
-          <p className="page-sub">
-            {section === "export"
-              ? `${project}${modelId ? ` · ${modelId}` : ""}`
-              : "Merge multiple checkpoints (mergekit) or run directional refusal removal (heretic)."}
+          <h1>Export</h1>
+          <p className="subline">
+            {job.project} · {runName(job)}
+            {counts ? ` · ${countsSentence(counts, reading.outcome)}` : ""}
           </p>
         </div>
-        <div className="segmented segmented-sm" role="tablist" aria-label="Export or transform">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={section === "export"}
-            className={`seg-btn ${section === "export" ? "is-active" : ""}`}
-            onClick={() => setSection("export")}
-          >
-            Export
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={section === "transform"}
-            className={`seg-btn ${section === "transform" ? "is-active" : ""}`}
-            onClick={() => setSection("transform")}
-          >
-            Merge &amp; Transform
-          </button>
+        <div className="head-actions">
+          {/* The run's verdict beside how it can be exported; the server's export state is the only gate. */}
+          {reading.outcome && <span className={`pill-status is-${reading.tone}`}>{reading.word}</span>}
+          {stateWords && <span className={`pill-status ${stateWords.tone}`}>{stateWords.word}</span>}
         </div>
-      </div>
+      </header>
 
-      {!job && section === "export" && (
-        <div className="banner banner-warn">
-          Select a finished training run to export its weights.
-        </div>
+      {optsError !== null && <Failure error={optsError} where={{ failed: "Can't list the ways to export" }} />}
+      {/* Why it is held back or cannot be exported; a ready run's reason is said with its ways out. */}
+      {opts?.reason && opts.state !== "ready" && (
+        <div className={`banner ${held ? "banner-warn" : "banner-bad"}`}>{stripPaths(opts.reason)}</div>
       )}
+      {error !== null && <Failure error={error.error} where={error.where} />}
 
-      {job && isRunning && section === "export" && (
-        <div className="banner banner-warn">
-          <IconAlert size={15} />
-          <span>This run is still in progress. Wait for training to finish before exporting weights.</span>
-        </div>
-      )}
-
-      {job && isFailed && section === "export" && (
-        <div className="banner banner-bad">
-          <IconAlert size={15} />
-          <span>
-            {effectiveOutcome === "cancelled"
-              ? "This run was stopped before completion and cannot be packaged for shipping."
-              : "This run failed before producing a valid artifact. Review the Training log before exporting."}
-          </span>
-        </div>
-      )}
-
-      {gateBlocked && section === "export" && (
-        <div className={`override-box ${tampered || effectiveOutcome === "worse" ? "is-bad" : "is-warn"}`}>
-          <div className="override-box-head">
-            <IconAlert size={15} />
-            <strong>
-              {tampered
-                ? "Receipt integrity check failed"
-                : effectiveOutcome === "generation_warning" || sanity.hasWarning
-                  ? "Generation quality warning detected"
-                  : "Held-out gate flagged a regression"}
-            </strong>
-          </div>
-          <p className="override-box-body">
-            {tampered
-              ? "Files in this run folder changed after the run finished, so its verdict and metrics cannot be verified."
-              : effectiveOutcome === "generation_warning" || sanity.hasWarning
-                ? sanity.warnings[0] ||
-                  "The trained model showed EOS or repetition-loop issues during generation checks."
-                : "The trained model scored worse than the base model on held-out checks. Exporting requires an explicit override."}
-          </p>
-          <label className="toggle-row">
-            <input
-              type="checkbox"
-              checked={overrideGate}
-              onChange={(e) => setOverrideGate(e.target.checked)}
-            />
-            <span>I understand the warning — override safety gate and allow export anyway</span>
-          </label>
-        </div>
-      )}
-
-      {err && <div className="banner banner-bad">{err}</div>}
-
-      {section === "export" ? (
+      {opts && canExport && (
         <>
-          <div className="section-kicker">
-            <span>Export Format</span>
-            {statusBadge && (
-              <span className={`pill pill-${statusBadge.tone}`}>{statusBadge.label}</span>
-            )}
+          <div className="section-head">
+            <h2>Ways Out</h2>
           </div>
-
-          <div className="export-methods">
-            <button
-              type="button"
-              className={`exp-method ${format === "ollama" ? "is-active" : ""}`}
-              onClick={() => setFormat("ollama")}
-            >
-              <strong>Ollama</strong>
-              <span>1-click local install &amp; CLI</span>
-            </button>
-            <button
-              type="button"
-              className={`exp-method ${format === "gguf" ? "is-active" : ""}`}
-              onClick={() => setFormat("gguf")}
-            >
-              <strong>GGUF File</strong>
-              <span>llama.cpp &amp; LM Studio portable</span>
-            </button>
-            <button
-              type="button"
-              className={`exp-method ${format === "mlx" ? "is-active" : ""}`}
-              onClick={() => setFormat("mlx")}
-            >
-              <strong>Apple MLX</strong>
-              <span>Native Apple Silicon weights</span>
-            </button>
-            <button
-              type="button"
-              className={`exp-method ${format === "hub" ? "is-active" : ""}`}
-              onClick={() => setFormat("hub")}
-            >
-              <strong>Hub / vLLM / Adapter</strong>
-              <span>Push or serve checkpoints</span>
-            </button>
-          </div>
-
-          {(format === "ollama" || format === "gguf") && (
-            <>
-              <div className="section-kicker">
-                <span>
-                  {modelParams ? "Quantization & Estimated Size" : "Quantization Format"}
-                </span>
-                {modelParams && (
-                  <span className="muted" style={{ fontWeight: 450, fontSize: 12 }}>
-                    Est. for {(modelParams / 1e9).toFixed(modelParams >= 10e9 ? 0 : 1)}B weights
-                  </span>
-                )}
-              </div>
-              <div className="quant-pills">
-                {curatedChoices.map((q) => {
-                  const active = quant === q.type;
-                  return (
-                    <button
-                      key={q.type}
-                      type="button"
-                      className={`q-pill ${active ? "is-active" : ""}`}
-                      onClick={() => setQuant(q.type)}
-                    >
-                      <span>
-                        {active ? "✓ " : ""}
-                        {q.label}
+          {/* Ready: why a way out is not offered here (Ollama not installed, no merging here), where the ways are chosen. */}
+          {opts.reason && opts.state === "ready" && <div className="banner banner-note">{stripPaths(opts.reason)}</div>}
+          <div className="export-cards">
+            {opts.main.map((e) => (
+              <div key={e.id} className="export-card">
+                <strong>{e.label}</strong>
+                <span className="muted">{e.size_bytes != null ? `About ${formatBytes(e.size_bytes)}` : ""}</span>
+                {addsToOllama(e) && (
+                  <div className="export-name">
+                    <label className="muted" htmlFor="ollama-name">
+                      Name in Ollama
+                    </label>
+                    <input id="ollama-name" className="input input-sm mono" spellCheck={false} value={ollamaName ?? ollamaDefault ?? ""} onChange={(ev) => setOllamaName(ev.target.value)} />
+                    {!nameOk ? (
+                      // Which characters Ollama refuses, and that an empty name adds nothing (the rule above, `OLLAMA_NAME`).
+                      <span className="tone-bad">
+                        {name
+                          ? "Ollama refuses spaces and any character but letters, digits, _, - and . (up to 80 of them, starting with a letter, a digit or _; an owner/ in front and a :tag at the end are allowed too)."
+                          : "Type a name: without one, it cannot be added to Ollama."}
                       </span>
-                      {q.meta && <span className="q-sz">{q.meta}</span>}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {extraChoices.length > 0 && (
-                <details className="quant-accordion">
-                  <summary>
-                    All quantization formats ({extraChoices.length} more)
-                    {selectedExtra ? ` · Selected: ${selectedExtra.label}` : ""}
-                  </summary>
-                  <div className="quant-pills" style={{ marginTop: 10 }}>
-                    {extraChoices.map((q) => {
-                      const active = quant === q.type;
-                      return (
-                        <button
-                          key={q.type}
-                          type="button"
-                          className={`q-pill ${active ? "is-active" : ""}`}
-                          onClick={() => setQuant(q.type)}
-                        >
-                          <span>
-                            {active ? "✓ " : ""}
-                            {q.label}
-                          </span>
-                          {q.meta && <span className="q-sz">{q.meta}</span>}
+                    ) : taken ? (
+                      <span className="tone-warn">Ollama already has a model with this name: you are asked before it is replaced.</span>
+                    ) : null}
+                    {nameOk && (
+                      <span className="export-run">
+                        <code>ollama run {name}</code>
+                        <button type="button" className="link" onClick={() => void navigator.clipboard.writeText(`ollama run ${name}`)}>
+                          Copy
                         </button>
-                      );
-                    })}
+                      </span>
+                    )}
                   </div>
-                </details>
-              )}
+                )}
+                <button type="button" className={`btn ${e === first ? "btn-primary" : ""}`} disabled={busy !== null || (addsToOllama(e) && !nameOk)} onClick={() => choose(e)}>
+                  {held ? "Export Anyway…" : busy === e.id ? "Starting…" : "Export"}
+                </button>
+                {everySetting && <code className="flag">{e.command}</code>}
+              </div>
+            ))}
+          </div>
 
-              <div className="apple-group-box">
-                {format === "ollama" && (
+          {opts.more.length > 0 && (
+            // Folded beside the usual ways out; open where they are the only ones.
+            <details className="fold" open={opts.main.length === 0}>
+              <summary>More Formats</summary>
+              <div className="list">
+                {opts.more.map((e) => (
+                  <div key={e.id} className="list-row">
+                    <span className="list-main">
+                      {e.label}
+                      {everySetting && <code className="flag list-flag">{e.command}</code>}
+                    </span>
+                    <span className="muted">{e.size_bytes != null ? `About ${formatBytes(e.size_bytes)}` : ""}</span>
+                    <button type="button" className="btn btn-sm" disabled={busy !== null} onClick={() => choose(e)}>
+                      {held ? "Export Anyway…" : "Export"}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </details>
+          )}
+
+          <section ref={pushRef} id="push" className="panel">
+            <div className="panel-head">
+              <h2>Push to Hugging Face</h2>
+            </div>
+            {hubError !== null ? (
+              <Failure error={hubError} where={{ failed: "Can't push" }} />
+            ) : hub && !hub.saved ? (
+              <p className="muted">
+                Sign in to Hugging Face to push.{" "}
+                <button type="button" className="link" onClick={() => go({ to: "library", page: "settings" })}>
+                  Settings
+                </button>
+              </p>
+            ) : (
+              <div className="group">
+                <div className="g-row">
+                  <label className="g-label" htmlFor="push-repo">
+                    Repository
+                  </label>
+                  <input
+                    ref={repoRef}
+                    id="push-repo"
+                    className="input mono"
+                    placeholder="owner/name"
+                    spellCheck={false}
+                    value={repo}
+                    onChange={(e) => setRepo(e.target.value)}
+                  />
+                </div>
+                {(pushListed.has("private") || pushListed.has("public")) && (
                   <div className="g-row">
-                    <div className="g-label">Ollama name</div>
-                    <div>
-                      <input
-                        className="input input-sm"
-                        style={{ maxWidth: 320 }}
-                        placeholder={defaultSlug}
-                        value={ollamaName}
-                        onChange={(e) => setOllamaName(e.target.value)}
-                      />
-                    </div>
-                    <code className="muted">ollama run {effectiveOllamaName}</code>
+                    <label className="g-label" htmlFor="push-private">
+                      Private
+                    </label>
+                    <input id="push-private" type="checkbox" role="switch" className="switch" checked={privateRepo} onChange={(e) => setPrivateRepo(e.target.checked)} />
                   </div>
                 )}
                 <div className="g-row">
-                  <div className="g-label">Calibration</div>
-                  <label className="toggle-row">
-                    <input
-                      type="checkbox"
-                      checked={imatrix}
-                      onChange={(e) => setImatrix(e.target.checked)}
-                    />
-                    <span>Importance-matrix (imatrix) quantization calibration</span>
-                  </label>
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    disabled={exportDisabled}
-                    onClick={() =>
-                      void launch("gguf", {
-                        kind: "export",
-                        format: "gguf",
-                        ...targetRef,
-                        quant,
-                        ollama: format === "ollama" ? effectiveOllamaName : undefined,
-                        imatrix,
-                        ...overridePayload,
-                      })
-                    }
-                  >
-                    <IconExport size={14} />
-                    {busy === "gguf"
-                      ? "Exporting…"
-                      : format === "ollama"
-                        ? "Export & Add to Ollama"
-                        : "Export GGUF"}
-                  </button>
+                  <span className="g-label" />
+                  <div>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={!repo.trim().includes("/") || busy !== null || !pushListed.has("repo")}
+                      title={
+                        pushOptions.error ?? (pushOptions.options && !pushListed.has("repo") ? "This version of Actuator does not list a repository setting for push." : undefined)
+                      }
+                      onClick={() =>
+                        held
+                          ? ask({
+                              title: "Push a model that was held back?",
+                              message: opts.reason ? stripPaths(opts.reason) : "This model was held back from export.",
+                              confirm: "Push Anyway",
+                              danger: true,
+                              run: () => void push(true),
+                            })
+                          : void push(false)
+                      }
+                    >
+                      {busy === "push" ? "Starting…" : held ? "Push Anyway…" : "Push"}
+                    </button>
+                  </div>
                 </div>
               </div>
-            </>
-          )}
-
-          {format === "mlx" && (
-            <div className="apple-group-box">
-              <div className="g-row">
-                <div className="g-label">Precision</div>
-                <div className="segmented segmented-sm">
-                  <button
-                    type="button"
-                    className={`seg-btn ${mlxBits === "4" ? "is-active" : ""}`}
-                    onClick={() => setMlxBits("4")}
-                  >
-                    4-bit (fastest)
-                  </button>
-                  <button
-                    type="button"
-                    className={`seg-btn ${mlxBits === "8" ? "is-active" : ""}`}
-                    onClick={() => setMlxBits("8")}
-                  >
-                    8-bit (high fidelity)
-                  </button>
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={exportDisabled}
-                  onClick={() =>
-                    void launch("mlx", {
-                      kind: "export",
-                      format: "mlx",
-                      ...targetRef,
-                      bits: mlxBits,
-                      ...overridePayload,
-                    })
-                  }
-                >
-                  {busy === "mlx" ? "Exporting…" : "Export MLX"}
-                </button>
-              </div>
-            </div>
-          )}
-
-          {format === "hub" && (
-            <div className="apple-group-box">
-              <div className="g-row">
-                <div className="g-label">Hugging Face Hub</div>
-                <div className="row-inline-gap">
-                  <input
-                    className="input input-sm"
-                    style={{ maxWidth: 290 }}
-                    placeholder="your-org/my-finetuned-model"
-                    value={hfRepo}
-                    onChange={(e) => setHfRepo(e.target.value)}
-                  />
-                  <label className="toggle-row">
-                    <input
-                      type="checkbox"
-                      checked={hfPrivate}
-                      onChange={(e) => setHfPrivate(e.target.checked)}
-                    />
-                    <span>Private</span>
-                  </label>
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  disabled={exportDisabled || !hfRepo.trim()}
-                  onClick={() =>
-                    void launch("push", {
-                      kind: "push",
-                      ...targetRef,
-                      repo: hfRepo.trim(),
-                      private: hfPrivate,
-                      ...overridePayload,
-                    })
-                  }
-                >
-                  {busy === "push" ? "Pushing…" : "Push to Hub"}
-                </button>
-              </div>
-
-              <div className="g-row">
-                <div className="g-label">LoRA Adapter</div>
-                <div className="g-meta" style={{ marginTop: 0 }}>
-                  Save lightweight adapter weights without merging the base checkpoint.
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  disabled={exportDisabled}
-                  onClick={() =>
-                    void launch("adapter", {
-                      kind: "export",
-                      format: "adapter",
-                      ...targetRef,
-                      ...overridePayload,
-                    })
-                  }
-                >
-                  {busy === "adapter" ? "Saving…" : "Export Adapter"}
-                </button>
-              </div>
-
-              <div className="g-row">
-                <div className="g-label">vLLM Serving</div>
-                <div className="row-inline-gap">
-                  <select
-                    className="input input-sm"
-                    style={{ width: 165 }}
-                    value={vllmMethod}
-                    onChange={(e) => setVllmMethod(e.target.value)}
-                  >
-                    <option value="fp8">FP8 (Ada / Hopper)</option>
-                    <option value="awq">4-bit AWQ</option>
-                  </select>
-                  <span
-                    className={`pill ${addonInstalled("vllm-export") ? "pill-good" : "pill-neutral"}`}
-                  >
-                    {addonInstalled("vllm-export") ? "Ready" : "1-Click Add-on"}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  disabled={exportDisabled}
-                  onClick={() =>
-                    void launch(
-                      "vllm",
-                      {
-                        kind: "export",
-                        format: "vllm",
-                        ...targetRef,
-                        method: vllmMethod,
-                        ...overridePayload,
-                      },
-                      "vllm-export",
-                    )
-                  }
-                >
-                  {busy === "vllm"
-                    ? "Exporting…"
-                    : addonInstalled("vllm-export")
-                      ? "Export vLLM"
-                      : "Install & Export"}
-                </button>
-              </div>
-            </div>
-          )}
+            )}
+          </section>
         </>
-      ) : (
-        <div className="grid-2">
-          <section className="panel">
-            <div className="panel-head">
-              <h2>Merge Models</h2>
-              <span className={`pill ${addonInstalled("merge") ? "pill-good" : "pill-neutral"}`}>
-                {addonInstalled("merge") ? "Ready" : "1-Click Add-on"}
-              </span>
-            </div>
-            <p className="muted">Combine checkpoints with SLERP, TIES, or DARE via mergekit.</p>
-            <textarea
-              className="input mono-area"
-              rows={5}
-              value={mergeConfig}
-              onChange={(e) => setMergeConfig(e.target.value)}
-            />
-            <button
-              type="button"
-              className="btn btn-secondary"
-              disabled={!mergeConfig.trim() || busy !== null}
-              onClick={() =>
-                void launch("merge", { kind: "merge", source_text: mergeConfig }, "merge")
-              }
-            >
-              {busy === "merge"
-                ? "Merging…"
-                : addonInstalled("merge")
-                  ? "Run Model Merge"
-                  : "Install Merge Add-on & Run"}
-            </button>
-          </section>
-
-          <section className="panel">
-            <div className="panel-head">
-              <h2>Remove Refusals</h2>
-              <span className={`pill ${addonInstalled("heretic") ? "pill-good" : "pill-neutral"}`}>
-                {addonInstalled("heretic") ? "Ready" : "1-Click Add-on"}
-              </span>
-            </div>
-            <p className="muted">
-              Apply directional abliteration (heretic) to reduce false refusals on a checkpoint.
-            </p>
-            <label className="field">
-              <span>Model folder or Hugging Face ID</span>
-              <input
-                className="input"
-                placeholder={job ? job.report : "Qwen/Qwen3-4B"}
-                value={abliterateModel}
-                onChange={(e) => setAbliterateModel(e.target.value)}
-              />
-            </label>
-            <button
-              type="button"
-              className="btn btn-secondary"
-              disabled={(!abliterateModel.trim() && !job) || busy !== null}
-              onClick={() =>
-                void launch(
-                  "abliterate",
-                  { kind: "abliterate", model: abliterateModel.trim() || job?.report },
-                  "heretic",
-                )
-              }
-            >
-              {busy === "abliterate"
-                ? "Running…"
-                : addonInstalled("heretic")
-                  ? "Remove Refusals"
-                  : "Install Add-on & Run"}
-            </button>
-          </section>
-        </div>
       )}
 
-      {recentExports.length > 0 && (
-        <section className="panel panel-flush">
-          <div className="panel-head panel-head-pad">
-            <h2>Recent Exports &amp; Transforms</h2>
+      {exports.length > 0 && (
+        <section className="panel">
+          <div className="panel-head">
+            <h2>Exports of This Run</h2>
           </div>
-          <div className="table-scroll">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Kind</th>
-                  <th>Status</th>
-                  <th>Output Folder</th>
-                </tr>
-              </thead>
-              <tbody>
-                {recentExports.slice(0, 6).map((item) => (
-                  <tr key={item.id}>
-                    <td>
-                      <strong>{item.kind}</strong>
-                    </td>
-                    <td>
-                      {item.status === "finished" && item.exit_code === 0 ? (
-                        <span className="status-inline status-good">
-                          <IconCheck size={13} /> Done
-                        </span>
-                      ) : item.status === "finished" && item.exit_code !== 0 ? (
-                        <span className="status-inline status-bad">
-                          {item.cancelled ? "Stopped" : "Failed"}
-                        </span>
-                      ) : (
-                        <span className="status-inline status-neutral">{item.status}</span>
-                      )}
-                    </td>
-                    <td>
-                      <code>{item.report}</code>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+          <div className="list">
+            {exports.map((e) => {
+              const r = readRun(e);
+              const label = exportLabel(e, opts ? [...opts.main, ...opts.more] : []);
+              return (
+                <div key={e.id} className="list-row">
+                  <button type="button" className="list-main link-row" onClick={() => openRun(e)}>
+                    {label}
+                  </button>
+                  <span className={`tone-${r.tone}`}>{r.word}</span>
+                  <span className="muted">{e.artifact?.size_bytes != null ? formatBytes(e.artifact.size_bytes) : formatWhen(e.created_at)}</span>
+                  {e.artifact?.path && (
+                    <PathAction path={e.artifact.path} onError={(text) => setError({ error: new Error(text), where: { failed: "Can't show the file" } })} />
+                  )}
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={anyActive}
+                    title={anyActive ? "Can be removed after what is running ends" : undefined}
+                    onClick={() => removeRun(e, label)}
+                  >
+                    Remove…
+                  </button>
+                </div>
+              );
+            })}
           </div>
         </section>
       )}

@@ -66,12 +66,12 @@ def test_honest_sft_narration_distinguishes_nll_from_generation_sanity() -> None
     sentence_un = plain_heldout(blk_un)
     assert "greedy replies were not checked" in sentence_un
 
-    # 3. NLL improved + trained greedy reply loops -> NEVER claims improvement!
+    # 3. NLL improved + every trained greedy reply loops -> NEVER claims improvement!
     looping = HeldoutScore(
         "nll",
         better_vals,
-        ("Paris is the capital. " * 100, "Four.", "Yes."),
-        answers_eos=(False, True, True),
+        ("Paris is the capital. " * 100, "Four is the answer. " * 100, "Yes, it is. " * 100),
+        answers_eos=(False, False, False),
     )
     gate_warn = ship_gate({"heldout": (clean_base, looping)})
     assert gate_warn.status == "generation_warning"
@@ -92,8 +92,15 @@ def test_honest_sft_narration_distinguishes_nll_from_generation_sanity() -> None
 
 
 def test_receipt_and_brief_work_with_control_omitted_and_optional_canary_judge(tmp_path: Path) -> None:
-    base = HeldoutScore("nll", tuple([2.0] * 20), ("Hello.",), answers_eos=(True,))
-    looping = HeldoutScore("nll", tuple([1.0] * 20), ("repeat this phrase " * 80,), answers_eos=(False,))
+    base = HeldoutScore(
+        "nll", tuple([2.0] * 20), ("Hello.", "Hi there.", "Good day."), answers_eos=(True,) * 3
+    )
+    looping = HeldoutScore(
+        "nll",
+        tuple([1.0] * 20),
+        ("repeat this phrase " * 80, "say it again " * 80, "and once more " * 80),
+        answers_eos=(False,) * 3,
+    )
 
     gate = ship_gate({"heldout": (base, looping)}, strict_gate=False)
     assert gate.status == "generation_warning"

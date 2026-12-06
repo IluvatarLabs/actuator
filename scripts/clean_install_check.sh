@@ -60,6 +60,22 @@ cp "$REPO/examples/data/tiny-sft.jsonl" "$REPO/examples/data/tiny-dpo.jsonl" \
   "$WORK/examples/data/"
 # The README's test model (a 2.4M-parameter fixture; see HF_HUB_OFFLINE below).
 MODEL=trl-internal-testing/tiny-Qwen2ForCausalLM-2.5@4b10ebee6e13a2669155516652960f50984399fd
+# The fixture's every training step costs seconds on a hosted runner's two cores (its 151,936-token
+# vocabulary over the sample's chat-framed answers), so each journey trains 4 steps: the recipe's
+# 20 and its search's 5, 20 and 60 become 4 and 2, 4 and 8 in the copies here, and each `train`
+# step passes --steps 4. Each still trains, is judged and exports; the repository's files and every
+# default a person gets are unchanged.
+TRAIN_STEPS=4
+for edit in "recipes/examples/guard-sft.yaml|  steps: 20|  steps: $TRAIN_STEPS" \
+  "recipes/searches/search-guard-sft.yaml|  budget.steps: {choices: [5, 20, 60]}|  budget.steps: {choices: [2, $TRAIN_STEPS, 8]}"; do
+  "$PY" -I -c 'import pathlib, sys
+path, old, new = sys.argv[1].split("|")
+file = pathlib.Path(sys.argv[2]) / path
+text = file.read_text(encoding="utf-8")
+if text.count(old + "\n") != 1:
+    sys.exit(f"{path}: expected one line {old!r} to shorten for the fixture")
+file.write_text(text.replace(old + "\n", new + "\n"), encoding="utf-8")' "$edit" "$WORK"
+done
 
 # Offline by default (the model is read from the HF cache); a cold cache, as on a CI
 # runner, passes HF_HUB_OFFLINE=0 so the pinned revision is downloaded once.
@@ -168,10 +184,11 @@ step "$VENV/bin/actuator" --version
 step "$VENV/bin/actuator" --help
 step "$VENV/bin/actuator" recipes list
 step "$VENV/bin/actuator" agent-docs
-step "$VENV/bin/python" -c "import actuator; assert actuator.__version__ == '0.2.1'; from actuator.control import ControlConfig; print('ok')"
+step "$VENV/bin/python" -c 'import pathlib, sys, tomllib, actuator; want = tomllib.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))["project"]["version"]; assert actuator.__version__ == want, (actuator.__version__, want); from actuator.control import ControlConfig; print("ok", want)' "$REPO/pyproject.toml"
 step "$VENV/bin/actuator" validate recipes/examples/guard-sft.yaml
 step "$VENV/bin/actuator" run recipes/examples/guard-sft.yaml --out "$TMP/run"
-step "$VENV/bin/actuator" train --model "$MODEL" --data example:tiny-sft --fast --export merged --out "$TMP/train"
+step "$VENV/bin/actuator" train --model "$MODEL" --data example:tiny-sft --fast --steps "$TRAIN_STEPS" \
+  --export merged --out "$TMP/train"
 # The consumed artifact: the SFT journey's export answers one turn
 # through the README's `actuator chat`, in its one-turn form (--json: the request on
 # stdin, the reply on stdout, docs/usage.md), written to chat.json for the next step.
@@ -194,11 +211,11 @@ method = json.load(open(sys.argv[1]))["training"]["method"]
 print(method)
 sys.exit(method != sys.argv[2])'
 step "$VENV/bin/actuator" train --model "$MODEL" --data examples/data/tiny-dpo.jsonl \
-  --goal preference --out "$TMP/train-preference"
+  --goal preference --steps "$TRAIN_STEPS" --out "$TMP/train-preference"
 step "$VENV/bin/actuator" explain "$TMP/train-preference"
 step "$VENV/bin/python" -I -c "$METHOD" "$TMP/train-preference/receipt.json" dpo
 step "$VENV/bin/actuator" train --model "$MODEL" --data example:tiny-sft --goal distill \
-  --teacher "$MODEL" --out "$TMP/train-distill"
+  --teacher "$MODEL" --steps "$TRAIN_STEPS" --out "$TMP/train-distill"
 step "$VENV/bin/actuator" explain "$TMP/train-distill"
 step "$VENV/bin/python" -I -c "$METHOD" "$TMP/train-distill/receipt.json" distill
 # recipes/searches/search-guard-sft.yaml on the fixture answers not_qualified

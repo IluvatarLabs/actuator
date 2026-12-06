@@ -151,6 +151,8 @@ class RolloutEnvironment(ABC):
     """Unified interface for single-turn and multi-turn RL environments."""
 
     name: str = ""
+    title: str = ""
+    """The environment's name in plain words, as a screen shows it; ``name`` where empty."""
     description: str = ""
     multi_turn: bool = False
     max_turns: int = 1

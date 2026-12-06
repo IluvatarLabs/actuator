@@ -16,7 +16,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from actuator.errors import ActuatorRefusal
+from actuator.errors import ActuatorRefusal, install_command
 
 logger = logging.getLogger(__name__)
 
@@ -125,8 +125,8 @@ def _check_structure() -> None:
         from trl import DPOTrainer, SFTTrainer
     except ImportError as exc:  # pragma: no cover
         raise SeamError(
-            f"The TRL adapter needs the training libraries installed: pip install "
-            f"'actuator-train[cuda]' or 'actuator-train[trl]' ({exc})"
+            f"The TRL adapter needs the training libraries installed: "
+            f"{install_command('cuda')} or {install_command('trl')} ({exc})"
         ) from exc
 
     if not hasattr(TrainerCallback, "on_step_end"):

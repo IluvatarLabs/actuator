@@ -11,6 +11,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -21,6 +22,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from actuator.audit.receipt import RECEIPT_SCHEMA
+from actuator.recipes.pipeline import ADAPTER_DIR, EXPORT_ADAPTER_DIR, SCORED_EXPORT
 from actuator.server.addons import AddonManager
 from actuator.server.api import JobAPIServer, create_app
 from actuator.server.chat import ChatSessionManager, _LoadedModel
@@ -30,6 +32,38 @@ ROOT = Path(__file__).resolve().parents[2]
 TOKEN = "job-api-test-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
 EPOCH_TS = "1999-01-01T00:00:00Z"
+
+
+def _id(name: str) -> str:
+    """A job id for a record written here, as the server makes them: a canonical UUID (it sets
+    aside a record with any other id), the same for the same name."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, f"actuator-test:{name}"))
+
+
+def _needs_hub_files(model: str) -> pytest.MarkDecorator:
+    """Skip a test whose chat reads ``model``'s configuration and tokenizer (through an adapter's
+    original, ``inference.chat.thinking_of``) where they are not in the Hugging Face cache and
+    ``HF_HUB_OFFLINE`` keeps the Hub off, as on a clean test runner."""
+    import os
+
+    offline = os.environ.get("HF_HUB_OFFLINE", "").strip().upper() in {"1", "ON", "YES", "TRUE"}
+    try:
+        from huggingface_hub import try_to_load_from_cache
+    except ImportError:
+        cached = False
+    else:
+        cached = all(
+            isinstance(try_to_load_from_cache(model, name), str)
+            for name in ("config.json", "tokenizer_config.json")
+        )
+    return pytest.mark.skipif(
+        offline and not cached,
+        reason=f"needs {model}'s configuration and tokenizer, which are not in this computer's "
+        f"Hugging Face cache, and HF_HUB_OFFLINE keeps the Hub off",
+    )
+
+
+_QWEN3_4B = _needs_hub_files("Qwen/Qwen3-4B")
 
 
 @contextmanager
@@ -169,6 +203,7 @@ def _make_recorded_job(
     exit_code: int | None = 0,
     project: str | None = None,
 ) -> None:
+    job_id = _id(job_id)
     job = Job(
         job_id,
         kind,
@@ -200,7 +235,7 @@ def test_live_http_server_page_nan_receipt_and_catalog(tmp_path):
     _make_recorded_job(root, "recorded", report, status="finished", started_at=EPOCH_TS)
     _make_recorded_job(root, "lost", tmp_path / "no", status="running", started_at=EPOCH_TS)
     _make_recorded_job(
-        root, "unstarted", root / "unstarted" / "report", status="finished", started_at=None
+        root, "unstarted", root / _id("unstarted") / "report", status="finished", started_at=None
     )
 
     with serving(root) as api:
@@ -213,15 +248,15 @@ def test_live_http_server_page_nan_receipt_and_catalog(tmp_path):
         status, page = call(api, "/")
         assert status == 200 and b"Actuator Studio" in page
 
-        documents = call(api, "/v0/jobs/recorded/documents")[1]
+        documents = call(api, f"/v0/jobs/{_id('recorded')}/documents")[1]
         assert documents["receipt"]["contract"]["grad_clip"]["last_raw_norm"] is None
         assert any("gone.json" in p for p in documents["receipt"]["integrity_problems"])
-        assert set(call(api, "/v0/jobs/unstarted/documents")[1].values()) == {None}
+        assert set(call(api, f"/v0/jobs/{_id('unstarted')}/documents")[1].values()) == {None}
 
         jobs = {j["id"]: j for j in call(api, "/v0/jobs")[1]["jobs"]}
-        assert "lost" not in jobs["recorded"]
-        assert [jobs["lost"][k] for k in ("status", "exit_code", "lost")] == ["finished", None, True]
-        assert call(api, "/v0/jobs/lost/explain")[1]["exit_code"] == 2
+        assert "lost" not in jobs[_id("recorded")]
+        assert [jobs[_id("lost")][k] for k in ("status", "exit_code", "lost")] == ["finished", None, True]
+        assert call(api, f"/v0/jobs/{_id('lost')}/explain")[1]["exit_code"] == 2
 
         # Export & generate isolated subprocess jobs still execute end-to-end cleanly
         model, stub = tmp_path / "model", tmp_path / "convert.py"
@@ -266,7 +301,7 @@ def test_resilient_jobstore_quarantines_corrupt_records_instead_of_crashing(tmp_
 
     store = JobStore(root)
     try:
-        assert [j["id"] for j in store.jobs()] == ["healthy-job"]
+        assert [j["id"] for j in store.jobs()] == [_id("healthy-job")]
         assert len(store.quarantined) == 2
         assert (root / "corrupt").is_dir()
         quarantined_dirs = list((root / "corrupt").iterdir())
@@ -374,7 +409,7 @@ def test_in_process_preview_validate_doctor_explain_spawn_zero_subprocesses(tmp_
         monkeypatch.setattr(subprocess, "Popen", _forbid_popen)
 
         # In-process explain on missing receipt returns exit_code=2 cleanly
-        explained = client.get("/v0/jobs/exp-job/explain", headers=AUTH)
+        explained = client.get(f"/v0/jobs/{_id('exp-job')}/explain", headers=AUTH)
         assert explained.status_code == 200
         assert explained.json()["exit_code"] == 2
 
@@ -484,7 +519,7 @@ def test_sse_job_stream_incremental_tailing(tmp_path):
     report.mkdir()
     _make_recorded_job(root, "stream-job", report, kind="train", status="finished")
 
-    log_file = root / "stream-job" / "stdout.log"
+    log_file = root / _id("stream-job") / "stdout.log"
     log_file.write_text("line one\nline two\n", encoding="utf-8")
     (report / "metrics.jsonl").write_text(
         json.dumps({"step": 1, "max_steps": 10, "loss": 2.4})
@@ -510,7 +545,7 @@ def test_sse_job_stream_incremental_tailing(tmp_path):
     store = JobStore(root)
     try:
         client = TestClient(create_app(store, token=TOKEN, allow_test_hosts=True))
-        resp = client.get("/v0/jobs/stream-job/stream", headers=AUTH)
+        resp = client.get(f"/v0/jobs/{_id('stream-job')}/stream", headers=AUTH)
         assert resp.status_code == 200
         assert resp.headers["content-type"].startswith("text/event-stream")
         events = parse_sse(resp.text)
@@ -525,6 +560,7 @@ def test_sse_job_stream_incremental_tailing(tmp_path):
 
 
 # ------------------------------------------------------------------ 7. 0s Adapter-Toggled Compare Chat
+@_QWEN3_4B
 def test_warm_adapter_toggled_compare_chat_and_regressed_run_access(tmp_path):
     root = tmp_path / "jobs"
     report = tmp_path / "regressed-run"
@@ -564,7 +600,7 @@ def test_warm_adapter_toggled_compare_chat_and_regressed_run_access(tmp_path):
         )
 
         # Inspect via job_id (even though ship_gate marked it regressed!)
-        info = client.get("/v0/chat?job_id=regressed-id", headers=AUTH)
+        info = client.get(f"/v0/chat?job_id={_id('regressed-id')}", headers=AUTH)
         assert info.status_code == 200
         assert info.json()["is_adapter"] is True
         assert info.json()["base_model"] == "Qwen/Qwen3-4B"
@@ -572,7 +608,7 @@ def test_warm_adapter_toggled_compare_chat_and_regressed_run_access(tmp_path):
         # Turn 1: Streaming single chat loads the model ONCE
         s1 = client.post(
             "/v0/chat/stream",
-            json={"job_id": "regressed-id", "messages": [{"role": "user", "content": "Hello"}]},
+            json={"job_id": _id("regressed-id"), "messages": [{"role": "user", "content": "Hello"}]},
             headers=AUTH,
         )
         assert s1.status_code == 200
@@ -584,7 +620,7 @@ def test_warm_adapter_toggled_compare_chat_and_regressed_run_access(tmp_path):
         # Turn 2: Streaming Compare Chat reuses THE SAME warm session — 0 reloads!
         s2 = client.post(
             "/v0/chat/compare/stream",
-            json={"job_id": "regressed-id", "messages": [{"role": "user", "content": "Compare me"}]},
+            json={"job_id": _id("regressed-id"), "messages": [{"role": "user", "content": "Compare me"}]},
             headers=AUTH,
         )
         assert s2.status_code == 200
@@ -619,6 +655,7 @@ def test_addons_listing_and_sse_install(tmp_path):
                 "-c",
                 f"print('downloading {spec.name}'); print('installed {spec.name}')",
             ],
+            download_size=lambda: None,  # the engine's size asks the package index
         )
         client = TestClient(
             create_app(store, token=TOKEN, allow_test_hosts=True, addon_manager=mgr)
@@ -701,6 +738,7 @@ def test_security_token_cookie_host_origin_and_remote_attach(tmp_path):
 
 
 # ------------------------------------------------------------------ 10. Cache Delete Deadlock Regression
+@_QWEN3_4B
 def test_cache_delete_with_warm_chat_does_not_deadlock(tmp_path, monkeypatch):
     root = tmp_path / "jobs"
     adapter_dir = tmp_path / "adapter"
@@ -918,6 +956,7 @@ def test_security_blocks_cors_credential_reflection_fake_bearer_cross_origin_coo
 
 
 # ------------------------------------------------------------------ 12. Chat GeneratorExit & SSE Disconnect Cancellation
+@_QWEN3_4B
 def test_chat_generator_exit_preserves_warm_model_and_sse_disconnect_aborts_generation(tmp_path):
     root = tmp_path / "jobs"
     adapter_dir = tmp_path / "adapter"
@@ -1111,3 +1150,353 @@ def test_chat_generator_exit_preserves_warm_model_and_sse_disconnect_aborts_gene
         srv_thread.join(timeout=5.0)
         live_store.close()
         server.server_close()
+
+
+# ------------------------------------------------------------------ Every way out of a run
+# What each engine's run keeps, as its writer names it in the receipt's export block: the TRL
+# engine's default LoRA run, the adapter alone (`appliance._save_single_process_artifact`,
+# `pipeline._after_training`: `export.path`), and a held one, the adapter it trained
+# (`flows.ADAPTER_DIR`: `export.kept`); the mlx engine's run and a merged one, the whole model
+# (`pipeline.export_stage`: `export-native`), and a held one, the weights it scored
+# (`flows.SCORED_EXPORT`: `export.kept`).
+@pytest.mark.parametrize(
+    ("folder", "files", "held"),
+    [
+        (EXPORT_ADAPTER_DIR, ("adapter_config.json", "adapter_model.safetensors"), False),
+        (ADAPTER_DIR, ("adapter_config.json", "adapter_model.safetensors"), True),
+        ("export-native", ("config.json", "model.safetensors"), False),
+        (SCORED_EXPORT, ("config.json", "model.safetensors"), True),
+    ],
+)
+def test_every_way_out_of_a_run_resolves_to_the_model_it_kept_and_obeys_its_gate(
+    tmp_path, monkeypatch, folder, files, held
+):
+    """Each way out the server offers for a run (every export option, a push, Judge on Another
+    Test) is accepted and names the model the run's writer kept, the command shown is the one
+    that runs, and a model its gate held back leaves only with ``export_anyway``. A record
+    edited after the run then offers nothing: a person never exports on a record that lies."""
+    import shlex
+
+    from actuator.actuators.export import inspect_artifact
+    from actuator.actuators.hub import _what
+    from actuator.audit.receipt import write_receipt
+    from actuator.errors import ActuatorRefusal
+
+    monkeypatch.setattr(JobStore, "_run", lambda self, job: None)  # looked at, never run
+    # As where the engine add-on is installed with llama.cpp's tools, so every way out is asked:
+    # the GGUF files everywhere, and MLX on a Mac (exports.export_options).
+    monkeypatch.setattr("actuator.engine.tools_installed", lambda: True)
+    monkeypatch.setattr("actuator.engine.tools_missing", lambda: False)
+    monkeypatch.setattr("actuator.engine.unavailable", lambda *_a, **_k: None)
+    root, report = tmp_path / "jobs", tmp_path / "report"
+    model = report / folder
+    model.mkdir(parents=True)
+    for name in files:
+        (model / name).write_text("{}" if name.endswith(".json") else "weights", encoding="utf-8")
+    identity = inspect_artifact(model).as_dict()
+    exported = (
+        {"performed": False, "blocked": True, "formats": [], "kept": identity}
+        if held
+        else {**identity, "performed": True, "blocked": False, "formats": ["adapter"]}
+    )
+    heldout = {"n": 40, "better": 30, "worse": 2, "ties": 8, "verdict": "improved"}
+    write_receipt(report, {
+        "schema": RECEIPT_SCHEMA, "run": {"model": "owner/original@0123abc"}, "heldout": heldout,
+        "ship_gate": {"reason": "a check regressed"}, "evidence": [], "export": exported,
+    })
+    _make_recorded_job(root, "run", report, kind="train")
+
+    # Push finds the same model, and a held one only when the person says so.
+    assert _what(report, export_anyway=held)[::2] == (model, held)
+    if held:
+        with pytest.raises(ActuatorRefusal, match="export-anyway"):
+            _what(report)
+
+    with serving(root) as api:
+        options = call(api, f"/v0/jobs/{_id('run')}/export/options")[1]
+        assert options["state"] == ("held" if held else "ready")
+        ways = [*options["main"], *options["more"]]
+        assert ways
+        for way in ways:
+            asked = {**way["request"], **({"export_anyway": True} if held else {})}
+            status, job = call(api, "/v0/jobs", asked)
+            assert status == 201, (way["id"], job)
+            assert job["command"][job["command"].index("export") + 1 :].count(str(model)) == 1
+            # The line shown is the line that runs, Export Anyway's on a held run.
+            ran = job["command"][3 : job["command"].index("--out")]
+            assert shlex.split(way["command"])[1:] == ran, way["id"]
+            assert ("--export-anyway" in ran) == held
+
+        pushed = call(api, "/v0/jobs", {"kind": "push", "job": _id("run"), "repo": "me/model",
+                                         "export_anyway": held})
+        assert pushed[0] == 201 and str(model) in pushed[1]["command"]
+        assert ("--export-anyway" in pushed[1]["command"]) == held
+        judged = call(api, "/v0/jobs", {"kind": "eval", "job": _id("run"), "eval": ["format-invariants"]})
+        assert judged[0] == 201 and str(model) in judged[1]["command"]
+        assert "--against=owner/original@0123abc" in judged[1]["command"]
+
+        written = (report / "receipt.json").read_text(encoding="utf-8")
+        (report / "receipt.json").write_text(
+            written.replace('"worse": 2', '"worse": 0'), encoding="utf-8"
+        )
+        listed = call(api, f"/v0/jobs/{_id('run')}")[1]
+        assert (listed["outcome"], listed["counts"]) == ("unverified", None)
+        options = call(api, f"/v0/jobs/{_id('run')}/export/options")[1]
+        assert (options["state"], options["main"], options["more"]) == ("unverified", [], [])
+
+
+# ------------------------------------------------------------------ A run without the engine
+def test_a_run_without_the_training_engine_is_refused_with_the_add_on_before_any_process(
+    tmp_path, monkeypatch
+):
+    """Without torch and TRL (or mlx-lm) a training job must not start a process that crashes:
+    it is refused at once, naming the engine add-on that fixes it, and no job is left behind."""
+    import importlib.util
+
+    real = importlib.util.find_spec
+    hidden = {"torch", "trl", "mlx_lm"}
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name, *args, **kwargs: None if name in hidden else real(name, *args, **kwargs),
+    )
+    rows = '{"messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}]}\n'
+    body = {"kind": "train", "source_text": rows * 8, "source_name": "rows.jsonl"}
+    with serving(tmp_path / "jobs") as api:
+        status, refused = call(api, "/v0/jobs", body)
+        assert status == 400 and refused["error"]["code"] == "engine_missing"
+        assert {"addon": "engine"} in refused["refusal"]["remedies"]
+        status, preview = call(api, "/v0/train/preview", body)
+        assert status == 200 and preview["refused"]["code"] == "engine_missing"
+        assert preview["plan"]["engine_installed"] is False
+        assert call(api, "/v0/jobs")[1]["jobs"] == []
+    assert [path.name for path in (tmp_path / "jobs").iterdir() if path.is_dir()] == []
+
+
+# ------------------------------------------------------------------ A record that cannot be read
+def test_a_record_that_cannot_be_read_is_unverified_and_its_run_still_opens(tmp_path):
+    """A run whose record is not even JSON must read as unverified, and its Results must still
+    open, saying why, rather than fail to load."""
+    root, report = tmp_path / "jobs", tmp_path / "report"
+    report.mkdir()
+    (report / "receipt.json").write_text("{not valid json", encoding="utf-8")
+    _make_recorded_job(root, "run", report, kind="train")
+
+    with serving(root) as api:
+        job = call(api, f"/v0/jobs/{_id('run')}")[1]
+        assert (job["outcome"], job["counts"]) == ("unverified", None)
+        status, documents = call(api, f"/v0/jobs/{_id('run')}/documents")
+        assert status == 200
+        assert "unreadable" in documents["receipt"]["integrity_problems"][0]
+
+
+# ------------------------------------------------------------------ A warning from the gate alone
+def test_a_gate_warning_without_a_held_back_comparison_reads_as_a_generation_warning(tmp_path):
+    """When the gate saw answers that do not end properly but there is no held-back comparison,
+    the run must still carry the warning, not read as a run with no outcome."""
+    from actuator.audit.receipt import write_receipt
+
+    root, report = tmp_path / "jobs", tmp_path / "report"
+    gate = {"status": "generation_warning", "alpha": 0.05, "blocks_export": False}
+    write_receipt(report, {"schema": RECEIPT_SCHEMA, "ship_gate": gate, "evidence": []})
+    _make_recorded_job(root, "run", report, kind="train")
+
+    with serving(root) as api:
+        assert call(api, f"/v0/jobs/{_id('run')}")[1]["outcome"] == "generation_warning"
+
+
+# ------------------------------------------------------------------ Stopping with a page open
+@pytest.mark.skipif(sys.platform == "win32", reason="the stop signal is POSIX's")
+def test_an_open_event_stream_ends_at_once_when_the_server_is_stopped(tmp_path):
+    """Quitting the app (which stops ``actuator serve`` with SIGTERM) or Ctrl-C with a page open
+    must not wait out the one-second limit that cuts a request still open: the page's event
+    stream ends as soon as the server is told to stop."""
+    import os
+    import signal
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    env = {**os.environ, "HOME": str(tmp_path / "home"), "XDG_DATA_HOME": str(tmp_path / "data")}
+    command = [sys.executable, "-m", "actuator.cli", "serve", "--host", "127.0.0.1", "--port",
+               str(port), "--root", str(tmp_path / "jobs"), "--token", TOKEN]
+    server = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    sock = None
+    try:
+        deadline = time.monotonic() + 60.0
+        while time.monotonic() < deadline and server.poll() is None:
+            try:
+                req = urllib.request.Request(f"http://127.0.0.1:{port}/v0/version", headers=AUTH)
+                with urllib.request.urlopen(req, timeout=2):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+        sock.sendall(
+            f"GET /v0/events HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+            f"Authorization: Bearer {TOKEN}\r\n\r\n".encode()
+        )
+        seen = b""
+        while b"event: connected" not in seen:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            seen += chunk
+        assert b"event: connected" in seen
+
+        started = time.monotonic()
+        server.send_signal(signal.SIGTERM)
+        while sock.recv(65536):
+            pass
+        assert time.monotonic() - started < 1.0
+        output = server.communicate(timeout=5.0)[0].decode(errors="replace")
+        assert server.returncode == 0, output
+        assert "Traceback" not in output, output
+    finally:
+        if sock is not None:
+            sock.close()
+        if server.poll() is None:
+            server.kill()
+            server.wait()
+
+
+def test_the_apps_server_never_writes_its_key_into_its_output(tmp_path):
+    """The desktop app keeps the server's output in a log file, and people attach log files to
+    bug reports: a server the app starts never prints the address that carries its key, nor does
+    one it starts on a folder already served. Started from a terminal, it still prints it."""
+    import os
+
+    env = {**os.environ, "HOME": str(tmp_path / "home"), "XDG_DATA_HOME": str(tmp_path / "data")}
+    app = {**env, "ACTUATOR_DESKTOP_MANAGED": "1"}
+
+    def serve(environ: dict[str, str]) -> tuple[subprocess.Popen[str], int]:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        command = [sys.executable, "-m", "actuator.cli", "serve", "--host", "127.0.0.1", "--port",
+                   str(port), "--root", str(tmp_path / "jobs"), "--token", TOKEN]
+        process = subprocess.Popen(
+            command, env=environ, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+        )
+        return process, port
+
+    first, port = serve(app)
+    try:
+        answered = False
+        deadline = time.monotonic() + 60.0
+        while not answered and time.monotonic() < deadline and first.poll() is None:
+            try:
+                req = urllib.request.Request(f"http://127.0.0.1:{port}/v0/version", headers=AUTH)
+                with urllib.request.urlopen(req, timeout=2):
+                    answered = True
+            except OSError:
+                time.sleep(0.1)
+        assert answered, "the app's server did not start"
+        second = serve(app)[0].communicate(timeout=60)[0]
+        terminal = serve(env)[0].communicate(timeout=60)[0]
+    finally:
+        first.terminate()
+        output = first.communicate(timeout=10)[0]
+    assert "Ctrl-C stops" in output, output
+    assert "is already serving" in second, second
+    for shown in (output, second):
+        assert TOKEN not in shown, shown
+    assert f"?token={TOKEN}" in terminal, terminal
+
+
+# ------------------------------------------------------------------ One folder, one server
+def test_two_servers_never_share_one_actuator_folder(tmp_path):
+    """A second server on the same folder would start jobs and write the same records as the
+    first: it is refused while the first holds the folder, and allowed once the first stops."""
+    from actuator.server.jobs import RootInUse
+
+    first = JobStore(tmp_path / "jobs")
+    try:
+        with pytest.raises(RootInUse):
+            JobStore(tmp_path / "jobs")
+    finally:
+        first.close()
+    JobStore(tmp_path / "jobs").close()
+
+
+# ------------------------------------------------------------------ Removing a run
+def test_removing_a_run_removes_what_was_made_from_it_and_nothing_else(tmp_path, monkeypatch):
+    """A removal deletes folders, so what it selects is data loss where it is wrong: a run goes
+    with its exports, pushes and judgings (named by ``job``, or by the model's path as the app's
+    exports name it, and what was made from those), never with another run's, never with a run
+    made from it, and nothing goes while a job runs."""
+    import uuid
+
+    root, elsewhere = tmp_path / "jobs", tmp_path / "elsewhere"
+    ids: dict[str, str] = {}
+
+    def record(name, kind, *, job=None, model=None, again_from=None, out=None) -> Path:
+        ids[name] = str(uuid.uuid4())
+        report = out / ids[name] if out is not None else root / ids[name] / "report"
+        (report / "export-adapter").mkdir(parents=True)
+        (root / ids[name]).mkdir(parents=True, exist_ok=True)
+        made = Job(
+            ids[name],
+            kind,
+            str(report),
+            str(model) if model is not None else "data.jsonl",
+            [],
+            EPOCH_TS,
+            status="finished",
+            exit_code=0,
+            started_at=EPOCH_TS,
+            finished_at=EPOCH_TS,
+            again_from=ids[again_from] if again_from else None,
+            request={"kind": kind, **({"job": ids[job]} if job else {})},
+        )
+        (root / ids[name] / "job.json").write_text(json.dumps(made.summary()), encoding="utf-8")
+        return report / "export-adapter"
+
+    run = record("run", "train")
+    record("export", "export", model=run)  # the app's export names the model, not the job
+    merged = record("merged", "export", job="run", model=run)
+    record("gguf_of_merged", "export", model=merged)
+    record("judged", "eval", job="run", model=run)
+    record("pushed", "push", job="run", model=run)
+    other = record("other", "train")
+    record("other_export", "export", model=other)
+    again = record("again", "train", again_from="run")
+    record("again_export", "export", model=again)
+    record("resumed", "resume", job="run", model=run.parent)
+    record("orphan", "export", model=root / str(uuid.uuid4()) / "report" / "export-adapter")
+    outer = record("outer", "train", out=elsewhere)
+    inner = record("inner", "train", out=outer.parent / "inner")  # a report folder in another's
+    record("inner_export", "export", model=inner)
+    gone = {ids[name] for name in ("run", "export", "merged", "gguf_of_merged", "judged", "pushed")}
+
+    store = JobStore(root)
+    try:
+        client = TestClient(create_app(store, token=TOKEN, allow_test_hosts=True))
+        published: list[tuple[str, dict[str, Any]]] = []
+        monkeypatch.setattr(store.events, "publish", lambda kind, body: published.append((kind, body)))
+
+        def listed() -> set[str]:
+            return {job["id"] for job in client.get("/v0/jobs", headers=AUTH).json()["jobs"]}
+
+        store._jobs[ids["other"]].status = "running"
+        assert client.delete(f"/v0/jobs/{ids['run']}", headers=AUTH).status_code == 409
+        assert listed() == set(ids.values()) and all((root / i).is_dir() for i in ids.values())
+        store._jobs[ids["other"]].status = "finished"
+
+        assert client.delete(f"/v0/jobs/{ids['run']}", headers=AUTH).status_code == 204
+        assert listed() == set(ids.values()) - gone
+        assert not any((root / i).exists() for i in gone)
+        assert all((root / i / "job.json").is_file() for i in set(ids.values()) - gone)
+        assert not list(root.glob(".removing-*"))
+        assert sorted(body["id"] for kind, body in published if kind == "job.removed") == sorted(gone)
+        projects = client.get("/v0/projects", headers=AUTH).json()["projects"]
+        assert {i for project in projects for i in project["job_ids"]} == listed()
+
+        # One export alone, then a run whose report folder holds another run's report folder.
+        assert client.delete(f"/v0/jobs/{ids['other_export']}", headers=AUTH).status_code == 204
+        assert client.delete(f"/v0/jobs/{ids['outer']}", headers=AUTH).status_code == 204
+        left = {"other", "again", "again_export", "resumed", "orphan", "inner", "inner_export"}
+        assert listed() == {ids[name] for name in left}
+        assert all((root / ids[name] / "job.json").is_file() for name in left)
+    finally:
+        store.close()

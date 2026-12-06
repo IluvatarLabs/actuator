@@ -79,6 +79,7 @@ __all__ = [
     "default_save_steps",
     "hub_source",
     "load_recipe",
+    "merge_control",
     "normalize_control_dict",
     "parse_recipe",
     "recipe_config_dict",
@@ -364,6 +365,22 @@ def normalize_control_dict(raw: Mapping[str, Any] | None) -> dict[str, Any]:
     return out
 
 
+def merge_control(recipe: Mapping[str, Any] | None, typed: Mapping[str, Any]) -> dict[str, Any]:
+    """The recipe's ``control:`` block with the controls typed beside it written over it key by
+    key (``--preserve-kl``, ``--replay-mix`` and ``--adaptive-kl`` as
+    ``cli/_main.parse_control_flags`` writes them, or the Python SDK's ``control=``), both read
+    as :func:`normalize_control_dict` reads them: a part both name keeps the recipe's keys the
+    typed one does not name (the recipe's ``preserve.every_n_steps`` beside a typed KL weight),
+    and a part the typed one does not name is kept whole (the recipe's ``safety`` guards beside a
+    typed KL penalty). A part typed as ``None`` names nothing."""
+    base = normalize_control_dict(recipe)
+    merged = dict(base)
+    for key, value in normalize_control_dict(typed).items():
+        mapping = isinstance(value, Mapping) and isinstance(base.get(key), Mapping)
+        merged[key] = {**base[key], **value} if mapping else value
+    return {key: merged[key] for key in sorted(merged, key=lambda key: key != "enabled")}
+
+
 # ---------------------------------------------------------------------------
 # Models
 # ---------------------------------------------------------------------------
@@ -546,7 +563,8 @@ class PreserveSpec(_Strict):
     """One evaluation check compared between original and trained models."""
 
     probe: str = Field(min_length=1)
-    """Check target: ``heldout``, ``canary``, ``lm-eval:<task>``, or a probe pack name."""
+    """Check target: ``heldout``, ``lm-eval:<task>``, or a probe pack name (the general-skills
+    canary is asked for by itself, ``canary: true``)."""
 
     setpoint: SetpointSpec = Field(default_factory=SetpointSpec)
     """Declared threshold: ``no-regression`` or ``within <N>% of reference|baseline``."""

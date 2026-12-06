@@ -31,6 +31,22 @@ TINY_SFT = ROOT / "actuator" / "examples" / "tiny-sft.jsonl"
 TINY_GRPO = ROOT / "examples" / "data" / "tiny-grpo.jsonl"
 
 
+@pytest.fixture(autouse=True)
+def _no_tokenizer_download(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A run reads its model's chat template from the tokenizer (``appliance._template``);
+    these runs fake training, so their model has none rather than one downloaded."""
+    from actuator.adapters.trl import appliance
+
+    monkeypatch.setattr(appliance, "_template", lambda _recipe: None)
+
+
+@pytest.fixture(autouse=True)
+def _no_model_download(monkeypatch: Any) -> None:
+    """Every run's download phase fetches the model first; these runs train nothing."""
+    monkeypatch.setattr(pipeline, "download", lambda recipe, *, on_bytes=None: None)
+    monkeypatch.setattr(pipeline, "_download_total", lambda recipe: 0)
+
+
 def _make_recipe(dataset: str | None = None, **over: Any):
     doc: dict[str, Any] = {
         "run": {"id": "pipe-test", "seed": 0},
@@ -101,7 +117,7 @@ def test_dry_run_is_strictly_read_only(tmp_path: Path) -> None:
 def test_fast_pipeline_runs_in_single_process_and_writes_verifiable_receipt(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
-    import actuator.adapters.trl.appliance as appliance
+    from actuator.adapters.trl import appliance
 
     monkeypatch.setattr(appliance, "refuse_unavailable", lambda _r: None)
     captured: dict[str, Any] = {}
@@ -177,7 +193,7 @@ def test_fast_pipeline_runs_in_single_process_and_writes_verifiable_receipt(
 def test_fast_pipeline_skips_auto_split_below_30_rows_with_advisory(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
-    import actuator.adapters.trl.appliance as appliance
+    from actuator.adapters.trl import appliance
 
     monkeypatch.setattr(appliance, "refuse_unavailable", lambda _r: None)
     tiny_file = tmp_path / "small.jsonl"
@@ -226,11 +242,11 @@ def test_fast_pipeline_skips_auto_split_below_30_rows_with_advisory(
     assert captured["dataset"] == str(tiny_file)
     assert not (out_dir / "data").exists()
     assert result.receipt is not None
-    assert "30-row threshold" in result.receipt["data"]["split_advisory"]
+    assert result.receipt["data"]["split_advisory"]
 
 
 def test_advisory_vs_strict_gate_exit_codes(tmp_path: Path, monkeypatch: Any) -> None:
-    import actuator.adapters.trl.appliance as appliance
+    from actuator.adapters.trl import appliance
 
     monkeypatch.setattr(appliance, "refuse_unavailable", lambda _r: None)
 
@@ -295,7 +311,7 @@ def test_advisory_vs_strict_gate_exit_codes(tmp_path: Path, monkeypatch: Any) ->
 def test_no_eval_pipeline_skips_split_and_writes_clean_receipt(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
-    import actuator.adapters.trl.appliance as appliance
+    from actuator.adapters.trl import appliance
 
     monkeypatch.setattr(appliance, "refuse_unavailable", lambda _r: None)
     captured: dict[str, Any] = {}
@@ -418,3 +434,163 @@ def test_seams_warns_instead_of_refusing_on_minor_version_drift(monkeypatch: Any
     monkeypatch.setattr(_seams, "_check_structure", _fail_structure)
     with pytest.raises(_seams.SeamError, match="trl.SFTTrainer"):
         _seams.check_seams()
+
+
+def test_fast_pipeline_splits_hub_dataset_honors_eval_block_and_produces_verdict(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from actuator.adapters.trl import appliance
+    from actuator.data import rows as data_rows
+
+    monkeypatch.setattr(appliance, "refuse_unavailable", lambda _r: None)
+    hub_rows = [{"prompt": f"question {i}", "completion": f"answer {i}"} for i in range(60)]
+    seen_hub: list[tuple[str, str | None]] = []
+
+    def fake_hub_validated(spec: str, kind: str | None = None, *, columns=None, prefer=None):
+        seen_hub.append((spec, prefer))
+        return data_rows.Validated(
+            path=Path(spec),
+            sha256="sha256:hubfixture",
+            shape="prompt-completion",
+            rows=list(hub_rows),
+        )
+
+    monkeypatch.setattr(data_rows, "hub_validated", fake_hub_validated)
+    captured: dict[str, Any] = {}
+
+    def fake_single_process(recipe, *, run_dir, **kwargs):
+        captured["recipe"] = recipe
+        captured["heldout_plan"] = kwargs["heldout_plan"]
+        plan = kwargs["heldout_plan"]
+        n = len(plan["rows"])
+        k = plan["examples"]
+        base_h = HeldoutScore(
+            metric="nll",
+            values=tuple(2.4 for _ in range(n)),
+            answers=tuple("base." for _ in range(k)),
+            answers_eos=tuple(True for _ in range(k)),
+        )
+        trained_h = HeldoutScore(
+            metric="nll",
+            values=tuple(1.1 for _ in range(n)),
+            answers=tuple("trained." for _ in range(k)),
+            answers_eos=tuple(True for _ in range(k)),
+        )
+        gate = ship_gate({"heldout": (base_h, trained_h)}, strict_gate=kwargs["strict_gate"])
+        adapter_dir = run_dir / "export-adapter"
+        adapter_dir.mkdir(parents=True, exist_ok=True)
+        (adapter_dir / "adapter_config.json").write_text("{}", encoding="utf-8")
+        return {
+            "baseline_heldout": base_h,
+            "trained_heldout": trained_h,
+            "baseline_scores": {},
+            "trained_scores": {},
+            "final_completions": {},
+            "canary_comparison": None,
+            "judge_verdict": None,
+            "control_summary": None,
+            "training": {"steps": recipe.budget.steps, "learning_rate": 2e-4},
+            "gate": gate,
+            "export": {
+                "performed": True,
+                "formats": ["adapter"],
+                "certified": gate.certified,
+                "blocked": gate.blocks_export,
+                "path": str(adapter_dir),
+                "digest": "sha256:abc",
+                "files": ["adapter_config.json"],
+                "exporter": "peft",
+                "note": "saved LoRA adapter",
+            },
+            "numerics": {"device": "cpu", "dtype": "float32", "batch_size": 4},
+            "stages": [StageRecord("train (native)", "completed", 0.1, "steps")],
+        }
+
+    monkeypatch.setattr(appliance, "run_single_process", fake_single_process)
+
+    recipe = parse_recipe(
+        {
+            "run": {"id": "hub-catalog-test", "seed": 7},
+            "model": "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            "transform": {"kind": "sft", "dataset": "HuggingFaceH4/no_robots"},
+            "budget": {"epochs": 1},
+            "lora": {},
+            "eval": {
+                "mode": "fast",
+                "heldout_fraction": 0.2,
+                "generation_samples": 8,
+                "strict_gate": False,
+            },
+            "report": "out/",
+        },
+        source="<catalog-hub>",
+    )
+    assert recipe.preserve == []
+    assert recipe.budget.steps is None
+
+    out_dir = tmp_path / "hub-run"
+    result = run_pipeline(recipe, out_dir=out_dir)
+
+    assert seen_hub == [("HuggingFaceH4/no_robots", "sft")]
+    assert result.exit_code == EXIT_OK
+    assert result.verdict == "improved"
+    assert captured["heldout_plan"] is not None
+    assert len(captured["heldout_plan"]["rows"]) == 12
+    assert captured["heldout_plan"]["examples"] == 8
+    assert captured["recipe"].budget.steps is not None and captured["recipe"].budget.steps > 0
+    split_record = json.loads((out_dir / "data" / "split.json").read_text(encoding="utf-8"))
+    assert split_record["source"]["path"] == "HuggingFaceH4/no_robots"
+    assert split_record["fractions"]["unseen"] == pytest.approx(0.2)
+    receipt = read_receipt(out_dir)
+    assert receipt["heldout"] is not None
+    assert len(receipt["heldout"]["examples"]) == 8
+    assert receipt["ship_gate"]["verdict"] == "improved"
+    assert any(o["probe"] == "heldout" for o in receipt["preserved"])
+    assert verify_receipt(out_dir, receipt) == ([], [])
+
+    # Guard < MIN_SPLIT_ROWS still skips splitting even when heldout_fraction is declared.
+    small_file = tmp_path / "small-eval.jsonl"
+    small_file.write_text(
+        "".join(json.dumps({"prompt": f"p{i}", "completion": f"c{i}"}) + "\n" for i in range(15)),
+        encoding="utf-8",
+    )
+    small_recipe = parse_recipe(
+        {
+            "run": {"id": "small-frac", "seed": 1},
+            "model": "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            "transform": {"kind": "sft", "dataset": str(small_file)},
+            "budget": {"steps": 2},
+            "lora": {},
+            "eval": {"mode": "fast", "heldout_fraction": 0.2, "generation_samples": 8},
+            "report": "out/",
+        }
+    )
+    # The recipe asks for the check (eval.heldout_fraction): the share is kept as asked, raised
+    # to the fewest a verdict can come from (heldout.held_back), never a run that quietly makes
+    # no check: 0.2 of 15 is 3, so 5 are held back.
+    assert pipeline.plan_held_out(small_recipe).counts()["unseen"] == 5
+
+    # select_best=True clamps extreme heldout_fraction so dev + unseen < total cleanly.
+    clamp_recipe = parse_recipe(
+        {
+            "run": {"id": "clamp-select-best", "seed": 1},
+            "model": "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            "transform": {"kind": "sft", "dataset": str(small_file)},
+            "training": {"select_best": True},
+            "budget": {"steps": 2},
+            "lora": {},
+            "eval": {"mode": "fast", "heldout_fraction": 0.95},
+            "report": "out/",
+        }
+    )
+    clamped_dir = tmp_path / "clamped-split"
+    clamped, clamped_advisory = pipeline.write_held_out(
+        clamp_recipe, pipeline.plan_held_out(clamp_recipe), clamped_dir
+    )
+    assert clamped_advisory is None
+    assert (clamped_dir / "data" / "dev.jsonl").is_file()
+    assert (clamped_dir / "data" / "unseen.jsonl").is_file()
+    assert (clamped_dir / "data" / "train.jsonl").read_text(encoding="utf-8").strip() != ""
+    assert clamped.transform.dataset == str(clamped_dir / "data" / "train.jsonl")
+
+

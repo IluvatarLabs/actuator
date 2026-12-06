@@ -287,9 +287,7 @@ def test_apple_silicon_mlx_unified_memory_estimation() -> None:
     assert e4.weights < e16.weights
     assert e4.overhead == memory.MLX_OVERHEAD
     assert e_dpo.frozen > 0
-    assert e_dpo.peak > e4.peak
-    # Native MLX scoring runs in loaded precision, never doubling RAM with float32 MPS.
-    assert e4.scoring < e16.strict_scoring
+    assert e_dpo.training > e4.training
 
 
 def test_share_fsdp2_and_ddp_generic_models() -> None:

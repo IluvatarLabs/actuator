@@ -15,7 +15,7 @@ Create a virtual environment (Python 3.11 or 3.12 recommended; `requires-python 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 
-# Linux / WSL2 with an NVIDIA GPU (CUDA 12.x or 13.x, SM 7.5 Turing and newer)
+# Linux / WSL2 with an NVIDIA GPU (Turing, SM 7.5, and newer; a driver that supports CUDA 13)
 pip install "actuator-train[cuda] @ git+https://github.com/IluvatarLabs/actuator.git"
 
 # Apple Silicon Mac (Apple M1 / Apple M2 / Apple M3 / Apple M4, native MLX)
@@ -31,21 +31,23 @@ Using `uv`:
 uv tool install --python 3.12 "actuator-train[cuda] @ git+https://github.com/IluvatarLabs/actuator.git"
 ```
 
-> **PyPI note (`v0.2.1`+):** Actuator's PyPI package name is `actuator-train` (the CLI command remains `actuator` and Python imports remain `import actuator`). Once `v0.2.1` is published to PyPI, `pip install "actuator-train[cuda]"` and `pip install "actuator-train[mlx]"` also work directly.
+The `[cuda]` line installs PyTorch's CUDA 13 build, which needs an NVIDIA driver that supports CUDA 13 (version 580 or newer). With an older driver (CUDA 12.x), use the guided script below: it picks PyTorch's CUDA 12.6 build for it.
+
+> **PyPI:** Actuator's PyPI package name is `actuator-train` (the CLI command remains `actuator` and Python imports remain `import actuator`). Once it is on PyPI, `pip install "actuator-train[cuda]"` and `pip install "actuator-train[mlx]"` work without the `@ git+...` part.
 
 Add optional features anytime without rebuilding your environment:
 
 | Extra | Adds |
 | --- | --- |
 | `cuda` | Core PyTorch/Transformers/TRL/PEFT training stack (`[trl]`) + Triton kernels, 4-bit NF4 (`bitsandbytes`), `flash-linear-attention`, `torchao` |
-| `mlx` | Native Apple Silicon training and evaluation (`mlx-lm`, `mlx-lm-lora`) |
+| `mlx` | Native Apple Silicon training and evaluation (`mlx-lm`, `mlx-lm-lora`) plus the core runtime stack (`[trl]`) for tokenization, chat, and export |
 | `rl` | vLLM rollout generation, `math-verify`, and agentic RL environments |
 | `documents` | PDF, DOCX, Markdown, and text extraction (`markitdown`) |
 | `unsloth` | Optional Unsloth engine (`--engine unsloth`, text and vision) |
 | `merge` | Model merging (`actuator merge` via `mergekit`) |
-| `heretic` | Refusal removal (`actuator abliterate` via `heretic`) |
-| `vllm-export` | FP8 and W4A16 serving quantization (`llm-compressor`) |
 | `app` | FastAPI + SSE local server and browser Web UI (`actuator ui`) |
+
+Refusal removal (`actuator abliterate`) and vLLM export (`actuator export --vllm`) run heretic and llm-compressor from environments of their own beside Actuator: the desktop app installs them as add-ons, and the guided script below makes an Actuator environment that has them when given `--with-heretic` and `--with-llmcompressor`.
 
 Prefer a single guided script that detects CUDA, ROCm, or Apple Silicon automatically?
 
@@ -70,7 +72,7 @@ Actuator reads **JSONL, JSON, CSV, Parquet, plain text, PDFs/DOCX, images, and H
 
 - **Multi-turn chat (`messages`, recommended for instruct/chat models like `Qwen/Qwen3-4B`):** `{"messages": [{"role": "user", "content": "..."}, {"role": "assistant", "content": "..."}]}` — applies the model's chat template (matching `actuator chat`).
 - **ShareGPT, Alpaca (`instruction`/`output`), Dolly:** converted to chat `messages` automatically without manual templates.
-- **Prompt / completion (raw text continuation):** `{"prompt": "...", "completion": "..."}` — trains raw text without a chat template (best for base models or exact completion formatting; for instruct models, prefer `messages` or Alpaca `instruction`/`output`).
+- **Prompt / completion (questions and answers):** `{"prompt": "...", "completion": "..."}` — each row trains, and is judged, as one user turn and one assistant turn through the model's chat template, the form `actuator chat`, the app and every export ask the model in. A model with no chat template (a base model) trains them as plain text continuation, and so does a file whose prompts, most of them, were already written with the model's chat template (each starts with what the template writes before your words, such as `<|im_start|>user`, or ends with what it writes before an answer, such as `<|im_start|>assistant`), which trains and is judged exactly as written (the run says so); a prompt that only mentions such markup in its words still trains as a chat. For plain text on any model, use `{"text": "..."}`.
 - **Vision (images + chat):** rows with `image` / `images` columns (PIL images or file paths)
 - **Preference pairs (DPO / ORPO):** `{"prompt": "...", "chosen": "...", "rejected": "..."}`
 - **Binary feedback (KTO):** `{"prompt": "...", "completion": "...", "label": true}`
@@ -82,7 +84,14 @@ Map non-standard column names with `--columns question=prompt,answer=completion`
 actuator train domain.jsonl general.jsonl --mix-weights 0.7,0.3 --model Qwen/Qwen3-4B
 ```
 
-Turn a folder of PDFs, Word files, or Markdown docs into training rows first:
+Turn a folder of PDFs, Word files, or Markdown docs into training rows first (with the `documents` extra). A small spec names the model that writes the questions and answers:
+
+```yaml
+# doc-spec.yaml
+backend: transformers   # or ollama, with an Ollama model name
+model: Qwen/Qwen3-4B
+max_new_tokens: 1024
+```
 
 ```bash
 actuator data generate doc-spec.yaml --documents ./company-docs --out ./doc-qa
@@ -103,13 +112,12 @@ actuator data validate my-data.jsonl --model Qwen/Qwen3-4B
 actuator train my-data.jsonl --model Qwen/Qwen3-4B --out runs/my-first-run
 ```
 
-What happens inside a single process:
+What happens:
 
 1. **Auto-fit & recipe generation:** Actuator detects your data shape and method, estimates memory generically from the model's `config.json`, applies coherent defaults, and writes a plain `recipe.yaml` inside `runs/my-first-run/`.
-2. **Held-out split:** Holds back 10% of distinct rows unseen for the Verdict (skipped automatically below 30 rows or with `--no-eval`).
-3. **Single-process baseline scoring (`--eval fast`):** Loads the model once in target precision (4-bit NF4 for QLoRA, bf16 for LoRA), scores unseen rows with the adapter disabled, and records greedy baseline replies (~30–60 seconds end-to-end with modest peak VRAM overhead).
-4. **Training with rolling checkpoints:** Runs the native trainer with Actuator's model-agnostic fast path and saves rolling checkpoints automatically (`save_total_limit: 2`).
-5. **Trained scoring & Verdict:** Re-enables the adapter in-process, scores the exact same unseen rows, checks greedy replies for EOS termination and repetition loops, saves your adapter, and prints the Verdict.
+2. **Held-out split:** Holds back a tenth of your distinct examples, at least 5 and at most 200, unseen for the Verdict (skipped below 30 distinct examples or with `--no-eval`). A share you set (`--unseen`, or `eval.heldout_fraction` in a recipe) is kept as set, raised to 5 where it gives fewer, even below 30 examples.
+3. **Training:** On an NVIDIA GPU, TRL with Actuator's model-agnostic fast path, saving rolling checkpoints as it goes (`save_total_limit: 2`); on an Apple Silicon Mac, mlx-lm.
+4. **Scoring & Verdict (`--eval fast`):** The original model and your trained model are scored on the same unseen rows (for a LoRA run on an NVIDIA GPU, inside the training process, with the adapter switched off and then on, so no second model is loaded), greedy replies are checked for EOS termination and repetition loops, your model is saved, and the Verdict is printed.
 
 Preview the generated recipe and memory estimate without touching disk or training:
 
@@ -122,54 +130,63 @@ actuator train my-data.jsonl --model Qwen/Qwen3-4B --dry-run
 ## 4. Reading the Verdict
 
 ```bash
+# The Verdict in plain words
 actuator explain runs/my-first-run --plain
+
+# The full account: every check with its numbers, the training settings, and example replies
+actuator explain runs/my-first-run
 ```
 
-Actuator reports:
+The plain words say whether your model got better and whether it can be exported. The full account adds what they rest on:
 - **Paired improvement & uncertainty:** Exact McNemar test for pass/fail checks; Wilcoxon signed-rank test + paired bootstrap 95% CI on mean delta for continuous loss/margin scores.
-- **Generation health check:** Automatic EOS-termination and n-gram repetition-loop detection on greedy held-out generations. A looping or non-terminating model is flagged immediately even if teacher-forced loss dropped.
+- **Generation health check:** Both models answer the first held-back prompts greedily (the most likely next token each time, up to each model's own longest reply and at least 1,024 tokens), and each reply is checked for being empty, corrupted, looping, or running to that limit without the model's end token. Empty or corrupted replies count at once: more of them than the original gave, two or more or a fifth of those checked, flag the run. Loops and replies that do not stop also happen to a healthy model under greedy decoding, so they count against your model when it has them on half or more of the replies checked and on at least two more than the original did, or on significantly more prompts than the original (an exact sign test, as for the verdict itself): one more among the few replies checked is chance, not a verdict. A model whose every checked reply fails is always flagged, whatever the original did.
+- **Scored on the answer itself:** Token fit is measured on your reference answer's own tokens and the end-of-turn token after it, never on text the chat template inserts before an answer (such as an empty thinking block).
+- **Thinking models:** Where the model's chat template can turn thinking on and off and none of your answers holds reasoning, both models are judged, and you chat, with thinking off, so both answer directly, whatever the size of your data or the check. Training uses the same setting, so the model learns exactly what it is judged and chatted on: ask it with thinking off, as `actuator chat` and the app do. One exception: where asking with thinking off only adds the empty thinking block the template writes before every answer anyway (such as Qwen3's), training learns each whole answer as the template writes it, that block included, so the trained model also answers directly when asked through the chat template's default. Set `training.enable_thinking: true` to keep thinking on. The receipt records the setting the check and chat use.
 - **Advisory by default:** Your model is always saved so you can inspect and chat with it. Pass `--strict-gate` in CI/automation to block export and return exit code `2` on significant regression.
 
 ### Evaluation Modes
 
 | Flag | Behavior | When to use |
 | --- | --- | --- |
-| `--eval fast` *(default)* | In-process `disable_adapter()` / `enable_adapter()` scoring + greedy EOS/loop check | Everyday training and fast iteration |
-| `--eval strict` | Fresh-process scoring of serialized merged/quantized artifact + SHA-256 receipt | Release certification and audits |
+| `--eval fast` *(default)* | Scores the original and the trained model on the held-back rows in the same run + greedy EOS/loop check | Everyday training and fast iteration |
+| `--eval strict` | Scores the saved model again in a fresh process, as it will be used | Release certification and audits |
 | `--eval judge:<model>` | Blind position-swapped pairwise LLM judge on unseen generations | Open-ended writing, tone, and style tasks |
-| `--canary` | Adds a 48-prompt general-capability canary alongside held-out scoring | Guarding against catastrophic forgetting |
+| `--canary` | Adds a 48-prompt general-capability canary alongside held-out scoring in the default check (on a Mac the run trains with the general engine to make it, and says so) | Guarding against catastrophic forgetting |
 | `--no-eval` | Trains on 100% of rows with zero evaluation overhead | Rapid prototyping or external eval pipelines |
 
 ---
 
 ## 5. Chat, Compare & Resume
 
-Talk to your trained model or compare it side-by-side against the untouched base model (loaded once with instant adapter toggling):
+Talk to your trained model or compare it side-by-side against the untouched original (for a LoRA adapter, one model is loaded and the adapter is switched off and on):
 
 ```bash
-# Works with the run folder or its default export-adapter/ directory directly
-actuator chat runs/my-first-run/export-adapter --compare
+# The run's folder works on every computer: chat finds the model the run saved in it
+actuator chat runs/my-first-run --compare
 
-# Export to auto-judged GGUF (auto-merges LoRA adapters and fetches llama.cpp tools on first use)
-actuator export runs/my-first-run/export-adapter --gguf --out my-model-gguf
+# Export to auto-judged GGUF (merges a LoRA adapter first; fetches llama.cpp's tools on first use,
+# on Linux or an Apple Silicon Mac; on Windows, export in WSL)
+actuator export runs/my-first-run --gguf --out my-model-gguf
 
-# With Ollama installed, add --ollama <name> to register immediately:
-# actuator export runs/my-first-run/export-adapter --gguf --ollama my-model --out my-model-gguf
+# With Ollama installed, add --ollama <name> to add the model to it too:
+# actuator export runs/my-first-run --gguf --ollama my-model --out my-model-gguf
 ```
 
 Add `--image photo.jpg` for vision models, or `--thinking` / `--no-thinking` for reasoning models.
 
-Interrupted a long run? Resume cleanly from the latest rolling checkpoint:
+Interrupted a long run on an NVIDIA GPU? Resume cleanly from the latest rolling checkpoint:
 
 ```bash
 actuator resume runs/my-first-run --out runs/my-first-run-cont
 ```
 
+On a Mac, an interrupted run keeps no checkpoint yet, so train it again.
+
 ---
 
 ## Next Steps
 
-- Browse 34 production YAML configs in the [Recipes & YAML Guide](recipes.md).
+- Browse 31 production YAML configs in the [Recipes & YAML Guide](recipes.md).
 - Train reasoning and tool-using agents in the [Reinforcement Learning Guide](rl.md).
 - Ship to Ollama, LM Studio, vLLM, or Hugging Face in the [Export & Transform Guide](export.md).
 - Prefer point-and-click? Read the [Desktop App & Web UI Guide](desktop.md).

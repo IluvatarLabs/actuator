@@ -477,11 +477,12 @@ def test_mlx_native_eval_scores_nll_margin_and_answers() -> None:
     res = score_plan_with_backend(
         sft_plan,
         score_pair=lambda _p, _a, _r: (-4.0, 2),
-        generate_text=lambda rows, _bound: [f"ans-{i}" for i, _ in enumerate(rows)],
+        generate_text=lambda rows, _bound: ([f"ans-{i}" for i, _ in enumerate(rows)], [True] * len(rows)),
     )
     assert res["scorer"] == "mlx_native"
     assert res["values"] == [2.0, 2.0]
     assert res["answers"] == ["ans-0"]
+    assert res["answers_eos"] == [True]
 
     dpo_plan = {
         "metric": "margin",
@@ -492,7 +493,7 @@ def test_mlx_native_eval_scores_nll_margin_and_answers() -> None:
     res_dpo = score_plan_with_backend(
         dpo_plan,
         score_pair=lambda _p, ans, _r: (-1.0, 1) if ans == "good" else (-3.5, 1),
-        generate_text=lambda rows, _bound: ["good" for _ in rows],
+        generate_text=lambda rows, _bound: (["good" for _ in rows], [True] * len(rows)),
     )
     assert res_dpo["values"] == [2.5]
     assert res_dpo["scorer"] == "mlx_native"

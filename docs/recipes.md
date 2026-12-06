@@ -4,9 +4,9 @@ Start with one command (`actuator train`) or start directly from a reproducible 
 
 ---
 
-## 1. Using the 34-Recipe Production Catalog
+## 1. Using the 31-Recipe Production Catalog
 
-Actuator ships 34 ready-to-run YAML recipes across **SFT, Vision, DPO/KTO/ORPO, GRPO/Agentic RL, Distillation, Merging, Refusal Removal, and Quantized Export** in [recipes/catalog/](../recipes/catalog/README.md).
+Actuator ships 31 ready-to-run YAML files across **SFT, Vision, DPO/KTO/ORPO, GRPO/Agentic RL, Distillation, and Merging** (refusal removal and quantized export are the `actuator abliterate` and `actuator export` commands, which take no file) in [recipes/catalog/](../recipes/catalog/README.md).
 
 ```bash
 # List all catalog recipes and minimum VRAM requirements
@@ -43,9 +43,9 @@ Hand-written YAML recipes that omit optional training fields inherit the exact s
 
 - **SFT LoRA / QLoRA:** `r: 16`, `alpha: 16` (`alpha/r = 1.0`), `dropout: 0.0`, `targets: all-linear`, effective batch `8`, `learning_rate: 2e-4`, `lr_scheduler_type: cosine`, `weight_decay: 0.01`, `max_length: 2048`.
 - **Full Fine-Tuning (`--full-finetuning`):** No `lora:` block, `learning_rate: 2e-5`, `weight_decay: 0.01`.
-- **Preference Alignment (DPO / KTO / ORPO):** `learning_rate: 1e-5` (`5e-6` for 2+ epochs), `beta: 0.1`, effective batch `8`, `epochs: 1`–`2`.
+- **Preference Alignment (DPO / KTO / ORPO):** `learning_rate: 1e-5` for LoRA (`1e-6` full-parameter), `beta: 0.1`, effective batch `8`, `epochs: 1` (`2` with `--best`).
 - **GRPO / RL:** `max_length: 2048` (completion tokens), `learning_rate: 5e-6`, `enable_thinking: false` on short math/tool tasks unless enabled explicitly.
-- **Checkpointing:** Rolling checkpoints are **enabled by default** (`save_total_limit: 2`), so canceling or losing power never discards a run.
+- **Checkpointing:** On an NVIDIA GPU, rolling checkpoints are **enabled by default** (`save_total_limit: 2`), so a canceled run or a lost power supply never discards the training done (`actuator resume`). On a Mac, mlx-lm's checkpoints are not kept after the run stops, so an interrupted run starts again.
 
 ---
 
@@ -73,7 +73,7 @@ budget:
   epochs: 1                  # or steps: 500
 
 training:
-  engine: actuator           # actuator | unsloth | trl | mlx
+  engine: actuator           # or unsloth | trl | mlx (drop padding_free below; mlx also wants affine4)
   learning_rate: 2e-4
   lr_scheduler_type: cosine
   warmup_ratio: 0.05
@@ -95,7 +95,7 @@ eval:
   strict_gate: false
 
 export:
-  format: adapter            # adapter (default, <1s) | merged (full 16-bit)
+  format: adapter            # adapter (default) | merged (full 16-bit)
 
 report: runs/qwen3-8b-domain/
 ```
@@ -121,11 +121,13 @@ engine_args:
   compile_layers: true
 ```
 
+`engine_args` is read by the `actuator` and `unsloth` engines only.
+
 ---
 
 ## 5. Swapping Engines (`--engine`)
 
-Every engine runs the same data pipeline, split, and Verdict:
+Every engine runs the same data pipeline, split, and held-out Verdict. The `mlx` engine cannot run the canary, closed-loop control, probe scoring during training, best-checkpoint selection, early stopping, or a probe pack in the default check: a recipe that names `training.engine: mlx` with one of them is refused before anything is downloaded, and `actuator train` picks the general engine for them on a Mac:
 
 | Engine | Best for | Notes |
 | --- | --- | --- |
@@ -156,7 +158,7 @@ Actuator chooses DDP when the model fits on one GPU and FSDP2 sharding when it s
 
 ## 7. Optional ML-Native Closed-Loop Control
 
-Closed-loop control is **strictly optional** (omit the `control:` block completely for plain training) and uses direct PyTorch/TRL hooks with **zero calibration passes**:
+Closed-loop control is **strictly optional** (omit the `control:` block completely for plain training) and uses direct PyTorch/TRL hooks with **zero calibration passes**. The `mlx` engine cannot apply it or early stopping: a recipe naming `training.engine: mlx` with a `control:` block, `training.select_best` or `training.early_stopping_patience` is refused before anything is downloaded, and `actuator train` picks the general engine for them on a Mac:
 
 ```yaml
 control:

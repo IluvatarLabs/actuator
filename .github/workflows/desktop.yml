@@ -1,6 +1,8 @@
 # Cross-platform Tauri 2 desktop installers for macOS (Apple Silicon), Windows, and Linux.
 # Runs on version tags (v*) to attach installers to the GitHub Release, or manually via
 # workflow_dispatch (defaulting to a dry-run build that only uploads workflow artifacts).
+# Nothing is built unless the app's version files agree and a pushed tag is v<that version>: the
+# app installs its Python side from that tag (desktop/scripts/check_versions.py).
 name: desktop
 
 on:
@@ -10,15 +12,10 @@ on:
   workflow_dispatch:
     inputs:
       release:
-        description: "Attach built installers to a GitHub Release (leave false for dry-run artifact builds)"
+        description: "Attach built installers to the release v<version> (leave false for dry-run artifact builds)"
         type: boolean
         required: false
         default: false
-      tag:
-        description: "Release tag to attach to when release=true on a branch (defaults to v<version>)"
-        type: string
-        required: false
-        default: ""
 
 permissions:
   contents: read
@@ -28,8 +25,29 @@ concurrency:
   cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
+  version:
+    name: Versions agree with the tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Check the app's versions and the tag
+        id: check
+        env:
+          PUSHED_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          set -euo pipefail
+          tag="$(python3 desktop/scripts/check_versions.py --tag "$PUSHED_TAG")"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build (${{ matrix.artifact_suffix }})
+    needs: version
     strategy:
       fail-fast: false
       matrix:
@@ -67,6 +85,8 @@ jobs:
         with:
           workspaces: desktop/src-tauri -> target
 
+      # libappindicator3-dev: the tray. The bundler finds it with pkg-config, makes the .deb depend
+      # on libappindicator3-1 and puts the library in the AppImage.
       - name: Install Linux Tauri system libraries
         if: matrix.os == 'ubuntu-22.04'
         run: |
@@ -90,7 +110,7 @@ jobs:
 
       - name: Run Rust unit tests
         working-directory: desktop/src-tauri
-        run: cargo test --lib
+        run: cargo test --lib --locked
 
       # Omitting tagName/releaseName keeps tauri-action in build-only mode so dry-run
       # workflow_dispatch runs never touch GitHub Releases and matrix jobs never race
@@ -101,6 +121,25 @@ jobs:
           projectPath: desktop
           tauriScript: npm run tauri
           args: ${{ matrix.tauri_args }}
+
+      # The tauri script (desktop/scripts/tauri.mjs) remaps these folders out of the build; this
+      # fails the build if any still reaches the app.
+      - name: Check the app holds no path from the build machine
+        shell: bash
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          BIN="desktop/src-tauri/target/${TARGET_TRIPLE}/release/actuator-desktop"
+          [ -f "$BIN" ] || BIN="${BIN}.exe"
+          HOME_DIR="$HOME"
+          if command -v cygpath >/dev/null 2>&1; then HOME_DIR="$(cygpath -w "$HOME")"; fi
+          for leak in "$HOME_DIR" "$GITHUB_WORKSPACE"; do
+            if grep -a -F -q "$leak" "$BIN"; then
+              echo "$BIN holds the build machine's path $leak" >&2
+              exit 1
+            fi
+          done
 
       - name: Collect and verify installers
         shell: bash
@@ -145,7 +184,7 @@ jobs:
 
   release:
     name: Attach installers to GitHub Release
-    needs: build
+    needs: [version, build]
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release == true)
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -170,20 +209,14 @@ jobs:
           sha256sum * > checksums-sha256.txt
           cat checksums-sha256.txt
 
+      # Always v<the app's version>: a pushed tag that is not stopped the version job.
       - name: Upload installers to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          INPUT_TAG: ${{ inputs.tag }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           set -euo pipefail
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            TAG="$GITHUB_REF_NAME"
-          elif [ -n "$INPUT_TAG" ]; then
-            TAG="$INPUT_TAG"
-          else
-            VERSION="$(python3 -c 'import json; print(json.load(open("desktop/src-tauri/tauri.conf.json"))["version"])')"
-            TAG="v${VERSION}"
-          fi
+          test -n "$TAG"
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber

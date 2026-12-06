@@ -47,10 +47,19 @@ def adapter_base(
     model: str, *, revision: str | None = None, local_files_only: bool = False
 ) -> tuple[str, str | None] | None:
     """``(base_model, base_revision)`` when ``model`` is a LoRA adapter without its own
-    ``config.json``, else ``None``.
+    ``config.json``, else ``None``: the one rule chat, judging, export and the app's screens
+    find an adapter's original by.
 
-    Splits pinned ``owner/repo@sha`` strings via :func:`actuator.recipes.schema.hub_source` so
-    ``AutoConfig.from_pretrained`` and ``from_pretrained`` never crash with ``HFValidationError``.
+    A run's adapter folder (a run's receipt beside it: ``export-adapter``, the default's model,
+    or a held run's ``adapter``) goes onto the model its run started from as its receipt records
+    it, pinned (:func:`_run_original`); PEFT's ``adapter_config.json`` names that model without
+    its revision (``adapters/trl/methods`` ``_name_by_snapshot``). Any other adapter, a folder or a
+    Hub repository (transformers' own ``find_adapter_config_file``, only with PEFT installed, as
+    its auto classes and pipeline resolve one, 5.15.1 ``models/auto/auto_factory.py:299-343``,
+    ``pipelines/__init__.py:908-933``), goes onto the base its configuration names, at its
+    ``revision`` where it records one. Pinned ``owner/repo@sha`` strings are split by
+    :func:`actuator.recipes.schema.hub_source` so ``AutoConfig.from_pretrained`` and
+    ``from_pretrained`` never crash with ``HFValidationError``.
     """
     from actuator.recipes.schema import hub_source
 
@@ -63,12 +72,17 @@ def adapter_base(
         cfg_file = local / "adapter_config.json"
         if not cfg_file.is_file():
             return None
+        recorded = _run_original(local)
+        if recorded is not None:
+            return hub_source(recorded)
         with cfg_file.open(encoding="utf-8") as stream:
             cfg = json.load(stream)
     else:
-        from transformers.utils import is_peft_available
-        from transformers.utils.peft_utils import find_adapter_config_file
-
+        try:
+            from transformers.utils import is_peft_available
+            from transformers.utils.peft_utils import find_adapter_config_file
+        except ImportError:  # no transformers here: nothing can load an adapter by its name
+            return None
         if is_peft_available():
             found = find_adapter_config_file(
                 source, revision=rev, local_files_only=local_files_only
@@ -84,13 +98,42 @@ def adapter_base(
     return base_source, base_rev
 
 
+def _run_original(adapter: Path) -> str | None:
+    """The model the run whose receipt sits beside ``adapter`` started from, as that receipt
+    records it: ``provenance.original_sources``' ``model`` ``effective`` (the commit preparation
+    resolved, ``owner/repo@sha``, or the path), else ``run.model``; ``None`` where there is no
+    readable receipt naming one."""
+    try:
+        receipt = json.loads((adapter.parent / "receipt.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(receipt, dict):
+        return None
+    sources = (receipt.get("provenance") or {}).get("original_sources") or {}
+    record = sources.get("model") if isinstance(sources, dict) else None
+    for found in (
+        record.get("effective") if isinstance(record, dict) else None,
+        (receipt.get("run") or {}).get("model"),
+    ):
+        if isinstance(found, str) and found:
+            return found
+    return None
+
+
+def named(base: tuple[str, str | None]) -> str:
+    """A model as Actuator names one, ``owner/repo@revision`` where its revision is known, from
+    :func:`adapter_base`'s pair (``recipes.schema.hub_source`` reads it back)."""
+    name, revision = base
+    return f"{name}@{revision}" if revision else name
+
+
 def model_config(
     model: str, *, revision: str | None = None, local_files_only: bool = False, **shared: Any
 ) -> tuple[Any, str]:
     """``(the configuration model loads with, where it was read)``, for the classes
     :func:`~actuator.adapters.loading.loaders` gives. ``model`` itself, or, for a LoRA adapter
     (a folder or Hub repository holding an adapter configuration) with no ``config.json`` of its
-    own, the base its adapter configuration names (with any ``@revision`` split via
+    own, its original by the one rule (:func:`adapter_base`, with any ``@revision`` split via
     :func:`~actuator.recipes.schema.hub_source`). ``model`` itself is still what loads.
     ``shared``: the load option the configuration shares with the model (``trust_remote_code``,
     :func:`~actuator.adapters.inference.chat.shared_options`)."""

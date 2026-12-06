@@ -318,6 +318,7 @@ class FormatFollowEnvironment(RolloutEnvironment):
     """IFEval-style verifiable instruction-following constraints RL environment."""
 
     name = "format-follow"
+    title = "Following Format Rules"
     description = "Verifiable instruction-following constraints (word/bullet/section/JSON/forbidden-word checks)."
     multi_turn = False
     max_turns = 1

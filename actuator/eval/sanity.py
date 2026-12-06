@@ -6,6 +6,16 @@ on a repeated phrase, emitting empty strings, or collapsing into replacement
 characters). This stdlib-only module inspects paired original vs. trained greedy
 completions and produces a structured :class:`GenerationSanity` verdict that the
 ship-gate consults before certifying any model.
+
+A reply fails when it is empty, garbage, a repetition loop, or ran to the length limit
+without the model's end token (when that is recorded). Loops and replies that do not stop
+are judged against the original on the same prompts: half or more of them and two more than
+the original's is a collapse; below that, the exact one-sided sign test on the prompts where
+only one of the two did decides (McNemar's test, the rule the verdict itself uses), so a
+difference of a reply among the handful checked, which greedy decoding gives a healthy model
+by chance, never decides the outcome; empty and corrupted replies,
+which a healthy model does not give, count as they come; and a model whose every checked
+reply fails is always reported (:func:`check_generation_sanity`).
 """
 
 from __future__ import annotations
@@ -15,6 +25,8 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
+
+from actuator.eval.stats import ALPHA, mcnemar_exact
 
 __all__ = [
     "GenerationSanity",
@@ -47,6 +59,11 @@ class GenerationSanity:
     garbage_count_base: int = 0
     garbage_count_trained: int = 0
     per_example: tuple[dict[str, Any], ...] = ()
+    failed_count_base: int = 0
+    failed_count_trained: int = 0
+    failed_only_trained: int = 0
+    failed_only_base: int = 0
+    p_value: float = 1.0
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -59,6 +76,11 @@ class GenerationSanity:
             "empty_count_trained": self.empty_count_trained,
             "garbage_count_base": self.garbage_count_base,
             "garbage_count_trained": self.garbage_count_trained,
+            "failed_count_base": self.failed_count_base,
+            "failed_count_trained": self.failed_count_trained,
+            "failed_only_trained": self.failed_only_trained,
+            "failed_only_base": self.failed_only_base,
+            "p_value": self.p_value,
             "passed": self.passed,
             "warnings": list(self.warnings),
             "per_example": [dict(item) for item in self.per_example],
@@ -78,8 +100,7 @@ def _max_consecutive_ngram_run(tokens: Sequence[str], n: int) -> int:
             gram = tuple(tokens[idx : idx + n])
             if gram == prev:
                 run += 1
-                if run > best:
-                    best = run
+                best = max(best, run)
             else:
                 prev = gram
                 run = 1
@@ -110,11 +131,18 @@ def _has_trailing_cycle(text: str) -> str | None:
     return None
 
 
-def detect_repetition_loop(text: str) -> tuple[bool, str | None]:
+def detect_repetition_loop(text: str, *, stopped: bool | None = None) -> tuple[bool, str | None]:
     """Detect degenerate repetition loops (1/2/4/8-gram loops and character floods).
 
     Designed for high precision on real code, JSON, and lists while reliably
     catching infinite decoding loops (including multi-hundred-token repeats).
+
+    ``stopped``: whether the reply ended on the model's end token. A reply that stopped is a
+    loop only by back-to-back repetition (a character flood, a repeating tail, the same words
+    over and over in a row); the counts of a phrase across the whole reply, which a finished
+    list or script repeats by design ("Employers look for people who can ..." opening each of
+    five items), judge only a reply that ran to its length limit, or one whose stop was not
+    recorded.
     """
     stripped = (text or "").strip()
     if not stripped:
@@ -145,6 +173,8 @@ def detect_repetition_loop(text: str) -> tuple[bool, str | None]:
         return True, "4-gram repeated >= 4x consecutively"
     if n_tok >= 24 and _max_consecutive_ngram_run(tokens, 8) >= 3:
         return True, "8-gram repeated >= 3x consecutively"
+    if stopped is True:  # a finished reply: the whole-reply counts below do not apply
+        return False, None
 
     # Global 8-gram dominance (catches slightly jittered or periodic multi-word loops).
     if n_tok >= 40:
@@ -166,8 +196,10 @@ def detect_repetition_loop(text: str) -> tuple[bool, str | None]:
         if n_tok >= 80 and (len(counts_4) / total_4) < 0.35:
             return (
                 True,
-                f"low 4-gram diversity ({len(counts_4)}/{total_4} unique = "
-                f"{100.0 * len(counts_4) / total_4:.0f}%)",
+                (
+                    f"low 4-gram diversity ({len(counts_4)}/{total_4} unique = "
+                    f"{100.0 * len(counts_4) / total_4:.0f}%)"
+                ),
             )
 
     return False, None
@@ -189,9 +221,12 @@ def detect_garbage(text: str) -> tuple[bool, str | None]:
 
 
 def inspect_reply(text: str, *, eos_stopped: bool | None = None) -> dict[str, Any]:
-    """Inspect a single generated reply for emptiness, loops, garbage, and EOS."""
+    """Inspect a single generated reply for emptiness, loops, garbage, and EOS: ``failed`` when
+    it is empty, a loop or garbage, or ran to its length limit (``eos_stopped`` false)."""
     empty = not (text or "").strip()
-    is_loop, loop_reason = (False, None) if empty else detect_repetition_loop(text)
+    is_loop, loop_reason = (
+        (False, None) if empty else detect_repetition_loop(text, stopped=eos_stopped)
+    )
     is_garbage, garbage_reason = (False, None) if empty else detect_garbage(text)
     return {
         "empty": empty,
@@ -200,6 +235,7 @@ def inspect_reply(text: str, *, eos_stopped: bool | None = None) -> dict[str, An
         "garbage": is_garbage,
         "garbage_reason": garbage_reason,
         "eos_stopped": eos_stopped,
+        "failed": empty or is_loop or is_garbage or eos_stopped is False,
     }
 
 
@@ -209,20 +245,53 @@ def _eos_rate(flags: Sequence[bool] | None, n: int) -> float | None:
     return sum(1 for ok in flags if ok) / n
 
 
+def _tally(infos: Sequence[dict[str, Any]]) -> str:
+    """How many replies failed each way, in plain words ("2 empty, 1 that did not stop")."""
+    counts = {
+        "empty": sum(1 for i in infos if i["empty"]),
+        "with repetition loops": sum(1 for i in infos if i["loop"]),
+        "corrupted": sum(1 for i in infos if i["garbage"]),
+        "that did not stop": sum(1 for i in infos if i["eos_stopped"] is False),
+    }
+    return ", ".join(f"{count} {what}" for what, count in counts.items() if count)
+
+
+def _runaway(info: dict[str, Any]) -> bool:
+    """A reply that loops or ran to its length limit without the end token: what greedy
+    decoding also gives a healthy model on some prompts, so judged against the original."""
+    return bool(info["loop"]) or info["eos_stopped"] is False
+
+
 def check_generation_sanity(
     base_answers: Sequence[str],
     trained_answers: Sequence[str],
     *,
     eos_base: Sequence[bool] | None = None,
     eos_trained: Sequence[bool] | None = None,
+    alpha: float = ALPHA,
 ) -> GenerationSanity:
-    """Compare original vs. trained greedy generations for decoding health.
+    """Compare original vs. trained replies to the same prompts for decoding health.
 
-    Checks EOS termination rate, n-gram repetition loops, empty replies, and
-    garbage-token collapse. Returns ``passed=False`` with plain-English
-    ``warnings`` whenever the trained model introduces repetition loops,
-    suffers EOS termination collapse, emits empty replies, or outputs garbage
-    tokens — blocking certification even if teacher-forced NLL improved.
+    Each reply is inspected (:func:`inspect_reply`). ``passed=False``, with plain-English
+    ``warnings``, when
+
+    - the trained model's replies loop or run to the length limit without the end token (where
+      ``eos_*`` record it) on half or more of the checked prompts and on at least two more than
+      the original's do (a collapse: 4 of 5 against 0, 4 of 8 against 2); or, below that, on
+      significantly more prompts than the original's: the exact one-sided sign test on the
+      prompts where only one of the two did, at ``alpha`` (McNemar's test,
+      :func:`actuator.eval.stats.significant_regression`, the verdict's own rule). Greedy
+      decoding loops on some prompts for a healthy model too (the original among them), so a
+      reply more among the handful checked, which chance gives, never decides it (3 of 8
+      against 2, 2 of 5 against 1);
+    - more of the trained model's replies are empty, or corrupted, than the original's, and two
+      or more of them or a fifth of them are: a healthy model does not answer a question with
+      nothing or with replacement characters, so these count as they come;
+    - every checked reply of the trained model fails one of these ways (three or more
+      replies), whatever the original did: the model is broken where it was checked.
+
+    Without the original's replies the first never applies and the second counts every
+    empty or corrupted reply.
     """
     n = min(len(base_answers), len(trained_answers)) if base_answers else len(trained_answers)
     if n == 0:
@@ -236,120 +305,83 @@ def check_generation_sanity(
             warnings=[],
         )
 
-    base_seq = list(base_answers[:n]) if base_answers else [""] * n
+    base_seq = list(base_answers[:n]) if base_answers else None
     trained_seq = list(trained_answers[:n])
     eos_base_seq = list(eos_base[:n]) if eos_base is not None and len(eos_base) >= n else None
     eos_trained_seq = (
         list(eos_trained[:n]) if eos_trained is not None and len(eos_trained) >= n else None
     )
+    base_info = (
+        [
+            inspect_reply(text, eos_stopped=None if eos_base_seq is None else eos_base_seq[i])
+            for i, text in enumerate(base_seq)
+        ]
+        if base_seq is not None
+        else None
+    )
+    trained_info = [
+        inspect_reply(text, eos_stopped=None if eos_trained_seq is None else eos_trained_seq[i])
+        for i, text in enumerate(trained_seq)
+    ]
+    per_example = tuple(
+        {"index": i, "base": None if base_info is None else base_info[i], "trained": trained_info[i]}
+        for i in range(n)
+    )
 
-    per_example: list[dict[str, Any]] = []
-    loop_base = loop_trained = 0
-    empty_base = empty_trained = 0
-    garbage_base = garbage_trained = 0
-
-    for idx in range(n):
-        b_info = (
-            inspect_reply(
-                base_seq[idx],
-                eos_stopped=eos_base_seq[idx] if eos_base_seq is not None else None,
-            )
-            if base_answers
-            else None
-        )
-        t_info = inspect_reply(
-            trained_seq[idx],
-            eos_stopped=eos_trained_seq[idx] if eos_trained_seq is not None else None,
-        )
-        if b_info is not None:
-            loop_base += int(b_info["loop"])
-            empty_base += int(b_info["empty"])
-            garbage_base += int(b_info["garbage"])
-        loop_trained += int(t_info["loop"])
-        empty_trained += int(t_info["empty"])
-        garbage_trained += int(t_info["garbage"])
-        per_example.append(
-            {
-                "index": idx,
-                "base": b_info,
-                "trained": t_info,
-            }
-        )
-
-    eos_rate_base = _eos_rate(eos_base_seq, n)
-    eos_rate_trained = _eos_rate(eos_trained_seq, n)
+    def count(infos: Sequence[dict[str, Any]] | None, key: str) -> int:
+        return 0 if infos is None else sum(1 for info in infos if info[key])
 
     warnings: list[str] = []
-
-    # 1. EOS termination collapse check.
-    if eos_rate_trained is not None:
-        if (
-            eos_rate_base is not None
-            and eos_rate_base >= 0.5
-            and eos_rate_trained <= eos_rate_base - 0.3
-            and eos_rate_trained < 0.6
-        ):
+    only_trained = only_base = 0
+    p_value = 1.0
+    if base_info is not None:
+        pairs = list(zip(base_info, trained_info, strict=True))
+        only_trained = sum(1 for b, t in pairs if _runaway(t) and not _runaway(b))
+        only_base = sum(1 for b, t in pairs if _runaway(b) and not _runaway(t))
+        p_value = mcnemar_exact(gains=only_base, losses=only_trained)[0]
+        mine = sum(1 for t in trained_info if _runaway(t))
+        theirs = sum(1 for b in base_info if _runaway(b))
+        # Half or more of the checked replies running away, and at least two more than the
+        # original's, is a collapse whatever the sign test can resolve on a handful of replies.
+        collapsed = 2 * mine >= n and mine - theirs >= 2
+        if collapsed or (only_trained > only_base and p_value <= alpha):
             warnings.append(
-                f"EOS termination collapsed from {100.0 * eos_rate_base:.0f}% "
-                f"to {100.0 * eos_rate_trained:.0f}% across {n} greedy example(s) "
-                f"(trained replies hit max_new_tokens without stopping)"
+                f"the trained model's answers looped or did not stop on {mine} of {n} checked "
+                f"questions; the original's did on {theirs}"
             )
-        elif eos_rate_trained == 0.0 and n >= 3 and (eos_rate_base is None or eos_rate_base > 0.0):
-            warnings.append(
-                f"trained model failed to emit EOS on all {n} greedy example(s) "
-                f"(0% EOS termination)"
-            )
-
-    # 2. Repetition loop check.
-    if loop_trained > loop_base and (loop_trained >= 2 or (loop_trained / n) >= 0.2):
-        reasons = [
-            item["trained"]["loop_reason"]
-            for item in per_example
-            if item["trained"]["loop"] and item["trained"]["loop_reason"]
-        ]
-        detail = f": {reasons[0]}" if reasons else ""
-        warnings.append(
-            f"repetition loop detected in {loop_trained}/{n} trained greedy "
-            f"example(s) (vs {loop_base}/{n} in original){detail}"
+    for key, what in (("empty", "empty"), ("garbage", "corrupted")):
+        mine, theirs = count(trained_info, key), count(base_info, key)
+        if mine > theirs and (mine >= 2 or mine / n >= 0.2):
+            original = f" (vs {theirs}/{n} in original)" if base_info is not None else ""
+            warnings.append(f"trained model produced {mine}/{n} {what} replies{original}")
+    failed_trained = count(trained_info, "failed")
+    failed_base = count(base_info, "failed")
+    if n >= 3 and failed_trained == n:
+        original = (
+            f" ({failed_base} of the original's failed too: {_tally(base_info)})"
+            if base_info is not None and failed_base
+            else ""
         )
-    elif loop_trained > 0 and (loop_trained / n) >= 0.5 and loop_trained >= loop_base:
         warnings.append(
-            f"severe repetition loops in {loop_trained}/{n} trained greedy example(s)"
-        )
-
-    # 3. Empty reply check.
-    if empty_trained > empty_base and (empty_trained >= 2 or (empty_trained / n) >= 0.2):
-        warnings.append(
-            f"trained model produced {empty_trained}/{n} empty greedy "
-            f"reply/replies (vs {empty_base}/{n} in original)"
-        )
-    elif empty_trained == n and not base_answers:
-        warnings.append(f"trained model produced empty output on all {n} greedy example(s)")
-
-    # 4. Garbage token collapse check.
-    if garbage_trained > garbage_base:
-        reasons = [
-            item["trained"]["garbage_reason"]
-            for item in per_example
-            if item["trained"]["garbage"] and item["trained"]["garbage_reason"]
-        ]
-        detail = f" ({reasons[0]})" if reasons else ""
-        warnings.append(
-            f"corrupted/garbage output detected in {garbage_trained}/{n} trained "
-            f"greedy example(s){detail}"
+            f"all {n} checked replies from the trained model failed: {_tally(trained_info)}{original}"
         )
 
     return GenerationSanity(
         n_examples=n,
-        eos_rate_base=eos_rate_base,
-        eos_rate_trained=eos_rate_trained,
-        loop_count_base=loop_base,
-        loop_count_trained=loop_trained,
-        empty_count_base=empty_base,
-        empty_count_trained=empty_trained,
-        garbage_count_base=garbage_base,
-        garbage_count_trained=garbage_trained,
+        eos_rate_base=_eos_rate(eos_base_seq, n) if base_info is not None else None,
+        eos_rate_trained=_eos_rate(eos_trained_seq, n),
+        loop_count_base=count(base_info, "loop"),
+        loop_count_trained=count(trained_info, "loop"),
+        empty_count_base=count(base_info, "empty"),
+        empty_count_trained=count(trained_info, "empty"),
+        garbage_count_base=count(base_info, "garbage"),
+        garbage_count_trained=count(trained_info, "garbage"),
+        failed_count_base=failed_base,
+        failed_count_trained=failed_trained,
+        failed_only_trained=only_trained,
+        failed_only_base=only_base,
+        p_value=p_value,
         passed=not warnings,
         warnings=warnings,
-        per_example=tuple(per_example),
+        per_example=per_example,
     )

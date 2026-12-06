@@ -1,321 +1,153 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { ActuatorClient, loadConnection, saveConnection } from "./api";
-import { AddonInstallModal } from "./components/AddonInstallModal";
-import { CommandPalette, type PaletteCommand } from "./components/CommandPalette";
-import {
-  IconCompare,
-  IconInspector,
-  IconPlay,
-  IconRefresh,
-  IconSidebar,
-} from "./components/Icons";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { abortEverything, ActuatorClient, ApiError, loadConnection, saveConnection } from "./api";
+import { AddonSheet } from "./components/AddonSheet";
+import { CommandPalette, type PaletteItem } from "./components/CommandPalette";
+import { IconInspector, IconSidebar } from "./components/Icons";
+import { Failure, type Where } from "./components/Refusal";
 import { Inspector, type InspectorTab } from "./components/Inspector";
+import { Confirm, type ConfirmRequest } from "./components/Sheet";
 import { Sidebar } from "./components/Sidebar";
-import { ProjectOverviewView } from "./views/ProjectOverviewView";
-import { qaPairsToJsonl, SetupView } from "./views/SetupView";
-import { TrainingView } from "./views/TrainingView";
-import { ResultsView } from "./views/ResultsView";
-import { CompareRunsView } from "./views/CompareRunsView";
-import { ChatView } from "./views/ChatView";
-import { ExportView } from "./views/ExportView";
-import { ModelsView } from "./views/ModelsView";
-import { AddonsView } from "./views/AddonsView";
-import { ServerView } from "./views/ServerView";
-import { isMacPlatform } from "./utils/verdict";
+import { AppContext, type AppValue, type PrimaryAction } from "./context";
+import { ALT, canInvoke, canReveal, invoke, isDesktop, isMac, MOD, onShellEvent, REVEAL_LABEL, revealOrCopy, setWindowTheme } from "./desktop";
+import { awaitsModel, changedCount, draftDirty, draftFromJob, emptyDraft, trainRequest } from "./draft";
+import { belongsTo, isRun, projectRuns, readRun, removalWords, runName, runNumber } from "./run";
+import { groupTitle, optionLabel, isSetting } from "./settings";
+import { errorText, lastPart, plural, stripPaths } from "./strings";
 import type {
-  ActiveSurface,
-  ActivityEntry,
   AddonInfo,
-  BootstrapState,
-  ChatSessionState,
+  BuiltinEnvironment,
   DoctorReport,
-  JobDocuments,
   JobSummary,
-  LiveRunProgress,
-  ModelCatalogEntry,
+  ModelsResponse,
+  Place,
   ProjectSummary,
   RecipeListing,
   ServerConnection,
+  SettingsState,
   SetupDraft,
   Stage,
   ThemePreference,
+  TrainOption,
   TrainPreviewResponse,
 } from "./types";
+import { ChatView } from "./views/ChatView";
+import { CompareView } from "./views/CompareView";
+import { ComputerView } from "./views/ComputerView";
+import { ExamplesView } from "./views/ExamplesView";
+import { ExportView } from "./views/ExportView";
+import { AddonsView } from "./views/AddonsView";
+import { KindSetupView } from "./views/KindSetupView";
+import { ModelsView } from "./views/ModelsView";
+import { ProjectView } from "./views/ProjectView";
+import { ResultsView } from "./views/ResultsView";
+import { SettingsView } from "./views/SettingsView";
+import { RunPlan, SetupView } from "./views/SetupView";
+import { TrainingView } from "./views/TrainingView";
 
-const STAGES: { id: Stage; label: string; shortcut: string }[] = [
-  { id: "setup", label: "Setup", shortcut: "1" },
-  { id: "training", label: "Training", shortcut: "2" },
-  { id: "results", label: "Verdict", shortcut: "3" },
-  { id: "chat", label: "Chat", shortcut: "4" },
-  { id: "export", label: "Export", shortcut: "5" },
+const STAGES: { id: Stage; label: string; menu: string }[] = [
+  { id: "setup", label: "Setup", menu: "stage_setup" },
+  { id: "training", label: "Training", menu: "stage_training" },
+  { id: "results", label: "Verdict", menu: "stage_results" },
+  { id: "chat", label: "Chat", menu: "stage_chat" },
+  { id: "export", label: "Export", menu: "stage_export" },
 ];
 
-const RUN_KINDS = ["train", "recipe", "resume", "search", "merge", "abliterate"];
-const CHAT_STORAGE_KEY = "actuator.chat.sessions.v1";
+/** The server's own sorting of an upload (`_upload_kind`), so a file opened from the Dock goes where a dropped one would. */
+const DOCUMENT_SUFFIXES = [".pdf", ".docx", ".pptx", ".xlsx", ".md", ".txt"];
+const IMAGE_SUFFIXES = [".png", ".jpg", ".jpeg", ".webp"];
 
-interface TauriInvokeWindow {
-  __TAURI__?: { core?: { invoke?: <T>(cmd: string) => Promise<T> } };
-  __ACTUATOR_SERVER__?: { baseUrl?: string; token?: string; ready?: boolean; error?: string | null };
-  __ACTUATOR_DESKTOP__?: { platform?: string };
-  __ACTUATOR_BOOTSTRAP__?: BootstrapState;
+/** The shell's install and start-up phases (`actuator:bootstrap`). */
+const BOOT_PHASES: Record<string, string> = {
+  downloading: "Downloading",
+  python: "Setting up Python",
+  installing: "Installing",
+  updating: "Updating",
+  starting: "Starting",
+};
+
+/** `get_server_info()`. */
+interface ServerInfo {
+  baseUrl?: string;
+  token?: string;
+  ready?: boolean;
+  error?: string | null;
+  bootstrap?: Bootstrap | null;
 }
 
-function pickDefaultModel(
-  doctor: DoctorReport | null,
-  models: ModelCatalogEntry[],
-  serverDefaultId?: string | null,
-): string {
-  if (doctor?.default_model?.id) return doctor.default_model.id;
-  if (serverDefaultId) return serverDefaultId;
-  const preferred = models.find((m) => m.id === "Qwen/Qwen3-4B");
-  if (preferred) return preferred.id;
-  return models[0]?.id || "Qwen/Qwen3-4B";
+interface Bootstrap {
+  stage?: string;
+  message?: string;
+  error?: string | null;
+  log_tail?: string | string[] | null;
 }
 
-function createEmptyDraft(defaultModel = "Qwen/Qwen3-4B"): SetupDraft {
-  return {
-    project: "",
-    inputMode: "upload",
-    pasteSubMode: "qa",
-    uploadedFile: null,
-    uploadedDoc: null,
-    qaPairs: [{ id: "q1", system: "", prompt: "", completion: "" }],
-    rawText: "",
-    rawFormat: "source.jsonl",
-    hubDataset: "",
-    columns: {},
-    docLocalModel: "",
-    docBackend: "ollama",
-    docEndpoint: "http://127.0.0.1:11434",
-    docMaxTokens: 1024,
-    docSamples: 1,
-    model: defaultModel,
-    goal: "auto",
-    teacherModel: "",
-    rlEnvironment: "",
-    rlReward: "",
-    preset: "balanced",
-    evalMode: "fast",
-    engine: "actuator",
-    adaptation: "lora",
-    strictGate: false,
-    rollingCheckpoints: true,
-    controlSafetyGuard: true,
-    controlPreserveKl: "",
-    controlReplayDataset: "",
-    controlReplayMix: "",
-    controlAdaptiveKl: false,
-    controlAdaptiveKlTarget: "0.15",
-    controlEarlyStop: false,
-    overrides: {},
-    againFrom: null,
-  };
+interface Command {
+  id: string;
+  label: string;
+  group: string;
+  /** What it acts on, when that is not the run in front (the palette shows it). */
+  detail?: string;
+  key?: string;
+  enabled: boolean;
+  run: () => void;
 }
 
-function hasDraftContent(draft: SetupDraft): boolean {
-  if (draft.project.trim()) return true;
-  if (draft.uploadedFile || draft.uploadedDoc) return true;
-  if (draft.hubDataset.trim()) return true;
-  if (draft.rawText.trim()) return true;
-  if (draft.qaPairs.some((p) => p.prompt.trim() || p.completion.trim())) return true;
-  if (draft.teacherModel.trim() || draft.rlEnvironment.trim() || draft.rlReward.trim()) return true;
-  if (Object.keys(draft.overrides).length > 0) return true;
-  return false;
+function stored(key: string, fallback: string): string {
+  try {
+    return localStorage.getItem(key) ?? fallback;
+  } catch {
+    return fallback;
+  }
 }
 
-function hasValidReplayMix(draft: SetupDraft): boolean {
-  const ratio = draft.controlReplayMix.trim();
-  const ds = draft.controlReplayDataset.trim();
-  if (ratio.includes(":")) {
-    const parts = ratio.split(":");
-    return Boolean(parts[0].trim()) && Number.isFinite(Number(parts[1]));
+function store(key: string, value: string) {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // Storage unavailable: the choice lasts this session.
   }
-  return Boolean(ds && ratio && Number.isFinite(Number(ratio)));
 }
 
-function hasValidNumber(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (!trimmed) return false;
-  const n = Number(trimmed);
-  return Number.isFinite(n) && n >= 0;
+function upsert(list: JobSummary[], job: JobSummary): JobSummary[] {
+  return list.some((j) => j.id === job.id) ? list.map((j) => (j.id === job.id ? job : j)) : [job, ...list];
 }
 
-function countChangedSettings(draft: SetupDraft): number {
-  let count = Object.keys(draft.overrides).length;
-  if (draft.evalMode !== "fast") count += 1;
-  if (draft.strictGate) count += 1;
-  if (!draft.rollingCheckpoints) count += 1;
-  if (draft.engine !== "actuator") count += 1;
-  if (draft.adaptation !== "lora") count += 1;
-  if (!draft.controlSafetyGuard) count += 1;
-  if (draft.controlAdaptiveKl) count += 1;
-  if (draft.controlEarlyStop) count += 1;
-  if (hasValidNumber(draft.controlPreserveKl)) count += 1;
-  if (hasValidReplayMix(draft)) count += 1;
-  if (draft.goal === "distill" && draft.teacherModel.trim()) count += 1;
-  if (draft.goal === "grpo" && (draft.rlEnvironment.trim() || draft.rlReward.trim())) count += 1;
-  return count;
+function editable(target: EventTarget | null): boolean {
+  const el = target as HTMLElement | null;
+  if (!el) return false;
+  return el.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName);
 }
 
-export function buildTrainRequest(
-  draft: SetupDraft,
-  doctor?: DoctorReport | null,
-): Record<string, unknown> | null {
-  const isFull = draft.adaptation === "full";
-  const effectivePreset = isFull && draft.preset === "low-memory" ? "balanced" : draft.preset;
-  const effectiveEngine =
-    draft.engine === "actuator"
-      ? undefined
-      : draft.engine;
-
-  const body: Record<string, unknown> = {
-    kind: "train",
-    project: draft.project.trim() || undefined,
-    model: draft.model.trim() || undefined,
-    mode: effectivePreset === "low-memory" ? undefined : effectivePreset,
-    recipe: effectivePreset === "low-memory" ? "low-memory" : undefined,
-    engine: effectiveEngine,
-    full_finetuning: isFull ? true : undefined,
-    no_eval: draft.evalMode === "none" ? true : undefined,
-    verify_export: draft.evalMode === "strict" ? true : undefined,
-    strict_gate: draft.strictGate ? true : undefined,
-    again_from: draft.againFrom || undefined,
-    columns: Object.keys(draft.columns).length > 0 ? draft.columns : undefined,
-  };
-
-  // Goal, Distill teacher, and RL (GRPO) environment / reward wiring
-  if (draft.goal === "distill") {
-    body.goal = "distill";
-    if (draft.teacherModel.trim()) {
-      body.teacher = draft.teacherModel.trim();
-    }
-  } else if (draft.goal === "grpo") {
-    // GRPO is selected automatically by compile_train when given an env:/vf:/harbor:
-    // environment or prompt-only rows with --reward (grpo is not a --goal value).
-    if (draft.rlReward.trim() && !draft.rlEnvironment.trim()) {
-      body.reward = draft.rlReward.trim();
-    }
-  } else if (draft.goal !== "auto") {
-    body.goal = draft.goal;
-  }
-
-  // Schema-valid overrides (strictly from the 46 accepted recipe keys)
-  const overrides: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(draft.overrides)) {
-    if (k.startsWith("control.")) continue;
-    if (k === "training.lora_r") {
-      overrides["lora.r"] = v;
-      continue;
-    }
-    if (k === "training.lora_alpha") {
-      overrides["lora.alpha"] = v;
-      continue;
-    }
-    if (k === "training.batch_size") {
-      overrides["training.per_device_train_batch_size"] = v;
-      continue;
-    }
-    overrides[k] = v;
-  }
-
-  // QLoRA uses schema-valid quantization ("affine4" on MLX, "nf4" on CUDA/TRL)
-  if (draft.adaptation === "qlora") {
-    const usesMlx =
-      draft.engine === "mlx" ||
-      (draft.engine === "actuator" && doctor?.device === "mps" && doctor?.engines?.mlx === null);
-    overrides.quantization = usesMlx ? "affine4" : "nf4";
-    if (usesMlx) {
-      body.engine = "mlx";
-    }
-  }
-
-  if (isFull) {
-    delete overrides.quantization;
-    for (const k of Object.keys(overrides)) {
-      if (k.startsWith("lora.") || k === "lora_args") delete overrides[k];
-    }
-  }
-
-  // Rolling checkpoints toggle: disabling sets save_steps=0 and clears save_total_limit
-  if (!draft.rollingCheckpoints) {
-    overrides["training.save_steps"] = 0;
-    overrides["training.save_total_limit"] = null;
-  }
-
-  if (Object.keys(overrides).length > 0) {
-    body.overrides = overrides;
-  }
-
-  // Closed-loop ML-native control parameters (matches both top-level CLI flags & control object)
-  const control: Record<string, unknown> = {};
-  if (hasValidNumber(draft.controlPreserveKl)) {
-    const val = Number(draft.controlPreserveKl.trim());
-    body.preserve_kl = val;
-    control.preserve_kl = val;
-  }
-  if (draft.controlAdaptiveKl) {
-    const target = hasValidNumber(draft.controlAdaptiveKlTarget)
-      ? Number(draft.controlAdaptiveKlTarget.trim())
-      : 0.15;
-    body.adaptive_kl = target;
-    control.adaptive_kl = target;
-    if (body.preserve_kl === undefined) {
-      body.preserve_kl = 0.1;
-      control.preserve_kl = 0.1;
-    }
-  }
-  if (draft.controlEarlyStop) {
-    body.early_stop = true;
-    control.early_stop = true;
-  }
-  if (!draft.controlSafetyGuard) {
-    control.safety = false;
-  }
-  if (hasValidReplayMix(draft)) {
-    const ratio = draft.controlReplayMix.trim();
-    const ds = draft.controlReplayDataset.trim();
-    const replaySpec = ratio.includes(":") ? ratio : `${ds}:${ratio}`;
-    body.replay_mix = replaySpec;
-    control.replay_mix = replaySpec;
-  }
-  if (Object.keys(control).length > 0) {
-    body.control = control;
-  }
-
-  // Data source (or managed RL environment when RL goal uses env:/vf:/harbor:)
-  if (draft.goal === "grpo" && draft.rlEnvironment.trim()) {
-    body.source_hub = draft.rlEnvironment.trim();
-    return body;
-  }
-
-  if (draft.inputMode === "upload") {
-    if (!draft.uploadedFile) return null;
-    body.source_path = draft.uploadedFile.path;
-    body.source_name = draft.uploadedFile.filename;
-  } else if (draft.inputMode === "paste") {
-    const text =
-      draft.pasteSubMode === "qa" ? qaPairsToJsonl(draft.qaPairs) : draft.rawText.trim();
-    if (!text) return null;
-    body.source_text = text;
-    body.source_name = draft.pasteSubMode === "qa" ? "examples.jsonl" : draft.rawFormat;
-  } else if (draft.inputMode === "hub") {
-    if (!draft.hubDataset.trim()) return null;
-    body.source_hub = draft.hubDataset.trim();
-  } else {
+/** The key's command id: ⌘ on macOS, Ctrl elsewhere, never both. */
+function keyCommand(e: KeyboardEvent): string | null {
+  const mod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+  if (!mod) return null;
+  if (e.altKey) {
+    if (e.code === "Digit0") return "toggle_inspector";
+    if (e.code === "KeyE") return "view.every_setting";
     return null;
   }
-  return body;
+  if (e.shiftKey) return null;
+  const k = e.key.toLowerCase();
+  if (k === "enter") return "run.train";
+  if (k === "n") return "new_project";
+  if (k === "k") return "command_palette";
+  if (k === "b") return "toggle_sidebar";
+  if (k === "d") return "project.compare";
+  if (k === ",") return "show_settings";
+  if (k === ".") return "run.cancel";
+  if (/^[1-5]$/.test(e.key)) return STAGES[Number(e.key) - 1].menu;
+  return null;
 }
 
-function loadPersistedChats(): Record<string, ChatSessionState> {
-  try {
-    const raw = sessionStorage.getItem(CHAT_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, ChatSessionState>;
-    return parsed && typeof parsed === "object" ? parsed : {};
-  } catch {
-    return {};
-  }
+/** What a cancelled training run leaves to carry on from. Its saved checkpoints stay, and the run
+ * can be resumed from them (`summary.resumable`); before its first training step there are none
+ * (while it gets its model its folder is discarded), and a run on a Mac's own engine keeps none. */
+function keptOnCancel(job: JobSummary): string {
+  const step = job.progress?.step;
+  if (job.trains_to_end) return "A run on this Mac's own engine keeps no progress to carry on from.";
+  if (typeof step !== "number" || step < 1) return "It has not trained a step yet, so there is nothing to carry on from.";
+  return "Any progress it saved stays in its folder, so Resume can carry on from it.";
 }
 
 export function App() {
@@ -323,328 +155,186 @@ export function App() {
   const client = useMemo(() => new ActuatorClient(connection), [connection]);
 
   const [theme, setTheme] = useState<ThemePreference>(() => {
-    const saved = localStorage.getItem("actuator.theme");
+    const saved = stored("actuator.theme", "system");
     return saved === "light" || saved === "dark" ? saved : "system";
   });
-
-  const [sidebarOpen, setSidebarOpen] = useState(() =>
-    typeof window === "undefined" ? true : window.innerWidth >= 880,
-  );
-  const [inspectorOpen, setInspectorOpen] = useState(() => {
-    try {
-      return localStorage.getItem("actuator.inspector") === "open";
-    } catch {
-      return false;
-    }
-  });
+  const [resolvedTheme, setResolvedTheme] = useState<"light" | "dark">("light");
+  const [sidebarOpen, setSidebarOpen] = useState(() => stored("actuator.sidebar", "open") === "open");
+  const [inspectorOpen, setInspectorOpen] = useState(() => stored("actuator.inspector", "closed") === "open");
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("settings");
+  const [inspectorFocus, setInspectorFocus] = useState<string | null>(null);
+  const [everySetting, setEverySetting] = useState(() => stored("actuator.every-setting", "off") === "on");
   const [paletteOpen, setPaletteOpen] = useState(false);
-  const [bootstrap, setBootstrap] = useState<BootstrapState | null>(() => {
-    const w = window as unknown as TauriInvokeWindow;
-    return w.__ACTUATOR_BOOTSTRAP__ && w.__ACTUATOR_BOOTSTRAP__.stage !== "ready"
-      ? w.__ACTUATOR_BOOTSTRAP__
-      : null;
-  });
 
+  const [bootstrap, setBootstrap] = useState<Bootstrap | null>(() => {
+    const b = (window as unknown as { __ACTUATOR_BOOTSTRAP__?: Bootstrap }).__ACTUATOR_BOOTSTRAP__;
+    return b && b.stage !== "ready" ? b : null;
+  });
   const [connected, setConnected] = useState(true);
+
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [jobs, setJobs] = useState<JobSummary[]>([]);
-  const [docsByJobId, setDocsByJobId] = useState<Record<string, JobDocuments>>({});
-  const [liveProgress, setLiveProgress] = useState<LiveRunProgress | null>(null);
-  const [models, setModels] = useState<ModelCatalogEntry[]>([]);
-  const [serverDefaultModel, setServerDefaultModel] = useState<string | null>(null);
+  const [catalog, setCatalog] = useState<ModelsResponse | null>(null);
   const [recipes, setRecipes] = useState<RecipeListing | null>(null);
   const [addons, setAddons] = useState<AddonInfo[]>([]);
   const [doctor, setDoctor] = useState<DoctorReport | null>(null);
-  const [activity, setActivity] = useState<ActivityEntry[]>([]);
+  const [settings, setSettings] = useState<SettingsState | null>(null);
+  const [options, setOptions] = useState<TrainOption[] | null>(null);
+  const [environments, setEnvironments] = useState<BuiltinEnvironment[] | null>(null);
 
-  const [surface, setSurface] = useState<ActiveSurface>({
-    kind: "project",
-    project: "New Project",
-    jobId: null,
-    stage: "setup",
-    overview: false,
-  });
-  const [comparePreselect, setComparePreselect] = useState<string[] | undefined>(undefined);
-  const [draft, setDraft] = useState<SetupDraft>(() => createEmptyDraft());
+  const [place, setPlace] = useState<Place>({ to: "setup", project: null, kind: "train" });
+  const [chatJobId, setChatJobId] = useState<string | null>(null);
+  const [exportFocus, setExportFocus] = useState<"push" | null>(null);
+  const [draft, setDraft] = useState<SetupDraft>(() => emptyDraft());
   const [preview, setPreview] = useState<TrainPreviewResponse | null>(null);
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const [submitError, setSubmitError] = useState<string | null>(null);
-  const [prefillChatPrompt, setPrefillChatPrompt] = useState<string | null>(null);
-  const [starterPrompts, setStarterPrompts] = useState<string[]>([]);
-  const [chatSessions, setChatSessions] = useState<Record<string, ChatSessionState>>(() =>
-    loadPersistedChats(),
-  );
+  const [submitError, setSubmitError] = useState<unknown>(null);
+  const [primary, setPrimary] = useState<PrimaryAction | null>(null);
+  const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
+  const [addonSheet, setAddonSheet] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ text: string; tone: "bad" | "neutral" } | { error: unknown; where: Where } | null>(null);
+  const [dragging, setDragging] = useState(false);
+  // Bumped when the server says its model list changed (`models.changed`: a recommendation it
+  // was still working out is known), so the list and the report are asked again.
+  const [modelsChanged, setModelsChanged] = useState(0);
+  const [prefillChat, setPrefillChat] = useState<string | null>(null);
 
-  const [addonModalName, setAddonModalName] = useState<string | null>(null);
-  const [addonCallback, setAddonCallback] = useState<(() => void) | null>(null);
 
-  const toggleInspector = useCallback((next?: boolean, tab?: InspectorTab) => {
-    if (tab) setInspectorTab(tab);
-    setInspectorOpen((prev) => {
-      const value = typeof next === "boolean" ? next : !prev;
-      try {
-        localStorage.setItem("actuator.inspector", value ? "open" : "closed");
-      } catch {
-        // Ignore storage errors.
-      }
-      return value;
-    });
+  // ---------------------------------------------------------------- shell bridge
+  const applyServer = useCallback((info: unknown) => {
+    const i = (info || {}) as { baseUrl?: string; token?: string; ready?: boolean };
+    if (!i.baseUrl) return;
+    setConnection((prev) =>
+      prev.mode === "remote" || (prev.baseUrl === i.baseUrl && prev.token === (i.token || ""))
+        ? prev
+        : { mode: "local", baseUrl: i.baseUrl!.replace(/\/+$/, ""), token: i.token || "" },
+    );
+    setBootstrap(null);
   }, []);
-
-  const updateChatSession = useCallback(
-    (key: string, updater: (prev: ChatSessionState) => ChatSessionState) => {
-      setChatSessions((prev) => {
-        const current: ChatSessionState = prev[key] || {
-          singleHistory: [],
-          compareTurns: [],
-          compareMode: false,
-        };
-        const updated = updater(current);
-        const next = { ...prev, [key]: updated };
-        try {
-          sessionStorage.setItem(CHAT_STORAGE_KEY, JSON.stringify(next));
-        } catch {
-          // Ignore storage quota errors.
-        }
-        return next;
-      });
-    },
-    [],
-  );
-
-  const pushActivity = useCallback((kind: string, summary: string) => {
-    setActivity((prev) => [
-      { id: `${Date.now()}-${Math.random()}`, at: new Date().toISOString(), kind, summary },
-      ...prev.slice(0, 59),
-    ]);
+  const applyBootstrap = useCallback((payload: unknown) => {
+    const b = (payload || {}) as Bootstrap;
+    setBootstrap(b.stage === "ready" ? null : b);
   }, []);
-
-  // Safe window-level drop hygiene: dropping a file outside the data card must never navigate away.
   useEffect(() => {
-    const preventNavigation = (e: DragEvent) => {
-      e.preventDefault();
-    };
-    window.addEventListener("dragover", preventNavigation);
-    window.addEventListener("drop", preventNavigation);
-    return () => {
-      window.removeEventListener("dragover", preventNavigation);
-      window.removeEventListener("drop", preventNavigation);
-    };
-  }, []);
+    const injected = (window as unknown as { __ACTUATOR_SERVER__?: { ready?: boolean } }).__ACTUATOR_SERVER__;
+    if (injected?.ready) applyServer(injected);
+    const offs = [
+      onShellEvent("actuator:server-ready", applyServer),
+      onShellEvent("actuator:bootstrap", applyBootstrap),
+      onShellEvent("actuator:quitting", () => abortEverything()),
+    ];
+    return () => offs.forEach((off) => off());
+  }, [applyServer, applyBootstrap]);
 
-  // Desktop Tauri bridge handshake (platform, managed local backend discovery, bootstrap status)
+  // ---------------------------------------------------------------- appearance
+  // One appearance for the page and the window: the window's material follows the choice too.
   useEffect(() => {
-    const w = window as unknown as TauriInvokeWindow;
-    if (w.__ACTUATOR_DESKTOP__?.platform) {
-      document.documentElement.dataset.desktop = w.__ACTUATOR_DESKTOP__.platform;
-    }
-
-    const applyServerInfo = (info?: { baseUrl?: string; token?: string; ready?: boolean }) => {
-      if (!info?.baseUrl) return;
-      setConnection((prev) => {
-        if (prev.mode === "remote") return prev;
-        if (prev.baseUrl === info.baseUrl && prev.token === (info.token || "")) return prev;
-        return { mode: "local", baseUrl: info.baseUrl!.replace(/\/+$/, ""), token: info.token || "" };
-      });
-      if (info.ready) setBootstrap(null);
-    };
-
-    const onServerReady = (ev: Event) => {
-      const detail = (ev as CustomEvent).detail as { baseUrl?: string; token?: string; ready?: boolean };
-      applyServerInfo(detail);
-    };
-    const onBootstrap = (ev: Event) => {
-      const detail = (ev as CustomEvent).detail as BootstrapState;
-      setBootstrap(detail.stage === "ready" ? null : detail);
-    };
-
-    window.addEventListener("actuator:server-ready", onServerReady);
-    window.addEventListener("actuator:bootstrap", onBootstrap);
-
-    const invoke = w.__TAURI__?.core?.invoke;
-    if (invoke) {
-      invoke<string>("get_platform")
-        .then((plat) => {
-          document.documentElement.dataset.desktop = plat;
-        })
-        .catch(() => {});
-      invoke<{ baseUrl: string; token: string; ready: boolean; error?: string | null }>(
-        "get_server_info",
-      )
-        .then((info) => {
-          if (info.ready && info.baseUrl) {
-            applyServerInfo(info);
-          } else if (info.error) {
-            setBootstrap({ stage: "error", message: info.error, progress: 0 });
-          }
-        })
-        .catch(() => {});
-    }
-
-    return () => {
-      window.removeEventListener("actuator:server-ready", onServerReady);
-      window.removeEventListener("actuator:bootstrap", onBootstrap);
-    };
-  }, []);
-
-  const handleRetryBackend = useCallback(() => {
-    const w = window as unknown as TauriInvokeWindow;
-    const invoke = w.__TAURI__?.core?.invoke;
-    setBootstrap({ stage: "starting", message: "Restarting local backend…", progress: 0.15 });
-    if (invoke) {
-      void invoke("restart_backend").catch((err: unknown) => {
-        setBootstrap({
-          stage: "error",
-          message: err instanceof Error ? err.message : "Could not restart backend.",
-          progress: 0,
-        });
-      });
-    } else {
-      window.location.reload();
-    }
-  }, []);
-
-  // Apply light / dark theme cleanly (including live system changes)
-  useEffect(() => {
-    localStorage.setItem("actuator.theme", theme);
-    const root = document.documentElement;
+    store("actuator.theme", theme);
+    setWindowTheme(theme === "system" ? null : theme);
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
     const sync = () => {
-      root.dataset.theme = theme === "system" ? (mq.matches ? "dark" : "light") : theme;
+      const next = theme === "system" ? (mq.matches ? "dark" : "light") : theme;
+      document.documentElement.dataset.theme = next;
+      setResolvedTheme(next);
     };
     sync();
     mq.addEventListener("change", sync);
     return () => mq.removeEventListener("change", sync);
   }, [theme]);
 
-  // Initial state hydration
-  const hydrateAll = useCallback(async () => {
-    try {
-      const [projRes, jobsRes, modelsRes, addonsRes, recipesRes] = await Promise.all([
-        client.projects(),
-        client.jobs(),
-        client.models(),
-        client.addons(),
-        client.recipes().catch(() => null),
-      ]);
-      setConnected(true);
-      setProjects(Array.isArray(projRes?.projects) ? projRes.projects : []);
-      setJobs(Array.isArray(jobsRes?.jobs) ? jobsRes.jobs : []);
-      const catalog = Array.isArray(modelsRes?.models) ? modelsRes.models : [];
-      setModels(catalog);
-      setServerDefaultModel(modelsRes.default?.id || null);
-      setAddons(Array.isArray(addonsRes?.addons) ? addonsRes.addons : []);
-      if (recipesRes) setRecipes(recipesRes);
-      if (modelsRes.default?.id) {
-        setDraft((prev) =>
-          prev.model ? prev : { ...prev, model: modelsRes.default.id || prev.model },
-        );
-      }
+  useEffect(() => store("actuator.sidebar", sidebarOpen ? "open" : "closed"), [sidebarOpen]);
+  useEffect(() => store("actuator.inspector", inspectorOpen ? "open" : "closed"), [inspectorOpen]);
+  useEffect(() => store("actuator.every-setting", everySetting ? "on" : "off"), [everySetting]);
+
+  // ---------------------------------------------------------------- the server's lists
+  const refreshProjects = useCallback(() => {
+    client
+      .projects()
+      .then((r) => setProjects(r.projects))
+      .catch(() => {});
+  }, [client]);
+  const refreshAddons = useCallback(() => {
+    client
+      .addons()
+      .then((r) => setAddons(r.addons))
+      .catch(() => {});
+  }, [client]);
+  const refreshDoctor = useCallback(
+    (fresh = false) => {
       client
-        .doctor(false)
-        .then((doc) => {
-          setDoctor(doc);
-        })
+        .doctor(fresh)
+        .then(setDoctor)
         .catch(() => {});
-    } catch {
-      setConnected(false);
-    }
+    },
+    [client],
+  );
+
+  const refreshSettings = useCallback(() => {
+    client.settings().then(setSettings, () => setSettings(null));
   }, [client]);
 
   useEffect(() => {
-    void hydrateAll();
-  }, [hydrateAll]);
-
-  // Hydrate verified receipt documents for finished runs so Sidebar, Overview, Compare,
-  // Verdict, and Export all reflect real integrity status, heldout counts, and generation warnings.
-  useEffect(() => {
-    const finishedToLoad = jobs
-      .filter((j) => j.status === "finished" && RUN_KINDS.includes(j.kind) && !docsByJobId[j.id])
-      .slice(0, 12);
-    if (finishedToLoad.length === 0) return;
-    let active = true;
-    for (const run of finishedToLoad) {
-      client
-        .jobDocuments(run.id)
-        .then((d) => {
-          if (active) {
-            setDocsByJobId((prev) => (prev[run.id] ? prev : { ...prev, [run.id]: d }));
-          }
-        })
-        .catch(() => {});
-    }
+    let live = true;
+    void Promise.allSettled([client.projects(), client.jobs()]).then(([p, j]) => {
+      if (!live) return;
+      setConnected(p.status === "fulfilled" || j.status === "fulfilled");
+      if (p.status === "fulfilled") setProjects(p.value.projects);
+      if (j.status === "fulfilled") setJobs(j.value.jobs);
+    });
+    client.recipes().then((r) => live && setRecipes(r), () => {});
+    client.trainOptions().then(
+      (o) => {
+        if (!live) return;
+        setOptions(Array.isArray(o.options) ? o.options : null);
+        setEnvironments(Array.isArray(o.environments) ? o.environments : null);
+      },
+      () => live && (setOptions(null), setEnvironments(null)),
+    );
+    refreshAddons();
+    refreshDoctor();
+    refreshSettings();
     return () => {
-      active = false;
+      live = false;
     };
-  }, [client, jobs, docsByJobId]);
+  }, [client, refreshAddons, refreshDoctor, refreshSettings]);
 
-  // Global real-time SSE event stream (/v0/events)
+  // Live job and project changes (/v0/events).
   useEffect(() => {
     const ctrl = new AbortController();
     let active = true;
-
-    const connect = async () => {
+    const loop = async () => {
       while (active) {
         try {
           await client.consumeSse("/v0/events", {
             signal: ctrl.signal,
             onEvent: (ev) => {
               setConnected(true);
-              const payload = ev.data as Record<string, unknown>;
+              const data = (ev.data || {}) as Record<string, unknown>;
               if (ev.event === "connected") {
-                if (Array.isArray(payload.jobs)) setJobs(payload.jobs as JobSummary[]);
-                if (Array.isArray(payload.projects))
-                  setProjects(payload.projects as ProjectSummary[]);
+                if (Array.isArray(data.jobs)) setJobs(data.jobs as JobSummary[]);
+                if (Array.isArray(data.projects)) setProjects(data.projects as ProjectSummary[]);
               } else if (ev.event === "job.created" || ev.event === "job.updated") {
-                const updated = payload.job as JobSummary | undefined;
-                if (updated) {
-                  setJobs((prev) => {
-                    const exists = prev.some((j) => j.id === updated.id);
-                    return exists
-                      ? prev.map((j) => (j.id === updated.id ? updated : j))
-                      : [updated, ...prev];
-                  });
-                  if (updated.status === "finished") {
-                    // Refresh verified documents for newly finished jobs.
-                    setDocsByJobId((prev) => {
-                      const next = { ...prev };
-                      delete next[updated.id];
-                      return next;
-                    });
-                  }
-                  pushActivity(
-                    ev.event === "job.created" ? "Job started" : "Job update",
-                    `${updated.kind} (${updated.id.slice(0, 6)}) → ${updated.status}`,
-                  );
-                  client
-                    .projects()
-                    .then((r) => setProjects(r.projects))
-                    .catch(() => {});
-                }
-              } else if (ev.event === "job.removed" && typeof payload.id === "string") {
-                setJobs((prev) => prev.filter((j) => j.id !== payload.id));
-                client
-                  .projects()
-                  .then((r) => setProjects(r.projects))
-                  .catch(() => {});
+                const job = data.job as JobSummary | undefined;
+                if (job) setJobs((prev) => upsert(prev, job));
+                refreshProjects();
+              } else if (ev.event === "job.removed" && typeof data.id === "string") {
+                const id = data.id;
+                setJobs((prev) => prev.filter((j) => j.id !== id));
+                refreshProjects();
               } else if (ev.event === "project.renamed") {
-                client
-                  .projects()
-                  .then((r) => setProjects(r.projects))
-                  .catch(() => {});
+                refreshProjects();
               } else if (ev.event === "addon.done") {
-                pushActivity("Add-on", `${String(payload.addon)} → ${String(payload.status)}`);
-                client
-                  .addons()
-                  .then((r) => setAddons(r.addons))
-                  .catch(() => {});
-                client
-                  .doctor(true)
-                  .then(setDoctor)
-                  .catch(() => {});
+                refreshAddons();
+                refreshDoctor(true);
+              } else if (ev.event === "addons.changed") {
+                // The server learned something about an add-on after it listed them (a download size).
+                refreshAddons();
+              } else if (ev.event === "models.changed") {
+                // The listed models' recommendation and fit here, which the report carries too.
+                setModelsChanged((n) => n + 1);
+                refreshDoctor();
               }
             },
           });
@@ -656,1023 +346,995 @@ export function App() {
         await new Promise((r) => setTimeout(r, 2500));
       }
     };
-    const onBeforeUnload = () => {
-      active = false;
-      ctrl.abort();
-    };
-    window.addEventListener("beforeunload", onBeforeUnload);
-    void connect();
+    void loop();
     return () => {
-      window.removeEventListener("beforeunload", onBeforeUnload);
       active = false;
       ctrl.abort();
     };
-  }, [client, pushActivity]);
+  }, [client, refreshProjects, refreshAddons, refreshDoctor]);
 
-  // Debounced in-process recipe preview (<50ms backend) — NEVER swallow errors!
+  // ---------------------------------------------------------------- where the window is
+  const jobById = useMemo(() => new Map(jobs.map((j) => [j.id, j])), [jobs]);
+  const placeJob = place.to === "run" ? jobById.get(place.jobId) ?? null : null;
+  const selectedProject: string | null =
+    place.to === "project" || place.to === "compare" || place.to === "examples"
+      ? place.project
+      : place.to === "setup"
+        ? place.project
+        : placeJob?.project ?? null;
+
+  const modelRuns = useMemo(
+    () =>
+      jobs
+        .filter((j) => readRun(j).hasModel)
+        .sort((a, b) => (b.finished_at || b.created_at).localeCompare(a.finished_at || a.created_at)),
+    [jobs],
+  );
+  const chatJob = place.to === "run" && place.stage === "chat" ? placeJob : place.to === "chat" ? (chatJobId ? jobById.get(chatJobId) ?? null : modelRuns[0] ?? null) : null;
+
+  // The run in front: the shown run, else the shown project's newest.
+  const focusRun: JobSummary | null = useMemo(() => {
+    if (placeJob) return placeJob;
+    if (selectedProject && place.to !== "setup") {
+      const runs = projectRuns(jobs, selectedProject);
+      return runs[runs.length - 1] ?? null;
+    }
+    return null;
+  }, [placeJob, selectedProject, place.to, jobs]);
+
+  // A run removed elsewhere leaves its page.
   useEffect(() => {
-    const req = buildTrainRequest(draft, doctor);
-    if (!req) {
+    if (place.to === "run" && jobs.length > 0 && !jobById.has(place.jobId)) {
+      setPlace(selectedProject ? { to: "project", project: selectedProject } : { to: "setup", project: null, kind: "train" });
+    }
+  }, [place, jobs.length, jobById, selectedProject]);
+
+  const go = useCallback((next: Place) => {
+    setPlace(next);
+    setPaletteOpen(false);
+  }, []);
+
+  const openRun = useCallback(
+    (job: JobSummary) => {
+      const reading = readRun(job);
+      const stage: Stage = reading.phase !== "ended" || !isRun(job) ? "training" : "results";
+      go({ to: "run", jobId: job.id, stage });
+    },
+    [go],
+  );
+
+  const upsertJob = useCallback((job: JobSummary) => setJobs((prev) => upsert(prev, job)), []);
+  const ask = useCallback((request: ConfirmRequest) => setConfirm(request), []);
+  const say = useCallback((text: string, tone: "bad" | "neutral" = "bad") => setNotice({ text, tone }), []);
+  const fail = useCallback((error: unknown, where: Where) => setNotice({ error, where }), []);
+
+  // A notice goes after a while; a failure stays until dismissed, so its actions can be used.
+  useEffect(() => {
+    if (!notice || "error" in notice) return;
+    const t = setTimeout(() => setNotice(null), 8000);
+    return () => clearTimeout(t);
+  }, [notice]);
+
+  // ---------------------------------------------------------------- the training draft
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+
+  const startDraft = useCallback(
+    (next: SetupDraft) => {
+      const apply = () => {
+        setDraft(next);
+        setPreview(null);
+        setSubmitError(null);
+        go({ to: "setup", project: next.project || null, kind: "train" });
+      };
+      if (draftDirty(draftRef.current)) {
+        ask({
+          title: "Start a new training run?",
+          message: "The examples and settings typed for the run you were setting up will be discarded.",
+          confirm: "Discard and Start New",
+          danger: true,
+          run: apply,
+        });
+      } else apply();
+    },
+    [ask, go],
+  );
+
+  const trainAgain = useCallback(
+    (job: JobSummary, change?: (d: SetupDraft) => SetupDraft) => {
+      // A recipe file's run is set up by its file: it runs again from the same one.
+      if (job.kind === "recipe") {
+        go({ to: "setup", project: job.project ?? null, kind: "recipe", from: job.id });
+        return;
+      }
+      const next = draftFromJob(job, options);
+      startDraft(change ? change(next) : next);
+    },
+    [go, options, startDraft],
+  );
+
+  const removeRun = useCallback(
+    (job: JobSummary, what?: string) => {
+      ask({
+        title: `Remove ${job.project ? `${job.project} · ` : ""}${what ?? runName(job)}?`,
+        // The folder the projects are kept in is the server's own (its root): what is outside it stays.
+        message: `${removalWords(job, jobs, settings?.runs_folder.value ?? null)} This cannot be undone.`,
+        confirm: "Remove",
+        danger: true,
+        run: () => {
+          client.deleteJob(job.id).then(
+            () => {
+              // Removed, with every job that belongs to it (each also arrives as `job.removed`).
+              setJobs((prev) => prev.filter((j) => j.id !== job.id && !belongsTo(j, job, prev)));
+              refreshProjects();
+            },
+            (err) => fail(err, { failed: isRun(job) ? "Can't remove this run" : "Can't remove it" }),
+          );
+        },
+      });
+    },
+    [ask, client, jobs, settings, refreshProjects, fail],
+  );
+
+  const requestAddon = useCallback((name: string) => setAddonSheet(name), []);
+  /** The one way the engine install opens: Setup, Start Training, and the chat's button at integration. */
+  const installEngine = useCallback(() => requestAddon("engine"), [requestAddon]);
+
+  const openSettingInInspector = useCallback(
+    (name: string) => {
+      if (place.to !== "setup" || place.kind !== "train") go({ to: "setup", project: draftRef.current.project || null, kind: "train" });
+      setInspectorTab("settings");
+      setInspectorFocus(name);
+      setInspectorOpen(true);
+    },
+    [go, place],
+  );
+
+  // Each add-on usable now, as one value (`usable` in the context): installed, or the engine ready
+  // to train with a part still to install. It changes when one becomes usable and again when it is
+  // whole, and every request an add-on's absence can refuse is asked again then.
+  const usable = useMemo(
+    () =>
+      addons
+        .filter((a) => a.installed || a.ready === true)
+        .map((a) => (a.installed ? a.name : `${a.name}:ready`))
+        .sort()
+        .join(","),
+    [addons],
+  );
+
+  // The model list and its recommendation for this computer, which the engine's install can change,
+  // and which the server may still be working out (`models.changed`): a model the person did not
+  // choose follows the new recommendation (`draftModel`).
+  useEffect(() => {
+    let live = true;
+    client.models().then((m) => live && setCatalog(m), () => {});
+    return () => {
+      live = false;
+    };
+  }, [client, usable, modelsChanged]);
+
+  // A refusal Start Training met is over once an add-on becomes usable: Start is pressed again on a clean page.
+  useEffect(() => setSubmitError(null), [usable]);
+
+  // The plan preview, debounced; a refusal is shown, never swallowed. Asked again when an add-on
+  // becomes usable, so a plan refused for want of it moves on. A draft with no model chosen waits,
+  // checking, for the server's recommendation (`awaitsModel`), and cannot start until it has a
+  // model (`request.missing`).
+  const request = useMemo(() => trainRequest(draft, options, catalog), [draft, options, catalog]);
+  useEffect(() => {
+    if (!request.body) {
+      setPreview(null);
+      setPreviewError(null);
+      setPreviewLoading(false);
+      return;
+    }
+    let live = true;
+    setPreviewLoading(true);
+    if (awaitsModel(request.body, options, catalog)) {
       setPreview(null);
       setPreviewError(null);
       return;
     }
-    let cancelled = false;
-    setPreviewLoading(true);
-    const timer = setTimeout(async () => {
-      try {
-        const res = await client.trainPreview(req);
-        if (!cancelled) {
+    const t = setTimeout(() => {
+      client.trainPreview(request.body!).then(
+        (res) => {
+          if (!live) return;
           setPreview(res);
           setPreviewError(null);
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setPreview(null);
-          setPreviewError((err as Error).message || "Recipe preview failed.");
-        }
-      } finally {
-        if (!cancelled) setPreviewLoading(false);
-      }
-    }, 280);
+          setPreviewLoading(false);
+        },
+        (err) => {
+          if (!live) return;
+          if (err instanceof ApiError && err.refusal) {
+            setPreview({ recipe: null, settings: null, split: null, command: null, estimate: null, refused: err.refusal, plan: null });
+            setPreviewError(null);
+          } else {
+            setPreview(null);
+            setPreviewError(err instanceof ApiError && err.status === 0 ? "Actuator is not answering." : errorText(err));
+          }
+          setPreviewLoading(false);
+        },
+      );
+    }, 300);
     return () => {
-      cancelled = true;
-      clearTimeout(timer);
+      live = false;
+      clearTimeout(t);
     };
-  }, [client, draft, doctor]);
+  }, [client, request, usable, options, catalog]);
 
-  const startNewProject = useCallback(
-    (force = false) => {
-      if (!force && hasDraftContent(draft)) {
-        const confirmed = window.confirm(
-          "Discard the current setup draft and start a new training run?",
-        );
-        if (!confirmed) return;
+  const startTraining = useCallback(async () => {
+    if (!request.body || request.missing) return;
+    setSubmitting(true);
+    setSubmitError(null);
+    try {
+      const created = await client.createJob(request.body);
+      upsertJob(created);
+      refreshProjects();
+      setDraft(emptyDraft());
+      setPreview(null);
+      go({ to: "run", jobId: created.id, stage: "training" });
+    } catch (err) {
+      setSubmitError(err);
+    } finally {
+      setSubmitting(false);
+    }
+  }, [client, go, refreshProjects, request, upsertJob]);
+
+  // ---------------------------------------------------------------- a file dropped on the window
+  const startFromFile = useCallback(
+    async (file: File) => {
+      say(`Sending ${file.name}…`, "neutral");
+      try {
+        const record = await client.uploadFile(file);
+        if (record.kind === "image") {
+          say("Drop a file of examples or documents to start a project from it.");
+          return;
+        }
+        setNotice(null);
+        const stem = record.filename.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").trim();
+        const next = emptyDraft(stem);
+        next.source =
+          record.kind === "document"
+            ? { type: "documents", path: record.path, name: record.filename, size: record.size_bytes }
+            : { type: "file", path: record.path, name: record.filename, size: record.size_bytes };
+        startDraft(next);
+      } catch (err) {
+        fail(err, { failed: `Can't open ${file.name}` });
       }
-      setDraft(createEmptyDraft(pickDefaultModel(doctor, models, serverDefaultModel)));
-      setSubmitError(null);
-      setPreviewError(null);
-      setSurface({
-        kind: "project",
-        project: "New Project",
-        jobId: null,
-        stage: "setup",
-        overview: false,
+    },
+    [client, say, fail, startDraft],
+  );
+
+  useEffect(() => {
+    const hasFiles = (e: DragEvent) => Array.from(e.dataTransfer?.types || []).includes("Files");
+    const onEnter = (e: DragEvent) => {
+      if (hasFiles(e)) setDragging(true);
+    };
+    const onOver = (e: DragEvent) => {
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = hasFiles(e) ? "copy" : "none";
+    };
+    const onLeave = (e: DragEvent) => {
+      if (!e.relatedTarget) setDragging(false);
+    };
+    const onDrop = (e: DragEvent) => {
+      const taken = e.defaultPrevented; // a field that takes drops itself (chat's image) handled it
+      e.preventDefault(); // a drop never replaces the page
+      setDragging(false);
+      if (taken) return;
+      const file = e.dataTransfer?.files?.[0];
+      if (file) void startFromFile(file);
+    };
+    window.addEventListener("dragenter", onEnter);
+    window.addEventListener("dragover", onOver);
+    window.addEventListener("dragleave", onLeave);
+    window.addEventListener("drop", onDrop);
+    return () => {
+      window.removeEventListener("dragenter", onEnter);
+      window.removeEventListener("dragover", onOver);
+      window.removeEventListener("dragleave", onLeave);
+      window.removeEventListener("drop", onDrop);
+    };
+  }, [startFromFile]);
+
+  // Files dropped on the Dock icon or handed over by a second launch (`actuator:open-files`): like a drop on the
+  // window, the first file starts a project; the shell's server is on this computer, so its path is used as it is.
+  useEffect(
+    () =>
+      onShellEvent("actuator:open-files", (payload) => {
+        const paths = ((payload as { paths?: unknown } | null)?.paths ?? []) as unknown[];
+        const files = paths.filter((p): p is string => typeof p === "string" && p.length > 0);
+        if (files.length === 0) return;
+        if (connection.mode === "remote") {
+          say("This app is training on another computer, which cannot read files on this one. Drop the file on the window instead.");
+          return;
+        }
+        const path = files[0];
+        const name = lastPart(path);
+        const suffix = (/\.[^.]+$/.exec(name)?.[0] ?? "").toLowerCase();
+        if (IMAGE_SUFFIXES.includes(suffix)) {
+          say("Drop a file of examples or documents to start a project from it.");
+          return;
+        }
+        const next = emptyDraft(name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").trim());
+        next.source = DOCUMENT_SUFFIXES.includes(suffix) ? { type: "documents", path, name, size: null } : { type: "file", path, name, size: null };
+        startDraft(next);
+        if (files.length > 1) say(`Started from ${name}. Open the other files one at a time.`, "neutral");
+      }),
+    [startDraft, connection.mode, say],
+  );
+
+  // ---------------------------------------------------------------- stages
+  const placeReading = placeJob ? readRun(placeJob) : null;
+  const stagesShown = (place.to === "setup" && place.kind === "train") || (place.to === "run" && placeJob !== null && isRun(placeJob));
+  const stageEnabled = (stage: Stage): boolean => {
+    if (place.to === "setup") return stage === "setup";
+    if (!placeJob || !placeReading) return false;
+    if (stage === "setup" || stage === "training") return true;
+    if (stage === "results") return placeReading.phase === "ended";
+    return placeReading.hasModel;
+  };
+  const activeStage: Stage | null = place.to === "setup" ? "setup" : place.to === "run" ? place.stage : null;
+  const goStage = useCallback(
+    (stage: Stage) => {
+      if (place.to === "run") go({ ...place, stage });
+    },
+    [go, place],
+  );
+
+  // ---------------------------------------------------------------- commands (menus, keys, ⌘K)
+  const runningJob = jobs.find((j) => j.status === "running") ?? null;
+  const stopTarget = placeJob && readRun(placeJob).canStop ? placeJob : runningJob && readRun(runningJob).canStop ? runningJob : null;
+  // A run already being cancelled is offered no second cancel: on screen it disables the command, elsewhere it is passed over.
+  const open = (j: JobSummary) => j.status !== "finished" && !readRun(j).cancelling;
+  const cancelTarget =
+    placeJob && placeJob.status !== "finished"
+      ? open(placeJob) ? placeJob : null
+      : jobs.find((j) => j.status === "running" && open(j)) ?? jobs.find((j) => j.status === "queued" && open(j)) ?? null;
+  const focusReading = focusRun ? readRun(focusRun) : null;
+  const jobTitle = (j: JobSummary) => `${j.project ? `${j.project} · ` : ""}${runName(j)}`;
+  const projectRunCount = selectedProject ? projectRuns(jobs, selectedProject).length : 0;
+
+  const newTraining = useCallback(() => startDraft(emptyDraft()), [startDraft]);
+  const compare = useCallback(() => {
+    if (!selectedProject) return;
+    const runs = projectRuns(jobs, selectedProject).filter((j) => readRun(j).phase === "ended");
+    go({ to: "compare", project: selectedProject, ids: runs.slice(-2).map((j) => j.id) });
+  }, [go, jobs, selectedProject]);
+
+  // A command acts on the run on screen as its own button does; on any other run (from a menu or a
+  // key, with another page in front) it names that run and asks first.
+  const stopKeep = useCallback(
+    (job: JobSummary) => {
+      const stop = () => client.stopJob(job.id).then(upsertJob, (err) => fail(err, { failed: "Can't stop it" }));
+      if (job.id === placeJob?.id) return void stop();
+      const p = readRun(job).progress;
+      const at = p?.step != null ? ` It is at step ${p.step}${p.total_steps != null ? ` of ${p.total_steps}` : ""}.` : "";
+      ask({
+        title: `Stop and keep ${jobTitle(job)}?`,
+        message: `${jobTitle(job)} is not the run on screen.${at} It stops at the end of the step it is on, and what it has learned by then is kept and judged. Stopping cannot be undone.`,
+        confirm: "Stop and Keep",
+        cancel: "Keep Training",
+        danger: true,
+        run: () => void stop(),
       });
     },
-    [draft, doctor, models, serverDefaultModel],
+    [ask, client, fail, upsertJob, placeJob, jobs],
   );
-
-  const jobsById = useMemo(() => Object.fromEntries(jobs.map((j) => [j.id, j])), [jobs]);
-
-  const activeProjectName =
-    surface.kind === "project" ? surface.project : draft.project || "New Project";
-  const activeProjectSummary = useMemo(
-    () => projects.find((p) => p.name === activeProjectName) || null,
-    [projects, activeProjectName],
-  );
-  const activeJob =
-    surface.kind === "project" && surface.jobId ? jobsById[surface.jobId] || null : null;
-
-  const projectRuns = useMemo(
-    () =>
-      jobs.filter(
-        (j) =>
-          (j.project || "Default Project") === activeProjectName && RUN_KINDS.includes(j.kind),
-      ),
-    [jobs, activeProjectName],
-  );
-  const projectExports = useMemo(
-    () =>
-      jobs.filter(
-        (j) =>
-          (j.project || "Default Project") === activeProjectName &&
-          ["export", "push", "merge", "abliterate"].includes(j.kind),
-      ),
-    [jobs, activeProjectName],
-  );
-
-  const runNumberById = useMemo(() => {
-    const map: Record<string, number> = {};
-    projectRuns.forEach((r, idx) => {
-      map[r.id] = projectRuns.length - idx;
-    });
-    return map;
-  }, [projectRuns]);
-
-  const activeRunNumber = activeJob ? runNumberById[activeJob.id] || null : null;
-  const runningJob = useMemo(
-    () => jobs.find((j) => j.status === "running") || jobs.find((j) => j.status === "queued") || null,
-    [jobs],
-  );
-  const changedCount = useMemo(() => countChangedSettings(draft), [draft]);
-
-  // Keep live sidebar step progress updated even when user navigates away from TrainingView
-  useEffect(() => {
-    if (!runningJob || runningJob.status !== "running") {
-      setLiveProgress(null);
-      return;
-    }
-    const isViewingThisTraining =
-      surface.kind === "project" &&
-      !surface.overview &&
-      !surface.compare &&
-      surface.stage === "training" &&
-      surface.jobId === runningJob.id;
-    if (isViewingThisTraining) return;
-
-    let active = true;
-    const poll = () => {
-      client
-        .jobMetrics(runningJob.id, 0)
-        .then((res) => {
-          if (!active || !Array.isArray(res.rows) || res.rows.length === 0) return;
-          const last = res.rows[res.rows.length - 1] as Record<string, unknown>;
-          const step = typeof last.step === "number" ? last.step : null;
-          const maxSteps =
-            typeof last.max_steps === "number"
-              ? last.max_steps
-              : typeof last.total_steps === "number"
-                ? last.total_steps
-                : null;
-          const loss = typeof last.loss === "number" ? last.loss : null;
-          const progress =
-            step !== null && maxSteps && maxSteps > 0 ? Math.min(1, step / maxSteps) : null;
-          setLiveProgress({
-            jobId: runningJob.id,
-            step,
-            maxSteps,
-            loss,
-            progress,
-            etaSeconds: null,
-          });
-        })
-        .catch(() => {});
-    };
-    poll();
-    const interval = setInterval(poll, 3000);
-    return () => {
-      active = false;
-      clearInterval(interval);
-    };
-  }, [client, runningJob, surface]);
-
-  const canStartFromSetup = useMemo(() => {
-    if (submitting) return false;
-    if (draft.inputMode === "documents") {
-      return Boolean(draft.uploadedDoc && draft.docLocalModel);
-    }
-    if (preview?.refused || previewError) return false;
-    return buildTrainRequest(draft, doctor) !== null;
-  }, [draft, doctor, preview, previewError, submitting]);
-
-  const handleStartTrain = useCallback(async () => {
-    const body = buildTrainRequest(draft, doctor);
-    if (!body) return;
-    setSubmitting(true);
-    setSubmitError(null);
-    try {
-      const created = await client.createJob(body);
-      const proj = created.project || draft.project || "Default Project";
-      setSurface({
-        kind: "project",
-        project: proj,
-        jobId: created.id,
-        stage: "training",
-        overview: false,
+  const cancelRun = useCallback(
+    (job: JobSummary) => {
+      const queued = job.status === "queued";
+      const elsewhere = job.id === placeJob?.id ? "" : `${jobTitle(job)} is not the run on screen. `;
+      ask({
+        title: `Cancel ${jobTitle(job)}?`,
+        message: queued
+          ? `${elsewhere}It has not started yet; it is taken off the queue.`
+          : ["train", "recipe", "resume"].includes(job.kind)
+            ? `${elsewhere}It stops now and no model is made from it. ${keptOnCancel(job)}${readRun(job).canStop ? " Stop and Keep keeps what it learned so far instead." : ""}`
+            : `${elsewhere}It stops now and nothing it has made is kept.`,
+        confirm: queued ? "Cancel It" : "Cancel Now",
+        cancel: queued ? "Keep It Queued" : "Keep Running",
+        danger: true,
+        run: () => {
+          client.cancelJob(job.id).then(upsertJob, (err) => fail(err, { failed: "Can't cancel it" }));
+        },
       });
-    } catch (err) {
-      setSubmitError((err as Error).message);
-    } finally {
-      setSubmitting(false);
-    }
-  }, [client, draft, doctor]);
+    },
+    [ask, client, fail, upsertJob, placeJob, jobs],
+  );
+  const resume = useCallback(
+    (job: JobSummary) => {
+      client.createJob({ kind: "resume", job: job.id, project: job.project }).then(
+        (created) => {
+          upsertJob(created);
+          go({ to: "run", jobId: created.id, stage: "training" });
+        },
+        (err) => fail(err, "start"),
+      );
+    },
+    [client, go, fail, upsertJob],
+  );
 
-  const handleStartGenerateDocs = useCallback(async () => {
-    if (!draft.uploadedDoc) return;
-    setSubmitting(true);
-    setSubmitError(null);
-    try {
-      const maxNewTokens = Math.max(64, Math.round(Number(draft.docMaxTokens) || 1024));
-      const samples = Math.max(1, Math.round(Number(draft.docSamples) || 1));
-      const specLines = [
-        `backend: ${draft.docBackend}`,
-        `model: ${JSON.stringify(draft.docLocalModel)}`,
-        draft.docBackend === "ollama" ? `endpoint: ${JSON.stringify(draft.docEndpoint)}` : "",
-        `samples: ${samples}`,
-        `max_new_tokens: ${maxNewTokens}`,
-      ].filter(Boolean);
-      const created = await client.createJob({
-        kind: "generate",
-        project: draft.project.trim() || undefined,
-        documents: draft.uploadedDoc.path,
-        source_text: specLines.join("\n") + "\n",
-      });
-      const proj = created.project || draft.project || "Default Project";
-      setSurface({
-        kind: "project",
-        project: proj,
-        jobId: created.id,
-        stage: "training",
-        overview: false,
-      });
-    } catch (err) {
-      setSubmitError((err as Error).message);
-    } finally {
-      setSubmitting(false);
-    }
-  }, [client, draft]);
-
-  const isSetupStage =
-    surface.kind === "project" && !surface.overview && !surface.compare && surface.stage === "setup";
-
-  // Native Tauri menu listener + platform-respectful global keyboard shortcuts
-  useEffect(() => {
-    const dispatchMenu = (id: string) => {
-      if (id === "new_project") startNewProject(false);
-      else if (id === "command_palette") setPaletteOpen((v) => !v);
-      else if (id === "toggle_sidebar") setSidebarOpen((v) => !v);
-      else if (id === "toggle_inspector") toggleInspector();
-      else if (id === "show_models") setSurface({ kind: "library", page: "models" });
-      else if (id === "show_addons") setSurface({ kind: "library", page: "addons" });
-      else if (id === "show_server") setSurface({ kind: "library", page: "server" });
-      else if (id === "compare_runs") {
-        setSurface((prev) =>
-          prev.kind === "project" ? { ...prev, overview: false, compare: !prev.compare } : prev,
-        );
-      } else if (id.startsWith("stage_")) {
-        const st = id.slice("stage_".length) as Stage;
-        setSurface((prev) =>
-          prev.kind === "project" ? { ...prev, stage: st, overview: false, compare: false } : prev,
-        );
-      }
-    };
-
-    const onMenu = (ev: Event) => {
-      const id = String((ev as CustomEvent).detail || "");
-      if (id) dispatchMenu(id);
-    };
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      // On macOS, bind shortcuts strictly to Command (metaKey) so Control+N/B/K continue
-      // working natively inside text inputs. On Windows/Linux, use Ctrl.
-      const mac = isMacPlatform();
-      const mod = mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
-      if (!mod) return;
-
-      const k = e.key.toLowerCase();
-      if (k === "k") {
-        e.preventDefault();
-        setPaletteOpen((v) => !v);
-      } else if (k === "n") {
-        e.preventDefault();
-        startNewProject(false);
-      } else if (k === ",") {
-        e.preventDefault();
-        setSurface({ kind: "library", page: "server" });
-      } else if (k === "b") {
-        e.preventDefault();
-        setSidebarOpen((v) => !v);
-      } else if (e.altKey && (e.code === "Digit0" || e.key === "0" || e.key === "º")) {
-        e.preventDefault();
-        toggleInspector();
-      } else if (e.key === "Enter" && isSetupStage && canStartFromSetup) {
-        e.preventDefault();
-        if (draft.inputMode === "documents") {
-          void handleStartGenerateDocs();
-        } else {
-          void handleStartTrain();
-        }
-      } else if (k === "d" && surface.kind === "project") {
-        e.preventDefault();
-        setSurface({ ...surface, overview: false, compare: !surface.compare });
-      } else if (e.key >= "1" && e.key <= "5" && surface.kind === "project") {
-        e.preventDefault();
-        const nextStage = STAGES[Number(e.key) - 1]?.id;
-        if (nextStage) setSurface({ ...surface, stage: nextStage, overview: false, compare: false });
-      }
-    };
-
-    window.addEventListener("actuator:menu", onMenu);
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("actuator:menu", onMenu);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [
-    surface,
-    startNewProject,
-    toggleInspector,
-    isSetupStage,
-    canStartFromSetup,
-    draft.inputMode,
-    handleStartTrain,
-    handleStartGenerateDocs,
-  ]);
-
-  const handleResume = async (jobId: string) => {
-    const created = await client.createJob({
-      kind: "resume",
-      job: jobId,
-      project: activeProjectName,
-    });
-    setSurface({
-      kind: "project",
-      project: created.project || activeProjectName,
-      jobId: created.id,
-      stage: "training",
-      overview: false,
-    });
-  };
-
-  const handleTrainAgain = (job: JobSummary) => {
-    const req = (job.request || {}) as Record<string, unknown>;
-    setDraft((prev) => ({
-      ...prev,
-      project: job.project || prev.project,
-      model: String(req.model || prev.model),
-      againFrom: job.id,
-    }));
-    setSurface({
-      kind: "project",
-      project: job.project || activeProjectName,
-      jobId: job.id,
-      stage: "setup",
-      overview: false,
-    });
-  };
-
-  const requestAddon = (name: string, onReady?: () => void) => {
-    setAddonModalName(name);
-    setAddonCallback(() => onReady || null);
-  };
-
-  const activeAddonModal = addons.find((a) => a.name === addonModalName) || null;
-
-  const paletteCommands = useMemo<PaletteCommand[]>(() => {
-    const list: PaletteCommand[] = [
-      { id: "new", group: "Actions", label: "New Training Run", shortcut: "⌘N", run: () => startNewProject(false) },
+  const commands: Command[] = useMemo(() => {
+    const list: Command[] = [
+      { id: "new_project", label: "New Training Run", group: "File", key: `${MOD}N`, enabled: true, run: newTraining },
+      { id: "command_palette", label: "Find…", group: "File", key: `${MOD}K`, enabled: true, run: () => setPaletteOpen((v) => !v) },
       {
-        id: "toggle-inspector",
-        group: "View",
+        id: "run_recipe",
+        label: "Run a Recipe File…",
+        group: "File",
+        enabled: true,
+        run: () => go({ to: "setup", project: selectedProject ?? null, kind: "recipe" }),
+      },
+      {
+        id: "project.new_run",
+        label: selectedProject ? `New Training Run in ${selectedProject}` : "New Training Run in Project",
+        group: "Project",
+        enabled: Boolean(selectedProject),
+        run: () => selectedProject && startDraft(emptyDraft(selectedProject)),
+      },
+      {
+        id: "project.train_again",
+        label: "Train Again",
+        group: "Project",
+        enabled: Boolean(focusRun && ["train", "recipe"].includes(focusRun.kind) && focusReading?.phase === "ended"),
+        run: () => focusRun && trainAgain(focusRun),
+      },
+      { id: "project.compare", label: "Compare Runs", group: "Project", key: `${MOD}D`, enabled: projectRunCount >= 2, run: compare },
+      {
+        id: "project.reveal",
+        label: canReveal ? REVEAL_LABEL : "Copy Folder Path",
+        group: "Project",
+        enabled: Boolean(focusRun),
+        run: () => focusRun && revealOrCopy(focusRun.report, say),
+      },
+      {
+        id: "run.train",
+        label: primary?.label || "Start Training",
+        group: "Run",
+        key: `${MOD}↵`,
+        enabled: Boolean(primary && !primary.blocked && (place.to === "setup")),
+        run: () => primary?.run(),
+      },
+      {
+        id: "run.stop_keep",
+        label: "Stop and Keep",
+        group: "Run",
+        detail: stopTarget && stopTarget !== placeJob ? jobTitle(stopTarget) : undefined,
+        enabled: Boolean(stopTarget),
+        run: () => stopTarget && stopKeep(stopTarget),
+      },
+      {
+        id: "run.cancel",
+        label: "Cancel Training…",
+        group: "Run",
+        key: `${MOD}.`,
+        detail: cancelTarget && cancelTarget !== placeJob ? jobTitle(cancelTarget) : undefined,
+        enabled: Boolean(cancelTarget),
+        run: () => cancelTarget && cancelRun(cancelTarget),
+      },
+      { id: "run.resume", label: "Resume", group: "Run", enabled: Boolean(focusReading?.canResume), run: () => focusRun && resume(focusRun) },
+      {
+        id: "run.export",
+        label: "Export…",
+        group: "Run",
+        enabled: Boolean(focusReading?.hasModel),
+        run: () => {
+          if (!focusRun) return;
+          setExportFocus(null);
+          go({ to: "run", jobId: focusRun.id, stage: "export" });
+        },
+      },
+      {
+        id: "run.push",
+        label: "Push to Hugging Face…",
+        group: "Run",
+        enabled: Boolean(focusReading?.hasModel),
+        run: () => {
+          if (!focusRun) return;
+          setExportFocus("push");
+          go({ to: "run", jobId: focusRun.id, stage: "export" });
+        },
+      },
+      ...STAGES.map((s, i) => ({
+        id: s.menu,
+        label: s.label,
+        group: "Go",
+        key: `${MOD}${i + 1}`,
+        enabled: stagesShown && stageEnabled(s.id) && place.to === "run",
+        run: () => goStage(s.id),
+      })),
+      { id: "open_chat", label: "Chat", group: "Go", enabled: true, run: () => go({ to: "chat" }) },
+      { id: "show_models", label: "Starting Models", group: "Go", enabled: true, run: () => go({ to: "library", page: "models" }) },
+      { id: "show_addons", label: "Add-ons", group: "Go", enabled: true, run: () => go({ to: "library", page: "addons" }) },
+      { id: "show_server", label: "This Computer", group: "Go", enabled: true, run: () => go({ to: "library", page: "computer" }) },
+      { id: "show_settings", label: "Settings", group: "Go", key: `${MOD},`, enabled: true, run: () => go({ to: "library", page: "settings" }) },
+      { id: "toggle_sidebar", label: sidebarOpen ? "Hide Sidebar" : "Show Sidebar", group: "View", key: `${MOD}B`, enabled: true, run: () => setSidebarOpen((v) => !v) },
+      {
+        id: "toggle_inspector",
         label: inspectorOpen ? "Hide Inspector" : "Show Inspector",
-        shortcut: "⌥⌘0",
-        run: () => toggleInspector(),
-      },
-      {
-        id: "toggle-sidebar",
         group: "View",
-        label: sidebarOpen ? "Hide Sidebar" : "Show Sidebar",
-        shortcut: "⌘B",
-        run: () => setSidebarOpen((v) => !v),
+        key: `${ALT}${MOD}0`,
+        enabled: true,
+        run: () => setInspectorOpen((v) => !v),
       },
       {
-        id: "toggle-theme",
+        id: "view.every_setting",
+        label: everySetting ? "Hide Every Setting" : "Show Every Setting",
         group: "View",
-        label: "Switch Light / Dark Appearance",
-        run: () => setTheme((t) => (t === "dark" ? "light" : "dark")),
+        key: `${ALT}${MOD}E`,
+        enabled: true,
+        run: () => setEverySetting((v) => !v),
       },
       {
-        id: "lib-models",
-        group: "Library",
-        label: "Starting Models",
-        detail: "Catalog, hardware fit, and Hugging Face search",
-        run: () => setSurface({ kind: "library", page: "models" }),
-      },
-      {
-        id: "lib-addons",
-        group: "Library",
-        label: "Add-ons",
-        detail: "1-click optional tools",
-        run: () => setSurface({ kind: "library", page: "addons" }),
-      },
-      {
-        id: "lib-server",
-        group: "Library",
-        label: "Hardware & Remote",
-        shortcut: "⌘,",
-        run: () => setSurface({ kind: "library", page: "server" }),
+        id: "toggle_theme",
+        label: resolvedTheme === "dark" ? "Use Light Appearance" : "Use Dark Appearance",
+        group: "View",
+        enabled: true,
+        run: () => setTheme(resolvedTheme === "dark" ? "light" : "dark"),
       },
     ];
-
-    if (surface.kind === "project") {
-      for (const st of STAGES) {
-        list.push({
-          id: `stage-${st.id}`,
-          group: "Stages",
-          label: `Go to ${st.label}`,
-          detail: surface.project,
-          shortcut: `⌘${st.shortcut}`,
-          run: () => setSurface({ ...surface, stage: st.id, overview: false, compare: false }),
-        });
-      }
-      if (projectRuns.length >= 2) {
-        list.push({
-          id: "compare-runs",
-          group: "Project",
-          label: `Compare Runs in ${surface.project}`,
-          shortcut: "⌘D",
-          run: () => setSurface({ ...surface, overview: false, compare: true }),
-        });
-      }
-    }
-
-    for (const p of projects) {
-      list.push({
-        id: `proj-${p.name}`,
-        group: "Projects",
-        label: p.name,
-        detail: `${p.run_count} ${p.run_count === 1 ? "run" : "runs"}`,
-        run: () =>
-          setSurface({
-            kind: "project",
-            project: p.name,
-            jobId: p.latest_job_id || null,
-            stage: "results",
-            overview: true,
-            compare: false,
-          }),
-      });
-    }
-
     return list;
-  }, [projects, projectRuns.length, surface, inspectorOpen, sidebarOpen, startNewProject, toggleInspector]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    newTraining, selectedProject, focusRun, focusReading, projectRunCount, compare, primary, place, stopTarget,
+    cancelTarget, stagesShown, sidebarOpen, inspectorOpen, everySetting, resolvedTheme, placeJob, jobs,
+  ]);
 
-  const viewingRun =
-    surface.kind === "project" &&
-    !surface.overview &&
-    !surface.compare &&
-    surface.stage !== "setup" &&
-    Boolean(activeJob);
+  const commandsRef = useRef(commands);
+  commandsRef.current = commands;
 
-  const isChatStage =
-    surface.kind === "project" && !surface.overview && !surface.compare && surface.stage === "chat";
+  // The shell's Project and Run menus enable exactly what the toolbar and palette would, from the same reading.
+  const frontJobId = place.to === "run" ? place.jobId : null;
+  const menuActions = commands
+    .filter((c) => c.enabled && (c.id.startsWith("project.") || c.id.startsWith("run.")))
+    .map((c) => c.id)
+    .join(",");
+  useEffect(() => {
+    if (!canInvoke()) return;
+    void invoke("set_run_in_front", { job_id: frontJobId, actions: menuActions ? menuActions.split(",") : [] }).catch(() => {});
+  }, [frontJobId, menuActions]);
+  const fire = useCallback((id: string) => {
+    const cmd = commandsRef.current.find((c) => c.id === id);
+    if (cmd?.enabled) cmd.run();
+  }, []);
 
-  const finishedRuns = useMemo(
+  useEffect(
     () =>
-      jobs.filter((j) => RUN_KINDS.includes(j.kind) && j.status === "finished" && j.exit_code === 0),
-    [jobs],
+      onShellEvent("actuator:menu", (detail) => {
+        const id = (detail as { id?: unknown } | null)?.id;
+        if (typeof id === "string") fire(id);
+      }),
+    [fire],
   );
 
-  const openFirstClassChat = useCallback(() => {
-    if (activeJob && activeJob.status === "finished") {
-      setSurface({
-        kind: "project",
-        project: activeJob.project || activeProjectName,
-        jobId: activeJob.id,
-        stage: "chat",
-        overview: false,
-        compare: false,
-      });
-      return;
-    }
-    const latestFinished = finishedRuns[0] || null;
-    if (latestFinished) {
-      setSurface({
-        kind: "project",
-        project: latestFinished.project || "Default Project",
-        jobId: latestFinished.id,
-        stage: "chat",
-        overview: false,
-        compare: false,
-      });
-      return;
-    }
-    setSurface({
-      kind: "project",
-      project: draft.project || "New Project",
-      jobId: null,
-      stage: "chat",
-      overview: false,
-      compare: false,
-    });
-  }, [activeJob, activeProjectName, finishedRuns, draft.project]);
+  // Once every listener is on: events sent before then are lost, so ask for the server's state now.
+  // The call also tells the shell the page is listening.
+  useEffect(() => {
+    if (!canInvoke()) return;
+    let live = true;
+    invoke<ServerInfo>("get_server_info").then(
+      (info) => {
+        if (!live || !info) return;
+        if (info.bootstrap) applyBootstrap(info.bootstrap);
+        else if (info.error) applyBootstrap({ stage: "error", message: info.error, error: info.error, log_tail: null });
+        if (info.ready) applyServer(info);
+      },
+      () => {},
+    );
+    return () => {
+      live = false;
+    };
+  }, [applyServer, applyBootstrap]);
 
-  const breadcrumbProject =
-    surface.kind === "project"
-      ? !surface.jobId && surface.stage === "setup"
-        ? draft.project.trim() || "New Training Run"
-        : surface.project
-      : "";
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing) return;
+      const id = keyCommand(e);
+      if (!id) return;
+      // In the desktop app the menus own every key but ⌘↵, so one press acts once.
+      if (isDesktop && id !== "run.train") return;
+      if (editable(e.target) && id !== "run.train") return;
+      e.preventDefault();
+      fire(id);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [fire]);
+
+  const paletteItems: PaletteItem[] = useMemo(() => {
+    const items: PaletteItem[] = commands
+      .filter((c) => c.enabled && c.id !== "command_palette")
+      .map((c) => ({ id: `cmd:${c.id}`, group: "Commands", label: c.label, detail: c.detail ?? c.group, key: c.key, run: c.run }));
+    for (const p of projects) {
+      items.push({
+        id: `project:${p.name}`,
+        group: "Projects",
+        label: p.name,
+        detail: plural(projectRuns(jobs, p.name).length, "run"),
+        run: () => go({ to: "project", project: p.name }),
+      });
+    }
+    for (const j of jobs) {
+      if (!j.project || !isRun(j)) continue;
+      items.push({
+        id: `run:${j.id}`,
+        group: "Runs",
+        label: `${j.project} · ${runName(j)}`,
+        detail: readRun(j).headline,
+        run: () => openRun(j),
+      });
+    }
+    for (const o of options || []) {
+      if (!isSetting(o)) continue;
+      items.push({
+        id: `setting:${o.name}`,
+        group: "Settings",
+        label: optionLabel(o),
+        // Its command-line name is shown with Every Setting on, and found by either way.
+        detail: everySetting ? o.flag : groupTitle(o.group),
+        keywords: o.flag,
+        run: () => openSettingInInspector(o.name),
+      });
+    }
+    return items;
+  }, [commands, projects, jobs, options, everySetting, go, openRun, openSettingInInspector]);
+
+  // ---------------------------------------------------------------- context
+  const appValue: AppValue = {
+    client,
+    connected,
+    jobs,
+    projects,
+    doctor,
+    catalog,
+    recipes,
+    addons,
+    usable,
+    options,
+    environments,
+    everySetting,
+    go,
+    openRun,
+    upsertJob,
+    ask,
+    requestAddon,
+    installEngine,
+    startDraft,
+    trainAgain,
+    removeRun,
+    openSettingInInspector,
+    refreshAddons,
+    refreshDoctor,
+    settings,
+    refreshSettings,
+    setPrimary,
+    say,
+    fail,
+  };
+
+  const onChat = place.to === "chat" || (place.to === "run" && place.stage === "chat");
+  const sheetAddon = addonSheet ? addons.find((a) => a.name === addonSheet) ?? null : null;
+  const changed = changedCount(draft, options);
+
+  const crumb = (() => {
+    if (place.to === "setup") {
+      const title = place.kind === "train" ? draft.project.trim() || place.project || "New Training Run" : place.project || "New Run";
+      return { title, sub: place.kind === "train" ? "Setup" : null, project: place.project };
+    }
+    if (place.to === "run" && placeJob) return { title: placeJob.project || runName(placeJob), sub: placeJob.project ? runName(placeJob) : null, project: placeJob.project ?? null };
+    if (place.to === "project") return { title: place.project, sub: null, project: null };
+    if (place.to === "compare") return { title: place.project, sub: "Compare", project: place.project };
+    if (place.to === "examples") return { title: place.project, sub: "Examples", project: place.project };
+    return null;
+  })();
+
+  const bootLog = bootstrap?.log_tail
+    ? (Array.isArray(bootstrap.log_tail) ? bootstrap.log_tail : bootstrap.log_tail.split(/\r?\n/))
+        .filter((l) => l.trim())
+        .slice(-6)
+        .join("\n")
+    : "";
 
   return (
-    <div className={`studio-shell ${sidebarOpen ? "" : "is-sidebar-collapsed"}`}>
-      {sidebarOpen && (
-        <Sidebar
-          projects={projects}
-          jobsById={jobsById}
-          docsByJobId={docsByJobId}
-          liveProgress={liveProgress}
-          surface={surface}
-          connection={connection}
-          connected={connected}
-          doctor={doctor}
-          runningJob={runningJob}
-          addons={addons}
-          theme={theme}
-          onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
-          onOpenChat={openFirstClassChat}
-          onNewProject={() => startNewProject(false)}
-          onOpenPalette={() => setPaletteOpen(true)}
-          onJumpToRunning={(job) =>
-            setSurface({
-              kind: "project",
-              project: job.project || "Default Project",
-              jobId: job.id,
-              stage: "training",
-              overview: false,
-              compare: false,
-            })
-          }
-          onSelectProjectOverview={(project) => {
-            const p = projects.find((x) => x.name === project);
-            setSurface({
-              kind: "project",
-              project,
-              jobId: p?.latest_job_id || null,
-              stage: "results",
-              overview: true,
-              compare: false,
-            });
-          }}
-          onSelectRun={(project, jobId) => {
-            const targetJob = jobsById[jobId];
-            const nextStage: Stage = !targetJob
-              ? "setup"
-              : targetJob.status === "finished"
-                ? "results"
-                : "training";
-            setSurface({
-              kind: "project",
-              project,
-              jobId,
-              stage: nextStage,
-              overview: false,
-              compare: false,
-            });
-          }}
-          onSelectLibrary={(page) => setSurface({ kind: "library", page })}
-          onRenameProject={async (name, nextName) => {
-            await client.renameProject(name, nextName);
-            const r = await client.projects();
-            setProjects(r.projects);
-            if (surface.kind === "project" && surface.project === name) {
-              setSurface({ ...surface, project: nextName });
-            }
-          }}
-        />
-      )}
-
-      <div className="workspace-sheet">
-        {/* Bezel-Free Native Capsule Toolbar — single drag mechanism via data-tauri-drag-region */}
-        <header className="topbar" data-tauri-drag-region="">
-          <div className="topbar-left" data-tauri-drag-region="">
-            <button
-              type="button"
-              className="icon-btn"
-              title="Toggle Sidebar (⌘B)"
-              aria-label="Toggle Sidebar"
-              onClick={() => setSidebarOpen((v) => !v)}
-            >
-              <IconSidebar size={15} />
-            </button>
-            {surface.kind === "project" && (
-              <button
-                type="button"
-                className={`crumb-pill ${isChatStage ? "is-model-pill" : ""}`}
-                onClick={() => {
-                  if (activeProjectSummary) {
-                    setSurface({ ...surface, overview: true, compare: false });
-                  }
-                }}
-              >
-                {isChatStage && (
-                  <span className={`dot ${activeJob ? "dot-good" : "dot-neutral"}`} />
-                )}
-                <span className="truncate">{breadcrumbProject}</span>
-                {!surface.overview && !surface.compare && activeRunNumber && (
-                  <span className="crumb-sub">· Run {activeRunNumber}</span>
-                )}
-                {!surface.overview && !surface.compare && !activeRunNumber && surface.stage === "setup" && (
-                  <span className="crumb-sub">· Setup</span>
-                )}
-                {surface.compare && <span className="crumb-sub">· Compare</span>}
-              </button>
-            )}
-          </div>
-
-          {surface.kind === "project" && !surface.overview && (
-            <nav className="stage-bar" aria-label="Run stages">
-              {STAGES.map((st) => {
-                const isActive = !surface.compare && surface.stage === st.id;
-                const disabled = !activeJob && st.id !== "setup" && st.id !== "chat";
-                return (
-                  <button
-                    key={st.id}
-                    type="button"
-                    className={`stage-btn ${isActive ? "is-active" : ""}`}
-                    disabled={disabled}
-                    onClick={() =>
-                      setSurface({ ...surface, stage: st.id, overview: false, compare: false })
-                    }
-                  >
-                    <span>{st.label}</span>
-                  </button>
-                );
-              })}
-            </nav>
-          )}
-
-          <div className="topbar-right" data-tauri-drag-region="">
-            {isSetupStage && (
-              <button
-                type="button"
-                className="btn btn-primary btn-sm toolbar-start-btn"
-                title={draft.inputMode === "documents" ? "Generate Examples (⌘↵)" : "Start Training (⌘↵)"}
-                disabled={!canStartFromSetup}
-                onClick={() => {
-                  if (draft.inputMode === "documents") {
-                    void handleStartGenerateDocs();
-                  } else {
-                    void handleStartTrain();
-                  }
-                }}
-              >
-                <IconPlay size={12} />
-                <span>
-                  {submitting
-                    ? "Starting…"
-                    : draft.inputMode === "documents"
-                      ? "Generate"
-                      : "Start Training"}
-                </span>
-                <kbd className="toolbar-kbd">⌘↵</kbd>
-              </button>
-            )}
-            {surface.kind === "project" &&
-              !surface.overview &&
-              !isChatStage &&
-              projectRuns.length >= 2 && (
-                <button
-                  type="button"
-                  className={`cap-pill ${surface.compare ? "is-active" : ""}`}
-                  onClick={() => {
-                    setComparePreselect(undefined);
-                    setSurface({ ...surface, overview: false, compare: !surface.compare });
-                  }}
-                >
-                  <IconCompare size={13} />
-                  Compare
-                </button>
-              )}
-            <button
-              type="button"
-              className={`cap-pill ${inspectorOpen ? "is-active" : ""}`}
-              title="Toggle Inspector (⌥⌘0)"
-              aria-label="Toggle Inspector"
-              aria-pressed={inspectorOpen}
-              onClick={() => toggleInspector()}
-            >
-              <IconInspector size={14} />
-              <span>Inspector</span>
-              {changedCount > 0 && !viewingRun && (
-                <span className="inspector-badge">{changedCount}</span>
-              )}
-            </button>
-          </div>
-        </header>
-
-        {bootstrap && (
-          <div className={`bootstrap-strip ${bootstrap.stage === "error" ? "is-error" : ""}`}>
-            <span className="bootstrap-msg">{bootstrap.message}</span>
-            {bootstrap.stage === "error" ? (
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={handleRetryBackend}
-              >
-                <IconRefresh size={13} />
-                Retry Backend
-              </button>
-            ) : (
-              <div className="bootstrap-track">
-                <div
-                  className="bootstrap-fill"
-                  style={{ width: `${Math.max(8, Math.round(bootstrap.progress * 100))}%` }}
-                />
-              </div>
-            )}
-          </div>
+    <AppContext.Provider value={appValue}>
+      <div className={`app ${sidebarOpen ? "" : "is-sidebar-hidden"} ${inspectorOpen ? "is-inspector-open" : ""}`}>
+        {sidebarOpen && (
+          <Sidebar
+            place={place}
+            project={selectedProject}
+            connection={connection}
+            connected={connected}
+            theme={resolvedTheme}
+            onToggleTheme={() => setTheme(resolvedTheme === "dark" ? "light" : "dark")}
+            onHide={() => setSidebarOpen(false)}
+            onOpenPalette={() => setPaletteOpen(true)}
+            onNewTraining={() => go({ to: "setup", project: draft.project || null, kind: "train" })}
+            onOpenChat={() => go({ to: "chat" })}
+            onNewRunIn={(p) => startDraft(emptyDraft(p))}
+            onRename={async (from, to) => {
+              try {
+                await client.renameProject(from, to);
+                refreshProjects();
+                const r = await client.jobs();
+                setJobs(r.jobs);
+                if ((place.to === "project" || place.to === "examples" || place.to === "compare") && place.project === from) {
+                  setPlace({ ...place, project: to });
+                }
+              } catch (err) {
+                fail(err, { failed: "Can't rename the project" });
+              }
+            }}
+          />
         )}
 
-        <div className="workspace-body">
-          <main className={`workspace-main ${isChatStage ? "is-chat-mode" : ""}`}>
-            {surface.kind === "library" && surface.page === "models" && (
-              <ModelsView
-                client={client}
-                models={models}
-                doctor={doctor}
-                selectedModel={draft.model}
-                onChooseModel={(modelId) => {
-                  setDraft((prev) => ({ ...prev, model: modelId }));
-                  setSurface({
-                    kind: "project",
-                    project: draft.project || "New Project",
-                    jobId: null,
-                    stage: "setup",
-                    overview: false,
-                  });
-                }}
-              />
-            )}
-
-            {surface.kind === "library" && surface.page === "addons" && (
-              <AddonsView
-                addons={addons}
-                onInstall={(name) => requestAddon(name)}
-                onRefresh={() =>
-                  client
-                    .addons()
-                    .then((r) => setAddons(r.addons))
-                    .catch(() => {})
-                }
-              />
-            )}
-
-            {surface.kind === "library" && surface.page === "server" && (
-              <ServerView
-                client={client}
-                connection={connection}
-                doctor={doctor}
-                theme={theme}
-                onChangeTheme={setTheme}
-                onChangeConnection={(next) => {
-                  saveConnection(next);
-                  setConnection(next);
-                }}
-                onRefreshDoctor={() =>
-                  client
-                    .doctor(true)
-                    .then(setDoctor)
-                    .catch(() => {})
-                }
-              />
-            )}
-
-            {surface.kind === "project" && surface.overview && activeProjectSummary && (
-              <ProjectOverviewView
-                client={client}
-                project={activeProjectSummary}
-                runs={projectRuns}
-                docsByJobId={docsByJobId}
-                onNewRun={() => {
-                  setDraft((prev) => ({
-                    ...createEmptyDraft(prev.model),
-                    project: activeProjectSummary.name,
-                  }));
-                  setSurface({
-                    kind: "project",
-                    project: activeProjectSummary.name,
-                    jobId: null,
-                    stage: "setup",
-                    overview: false,
-                  });
-                }}
-                onSelectRun={(jid, stage) =>
-                  setSurface({
-                    kind: "project",
-                    project: activeProjectSummary.name,
-                    jobId: jid,
-                    stage: stage || "results",
-                    overview: false,
-                    compare: false,
-                  })
-                }
-                onTrainAgain={handleTrainAgain}
-                onCompare={(ids) => {
-                  setComparePreselect(ids);
-                  setSurface({
-                    kind: "project",
-                    project: activeProjectSummary.name,
-                    jobId: activeProjectSummary.latest_job_id || null,
-                    stage: "results",
-                    overview: false,
-                    compare: true,
-                  });
-                }}
-              />
-            )}
-
-            {surface.kind === "project" && surface.compare && (
-              <CompareRunsView
-                client={client}
-                project={surface.project}
-                runs={projectRuns}
-                docsByJobId={docsByJobId}
-                initialSelected={comparePreselect}
-                onClose={() =>
-                  setSurface({
-                    ...surface,
-                    compare: false,
-                    overview: Boolean(activeProjectSummary),
-                  })
-                }
-                onSelectRun={(jid) =>
-                  setSurface({
-                    ...surface,
-                    jobId: jid,
-                    stage: "results",
-                    overview: false,
-                    compare: false,
-                  })
-                }
-              />
-            )}
-
-            {isSetupStage && (
-              <SetupView
-                client={client}
-                draft={draft}
-                onChangeDraft={(patch) => setDraft((prev) => ({ ...prev, ...patch }))}
-                models={models}
-                doctor={doctor}
-                addons={addons}
-                preview={preview}
-                previewError={previewError}
-                previewLoading={previewLoading}
-                changedCount={changedCount}
-                onOpenInspector={(tab) => toggleInspector(true, tab || "settings")}
-                onRequestAddon={requestAddon}
-                onOpenAddons={() => setSurface({ kind: "library", page: "addons" })}
-                onOpenModels={() => setSurface({ kind: "library", page: "models" })}
-                onOpenServer={() => setSurface({ kind: "library", page: "server" })}
-                onStartTrain={handleStartTrain}
-                onStartGenerateDocs={handleStartGenerateDocs}
-                submitting={submitting}
-                submitError={submitError}
-              />
-            )}
-
-            {surface.kind === "project" &&
-              !surface.overview &&
-              !surface.compare &&
-              surface.stage === "training" && (
-                <TrainingView
-                  client={client}
-                  job={activeJob}
-                  runNumber={activeRunNumber}
-                  onJobUpdated={(updated) =>
-                    setJobs((prev) => prev.map((j) => (j.id === updated.id ? updated : j)))
-                  }
-                  onLiveProgress={setLiveProgress}
-                  onResume={handleResume}
-                  onGoResults={() => setSurface({ ...surface, stage: "results" })}
-                />
+        <div className="main">
+          <header className="toolbar" data-tauri-drag-region="deep">
+            <div className="tb-lead">
+              {!sidebarOpen && (
+                <button type="button" className="icon-btn" title={`Show Sidebar (${MOD}B)`} aria-label="Show Sidebar" onClick={() => setSidebarOpen(true)}>
+                  <IconSidebar size={16} />
+                </button>
               )}
-
-            {surface.kind === "project" &&
-              !surface.overview &&
-              !surface.compare &&
-              surface.stage === "results" && (
-                <ResultsView
-                  client={client}
-                  job={activeJob}
-                  runNumber={activeRunNumber}
-                  projectRuns={projectRuns}
-                  onSamplesLoaded={setStarterPrompts}
-                  onAskBoth={(prompt) => {
-                    setPrefillChatPrompt(prompt);
-                    setSurface({ ...surface, stage: "chat" });
-                  }}
-                  onGoChat={() => setSurface({ ...surface, stage: "chat" })}
-                  onGoExport={() => setSurface({ ...surface, stage: "export" })}
-                  onTrainAgain={handleTrainAgain}
-                />
+              {onChat ? (
+                <div id="stage-toolbar-slot" className="tb-slot" />
+              ) : (
+                crumb && (
+                  <button
+                    type="button"
+                    className="crumb"
+                    disabled={!crumb.project}
+                    onClick={() => crumb.project && go({ to: "project", project: crumb.project })}
+                    title={crumb.project ? `Open ${crumb.project}` : undefined}
+                  >
+                    <span className="truncate">{crumb.title}</span>
+                    {crumb.sub && <span className="crumb-sub">{crumb.sub}</span>}
+                  </button>
+                )
               )}
+            </div>
 
-            {isChatStage && (
-              <ChatView
-                client={client}
-                job={activeJob}
-                runNumber={activeRunNumber}
-                finishedRuns={finishedRuns}
-                chatSessions={chatSessions}
-                onUpdateChatSession={updateChatSession}
-                onSelectJob={(target) =>
-                  setSurface({
-                    kind: "project",
-                    project: target.project || surface.project,
-                    jobId: target.id,
-                    stage: "chat",
-                    overview: false,
-                    compare: false,
-                  })
-                }
-                starterPrompts={starterPrompts}
-                prefillPrompt={prefillChatPrompt}
-                onConsumePrefill={() => setPrefillChatPrompt(null)}
-              />
-            )}
-
-            {surface.kind === "project" &&
-              !surface.overview &&
-              !surface.compare &&
-              surface.stage === "export" && (
-                <ExportView
-                  client={client}
-                  job={activeJob}
-                  jobDocs={activeJob ? docsByJobId[activeJob.id] || null : null}
-                  models={models}
-                  project={surface.project}
-                  addons={addons}
-                  recentExports={projectExports}
-                  onRequestAddon={requestAddon}
-                  onJobStarted={(created) =>
-                    setSurface({
-                      kind: "project",
-                      project: created.project || surface.project,
-                      jobId: created.id,
-                      stage: "training",
-                      overview: false,
-                    })
-                  }
-                />
+            <div className="tb-center">
+              {stagesShown && (
+                <nav className="stage-tabs" aria-label="Run">
+                  {STAGES.map((s, i) => (
+                    <button
+                      key={s.id}
+                      type="button"
+                      className={`stage-tab ${activeStage === s.id ? "is-active" : ""}`}
+                      aria-current={activeStage === s.id ? "page" : undefined}
+                      disabled={!stageEnabled(s.id)}
+                      title={`${s.label} (${MOD}${i + 1})`}
+                      onClick={() => goStage(s.id)}
+                    >
+                      {s.label}
+                    </button>
+                  ))}
+                </nav>
               )}
-          </main>
+            </div>
 
-          {inspectorOpen && (
-            <div className="inspector-wrap">
-              <Inspector
-                client={client}
-                draft={draft}
-                activeJob={activeJob}
-                viewingRun={viewingRun}
-                changedCount={changedCount}
-                initialTab={inspectorTab}
-                onChangeTab={setInspectorTab}
-                onChangeDraft={(patch) => setDraft((prev) => ({ ...prev, ...patch }))}
-                onResetDefaults={() =>
-                  setDraft((prev) => ({
-                    ...prev,
-                    evalMode: "fast",
-                    strictGate: false,
-                    rollingCheckpoints: true,
-                    engine: "actuator",
-                    adaptation: "lora",
-                    controlSafetyGuard: true,
-                    controlPreserveKl: "",
-                    controlReplayDataset: "",
-                    controlReplayMix: "",
-                    controlAdaptiveKl: false,
-                    controlAdaptiveKlTarget: "0.15",
-                    controlEarlyStop: false,
-                    teacherModel: "",
-                    rlEnvironment: "",
-                    rlReward: "",
-                    overrides: {},
-                  }))
-                }
-                preview={preview}
-                previewError={previewError}
-                previewLoading={previewLoading}
-                recipes={recipes}
-                activity={activity}
-                onClose={() => toggleInspector(false)}
-              />
+            <div className="tb-trail">
+              {onChat && <div id="stage-toolbar-trailing-slot" className="tb-slot" />}
+              <button
+                type="button"
+                className={`pill ${inspectorOpen ? "is-active" : ""}`}
+                aria-pressed={inspectorOpen}
+                aria-label="Inspector"
+                title={`${inspectorOpen ? "Hide" : "Show"} Inspector (${ALT}${MOD}0)`}
+                onClick={() => setInspectorOpen((v) => !v)}
+              >
+                <IconInspector size={15} />
+                <span className="pill-label">Inspector</span>
+                {place.to === "setup" && place.kind === "train" && changed > 0 && <span className="pill-count">{changed}</span>}
+              </button>
+              {primary && (
+                <button
+                  type="button"
+                  className="pill-primary"
+                  disabled={Boolean(primary.blocked)}
+                  title={primary.blocked || (place.to === "setup" ? `${primary.label} (${MOD}↵)` : primary.label)}
+                  onClick={() => primary.run()}
+                >
+                  {primary.label}
+                </button>
+              )}
+            </div>
+          </header>
+
+          {bootstrap && (
+            <div className={`bootstrap ${bootstrap.error ? "is-error" : ""}`} role="status">
+              <div className="bootstrap-row">
+                <div className="bootstrap-text">
+                  {bootstrap.error || bootstrap.stage === "error" ? (
+                    <>
+                      <strong>Actuator could not start</strong>
+                      <span>{stripPaths(bootstrap.error || bootstrap.message || "")}</span>
+                    </>
+                  ) : (
+                    <>
+                      <strong>{BOOT_PHASES[bootstrap.stage ?? ""] ?? "Starting"}</strong>
+                      {bootstrap.message && <span>{stripPaths(bootstrap.message)}</span>}
+                    </>
+                  )}
+                </div>
+                {(bootstrap.error || bootstrap.stage === "error") && canInvoke() && (
+                  <div className="bootstrap-actions">
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() =>
+                        invoke<string>("get_diagnostics").then(
+                          (text) => navigator.clipboard.writeText(String(text)).then(() => say("Diagnostics copied.", "neutral")),
+                          (err) => say(errorText(err)),
+                        )
+                      }
+                    >
+                      Copy Diagnostics
+                    </button>
+                    <button type="button" className="btn btn-sm btn-primary" onClick={() => invoke("restart_backend").catch((err) => say(errorText(err)))}>
+                      Try Again
+                    </button>
+                  </div>
+                )}
+              </div>
+              {/* Nothing measures how far along it is, so no bar: the live output shows it moving. */}
+              {bootLog && <pre className="log bootstrap-log">{bootLog}</pre>}
             </div>
           )}
+          {!bootstrap && !connected && (
+            <div className="banner banner-bad banner-strip" role="status">
+              Actuator is not answering. The app keeps trying; runs already started go on.
+            </div>
+          )}
+          {!bootstrap && connected && settings && (settings.runs_folder.missing || settings.models_folder.missing) && (
+            <div className="banner banner-warn banner-strip" role="status">
+              {settings.runs_folder.missing
+                ? `The folder your projects are kept in, ${settings.runs_folder.saved}, is not there, so ${settings.runs_folder.value} is used for now.`
+                : `The folder downloaded models are kept in, ${settings.models_folder.saved}, is not there, so models are downloaded to ${settings.models_folder.value} for now.`}{" "}
+              Connect its drive, then restart Actuator from{" "}
+              <button type="button" className="link" onClick={() => go({ to: "library", page: "settings" })}>
+                Settings
+              </button>
+              .
+            </div>
+          )}
+
+          <div className="body">
+            <main className={`canvas ${onChat ? "is-chat" : ""}`}>
+              {place.to === "setup" && place.kind === "train" && (
+                <SetupView
+                  draft={draft}
+                  setDraft={setDraft}
+                  preview={preview}
+                  previewError={previewError}
+                  previewLoading={previewLoading}
+                  missing={request.missing}
+                  submitting={submitting}
+                  submitError={submitError}
+                  onStart={startTraining}
+                  onOpenInspector={(tab) => {
+                    setInspectorTab(tab);
+                    setInspectorOpen(true);
+                  }}
+                />
+              )}
+              {place.to === "setup" && place.kind !== "train" && (
+                <KindSetupView key={`${place.kind}-${place.from ?? ""}`} kind={place.kind} project={place.project} from={place.from ?? null} />
+              )}
+              {place.to === "run" && placeJob && place.stage === "setup" && <RunPlan job={placeJob} />}
+              {place.to === "run" && placeJob && place.stage === "training" && (
+                <TrainingView key={placeJob.id} job={placeJob} onStopKeep={() => stopKeep(placeJob)} onCancel={() => cancelRun(placeJob)} onResume={() => resume(placeJob)} />
+              )}
+              {place.to === "run" && placeJob && place.stage === "results" && (
+                <ResultsView
+                  key={placeJob.id}
+                  job={placeJob}
+                  onResume={() => resume(placeJob)}
+                  onAskBoth={(prompt) => {
+                    setPrefillChat(prompt);
+                    go({ to: "run", jobId: placeJob.id, stage: "chat" });
+                  }}
+                />
+              )}
+              {onChat && (
+                <ChatView
+                  client={client}
+                  job={chatJob}
+                  runNumber={chatJob ? runNumber(chatJob) : null}
+                  finishedRuns={modelRuns}
+                  onSelectJob={(target) => {
+                    if (place.to === "run") go({ to: "run", jobId: target.id, stage: "chat" });
+                    else setChatJobId(target.id);
+                  }}
+                  prefillPrompt={prefillChat}
+                  onConsumePrefill={() => setPrefillChat(null)}
+                  onInstallEngine={installEngine}
+                  engineInstalled={(() => {
+                    // Usable to chat: installed, or ready though a part of it is still to install.
+                    const engine = addons.find((a) => a.name === "engine");
+                    return engine ? engine.installed || engine.ready === true : undefined;
+                  })()}
+                />
+              )}
+              {place.to === "run" && placeJob && place.stage === "export" && (
+                <ExportView key={placeJob.id} job={placeJob} focus={exportFocus} onFocused={() => setExportFocus(null)} />
+              )}
+              {place.to === "run" && !placeJob && <div className="empty-state">This run is no longer listed.</div>}
+              {place.to === "project" && <ProjectView key={place.project} project={place.project} />}
+              {place.to === "compare" && (
+                <CompareView project={place.project} ids={place.ids} onChangeIds={(ids) => go({ to: "compare", project: place.project, ids })} />
+              )}
+              {place.to === "examples" && <ExamplesView key={place.project} project={place.project} />}
+              {place.to === "library" && place.page === "models" && (
+                <ModelsView
+                  onUseModel={(id) => {
+                    const next = { ...draftRef.current, values: { ...draftRef.current.values, model: id } };
+                    setDraft(next);
+                    go({ to: "setup", project: next.project || null, kind: "train" });
+                  }}
+                />
+              )}
+              {place.to === "library" && place.page === "addons" && <AddonsView />}
+              {place.to === "library" && place.page === "computer" && (
+                <ComputerView
+                  connection={connection}
+                  onChangeConnection={(next) => {
+                    saveConnection(next);
+                    setConnection(next);
+                  }}
+                />
+              )}
+              {place.to === "library" && place.page === "settings" && (
+                <SettingsView everySetting={everySetting} onEverySetting={setEverySetting} remote={connection.mode === "remote"} />
+              )}
+            </main>
+
+            {inspectorOpen && (
+              <Inspector
+                tab={inspectorTab}
+                onTab={setInspectorTab}
+                focus={inspectorFocus}
+                onFocused={() => setInspectorFocus(null)}
+                chat={onChat}
+                draft={place.to === "setup" && place.kind === "train" ? draft : null}
+                setDraft={setDraft}
+                preview={preview}
+                job={placeJob}
+                onClose={() => setInspectorOpen(false)}
+              />
+            )}
+          </div>
         </div>
+
+        {dragging && (
+          <div className="drop-overlay" aria-hidden="true">
+            <div className="drop-card">Drop to start a project from this file</div>
+          </div>
+        )}
+        {notice && (
+          <div className={`toast ${"error" in notice ? "is-failure" : notice.tone === "bad" ? "is-bad" : ""}`} role="status">
+            {"error" in notice ? <Failure error={notice.error} where={notice.where} /> : <span>{notice.text}</span>}
+            <button type="button" className="link" onClick={() => setNotice(null)}>
+              Dismiss
+            </button>
+          </div>
+        )}
+        <CommandPalette open={paletteOpen} items={paletteItems} onClose={() => setPaletteOpen(false)} />
+        {confirm && <Confirm request={confirm} onClose={() => setConfirm(null)} />}
+        {addonSheet && sheetAddon && (
+          <AddonSheet
+            addon={sheetAddon}
+            onClose={() => setAddonSheet(null)}
+            onReady={() => setAddonSheet(null)}
+            onRemote={() => {
+              setAddonSheet(null);
+              go({ to: "library", page: "computer" });
+            }}
+          />
+        )}
       </div>
-
-      <CommandPalette
-        open={paletteOpen}
-        commands={paletteCommands}
-        onClose={() => setPaletteOpen(false)}
-      />
-
-      <AddonInstallModal
-        client={client}
-        addon={activeAddonModal}
-        onClose={() => {
-          setAddonModalName(null);
-          setAddonCallback(null);
-        }}
-        onInstalled={() => {
-          client
-            .addons()
-            .then((r) => setAddons(r.addons))
-            .catch(() => {});
-          client
-            .doctor(true)
-            .then(setDoctor)
-            .catch(() => {});
-          if (addonCallback) {
-            const cb = addonCallback;
-            setAddonCallback(null);
-            cb();
-          }
-        }}
-      />
-    </div>
+    </AppContext.Provider>
   );
 }

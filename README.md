@@ -13,7 +13,7 @@
 
 ## Free 1-Click Colab Notebooks
 
-Try Actuator right now on a **free 15 GB Colab GPU** — zero setup, instant Before/After Verdict, interactive Compare Chat, and 1-click GGUF / Ollama export. See all 12 notebooks in [notebooks/](notebooks/README.md).
+Try Actuator right now on a **free 15 GB Colab GPU** — zero setup, instant Before/After Verdict, side-by-side replies from the original and trained models, and GGUF / Ollama export. See all 12 notebooks in [notebooks/](notebooks/README.md).
 
 | Task & Model | Method | Free Colab GPU | Launch |
 | --- | --- | --- | --- |
@@ -36,7 +36,7 @@ Try Actuator right now on a **free 15 GB Colab GPU** — zero setup, instant Bef
 
 ### Option A: Desktop App (Point-and-Click — Windows, macOS, Linux)
 
-Download the lightweight native **Actuator Desktop** installer (`.exe` for Windows — 1.8 MB, `.dmg` for Apple Silicon macOS — 4.0 MB, `.deb` / `.AppImage` for Linux) from [GitHub Releases](https://github.com/IluvatarLabs/actuator/releases/latest), or read the [Desktop & Web UI Guide](docs/desktop.md). No terminal needed: drop files or PDFs, click **Train**, read the Verdict, compare answers live, and export to Ollama.
+Download the native **Actuator Desktop** installer (`.exe` for Windows, `.dmg` for Apple Silicon Macs, `.deb` / `.AppImage` for Linux) from [GitHub Releases](https://github.com/IluvatarLabs/actuator/releases/latest), or read the [Desktop & Web UI Guide](docs/desktop.md). No terminal needed: drop in files or PDFs, click **Start Training**, read the Verdict, compare answers live, and export to Ollama.
 
 ### Option B: Python (`pip` or `uv`, Python 3.11+)
 
@@ -45,18 +45,20 @@ Download the lightweight native **Actuator Desktop** installer (`.exe` for Windo
 python3 -m venv .venv && source .venv/bin/activate
 
 # NVIDIA GPU (Linux / WSL2)
-pip install "actuator-train[cuda] @ git+https://github.com/IluvatarLabs/actuator.git"
+pip install "actuator-train[cuda,app] @ git+https://github.com/IluvatarLabs/actuator.git"
 
 # Apple Silicon Mac (native MLX training + evaluation)
-pip install "actuator-train[mlx] @ git+https://github.com/IluvatarLabs/actuator.git"
+pip install "actuator-train[mlx,app] @ git+https://github.com/IluvatarLabs/actuator.git"
 
 # Or install isolated as a CLI tool with uv
-uv tool install --python 3.12 "actuator-train[cuda] @ git+https://github.com/IluvatarLabs/actuator.git"
+uv tool install --python 3.12 "actuator-train[cuda,app] @ git+https://github.com/IluvatarLabs/actuator.git"
 ```
 
-> **PyPI note (`v0.2.1`+):** Actuator's PyPI distribution name is `actuator-train` (the CLI stays `actuator` and the Python import stays `import actuator`). Once `v0.2.1` is published to PyPI, `pip install "actuator-train[cuda]"` and `pip install "actuator-train[mlx]"` also work directly without the `@ git+...` suffix.
+The `[cuda]` lines install PyTorch's CUDA 13 build, which needs an NVIDIA driver that supports CUDA 13 (version 580 or newer). With an older driver, use the guided installer: from a clone of this repository, `sh scripts/install.sh --source .` detects your hardware, picks the PyTorch build that fits it, and installs the GGUF export tools too.
 
-Add optional capabilities anytime without reinstalling your environment (append extras inside `actuator-train[...]`): `[rl]` (vLLM + agentic RL), `[documents]` (PDF/DOCX to Q&A), `[unsloth]` (Unsloth engine), `[merge]` (mergekit), `[heretic]` (refusal removal), `[vllm-export]` (FP8 / W4A16), `[app]` (Web UI). Prefer a guided hardware-detected install? Run `sh scripts/install.sh`.
+> **PyPI:** Actuator's PyPI distribution name is `actuator-train` (the command stays `actuator` and the Python import stays `import actuator`). Once it is on PyPI, `pip install "actuator-train[cuda,app]"` and `pip install "actuator-train[mlx,app]"` work without the `@ git+...` part.
+
+Add optional capabilities anytime without reinstalling your environment (append extras inside `actuator-train[...]`): `[rl]` (vLLM + agentic RL), `[documents]` (PDF/DOCX to Q&A), `[unsloth]` (Unsloth engine), `[merge]` (mergekit). `[app]` is the Web UI's server (`actuator ui`). Refusal removal (`actuator abliterate`) and vLLM export (`actuator export --vllm`) run heretic and llm-compressor from environments of their own beside Actuator: the desktop app installs them as add-ons, and the guided installer makes an Actuator environment that has them (`sh scripts/install.sh --source . --with-heretic --with-llmcompressor` from a clone), whose `actuator` you then run.
 
 ---
 
@@ -68,7 +70,7 @@ Add optional capabilities anytime without reinstalling your environment (append 
 actuator ui
 ```
 
-Opens locally in your browser (or connect to a remote GPU box over SSH/LAN). Drop JSONL, CSV, Parquet, PDFs, or a Hugging Face dataset, watch live loss and GPU metrics stream in real time, inspect the Verdict, chat side-by-side against the original model in 0 seconds, and export to Ollama or Hugging Face.
+Opens Actuator's screens in your browser. Drop in JSONL, CSV, Parquet or text files, name a Hugging Face dataset, or have questions and answers written from your PDFs and documents; watch the run as it trains; read the Verdict; chat with your model beside the original; and export it to Ollama or Hugging Face. To train on a GPU computer from your laptop, see [Train on Another Computer](docs/desktop.md#5-train-on-another-computer).
 
 ### 2. One-Command CLI
 
@@ -77,14 +79,14 @@ Opens locally in your browser (or connect to a remote GPU box over SSH/LAN). Dro
 actuator train my-data.jsonl --model Qwen/Qwen3-4B --out runs/my-data
 
 # Compare your trained model side-by-side against the original
-# (accepts runs/my-data or runs/my-data/export-adapter directly)
-actuator chat runs/my-data/export-adapter --compare
+actuator chat runs/my-data --compare
 
-# Export to auto-judged GGUF (auto-merges LoRA adapters and fetches llama.cpp tools on first use)
-actuator export runs/my-data/export-adapter --gguf --out my-model-gguf
+# Export to auto-judged GGUF (merges a LoRA adapter first; fetches llama.cpp's tools on first use,
+# on Linux or an Apple Silicon Mac; on Windows, export in WSL)
+actuator export runs/my-data --gguf --out my-model-gguf
 
-# Have Ollama installed? Add --ollama <name> to register it directly:
-# actuator export runs/my-data/export-adapter --gguf --ollama my-model --out my-model-gguf
+# Have Ollama installed? Add --ollama <name> to add the model to it too:
+# actuator export runs/my-data --gguf --ollama my-model --out my-model-gguf
 # ollama run my-model
 ```
 
@@ -97,29 +99,30 @@ run = actuator.train(
     data="my-data.jsonl",
     model="Qwen/Qwen3-4B",
     preset="balanced",      # "fast" | "balanced" | "best" | "low-memory"
-    engine="actuator",      # "actuator" | "unsloth" | "trl" | "mlx"
+    # engine="unsloth",     # optional; by default the one for this computer: "actuator" on NVIDIA, "mlx" on a Mac
 )
 print(run.verdict.summary)
 print(run.chat("What is your refund policy?"))
-run.export(gguf="q4_k_m", ollama="my-model", out="my-model-gguf")
+run.export(gguf="q4_k_m", out="my-model-gguf")   # add ollama="my-model" if Ollama is installed
 ```
 
 ---
 
 ## The Verdict: Proof That Your Model Actually Improved
 
-Every training run holds out an unseen slice of your data, scores the base model **before** training (`disable_adapter()`) and your trained model **after** training (`enable_adapter()`) in the exact same loaded process (~30–60 seconds end-to-end with modest peak VRAM overhead), and prints an honest plain-English Verdict:
+Every training run holds back an unseen slice of your data, scores the original model and your trained model on it row by row, tests the difference with paired statistics, checks greedy replies for repetition loops and clean endings, and prints an honest plain-English Verdict. For a LoRA run on an NVIDIA GPU both are scored inside the training process (the adapter switched off, then on), so no second model is loaded. This is the end of what the CLI command above printed on a Linux computer with an NVIDIA graphics card, for a 300-example file of prompts and answers; a Mac prints the same lines with its own numbers, and saves the model in `runs/my-data/export-native`:
 
 ```text
-Result    On the 200 examples you held back, token-fit (NLL) improved on 178 and worsened on 22 (mean NLL change -0.340); that is a real token-fit improvement, and all 5 checked greedy replies stopped cleanly without repetition loops (NLL measures token fit on reference answers, not open-ended answer quality).
+Result    On the 30 examples you held back, token-fit (NLL) improved on 30 and worsened on 0 (mean NLL change -3.714); that is a real token-fit improvement, and all 5 checked greedy replies stopped cleanly without repetition loops (NLL measures token fit on reference answers, not open-ended answer quality).
 Saved     runs/my-data/export-adapter (your model)
-Next      actuator chat runs/my-data/export-adapter
+Next      actuator chat runs/my-data
+          AutoModelForCausalLM.from_pretrained('runs/my-data/export-adapter') loads it
           actuator explain runs/my-data --plain   (how the run went, in plain words)
 ```
 
-- **Fast by default (`--eval fast`):** In-process scoring + greedy EOS/repetition-loop detection so broken looping models are caught immediately.
-- **Advisory by default:** Always saves your model and lets you chat with it; add `--strict-gate` in CI/production pipelines to block exports on regression.
-- **Opt-in rigor when you want it:** `--eval strict` (fresh-process serialized export check + SHA-256 receipt), `--eval judge:<model>` (blind position-swapped pairwise LLM judge), `--canary` (48-prompt general-capability forgetting check), or `--no-eval` (100% data, maximum raw speed).
+- **Fast by default (`--eval fast`):** Scoring in the same run, plus greedy replies checked for repetition loops and clean endings, so a model that loops is caught even when its loss went down. `actuator explain runs/my-data` shows the paired tests behind the sentence (Wilcoxon signed-rank p-values and a paired bootstrap 95% interval).
+- **Advisory by default:** Always saves your model and lets you chat with it; add `--strict-gate` in CI/production pipelines to block the export (exit code 2) when the trained model did measurably worse or its greedy replies failed the loop and clean-ending checks.
+- **Opt-in rigor when you want it:** `--eval strict` (scores the saved model again in a fresh process, as it will be used), `--eval judge:<model>` (blind position-swapped pairwise LLM judge), `--canary` (48-prompt general-capability forgetting check, beside the default check; on a Mac the run trains with the general engine to make it), or `--no-eval` (trains on every row, with no evaluation).
 
 ---
 
@@ -144,14 +147,14 @@ Fine-tuning `Qwen/Qwen2.5-7B-Instruct` on `Alpaca` (64 steps, default LoRA SFT a
 | Configuration | Setting | Alpaca-256 NLL (Mean ± SD) | 541-Prompt `ifeval` (Mean ± SD) | Pooled vs. Uncontrolled (`p`) | Peak VRAM |
 | --- | --- | ---: | ---: | --- | ---: |
 | **Untouched Base** | *(none)* | 1.2428 | **0.7338** (397/541) | baseline | — |
-| **Uncontrolled SFT** | 64 steps, `lr=2e-4` | **0.9690 ± 0.0001** | 0.6442 ± 0.0144 | -8.96 pts vs. base (`1.25e-13`) | 15.8 GiB |
-| **Lower LR (Plain)** | 64 steps, `lr=5e-5` | **0.9866 ± 0.0010** | **0.7126 ± 0.0039** | **+74 hits (`5.86e-8`) — Pareto best** | **15.8 GiB** |
-| **Fewer Steps (Plain)** | 24 steps, `lr=2e-4` | 0.9817 ± 0.0010 | 0.6941 ± 0.0091 | +54 hits (`1.07e-5`) | 15.8 GiB |
-| **Static KL (Plain)** | `--preserve-kl 2.0` | 1.0519 ± 0.0057 | 0.6987 ± 0.0000 | +59 hits (`8.57e-6`) | 21.1 GiB |
-| **Balanced Adaptive KL** | `--preserve-kl 0.1 --adaptive-kl 0.15` | 0.9734 ± 0.0014 | 0.6553 ± 0.0170 | +12 hits (`0.261`, not sig.) | 21.1 GiB |
-| **Tight Adaptive KL** | `--preserve-kl 0.2 --adaptive-kl 0.05` | 1.0327 ± 0.0124 | **0.7107 ± 0.0013** | **+72 hits (`1.76e-8`)** | 21.1 GiB |
+| **Uncontrolled SFT** | 64 steps, `lr=2e-4` | **0.9690 ± 0.0001** | 0.6442 ± 0.0144 | -8.96 pts vs. base (`1.25e-13`) | 15.5 GiB |
+| **Lower LR (Plain)** | 64 steps, `lr=5e-5` | **0.9866 ± 0.0010** | **0.7126 ± 0.0039** | **+74 hits (`5.86e-8`) — Pareto best** | **15.5 GiB** |
+| **Fewer Steps (Plain)** | 24 steps, `lr=2e-4` | 0.9817 ± 0.0010 | 0.6941 ± 0.0091 | +54 hits (`1.07e-5`) | 15.5 GiB |
+| **Static KL (Plain)** | `--preserve-kl 2.0` | 1.0519 ± 0.0057 | 0.6987 ± 0.0000 | +59 hits (`8.57e-6`) | 20.6 GiB |
+| **Balanced Adaptive KL** | `--preserve-kl 0.1 --adaptive-kl 0.15` | 0.9734 ± 0.0014 | 0.6553 ± 0.0170 | +12 hits (`0.261`, not sig.) | 20.6 GiB |
+| **Tight Adaptive KL** | `--preserve-kl 0.2 --adaptive-kl 0.05` | 1.0327 ± 0.0124 | **0.7107 ± 0.0013** | **+72 hits (`1.76e-8`)** | 20.6 GiB |
 
-**Honest takeaway:** Tight Adaptive KL reliably prevents forgetting versus default `lr=2e-4` (`p = 1.76e-8`) and outperforms strong static KL (`2.0`) on both axes, **but plain lower LR (`5e-5`) strictly dominates current Adaptive KL on short 64-step SFT** (matching `ifeval` at `p = 0.916` with significantly better Alpaca NLL, `-5.2 GiB` VRAM, and `32%` faster training), and Balanced Adaptive KL was not significant across 2 seeds. Per-step telemetry traced the gap to unsmoothed single-micro-batch KL steering (`ema_alpha=1.0`, `factor=1.5`) causing mid-run KL weight overshoots; fixing step-mean EMA smoothing and chunked KL is a `v0.3` engineering target. See historical `v0.2.0` notes in [docs/releases/v0.2.0.md](docs/releases/v0.2.0.md).
+**Honest takeaway:** Tight Adaptive KL reliably prevents forgetting versus default `lr=2e-4` (`p = 1.76e-8`) and outperforms strong static KL (`2.0`) on both axes, **but plain lower LR (`5e-5`) strictly dominates Tight Adaptive KL on short 64-step SFT** (matching `ifeval` at `p = 0.916` with significantly better Alpaca NLL, `-5.1 GiB` VRAM, and `32%` faster training), and Balanced Adaptive KL (which had slightly lower Alpaca NLL at `0.9734`) was not significant on `ifeval` across 2 seeds. Per-step telemetry traced the gap to unsmoothed single-micro-batch KL steering (`ema_alpha=1.0`, `factor=1.5`) causing mid-run KL weight overshoots; fixing step-mean EMA smoothing and chunked KL is a `v0.3` engineering target. See historical `v0.2.0` notes in [docs/releases/v0.2.0.md](docs/releases/v0.2.0.md).
 
 ---
 
@@ -160,9 +163,11 @@ Fine-tuning `Qwen/Qwen2.5-7B-Instruct` on `Alpaca` (64 steps, default LoRA SFT a
 - **Model-Agnostic Engine:** Discovers decoder layers, norms, and Gemma-style logit softcapping directly from module traits and `config.json`. Runs across Llama, Qwen3, Qwen3.5, Gemma 4, Mistral, MoE, and Vision architectures without family whitelists — and lets you swap `--engine unsloth`, `trl`, or `mlx` with one flag.
 - **Every Method:** SFT (LoRA, QLoRA, full weights), Vision-Language SFT, Preference Alignment (DPO, KTO, ORPO), Reinforcement Learning (1-GPU colocated QLoRA GRPO + multi-GPU decoupled Async GRPO), On-Policy & Off-Policy Distillation, Reward Models, Model Merging (`mergekit`), and Refusal Removal (`heretic`).
 - **Agentic RL & Environments:** Six built-in zero-config environments (`env:math-verify`, `env:python-exec`, `env:json-schema`, `env:tool-call`, `env:sql-exec`, `env:format-follow`), native Prime Intellect `verifiers` support (`vf:<env>`), Harbor Docker coding sandboxes (`harbor:<dataset>`), and first-class LLM-as-a-judge rewards (`--reward judge:<model>`).
-- **34 Production YAML Recipes:** Ready-to-run configs from 3B to 70B FSDP2 in [recipes/catalog/](recipes/catalog/README.md), browseable with `actuator recipes list` and `actuator recipes fetch <id>`.
+- **31 Production YAML Recipes:** Ready-to-run configs from 3B to 70B FSDP2 in [recipes/catalog/](recipes/catalog/README.md), browseable with `actuator recipes list` and `actuator recipes fetch <id>`.
 - **Optional ML-Native Closed-Loop Control:** Strictly optional PyTorch/TRL hooks with zero calibration passes — gradient NaN/ZClip safety guard, live-batch KL preservation anchor (`--preserve-kl`), replay mixing (`--replay-mix`), adaptive KL steering (`--adaptive-kl`), and dev-set early stopping (`--early-stop`).
 - **Deploy Anywhere:** Auto-judged GGUF (`q4_k_m`, `q5_k_m`, `q8_0`, `--imatrix`) + Ollama, vLLM (`FP8_DYNAMIC`, `W4A16`), MLX, `torchao`, unmerged LoRA adapters, and Hugging Face Hub push with auto-generated model cards.
+
+On an Apple Silicon Mac, the Mac engine cannot apply the closed-loop control flags, `--early-stop`, `--select-best`, `--canary` or a probe-pack check: a run that asks for one trains with the general engine instead and says so, and a run that names the Mac engine (`--engine mlx`) with one is refused before anything is downloaded.
 
 ---
 
@@ -173,7 +178,7 @@ Browse the documentation at **[iluvatarlabs.com/actuator/docs/quickstart](https:
 | Guide | What You'll Learn |
 | --- | --- |
 | [Quickstart](docs/quickstart.md) | Install, data formats, first training run, reading the Verdict, and resuming checkpoints |
-| [Recipes & YAML Catalog](docs/recipes.md) | Using the 34 production YAML configs, presets, engines, multi-GPU FSDP2, and ML-native control |
+| [Recipes & YAML Catalog](docs/recipes.md) | Using the 31 production YAML configs, presets, engines, multi-GPU FSDP2, and ML-native control |
 | [Reinforcement Learning & Agents](docs/rl.md) | 1-GPU GRPO, multi-GPU Async RL, `vf:` verifiers, Harbor containers, and LLM-as-a-judge rewards |
 | [Export, Quantize & Transform](docs/export.md) | Auto-judged GGUF/Ollama, vLLM FP8/W4A16, MLX, `actuator merge`, `actuator abliterate`, and Hub push |
 | [Desktop App & Web UI](docs/desktop.md) | Cross-platform Tauri 2 desktop app, instant Compare Chat, PDF-to-model workflow, and remote GPU attach |

@@ -5,8 +5,10 @@ Subclasses :class:`actuator.probes.envs.RolloutEnvironment` so the same
 environment drives both 1-GPU colocated GRPO and multi-GPU decoupled async RL,
 and also exposes :func:`json_answer_reward` for direct CLI use:
 
-    actuator train my-prompts.jsonl --goal grpo \\
+    actuator train my-prompts.jsonl \\
       --reward examples/custom_rl_env.py:json_answer_reward
+
+(prompt-only rows and a reward make the run GRPO; there is no ``--goal grpo``).
 
 Run directly to verify the custom environment and list Actuator's built-in
 starter environments (zero torch / zero GPU needed):

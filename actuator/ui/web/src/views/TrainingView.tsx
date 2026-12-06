@@ -1,673 +1,535 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { ActuatorClient } from "../api";
-import { LossChart } from "../components/LossChart";
-import { IconAlert, IconPlay, IconStop } from "../components/Icons";
-import { PHASE_LABELS, describeRefusal, formatDuration } from "../strings";
-import type { JobDocuments, JobSummary, LiveRunProgress, MetricRow, PhaseRow } from "../types";
+import { Chart, measurementName, measurements, type ChartSeries } from "../components/Chart";
+import { commandLine } from "../components/Inspector";
+import { PathAction } from "../components/PathAction";
+import { Refusal, useTryAgain } from "../components/Refusal";
+import { useApp, usePrimary } from "../context";
+import { emptyDraft, reportFile } from "../draft";
+import { gettingModel, isRun, KIND_WORDS, PHASE_WORDS, readRun, runName } from "../run";
+import { showValue } from "../settings";
+import { errorText, formatNumber, plural, stripPaths, timeLeft, took, words } from "../strings";
+import type { JobSummary, PhaseRow, RefusalRecord, SearchTry } from "../types";
+
+/** Colors for overlaid series: the accent, then hues that stay apart in light and dark. */
+export const SERIES_COLORS = ["var(--accent)", "var(--series-2)", "var(--series-3)", "var(--series-4)", "var(--series-5)"];
 
 interface TrainingViewProps {
-  client: ActuatorClient;
-  job: JobSummary | null;
-  runNumber: number | null;
-  onJobUpdated: (job: JobSummary) => void;
-  onLiveProgress?: (progress: LiveRunProgress | null) => void;
-  onResume: (jobId: string) => Promise<void>;
-  onGoResults: () => void;
+  job: JobSummary;
+  onStopKeep: () => void;
+  onCancel: () => void;
+  onResume: () => void;
 }
 
-const PHASE_ORDER = ["download", "measure_original", "train", "save", "measure_trained", "export"];
-
-export function TrainingView({
-  client,
-  job,
-  runNumber,
-  onJobUpdated,
-  onLiveProgress,
-  onResume,
-  onGoResults,
-}: TrainingViewProps) {
-  const [metrics, setMetrics] = useState<MetricRow[]>([]);
+/** One job's live stream: its log, its logged measurements and phases (`/v0/jobs/{id}/stream`). */
+function useJobStream(job: JobSummary) {
+  const { client, upsertJob } = useApp();
+  const [log, setLog] = useState<string[]>([]);
+  const [rows, setRows] = useState<Record<string, unknown>[]>([]);
   const [phases, setPhases] = useState<PhaseRow[]>([]);
-  const [logs, setLogs] = useState<string[]>([]);
-  const [completions, setCompletions] = useState<Record<string, unknown>[]>([]);
-  const [etaSeconds, setEtaSeconds] = useState<number | null>(null);
-  const [progress, setProgress] = useState<number | null>(null);
-  const [docs, setDocs] = useState<JobDocuments | null>(null);
+  const [tries, setTries] = useState<Record<string, unknown>[]>([]);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    let live = true;
+    const follow = async () => {
+      while (live) {
+        // The stream replays the run from its start, so each attempt starts from nothing.
+        setLog([]);
+        setRows([]);
+        setPhases([]);
+        setTries([]);
+        let ended = false;
+        try {
+          await client.consumeSse(`/v0/jobs/${encodeURIComponent(job.id)}/stream`, {
+            signal: ctrl.signal,
+            onEvent: (ev) => {
+              const data = (ev.data || {}) as Record<string, unknown>;
+              if (ev.event === "status" || ev.event === "done") {
+                if (data.job) upsertJob(data.job as JobSummary);
+                if (ev.event === "done") ended = true;
+              } else if (ev.event === "log" && Array.isArray(data.lines)) {
+                const lines = data.lines as string[];
+                setLog((prev) => (prev.length + lines.length > 4000 ? [...prev, ...lines].slice(-4000) : [...prev, ...lines]));
+              } else if (ev.event === "metric" && data.row && typeof data.row === "object") {
+                setRows((prev) => [...prev, data.row as Record<string, unknown>]);
+              } else if (ev.event === "phase" && data.row && typeof data.row === "object") {
+                setPhases((prev) => [...prev, data.row as PhaseRow]);
+              } else if (ev.event === "completion" && data.row && typeof data.row === "object") {
+                // A learning-by-trying run's latest answers and their scores: the newest few are kept.
+                setTries((prev) => [...prev.slice(-(TRIES_KEPT - 1)), data.row as Record<string, unknown>]);
+              } else if (ev.event === "deleted") {
+                ended = true;
+              }
+            },
+          });
+          setError(null);
+          if (ended || !live) break;
+        } catch (err) {
+          if (!live || ctrl.signal.aborted) break;
+          setError(errorText(err));
+        }
+        await new Promise((r) => setTimeout(r, 3000));
+      }
+    };
+    void follow();
+    return () => {
+      live = false;
+      ctrl.abort();
+    };
+  }, [client, job.id, upsertJob]);
+
+  return { log, rows, phases, tries, error };
+}
+
+/** The sampled answers kept from the stream (`completion` events): enough for the latest step's. */
+const TRIES_KEPT = 64;
+/** How many of the latest step's answers are shown. */
+const TRIES_SHOWN = 4;
+
+/** A prompt or an answer as text: a string as it is, a conversation as its turns' words. */
+function plainText(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) {
+    return value
+      .map((turn) => (turn && typeof turn === "object" && typeof (turn as { content?: unknown }).content === "string" ? (turn as { content: string }).content : typeof turn === "string" ? turn : ""))
+      .filter(Boolean)
+      .join("\n");
+  }
+  return value == null ? "" : String(value);
+}
+
+/** A role a chat template writes on a line of its own: what is left of it once the template's
+ * special tokens are taken out, as the trainer logs each prompt (TRL decodes it with
+ * `skip_special_tokens`): "user", "assistant", "system", and the like. */
+const ROLE_LINE = /^(?:system|developer|user|human|assistant|model|tool|ipython)$/i;
+const ASKER_LINE = /^(?:user|human)$/i;
+
+/** What a sampled prompt asks: the last turn the person wrote, without the template's role words
+ * (a conversation's last user turn; in rendered text, the lines after the last line that names the
+ * user, up to the next role line, and without the trailing role a template glues to the end where
+ * it starts the answer); the text as it is where it names no turns. */
+function question(value: unknown): string {
+  if (Array.isArray(value)) {
+    const turns = value.filter((t): t is { role?: unknown; content?: unknown } => Boolean(t) && typeof t === "object");
+    const asked = [...turns].reverse().find((t) => t.role === "user" && typeof t.content === "string");
+    return asked ? String(asked.content).trim() : plainText(value).trim();
+  }
+  const lines = plainText(value).split("\n");
+  let start = -1;
+  for (let i = lines.length - 1; i >= 0 && start === -1; i -= 1) if (ASKER_LINE.test(lines[i].trim())) start = i;
+  if (start === -1) return lines.join("\n").trim();
+  let end = lines.findIndex((line, i) => i > start && ROLE_LINE.test(line.trim()));
+  const ranOn = end === -1;
+  if (ranOn) end = lines.length;
+  const text = lines.slice(start + 1, end).join("\n").trim();
+  return ranOn ? text.replace(/assistant\s*$/i, "").trim() : text;
+}
+
+/** Up to `most` characters, cut at a word, from the start. */
+function shortened(text: string, most: number): string {
+  if (text.length <= most) return text;
+  const cut = text.slice(0, most);
+  const space = cut.lastIndexOf(" ");
+  return `${(space > most / 2 ? cut.slice(0, space) : cut).trimEnd()}…`;
+}
+
+/** The latest step's sampled answers with what each scored, as the run trains (0.2.1's live samples). */
+function LatestTries({ tries }: { tries: Record<string, unknown>[] }) {
+  const latest = tries.reduce((top, t) => (typeof t.step === "number" && t.step > top ? t.step : top), -1);
+  const shown = tries.filter((t) => t.step === latest).slice(-TRIES_SHOWN);
+  if (shown.length === 0) return null;
+  return (
+    <section className="panel" aria-label="Latest answers it tried">
+      <div className="panel-head">
+        <h2>Latest Answers It Tried</h2>
+        <span className="muted">step {latest} · scored as it learns</span>
+      </div>
+      <div className="tries">
+        {shown.map((t, i) => {
+          const rewards = t.rewards && typeof t.rewards === "object" ? Object.entries(t.rewards as Record<string, unknown>) : [];
+          const answer = plainText(t.completion);
+          return (
+            <div key={i} className="try">
+              <div className="try-prompt muted">{shortened(question(t.prompt), 600)}</div>
+              <div className="try-answer">{answer.trim() ? answer.slice(0, 400) : <em className="muted">Blank: it wrote nothing</em>}</div>
+              <div className="try-scores">
+                {rewards.length === 0 && <span className="muted">No score recorded</span>}
+                {rewards.map(([name, value]) => (
+                  <span key={name} className="badge badge-neutral">
+                    {rewards.length > 1 ? `${name.replace(/_/g, " ")}: ` : "Score "}
+                    {typeof value === "number" ? formatNumber(value) : "none"}
+                  </span>
+                ))}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+/** Why a job that is not a run (an export, a push, work on examples) could not start or stopped:
+ * its refusal record. A run's is on its Verdict page. */
+function useJobRefusal(job: JobSummary): RefusalRecord | null {
+  const { client } = useApp();
+  const [record, setRecord] = useState<RefusalRecord | null>(null);
+  const bad = !isRun(job) && (job.ended === "refused" || job.ended === "failed");
+  useEffect(() => {
+    setRecord(null);
+    if (!bad) return;
+    let live = true;
+    client.jobDocuments(job.id).then(
+      (d) => live && setRecord(d.refusal),
+      () => {},
+    );
+    return () => {
+      live = false;
+    };
+  }, [client, job.id, bad]);
+  return record;
+}
+
+export function TrainingView({ job, onStopKeep, onCancel, onResume }: TrainingViewProps) {
+  const { go, everySetting, trainAgain, startDraft } = useApp();
+  const refusal = useJobRefusal(job);
+  const again = useTryAgain(job);
+  const { log, rows, phases, tries, error } = useJobStream(job);
   const [showConsole, setShowConsole] = useState(true);
   const [consoleTab, setConsoleTab] = useState<"log" | "metrics">("log");
-  const [copiedLog, setCopiedLog] = useState(false);
-  const [actionBusy, setActionBusy] = useState(false);
-  const [actionErr, setActionErr] = useState<string | null>(null);
-  const logEndRef = useRef<HTMLPreElement | null>(null);
+  const logRef = useRef<HTMLPreElement | null>(null);
+  const reading = readRun(job);
+  const series = useMemo(() => measurements(rows), [rows]);
+  const last = rows[rows.length - 1] as Record<string, unknown> | undefined;
 
   useEffect(() => {
-    setMetrics([]);
-    setPhases([]);
-    setLogs([]);
-    setCompletions([]);
-    setEtaSeconds(null);
-    setProgress(null);
-    setDocs(null);
-    setActionErr(null);
+    const el = logRef.current;
+    if (el && el.scrollHeight - el.scrollTop - el.clientHeight < 80) el.scrollTop = el.scrollHeight;
+  }, [log, consoleTab, showConsole]);
 
-    if (!job) return;
-    const ctrl = new AbortController();
+  // The bar: the summary's progress while it runs; full only for a completed run; else the last logged step.
+  const lastStep = typeof last?.step === "number" ? last.step : null;
+  const lastTotal = typeof last?.max_steps === "number" ? last.max_steps : null;
+  const loggedFraction = lastStep !== null && lastTotal ? Math.min(1, lastStep / lastTotal) : null;
+  const p = reading.progress;
+  const step = p?.step ?? lastStep;
+  // Before its first step, a run getting its model shows the download: its words, and the bar at its fraction.
+  const getting = reading.phase === "running" && step === null ? gettingModel(p) : null;
+  // Cancelling: no figure, since nothing is progressing any more.
+  const fraction = reading.cancelling
+    ? null
+    : reading.phase === "running"
+      ? p?.fraction ?? loggedFraction ?? getting?.fraction ?? null
+      : reading.ended === "completed"
+        ? 1
+        : reading.phase === "ended"
+          ? loggedFraction
+          : null;
+  const total = p?.total_steps ?? lastTotal;
+  const eta = p?.eta_seconds ?? (typeof last?.eta_s === "number" ? last.eta_s : null);
 
-    void client
-      .consumeSse(`/v0/jobs/${encodeURIComponent(job.id)}/stream`, {
-        signal: ctrl.signal,
-        onEvent: (ev) => {
-          const payload = ev.data as Record<string, unknown>;
-          if (ev.event === "status" && payload?.job) {
-            onJobUpdated(payload.job as JobSummary);
-          } else if (ev.event === "log" && Array.isArray(payload?.lines)) {
-            setLogs((prev) => [...prev.slice(-800), ...(payload.lines as string[])]);
-          } else if (ev.event === "metric" && payload?.row) {
-            const row = payload.row as MetricRow;
-            setMetrics((prev) => [...prev, row]);
-            const nextProg = typeof payload.progress === "number" ? payload.progress : null;
-            const nextEta = typeof payload.eta_seconds === "number" ? payload.eta_seconds : null;
-            if (nextProg !== null) setProgress(nextProg);
-            if (nextEta !== null) setEtaSeconds(nextEta);
-            if (onLiveProgress) {
-              const step = typeof row.step === "number" ? row.step : null;
-              const maxSteps =
-                typeof row.max_steps === "number"
-                  ? row.max_steps
-                  : typeof row.total_steps === "number"
-                    ? row.total_steps
-                    : null;
-              onLiveProgress({
-                jobId: job.id,
-                step,
-                maxSteps,
-                loss: typeof row.loss === "number" ? row.loss : null,
-                progress:
-                  nextProg ??
-                  (step !== null && maxSteps && maxSteps > 0 ? Math.min(1, step / maxSteps) : null),
-                etaSeconds: nextEta,
-              });
-            }
-          } else if (ev.event === "phase" && payload?.row) {
-            setPhases((prev) => [...prev, payload.row as PhaseRow]);
-          } else if (ev.event === "completion" && payload?.row) {
-            setCompletions((prev) => [...prev.slice(-30), payload.row as Record<string, unknown>]);
-          } else if (ev.event === "done" && payload?.job) {
-            onJobUpdated(payload.job as JobSummary);
-          }
-        },
-      })
-      .catch(() => {});
+  const subline = reading.cancelling
+    ? reading.headline
+    : reading.phase === "queued"
+      ? "Waiting to start"
+      : reading.phase === "running"
+        ? [
+            step !== null ? `Step ${step}${total ? ` of ${total}` : ""}` : getting ? getting.words : "Starting",
+            fraction !== null ? `${Math.floor(fraction * 100)}%` : null,
+            timeLeft(eta),
+            reading.stopping,
+          ]
+            .filter(Boolean)
+            .join(" · ")
+        : [reading.headline, took(job.started_at, job.finished_at) ? `took ${took(job.started_at, job.finished_at)}` : null].filter(Boolean).join(" · ");
 
-    return () => ctrl.abort();
-  }, [client, job?.id]);
+  // The page's primary action.
+  const generated = job.kind === "generate" && reading.ended === "completed";
+  const filtered = job.kind === "data-filter" && reading.ended === "completed";
+  const trainOn = () => {
+    const d = emptyDraft(job.project || "");
+    const path = reportFile(job, generated ? "generated.jsonl" : "kept.jsonl");
+    d.source = { type: "file", path, name: generated ? "generated.jsonl" : "kept.jsonl", size: null };
+    startDraft(d);
+  };
+  // A training run that has not trained its first step (waiting, getting its model, scoring the
+  // original) has nothing to keep: its main button is Cancel until Stop and Keep applies.
+  const cancelFirst =
+    reading.phase !== "ended" && !reading.cancelling && !job.stop_requested && !reading.canStop && ["train", "recipe", "resume"].includes(job.kind) && !(typeof step === "number" && step >= 1);
+  const cancelLabel = reading.phase === "queued" ? "Cancel…" : "Cancel Training…";
+  const primary: [string | null, () => void] = reading.canStop
+    ? ["Stop and Keep", onStopKeep]
+    : cancelFirst
+      ? [cancelLabel, onCancel]
+      : generated || filtered
+        ? ["Train on These Examples", trainOn]
+        : reading.phase === "ended" && isRun(job)
+          ? ["See the Verdict", () => go({ to: "run", jobId: job.id, stage: "results" })]
+          : [null, () => {}];
+  usePrimary(primary[0], primary[1]);
 
-  // Fetch refusal/receipt metadata when finished so failed runs report exact refusal details
-  useEffect(() => {
-    if (!job || job.status !== "finished") return;
-    let active = true;
-    client
-      .jobDocuments(job.id)
-      .then((d) => {
-        if (active) setDocs(d);
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [client, job?.id, job?.status]);
-
-  useEffect(() => {
-    if (showConsole && consoleTab === "log" && logEndRef.current) {
-      logEndRef.current.scrollTop = logEndRef.current.scrollHeight;
+  const phaseList = useMemo(() => {
+    const order: string[] = [];
+    const state = new Map<string, string>();
+    for (const r of phases) {
+      if (!state.has(r.phase)) order.push(r.phase);
+      state.set(r.phase, r.state);
     }
-  }, [logs, showConsole, consoleTab]);
-
-  const lossPoints = useMemo(
-    () =>
-      metrics
-        .filter((m) => typeof m.step === "number" && typeof m.loss === "number")
-        .map((m) => ({ step: m.step as number, value: m.loss as number })),
-    [metrics],
-  );
-  const evalPoints = useMemo(
-    () =>
-      metrics
-        .filter((m) => typeof m.step === "number" && typeof m.eval_loss === "number")
-        .map((m) => ({ step: m.step as number, value: m.eval_loss as number })),
-    [metrics],
-  );
-  const lrPoints = useMemo(
-    () =>
-      metrics
-        .filter((m) => typeof m.step === "number" && typeof m.learning_rate === "number")
-        .map((m) => ({ step: m.step as number, value: m.learning_rate as number })),
-    [metrics],
-  );
-  const gradPoints = useMemo(
-    () =>
-      metrics
-        .filter((m) => typeof m.step === "number" && typeof m.grad_norm === "number")
-        .map((m) => ({ step: m.step as number, value: m.grad_norm as number })),
-    [metrics],
-  );
-  const tpsPoints = useMemo(
-    () =>
-      metrics
-        .filter((m) => typeof m.step === "number" && typeof m.tokens_per_second === "number")
-        .map((m) => ({ step: m.step as number, value: m.tokens_per_second as number })),
-    [metrics],
-  );
-
-  const metricSummaryRows = useMemo(() => {
-    const keys = [
-      { key: "loss", label: "train/loss", fmt: (v: number) => v.toFixed(4) },
-      { key: "eval_loss", label: "dev/loss", fmt: (v: number) => v.toFixed(4) },
-      { key: "grad_norm", label: "grad_norm", fmt: (v: number) => v.toFixed(3) },
-      { key: "tokens_per_second", label: "tokens/sec", fmt: (v: number) => `${Math.round(v)}` },
-      { key: "memory_gib", label: "memory_gb", fmt: (v: number) => v.toFixed(2) },
-      {
-        key: "learning_rate",
-        label: "learning_rate",
-        fmt: (v: number) => (v === 0 ? "0" : v.toExponential(2)),
-      },
-    ];
-    return keys
-      .map((def) => {
-        const vals = metrics
-          .map((m) => m[def.key])
-          .filter((v): v is number => typeof v === "number" && Number.isFinite(v));
-        if (vals.length === 0) return null;
-        return {
-          label: def.label,
-          latest: def.fmt(vals[vals.length - 1]),
-          best: def.fmt(
-            def.key === "tokens_per_second" ? Math.max(...vals) : Math.min(...vals),
-          ),
-        };
-      })
-      .filter((x): x is { label: string; latest: string; best: string } => Boolean(x));
-  }, [metrics]);
-
-  const latestMetric = metrics[metrics.length - 1];
-  const latestEval = evalPoints[evalPoints.length - 1];
-  const phaseState = useMemo(() => {
-    const map: Record<string, string> = {};
-    for (const p of phases) map[p.phase] = p.state;
-    return map;
+    return order.map((name) => ({ name, done: state.get(name) === "done" }));
   }, [phases]);
 
-  if (!job) {
-    return (
-      <div className="workspace-page">
-        <div className="empty-state">
-          <h2>No run selected</h2>
-          <p className="muted">Start a training run in Setup or choose a run from the sidebar.</p>
-        </div>
-      </div>
-    );
-  }
+  const kpis = [
+    ["loss", "Training loss", ""],
+    ["eval_loss", "Dev loss", ""],
+    ["tokens_per_second", "Speed", "tokens a second"],
+    ["memory_gib", "Memory", "GiB"],
+    ["learning_rate", "Learning rate", ""],
+  ].flatMap(([key, label, unit]) => {
+    const pts = series.get(key);
+    return pts && pts.length ? [{ key, label, unit, value: pts[pts.length - 1].value }] : [];
+  });
 
-  const isRunning = job.status === "running" || job.status === "queued";
-  const isFinishedOk = job.status === "finished" && job.exit_code === 0;
-  const isStopped = job.status === "finished" && Boolean(job.cancelled);
-  const isFailed = job.status === "finished" && !isFinishedOk && !isStopped;
-
-  const statusBadge: { label: string; tone: "live" | "warn" | "good" | "bad" | "neutral" } =
-    job.status === "queued"
-      ? { label: "Queued", tone: "warn" }
-      : job.status === "running"
-        ? { label: "Training in Progress", tone: "live" }
-        : isFinishedOk
-          ? { label: "Finished", tone: "good" }
-          : isStopped
-            ? { label: "Stopped", tone: "neutral" }
-            : { label: "Failed", tone: "bad" };
-
-  // Never offer Resume unless training actually produced steps or saved a checkpoint
-  const hasCheckpointEvidence =
-    !docs?.receipt &&
-    (metrics.some((m) => typeof m.step === "number" && m.step > 0) ||
-      phaseState.save === "done" ||
-      phaseState.save === "completed" ||
-      logs.some((line) => /checkpoint-\d+|saved checkpoint/i.test(line)));
-
-  const canStopKeep =
-    job.status === "running" &&
-    ["train", "recipe", "resume"].includes(job.kind) &&
-    !job.trains_to_end &&
-    !job.stop_requested;
-
-  const handleStopKeep = async () => {
-    setActionBusy(true);
-    setActionErr(null);
-    try {
-      const updated = await client.stopJob(job.id);
-      onJobUpdated(updated);
-    } catch (err) {
-      setActionErr((err as Error).message);
-    } finally {
-      setActionBusy(false);
-    }
-  };
-
-  const handleCancel = async () => {
-    setActionBusy(true);
-    setActionErr(null);
-    try {
-      const updated = await client.cancelJob(job.id);
-      onJobUpdated(updated);
-    } catch (err) {
-      setActionErr((err as Error).message);
-    } finally {
-      setActionBusy(false);
-    }
-  };
-
-  const handleResumeClick = async () => {
-    setActionBusy(true);
-    setActionErr(null);
-    try {
-      await onResume(job.id);
-    } catch (err) {
-      setActionErr((err as Error).message);
-    } finally {
-      setActionBusy(false);
-    }
-  };
-
-  const copyLogs = () => {
-    const text = logs.join("\n");
-    if (!text) return;
-    void navigator.clipboard.writeText(text);
-    setCopiedLog(true);
-    setTimeout(() => setCopiedLog(false), 1400);
-  };
-
-  const lossSeries = [
-    { id: "train-loss", label: "Train loss", color: "var(--accent-text)", points: lossPoints },
-    ...(evalPoints.length > 0
-      ? [
-          {
-            id: "eval-loss",
-            label: "Dev loss",
-            color: "var(--good-tick)",
-            points: evalPoints,
-            dashed: true,
-          },
-        ]
-      : []),
-  ];
-
-  // Never show 100% progress on failed, crashed, or stopped runs!
-  const stepMax = latestMetric?.max_steps ?? latestMetric?.total_steps;
-  const computedStepPct =
-    typeof latestMetric?.step === "number" && typeof stepMax === "number" && stepMax > 0
-      ? Math.min(100, Math.round((latestMetric.step / stepMax) * 100))
-      : null;
-  const pct =
-    progress !== null
-      ? Math.round(progress * 100)
-      : computedStepPct !== null
-        ? computedStepPct
-        : isFinishedOk
-          ? 100
-          : 0;
-
-  const refusalInfo = docs?.refusal ? describeRefusal(docs.refusal) : null;
+  const lossSeries: ChartSeries[] = [];
+  if (series.get("loss")) lossSeries.push({ id: "loss", label: "Training", color: "var(--accent)", points: series.get("loss")! });
+  if (series.get("eval_loss")) lossSeries.push({ id: "eval", label: "Dev", color: "var(--series-2)", dashed: true, points: series.get("eval_loss")! });
+  const others = Array.from(series.keys()).filter((k) => k !== "loss" && k !== "eval_loss");
+  const name = job.project ? `${job.project} — ${runName(job)}` : KIND_WORDS[job.kind] || job.kind;
 
   return (
-    <div className="workspace-page">
-      <div className="page-header">
+    <div className="view">
+      <header className="view-head">
         <div>
-          <div className="row-inline-gap" style={{ flexWrap: "wrap" }}>
-            <h1 className="page-title">
-              {job.project || "Training"}
-              {runNumber ? ` — Run ${runNumber}` : ""}
-            </h1>
-            <span
-              className={`pill ${
-                statusBadge.tone === "live"
-                  ? "pill-accent"
-                  : statusBadge.tone === "good"
-                    ? "pill-good"
-                    : statusBadge.tone === "warn"
-                      ? "pill-warn"
-                      : statusBadge.tone === "bad"
-                        ? "pill-bad"
-                        : "pill-neutral"
-              }`}
-            >
-              {statusBadge.label}
-            </span>
-          </div>
-          <p className="page-sub">
-            {typeof latestMetric?.step === "number"
-              ? `Step ${latestMetric.step}${stepMax ? ` of ${stepMax}` : ""} · ${pct}%`
-              : String((job.request as Record<string, unknown> | null)?.model || job.kind)}
-            {isRunning && etaSeconds !== null ? ` · ETA ${formatDuration(etaSeconds)}` : ""}
-            {isFinishedOk ? " · Completed cleanly" : ""}
-            {isFailed
-              ? ` · Exited with code ${job.exit_code ?? "unknown"}`
-              : isStopped
-                ? " · Stopped before completion"
-                : ""}
-          </p>
+          <h1>{name}</h1>
+          <p className="subline">{subline}</p>
         </div>
-
-        <div className="header-actions">
-          <div className="segmented segmented-sm">
-            <button
-              type="button"
-              className={`seg-btn ${showConsole ? "is-active" : ""}`}
-              onClick={() => setShowConsole(true)}
-            >
-              Show Console
-            </button>
-            <button
-              type="button"
-              className={`seg-btn ${!showConsole ? "is-active" : ""}`}
-              onClick={() => setShowConsole(false)}
-            >
-              Focus Charts
-            </button>
-          </div>
-
-          {canStopKeep && (
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              disabled={actionBusy}
-              onClick={() => void handleStopKeep()}
-            >
-              <IconStop size={13} />
-              Stop &amp; Save
+        <div className="head-actions">
+          {reading.phase !== "ended" && !reading.cancelling && !cancelFirst && (
+            <button type="button" className="btn" onClick={onCancel}>
+              {cancelLabel}
             </button>
           )}
-          {isRunning && (
-            <button
-              type="button"
-              className="btn btn-danger btn-sm"
-              disabled={actionBusy}
-              onClick={() => void handleCancel()}
-            >
-              Cancel
-            </button>
-          )}
-          {!isRunning && !isFinishedOk && hasCheckpointEvidence && (
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              disabled={actionBusy}
-              onClick={() => void handleResumeClick()}
-            >
-              <IconPlay size={13} />
+          {reading.canResume && (
+            <button type="button" className="btn" onClick={onResume}>
               Resume
             </button>
           )}
-          {!isRunning && (isFinishedOk || Boolean(docs?.receipt)) && (
-            <button type="button" className="btn btn-primary btn-sm" onClick={onGoResults}>
-              View Verdict
+          {reading.phase === "ended" && ["train", "recipe"].includes(job.kind) && (
+            <button type="button" className="btn" onClick={() => trainAgain(job)}>
+              Train Again
+            </button>
+          )}
+          {(rows.length > 0 || log.length > 0) && (
+            <div className="seg" role="radiogroup" aria-label="Layout">
+              <button type="button" role="radio" aria-checked={showConsole} className={showConsole ? "is-active" : ""} onClick={() => setShowConsole(true)}>
+                Show Console
+              </button>
+              <button type="button" role="radio" aria-checked={!showConsole} className={!showConsole ? "is-active" : ""} onClick={() => setShowConsole(false)}>
+                Focus Charts
+              </button>
+            </div>
+          )}
+        </div>
+      </header>
+
+      {fraction !== null ? (
+        <div className="progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(fraction * 100)}>
+          <span className={`progress-fill ${reading.ended === "completed" ? "is-complete" : ""} ${reading.tone === "bad" ? "is-bad" : ""}`} style={{ width: `${fraction * 100}%` }} />
+        </div>
+      ) : reading.phase === "running" ? (
+        <div className="progress is-busy" role="progressbar" aria-label={reading.cancelling ? "Cancelling" : "Running"}>
+          <span className="progress-fill" />
+        </div>
+      ) : null}
+
+      {phaseList.length > 0 && (
+        <div className="phases" aria-label="Phases">
+          {phaseList.map((ph) => (
+            <span key={ph.name} className={ph.done ? "is-done" : reading.phase === "running" ? "is-now" : "is-stopped"}>
+              {ph.done ? "✓" : reading.phase === "running" ? "●" : "○"} {PHASE_WORDS[ph.name] ?? showValue(ph.name)}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {refusal ? (
+        <Refusal record={refusal} where={reading.ended === "refused" ? "start" : "stopped"} retry={again} />
+      ) : reading.phase === "ended" && reading.tone === "bad" && (
+        <div className="banner banner-bad banner-row">
+          <span>
+            {reading.headline}.{reading.reason ? ` ${reading.reason}` : ""}
+          </span>
+          {isRun(job) && (
+            <button type="button" className="link" onClick={() => go({ to: "run", jobId: job.id, stage: "results" })}>
+              See Why
             </button>
           )}
         </div>
-      </div>
+      )}
+      {error && reading.phase !== "ended" && <div className="banner banner-warn">The live view lost touch with Actuator: {error}. It reconnects on its own.</div>}
 
-      {actionErr && <div className="banner banner-bad">{actionErr}</div>}
-      {job.stop_requested && isRunning && (
-        <div className="banner banner-warn">
-          Stop requested — finishing the current step cleanly and saving weights…
-        </div>
-      )}
-      {isFailed && (
-        <div className="refusal-panel" role="alert">
-          <div className="refusal-head">
-            <IconAlert size={16} />
-            <strong>{refusalInfo?.title || "Training run failed"}</strong>
-          </div>
-          <p className="refusal-body">
-            {refusalInfo?.body ||
-              `The job exited with status ${job.exit_code ?? "unknown"} without completing training. Inspect the Run Console below for exact error output.`}
-          </p>
-        </div>
-      )}
-      {isStopped && (
-        <div className="banner banner-warn">
-          This run was stopped before completion.
-          {hasCheckpointEvidence
-            ? " A rolling checkpoint was detected — click Resume to continue."
-            : " No checkpoint was saved before stopping."}
+      {kpis.length > 0 && (
+        <div className="kpis">
+          {kpis.map((k) => (
+            <div key={k.key} className="kpi">
+              <div className="kpi-label">{k.label}</div>
+              <div className="kpi-value">
+                {formatNumber(k.value)}
+                {k.unit && <span className="kpi-unit">{k.unit}</span>}
+              </div>
+            </div>
+          ))}
         </div>
       )}
 
-      {/* Slim Determinate Progress + Clean Phase Checklist */}
-      <div className="stack-sm">
-        <div className="progress-track">
-          <div
-            className={`progress-fill ${isFailed ? "is-bad" : isStopped ? "is-stopped" : ""}`}
-            style={{ width: `${pct}%` }}
-          />
-        </div>
-        <div className="phase-strip">
-          {PHASE_ORDER.map((ph) => {
-            const st = phaseState[ph];
-            const isDone = st === "done" || st === "completed" || st === "cached";
-            const isNow = st === "started" || st === "running";
-            return (
-              <span
-                key={ph}
-                className={`phase-step ${isDone ? "is-done" : isNow ? "is-active" : ""}`}
-              >
-                <span>{isDone ? "✓" : isNow ? "●" : "○"}</span>
-                <span>{PHASE_LABELS[ph] || ph}</span>
-              </span>
-            );
-          })}
-        </div>
-      </div>
-
-      {/* Bare Typographic Telemetry Row */}
-      <div className="bare-kpis">
-        <div>
-          <div className="bk-k">Train loss</div>
-          <div className="bk-v">
-            {typeof latestMetric?.loss === "number" ? latestMetric.loss.toFixed(3) : "—"}
-          </div>
-        </div>
-        <div>
-          <div className="bk-k">Dev loss</div>
-          <div className="bk-v">
-            {latestEval ? latestEval.value.toFixed(3) : "—"}
-          </div>
-        </div>
-        <div>
-          <div className="bk-k">Throughput</div>
-          <div className="bk-v">
-            {typeof latestMetric?.tokens_per_second === "number" ? (
-              <>
-                {Math.round(latestMetric.tokens_per_second)}
-                <span className="bk-u">tok/s</span>
-              </>
-            ) : (
-              "—"
-            )}
-          </div>
-        </div>
-        <div>
-          <div className="bk-k">Peak memory</div>
-          <div className="bk-v">
-            {typeof latestMetric?.memory_gib === "number" ? (
-              <>
-                {latestMetric.memory_gib.toFixed(1)}
-                <span className="bk-u">GB</span>
-              </>
-            ) : (
-              "—"
-            )}
-          </div>
-        </div>
-        <div>
-          <div className="bk-k">Learning rate</div>
-          <div className="bk-v" style={{ fontSize: 21, paddingTop: 3 }}>
-            {typeof latestMetric?.learning_rate === "number"
-              ? latestMetric.learning_rate.toExponential(2)
-              : "—"}
-          </div>
-        </div>
-      </div>
-
-      {/* Charts + Run Console / All Metrics Split */}
-      <div className={`train-layout ${showConsole ? "" : "console-closed"}`}>
-        <div className="stack-md">
-          <LossChart
-            series={lossSeries}
-            yLabel="Training & Dev Loss"
-            height={220}
-            emptyText={
-              isRunning
-                ? "Preparing model — live loss curve begins after step 1…"
-                : "No scalar loss metrics were recorded for this run."
-            }
-          />
-
-          {(gradPoints.length > 0 || lrPoints.length > 0 || tpsPoints.length > 0) && (
-            <div className="grid-2">
-              {gradPoints.length > 0 && (
-                <LossChart
-                  series={[
-                    { id: "grad", label: "Grad norm", color: "var(--warn)", points: gradPoints },
-                  ]}
-                  yLabel="Gradient Norm"
-                  height={165}
-                  compact
-                  showSmoothing={false}
-                />
-              )}
-              {lrPoints.length > 0 ? (
-                <LossChart
-                  series={[
-                    {
-                      id: "lr",
-                      label: "Learning rate",
-                      color: "var(--ink-muted)",
-                      points: lrPoints,
-                    },
-                  ]}
-                  yLabel="Learning Rate"
-                  height={165}
-                  compact
-                  showSmoothing={false}
-                  valueFormatter={(v) => (v === 0 ? "0" : v.toExponential(1))}
-                />
-              ) : (
-                tpsPoints.length > 0 && (
-                  <LossChart
-                    series={[
-                      {
-                        id: "tps",
-                        label: "Tokens / sec",
-                        color: "var(--good-tick)",
-                        points: tpsPoints,
-                      },
-                    ]}
-                    yLabel="Throughput"
-                    height={165}
-                    compact
-                    showSmoothing={false}
-                    valueFormatter={(v) => `${Math.round(v)}`}
-                  />
-                )
-              )}
+      <div className={`train-layout ${showConsole ? "" : "is-charts-only"}`}>
+        <div className="train-charts">
+          {lossSeries.length > 0 && (
+            <div className="chart-card">
+              <Chart title={lossSeries.length > 1 ? "Training and dev loss" : "Training loss"} series={lossSeries} height={210} smoothable />
             </div>
           )}
-
-          {completions.length > 0 && (
-            <section className="panel">
-              <div className="panel-head">
-                <h2>Live RL Rollout Samples</h2>
-                <span className="muted">{completions.length} latest</span>
-              </div>
-              <div className="stack-sm">
-                {completions.slice(-4).map((item, idx) => (
-                  <div key={idx} className="sample-item">
-                    <div className="row-between">
-                      <span className="strong">Prompt</span>
-                      {item.reward !== undefined && (
-                        <span className="pill pill-neutral">Reward: {String(item.reward)}</span>
-                      )}
-                    </div>
-                    <p className="muted">{String(item.prompt || "").slice(0, 220)}</p>
-                    <p>{String(item.completion || item.response || "").slice(0, 320)}</p>
-                  </div>
-                ))}
-              </div>
-            </section>
+          {others.length > 0 && (
+            <div className="chart-grid">
+              {others.map((k, i) => (
+                <div key={k} className="chart-card">
+                  <Chart title={measurementName(k)} series={[{ id: k, label: measurementName(k), color: SERIES_COLORS[(i % 4) + 1], points: series.get(k)! }]} height={130} />
+                </div>
+              ))}
+            </div>
           )}
+          {series.size === 0 && (
+            <div className="empty-card">
+              {reading.phase === "running" || reading.phase === "queued"
+                ? "Charts appear when the run logs its first step."
+                : "This job logged no measurements."}
+            </div>
+          )}
+          {tries.length > 0 && <LatestTries tries={tries} />}
+          {job.kind === "search" && <SearchTries job={job} />}
         </div>
 
-        {/* Toggleable Run Console / All Metrics Pane — zero invented log lines */}
         {showConsole && (
-          <aside className="run-console" aria-label="Run console and metrics">
-            <div className="rc-head">
-              <div className="segmented segmented-sm">
-                <button
-                  type="button"
-                  className={`seg-btn ${consoleTab === "log" ? "is-active" : ""}`}
-                  onClick={() => setConsoleTab("log")}
-                >
+          <aside className="console" aria-label="Console">
+            <div className="console-head">
+              <div className="seg" role="tablist">
+                <button type="button" role="tab" aria-selected={consoleTab === "log"} className={consoleTab === "log" ? "is-active" : ""} onClick={() => setConsoleTab("log")}>
                   Run Console
                 </button>
-                <button
-                  type="button"
-                  className={`seg-btn ${consoleTab === "metrics" ? "is-active" : ""}`}
-                  onClick={() => setConsoleTab("metrics")}
-                >
+                <button type="button" role="tab" aria-selected={consoleTab === "metrics"} className={consoleTab === "metrics" ? "is-active" : ""} onClick={() => setConsoleTab("metrics")}>
                   All Metrics
                 </button>
               </div>
-              <button
-                type="button"
-                className="link-btn"
-                disabled={logs.length === 0}
-                onClick={copyLogs}
-              >
-                {copiedLog ? "Copied" : "Copy"}
-              </button>
+              {consoleTab === "log" && log.length > 0 && (
+                <button type="button" className="link" onClick={() => navigator.clipboard.writeText(log.join("\n"))}>
+                  Copy
+                </button>
+              )}
             </div>
-
             {consoleTab === "log" ? (
-              <pre ref={logEndRef} className="rc-log">
-                {logs.length > 0
-                  ? logs.join("\n")
-                  : isRunning
-                    ? "Waiting for trainer output…"
-                    : "No console log output was recorded for this run."}
-              </pre>
-            ) : (
-              <div className="rc-metrics-tbl">
-                <div className="mt-row muted" style={{ fontWeight: 600 }}>
-                  <span>Metric</span>
-                  <span>Latest</span>
-                  <span>Best</span>
-                </div>
-                {metricSummaryRows.length === 0 ? (
-                  <p className="muted" style={{ padding: "12px 0" }}>
-                    No scalar metrics recorded yet.
-                  </p>
-                ) : (
-                  metricSummaryRows.map((row) => (
-                    <div key={row.label} className="mt-row">
-                      <span>{row.label}</span>
-                      <strong>{row.latest}</strong>
-                      <strong>{row.best}</strong>
-                    </div>
-                  ))
-                )}
+              log.length ? (
+                <pre ref={logRef} className="console-log">
+                  {log.join("\n")}
+                </pre>
+              ) : (
+                <p className="console-empty">Nothing printed yet.</p>
+              )
+            ) : series.size ? (
+              <div className="console-metrics">
+                <table className="table table-compact">
+                  <thead>
+                    <tr>
+                      <th>Measurement</th>
+                      <th className="num">Latest</th>
+                      <th className="num">Lowest</th>
+                      <th className="num">Highest</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {Array.from(series.entries()).map(([k, pts]) => {
+                      const vals = pts.map((x) => x.value);
+                      return (
+                        <tr key={k}>
+                          <td>{measurementName(k)}</td>
+                          <td className="num mono">{formatNumber(vals[vals.length - 1])}</td>
+                          <td className="num mono">{formatNumber(Math.min(...vals))}</td>
+                          <td className="num mono">{formatNumber(Math.max(...vals))}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
               </div>
+            ) : (
+              <p className="console-empty">No measurements logged yet.</p>
             )}
           </aside>
         )}
       </div>
+      {everySetting && job.command?.length > 0 && <pre className="code code-under">{commandLine(job.command)}</pre>}
     </div>
   );
 }
+
+/** A search's tries as rows: each one's settings, score, state and report. */
+function SearchTries({ job }: { job: JobSummary }) {
+  const { client, say } = useApp();
+  const [tries, setTries] = useState<SearchTry[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const running = job.status !== "finished";
+  useEffect(() => {
+    let live = true;
+    client.jobDocuments(job.id).then(
+      (d) => live && (setTries(d.tries ?? null), setError(null)),
+      (err) => live && setError(errorText(err)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [client, job.id, running]);
+
+  return (
+    <section className="panel">
+      <div className="panel-head">
+        <h2>Tries</h2>
+        <span className="muted">{tries ? plural(tries.length, "try", "tries") : running ? "The tries are listed when the search ends" : ""}</span>
+      </div>
+      {error && <p className="muted">{error}</p>}
+      {tries && tries.length > 0 && (
+        <div className="table-wrap">
+          <table className="table">
+            <thead>
+              <tr>
+                <th>Try</th>
+                <th>State</th>
+                <th className="num">Score</th>
+                <th>Settings</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {tries.map((t) => (
+                <tr key={t.number}>
+                  <td>{t.number}</td>
+                  <td>
+                    {words(t.status)}
+                    {t.duplicate_of != null ? ` (same as try ${t.duplicate_of})` : ""}
+                    {t.reason && <div className="muted">{stripPaths(t.reason)}</div>}
+                  </td>
+                  <td className="num mono">{typeof t.score === "number" ? formatNumber(t.score) : ""}</td>
+                  <td className="mono cell-text">
+                    {Object.entries(t.settings || {})
+                      .map(([k, v]) => `${k}=${showValue(v)}`)
+                      .join("  ")}
+                  </td>
+                  <td>{t.report && <PathAction path={t.report} onError={(m) => say(m)} />}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}
+

@@ -3,7 +3,10 @@
 ``preserve[].probe`` and ``actuator train --eval`` take one grammar:
 ``"<pack>"`` (a shipped probe pack), ``"heldout"`` (the unseen rows the data step held back
 from the recipe's own dataset, :mod:`actuator.eval.heldout`) or ``"lm-eval:<task>"`` (one
-lm-eval task, :mod:`actuator.eval.harness`). Stdlib: the recipe tier reads it.
+lm-eval task, :mod:`actuator.eval.harness`). The general-skills canary is not one of them: it is
+asked for by itself (``canary: true``, ``--canary``) and scored by the default check alone
+(:func:`canary_unscored`), and named as a check it is refused (:func:`canary_as_check`). Stdlib:
+the recipe tier reads it.
 """
 
 from __future__ import annotations
@@ -16,6 +19,8 @@ __all__ = [
     "JUDGE",
     "LM_EVAL",
     "REFUSALS",
+    "canary_as_check",
+    "canary_unscored",
     "is_pack",
     "judge_target",
     "lm_eval_task",
@@ -41,6 +46,39 @@ def lm_eval_task(spec: str) -> str | None:
 def judge_target(spec: str) -> str | None:
     """The model or endpoint a ``judge:<model_or_endpoint>`` spec names, else ``None``."""
     return spec[len(JUDGE) :] if spec.startswith(JUDGE) else None
+
+
+def canary_as_check(named: str, way: str) -> str:
+    """The refusal of the general-skills canary named as a check (in ``named``: ``--eval``,
+    ``preserve``, ``eval.checks``), where nothing makes it: it is asked for by itself, as
+    ``way`` says, and the default check alone makes it (:func:`canary_unscored`)."""
+    return (
+        f"The general-skills check is asked for by itself, not as a check named in {named}, "
+        f"where nothing makes it: {way}."
+    )
+
+
+def canary_unscored(
+    canary: str, mode: str, mode_named: str, *, leave_mode: str, leave_canary: str
+) -> str | None:
+    """The refusal of the general-skills canary asked for (``canary``, as written: ``--canary``,
+    ``canary: true``) beside a check that does not make it, else ``None``. The default check
+    (``eval_mode: fast``) alone scores it, in the one process that trains
+    (``pipeline._run_fast_pipeline``); the check on the saved model (``strict``) measures in a
+    process of its own, which has no canary pass, and ``none`` makes no check. ``mode_named`` is
+    the mode as written (``--eval strict``, ``--no-eval``, ``eval_mode: strict``); ``leave_mode``
+    and ``leave_canary`` say how each is left out."""
+    if mode == "fast":
+        return None
+    does = (
+        f"every check is off ({mode_named})"
+        if mode == "none"
+        else f"the check on the saved model ({mode_named}) does not make it"
+    )
+    return (
+        f"The general-skills check ({canary}) is made by the default check alone, and {does}. "
+        f"{leave_mode} to have it made, or {leave_canary}."
+    )
 
 
 def is_pack(spec: str) -> bool:

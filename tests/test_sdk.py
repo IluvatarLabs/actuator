@@ -55,9 +55,12 @@ def test_sdk_train_dry_run_is_read_only_and_returns_run_result(
         encoding="utf-8",
     )
     target = tmp_path / "sdk-out"
+    # A model that fits on any machine the suite runs on (a 7 GB Mac runner included), so the
+    # dry run's own memory check never decides this test.
+    model = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
     res = actuator.train(
         data=data,
-        model="Qwen/Qwen3-4B",
+        model=model,
         preset="balanced",
         eval_mode="judge:openai/gpt-4o-mini",
         export_mode="adapter",
@@ -74,7 +77,7 @@ def test_sdk_train_dry_run_is_read_only_and_returns_run_result(
     assert not target.exists(), "dry_run=True must not touch disk"
     assert res.recipe is not None
     doc = yaml.safe_load(res.recipe)
-    assert doc["model"].startswith("Qwen/Qwen3-4B")
+    assert doc["model"].startswith(model)
     assert doc["judge"] == "openai/gpt-4o-mini"
     assert doc["canary"] is True
     assert doc["control"]["preserve"]["kl_coef"] == pytest.approx(0.05)
@@ -101,7 +104,9 @@ def test_sdk_run_supports_recipe_object_single_process_fast_path(
                 "checks": [{"probe": "heldout", "verdict": "held", "improved": True}],
             },
             "heldout": {
-                "samples": [{"prompt": "Hi", "before": "old", "after": "new"}],
+                "examples": [
+                    {"prompt": "Hi", "original": "old", "trained": "new", "reference": "new"}
+                ],
             },
         }
         (out_dir / "receipt.json").write_text(json.dumps(receipt), encoding="utf-8")
@@ -126,6 +131,11 @@ def test_sdk_run_supports_recipe_object_single_process_fast_path(
 
 
 def test_sdk_run_dry_run_accepts_catalog_id_and_mapping(tmp_path: Path) -> None:
+    data = tmp_path / "my-data.jsonl"  # a dry run reads a local dataset: it must exist
+    data.write_text(
+        "".join(json.dumps({"prompt": f"Q{i}", "completion": f"A{i}"}) + "\n" for i in range(40)),
+        encoding="utf-8",
+    )
     # By catalog ID
     res_cat = actuator.run("sft/qwen3-4b-qlora", out=tmp_path / "cat", dry_run=True)
     assert res_cat.exit_code == 0
@@ -137,7 +147,7 @@ def test_sdk_run_dry_run_accepts_catalog_id_and_mapping(tmp_path: Path) -> None:
         {
             "run": {"id": "dict-test", "seed": 1},
             "model": "Qwen/Qwen3-4B",
-            "transform": {"kind": "sft", "dataset": "my-data.jsonl"},
+            "transform": {"kind": "sft", "dataset": str(data)},
             "budget": {"steps": 10},
         },
         out=tmp_path / "dict-out",

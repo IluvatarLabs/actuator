@@ -39,7 +39,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from actuator.errors import ActuatorDefect, plain_error
+from actuator.errors import ActuatorDefect, install_command, plain_error
 from actuator.eval.runtime import RuntimeProfile
 from actuator.probes import ProbePack
 from actuator.recipes.schema import DEFAULT_DPO_BETA, DEFAULT_MAX_LENGTH, ApplianceRecipe
@@ -49,9 +49,12 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "CHECKPOINTS_DIR",
     "QAT_SCHEMES",
+    "as_written",
+    "beginning_of_text",
     "build_trainer",
     "discard_scratch",
     "experts_held",
+    "frames_as_chat",
     "gather_adapter",
     "gather_sharded",
     "generate_all",
@@ -59,10 +62,16 @@ __all__ = [
     "has_chat_template",
     "load_dataset_for",
     "passthrough_problem",
+    "reads_thinking",
     "run_single_process",
     "saved_dir",
+    "template_frame",
     "template_source",
+    "thinking_setting",
     "train_kwargs",
+    "trains_at_default",
+    "trained_as_chat",
+    "written_with",
 ]
 
 CHECKPOINTS_DIR = "checkpoints"
@@ -330,35 +339,35 @@ def _normalize_hub_dataset(recipe: ApplianceRecipe, dataset: Any) -> Any:
 
 
 def load_dataset_for(recipe: ApplianceRecipe) -> Any:
-    """``transform.dataset`` as a Hub id or a path to a local JSONL file.
+    """``transform.dataset`` as a Hub id or a path to a local file.
 
     Which of the two it is, is decided by
     :func:`actuator.recipes.flows.local_dataset_path`: a path-shaped spec that
     does not exist is refused there and never reaches the Hub lookup below. A Hub dataset is
     the data step's one Hub loader's (``actuator.data.rows.load_hub``: Arrow on disk as
     ``datasets`` keeps it, at the configuration, split and revision of the one documented data
-    string, a read that fails refused in the data step's plain words). A local file's rows are a
-    dataset by :func:`_dataset`, as written: the data step's split holds TRL's own forms, which
+    string, a read that fails refused in the data step's plain words). A local file's rows, read
+    by the data step's reader for its format (:func:`_read_file`: a split it wrote, or a file of
+    any format it reads, which a run that writes no split trains on), are a dataset by
+    :func:`_dataset`, as written: the data step's split holds TRL's own forms, which
     the trainer reads as TRL reads them, a text row (a prompt and its answers, or ``text``) as
     text and a conversation through the chat template (TRL 1.14.2 ``sft_trainer.py:1552-1615``,
     ``dpo_trainer.py:1066-1086``), and the gate scores each row in that same form
-    (``measure._heldout``). ``training.enable_thinking`` reaches the rows' chat template
-    (:func:`_thinking`). The image files rows name are read as images (:func:`_decoded`).
+    (``measure._heldout``); a prompt and completion given as text are first put in turns where
+    the model has a chat template and they were not already written with its markup
+    (:func:`frames_as_chat`, :func:`_as_chat`). The thinking setting training lays the rows out
+    with reaches their chat template (:func:`_thinking`). The image files rows name are read as
+    images (:func:`_decoded`).
     """
     from actuator.recipes.flows import local_dataset_path
 
     path = local_dataset_path(recipe.transform.dataset)
     if path is not None:
-        rows = _jsonl(path)
-        if not rows:
-            raise ValueError(
-                f"transform.dataset: {path} contains no rows. A run with an empty "
-                f"dataset trains on nothing and produces a receipt about nothing."
-            )
-        return _decoded(_thinking(recipe, _dataset(rows, recipe=recipe)))
+        rows = list(_read_file(recipe, path)[0])  # refuses a file with no rows
+        return _decoded(_thinking(recipe, _as_chat(recipe, _dataset(rows, recipe=recipe))))
     from actuator.data.rows import load_hub
 
-    ds = _normalize_hub_dataset(recipe, load_hub(recipe.transform.dataset))
+    ds = _as_chat(recipe, _normalize_hub_dataset(recipe, load_hub(recipe.transform.dataset)))
     replay = _replay_spec(recipe)
     if replay is not None:
         from actuator.control.preserve import mix_replay_dataset
@@ -436,14 +445,38 @@ def _dataset(rows: list[Any], *, recipe: ApplianceRecipe | None = None) -> Any:
 
 
 def _thinking(recipe: ApplianceRecipe, dataset: Any) -> Any:
-    """``training.enable_thinking`` as TRL's per-row ``chat_template_kwargs``, the field SFT,
-    DPO, KTO, ORPO and reward training hand to the chat template with each row (TRL 1.14.2
-    ``sft_trainer.py:1547-1551``, ``dpo_trainer.py:1064``, ``kto_trainer.py:1075``,
-    ``reward_trainer.py:683``, ``data_utils.py:225-233``), a row's own value kept. GRPO and
-    on-policy distillation read one for every row from their config instead
-    (``grpo_trainer.py:769``, ``distillation_trainer.py:765``), which :func:`trainer_arguments`
-    sets. Undeclared, the template's own default."""
-    value = recipe.trainer_settings.enable_thinking
+    """The thinking setting training lays the rows out with, as TRL's per-row
+    ``chat_template_kwargs``, the field SFT, DPO, KTO, ORPO and reward training hand to the chat
+    template with each row (TRL 1.14.2 ``sft_trainer.py:1547-1551``, ``dpo_trainer.py:1064``,
+    ``kto_trainer.py:1075``, ``reward_trainer.py:683``, ``data_utils.py:225-233``), a row's own
+    value kept: a declared ``training.enable_thinking``. GRPO and on-policy distillation read
+    one for every row from their config instead (``grpo_trainer.py:769``,
+    ``distillation_trainer.py:765``), which :func:`trainer_arguments` sets. Training is told the
+    setting :func:`thinking_setting` decides, the one the check and chat ask with, so it learns
+    exactly the sequence they give the model, but for one case, decided from the tokenizer alone
+    (:func:`trains_at_default`): undeclared, where the check's prompt and the template's default
+    generation prompt are both, token for token, the start of the whole answer turn the template
+    writes at its default, training lays the rows out at the default. The sequence is then the
+    one judged, and TRL's loss, which starts where the default generation prompt ends, covers
+    the whole answer turn, an empty thinking block included (Qwen3's
+    ``<think>\\n\\n</think>\\n\\n``), so the trained model, asked the ordinary way (Ollama,
+    llama.cpp, vLLM, transformers, all with the template's default), writes that block and
+    answers directly; with thinking off the block would sit in the untrained prompt, and a model
+    asked the ordinary way would think first as the original does. Unsloth's convention for
+    Qwen3 (``train_on_responses_only`` from ``<|im_start|>assistant\\n``), and what the Mac
+    engine trains (mlx-lm 0.32.2 ``CompletionsDataset``, ``tuner/datasets.py:109-129``: its
+    prompt mask is the template's generation prompt at its default). A template that writes
+    something else with thinking off (SmolLM3's system header) would train one framing and be
+    judged and chatted on another; one whose default prompt ends inside a token of the answer
+    turn (Qwen3.5's ``<think>\\n``, which the whole turn tokenizes as ``<think>``, ``\\n\\n``)
+    would train on a sequence the model is never asked with, as TRL warns
+    (``sft_trainer.py:1580-1592``), and its image rows, whose prompt and completion TRL's
+    collator tokenizes apart (``sft_trainer.py:696-735``), on ``\\n``, ``\\n``."""
+    value = thinking_setting(recipe)
+    if value is not None and recipe.trainer_settings.enable_thinking is None and _at_default(
+        recipe, value
+    ):
+        value = None
     if value is None or "chat_template_kwargs" in _config_fields(recipe):
         return dataset
 
@@ -458,16 +491,503 @@ def _thinking(recipe: ApplianceRecipe, dataset: Any) -> Any:
     return dataset.map(add)
 
 
+_AT_DEFAULT: dict[tuple[Any, ...], bool] = {}
+
+
+def _at_default(recipe: ApplianceRecipe, asked: bool) -> bool:
+    """:func:`trains_at_default` of the run's tokenizer, the chat template it lays its rows out
+    with (:func:`_template`) and the setting the check asks with, read once per run."""
+    settings = recipe.trainer_settings
+    key = (
+        recipe.model,
+        recipe.tokenizer,
+        settings.chat_template,
+        recipe.model_args.get("trust_remote_code"),
+        recipe.transform.dataset,
+        asked,
+    )
+    if key not in _AT_DEFAULT:
+        _AT_DEFAULT[key] = trains_at_default(
+            _tokenizer(recipe, images=False), _template(recipe), asked
+        )
+    return _AT_DEFAULT[key]
+
+
+def trains_at_default(tokenizer: Any, template: Any, asked: bool) -> bool:
+    """Whether training may lay a chat out at the template's default while the check and chat
+    ask with thinking ``asked``: one user turn followed by an answer, rendered at the default
+    and tokenized whole, is the same sequence rendered with thinking ``asked`` (the one the check
+    scores, ``measure.encode``) and starts, token for token, with that turn rendered with the
+    generation prompt and thinking ``asked`` (the prompt the check scores the answer after) and
+    with it rendered with the generation prompt at the default (the prompt TRL's loss starts
+    after, its own test, ``common_prefix_length``, ``sft_trainer.py:1580-1592``). Qwen3's
+    template passes: thinking off only adds the empty thinking block its answer turn writes
+    anyway. SmolLM3's writes another system header with thinking off; Qwen3.5's default prompt
+    ends inside a token of the answer turn (``<think>``, ``\\n`` against ``<think>``,
+    ``\\n\\n``). Read from the tokenizer and its template (a tokenizer's named set of them by its
+    ``default``), never a model name; ``False`` with no template."""
+    if isinstance(template, dict):
+        template = template.get("default")
+    if not template:
+        return False
+    from actuator.adapters.trl.measure import _common_prefix_length
+
+    text = getattr(tokenizer, "tokenizer", tokenizer)
+    user = [{"role": "user", "content": "a"}]
+
+    def ids(turns: list[dict[str, str]], **extra: Any) -> list[int]:
+        return text.apply_chat_template(
+            turns, chat_template=template, tokenize=True, return_dict=True, **extra
+        )["input_ids"]
+
+    turn = [*user, {"role": "assistant", "content": "b"}]
+    whole = ids(turn)
+    return ids(turn, enable_thinking=asked) == whole and all(
+        _common_prefix_length(prompt, whole) == len(prompt)
+        for prompt in (
+            ids(user, add_generation_prompt=True, enable_thinking=asked),
+            ids(user, add_generation_prompt=True),
+        )
+    )
+
+
+_ANSWER_KINDS = ("sft", "distill")
+"""The kinds trained on the data's own answers by TRL's SFT tokenizing (offline distillation is
+SFT with a teacher's channel beside it): the ones whose text prompt-completion rows
+:func:`frames_as_chat` frames and whose thinking :func:`thinking_setting` may turn off."""
+
+_TEMPLATES: dict[tuple[Any, ...], Any] = {}
+
+
+def _template(recipe: ApplianceRecipe) -> Any:
+    """The chat template the run lays its rows out with (:func:`has_chat_template`'s tokenizer:
+    ``training.chat_template``'s where set, else the model's or ``tokenizer:``'s), read once per
+    run: the asks below are made several times in one process (training's rows, the development
+    rows, the held-out plan, the read-back)."""
+    settings = recipe.trainer_settings
+    key = (
+        recipe.model,
+        recipe.tokenizer,
+        settings.chat_template,
+        recipe.model_args.get("trust_remote_code"),
+        recipe.transform.dataset,
+    )
+    if key not in _TEMPLATES:
+        _TEMPLATES[key] = _tokenizer(recipe, images=_images(recipe)).chat_template
+    return _TEMPLATES[key]
+
+
+def _answers_kind(recipe: ApplianceRecipe) -> bool:
+    return (
+        recipe.transform.kind in _ANSWER_KINDS
+        and not recipe.trainer_settings.distill_on_policy
+    )
+
+
+def frames_as_chat(recipe: ApplianceRecipe) -> bool:
+    """Whether this run trains, and judges, a prompt and completion given as text as the chat
+    they become: one user turn and one assistant turn (``actuator.data.rows.conversational``)
+    laid out by the model's chat template, on SFT and offline distillation on the TRL engines
+    when the model has a chat template.
+
+    Why: everything after training asks the model through its chat template (``actuator
+    chat``, the app, every export), and the Mac engine already trains these rows so (mlx-lm
+    0.32.2 ``CompletionsDataset``, ``tuner/datasets.py:87-131``), as LLaMA-Factory lays out an
+    Alpaca row with the model's template. As text, TRL joins prompt and answer with nothing
+    between them (``sft_trainer.py:1571-1578``): a chat model is trained and judged in a form it
+    is never used in, and the two strings' tokens merge where they meet (``terms.`` and
+    ``Artificial`` tokenize to ``terms``, ``.Art``), so a prompt ending in a full stop leaves
+    the model a final ``.`` it only ever saw before its end token, and it answers nothing.
+    A model with no chat template keeps the rows as text, as TRL trains them, and so do rows
+    whose prompts, most of them, were already written with the template's own markup
+    (:func:`_kept_as_written`): wrapped again, a prompt written as ``<|im_start|>user
+    ...<|im_start|>assistant`` would be trained and judged inside a second user turn, so such
+    rows train and are judged as written (:func:`as_written`), and the run says so once
+    (:func:`_say_templated`)."""
+    if recipe.trainer_settings.engine == "mlx" or not _answers_kind(recipe):
+        return False
+    return _template(recipe) is not None and not _kept_as_written(recipe)
+
+
+_SAID: set[tuple[Any, ...]] = set()
+
+
+def _as_chat(recipe: ApplianceRecipe, dataset: Any) -> Any:
+    """``dataset``'s prompt and completion rows given as text put in turns where
+    :func:`frames_as_chat` says so (every other row, and every other run's rows, as they are).
+    Where they are kept as text because most of their prompts were written with the template's
+    markup (:func:`_kept_as_written`), each prompt is as the tokenizer is to read it
+    (:func:`as_written`). A run whose prompts were written so says what it does with them once,
+    in the first process (:func:`_say_templated`)."""
+    columns = set(getattr(dataset, "column_names", None) or ())
+    if not {"prompt", "completion"} <= columns or "label" in columns or not len(dataset):
+        return dataset
+    first = dataset[0]
+    if not (isinstance(first["prompt"], str) and isinstance(first["completion"], str)):
+        return dataset
+    _say_templated(recipe)
+    if not frames_as_chat(recipe):
+        if _kept_as_written(recipe) and _templated(recipe)[3]:
+            return dataset.map(
+                lambda prompt: {"prompt": as_written(recipe, prompt)},
+                input_columns=["prompt"],
+            )
+        return dataset
+    from actuator.data.rows import conversational
+
+    return dataset.map(
+        lambda prompt, completion: {
+            key: conversational(
+                {"prompt": prompt, "completion": completion}, "prompt-completion"
+            )[key]
+            for key in ("prompt", "completion")
+        },
+        input_columns=["prompt", "completion"],
+    )
+
+
+def _say_templated(recipe: ApplianceRecipe) -> None:
+    """The one plain sentence a run whose text prompts were written with the template's markup
+    prints, once per process, in the first process of a launch: kept as written
+    (:func:`_kept_as_written`), or, where most were not, put in the chat template with the
+    rest."""
+    if _template(recipe) is None:
+        return
+    held, total, marker, _ = _templated(recipe)
+    key = _rows_key(recipe)
+    if not held or key in _SAID or int(os.environ.get("RANK", "0")) != 0:
+        return
+    _SAID.add(key)
+    from actuator.cli._render import labelled
+
+    if _kept_as_written(recipe):
+        some = "All" if held == total else f"{held:,} of the {total:,}"
+        said = (
+            f"{some} prompts in your examples are already written with the model's own chat "
+            f"markup ({marker}), so every example trains and is judged exactly as written, "
+            f"without putting it in the chat template a second time."
+        )
+    else:
+        said = (
+            f"{held:,} of the {total:,} prompts in your examples are written with the model's "
+            f"own chat markup ({marker}); most are not, so every example, those included, trains "
+            f"and is judged as a chat through the model's chat template."
+        )
+    for line in labelled("Note", [said]):
+        print(line, flush=True)
+
+
+def _rows_key(recipe: ApplianceRecipe) -> tuple[Any, ...]:
+    """What the decisions read from the run's own rows (:func:`_templated`,
+    :func:`thinking_setting`) are cached by: the model, its template and the run's kind and
+    engine, and the dataset with each file it is read from (its path, change time and size), so
+    they are made once per run, and again only if a file changes."""
+    from actuator.data.rows import split_parts
+    from actuator.recipes.flows import local_dataset_path
+
+    settings = recipe.trainer_settings
+    dataset = recipe.transform.dataset
+    path = local_dataset_path(dataset) if dataset else None
+    files = [] if path is None else list((split_parts(path) or {"file": path}).values())
+    return (
+        recipe.model,
+        recipe.tokenizer,
+        settings.chat_template,
+        settings.engine,
+        recipe.transform.kind,
+        dataset,
+        *((str(file), file.stat().st_mtime_ns, file.stat().st_size) for file in files),
+    )
+
+
+def _run_rows(recipe: ApplianceRecipe) -> list[Any] | None:
+    """The run's own rows, as the trainer is given them, read before it trains: every part of the
+    data step's split beside ``transform.dataset`` (training, development and unseen; a part
+    that holds no rows adds none), a local file's rows as :func:`load_dataset_for` reads them
+    (:func:`_read_file`, whatever the file's format), or a Hub dataset's, normalized as it
+    normalizes them, their text columns alone (no image is decoded); ``None`` where the run
+    names no dataset."""
+    dataset = recipe.transform.dataset
+    if not dataset:
+        return None
+    from actuator.data.rows import split_parts, validate
+    from actuator.recipes.flows import local_dataset_path
+
+    path = local_dataset_path(dataset)
+    if path is None:
+        from actuator.data.rows import load_hub
+
+        hub = _normalize_hub_dataset(recipe, load_hub(dataset))
+        text = [name for name in hub.column_names if name not in _IMAGE_COLUMNS]
+        return list(hub.select_columns(text))
+    parts = split_parts(path)
+    if parts is None:
+        return list(_read_file(recipe, path)[0])
+    held = [parts[name] for name in ("train", "dev", "unseen") if name in parts]
+    # A part that holds no rows (the unseen part of a run that holds nothing back) adds none, as
+    # heldout._unseen reads it.
+    return [
+        row
+        for part in held
+        if part.read_text(encoding="utf-8").strip()
+        for row in validate(part).rows
+    ]
+
+
+_TEMPLATED: dict[tuple[Any, ...], tuple[int, int, str, str]] = {}
+
+
+def _templated(recipe: ApplianceRecipe) -> tuple[int, int, str, str]:
+    """``(rows, of how many, one marker, beginning)``: how many of the run's prompt and
+    completion rows given as text (:func:`_run_rows`) were written with the model's chat
+    template (:func:`written_with`: the prompt starts with what the template writes before a
+    user's words, or ends with its generation prompt), and the markup one of them was written
+    with; ``(0, rows, "", "")`` where none was. Read from the tokenizer and its template, never
+    from a list of models. The prompt alone is read, and only at its ends: a prompt that asks
+    about chat markup, naming ``<|im_start|>`` in its words, was not written with it, and an
+    answer that holds markup (an end token written after it, ``</s>`` closing a struck-out word)
+    says nothing of how its prompt was written. ``beginning`` is, where the rows are kept as
+    written (:func:`_kept_as_written`), the beginning-of-text token the tokenizer starts every
+    text with itself (Mistral's ``<s>``, Llama 3's ``<|begin_of_text|>``; ``""`` where it adds
+    none, as Qwen's), which :func:`as_written` leaves to it."""
+    if recipe.trainer_settings.engine == "mlx" or not _answers_kind(recipe):
+        return 0, 0, "", ""
+    key = _rows_key(recipe)
+    if key not in _TEMPLATED:
+        prompts = [
+            row["prompt"]
+            for row in _run_rows(recipe) or ()
+            if isinstance(row.get("prompt"), str) and isinstance(row.get("completion"), str)
+        ]
+        tokenizer = _tokenizer(recipe, images=False) if prompts else None
+        frame = template_frame(tokenizer, _template(recipe)) if tokenizer is not None else None
+        found = [marker for marker in (written_with(p, frame) for p in prompts) if marker]
+        beginning = beginning_of_text(tokenizer) if 2 * len(found) > len(prompts) else ""
+        _TEMPLATED[key] = (len(found), len(prompts), found[0] if found else "", beginning)
+    return _TEMPLATED[key]
+
+
+_STAND_IN = "ACTUATORUSERWORDS"
+"""The user's words in the one turn :func:`template_frame` renders, found again by search."""
+
+
+def template_frame(tokenizer: Any, template: Any) -> tuple[str, str, str]:
+    """``(what the chat template writes before a user's words, its generation prompt, the
+    beginning-of-text token)``, read by rendering one user turn without and with the generation
+    prompt (``template``: a chat template, or a tokenizer's named set of them by its
+    ``default``): the first without the beginning-of-text token a template writes before
+    everything (Llama 3's ``<|begin_of_text|>``, Mistral's ``<s>``), so a prompt written with or
+    without it is read alike. ``("", "", "")`` with no template. A template that refuses one
+    user turn with its own error says so here, as it would when the trainer renders the rows."""
+    if isinstance(template, dict):
+        template = template.get("default")
+    if not template:
+        return "", "", ""
+    text = getattr(tokenizer, "tokenizer", tokenizer)
+    user = [{"role": "user", "content": _STAND_IN}]
+
+    def rendered(**extra: Any) -> str:
+        return text.apply_chat_template(user, chat_template=template, tokenize=False, **extra)
+
+    bare, asking = rendered(), rendered(add_generation_prompt=True)
+    start = text.bos_token or ""
+    opening = bare[: bare.find(_STAND_IN)] if _STAND_IN in bare else ""
+    opening = opening[len(start):] if start and opening.startswith(start) else opening
+    generation = asking[len(bare):] if asking.startswith(bare) else ""
+    return opening, generation, start
+
+
+def written_with(prompt: str, frame: tuple[str, str, str] | None) -> str:
+    """The chat markup a text prompt was written with (a line of the template's text it holds,
+    as ``<|im_start|>assistant``, for the run's note), ``""`` where it was not: the
+    prompt starts with what the template writes before a user's words, its beginning-of-text
+    token aside, or ends with the template's generation prompt (``frame``,
+    :func:`template_frame`), each as the template writes it, the space around them aside. A
+    template's markup anywhere else in the prompt (a question about chat markup) does not
+    count, and neither does a template text that is empty (Mistral's generation prompt)."""
+    if not frame:
+        return ""
+    opening, generation, start = frame
+    if generation.strip() and prompt.rstrip().endswith(generation.rstrip()):
+        return generation.strip().splitlines()[0]
+    body = prompt.lstrip()
+    body = body[len(start):] if start and body.startswith(start) else body
+    if opening.strip() and body.startswith(opening.lstrip()):
+        return opening.strip().splitlines()[-1]
+    return ""
+
+
+def beginning_of_text(tokenizer: Any) -> str:
+    """The beginning-of-text token the tokenizer starts every text with itself (Mistral's
+    ``<s>``, Llama 3's ``<|begin_of_text|>``), ``""`` where it adds none (Qwen's)."""
+    text = getattr(tokenizer, "tokenizer", tokenizer)
+    ids = text("a")["input_ids"]
+    return text.bos_token if text.bos_token and ids and ids[0] == text.bos_token_id else ""
+
+
+def _kept_as_written(recipe: ApplianceRecipe) -> bool:
+    """Whether the run's text prompts and answers train and are judged as written: most of
+    their prompts were written with the template's markup (:func:`_templated`). One file trains
+    one way, so the rest are kept as written too; where most were not, every row is put in the
+    chat template (:func:`frames_as_chat`), and a few such prompts do not turn a whole file of
+    ordinary questions into raw text."""
+    held, total, _, _ = _templated(recipe)
+    return 2 * held > total
+
+
+def as_written(recipe: ApplianceRecipe, prompt: str) -> str:
+    """A text prompt of a run whose rows are kept as written (:func:`_kept_as_written`), as
+    training and the check give it to the tokenizer, so it is read as written: where the
+    tokenizer starts every text with its beginning-of-text token itself and the prompt starts
+    with that token, as the template writes it, the written one is left to the tokenizer, so
+    the row holds it once and not twice (TRL 1.14.2 tokenizes a text prompt with the
+    tokenizer's own special tokens, ``data_utils.py:401-437``, and so does the check,
+    ``measure.encode``; transformers' chat-template guide: text a template wrote, tokenized with
+    special tokens again, holds them twice, which hurts the model). Every other prompt as it
+    is."""
+    beginning = _templated(recipe)[3]
+    return prompt[len(beginning):] if beginning and prompt.startswith(beginning) else prompt
+
+
+def thinking_setting(recipe: ApplianceRecipe) -> bool | None:
+    """The thinking setting the run is judged and chats with: ``training.enable_thinking`` where
+    the recipe sets it; else off (``False``) on SFT and offline distillation when the chat
+    template reads ``enable_thinking`` (the template engine's own account of its variables,
+    transformers' ``_get_template_variables``, as ``actuator chat`` asks it, never a model name)
+    and the run's rows are chats (a text prompt and completion as the run frames them,
+    :func:`_rows_of`) none of whose answers holds reasoning (:func:`_holds_reasoning`); else
+    ``None``, the template's own default. One rule for every run, read from the run's own rows
+    wherever they are (:func:`_run_rows`): a split, a file that was not split (a run too small
+    to hold examples back, or one that makes no check), or a Hub dataset.
+
+    Why off: the original model, asked by such a template's default, thinks at length before it
+    answers, where the trained one, taught answers without reasoning, answers directly; asked
+    with thinking off, both answer directly, so the verdict compares them answering the same
+    way (the model card's own advice for answering without thinking). Data with reasoning in its
+    answers keeps the template's default, which asks for the reasoning. Training is told this
+    setting and learns the sequence it is judged on (:func:`_thinking`), but, undeclared, where
+    the template's default writes that same sequence with a clean start to the answer turn
+    (:func:`trains_at_default`, Qwen3's), it learns the whole answer turn at the default, so the
+    model answers directly asked either way. The receipt records the setting
+    (``training.enable_thinking``, the read-back), which ``actuator chat`` and the app then chat
+    with."""
+    declared = recipe.trainer_settings.enable_thinking
+    if declared is not None or not _answers_kind(recipe) or not recipe.transform.dataset:
+        return declared
+    # Asked several times in one run (as _template is), and the scan reads every answer: once
+    # per run, and again only if the files it reads change.
+    key = _rows_key(recipe)
+    if key not in _THINKING:
+        rows = _rows_of(recipe) if reads_thinking(_template(recipe)) else None
+        _THINKING[key] = (
+            False
+            if rows
+            and any("messages" in row or isinstance(row.get("prompt"), list) for row in rows)
+            and not _holds_reasoning(_tokenizer(recipe, images=False), rows)
+            else None
+        )
+    return _THINKING[key]
+
+
+_THINKING: dict[tuple[Any, ...], bool | None] = {}
+
+
+def reads_thinking(template: Any) -> bool:
+    """Whether the chat template (a tokenizer's named set of them read by its ``default``) reads
+    ``enable_thinking``, by the template engine's own account of its variables (transformers'
+    ``_get_template_variables``), never a model name."""
+    if isinstance(template, dict):
+        template = template.get("default")
+    if not template:
+        return False
+    from transformers.utils.chat_template_utils import _get_template_variables
+
+    return "enable_thinking" in _get_template_variables(template)
+
+
+def trained_as_chat(recipe: ApplianceRecipe) -> bool:
+    """Whether the run trains its text prompts and answers as chat turns laid out by the chat
+    template: on the TRL engines where :func:`frames_as_chat` says so, and on the Mac engine,
+    whose trainers frame every such row (``adapters.mlx``). Asked of the run's rows here
+    (:func:`_rows_of`) and by the export's calibration (``quantize.calibration_texts``)."""
+    return recipe.trainer_settings.engine == "mlx" or frames_as_chat(recipe)
+
+
+def _rows_of(recipe: ApplianceRecipe) -> list[Any] | None:
+    """The run's own rows (:func:`_run_rows`), a text prompt and its answer in turns as a chat
+    template lays them out (``conversational``) where the run trains them so
+    (:func:`trained_as_chat`); ``None`` where the run names no dataset."""
+    from actuator.data.rows import conversational
+
+    rows = _run_rows(recipe)
+    if rows is None or not trained_as_chat(recipe):
+        return rows
+    return [
+        conversational(row, "prompt-completion")
+        if "label" not in row
+        and isinstance(row.get("prompt"), str)
+        and isinstance(row.get("completion"), str)
+        else row
+        for row in rows
+    ]
+
+
+def _holds_reasoning(tokenizer: Any, rows: Sequence[Mapping[str, Any]]) -> bool:
+    """Whether any answer in ``rows`` holds reasoning the chat template lays out: rendered
+    alone after the turns before it, the answer (with every field it carries but its tool
+    calls) parts from the same answer replaced by a stand-in (``measure._probed``) before the
+    point where two stand-ins part, inside the text the template writes before every answer.
+    A plain answer parts exactly there, where its own text starts (``measure._own_start``); one
+    whose reasoning the template renders, from a reasoning field or from tags in its text that
+    the template splits off, parts earlier. Template-agnostic: it reads only what the template
+    renders."""
+    from actuator.adapters.trl.measure import _common_prefix_length, _probed, _rendered, _tools
+
+    for row in rows:
+        tools = _tools(row)
+        options = {"tools": tools, **(row.get("chat_template_kwargs") or {})}
+        if "messages" in row:
+            turns = list(row["messages"])
+        elif isinstance(row.get("prompt"), list) and isinstance(row.get("completion"), list):
+            turns = [*row["prompt"], *row["completion"]]
+        else:
+            continue
+        for index, turn in enumerate(turns):
+            if not index or turn.get("role") != "assistant":
+                continue
+            answer = {key: value for key, value in turn.items() if key != "tool_calls"}
+            full = _rendered(tokenizer, [*turns[:index], answer], **options)
+            first, second = (
+                _rendered(tokenizer, probe, **options) for probe in _probed(turns[:index], [turn])
+            )
+            own = min(_common_prefix_length(full, first), _common_prefix_length(full, second))
+            if own < _common_prefix_length(first, second):
+                return True
+    return False
+
+
 def _jsonl(path: Path) -> list[Any]:
     lines = path.read_text(encoding="utf-8").split("\n")  # JSON Lines: "\n" only
     return [json.loads(line) for line in lines if line.strip()]
+
+
+def _read_file(recipe: ApplianceRecipe, path: Path) -> tuple[list[Any], bool]:
+    """``(the rows, whether they carry images)`` of ``transform.dataset``'s local file, read by
+    the data step's own reader for its format (``actuator.data.rows.rows_as_trained``: a split
+    it wrote, or JSON Lines, a JSON array, CSV, Parquet or plain text, each row in the form the
+    run's method trains), never as JSON Lines by assumption: what the trainer is given
+    (:func:`load_dataset_for`) and every decision made before it trains reads (:func:`_images`,
+    :func:`_run_rows`, :func:`_refuse_untemplated_conversations`), read once for all of them."""
+    from actuator.data.rows import rows_as_trained
+
+    return rows_as_trained(path, recipe.transform.kind)
 
 
 def dev_dataset_for(recipe: ApplianceRecipe) -> Any:
     """The development rows the data step held out beside ``transform.dataset``
     (``actuator.data.rows.split_parts``), which ``training.select_best`` evaluates each
     epoch's checkpoint on, in the form the training rows take (:func:`load_dataset_for`,
-    :func:`_dataset`, :func:`_thinking`, :func:`_decoded`).
+    :func:`_dataset`, :func:`_as_chat`, :func:`_thinking`, :func:`_decoded`).
     A dataset with none is refused before anything is spent (``flows.refuse_before_spending``)."""
     from actuator.data.rows import split_parts
 
@@ -478,7 +998,7 @@ def dev_dataset_for(recipe: ApplianceRecipe) -> Any:
             f"training.select_best reached the trainer with no development rows beside "
             f"{recipe.transform.dataset}; flows.refuse_before_spending refuses that first"
         )
-    return _decoded(_thinking(recipe, _dataset(rows)))
+    return _decoded(_thinking(recipe, _as_chat(recipe, _dataset(rows))))
 
 
 def appliance_device(recipe: ApplianceRecipe) -> str:
@@ -618,7 +1138,7 @@ def liger_unavailable(model: str, **shared: Any) -> str | None:
     if not torch.cuda.is_available():
         return "torch sees no CUDA device here"
     if not is_liger_kernel_available():
-        return "liger-kernel >= 0.8.2 cannot be imported here: pip install 'actuator-train[cuda]'"
+        return f"liger-kernel >= 0.8.2 cannot be imported here: {install_command('cuda')}"
     from liger_kernel.transformers.monkey_patch import MODEL_TYPE_TO_APPLY_LIGER_FN
 
     source, revision = hub_source(model)
@@ -727,7 +1247,7 @@ def cuda_levers_unavailable(
         if not torch.cuda.is_available():
             return "torch sees no CUDA device here"
         if not is_bitsandbytes_available():
-            return "bitsandbytes cannot be imported here: pip install 'actuator-train[cuda]'"
+            return f"bitsandbytes cannot be imported here: {install_command('cuda')}"
     if padding_free:
         why_not = padding_free_unavailable(engine=engine, model=model, **shared)
         if why_not:
@@ -766,38 +1286,10 @@ def refuse_unavailable(recipe: ApplianceRecipe) -> None:
     try:
         import torch
         from transformers import AutoConfig
-    except ModuleNotFoundError as exc:
-        import platform
-        import sys
+    except ModuleNotFoundError:
+        from actuator import engine
 
-        from actuator.errors import ActuatorRefusal
-
-        missing = exc.name or "torch"
-        is_apple_silicon = sys.platform == "darwin" and platform.machine().lower() in (
-            "arm64",
-            "aarch64",
-        )
-        if is_apple_silicon:
-            remedy_cmd = "pip install 'actuator-train[mlx]'  # or 'actuator-train[trl]'"
-            suggestion = (
-                "Install the Apple Silicon MLX extra (`pip install 'actuator-train[mlx]'` "
-                "and train with `--engine mlx`) or the PyTorch/TRL extra "
-                "(`pip install 'actuator-train[trl]'`), or install a training engine in Add-ons."
-            )
-        else:
-            remedy_cmd = "pip install 'actuator-train[trl,cuda]'  # or 'actuator-train[trl]'"
-            suggestion = (
-                "Install a training engine extra: `pip install 'actuator-train[trl,cuda]'` "
-                "(NVIDIA CUDA), `pip install 'actuator-train[trl]'` (PyTorch/TRL), or "
-                "`pip install 'actuator-train[mlx]'` (Apple Silicon), or install one in Add-ons."
-            )
-        raise ActuatorRefusal(
-            f"Cannot run training because {missing!r} is not installed in this environment. "
-            f"{suggestion} Nothing was run.",
-            code="refused",
-            facts={"missing_module": missing},
-            remedies=({"command": remedy_cmd},),
-        ) from None
+        raise engine.refusal("trl") from None
 
     from actuator.adapters.inference.transformers import model_config
     from actuator.adapters.loading import loaders
@@ -834,7 +1326,7 @@ def refuse_unavailable(recipe: ApplianceRecipe) -> None:
         if entry.startswith("rm:"):  # a reward model, a LoRA adapter's too, as its load reads it
             source, revision = hub_source(entry.removeprefix("rm:").strip())
             try:
-                config, _ = model_config(source, revision=revision)
+                config = model_config(source, revision=revision)[0]
             except OSError as exc:  # as _refuse_quantized_base tells them apart
                 if isinstance(exc.__cause__ or exc.__context__, ValueError):
                     raise
@@ -925,7 +1417,8 @@ def _refuse_quantized_base(recipe: ApplianceRecipe) -> None:
     spent, whether or not ``quantization:`` is declared, but for the two stored forms Actuator
     trains from: transformers loads such a checkpoint quantized from its own config, and what is
     merged, scored and exported must be a full-precision model, which only those two give. The
-    config is read at the pinned revision, as the model's load reads it, never the weights; one
+    config is read at the pinned revision, as the model's load reads it, never the weights, and
+    from the Hugging Face cache where it is there (no network while a person waits); one
     transformers cannot read as a model's is refused in ``errors.plain_error``'s sentence, whatever
     the engine, since every run measures the untouched model with transformers, and so is one it has
     no class of the run's kind for, by the auto class's own test (``auto_factory.py:355-356``), or
@@ -972,7 +1465,12 @@ def _refuse_quantized_base(recipe: ApplianceRecipe) -> None:
     source, revision = hub_source(recipe.model)
     shared = {k: v for k, v in recipe.model_args.items() if k == "trust_remote_code"}
     try:
-        config = AutoConfig.from_pretrained(source, revision=revision, **shared)
+        try:  # the Hugging Face cache first, as recipes/memory.read_config reads a config
+            config = AutoConfig.from_pretrained(
+                source, revision=revision, local_files_only=True, **shared
+            )
+        except OSError:
+            config = AutoConfig.from_pretrained(source, revision=revision, **shared)
     except OSError as exc:  # unreadable here (the network): the load says
         if isinstance(exc.__cause__ or exc.__context__, ValueError):  # no such folder, or no JSON
             raise
@@ -1055,7 +1553,7 @@ def _refuse_quantized_base(recipe: ApplianceRecipe) -> None:
                 except (ImportError, RuntimeError, ValueError) as exc:
                     problem = (
                         f"{str(exc).rstrip('.')}. The cuda extra installs bitsandbytes on "
-                        f"Linux: pip install 'actuator-train[cuda]'"
+                        f"Linux: {install_command('cuda')}"
                     )
         if problem:
             raise FlowError(
@@ -1081,11 +1579,13 @@ def _refuse_untemplated_conversations(recipe: ApplianceRecipe) -> None:
     ``is_conversational`` (``trl/data_utils.py:160-198``: chat and ChatML rows, and the Alpaca,
     Dolly and ShareGPT rows the data step turns into turns) and ``is_conversational_from_value``
     (``:961-998``: ShareGPT's ``from``/``value`` turns, which TRL's SFT turns into turns itself,
-    ``sft_trainer.py:1510-1517``). The first row is a local JSON Lines file's, or a Hub dataset's
-    through the data step's one Hub loader (``actuator.data.rows.load_hub``, which downloads it
-    now, as the trainer would, and refuses a failed read in its own words). Prompt/completion and
-    text rows train as text (:func:`load_dataset_for`) and need none. A local file that is not
-    JSON Lines, and a tokenizer this machine cannot read, are left to the first load."""
+    ``sft_trainer.py:1510-1517``). The first row is a local file's as the trainer is given it
+    (:func:`_read_file`, whatever its format; a file the data step cannot read is refused in its
+    words), or a Hub dataset's through the data step's one Hub loader
+    (``actuator.data.rows.load_hub``, which downloads it now, as the trainer would, and refuses a
+    failed read in its own words). Text rows, and prompt/completion rows given as text (turns
+    only where the model has a chat template, :func:`frames_as_chat`), need none. A tokenizer
+    this machine cannot read is left to the first load."""
     if not recipe.transform.dataset:
         return
     from trl.data_utils import is_conversational, is_conversational_from_value
@@ -1099,11 +1599,8 @@ def _refuse_untemplated_conversations(recipe: ApplianceRecipe) -> None:
         hub = load_hub(recipe.transform.dataset)
         first = hub[0] if len(hub) else None
     elif path.is_file():
-        try:
-            with path.open(encoding="utf-8") as stream:
-                first = json.loads(next((line for line in stream if line.strip()), "null"))
-        except (OSError, ValueError):
-            return
+        rows = _read_file(recipe, path)[0]
+        first = rows[0] if rows else None
     else:
         return
     if not isinstance(first, dict) or not (
@@ -1160,11 +1657,24 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe) -> None:
 
     settings = recipe.trainer_settings
     if settings.engine == "unsloth":
-        from actuator.adapters.trl.unsloth import unsloth_unavailable
+        from actuator.adapters.trl.unsloth import INSTALL, unsloth_unavailable
 
         why_not = unsloth_unavailable(recipe)
         if why_not:
-            raise FlowError(f"training.engine: unsloth: {why_not} Nothing was run.")
+            from actuator import engine
+
+            # Unsloth trains on an NVIDIA GPU: without one, installing it cannot help, and
+            # Actuator's own engine is the way on.
+            if engine.machine() != "cuda":
+                raise engine.unrunnable("unsloth")
+            # Not installed: the add-on of the same name installs it (server.addons).
+            missing = importlib.util.find_spec("unsloth") is None
+            raise FlowError(
+                f"training.engine: unsloth: {why_not} Nothing was run.",
+                code="addon_missing" if missing else None,
+                facts={"addon": "unsloth"} if missing else {},
+                remedies=({"addon": "unsloth"}, {"command": INSTALL}) if missing else (),
+            )
     if settings.use_vllm:
         from actuator.adapters.trl.methods import vllm_unavailable
 
@@ -1176,7 +1686,11 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe) -> None:
     if recipe.transform.merge_back is not None and importlib.util.find_spec("mergekit") is None:
         raise FlowError(
             "transform.merge_back: merging needs the [merge] extra (mergekit is not installed): "
-            'pip install "actuator-train[merge]". Nothing was run.'
+            f"install Model Merging from the app, or run {install_command('merge')}. "
+            "Nothing was run.",
+            code="addon_missing",
+            facts={"addon": "merge"},
+            remedies=({"addon": "merge"}, {"command": install_command("merge")}),
         )
     if recipe.trainer_args:
         from dataclasses import fields
@@ -1216,10 +1730,14 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe) -> None:
                 f"Switch it off; TRL 1.14.0 "
                 f"or later admits it. Nothing was run."
             )
+    # nf4 by name: the mlx engine's affine4 (the schema takes it on that engine alone) is
+    # mlx-lm's own quantization, which needs neither CUDA nor bitsandbytes, and an mlx run is
+    # asked here too wherever torch is installed beside mlx-lm.
+    nf4 = recipe.quantization == "nf4"
     cuda_only = [
         name
         for name, on in (
-            ("quantization: nf4", recipe.quantization is not None),
+            ("quantization: nf4", nf4),
             ("training.use_liger_kernel", settings.use_liger_kernel),
             ("training.padding_free", settings.padding_free),
             ("training.activation_offloading", settings.activation_offloading),
@@ -1235,8 +1753,8 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe) -> None:
             f"expandable segments), and this run trains on {device!r}. Switch it off, or run "
             f"on a CUDA machine. Nothing was run."
         )
-    extra = "The cuda extra installs it on Linux: pip install 'actuator-train[cuda]'."
-    if recipe.quantization is not None:
+    extra = f"The cuda extra installs it on Linux: {install_command('cuda')}."
+    if nf4:
         from transformers.quantizers import AutoHfQuantizer
 
         try:
@@ -1433,7 +1951,7 @@ def _qat_problem(recipe: ApplianceRecipe) -> str | None:
         return (
             "training.qat_scheme: quantization-aware training needs torchao, which is not "
             "installed here. The cuda extra installs it on Linux x86_64: "
-            "pip install 'actuator-train[cuda]'"
+            f"{install_command('cuda')}"
         )
     return None
 
@@ -1913,7 +2431,7 @@ def build_trainer(
             "engine_args": dict(recipe.engine_args),
             "qat_scheme": settings.qat_scheme,
             "chat_template": settings.chat_template,
-            "enable_thinking": settings.enable_thinking,
+            "enable_thinking": thinking_setting(recipe),
         }
         trainer.actuator_train_kwargs = train_kwargs(recipe)
         trainer.actuator_scratch = workdir.name
@@ -2185,15 +2703,13 @@ _IMAGE_COLUMNS = frozenset({"image", "images"})
 
 def _images(recipe: ApplianceRecipe) -> bool:
     """Whether the run's rows carry images, which loads the model as an image-text model with its
-    processor (``loading.loaders``): for a split the data step wrote, its own count of the rows
-    that carry them (``actuator.data.rows.Validated.images``); for any other dataset, TRL's own
-    test of the rows the trainer is given, an ``image`` or ``images`` column
-    (``sft_trainer.py:1052-1053``): a Hub dataset's columns (the data step's one Hub loader,
-    ``actuator.data.rows.load_hub``), a local JSON Lines file's rows, which :func:`_dataset`
-    gives every row's columns."""
+    processor (``loading.loaders``): for a local file, the data step's own answer for the rows
+    the trainer is given (:func:`_read_file`: a split's record, or the file read by the data
+    step's reader for its format); for a Hub dataset, TRL's own test of the rows the trainer is
+    given, an ``image`` or ``images`` column (``sft_trainer.py:1052-1053``), in its columns (the
+    data step's one Hub loader, ``actuator.data.rows.load_hub``)."""
     if not recipe.transform.dataset:
         return False
-    from actuator.data.rows import split_parts, validate
     from actuator.recipes.flows import local_dataset_path
 
     path = local_dataset_path(recipe.transform.dataset)
@@ -2201,9 +2717,7 @@ def _images(recipe: ApplianceRecipe) -> bool:
         from actuator.data.rows import load_hub
 
         return bool(_IMAGE_COLUMNS & set(load_hub(recipe.transform.dataset).column_names))
-    if split_parts(path) is not None:
-        return validate(path).images > 0
-    return any(isinstance(row, dict) and _IMAGE_COLUMNS & row.keys() for row in _jsonl(path))
+    return _read_file(recipe, path)[1]
 
 
 def _decoded(dataset: Any) -> Any:

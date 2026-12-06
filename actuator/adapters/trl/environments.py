@@ -566,11 +566,12 @@ def task_set_unavailable(recipe: ApplianceRecipe) -> str | None:
                 f"split and the recipe together, or set transform.environment: {source}."
             )
     if importlib.util.find_spec("harbor") is None:
+        from actuator.errors import install_command
+
         return (
             "transform.environment: a container task set is played by the harbor package, "
-            "which is not installed here. It runs on Linux: from the folder you cloned, run sh "
-            "scripts/install.sh --source . --with-harbor, giving it a new folder with --dir or "
-            "deleting actuator-env first."
+            "which is not installed here. It runs on Linux, with Python 3.12 or newer: "
+            f"{install_command('harbor')}."
         )
     if shutil.which("docker") is None:
         return (
@@ -600,7 +601,7 @@ def _variables_unset(
     task as one step, so the verifiers of a task's own steps, which Harbor asks about too, take
     nothing here. The tasks are those the run plays: the ones trained on, the development tasks
     ``training.select_best`` evaluates, and the unseen ones measured
-    (``actuator.eval.heldout.unseen``)."""
+    (``actuator.eval.heldout.unseen``; none where the split holds none back)."""
     import os
 
     from harbor.models.task.config import TaskConfig
@@ -613,7 +614,8 @@ def _variables_unset(
     played = list(trained.rows)
     if recipe.trainer_settings.select_best and "dev" in parts:
         played += validate(parts["dev"]).rows
-    played += unseen(recipe.transform.dataset)[1]
+    measured = unseen(recipe.transform.dataset)  # None: the split holds no task back
+    played += measured[1] if measured is not None else []
     unset: dict[str, list[str]] = {}
     for folder in map(Path, task_set(trained.tasks, played).train_dataset["task_dir"]):
         try:

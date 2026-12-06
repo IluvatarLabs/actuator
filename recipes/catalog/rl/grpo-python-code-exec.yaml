@@ -1,6 +1,12 @@
-# Sandboxed Python Code-Execution RL (Built-In Starter Environment)
-# Zero external accounts or Docker required — runs Actuator's built-in python-exec
-# sandboxed test runner with NaN safety interlock and ZClip gradient clipping.
+# Python Code-Execution RL (Built-In Starter Environment)
+# No external accounts or Docker needed: the model's code runs in a separate local Python process
+# that may start no other program, and the training process checks the values its calls return.
+# That code runs with your account's permissions: it can read, change or delete anything you can,
+# Actuator's own files included, and so change how later answers are scored. It can also import
+# Actuator and read the built-in tasks' expected answers, which this recipe trains on, so a model
+# can score well by looking them up instead of solving them. Use this recipe only with models
+# and data you trust; for anything else, use a Docker task set (harbor:).
+# With NaN safety interlock and ZClip gradient clipping.
 #
 # Run:
 #   actuator run recipes/catalog/rl/grpo-python-code-exec.yaml

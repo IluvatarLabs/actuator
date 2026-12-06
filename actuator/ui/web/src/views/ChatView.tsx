@@ -1,851 +1,632 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import type { ActuatorClient } from "../api";
+import { IconChat } from "../components/Icons";
+import type { JobSummary } from "../types";
+import "../chat/chat.css";
+import { Composer } from "../chat/Composer";
+import { resolveSettings, SettingsPanel } from "../chat/Settings";
+import { chatInfo, plainError, unloadChat, type PlainError, type Remedy, type Target } from "../chat/server";
 import {
-  IconArrowUp,
-  IconChat,
-  IconPlus,
-  IconRefresh,
-  IconSliders,
-  IconStop,
-} from "../components/Icons";
-import { Markdown } from "../components/Markdown";
-import type { ChatMessage, ChatSessionState, CompareTurn, JobSummary } from "../types";
-import { sanitizeErrorMessage } from "../utils/verdict";
+  ask,
+  askOriginal,
+  getConversation,
+  getModel,
+  markWarm,
+  newChat,
+  setFolderFor,
+  stop,
+  updateConversation,
+  updateModel,
+  updateTurn,
+  useConversation,
+  useFolder,
+  useModel,
+  type ChatSettings,
+  type Turn,
+} from "../chat/store";
+import { ErrorNote, latestSpeed, ReplyView, ScrollPane, UserMessage } from "../chat/Thread";
+import { ContextMeter, folderName, ModelSwitcher, NewChatButton, usePopover } from "../chat/Toolbar";
 
 interface ChatViewProps {
   client: ActuatorClient;
   job: JobSummary | null;
   runNumber: number | null;
   finishedRuns?: JobSummary[];
-  chatSessions: Record<string, ChatSessionState>;
-  onUpdateChatSession: (
-    sessionKey: string,
-    updater: (prev: ChatSessionState) => ChatSessionState,
-  ) => void;
   onSelectJob?: (job: JobSummary) => void;
+  /** Not read: the starters are this run's own held-back questions, read from its record. */
   starterPrompts?: string[];
   prefillPrompt: string | null;
   onConsumePrefill: () => void;
+  /** Opens the training engine's install; without it, a missing engine is told in the
+   * server's words. */
+  onInstallEngine?: () => void;
+  /** Whether the training engine is installed (the add-on list's reading); undefined while not
+   * known. When it goes in, what failed for want of it is asked again. */
+  engineInstalled?: boolean;
 }
 
-const FALLBACK_STARTERS = [
-  "Summarize the main tasks and guidelines you were trained to follow.",
-  "Walk through an example step by step so I can check your tone and format.",
-  "Draft a clear, concise answer to a common question from a new user.",
-];
-
-const EMPTY_SESSION: ChatSessionState = {
-  singleHistory: [],
-  compareTurns: [],
-  compareMode: false,
-};
-
-function splitThinking(raw: string): { thought: string | null; answer: string } {
-  const m = raw.match(/^\s*<think>([\s\S]*?)<\/think>\s*([\s\S]*)$/);
-  if (!m) return { thought: null, answer: raw };
-  return { thought: m[1].trim(), answer: m[2].trim() };
+/** The element the window's toolbar keeps for the chat, when it has one. */
+function useSlot(id: string): HTMLElement | null {
+  const [slot, setSlot] = useState<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    const found = document.getElementById(id);
+    if (found !== slot) setSlot(found);
+  });
+  return slot;
 }
 
-function estimateTokens(text: string): number {
-  const words = text.trim().split(/\s+/).filter(Boolean).length;
-  return Math.max(words, Math.round(text.length / 4));
+/** A model id for people: a Hugging Face cache folder as owner/name, any other folder by
+ * its name, a pinned revision dropped. */
+function modelName(id: string | null | undefined): string | null {
+  if (!id) return null;
+  const cached = /models--([^/\\]+?)--([^/\\]+)/.exec(id);
+  if (cached) return `${cached[1]}/${cached[2]}`;
+  const bare = id.split("@")[0];
+  return /^(~|\/|[A-Za-z]:[\\/])/.test(bare) ? folderName(bare) : bare;
 }
+
+function shortName(id: string | null): string | null {
+  return id ? id.split("/").pop() || id : null;
+}
+
+/** The run's own held-back questions, from its record: every scored one (`outcomes`)
+ * where the record has them, else the few shown side by side (`examples`). None from a
+ * record that does not verify. */
+function heldBackOf(receipt: Record<string, unknown> | null): string[] {
+  if (!receipt) return [];
+  const problems = receipt.integrity_problems;
+  if (Array.isArray(problems) && problems.length > 0) return [];
+  const heldout = receipt.heldout as Record<string, unknown> | undefined;
+  const rows = (Array.isArray(heldout?.outcomes) ? heldout.outcomes : heldout?.examples) as unknown;
+  if (!Array.isArray(rows)) return [];
+  const prompts = rows
+    .map((row) => (row && typeof row === "object" ? (row as { prompt?: unknown }).prompt : null))
+    .filter((p): p is string => typeof p === "string" && p.trim().length > 0)
+    .map((p) => p.trim());
+  return [...new Set(prompts)];
+}
+
+const ENDED_WITH_MODEL = ["completed", "stopped"];
 
 export function ChatView({
   client,
   job,
   runNumber,
   finishedRuns = [],
-  chatSessions,
-  onUpdateChatSession,
   onSelectJob,
-  starterPrompts,
   prefillPrompt,
   onConsumePrefill,
+  onInstallEngine,
+  engineInstalled,
 }: ChatViewProps) {
-  const [showParams, setShowParams] = useState(false);
-  const [plusOpen, setPlusOpen] = useState(false);
-  const [expandedThoughts, setExpandedThoughts] = useState<Record<number, boolean>>({});
-  const [customArtifact, setCustomArtifact] = useState("");
-  const [input, setInput] = useState("");
-  const [temperature, setTemperature] = useState(0.2);
-  const [maxTokens, setMaxTokens] = useState(512);
-  const [thinking, setThinking] = useState<boolean | null>(null);
-  const [modelMeta, setModelMeta] = useState<{
-    artifact: string;
-    is_adapter: boolean;
-    base_model: string | null;
-    thinking: { offered: boolean; trained: boolean | null };
-    warm: boolean;
-  } | null>(null);
-  const [metaError, setMetaError] = useState<string | null>(null);
+  const jobId = job?.id ?? null;
+  const folder = useFolder(jobId);
+  const key = folder ? `folder:${folder}` : jobId ? `job:${jobId}` : null;
+  const target: Target | null = folder ? { artifact: folder } : jobId ? { job_id: jobId } : null;
+  const convo = useConversation(key);
+  const model = useModel(key);
+  const { info } = model;
+  const [reload, setReload] = useState(0);
+  const [paneShown, setPaneShown] = useState<"original" | "mine">("mine");
+  const switcher = usePopover();
+  const settingsPop = usePopover();
+  const instructionsRef = useRef<HTMLTextAreaElement | null>(null);
+  const exampleIndex = useRef(0);
+  const prefillTaken = useRef<string | null>(null);
 
-  const [streaming, setStreaming] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const abortRef = useRef<AbortController | null>(null);
-  const transcriptRef = useRef<HTMLDivElement | null>(null);
+  const lead = useSlot("stage-toolbar-slot");
+  const trail = useSlot("stage-toolbar-trailing-slot");
+  const inspector = useSlot("chat-inspector-slot");
 
-  const targetParams = customArtifact.trim()
-    ? { artifact: customArtifact.trim() }
-    : job
-      ? { job_id: job.id }
-      : null;
+  const canInstallEngine = Boolean(onInstallEngine);
+  const words = useMemo(() => ({ folder: Boolean(folder), installEngine: canInstallEngine }), [folder, canInstallEngine]);
 
-  const sessionKey = customArtifact.trim() || job?.id || "__default__";
-  const session = chatSessions[sessionKey] || EMPTY_SESSION;
-  const singleHistory = session.singleHistory;
-  const compareTurns = session.compareTurns;
-  const compareMode = session.compareMode;
-  const setCompareMode = (next: boolean | ((prev: boolean) => boolean)) => {
-    onUpdateChatSession(sessionKey, (prev) => ({
-      ...prev,
-      compareMode: typeof next === "function" ? next(prev.compareMode) : next,
-    }));
-  };
+  const ended = (job as (JobSummary & { ended?: string | null }) | null)?.ended;
+  const jobState = job?.status;
+  const jobOutcome = job?.outcome;
 
+  // What the model is, from the server, each time the chat opens on it.
   useEffect(() => {
-    setModelMeta(null);
-    setMetaError(null);
-    if (!targetParams) return;
+    if (!key || !target) return;
+    if (!folder && jobState && jobState !== "finished") {
+      updateModel(key, { info: null, loading: false, error: { text: "This run hasn't finished yet. You can chat with it when it does.", remedy: "switch" } });
+      return;
+    }
+    if (!folder && typeof ended === "string" && !ENDED_WITH_MODEL.includes(ended)) {
+      updateModel(key, { info: null, loading: false, error: { text: "This run ended without a model to chat with.", remedy: "switch" } });
+      return;
+    }
     let active = true;
-    client
-      .chatInfo(targetParams)
-      .then((info) => {
-        if (!active) return;
-        setModelMeta(info);
-        if (info.thinking.offered && thinking === null) {
-          setThinking(info.thinking.trained ?? false);
-        }
-      })
-      .catch((err) => {
-        if (active) setMetaError(sanitizeErrorMessage((err as Error).message));
-      });
+    updateModel(key, { loading: true });
+    chatInfo(client, target)
+      .then((next) => active && updateModel(key, { info: next, error: null, loading: false }))
+      .catch((err) => active && updateModel(key, { info: null, error: plainError(err, words), loading: false }));
+    if (!folder && jobId && getModel(key).heldBack === null) {
+      if (jobOutcome === "unverified") updateModel(key, { heldBack: [] });
+      else
+        client
+          .jobDocuments(jobId)
+          .then((docs) => updateModel(key, { heldBack: heldBackOf(docs.receipt) }))
+          .catch(() => updateModel(key, { heldBack: [] }));
+    }
     return () => {
       active = false;
     };
-  }, [client, job?.id, customArtifact]);
+  }, [client, key, jobState, ended, jobOutcome, reload]);
 
-  useEffect(() => {
-    if (prefillPrompt) {
-      setCompareMode(true);
-      setInput(prefillPrompt);
-      onConsumePrefill();
-    }
-  }, [prefillPrompt, onConsumePrefill]);
+  const settings = convo.settings;
+  const canCompare = Boolean(info && (info.is_adapter || info.base_model || settings.compareModel.trim()));
+  const compare = convo.compare && canCompare;
+  const resolved = resolveSettings(settings, info, compare);
+  const blocked = resolved.errors.temperature || resolved.errors.maxTokens ? "Check Chat Settings" : null;
 
-  useEffect(() => {
-    if (transcriptRef.current) {
-      transcriptRef.current.scrollTop = transcriptRef.current.scrollHeight;
-    }
-  }, [compareTurns, singleHistory]);
+  const runLabel = job ? `${job.project || "Default Project"}${runNumber ? ` · Run ${runNumber}` : ""}` : null;
+  const label = folder ? folderName(folder) : (runLabel ?? "Choose a Model");
+  const baseId = modelName(settings.compareModel.trim() || info?.base_model);
+  const baseShort = shortName(baseId);
+  const warm = Boolean(info?.warm);
 
-  const sendPrompt = async (
-    promptText: string,
-    opts?: {
-      forceCompare?: boolean;
-      overrideSingleBase?: ChatMessage[];
-      overrideCompareBase?: CompareTurn[];
+  const optionsFor = useCallback(
+    (asCompare: boolean, temperature?: number) => {
+      const c = key ? getConversation(key) : null;
+      const r = resolveSettings(c?.settings ?? settings, key ? getModel(key).info : null, asCompare);
+      return {
+        target: target!,
+        instructions: (c?.settings ?? settings).instructions,
+        temperature: temperature ?? r.temperature,
+        max_tokens: r.max_tokens,
+        thinking: r.thinking,
+        compare_model: r.compare_model,
+        words,
+      };
     },
-  ) => {
-    const prompt = promptText.trim();
-    if (!prompt || !targetParams || streaming) return;
-    const useCompare = opts?.forceCompare ?? compareMode;
-    const key = sessionKey;
+    // The target and the settings are read through the key when asked.
+    [key, folder, jobId, words],
+  );
 
-    setInput("");
-    setPlusOpen(false);
-    setError(null);
-    setStreaming(true);
+  const onLoaded = useCallback(() => markWarm(key), [key]);
 
-    const ctrl = new AbortController();
-    abortRef.current = ctrl;
-    const startedAt = performance.now();
-    let streamedChars = 0;
-    let streamedDeltas = 0;
-    let backendTps: number | null = null;
-
-    try {
-      if (useCompare) {
-        const baseTurns = opts?.overrideCompareBase ?? compareTurns;
-        const turnId = `t-${Date.now()}`;
-        const trainedMsgs: ChatMessage[] = [
-          ...baseTurns.flatMap((t) => [
-            { role: "user" as const, content: t.prompt },
-            { role: "assistant" as const, content: t.trained },
-          ]),
-          { role: "user", content: prompt },
-        ];
-        const baseMsgs: ChatMessage[] = [
-          ...baseTurns.flatMap((t) => [
-            { role: "user" as const, content: t.prompt },
-            { role: "assistant" as const, content: t.base },
-          ]),
-          { role: "user", content: prompt },
-        ];
-        onUpdateChatSession(key, (prev) => ({
-          ...prev,
-          compareTurns: [
-            ...(opts?.overrideCompareBase ?? prev.compareTurns),
-            { id: turnId, prompt, base: "", trained: "", streaming: true },
-          ],
-        }));
-
-        await client.streamChat(
-          {
-            ...targetParams,
-            compare: true,
-            messages: trainedMsgs,
-            original_messages: baseMsgs,
-            temperature,
-            max_tokens: maxTokens,
-            thinking: modelMeta?.thinking.offered ? thinking : undefined,
-          },
-          (ev) => {
-            const data = ev.data as Record<string, unknown>;
-            if (ev.event === "meta") {
-              onUpdateChatSession(key, (prev) => ({
-                ...prev,
-                compareTurns: prev.compareTurns.map((t) =>
-                  t.id === turnId
-                    ? { ...t, instantToggle: Boolean(data?.instant_toggle) }
-                    : t,
-                ),
-              }));
-            } else if (ev.event === "delta" && typeof data?.delta === "string") {
-              const side = data.side === "base" ? "base" : "trained";
-              if (side === "trained") {
-                streamedChars += data.delta.length;
-                streamedDeltas += 1;
-              }
-              onUpdateChatSession(key, (prev) => ({
-                ...prev,
-                compareTurns: prev.compareTurns.map((t) =>
-                  t.id === turnId ? { ...t, [side]: t[side] + (data.delta as string) } : t,
-                ),
-              }));
-            } else if (ev.event === "error") {
-              setError(sanitizeErrorMessage(String(data?.reason || "Chat stream failed")));
-            } else if (ev.event === "done") {
-              if (typeof data?.tokens_per_second === "number") {
-                backendTps = data.tokens_per_second;
-              }
-              const elapsedSec = Math.max(0.05, (performance.now() - startedAt) / 1000);
-              const estTok = Math.max(streamedDeltas, Math.round(streamedChars / 4));
-              const tps =
-                backendTps !== null
-                  ? backendTps
-                  : estTok >= 4
-                    ? estTok / elapsedSec
-                    : undefined;
-              onUpdateChatSession(key, (prev) => ({
-                ...prev,
-                compareTurns: prev.compareTurns.map((t) =>
-                  t.id === turnId
-                    ? { ...t, streaming: false, elapsedSec, tokensPerSec: tps }
-                    : t,
-                ),
-              }));
-            }
-          },
-          ctrl.signal,
-        );
-      } else {
-        const baseHistory = opts?.overrideSingleBase ?? singleHistory;
-        const nextHistory: ChatMessage[] = [...baseHistory, { role: "user", content: prompt }];
-        onUpdateChatSession(key, (prev) => ({
-          ...prev,
-          singleHistory: [...nextHistory, { role: "assistant", content: "" }],
-        }));
-
-        await client.streamChat(
-          {
-            ...targetParams,
-            compare: false,
-            messages: nextHistory,
-            temperature,
-            max_tokens: maxTokens,
-            thinking: modelMeta?.thinking.offered ? thinking : undefined,
-          },
-          (ev) => {
-            const data = ev.data as Record<string, unknown>;
-            if (ev.event === "delta" && typeof data?.delta === "string") {
-              streamedChars += data.delta.length;
-              streamedDeltas += 1;
-              onUpdateChatSession(key, (prev) => {
-                const copy = [...prev.singleHistory];
-                const last = copy[copy.length - 1];
-                if (last && last.role === "assistant") {
-                  copy[copy.length - 1] = {
-                    ...last,
-                    content: last.content + (data.delta as string),
-                  };
-                }
-                return { ...prev, singleHistory: copy };
-              });
-            } else if (ev.event === "done") {
-              if (typeof data?.tokens_per_second === "number") {
-                backendTps = data.tokens_per_second;
-              }
-            } else if (ev.event === "error") {
-              setError(sanitizeErrorMessage(String(data?.reason || "Chat stream failed")));
-            }
-          },
-          ctrl.signal,
-        );
-
-        const elapsedSec = Math.max(0.05, (performance.now() - startedAt) / 1000);
-        onUpdateChatSession(key, (prev) => {
-          const copy = [...prev.singleHistory];
-          const last = copy[copy.length - 1];
-          if (last && last.role === "assistant" && last.content.trim()) {
-            const estTok = Math.max(streamedDeltas, estimateTokens(last.content));
-            const tps =
-              backendTps !== null ? backendTps : estTok >= 4 ? estTok / elapsedSec : undefined;
-            copy[copy.length - 1] = {
-              ...last,
-              elapsedSec,
-              tokensPerSec: tps,
-            };
-          }
-          return { ...prev, singleHistory: copy };
-        });
-      }
-    } catch (err) {
-      if ((err as Error).name !== "AbortError") {
-        setError(sanitizeErrorMessage((err as Error).message));
-      }
-    } finally {
-      setStreaming(false);
-      onUpdateChatSession(key, (prev) => ({
-        ...prev,
-        compareTurns: prev.compareTurns.map((t) => ({ ...t, streaming: false })),
+  /** Ask `text`; with `fromDraft`, it is the composer's message and its picture, which
+   * then leave the composer. A starter or Ask Both leaves what is typed where it is. */
+  const send = useCallback(
+    (text: string, opts: { compare?: boolean; temperature?: number; fromDraft?: boolean } = {}) => {
+      if (!key || !target) return;
+      const c = getConversation(key);
+      const asCompare = opts.compare ?? (c.compare && canCompare);
+      const picture = opts.fromDraft ? c.image?.url : undefined;
+      ask(client, key, text, picture, asCompare, optionsFor(asCompare, opts.temperature), { onLoaded });
+      updateConversation(key, () => ({
+        ...(opts.fromDraft ? { draft: "", image: null } : {}),
+        ...(opts.compare ? { compare: true } : {}),
       }));
+    },
+    [client, key, target, canCompare, optionsFor, onLoaded],
+  );
+
+  const regenerate = useCallback(
+    (turnId: string, change: { withoutPicture?: boolean; single?: boolean } = {}) => {
+      if (!key) return;
+      const turn = getConversation(key).turns.find((t) => t.id === turnId);
+      if (!turn) return;
+      const asCompare = turn.compare && !change.single;
+      const picture = change.withoutPicture ? undefined : turn.image;
+      ask(client, key, turn.text, picture, asCompare, optionsFor(asCompare), { onLoaded }, turn.id);
+    },
+    [client, key, optionsFor, onLoaded],
+  );
+
+  const openSettings = useCallback(() => {
+    if (inspector) instructionsRef.current?.focus();
+    else settingsPop.setOpen(true);
+  }, [inspector, settingsPop]);
+
+  /** Compare with Original: the original alone is asked the last question, which was asked
+   * of yours alone, with the settings yours is asked with. */
+  const compareTurn = useCallback(
+    (turnId: string) => {
+      if (key) askOriginal(client, key, turnId, optionsFor(false), { onLoaded });
+    },
+    [client, key, optionsFor, onLoaded],
+  );
+
+  /** The engine's install is opened; the error then offers to try again, for when it is in. */
+  const installEngine = useCallback(
+    (turnId?: string) => {
+      onInstallEngine?.();
+      if (!key) return;
+      const retry = (e?: PlainError) => (e?.remedy === "install-engine" ? { ...e, remedy: "retry" as const } : e);
+      const model = getModel(key);
+      if (model.error) updateModel(key, { error: retry(model.error) });
+      if (turnId) {
+        updateTurn(key, turnId, (t) => ({
+          ...t,
+          mine: { ...t.mine, error: retry(t.mine.error) },
+          original: t.original && { ...t.original, error: retry(t.original.error) },
+          originalError: retry(t.originalError),
+        }));
+      }
+    },
+    [key, onInstallEngine],
+  );
+
+  // The engine went in (from here or anywhere): the model is read again, and each question that
+  // failed for want of it is asked again, so nothing is left to press.
+  const engineBefore = useRef(engineInstalled);
+  useEffect(() => {
+    const before = engineBefore.current;
+    engineBefore.current = engineInstalled;
+    if (before !== false || engineInstalled !== true || !key) return;
+    if (getModel(key).error?.engine) setReload((n) => n + 1);
+    for (const t of getConversation(key).turns) {
+      if (t.mine.error?.engine || t.original?.error?.engine || t.originalError?.engine) regenerate(t.id);
     }
-  };
+  }, [engineInstalled, key, regenerate]);
 
-  const regenerateSingle = (assistantIdx: number) => {
-    if (streaming) return;
-    const prevUserIdx = assistantIdx - 1;
-    const userMsg = singleHistory[prevUserIdx];
-    if (!userMsg || userMsg.role !== "user") return;
-    const trimmed = singleHistory.slice(0, prevUserIdx);
-    void sendPrompt(userMsg.content, { forceCompare: false, overrideSingleBase: trimmed });
-  };
+  /** The one action under a failure. `turnId`: the turn whose reply failed; none for the
+   * model's own failure, shown before any turn. */
+  const onRemedy = useCallback(
+    (remedy: Remedy, turnId?: string) => {
+      if (remedy === "switch") switcher.setOpen(true);
+      else if (remedy === "compare-with") openSettings();
+      else if (remedy === "new-chat") {
+        if (key) newChat(key);
+      } else if (remedy === "install-engine") installEngine(turnId);
+      else if (remedy === "remove-image") {
+        if (key) updateConversation(key, () => ({ image: null }));
+        if (turnId) regenerate(turnId, { withoutPicture: true });
+      } else if (remedy === "compare-off") {
+        if (key) updateConversation(key, () => ({ compare: false }));
+        if (turnId) regenerate(turnId, { single: true });
+      } else {
+        if (remedy === "thinking-default" && key) {
+          updateConversation(key, (c) => ({ settings: { ...c.settings, thinking: undefined } }));
+        }
+        if (turnId) regenerate(turnId);
+        else setReload((n) => n + 1);
+      }
+    },
+    [key, regenerate, openSettings, switcher, installEngine],
+  );
 
-  const regenerateCompare = (turnIndex: number) => {
-    if (streaming) return;
-    const targetTurn = compareTurns[turnIndex];
-    if (!targetTurn) return;
-    const trimmed = compareTurns.slice(0, turnIndex);
-    void sendPrompt(targetTurn.prompt, { forceCompare: true, overrideCompareBase: trimmed });
-  };
+  /** The action under a refusal to ask the original: asking it again asks the original. */
+  const onOriginalRemedy = useCallback(
+    (remedy: Remedy, turnId: string) => {
+      if (remedy === "retry" || remedy === "thinking-default") {
+        if (remedy === "thinking-default" && key) {
+          updateConversation(key, (c) => ({ settings: { ...c.settings, thinking: undefined } }));
+        }
+        compareTurn(turnId);
+      } else if (remedy === "install-engine") installEngine(turnId);
+      else onRemedy(remedy);
+    },
+    [key, compareTurn, installEngine, onRemedy],
+  );
 
-  const resetChat = () => {
-    abortRef.current?.abort();
-    onUpdateChatSession(sessionKey, (prev) => ({
-      singleHistory: [],
-      compareTurns: [],
-      compareMode: prev.compareMode,
-    }));
-    setError(null);
-    setPlusOpen(false);
-  };
-
-  const unloadModel = async () => {
-    try {
-      await client.unloadChat();
-      setModelMeta((prev) => (prev ? { ...prev, warm: false } : prev));
-    } catch (err) {
-      setError(sanitizeErrorMessage((err as Error).message));
+  // Ask Both, from the verdict's examples: the question to both models at temperature 0,
+  // the judge's greedy setting, once the model is known.
+  useEffect(() => {
+    if (!prefillPrompt) {
+      prefillTaken.current = null;
+      return;
     }
+    // Taken once: this runs again before the app clears the prompt.
+    if (!key || prefillTaken.current === prefillPrompt) return;
+    if (model.loading || (!model.info && !model.error)) return;
+    prefillTaken.current = prefillPrompt;
+    if (model.info && !getConversation(key).busy) send(prefillPrompt, { compare: true, temperature: 0 });
+    else updateConversation(key, () => ({ draft: prefillPrompt }));
+    onConsumePrefill();
+  }, [prefillPrompt, key, model.loading, model.info, model.error, send, onConsumePrefill]);
+
+  const changeSettings = (patch: Partial<ChatSettings>) => {
+    if (key) updateConversation(key, (c) => ({ settings: { ...c.settings, ...patch } }));
   };
 
-  const starters = starterPrompts && starterPrompts.length > 0 ? starterPrompts : FALLBACK_STARTERS;
-  const activeTitle = job
-    ? `${job.project || "Model"}${runNumber ? ` · Run ${runNumber}` : ""}`
-    : customArtifact.trim()
-      ? customArtifact.trim().split("/").pop() || "Custom Model"
-      : "Actuator Chat";
-  const baseLabel = modelMeta?.base_model?.split("/").pop() || "Original Base";
-  const isEmpty = compareMode ? compareTurns.length === 0 : singleHistory.length === 0;
+  const settingsPanel = (
+    <SettingsPanel
+      settings={settings}
+      errors={resolved.errors}
+      info={info}
+      baseName={baseId}
+      onChange={changeSettings}
+      instructionsRef={instructionsRef}
+    />
+  );
 
-  const adapterStatusText = modelMeta?.is_adapter
-    ? modelMeta.warm
-      ? "Warm adapter · 0s swap"
-      : "Adapter toggle (1× VRAM)"
-    : `Temp ${temperature}`;
+  // ------------------------------------------------------------------ toolbar
+  const lastDone = [...convo.turns].reverse().find((t) => t.mine.usage);
+  const usedOf = (u?: { prompt_tokens?: number | null; completion_tokens?: number | null }) =>
+    u && typeof u.prompt_tokens === "number" && typeof u.completion_tokens === "number"
+      ? u.prompt_tokens + u.completion_tokens
+      : null;
+  const used = lastDone ? Math.max(usedOf(lastDone.mine.usage) ?? -1, usedOf(lastDone.original?.usage) ?? -1) : -1;
+  const contextLength = typeof info?.context_length === "number" && info.context_length > 0 ? info.context_length : null;
 
-  return (
-    <div className="chat-container">
-      {/* Compact Top Bar for quick run switching & fresh conversations */}
-      <div className="chat-topbar">
-        <div className="chat-topbar-left">
-          {finishedRuns.length > 0 && onSelectJob ? (
-            <select
-              className="input input-sm chat-run-select"
-              aria-label="Select trained run"
-              value={customArtifact.trim() ? "" : job?.id || ""}
-              onChange={(e) => {
-                const found = finishedRuns.find((r) => r.id === e.target.value);
-                if (found) {
-                  setCustomArtifact("");
-                  onSelectJob(found);
-                }
-              }}
-            >
-              {customArtifact.trim() && (
-                <option value="">Custom folder ({activeTitle})</option>
-              )}
-              {finishedRuns.map((r) => (
-                <option key={r.id} value={r.id}>
-                  {r.project || "Run"} ({r.id.slice(0, 8)})
-                </option>
-              ))}
-            </select>
-          ) : (
-            <strong className="chat-topbar-title">{activeTitle}</strong>
-          )}
-          {modelMeta?.base_model && (
-            <span className="muted" style={{ fontSize: 12 }}>
-              Base: {baseLabel}
-            </span>
-          )}
-        </div>
-        <div className="chat-topbar-right">
-          {!isEmpty && (
-            <button type="button" className="btn btn-ghost btn-sm" onClick={resetChat}>
-              <IconRefresh size={12} />
-              New Chat
-            </button>
-          )}
-          <button
-            type="button"
-            className={`btn btn-secondary btn-sm ${showParams ? "is-active" : ""}`}
-            onClick={() => setShowParams((v) => !v)}
-          >
-            <IconSliders size={12} />
-            Parameters
-          </button>
-        </div>
+  const switcherEl = (
+    <ModelSwitcher
+      label={label}
+      warm={warm}
+      runs={finishedRuns}
+      currentJobId={jobId}
+      folder={folder}
+      canPickRun={Boolean(onSelectJob)}
+      onPickRun={(run) => {
+        setFolderFor(jobId, null);
+        if (run.id !== jobId) onSelectJob?.(run);
+      }}
+      onPickFolder={(path) => setFolderFor(jobId, path)}
+      onUnload={
+        warm
+          ? () => {
+              // Whether it unloaded is read back from the server either way.
+              void unloadChat(client)
+                .then(() => markWarm(null))
+                .catch(() => setReload((n) => n + 1));
+            }
+          : null
+      }
+      popover={switcher}
+    />
+  );
+  const actionsEl = (
+    <div className="cv-toolbar-actions">
+      <NewChatButton disabled={!key || (convo.turns.length === 0 && !convo.busy)} onClick={() => key && newChat(key)} />
+    </div>
+  );
+  let toolbar: ReactNode;
+  if (lead && trail) toolbar = [createPortal(switcherEl, lead, "lead"), createPortal(actionsEl, trail, "trail")];
+  else if (lead) {
+    toolbar = createPortal(
+      <div className="cv-toolbar-row">
+        {switcherEl}
+        {actionsEl}
+      </div>,
+      lead,
+      "lead",
+    );
+  } else {
+    toolbar = (
+      <div className="cv-header">
+        {switcherEl}
+        {trail ? createPortal(actionsEl, trail, "trail") : actionsEl}
       </div>
+    );
+  }
 
-      {/* Collapsible Parameters Strip */}
-      {showParams && (
-        <div className="chat-params-strip">
-          <label className="field-inline">
-            <span className="muted">Folder</span>
-            <input
-              className="input input-sm"
-              style={{ width: 210 }}
-              placeholder="/path/to/checkpoint"
-              value={customArtifact}
-              onChange={(e) => setCustomArtifact(e.target.value)}
-            />
-          </label>
-          <label className="field-inline">
-            <span className="muted">Temp</span>
-            <input
-              className="input input-sm"
-              type="number"
-              min={0}
-              max={2}
-              step={0.1}
-              style={{ width: 64 }}
-              value={temperature}
-              onChange={(e) => setTemperature(Number(e.target.value))}
-            />
-          </label>
-          <label className="field-inline">
-            <span className="muted">Max tokens</span>
-            <input
-              className="input input-sm"
-              type="number"
-              min={16}
-              max={8192}
-              step={64}
-              style={{ width: 82 }}
-              value={maxTokens}
-              onChange={(e) => setMaxTokens(Number(e.target.value) || 512)}
-            />
-          </label>
-          <div style={{ marginLeft: "auto", display: "flex", gap: 8 }}>
-            {modelMeta?.warm && (
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                onClick={() => void unloadModel()}
-              >
-                Unload VRAM
-              </button>
+  // ------------------------------------------------------------------ conversation
+  const turns = convo.turns;
+  const last = turns[turns.length - 1];
+  const canRegenerate = (turn: Turn) => turn === last && !convo.busy;
+  // The original can be asked the last question afterwards: yours has answered it, the
+  // original has not (or its answer failed), there is an original, and the conversation holds
+  // no picture, which Compare refuses.
+  const hasPicture = turns.some((t) => t.image);
+  const canAskOriginal = (turn: Turn) =>
+    canRegenerate(turn) &&
+    canCompare &&
+    !hasPicture &&
+    turn.mine.status === "done" &&
+    (!turn.original || turn.original.status === "failed" || turn.original.status === "stopped");
+  // Compare with Original under yours, unless the refusal beside it already asks again.
+  const compareAction = (turn: Turn) =>
+    !turn.original &&
+    canAskOriginal(turn) &&
+    !(turn.originalError && (turn.originalError.remedy === "retry" || turn.originalError.remedy === "thinking-default"))
+      ? compareTurn
+      : undefined;
+  const originalRefusal = (turn: Turn) =>
+    turn === last && turn.originalError ? (
+      <ErrorNote error={turn.originalError} onRemedy={(r) => onOriginalRemedy(r, turn.id)} />
+    ) : null;
+  const waitingNote = (turn: Turn, side: "mine" | "original") => {
+    const other = side === "mine" ? turn.original : turn.mine;
+    if (other?.status === "streaming") return "Starts when the other answer finishes";
+    return warm ? "" : "Loading the model…";
+  };
+
+  let body: ReactNode;
+  if (!key) {
+    body = (
+      <div className="cv-empty">
+        <span className="cv-empty-mark">
+          <IconChat size={20} />
+        </span>
+        <h1 className="cv-empty-title">Chat</h1>
+        <p className="cv-empty-text">Finish a training run to chat with it, or open a model folder.</p>
+        <button type="button" className="cv-button" onClick={() => switcher.setOpen(true)}>
+          Choose a Model
+        </button>
+      </div>
+    );
+  } else if (turns.length === 0) {
+    const starters = (model.heldBack ?? []).slice(0, 3);
+    body = (
+      <div className="cv-empty">
+        <span className="cv-empty-mark">
+          <IconChat size={20} />
+        </span>
+        <h1 className="cv-empty-title">{label}</h1>
+        {model.error ? (
+          <ErrorNote error={model.error} onRemedy={(r) => onRemedy(r)} />
+        ) : (
+          <>
+            <p className="cv-empty-text">
+              {canCompare && baseShort
+                ? `Ask it anything. Turn on Compare with Original to see ${baseShort} answer beside it.`
+                : "Ask it anything."}
+              {starters.length > 0 && " Or try a question it was tested on and never trained on:"}
+            </p>
+            {starters.length > 0 && (
+              <div className="cv-starters">
+                {starters.map((prompt) => (
+                  <button
+                    key={prompt}
+                    type="button"
+                    className="cv-starter"
+                    title={prompt}
+                    disabled={convo.busy}
+                    onClick={() => send(prompt)}
+                  >
+                    {prompt}
+                  </button>
+                ))}
+              </div>
             )}
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={() => setShowParams(false)}
-            >
-              Done
-            </button>
-          </div>
-        </div>
-      )}
-
-      {metaError && (
-        <div className="banner banner-warn" style={{ margin: "12px 44px 0" }}>
-          {metaError}
-        </div>
-      )}
-      {error && (
-        <div className="banner banner-bad" style={{ margin: "12px 44px 0" }}>
-          {error}
-        </div>
-      )}
-
-      {/* ==================== EMPTY STATE OR ACTIVE THREAD ==================== */}
-      {isEmpty ? (
-        <div className="chat-empty-hero">
-          <span className="well-icon is-good" style={{ width: 44, height: 44, borderRadius: 14 }}>
-            <IconChat size={20} />
-          </span>
-          <h1 className="chat-empty-title">{activeTitle}</h1>
-          <p className="chat-empty-sub">
-            {targetParams
-              ? compareMode
-                ? `Streaming ${baseLabel} beside your trained checkpoint side by side.`
-                : `Ask anything, or toggle Compare with Base below to test against ${baseLabel} side by side.`
-              : "Finish a training run or pick a local checkpoint folder under Parameters to begin."}
-          </p>
-          <div className="starter-grid">
-            {starters.map((prompt, i) => (
-              <button
-                key={i}
-                type="button"
-                className="starter-chip"
-                disabled={!targetParams}
-                onClick={() => void sendPrompt(prompt)}
-              >
-                {prompt}
-              </button>
-            ))}
-          </div>
-        </div>
-      ) : compareMode ? (
-        <div className="chat-split-area">
-          <div className="split-pane">
-            <div className="split-pane-head">
-              <span>Original · {baseLabel}</span>
-              <span className="muted" style={{ fontWeight: 450 }}>
-                Adapter off
-              </span>
-            </div>
-            <div className="stack-md">
-              {compareTurns.map((turn) => {
-                const parsedBase = splitThinking(turn.base);
-                return (
-                  <div key={turn.id} className="stack-sm">
-                    <div className="user-msg-wrap">
-                      <div className="user-bubble">{turn.prompt}</div>
-                    </div>
-                    <div className="asst-prose muted">
-                      {parsedBase.answer ? (
-                        <Markdown content={parsedBase.answer} />
-                      ) : turn.streaming ? (
-                        "…"
-                      ) : (
-                        ""
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="split-pane" ref={transcriptRef}>
-            <div className="split-pane-head">
-              <span className="is-trained">Trained · {activeTitle}</span>
-              <span className="tone-good" style={{ fontWeight: 500 }}>
-                Adapter on
-              </span>
-            </div>
-            <div className="stack-md">
-              {compareTurns.map((turn, turnIdx) => {
-                const parsedTrained = splitThinking(turn.trained);
-                const isLastTurn = turnIdx === compareTurns.length - 1;
-                return (
-                  <div key={turn.id} className="stack-sm">
-                    <div className="user-msg-wrap">
-                      <div className="user-bubble">{turn.prompt}</div>
-                    </div>
-                    <div className="asst-prose">
-                      {parsedTrained.answer ? (
-                        <Markdown content={parsedTrained.answer} />
-                      ) : turn.streaming ? (
-                        "…"
-                      ) : (
-                        ""
-                      )}
-                    </div>
-                    {!turn.streaming && (
-                      <div className="asst-actions">
-                        <button
-                          type="button"
-                          onClick={() => void navigator.clipboard.writeText(parsedTrained.answer)}
-                        >
-                          Copy
-                        </button>
-                        {isLastTurn && (
-                          <button
-                            type="button"
-                            disabled={streaming}
-                            onClick={() => regenerateCompare(turnIdx)}
-                          >
-                            Regenerate
-                          </button>
-                        )}
-                        {typeof turn.tokensPerSec === "number" && (
-                          <span className="muted">~{turn.tokensPerSec.toFixed(1)} tok/s</span>
-                        )}
-                        {typeof turn.elapsedSec === "number" && (
-                          <span className="muted">{turn.elapsedSec.toFixed(1)}s</span>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        </div>
-      ) : (
-        <div className="chat-single-scroll" ref={transcriptRef}>
-          <div className="chat-single-inner">
-            {singleHistory.map((msg, idx) => {
-              if (msg.role === "user") {
-                return (
-                  <div key={idx} className="user-msg-wrap">
-                    <div className="user-bubble">{msg.content}</div>
-                  </div>
-                );
-              }
-              const parsed = splitThinking(msg.content);
-              const thoughtOpen = Boolean(expandedThoughts[idx]);
-              const isLast = idx === singleHistory.length - 1;
-              return (
-                <div key={idx} className="asst-block">
-                  <div className="asst-meta">
-                    <span className="dot dot-good" />
-                    <span>{activeTitle}</span>
-                    {modelMeta?.base_model && <span className="muted">· {baseLabel}</span>}
-                    {typeof msg.tokensPerSec === "number" && (
-                      <span className="muted">· ~{msg.tokensPerSec.toFixed(1)} tok/s</span>
-                    )}
-                    {typeof msg.elapsedSec === "number" && (
-                      <span className="muted">· {msg.elapsedSec.toFixed(1)}s</span>
-                    )}
-                  </div>
-                  {parsed.thought && (
-                    <>
-                      <button
-                        type="button"
-                        className="thought-toggle"
-                        onClick={() =>
-                          setExpandedThoughts((prev) => ({ ...prev, [idx]: !thoughtOpen }))
-                        }
-                      >
-                        {thoughtOpen ? "▾ Hide reasoning" : "▸ View reasoning"}
-                      </button>
-                      {thoughtOpen && <div className="thought-body">{parsed.thought}</div>}
-                    </>
-                  )}
-                  <div className="asst-prose">
-                    {parsed.answer ? (
-                      <Markdown content={parsed.answer} />
-                    ) : streaming && isLast ? (
-                      "…"
-                    ) : (
-                      ""
-                    )}
-                  </div>
-                  {(!streaming || !isLast) && (
-                    <div className="asst-actions">
-                      <button
-                        type="button"
-                        onClick={() => void navigator.clipboard.writeText(parsed.answer)}
-                      >
-                        Copy
-                      </button>
-                      {isLast && (
-                        <button
-                          type="button"
-                          disabled={streaming}
-                          onClick={() => regenerateSingle(idx)}
-                        >
-                          Regenerate
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        style={{ color: "var(--accent-text)", fontWeight: 550 }}
-                        onClick={() => {
-                          const prevUser = singleHistory
-                            .slice(0, idx)
-                            .reverse()
-                            .find((m) => m.role === "user");
-                          setCompareMode(true);
-                          if (prevUser?.content) {
-                            void sendPrompt(prevUser.content, { forceCompare: true });
-                          }
-                        }}
-                      >
-                        Compare against Base
-                      </button>
-                    </div>
-                  )}
+          </>
+        )}
+      </div>
+    );
+  } else if (!compare) {
+    body = (
+      <ScrollPane className="cv-scroll" follow={last} pin={turns.length}>
+        <div className="cv-column">
+          {turns.map((turn) => (
+            <Fragment key={turn.id}>
+              <UserMessage text={turn.text} image={turn.image} />
+              <ReplyView
+                turnId={turn.id}
+                reply={turn.mine}
+                label={label}
+                waitingNote={waitingNote(turn, "mine")}
+                canRegenerate={canRegenerate(turn)}
+                onRegenerate={regenerate}
+                onRemedy={onRemedy}
+                onCompare={compareAction(turn)}
+              />
+              {turn.original?.status === "waiting" && (
+                <div className="cv-waiting">
+                  <span className="cv-dots" aria-hidden="true">
+                    <i />
+                    <i />
+                    <i />
+                  </span>
+                  <span>Asking the original…</span>
                 </div>
+              )}
+              {originalRefusal(turn)}
+            </Fragment>
+          ))}
+        </div>
+      </ScrollPane>
+    );
+  } else {
+    const pane = (side: "original" | "mine") => (
+      <section className={`cv-pane is-${side}`} aria-label={side === "original" ? "The original model" : "Your model"}>
+        <header className="cv-pane-head">
+          <span className="cv-pane-name" title={side === "original" ? (baseId ?? undefined) : label}>
+            {side === "original" ? `Original · ${baseShort ?? "the model it started from"}` : `Yours · ${label}`}
+          </span>
+          <span className="cv-pane-speed">{latestSpeed(turns, side)}</span>
+        </header>
+        <ScrollPane className="cv-pane-scroll" follow={last} pin={turns.length}>
+          <div className="cv-pane-column">
+            {turns.map((turn) => {
+              const reply = side === "original" ? turn.original : turn.mine;
+              return (
+                <Fragment key={turn.id}>
+                  <UserMessage text={turn.text} image={turn.image} />
+                  {reply && side === "mine" ? (
+                    <ReplyView
+                      turnId={turn.id}
+                      reply={reply}
+                      waitingNote={waitingNote(turn, side)}
+                      canRegenerate={canRegenerate(turn)}
+                      onRegenerate={regenerate}
+                      onRemedy={onRemedy}
+                      onCompare={compareAction(turn)}
+                    />
+                  ) : reply ? (
+                    // The original's own failure is asked again of the original alone.
+                    <ReplyView
+                      turnId={turn.id}
+                      reply={reply}
+                      waitingNote={waitingNote(turn, side)}
+                      canRegenerate={canAskOriginal(turn)}
+                      onRemedy={onOriginalRemedy}
+                    />
+                  ) : (
+                    (originalRefusal(turn) ?? <p className="cv-not-asked">Asked of yours alone.</p>)
+                  )}
+                </Fragment>
               );
             })}
           </div>
+        </ScrollPane>
+      </section>
+    );
+    body = (
+      <div className={`cv-split shows-${paneShown}`}>
+        <div className="cv-split-switch" role="tablist" aria-label="Which answers to show">
+          {(["original", "mine"] as const).map((side) => (
+            <button
+              key={side}
+              type="button"
+              role="tab"
+              aria-selected={paneShown === side}
+              className={paneShown === side ? "is-active" : ""}
+              onClick={() => setPaneShown(side)}
+            >
+              {side === "original" ? "Original" : "Yours"}
+            </button>
+          ))}
         </div>
-      )}
-
-      {/* ==================== FLOATING COMPOSER ==================== */}
-      <div className="composer-stage">
-        <form
-          className="composer-card"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void sendPrompt(input);
-          }}
-        >
-          {plusOpen && (
-            <div className="plus-menu" role="menu">
-              <button
-                type="button"
-                className="pm-item"
-                onClick={() => {
-                  setInput(starters[0]);
-                  setPlusOpen(false);
-                }}
-              >
-                Try a held-out example
-              </button>
-              <button
-                type="button"
-                className="pm-item"
-                onClick={() => {
-                  setCompareMode((v) => !v);
-                  setPlusOpen(false);
-                }}
-              >
-                {compareMode ? "Switch to single chat" : "Compare side by side"}
-              </button>
-              <button
-                type="button"
-                className="pm-item"
-                onClick={() => {
-                  setShowParams((v) => !v);
-                  setPlusOpen(false);
-                }}
-              >
-                Generation parameters…
-              </button>
-              <button type="button" className="pm-item" onClick={resetChat}>
-                Start fresh conversation
-              </button>
-            </div>
-          )}
-
-          <textarea
-            className="composer-input"
-            rows={1}
-            placeholder={
-              targetParams
-                ? compareMode
-                  ? `Ask both ${baseLabel} and ${activeTitle}…`
-                  : `Ask ${activeTitle} anything…`
-                : "Finish a run or choose a checkpoint under Parameters to chat…"
-            }
-            disabled={!targetParams || streaming}
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
-                e.preventDefault();
-                void sendPrompt(input);
-              }
-            }}
-          />
-
-          <div className="composer-bar">
-            <div className="comp-left">
-              <button
-                type="button"
-                className="comp-plus"
-                aria-label="Chat options"
-                title="Tools & options"
-                onClick={() => setPlusOpen((v) => !v)}
-              >
-                <IconPlus size={14} />
-              </button>
-              <button
-                type="button"
-                className={`comp-chip ${compareMode ? "is-on" : ""}`}
-                onClick={() => setCompareMode((v) => !v)}
-              >
-                Compare with Base
-              </button>
-              {modelMeta?.thinking.offered && (
-                <button
-                  type="button"
-                  className={`comp-chip ${thinking ? "is-on" : ""}`}
-                  onClick={() => setThinking((v) => !v)}
-                >
-                  Thinking · {thinking ? "On" : "Off"}
-                </button>
-              )}
-              <button
-                type="button"
-                className={`comp-chip ${showParams ? "is-on" : ""}`}
-                onClick={() => setShowParams((v) => !v)}
-              >
-                <IconSliders size={12} />
-                Parameters
-              </button>
-              {!isEmpty && (
-                <button type="button" className="comp-chip" onClick={resetChat}>
-                  <IconRefresh size={12} />
-                  New Chat
-                </button>
-              )}
-            </div>
-
-            <div className="comp-right">
-              <span className="muted" style={{ fontSize: 12 }}>
-                {adapterStatusText}
-              </span>
-              {streaming ? (
-                <button
-                  type="button"
-                  className="btn btn-danger btn-sm"
-                  onClick={() => abortRef.current?.abort()}
-                >
-                  <IconStop size={13} />
-                  Stop
-                </button>
-              ) : (
-                <button
-                  type="submit"
-                  className="comp-send"
-                  aria-label="Send message"
-                  disabled={!targetParams || !input.trim()}
-                >
-                  <IconArrowUp size={15} />
-                </button>
-              )}
-            </div>
-          </div>
-        </form>
+        {pane("original")}
+        {pane("mine")}
       </div>
+    );
+  }
+
+  const thinkingNow = info?.thinking.offered
+    ? settings.thinking === undefined
+      ? info.thinking.trained
+      : settings.thinking
+    : undefined;
+
+  return (
+    <div className="cv">
+      {toolbar}
+      {inspector && createPortal(settingsPanel, inspector, "settings")}
+      {body}
+      <Composer
+        draft={convo.draft}
+        onDraft={(text) => key && updateConversation(key, () => ({ draft: text }))}
+        placeholder={
+          !key || model.error
+            ? "Choose a model to chat with"
+            : compare
+              ? "Ask both models…"
+              : `Ask ${folder || !job ? label : `${job.project || "Default Project"}${runNumber ? ` (Run ${runNumber})` : ""}`} anything…`
+        }
+        disabled={!key || Boolean(model.error)}
+        busy={convo.busy}
+        blocked={blocked}
+        onSend={() => send(convo.draft.trim(), { fromDraft: true })}
+        onStop={() => key && stop(key)}
+        image={convo.image}
+        onImage={(image) => key && updateConversation(key, () => ({ image }))}
+        canAttach={Boolean(info?.images) && !compare}
+        onTryExample={
+          model.heldBack && model.heldBack.length > 0
+            ? () => {
+                const list = model.heldBack!;
+                const next = list[exampleIndex.current % list.length];
+                exampleIndex.current += 1;
+                if (key) updateConversation(key, () => ({ draft: next }));
+              }
+            : null
+        }
+        compare={compare}
+        onToggleCompare={canCompare && key ? () => updateConversation(key, (c) => ({ compare: !c.compare })) : null}
+        thinking={thinkingNow}
+        onToggleThinking={
+          info?.thinking.offered ? () => changeSettings({ thinking: thinkingNow === true ? false : true }) : null
+        }
+        settings={settingsPanel}
+        onSettingsElsewhere={inspector ? openSettings : null}
+        settingsPopover={settingsPop}
+        meter={contextLength && used >= 0 ? <ContextMeter used={used} length={contextLength} /> : null}
+      />
     </div>
   );
 }

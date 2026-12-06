@@ -17,7 +17,7 @@ import asyncio
 import contextlib
 import hashlib
 import hmac
-import importlib.metadata
+import importlib.util
 import ipaddress
 import json
 import math
@@ -34,7 +34,7 @@ import threading
 import time
 import traceback
 import uuid
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Iterable, Iterator
 from contextlib import suppress
 from http import cookies
 from importlib import resources
@@ -42,17 +42,37 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from actuator.errors import ActuatorRefusal, plain_error, refusal_record
-from actuator.server.addons import AddonManager
-from actuator.server.chat import ChatSessionManager, detect_local_models, inspect_chat_artifact
+from actuator.errors import (
+    ActuatorRefusal,
+    as_refusal,
+    install_command,
+    plain_error,
+    refusal_record,
+)
+from actuator.server.addons import ADDONS_BY_NAME, AddonManager
+from actuator.server.chat import (
+    ChatSessionManager,
+    coded,
+    context_length,
+    detect_local_models,
+    inspect_chat_artifact,
+)
+from actuator.server.exports import export_options
 from actuator.server.jobs import (
     COMMANDS,
     JobStore,
     NotFinished,
+    ShutdownSignal,
+    Stopping,
+    _now,
     job_request,
+    options,
+    parse_argv,
     tail_file,
     train_suffix,
 )
+from actuator.server.learned import Learned
+from actuator.server.summary import gate_words, summarize, verified
 
 try:
     from fastapi import Request, UploadFile
@@ -110,6 +130,138 @@ _DTYPE_BYTES = (
     | dict.fromkeys(("F8_E4M3", "F8_E5M2", "I8", "U8", "BOOL"), 1)
 )
 _SEARCHED_TAGS = ("text-generation", "image-text-to-text")
+PROGRESS_SECONDS = 1.0
+"""How often ``/v0/events`` looks at a running job's progress, sending it when it moved."""
+API_GUIDE = """Local and remote-attachable API for Actuator Studio: in-process recipe preview, \
+validation, hardware diagnostics, real-time SSE job streaming, multipart binary uploads, warm \
+adapter-toggled Compare Chat, and 1-click add-on installation.
+
+**Job summary.** Every listing and stream of a job (`GET /v0/jobs`, `GET /v0/jobs/{job_id}`, \
+`POST /v0/jobs`, `GET /v0/projects`, and the job frames of `/v0/events` and \
+`/v0/jobs/{job_id}/stream`) sends the job's record with:
+
+- `outcome`: the held-back verdict of the run's record, `better`, `same`, `worse`, `no_change`, \
+`too_few` (fewer than 5 rows held back, so no result could be told apart from chance), \
+`generation_warning` (also when the record's gate saw answers that do not end properly and \
+there is no held-back comparison) or `nothing_compared`; a search's, its record's result: \
+`qualified`, `not_qualified`, `indeterminate` or `failed`; `unverified` when the record does not \
+verify (a file it rests on changed after the run wrote it, or the record cannot be read); `null` \
+until the job has finished, or where it wrote no run record.
+- `ended`: `null` while queued or running; else `completed`, `stopped` (Stop and Keep), \
+`cancelled`, `refused` (the command refused before its run began, and wrote why: it logged no \
+step and started no phase but a download that finished), `failed` (it exited with an error, a \
+refusal written after its run \
+began among them, or its process never started) or `lost` (the server stopped while it ran).
+- `stopped_at`: where a job that `failed` after its run began, or was `stopped` and kept, \
+stopped, `{"phase", "step", "total_steps"}`: the phase it was in (`download`, \
+`measure_original`, `train`, `measure_trained`, `save`, `export`; `null` where it stopped between \
+phases) and its last logged step and planned steps, each `null` where it did not record it; \
+`null` otherwise. Why a failed job stopped is its refusal record \
+(`GET /v0/jobs/{job_id}/documents`), where it wrote one.
+- `model`: `true` when the job ended (`completed` or `stopped`) keeping a model, the one chat, \
+export and judging use: a run's, the folder its record names (its export, or what its gate \
+held back); a search's, its chosen try's export; a merge's or a refusal removal's, the model it \
+wrote; `false` otherwise.
+- `counts`: `{"n", "better", "same", "worse", "held_back"}`, the held-back rows of the verified \
+record that were judged (`n`) and how they came out, and how many the run held back \
+(`held_back`, more than `n` when a fixed sample of them was judged; `null` when the record does \
+not say); `null` otherwise.
+- `progress`: a running job's `{"step", "total_steps", "fraction", "loss", "eta_seconds", \
+"download"}` from the rows it logged, each `null` until logged (`eta_seconds` is the run's own \
+estimate from its measured step rate); `download` is `{"bytes_done", "bytes_total"}` while the \
+run is getting its model (the newest phase it started is `download`), `bytes_total` `0` where \
+nothing was counted (all of it already on this computer, or before the first count), and \
+`null` otherwise; `null` when not running.
+- `artifact`: a completed export's `{"path", "size_bytes"}` (its one GGUF file, else the folder \
+it wrote); absent otherwise.
+- `resumable`: `true` when a training run's job has ended and `actuator resume` would resume its \
+run now (it wrote its recipe, has no receipt, and holds a checkpoint written in full), so a \
+`resume` job with `job` set to it starts; `false` otherwise. A `resume` job for a run that \
+cannot resume is refused, saying why, before any process starts.
+- `cancel_requested`: `true` from the moment a cancel of a running job is accepted until the job \
+has finished (its process is being ended; `ended` then says how it ended), as `stop_requested` \
+is `true` once Stop and Keep is accepted; absent otherwise. Each is sent at once, in \
+`job.updated` and the job stream's `status`.
+- `run_number`: the run's number in its project, `Run 3`, given when the job is created and \
+never changed: one more than the highest that project has ever given, so a number is never \
+given twice, after a run is removed or the server restarts (runs recorded before numbers were \
+kept were numbered once, in the order they were made). Set for every kind a project lists as a \
+run (`train`, `recipe`, `resume`, `search`, `eval`, `merge`, `abliterate`); `null` for the jobs \
+made on a run (`export`, `push`, `generate`, `data-validate`, `data-split`, `data-filter`).
+- `trains_to_end`: `true` while a training run (`train`, `recipe`, `resume`) runs on the Mac \
+engine, which does not read Stop and Keep, so it trains to its end (`POST \
+/v0/jobs/{job_id}/stop` is refused for it); absent otherwise.
+
+**A run outlives its server.** A job's process keeps running when its server stops without \
+ending it (killed, or crashed), and the next server on the same folder takes it up: it is \
+`running`, with its `progress`, can be stopped and kept or cancelled, and ends as it ends. A \
+job is `lost` only where its process had ended when the next server looked, leaving no exit \
+code, or where a process of it could not be ended; one that ended with its code is finished with that code, at the time it ended. A process \
+is taken up, or signalled, only when it is the job's own: its start time (and on Linux the boot) \
+are the ones recorded, and its command line names Actuator's job runner and the job's own id. \
+On Linux and macOS a job's training never outlives the job's process unseen: when that process \
+is ended from outside (a person, or the system for lack of memory), what it started is ended \
+too, the job ends `failed` (or `lost`, for a job taken up) and its log says how it was ended. \
+On Windows Actuator does not yet end what such a process started: its training can go on until \
+it ends by itself, and the job ends `failed` (or `lost`, for a job taken up). Cancel ends the \
+job's process and everything it started (on Windows only while that process still runs), and on \
+Linux and macOS a job reads `cancelled` only once nothing of it runs.
+
+**Refusals.** A refused request answers 400 with `{"error": {"code", "reason"}, "refusal"}`. \
+`code` is the refusal's own: `out_of_memory`, `gated_model`, `hub_denied`, `hub_unreachable`, \
+`offline_missing`, `disk_full`, `columns_unknown`, `reward_needed`, `no_chat_template`, \
+`export_tools_missing`, `ollama_missing`, `ollama_name_taken` (Ollama already has a model of \
+the name asked for, facts `{"names"}`), `ollama_name_invalid` (a name Ollama does not take, \
+facts `{"name"}`), `engine_missing`, `engine_unavailable` (an engine \
+this computer cannot run at all), `addon_missing` (an add-on other than the engine), \
+`model_unsupported` (a model that cannot train the examples or answer as asked), \
+`model_parts_unsupported` (a model with picture or sound parts beside its language model, which \
+the Mac engine cannot train; facts `{"model", "parts"}`, each part `vision` or `audio`), \
+`chat_busy`, `no_model`, \
+`images_unsupported`, `images_in_compare`, `image_unreadable`, `no_original_model`, \
+`thinking_unsupported`, `conversation_full`, `setting_unknown` (a job request holding a field \
+its kind does not take, facts `{"kind", "settings"}`), or `refused` for any other. `refusal`, present \
+where the refusal says more, is its record `{"schema": "actuator.refusal/v1", "code", "message", \
+"facts", "remedies", "plain"}`: `message` is the command line's sentence; `plain`, present for \
+every code but `refused`, is one sentence for a person using the app, made from the code and \
+facts alone, naming no flag, command, library or file path, and no setting key but the one a \
+`setting_unknown` refusal is about. Each remedy is one of \
+`{"recipe": NAME}`, `{"set": {KEY: VALUE}}`, `{"choose": "model" | "data" | "reward"}`, \
+`{"command": "..."}` or `{"addon": NAME}` (install that add-on: `POST /v0/addons/NAME/install`), \
+an add-on named only where installing it makes the thing work on this computer. A chat \
+stream's `error` event carries `{"code", "reason"}` and the same `plain`, said of a chat. A job request with a field its kind does not take \
+is refused, naming the field and `GET /v0/jobs/options?kind=KIND`, which lists the ones it takes. \
+What an add-on installs is named by that add-on where something needs it: `merge` (model \
+merging, and a recipe's `merge_back`), `heretic` (refusal removal), `vllm-export` (vLLM \
+quantization, kept in its own environment), `unsloth` (the Unsloth engine), and `engine` for the \
+Hugging Face sign-in, Hub datasets, lm-eval's benchmarks and llama.cpp's tools (GGUF and Ollama \
+exports, on Linux and Apple Silicon Macs, where Actuator fetches them; Actuator does not fetch \
+the export tools on Windows yet, so adding to Ollama and saving the one file are not offered \
+there, and the refusal says so and names no add-on: make the file in WSL). A GGUF export \
+downloads llama.cpp's tools itself the first time it \
+needs them; `export_tools_missing` has facts `{"tool", "path", "published", "offline"}`, and \
+`error` where that download failed. `offline_missing` has facts `{"variable", "set_in": "Settings"}` \
+when Offline was turned on in Actuator's settings.
+
+**Learned facts.** What the server learns from the network (the default model of \
+`GET /v0/models`, the listed models' fit and the default model in `GET /v0/doctor` (`models`, \
+`default_model`), the training engine's `download_bytes` in `GET /v0/addons`) is learned off the \
+request, once, and kept: a request waits at most two seconds for it and is otherwise answered \
+with `null` in its place (unknown), and `GET /v0/events` sends `models.changed` or \
+`addons.changed` (`{"type", "at"}`) when it arrives, so the screen asks again. With Offline on, \
+the network is not asked.
+
+**The training engine** is the add-on `engine` (`GET /v0/addons`). Where it is not installed, \
+each request that needs it is refused before any process starts, with code `engine_missing`, \
+facts `{"engine", "for"}` and remedies `[{"addon": "engine"}, {"command": "pip install ..."}]` \
+(pip's line for the extras this computer's engine needs, in the form of the README's install \
+line): every run (`recipe`, `train`, `resume`, `search`), `eval`, `merge`, \
+`abliterate`, `data-filter`, every `export` but the adapter's, `data-validate` with a `model`, \
+`generate` with the `transformers` backend, the training preview, chat, and the Hugging Face \
+sign-in and Hub search (`/v0/hub/*`). `actuator train` refuses the same way. The add-on's \
+`ready` is `true` where training can run, even when the add-on is not wholly installed \
+(llama.cpp's tools, or a library only some features use, still to install); a part still missing \
+is refused where it is needed, naming the add-on."""
 
 
 class _NotFound(Exception):
@@ -128,7 +280,7 @@ def _require_server_deps() -> tuple[Any, Any]:
     except ModuleNotFoundError as exc:
         raise ActuatorRefusal(
             f"The Actuator server requires {exc.name}. Install the app extras: "
-            "pip install 'actuator-train[app]' (fastapi, uvicorn, python-multipart)."
+            f"{install_command('app')} (fastapi, uvicorn, python-multipart)."
         ) from None
     return fastapi, uvicorn
 
@@ -245,135 +397,6 @@ def _events(report: Path, after: int) -> dict[str, Any]:
         return {"events": data["rows"], "next": data["next"]}
 
 
-def _receipt_summary(job: dict[str, Any]) -> dict[str, Any]:
-    """Read and cryptographically verify a finished job's receipt before reporting any outcome."""
-    empty: dict[str, Any] = {
-        "outcome": None,
-        "verified": None,
-        "integrity_problems": [],
-        "heldout": None,
-        "generation_sanity": None,
-    }
-    report = Path(job["report"])
-    if job["status"] != "finished" or not (report / "receipt.json").is_file():
-        return empty
-    try:
-        from actuator.audit.narrate import heldout_outcome
-        from actuator.audit.receipt import read_receipt, verify_receipt
-        from actuator.eval.stats import ALPHA
-
-        document = read_receipt(report)
-        _, problems = verify_receipt(report, document)
-    except Exception as exc:  # noqa: BLE001
-        return {
-            "outcome": "unverified",
-            "verified": False,
-            "integrity_problems": [f"{type(exc).__name__}: {exc}"],
-            "heldout": None,
-            "generation_sanity": None,
-        }
-    if problems:
-        return {
-            "outcome": "unverified",
-            "verified": False,
-            "integrity_problems": list(problems),
-            "heldout": None,
-            "generation_sanity": None,
-        }
-
-    block = document.get("heldout")
-    if not isinstance(block, dict):
-        gate_status = dict(document.get("ship_gate") or {}).get("status")
-        return {
-            "outcome": "generation_warning" if gate_status == "generation_warning" else None,
-            "verified": True,
-            "integrity_problems": [],
-            "heldout": None,
-            "generation_sanity": None,
-        }
-
-    alpha = dict(document.get("ship_gate") or {}).get("alpha", ALPHA)
-    outcome = heldout_outcome(block, alpha=alpha)
-    better = int(block.get("better") or 0)
-    worse = int(block.get("worse") or 0)
-    same = int(block.get("ties") or 0)
-    total = int(block.get("n") or (better + worse + same))
-    heldout_summary = {
-        "metric": block.get("metric"),
-        "better": better,
-        "worse": worse,
-        "same": same,
-        "ties": same,
-        "total": total,
-        "n": total,
-        "p_value": block.get("p_value"),
-        "delta": block.get("delta"),
-        "mean_delta": block.get("mean_delta"),
-        "verdict": block.get("verdict"),
-    }
-    sanity_raw = block.get("generation_sanity")
-    generation_sanity = dict(sanity_raw) if isinstance(sanity_raw, dict) else None
-    return {
-        "outcome": outcome,
-        "verified": True,
-        "integrity_problems": [],
-        "heldout": heldout_summary,
-        "generation_sanity": generation_sanity,
-    }
-
-
-def _outcome(job: dict[str, Any]) -> str | None:
-    return _receipt_summary(job)["outcome"]
-
-
-def _shown_job(job: dict[str, Any] | None, job_id: str | None = None) -> dict[str, Any]:
-    if job is None:
-        raise _NotFound(f"no job {job_id}")
-    info = _receipt_summary(job)
-    shown: dict[str, Any] = {
-        **job,
-        "outcome": info["outcome"],
-        "verified": info["verified"],
-    }
-    if info["heldout"] is not None:
-        shown["heldout"] = info["heldout"]
-    if info["generation_sanity"] is not None:
-        shown["generation_sanity"] = info["generation_sanity"]
-    if info["integrity_problems"]:
-        shown["integrity_problems"] = info["integrity_problems"]
-    return shown
-
-
-def _shown_projects(store: JobStore) -> list[dict[str, Any]]:
-    projects = store.projects()
-    enriched: list[dict[str, Any]] = []
-    for proj in projects:
-        latest_id = proj.get("latest_finished")
-        latest_outcome = None
-        latest_verified = None
-        latest_heldout = None
-        latest_sanity = None
-        if latest_id:
-            latest_job = store.get(latest_id)
-            if latest_job is not None:
-                info = _receipt_summary(latest_job)
-                latest_outcome = info["outcome"]
-                latest_verified = info["verified"]
-                latest_heldout = info["heldout"]
-                latest_sanity = info["generation_sanity"]
-        item = {
-            **proj,
-            "latest_outcome": latest_outcome,
-            "latest_verified": latest_verified,
-        }
-        if latest_heldout is not None:
-            item["latest_heldout"] = latest_heldout
-        if latest_sanity is not None:
-            item["latest_generation_sanity"] = latest_sanity
-        enriched.append(item)
-    return enriched
-
-
 def _documents(job: dict[str, Any], refusal_file: Path) -> dict[str, Any]:
     report = Path(job["report"])
     refusal = None
@@ -385,28 +408,31 @@ def _documents(job: dict[str, Any], refusal_file: Path) -> dict[str, Any]:
         if not isinstance(refusal, dict):
             raise ActuatorRefusal(f"{refusal_file} is not a refusal record: it holds no object")
 
-    receipt = qualification = search = None
-    verified: bool | None = None
-    outcome: str | None = None
+    receipt = qualification = search = tries = gate_plain = None
     if (report / "receipt.json").is_file():
         from actuator.audit.receipt import read_receipt, verify_receipt
 
         try:
             receipt = read_receipt(report)
-            problems = verify_receipt(report, receipt)[1]
-            receipt["integrity_problems"] = problems
-            receipt["verified"] = len(problems) == 0
-        except Exception as exc:  # noqa: BLE001
-            receipt = {
-                "schema": None,
-                "integrity_problems": [f"{type(exc).__name__}: {exc}"],
-                "verified": False,
-            }
-        summary = _receipt_summary(job)
-        verified = summary["verified"]
-        outcome = summary["outcome"]
-        if isinstance(receipt, dict):
-            receipt["outcome"] = outcome
+            receipt["integrity_problems"] = verify_receipt(report, receipt)[1]
+        except Exception as exc:  # noqa: BLE001 - a record that cannot be read does not verify
+            receipt = {"integrity_problems": [f"{report / 'receipt.json'}: unreadable ({exc})"]}
+        if receipt["integrity_problems"]:
+            gate_plain = (
+                "This run's record does not verify: files it rests on changed after the run wrote "
+                "them, or it cannot be read, so what its check found cannot be trusted."
+            )
+        else:
+            from actuator.audit.narrate import plain_gate_reason
+
+            try:
+                gate_plain = plain_gate_reason(receipt)
+            except Exception:  # noqa: BLE001 - a record its reader cannot follow has no words
+                gate_plain = "This run's record cannot be read for what its check found."
+        gate = receipt.get("ship_gate")
+        if isinstance(gate, dict) and isinstance(gate.get("reason"), str):
+            # The command line's reason with its flags left out (the file keeps its own words).
+            receipt["ship_gate"] = {**gate, "reason": gate_words(gate["reason"])}
 
     if (report / "qualification.json").is_file():
         with suppress(OSError, ValueError):
@@ -414,12 +440,32 @@ def _documents(job: dict[str, Any], refusal_file: Path) -> dict[str, Any]:
 
     if (report / "search.json").is_file():
         try:
-            from actuator.search.document import read_search
+            from actuator.search.document import read_search, render_search_plain
 
             search = read_search(report)
-        except Exception:
+            # The search's result in the core's plain sentences, as `actuator explain` gives them.
+            with suppress(AttributeError, KeyError, TypeError, ValueError, IndexError):
+                search["plain"] = render_search_plain(search)
+        except Exception as exc:  # noqa: BLE001 - a record that cannot be read does not verify
             with suppress(OSError, ValueError):
                 search = json.loads((report / "search.json").read_text(encoding="utf-8"))
+            problem = f"{report / 'search.json'}: does not verify ({' '.join(str(exc).split())})"
+            search = {**(search if isinstance(search, dict) else {}), "integrity_problems": [problem]}
+
+    if isinstance(search, dict):
+        tries = [
+            {
+                "number": trial.get("number"),
+                "settings": trial.get("params"),
+                "score": trial.get("dev_score"),
+                "status": trial.get("status"),
+                "reason": trial.get("reason"),
+                "duplicate_of": trial.get("duplicate_of"),
+                "report": str((report / trial["report"]).resolve()) if trial.get("report") else None,
+            }
+            for trial in search.get("trials") or ()
+            if isinstance(trial, dict)
+        ]
 
     recipe = None
     for name in ("recipe.yaml",):
@@ -429,12 +475,12 @@ def _documents(job: dict[str, Any], refusal_file: Path) -> dict[str, Any]:
             break
     return {
         "receipt": receipt,
+        "gate_plain": gate_plain,
         "qualification": qualification,
         "search": search,
+        "tries": tries,
         "refusal": refusal,
         "recipe": recipe,
-        "verified": verified,
-        "outcome": outcome,
     }
 
 
@@ -611,15 +657,81 @@ def _validate_in_process(body: dict[str, Any]) -> dict[str, Any]:
             "refused": refusal_record(exc),
         }
     except Exception as exc:
-        plain = plain_error(exc) or f"{type(exc).__name__}: {exc}"
+        refused = as_refusal(exc) or ActuatorRefusal(f"{type(exc).__name__}: {exc}")
         return {
             "ok": False,
             "valid": False,
-            "errors": [plain],
+            "errors": [str(refused)],
             "warnings": warnings,
             "summary": None,
-            "refused": refusal_record(ActuatorRefusal(plain)),
+            "refused": refusal_record(refused),
         }
+
+
+def _listed_key(machine: Any) -> tuple[Any, ...]:
+    """What the listed models' fit on ``machine`` depends on besides the machine: whether the
+    libraries that read a model's files are installed (the engine brings them) and Offline."""
+    from actuator.server.settings import offline_now
+
+    readers = tuple(
+        importlib.util.find_spec(name) is not None for name in ("huggingface_hub", "transformers")
+    )
+    return machine, readers, offline_now()
+
+
+def _listed_models(key: tuple[Any, ...]) -> dict[str, Any]:
+    """What the server learns of the models Actuator lists, for the key :func:`_listed_key`
+    gave, in one pass, since each part reads every listed model's files, from the Hugging Face
+    Hub where they are not on this computer: ``default``, ``GET /v0/models``' (the listed model
+    that trains best here, ``hardware.default_model``, with its reason in plain words; ``id``
+    ``null`` where none can train the examples), and the report's ``models`` and
+    ``default_model`` (``GET /v0/doctor``: the command line's, ``cli/_main._doctor_models``, the
+    default's reason in plain words added as ``plain``). Before the training engine is installed
+    no model's size can be read on a graphics card or a Mac (huggingface_hub reads a model's
+    files; on a Mac, mlx or torch reads how much memory its graphics may use), so where none was
+    sized each reason says that, not a reason of this computer's; the key changes once the engine is installed
+    (:func:`_listed_key`), and the models are sized then."""
+    from actuator import engine
+    from actuator.cli import _main as cli_main
+    from actuator.recipes import hardware
+
+    entry, reason = hardware.default_model(key[0], None, processes=1, plain=True)
+    pick = {"id": None, "revision": None} if entry is None else {
+        "id": entry["id"], "revision": entry["revision"]
+    }
+    report = cli_main._doctor_models(key[0])
+    rows = report["models"] or []
+    # On the processor alone no model's memory is estimated, engine or not, and the smallest is
+    # the rule there (hardware.default_model), which its own reason says.
+    if (
+        key[0].kind != "cpu"
+        and engine.unavailable(None) is not None
+        and rows
+        and all(row.get("fit") == "not_checked" for row in rows)
+    ):
+        why = "how much memory each model needs is known once the Training Engine is installed"
+        report["models"] = [{**row, "reason": why} for row in rows]
+        if entry is not None:
+            reason = f"The smallest model Actuator lists, since {why}."
+            report["default_model"] = {
+                **report["default_model"],
+                "reason": f"the smallest of the models Actuator lists: {why}",
+            }
+    if report["default_model"]["id"] == pick["id"]:
+        report["default_model"] = {**report["default_model"], "plain": reason}
+    return {"default": {**pick, "reason": reason}, **report}
+
+
+def _no_engine_plan(engine: str | None) -> dict[str, Any]:
+    """The preview's plan where the engine is not installed: the engine named, if any, since the
+    one train would choose is not known until one is installed (on a Mac, mlx-lm decides it)."""
+    return {
+        "engine": engine,
+        "engine_installed": False,
+        "steps": None,
+        "quant_4bit": None,
+        "notes": [],
+    }
 
 
 def _build_cli_command(source_display: str, flags: list[str]) -> str:
@@ -629,6 +741,7 @@ def _build_cli_command(source_display: str, flags: list[str]) -> str:
 
 def _train_preview_in_process(body: dict[str, Any]) -> dict[str, Any]:
     """Run train recipe compilation in-process (zero CLI subprocess, zero stale tempdirs)."""
+    from actuator import engine
     from actuator.cli import _main as cli_main
 
     with tempfile.TemporaryDirectory(prefix="actuator-preview-") as tmp:
@@ -643,27 +756,38 @@ def _train_preview_in_process(body: dict[str, Any]) -> dict[str, Any]:
         out_dir = str(folder / "out")
 
         preview: dict[str, Any] = dict.fromkeys(
-            ("recipe", "settings", "split", "command", "out", "estimate", "refused")
+            ("recipe", "settings", "split", "command", "out", "estimate", "refused", "plan")
         )
-        parser = cli_main.build_parser()
         argv = [*COMMANDS["train"], source, *flags, "--dry-run", "--json", "--out", out_dir]
-        try:
-            parsed_args = parser.parse_args(argv)
-        except SystemExit:
-            raise ActuatorRefusal(
-                "One or more training options were not recognized by the recipe builder."
-            ) from None
+        parsed_args = parse_argv(argv)
+        typed = (body.get("overrides") or {}).get("training.engine")
+        named_engine = body.get("engine") or (typed if isinstance(typed, str) else None)
+        missing = engine.unavailable(named_engine)
+        if missing is not None:
+            preview["refused"] = refusal_record(missing)
+            preview["plan"] = _no_engine_plan(named_engine)
+            preview["command"] = _build_cli_command(display_source, flags)
+            return preview
 
         try:
             with contextlib.redirect_stdout(sys.stderr):
                 cli_main._train(parsed_args, preview)
         except ActuatorRefusal as exc:
             preview["refused"] = refusal_record(exc)
+            if exc.code == "engine_missing":
+                preview["plan"] = _no_engine_plan(exc.facts.get("engine"))
         except Exception as exc:
-            plain = plain_error(exc)
-            if plain is None:
+            if plain_error(exc) is None:
                 raise
-            preview["refused"] = refusal_record(ActuatorRefusal(plain))
+            preview["refused"] = refusal_record(exc)
+        plan = preview.get("plan") or {}
+        if plan.get("engine_installed") is False and preview["refused"] is None:
+            # The plan's engine (its recipe's) is not installed: Start is refused, with the add-on.
+            which = plan["engine"]
+            missing = (
+                engine.refusal(None) if which == "trl" else engine.unavailable(which)
+            ) or engine.refusal(which)
+            preview["refused"] = refusal_record(missing)
 
         # Rewrite temporary preview paths in YAML so users get a clean runnable recipe.
         if isinstance(preview.get("recipe"), str):
@@ -680,8 +804,15 @@ def _hub() -> Any:
     try:
         import huggingface_hub
     except ModuleNotFoundError:
+        from actuator import engine
+
         raise ActuatorRefusal(
-            "This needs huggingface_hub, which the trl extra installs: pip install 'actuator-train[trl]'"
+            f"This needs huggingface_hub, which the training engine installs: install the "
+            f"training engine for {engine.for_words()} from the app, or run {engine.command()}.",
+            # Without huggingface_hub there is no transformers, so no engine of either kind.
+            code="engine_missing",
+            facts={"engine": None, "for": engine.for_words()},
+            remedies=({"addon": engine.ADDON}, {"command": engine.command()}),
         ) from None
     return huggingface_hub
 
@@ -690,10 +821,10 @@ def _hub_call(function: Any, *args: Any, **kwargs: Any) -> Any:
     try:
         return function(*args, **kwargs)
     except Exception as exc:
-        plain = plain_error(exc)
-        if plain is None:
+        refused = as_refusal(exc)
+        if refused is None:
             raise
-        raise ActuatorRefusal(plain) from exc
+        raise refused from exc
 
 
 def _hub_models(search: str, filter_: str | None = None) -> dict[str, Any]:
@@ -807,10 +938,10 @@ def _hub_login(token: Any) -> dict[str, Any]:
                 "The Hugging Face Hub did not take this token: it is not a valid token. Copy one "
                 "from https://huggingface.co/settings/tokens and enter it again."
             ) from None
-        plain = plain_error(exc)
-        if plain is None:
+        refused = as_refusal(exc)
+        if refused is None:
             raise
-        raise ActuatorRefusal(plain) from exc
+        raise refused from exc
     return _hub_token()
 
 
@@ -853,6 +984,7 @@ def _cache(root: Path) -> dict[str, Any]:
         models.append(
             {
                 "id": repo.repo_id,
+                "path": str(repo.repo_path),  # the model's folder in the cache, to show it
                 "size_bytes": repo.size_on_disk,
                 "revisions": revisions,
                 "downloaded": [
@@ -882,7 +1014,10 @@ def _data_preview(body: dict[str, Any]) -> Any:
             raise ActuatorRefusal(
                 "give source (a file on this computer or a Hub dataset id) or source_text (the rows themselves)"
             )
-        return _read(str(body["source"]))
+        from actuator.recipes.train import _example
+
+        # A shipped example (``example:<name>``) is read from its file, as ``actuator train`` reads it.
+        return _read(_example(str(body["source"])))
     name = Path(body.get("source_name") or "source.jsonl").name or "source.jsonl"
     train_suffix(name)
     with tempfile.TemporaryDirectory() as folder:
@@ -910,45 +1045,10 @@ def _upload_kind(suffix: str) -> str:
     return "dataset"
 
 
-class ShutdownSignal:
-    """Thread-safe signal that wakes active async SSE generators immediately on shutdown."""
-
-    def __init__(self) -> None:
-        self._flag = threading.Event()
-        self._lock = threading.Lock()
-        self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
-
-    @property
-    def is_set(self) -> bool:
-        return self._flag.is_set()
-
-    def trigger(self) -> None:
-        self._flag.set()
-        with self._lock:
-            waiters = list(self._waiters)
-        for loop, ev in waiters:
-            if not loop.is_closed():
-                with suppress(RuntimeError):
-                    loop.call_soon_threadsafe(ev.set)
-
-    def subscribe(self) -> tuple[asyncio.AbstractEventLoop, asyncio.Event]:
-        loop = asyncio.get_running_loop()
-        ev = asyncio.Event()
-        with self._lock:
-            if self._flag.is_set():
-                ev.set()
-            entry = (loop, ev)
-            self._waiters.append(entry)
-        return entry
-
-    def unsubscribe(self, entry: tuple[asyncio.AbstractEventLoop, asyncio.Event]) -> None:
-        with self._lock:
-            with suppress(ValueError):
-                self._waiters.remove(entry)
-
-
 class _DoctorCache:
-    """Short-TTL in-process cache for ``GET /v0/doctor`` to guarantee <50 ms responses."""
+    """Short-TTL in-process cache for ``GET /v0/doctor`` to guarantee <50 ms responses: the
+    command line's report without the listed models, which the server learns
+    (:func:`_listed_models`)."""
 
     def __init__(self, ttl_seconds: float = 5.0) -> None:
         self._ttl = ttl_seconds
@@ -966,7 +1066,7 @@ class _DoctorCache:
             prev = os.environ.get("ACTUATOR_HOME")
             os.environ["ACTUATOR_HOME"] = str(root)
             try:
-                report = cli_main._doctor()
+                report = cli_main._doctor(models=False)
             finally:
                 if prev is None:
                     os.environ.pop("ACTUATOR_HOME", None)
@@ -1020,24 +1120,30 @@ def create_app(
     chat = chat_manager or ChatSessionManager(store.admission_lock, store.has_active_jobs)
     addons = addon_manager or AddonManager(store.events)
     doctor_cache = _DoctorCache(ttl_seconds=5.0)
-    shutdown_signal = ShutdownSignal()
+    stopping = ShutdownSignal()
     store.before_start = chat.free_for_job
+
+    def _close_chat_in(folders: list[Path]) -> None:
+        # A warm chat model in a folder a removal deletes is closed first, so nothing holds its
+        # files or memory (``JobStore.remove`` holds the admission lock).
+        warm = chat.warm_artifact
+        if warm is not None and any(Path(warm).is_relative_to(folder) for folder in folders):
+            chat.unload_locked()
+
+    store.before_remove = _close_chat_in
+    listed = Learned(_listed_models, changed=lambda: store.events.publish("models.changed", {}))
 
     @contextlib.asynccontextmanager
     async def _lifespan(_app: Any) -> AsyncIterator[None]:
         try:
             yield
-        finally:
-            shutdown_signal.trigger()
+        finally:  # however the server ends, its live streams end with it
+            stopping.trigger()
 
     app = FastAPI(
         title="Actuator Job API",
-        version="0.2.1",
-        description=(
-            "Local and remote-attachable API for Actuator Studio: in-process recipe preview, "
-            "validation, hardware diagnostics, real-time SSE job streaming, multipart binary "
-            "uploads, warm adapter-toggled Compare Chat, and 1-click add-on installation."
-        ),
+        version="0.2.3",
+        description=API_GUIDE,
         openapi_url="/v0/openapi.json",
         docs_url=None,
         redoc_url=None,
@@ -1050,7 +1156,7 @@ def create_app(
     app.state.allow_test_hosts = permit_test_hosts
     app.state.chat = chat
     app.state.addons = addons
-    app.state.shutdown_signal = shutdown_signal
+    app.state.stopping = stopping
     app.state.open_file = None
     app.state.info_file = None
 
@@ -1181,7 +1287,9 @@ def create_app(
             response = _finite_response(_error("refused", str(exc)), status_code=413)
         except ActuatorRefusal as exc:
             ref = refusal_record(exc) if (exc.code or exc.remedies or exc.facts) else None
-            response = _finite_response(_error("refused", str(exc), refusal=ref), status_code=400)
+            response = _finite_response(
+                _error(exc.code or "refused", str(exc), refusal=ref), status_code=400
+            )
         except _NotFound as exc:
             response = _finite_response(_error("not_found", str(exc)), status_code=404)
         except Exception as exc:  # noqa: BLE001
@@ -1203,7 +1311,9 @@ def create_app(
     @app.exception_handler(ActuatorRefusal)
     async def _handle_refusal(_req: Request, exc: ActuatorRefusal) -> Response:
         ref = refusal_record(exc) if (exc.code or exc.remedies or exc.facts) else None
-        return _finite_response(_error("refused", str(exc), refusal=ref), status_code=400)
+        return _finite_response(
+            _error(exc.code or "refused", str(exc), refusal=ref), status_code=400
+        )
 
     @app.exception_handler(_NotFound)
     async def _handle_not_found(_req: Request, exc: _NotFound) -> Response:
@@ -1229,19 +1339,36 @@ def create_app(
             raise _NotFound(f"no job {job_id}")
         return summary
 
+    def _shown_job(job: dict[str, Any] | None, job_id: str | None = None) -> dict[str, Any]:
+        """The job as every listing and stream sends it (``server.summary``)."""
+        if job is None:
+            raise _NotFound(f"no job {job_id}")
+        return summarize(job, store.refusal_path(job["id"]))
+
+    def _projects() -> list[dict[str, Any]]:
+        """The projects, each with its jobs as they are listed, newest first."""
+        shown = {job["id"]: _shown_job(job) for job in store.jobs()}
+        listed = store.projects()
+        for project in listed:
+            project["jobs"] = [shown[i] for i in project["job_ids"] if i in shown]
+        return listed
+
+    def _shown_message(message: dict[str, Any]) -> dict[str, Any]:
+        """A store event with its job summarized, as ``/v0/events`` sends it."""
+        job = message.get("job")
+        return {**message, "job": _shown_job(job)} if isinstance(job, dict) else message
+
     # ------------------------------------------------------------------ core / version / doctor
     @app.get("/v0/version", tags=["System"], response_model=None)
-    async def get_version():
-        ver = "0.2.1"
-        for dist_name in ("actuator-train", "actuator"):
-            try:
-                ver = importlib.metadata.version(dist_name)
-                break
-            except importlib.metadata.PackageNotFoundError:
-                continue
+    def get_version():
+        """``{"actuator", "api", "documents", "streaming", "features"}``. ``actuator`` is this
+        product's version (``actuator-train``'s, installed or in the checkout it runs from), or
+        ``null`` where it cannot be known."""
+        from actuator import version
+
         return _finite_response(
             {
-                "actuator": ver,
+                "actuator": version(),
                 "api": "v0",
                 "documents": list(DOCUMENTS),
                 "streaming": True,
@@ -1255,12 +1382,91 @@ def create_app(
             }
         )
 
+    def _doctor_report(refresh: bool) -> dict[str, Any]:
+        """The report as the app reads it (:class:`_DoctorCache`), each engine's entry and
+        llama.cpp's GGUF tools' (``tools.gguf``) ``{"reason", "plain"}``."""
+        from actuator.cli import _main as cli_main
+
+        report = doctor_cache.get(store.root, refresh=refresh)
+        said = cli_main._doctor_plain(report)
+
+        def entry(why: str | None, plain: str | None) -> dict[str, Any]:
+            return {"reason": why, **({"plain": plain} if plain else {})}
+
+        report["engines"] = {
+            name: entry(why, said["engines"].get(name)) for name, why in report["engines"].items()
+        }
+        report["tools"] = {
+            **report["tools"],
+            "gguf": entry(report["tools"].get("gguf"), said["tools"].get("gguf")),
+        }
+        return report
+
+    def _doctor_listed() -> dict[str, Any]:
+        """The report's ``models`` and ``default_model``, learned (:func:`_listed_models`), each
+        model's ``downloaded`` read again from the Hugging Face cache; both ``null`` while they
+        are being learned."""
+        from actuator.recipes import hardware, memory
+
+        learned = listed.get(_listed_key(hardware.detect()))
+        if learned is None:
+            return {"models": None, "default_model": None}
+        return {
+            "models": [
+                {**row, "downloaded": memory.downloaded(hardware._spec(row))}
+                for row in learned["models"]
+            ],
+            "default_model": learned["default_model"],
+        }
+
     @app.get("/v0/doctor", tags=["System"], response_model=None)
     async def get_doctor(refresh: bool = False):
-        report = await asyncio.to_thread(doctor_cache.get, store.root, refresh=refresh)
-        report["addons"] = addons.list_addons()
+        """The machine's diagnostics, ``actuator doctor --json``'s report, with every add-on as
+        ``GET /v0/addons`` lists it but without the engine's ``download_bytes`` (working it out asks
+        the package index), and ``quarantined_jobs``. Each entry of ``engines``, and llama.cpp's
+        GGUF tools' ``tools.gguf``, is ``{"reason", "plain"}``: ``reason`` the command line's,
+        ``null`` when ready; ``plain``, where it is not ready, one sentence for a person using the
+        app, true of this computer, naming no flag, command, setting key, library or file path.
+        ``models`` (each listed model's fit here) and ``default_model`` (``{"id", "revision",
+        "reason", "plain"}``) read each listed model's files, so they are learned (see the API
+        description's learned facts): ``null`` while they are, and ``models.changed`` says when
+        they arrive."""
+        report, learned, listed_addons = await asyncio.gather(
+            asyncio.to_thread(_doctor_report, refresh),
+            asyncio.to_thread(_doctor_listed),
+            asyncio.to_thread(addons.list_addons, sized=False),
+        )
+        report.update(learned)
+        report["addons"] = listed_addons
         report["quarantined_jobs"] = list(store.quarantined)
         return _finite_response(report)
+
+    @app.get("/v0/settings", tags=["System"], response_model=None)
+    async def get_settings():
+        """The person's settings: ``{"offline", "models_folder", "runs_folder"}``, each ``{"value",
+        "saved", "set_by", "missing", "pending"}``. ``value`` is what this server uses now (downloads
+        off; where downloaded models are kept; where projects and runs are kept). ``saved`` is the
+        person's choice, ``null`` for the default. ``set_by`` names what decided it where the server
+        was started (``HF_HUB_OFFLINE``, ``TRANSFORMERS_OFFLINE``, ``HF_HUB_CACHE``,
+        ``HUGGINGFACE_HUB_CACHE``, ``HF_HOME``, ``ACTUATOR_HOME`` or ``--root``), so the saved choice
+        is not read; ``null`` otherwise. ``missing``: the saved folder was not there when the
+        server started, so the default is in use. ``pending``: the saved choice takes effect when the
+        server starts again. Settings are read only when the server starts; nothing in a folder is
+        ever moved, copied or deleted."""
+        from actuator.server import settings
+
+        return _finite_response(await asyncio.to_thread(settings.state, store.root))
+
+    @app.post("/v0/settings", tags=["System"], response_model=None)
+    async def post_settings(request: Request):
+        """Save settings: any of ``offline`` (true or false), ``models_folder`` and ``runs_folder``
+        (a folder's whole path), ``null`` for the default. Answers as ``GET /v0/settings``. Refused
+        for a setting ``set_by`` decides, and for a folder that is not there, is not a folder, cannot
+        be written in, or (for projects) already holds files that are not Actuator's."""
+        from actuator.server import settings
+
+        body = await _json_object(request)
+        return _finite_response(await asyncio.to_thread(settings.save, body, store.root))
 
     @app.post("/v0/validate", tags=["Recipes"], response_model=None)
     async def post_validate(request: Request):
@@ -1269,16 +1475,91 @@ def create_app(
         return _finite_response(result)
 
     @app.get("/v0/recipes", tags=["Recipes"], response_model=None)
-    async def get_recipes():
+    def get_recipes():
+        """The named recipes ``train`` takes by ``mode`` and ``recipe``, each recipe key with its
+        flag, and ``catalog``: the recipe catalog's entries (``actuator recipes``), each with
+        ``path``, the recipe file on this server a ``recipe`` job runs as ``source_path`` (``null``
+        where its file is missing); ``catalog`` is ``null`` when this install's catalog cannot be
+        read."""
+        from actuator.recipes.catalog import fetch_catalog, list_catalog
         from actuator.recipes.named import flag, listing
 
         listed = listing()
         for entry in listed["keys"]:
             entry["flag"] = flag(entry["key"])
+        try:
+            entries = list_catalog()
+        except ActuatorRefusal:
+            entries = None
+        catalog = None if entries is None else []
+        for entry in entries or ():
+            try:
+                path: str | None = str(fetch_catalog(str(entry.get("id", ""))))
+            except ActuatorRefusal:
+                path = None
+            catalog.append({**entry, "path": path})
+        listed["catalog"] = catalog
         return _finite_response(listed)
+
+    @app.get("/v0/train/options", tags=["Recipes"], response_model=None)
+    async def get_train_options():
+        """Every option of ``actuator train`` a request sets, from the command's own parser:
+        ``{"options": [{"name", "flag", "type", "choices", "default", "help", "group"}]}`` in the
+        command's order. ``name`` is the flag without its dashes, dashes as underscores (``--lora-r``
+        is ``lora_r``); ``type`` is ``switch`` (true or false), ``choice`` (one of ``choices``),
+        ``number`` or ``text``; ``default`` is the command's (``null`` where it has none); ``group`` is
+        the section of ``actuator train --help`` it is listed under. Left out: help, the flags the
+        server sets itself (``--out``, ``--output``, ``--report``, ``--dry-run``, ``--json``,
+        ``--overwrite``, ``--live``, ``--new-run-id``) and ``--data`` (the request's source fields).
+        ``POST /v0/jobs`` (kind ``train``) and ``POST /v0/train/preview`` take each by its ``name``.
+        ``goal`` adds ``choice_words``: each choice in plain words. ``environments`` lists the
+        built-in environments a run learns in by trying tasks a checker scores (``actuator train
+        env:NAME``): ``[{"name", "title", "spec", "description", "multi_turn", "max_turns",
+        "num_tasks"}]`` (``title``: its name to show);
+        a ``train`` request names one as ``source_hub``, its ``spec``."""
+        from actuator.probes.envs import list_environments
+
+        return _finite_response(
+            {
+                "options": await asyncio.to_thread(options, "train"),
+                "environments": await asyncio.to_thread(list_environments),
+            }
+        )
+
+    @app.get("/v0/jobs/options", tags=["Jobs"], response_model=None)
+    async def get_job_options(kind: str = "train"):
+        """``GET /v0/train/options``' list for any job ``kind`` (``train`` when not given):
+        ``{"kind", "options": [...]}``, each option of that kind's command, by the same rule. A request
+        of that kind takes each by its ``name``. An unknown kind is refused."""
+        return _finite_response({"kind": kind, "options": await asyncio.to_thread(options, kind)})
 
     @app.post("/v0/train/preview", tags=["Recipes"], response_model=None)
     async def post_train_preview(request: Request):
+        """What ``actuator train`` would run for this request, without running it: ``{"recipe",
+        "settings", "split", "command", "out", "estimate", "refused", "plan"}``. ``plan`` is ``{"engine",
+        "engine_installed", "steps", "quant_4bit", "notes"}``: the engine the run uses here (``actuator``,
+        ``trl``, ``unsloth`` or ``mlx``; the one the request names, else the one train chooses for this
+        machine), whether it is installed, the run's step count where the recipe sets one (else
+        ``null``), the 4-bit scheme that engine takes here (``nf4`` on an NVIDIA GPU, ``affine4`` with
+        mlx, else ``null``) and train's own notes, each a sentence in plain words (no flag, command
+        or setting key). No time estimate. When the engine is not installed,
+        ``refused`` is the engine's refusal (code ``engine_missing``, remedy ``{"addon": "engine"}``) and
+        ``plan`` is ``{"engine": <the one named, or null>, "engine_installed": false, "steps": null,
+        "quant_4bit": null, "notes": []}``. ``estimate`` is the plan's memory, ``{"peak_gib", "basis",
+        "toggles", "fit"}``, or ``null`` where it cannot be estimated; ``fit`` is the verdict this
+        exact plan gets from the run's own start-up check (``launch.check_before_download``, the
+        check that refuses a run that does not fit before anything downloads):
+        ``{"fit", "peak_gib", "memory_gib", "reason", "basis"}``, ``fit`` one of ``fits``,
+        ``fits_low_memory``, ``too_big`` or ``not_checked``, ``peak_gib`` the figure it compared
+        (each GPU's share on an NVIDIA machine; also the estimate's ``peak_gib``, so the plan has one
+        peak), ``memory_gib`` what it compared it with (the smallest GPU the run trains on, or the
+        Mac's unified memory; ``null`` where not reported), ``reason`` why, and ``basis``
+        ``"estimated"`` (Actuator's memory estimate of this plan; ``"measured"`` is kept for a peak
+        measured on a run of this plan, which no check gives yet), ``null`` where no figure was
+        compared. A model that cannot train the
+        examples is refused here (code ``model_unsupported``, remedy ``{"choose": "model"}``). Options
+        are named as ``GET /v0/train/options`` lists them, beside ``overrides`` (recipe keys); an
+        option the command line refuses is refused here with its reason."""
         body = await _json_object(request)
         result = await asyncio.to_thread(_train_preview_in_process, body)
         return _finite_response(result)
@@ -1286,12 +1567,14 @@ def create_app(
     # ------------------------------------------------------------------ projects
     @app.get("/v0/projects", tags=["Projects"], response_model=None)
     async def get_projects():
-        return _finite_response({"projects": _shown_projects(store)})
+        """The projects, newest active first: ``{"projects": [{..., "job_ids", "jobs"}]}``. ``jobs`` is
+        the project's jobs, newest first, each a job summary (see the API description)."""
+        return _finite_response({"projects": await asyncio.to_thread(_projects)})
 
     @app.post("/v0/projects/rename", tags=["Projects"], response_model=None)
     async def post_rename_project(request: Request):
         body = await _json_object(request)
-        renamed = store.rename_project(body.get("name"), body.get("to"))
+        renamed = await asyncio.to_thread(store.rename_project, body.get("name"), body.get("to"))
         if renamed is None:
             raise _NotFound(f"no project {body.get('name')!r}")
         return _finite_response(renamed)
@@ -1299,62 +1582,111 @@ def create_app(
     # ------------------------------------------------------------------ jobs CRUD & snapshots
     @app.get("/v0/jobs", tags=["Jobs"], response_model=None)
     async def get_jobs(project: str | None = None):
-        return _finite_response(
-            {
-                "jobs": [_shown_job(job) for job in store.jobs(project=project)],
-                "quarantined": list(store.quarantined),
-            }
+        """Every job, newest first (``project`` filters by project): ``{"jobs": [<job summary>],
+        "quarantined"}``. A job summary is described in the API description."""
+        listed = await asyncio.to_thread(
+            lambda: [_shown_job(job) for job in store.jobs(project=project)]
         )
+        return _finite_response({"jobs": listed, "quarantined": list(store.quarantined)})
 
     @app.post("/v0/jobs", tags=["Jobs"], status_code=201, response_model=None)
     async def post_jobs(request: Request):
+        """Start a job: 201 with its job summary. ``kind`` is one of ``recipe``, ``train``,
+        ``resume``, ``search``, ``eval``, ``merge``, ``abliterate``, ``export``, ``push``, ``generate``,
+        ``data-validate``, ``data-split``, ``data-filter``. Every option of the kind's command is a field
+        named as ``GET /v0/jobs/options?kind=`` lists it: a switch is ``true`` or ``false`` (``false``
+        writes ``--no-X`` where the command has it), a list repeats a flag that takes several,
+        ``null`` leaves it unset; ``train`` also takes ``mode``, ``recipe``, ``overrides`` (recipe keys),
+        ``more_sources`` and ``mix_weights``. ``export``, ``push`` and ``eval`` take ``job``, a
+        finished job's id, in place of ``artifact``: the model that job saved; an ``eval`` given
+        ``job`` and no ``against`` judges it against the model its run started from (refused with
+        code ``no_original_model`` when that cannot be told); a LoRA adapter kept alone is judged
+        on that original, merged as its export would be. A model its run's gate held back is
+        exported or pushed only with ``export_anyway: true`` (``--export-anyway``), the person's
+        own choice; asked for by ``job`` without it, it is refused before any process starts.
+        ``resume`` takes ``job``, a job whose
+        summary says ``resumable``. The request is checked by the command line's own parser
+        before any process starts; one it refuses is refused with its reason. ``generate`` from
+        documents alone: ``documents`` (a file or folder), ``backend`` (``ollama`` or ``transformers``),
+        ``model``, ``endpoint`` (Ollama's) and ``count`` (questions per document), with
+        ``max_new_tokens`` 4096 unless given. A job the training engine is needed for (see the API
+        description) is refused before any process starts when the engine is not installed (code
+        ``engine_missing``, naming ``{"addon": "engine"}``); a GGUF export without llama.cpp's
+        tools, likewise, where offline mode keeps the export from downloading them itself (code
+        ``export_tools_missing``). A GGUF export of a whole model
+        with a converter of the person's own needs no engine. Adding to Ollama (``ollama``) where
+        Ollama is not installed is refused before any process starts (code ``ollama_missing``),
+        and under a name Ollama already has, unless ``ollama_replace`` is ``true`` (code
+        ``ollama_name_taken``, facts ``{"names"}``); the export asks Ollama again just before it
+        adds the model, so a model added under that name meanwhile is not replaced either."""
         body = await _json_object(request)
-        created = store.create(body)
+        created = await asyncio.to_thread(store.create, body)
         return _finite_response(_shown_job(created), status_code=201)
 
     @app.get("/v0/jobs/{job_id}", tags=["Jobs"], response_model=None)
     async def get_job(job_id: str):
-        return _finite_response(_shown_job(_require_job(job_id)))
+        """One job's summary (see the API description)."""
+        job = await asyncio.to_thread(_require_job, job_id)
+        return _finite_response(await asyncio.to_thread(_shown_job, job))
 
     @app.delete("/v0/jobs/{job_id}", tags=["Jobs"], status_code=204, response_class=Response)
-    async def delete_job(job_id: str) -> None:
+    def delete_job(job_id: str) -> None:
+        """Remove the job and every job made from it, each with its folder: an ``export``,
+        ``push`` or ``eval`` whose request named it by ``job``, or, naming no listed job, whose
+        model (its ``source``) is in its report folder (the innermost, where report folders
+        nest), then each made from those. A run made from it (``again_from``, a ``resume``, a
+        merge) stays. All of them go, or none where one folder cannot be moved
+        aside (refused, naming it); ``job.removed`` is sent for each removed, and a folder that
+        could not be wholly deleted after is named in a refusal (the server deletes it when it
+        next starts). Refused (409) while any job is queued or running, and (400) where a job's
+        folder in the server's folder is a link, which only the person can judge. A job whose
+        report folder is outside the server's folder (its request's ``out``, as an export saved
+        elsewhere) leaves that folder and every file in it, ``artifact.path`` among them, where it
+        is."""
         if not store.remove(job_id):
             raise _NotFound(f"no job {job_id}")
 
     @app.post("/v0/jobs/{job_id}/cancel", tags=["Jobs"], response_model=None)
     async def post_cancel_job(job_id: str):
-        _require_job(job_id)
+        await asyncio.to_thread(_require_job, job_id)
         updated = await asyncio.to_thread(store.cancel, job_id)
         return _finite_response(_shown_job(updated, job_id))
 
     @app.post("/v0/jobs/{job_id}/stop", tags=["Jobs"], response_model=None)
     async def post_stop_job(job_id: str):
-        _require_job(job_id)
+        """Stop and Keep: the run stops at the end of its step, keeps its model and judges it as
+        a finished run is judged (``stop_requested`` true; it ends ``stopped``). Refused until the
+        run has logged its first training step (its ``progress.step`` is ``null`` until then;
+        cancel it instead), for a job that trains no single model, and for a run on the Mac
+        engine (``trains_to_end``). Asked once training has ended (the run is judging or saving
+        its model), it changes nothing: ``stop_requested`` stays false, the job's log says so,
+        and the run ends ``completed``, as it does where the stop came during its last step."""
+        await asyncio.to_thread(_require_job, job_id)
         updated = await asyncio.to_thread(store.stop, job_id)
         return _finite_response(_shown_job(updated, job_id))
 
     @app.get("/v0/jobs/{job_id}/log", tags=["Jobs"], response_model=None)
-    async def get_job_log(job_id: str, after: str | None = None):
+    def get_job_log(job_id: str, after: str | None = None):
         job = _require_job(job_id)
         return _finite_response(_log(job, store.log_path(job_id), _after(after)))
 
     @app.get("/v0/jobs/{job_id}/events", tags=["Jobs"], response_model=None)
-    async def get_job_events(job_id: str, after: str | None = None):
+    def get_job_events(job_id: str, after: str | None = None):
         job = _require_job(job_id)
         return _finite_response(_events(Path(job["report"]), _after(after)))
 
     @app.get("/v0/jobs/{job_id}/metrics", tags=["Jobs"], response_model=None)
-    async def get_job_metrics(job_id: str, after: str | None = None):
+    def get_job_metrics(job_id: str, after: str | None = None):
         job = _require_job(job_id)
         return _finite_response(_rows(Path(job["report"]) / "metrics.jsonl", _after(after)))
 
     @app.get("/v0/jobs/{job_id}/phases", tags=["Jobs"], response_model=None)
-    async def get_job_phases(job_id: str, after: str | None = None):
+    def get_job_phases(job_id: str, after: str | None = None):
         job = _require_job(job_id)
         return _finite_response(_rows(Path(job["report"]) / "phases.jsonl", _after(after)))
 
     @app.get("/v0/jobs/{job_id}/completions", tags=["Jobs"], response_model=None)
-    async def get_job_completions(job_id: str, after: str | None = None):
+    def get_job_completions(job_id: str, after: str | None = None):
         job = _require_job(job_id)
         try:
             from actuator.cli.launch import COMPLETIONS_FILE
@@ -1364,65 +1696,145 @@ def create_app(
 
     @app.get("/v0/jobs/{job_id}/documents", tags=["Jobs"], response_model=None)
     async def get_job_documents(job_id: str):
-        job = _require_job(job_id)
+        """The job's records: ``{"receipt", "gate_plain", "qualification", "search", "tries",
+        "refusal", "recipe"}``. ``gate_plain`` is the run's check in plain words, for a person
+        using the app, made from its record's own fields: what was compared, on how many
+        examples, what it found, and what that means for exporting (it passed or did not pass the
+        export check; whether it can be exported, or its export was held back), naming no
+        statistic, flag or setting key; a string wherever the run wrote a record (``receipt``),
+        saying so where the record does not verify, and ``null`` where it wrote none. ``tries`` lists a finished
+        search's tries from its record, ``[{"number",
+        "settings", "score", "status", "reason", "duplicate_of", "report"}]`` (``settings``: the try's
+        chosen values; ``score``: its score on the dev rows; ``report``: its report folder); ``null``
+        until the search has written its record, which it does when it ends. ``search`` carries
+        ``plain``, the search's result in the plain sentences ``actuator explain`` gives, where its
+        record can be read. ``receipt.ship_gate.reason`` is the command line's reason with its
+        flags left out (the run's ``receipt.json`` keeps the command line's words)."""
+        job = await asyncio.to_thread(_require_job, job_id)
         docs = await asyncio.to_thread(_documents, job, store.refusal_path(job_id))
         return _finite_response(docs)
 
+    @app.get("/v0/jobs/{job_id}/export/options", tags=["Export"], response_model=None)
+    async def get_job_export_options(job_id: str):
+        """Whether this job's model may be exported here, and the ways to export it:
+        ``{"state", "reason", "main", "more", "ollama"}``. The model is the one the job kept (the job
+        summary's ``model``: a run's export or what its gate held back, a search's chosen try's).
+        ``state`` is ``ready``; ``held`` (the run's gate held its export back; each request exports
+        the model the run scored, and ``reason`` says why); ``unverified`` (the run's record does not
+        verify, so nothing is offered); or ``no_model`` (unfinished, or no model kept). ``reason`` is
+        sentences, in plain words, on every state: on a held run the gate's; then, where a way out
+        is not offered here, why: a LoRA adapter kept alone is made one model with its original
+        only where the training engine is installed, Actuator does not fetch the export tools for
+        this computer, or Ollama is not installed; ``null`` when ready and nothing is missing. On a
+        held run ``reason`` is the run's check in plain words (``gate_plain`` of its documents).
+        ``main`` is the ways out (Add to Ollama, where Ollama is installed; Save the File small
+        ``q4_k_m`` and full ``f16``), offered on Linux and Apple Silicon Macs, where Actuator
+        fetches llama.cpp's export tools (the export downloads them the first time); Actuator does
+        not fetch them on Windows yet, so adding to Ollama and saving the one file are not offered
+        there (make the file in WSL). On a held
+        run each entry's ``command`` is the line Export Anyway runs (with ``--export-anyway``),
+        and its ``request`` is sent with ``export_anyway: true`` for it; ``more`` every other type
+        ``actuator export`` writes on this machine:
+        the other GGUF types, MLX (full, 4-bit, 8-bit) on Apple silicon, the LoRA adapter where the
+        run kept one, torchao's schemes where torchao is installed and llm-compressor's where its
+        environment is. For a LoRA adapter kept alone (a run's ``export-adapter``, the default), the
+        adapter is always offered and every other way only where the training engine is installed,
+        ``actuator export`` merging it onto its original first (on the NVIDIA GPUs where there are
+        any, else in this computer's memory), the merged 16-bit Hugging Face model itself
+        (``merged``) among them. Each entry is ``{"id", "label", "request",
+        "size_bytes", "command"}``: ``request`` is the ``POST /v0/jobs`` body that starts it,
+        ``size_bytes`` the file's size worked out from the model's parameter count and the type's
+        bits per weight (an estimate; the adapter's is exact), ``null`` where it cannot be worked
+        out, and ``command`` the same export as an ``actuator export`` line (without ``--out``,
+        which the job is given when it starts). Add to Ollama's ``request.ollama`` is a name for
+        this run alone: its project's name and its ``run_number``, which never changes
+        (``sample-3``), or ``actuator-`` and the job id's first 8 characters where the project's
+        name has no letter or digit Ollama takes; never a name Ollama already has (then the next
+        free number after it, ``sample-3-2``). ``ollama`` is ``{"installed", "names"}``:
+        whether Ollama is on this computer, and the models it already has (``ollama list``; empty
+        where it is not installed or does not answer). Ollama replaces a model whose name it
+        already has, so ``POST /v0/jobs`` refuses such a name (code ``ollama_name_taken``, facts
+        ``{"names"}``) unless the request carries ``ollama_replace: true``."""
+        job = await asyncio.to_thread(_require_job, job_id)
+
+        def _answer() -> dict[str, Any]:
+            shown = _shown_job(job)
+            kept = None
+            if shown["ended"] in ("completed", "stopped"):
+                with suppress(ActuatorRefusal):
+                    kept = store.run_model(job_id)
+            # The record that speaks for the model: its run's, beside it (a search's chosen try's).
+            run = kept[0].parent if kept is not None else Path(job["report"])
+            return export_options(shown, kept=kept, verified=verified(run))
+
+        return _finite_response(await asyncio.to_thread(_answer))
+
     @app.get("/v0/jobs/{job_id}/explain", tags=["Jobs"], response_model=None)
     async def get_job_explain(job_id: str):
-        job = _require_job(job_id)
+        job = await asyncio.to_thread(_require_job, job_id)
         explained = await asyncio.to_thread(_explain_in_process, Path(job["report"]))
         return _finite_response(explained)
 
     # ------------------------------------------------------------------ real-time SSE streams
     @app.get("/v0/events", tags=["Streaming"], response_model=None)
     async def stream_global_events(request: Request):
+        """Server-sent events for the whole server: ``connected`` with ``{"jobs", "projects",
+        "quarantined"}`` (each job a job summary), then every change as it happens: ``job.created`` and
+        ``job.updated`` with ``{"type", "at", "job": <job summary>}``, ``job.removed`` with ``{"type",
+        "at", "id"}``, ``project.renamed`` with ``{"type", "at", "from", "to"}``, an add-on install's
+        ``addon.*`` events, and ``models.changed`` and ``addons.changed`` with ``{"type", "at"}`` when
+        the default model or the engine's download size has been learned and differs from what was
+        kept (ask ``GET /v0/models`` or ``GET /v0/addons`` again). A running job's progress is looked
+        at every second and sent as ``job.updated`` when it moved. A comment line keeps a quiet
+        connection open every 15 seconds."""
         async def _gen() -> AsyncIterator[bytes]:
             sub = store.events.subscribe()
-            stop_sub = shutdown_signal.subscribe()
             _, queue = sub
-            _, stop_ev = stop_sub
+            sent: dict[str, Any] = {}  # a running job's id -> the progress last sent
+            quiet = 0.0
             try:
+                jobs = await asyncio.to_thread(lambda: [_shown_job(j) for j in store.jobs()])
                 yield _sse_frame(
                     "connected",
                     {
-                        "jobs": [_shown_job(j) for j in store.jobs()],
-                        "projects": _shown_projects(store),
+                        "jobs": jobs,
+                        "projects": await asyncio.to_thread(_projects),
                         "quarantined": list(store.quarantined),
                     },
                 )
-                while not shutdown_signal.is_set:
+                sent = {job["id"]: job["progress"] for job in jobs if job["status"] == "running"}
+                while True:
                     if await request.is_disconnected():
                         break
-                    get_task = asyncio.create_task(queue.get())
-                    stop_task = asyncio.create_task(stop_ev.wait())
                     try:
-                        done, pending = await asyncio.wait(
-                            (get_task, stop_task),
-                            timeout=15.0,
-                            return_when=asyncio.FIRST_COMPLETED,
-                        )
-                        for task in pending:
-                            task.cancel()
-                            with suppress(asyncio.CancelledError):
-                                await task
-                        if not done:
+                        msg = await stopping.wait(queue.get(), timeout=PROGRESS_SECONDS)
+                    except Stopping:
+                        break
+                    except asyncio.TimeoutError:
+                        # A running job's progress, sent as job.updated whenever it moved.
+                        running = [j for j in await asyncio.to_thread(store.jobs) if j["status"] == "running"]
+                        moved = False
+                        for job in running:
+                            shown = await asyncio.to_thread(_shown_job, job)
+                            if sent.get(job["id"]) != shown["progress"]:
+                                sent[job["id"]] = shown["progress"]
+                                moved = True
+                                yield _sse_frame(
+                                    "job.updated",
+                                    {"type": "job.updated", "at": _now(), "job": shown},
+                                )
+                        quiet = 0.0 if moved else quiet + PROGRESS_SECONDS
+                        if quiet >= 15.0:
+                            quiet = 0.0
                             yield b": keepalive\n\n"
-                            continue
-                        if stop_task in done:
-                            break
-                        msg = get_task.result()
-                    except asyncio.CancelledError:
-                        for task in (get_task, stop_task):
-                            if not task.done():
-                                task.cancel()
-                        raise
-                    if isinstance(msg.get("job"), dict):
-                        msg = {**msg, "job": _shown_job(msg["job"])}
-                    yield _sse_frame(msg["type"], msg)
+                        continue
+                    shown_msg = await asyncio.to_thread(_shown_message, msg)
+                    job = shown_msg.get("job")
+                    if isinstance(job, dict) and job.get("status") == "running":
+                        sent[job["id"]] = job.get("progress")
+                    yield _sse_frame(msg["type"], shown_msg)
             finally:
                 store.events.unsubscribe(sub)
-                shutdown_signal.unsubscribe(stop_sub)
 
         return StreamingResponse(
             _gen(),
@@ -1432,7 +1844,11 @@ def create_app(
 
     @app.get("/v0/jobs/{job_id}/stream", tags=["Streaming"], response_model=None)
     async def stream_job(job_id: str, request: Request, log_offset: int = 0):
-        job = _require_job(job_id)
+        """Server-sent events for one job: ``status`` (``{"job": <job summary>}``) whenever its status,
+        outcome, how it ended or its progress changes; ``log``, ``metric``, ``phase`` and
+        ``completion`` rows as they are written; ``done`` (``{"job": <job summary>}``) when it has
+        finished; ``deleted`` when it is removed."""
+        job = await asyncio.to_thread(_require_job, job_id)
         report = Path(job["report"])
         log_path = store.log_path(job_id)
         metrics_path = report / "metrics.jsonl"
@@ -1440,8 +1856,6 @@ def create_app(
         completions_path = report / "completions.jsonl"
 
         async def _gen() -> AsyncIterator[bytes]:
-            stop_sub = shutdown_signal.subscribe()
-            _, stop_ev = stop_sub
             l_off = max(0, log_offset)
             m_off = 0
             p_off = 0
@@ -1470,83 +1884,88 @@ def create_app(
                             items.append(obj)
                 return rest, items
 
-            try:
-                while not shutdown_signal.is_set:
-                    if await request.is_disconnected():
-                        break
-                    cur = store.get(job_id)
-                    if cur is None:
-                        yield _sse_frame("deleted", {"id": job_id})
-                        break
-                    shown = _shown_job(cur)
-                    sig = (
-                        shown["status"],
-                        shown["exit_code"],
-                        shown["cancelled"],
-                        shown.get("stop_requested"),
-                        shown.get("outcome"),
-                        shown.get("verified"),
-                    )
-                    if sig != last_status:
-                        last_status = sig
-                        yield _sse_frame("status", {"job": shown})
+            while True:
+                if await request.is_disconnected():
+                    break
+                cur = await asyncio.to_thread(store.get, job_id)
+                if cur is None:
+                    yield _sse_frame("deleted", {"id": job_id})
+                    break
+                shown = await asyncio.to_thread(_shown_job, cur)
+                sig = (
+                    shown["status"],
+                    shown["exit_code"],
+                    shown["cancelled"],
+                    shown.get("stop_requested"),
+                    shown.get("cancel_requested"),
+                    shown.get("outcome"),
+                    shown.get("ended"),
+                    json.dumps(shown.get("progress"), sort_keys=True),
+                )
+                if sig != last_status:
+                    last_status = sig
+                    yield _sse_frame("status", {"job": shown})
 
-                    # Incremental byte-offset reads — O(delta) per tick
-                    chunk, l_off = tail_file(log_path, l_off)
-                    if chunk:
-                        l_buf += chunk.decode("utf-8", "replace")
-                        parts = l_buf.split("\n")
-                        l_buf = parts.pop()
-                        if parts:
-                            cleaned = [line.rstrip("\r").rsplit("\r", 1)[-1] for line in parts]
-                            yield _sse_frame("log", {"lines": cleaned, "offset": l_off})
-
-                    m_chunk, m_off = tail_file(metrics_path, m_off)
-                    m_buf, m_rows = _drain_jsonl(m_buf, m_chunk)
-                    for row in m_rows:
-                        step = row.get("step")
-                        max_steps = row.get("max_steps") or row.get("total_steps")
-                        eta_s = None
-                        progress = None
-                        if isinstance(step, (int, float)) and isinstance(max_steps, (int, float)) and max_steps > 0:
-                            progress = min(1.0, max(0.0, float(step) / float(max_steps)))
-                            now_t = time.monotonic()
-                            if t_start is None:
-                                t_start = now_t
-                                first_step = int(step)
-                            elif first_step is not None and step > first_step:
-                                rate = (step - first_step) / max(0.001, now_t - t_start)
-                                eta_s = max(0.0, (max_steps - step) / rate)
-                        yield _sse_frame(
-                            "metric",
-                            {"row": row, "progress": progress, "eta_seconds": eta_s},
+                # Incremental byte-offset reads, O(delta) per tick, off the event loop
+                tails = await asyncio.to_thread(
+                    lambda offsets=(l_off, m_off, p_off, c_off): [
+                        tail_file(path, offset)
+                        for path, offset in zip(
+                            (log_path, metrics_path, phases_path, completions_path),
+                            offsets,
+                            strict=True,
                         )
+                    ]
+                )
+                (chunk, l_off), (m_chunk, m_off), (p_chunk, p_off), (c_chunk, c_off) = tails
+                if chunk:
+                    l_buf += chunk.decode("utf-8", "replace")
+                    parts = l_buf.split("\n")
+                    l_buf = parts.pop()
+                    if parts:
+                        cleaned = [line.rstrip("\r").rsplit("\r", 1)[-1] for line in parts]
+                        yield _sse_frame("log", {"lines": cleaned, "offset": l_off})
 
-                    p_chunk, p_off = tail_file(phases_path, p_off)
-                    p_buf, p_rows = _drain_jsonl(p_buf, p_chunk)
-                    for row in p_rows:
-                        yield _sse_frame("phase", {"row": row})
+                m_buf, m_rows = _drain_jsonl(m_buf, m_chunk)
+                for row in m_rows:
+                    step = row.get("step")
+                    max_steps = row.get("max_steps") or row.get("total_steps")
+                    eta_s = None
+                    progress = None
+                    if isinstance(step, (int, float)) and isinstance(max_steps, (int, float)) and max_steps > 0:
+                        progress = min(1.0, max(0.0, float(step) / float(max_steps)))
+                        now_t = time.monotonic()
+                        if t_start is None:
+                            t_start = now_t
+                            first_step = int(step)
+                        elif first_step is not None and step > first_step:
+                            rate = (step - first_step) / max(0.001, now_t - t_start)
+                            eta_s = max(0.0, (max_steps - step) / rate)
+                    yield _sse_frame(
+                        "metric",
+                        {"row": row, "progress": progress, "eta_seconds": eta_s},
+                    )
 
-                    c_chunk, c_off = tail_file(completions_path, c_off)
-                    c_buf, c_rows = _drain_jsonl(c_buf, c_chunk)
-                    for row in c_rows:
-                        yield _sse_frame("completion", {"row": row})
+                p_buf, p_rows = _drain_jsonl(p_buf, p_chunk)
+                for row in p_rows:
+                    yield _sse_frame("phase", {"row": row})
 
-                    if shown["status"] == "finished":
-                        # Flush any remaining trailing log text on completion.
-                        if l_buf:
-                            yield _sse_frame("log", {"lines": [l_buf], "offset": l_off})
-                            l_buf = ""
-                        yield _sse_frame("done", {"job": shown})
-                        break
+                c_buf, c_rows = _drain_jsonl(c_buf, c_chunk)
+                for row in c_rows:
+                    yield _sse_frame("completion", {"row": row})
 
-                    try:
-                        await asyncio.wait_for(stop_ev.wait(), timeout=0.25)
-                        break
-                    except asyncio.TimeoutError:
-                        continue
-            finally:
-                shutdown_signal.unsubscribe(stop_sub)
+                if shown["status"] == "finished":
+                    # Flush any remaining trailing log text on completion.
+                    if l_buf:
+                        yield _sse_frame("log", {"lines": [l_buf], "offset": l_off})
+                        l_buf = ""
+                    yield _sse_frame("done", {"job": shown})
+                    break
+
+                try:
+                    await stopping.wait(timeout=0.25)
+                except Stopping:
+                    break
 
         return StreamingResponse(
             _gen(),
@@ -1558,7 +1977,7 @@ def create_app(
     uploads_root = store.root / ".uploads"
 
     @app.post("/v0/uploads", tags=["Uploads"], status_code=201, response_model=None)
-    async def post_upload(
+    def post_upload(
         file: UploadFile = File(...),
         project: str | None = Form(default=None),
     ):
@@ -1578,7 +1997,7 @@ def create_app(
         try:
             with open(dest, "wb") as out:
                 while True:
-                    chunk = await file.read(UPLOAD_CHUNK_BYTES)
+                    chunk = file.file.read(UPLOAD_CHUNK_BYTES)
                     if not chunk:
                         break
                     total += len(chunk)
@@ -1592,7 +2011,7 @@ def create_app(
             shutil.rmtree(target_dir, ignore_errors=True)
             raise
         finally:
-            await file.close()
+            file.file.close()
 
         meta = {
             "id": upload_id,
@@ -1608,7 +2027,7 @@ def create_app(
         return _finite_response(meta, status_code=201)
 
     @app.get("/v0/uploads", tags=["Uploads"], response_model=None)
-    async def get_uploads():
+    def get_uploads():
         items = []
         if uploads_root.is_dir():
             for meta_path in sorted(uploads_root.glob("*/.meta.json"), reverse=True):
@@ -1617,7 +2036,7 @@ def create_app(
         return _finite_response({"uploads": items})
 
     @app.delete("/v0/uploads/{upload_id}", tags=["Uploads"], status_code=204, response_class=Response)
-    async def delete_upload(upload_id: str) -> None:
+    def delete_upload(upload_id: str) -> None:
         try:
             if str(uuid.UUID(upload_id)) != upload_id:
                 raise _NotFound(f"no upload {upload_id}")
@@ -1630,29 +2049,30 @@ def create_app(
 
     # ------------------------------------------------------------------ models, hub, cache, data
     @app.get("/v0/models", tags=["Models"], response_model=None)
-    async def get_models():
+    def get_models():
+        """The model catalog (``actuator/ui/models.json``) with ``device`` (``cuda``, ``mps`` or
+        ``cpu``), ``gpu_memory_gib`` and ``default``, ``{"id", "revision", "reason"}``: the listed
+        model that trains best here by the memory estimate, among those that can train text
+        examples, and why, in plain words; ``id`` ``null`` where none can, and every field
+        ``null`` while it is being learned (see the API description's learned facts)."""
         from actuator.recipes import hardware
 
         models_path = Path(str(resources.files("actuator.ui") / "models.json"))
         catalog = json.loads(models_path.read_text(encoding="utf-8"))
         machine = hardware.detect()
-        entry, reason = hardware.default_model(machine, None, processes=1)
-        pick = (
-            {"id": None, "revision": None}
-            if entry is None
-            else {"id": entry["id"], "revision": entry["revision"]}
-        )
+        learned = listed.get(_listed_key(machine))
+        unknown = {"id": None, "revision": None, "reason": None}
         return _finite_response(
             {
                 **catalog,
                 "device": machine.kind,
                 "gpu_memory_gib": list(machine.gpu_memory_gib),
-                "default": {**pick, "reason": reason},
+                "default": learned["default"] if learned else unknown,
             }
         )
 
     @app.get("/v0/models/memory", tags=["Models"], response_model=None)
-    async def get_models_memory(id: str | None = None, revision: str | None = None):  # noqa: A002
+    def get_models_memory(id: str | None = None, revision: str | None = None):
         from actuator.recipes.memory import model_list
 
         if id:
@@ -1669,7 +2089,7 @@ def create_app(
         return _finite_response(detected)
 
     @app.get("/v0/export/types", tags=["Export"], response_model=None)
-    async def get_export_types():
+    def get_export_types():
         from actuator.actuators.quantize import GGUF_DEFAULT, GGUF_NOTES, GGUF_TYPES
 
         types = [{"type": kind, "label": GGUF_NOTES.get(kind, "")} for kind in GGUF_TYPES]
@@ -1702,6 +2122,10 @@ def create_app(
 
     @app.get("/v0/cache", tags=["Cache"], response_model=None)
     async def get_cache():
+        """The downloaded models: ``{"cache", "size_bytes", "models", "disks"}``, each of ``models``
+        ``{"id", "path", "size_bytes", "revisions", "downloaded"}``: ``path`` is the model's folder
+        in the cache, ``revisions`` its commits, newest first, and ``downloaded`` those whose
+        weight files are all there."""
         return _finite_response(await asyncio.to_thread(_cache, store.root))
 
     @app.post("/v0/cache/delete", tags=["Cache"], response_model=None)
@@ -1731,22 +2155,39 @@ def create_app(
 
     @app.post("/v0/data/preview", tags=["Data"], response_model=None)
     async def post_data_preview(request: Request):
+        """The first rows of ``source`` (a file on this computer, a shipped example
+        ``example:<name>`` as ``actuator train --data`` takes it, or a Hub dataset id) or of
+        ``source_text`` (the rows themselves, named by ``source_name``), with the columns found and
+        how each would be used."""
         body = await _json_object(request)
         return _finite_response(await asyncio.to_thread(_data_preview, body))
 
     # ------------------------------------------------------------------ chat & compare chat
     def _resolve_chat_artifact(artifact: str | None, job_id: str | None) -> str:
+        """The model to chat with: ``artifact``, else the one job ``job_id`` kept (its record,
+        read from disk: called off the event loop)."""
         if artifact:
             return artifact
         if job_id:
-            return store.door_model(job_id)
+            return str(store.run_model(job_id)[0])
         raise ActuatorRefusal("give artifact (model directory) or job_id to chat with")
+
+    def _chat_target(artifact: str | None, job_id: str | None) -> str:
+        chat.refuse_without_engine()
+        return _resolve_chat_artifact(artifact, job_id)
 
     @app.get("/v0/chat", tags=["Chat"], response_model=None)
     async def get_chat_info(artifact: str | None = None, job_id: str | None = None):
-        resolved = _resolve_chat_artifact(artifact, job_id)
+        """What chat knows of a model before loading it: ``{"artifact", "is_adapter", "base_model",
+        "images", "thinking": {"offered", "trained"}, "warm", "context_length"}``. ``images`` is true
+        only where the model takes pictures (a saved processor); ``context_length`` is the context the
+        model declares (``max_position_embeddings``), ``null`` where it declares none or it cannot be
+        read. Refused with code ``engine_missing`` when the training engine is not installed, and
+        ``no_model`` when the job has no model or is unfinished."""
+        resolved = await asyncio.to_thread(_chat_target, artifact, job_id)
         info = await asyncio.to_thread(inspect_chat_artifact, resolved)
         info["warm"] = chat.warm_artifact == info["artifact"]
+        info["context_length"] = await asyncio.to_thread(context_length, info["artifact"])
         return _finite_response(info)
 
     @app.post("/v0/chat/unload", tags=["Chat"], response_model=None)
@@ -1755,6 +2196,8 @@ def create_app(
         return _finite_response({"unloaded": unloaded})
 
     def _parse_chat_body(body: dict[str, Any]) -> dict[str, Any]:
+        """A chat request's fields, its model found (:func:`_resolve_chat_artifact`: called off
+        the event loop)."""
         artifact = _resolve_chat_artifact(body.get("artifact"), body.get("job_id"))
         messages = body.get("messages")
         if not messages:
@@ -1768,6 +2211,7 @@ def create_app(
             "artifact": artifact,
             "messages": messages,
             "compare": bool(body.get("compare")),
+            "only": body.get("only"),
             "original_messages": body.get("original_messages"),
             "compare_model": body.get("compare_model"),
             "temperature": body.get("temperature"),
@@ -1777,7 +2221,10 @@ def create_app(
 
     @app.post("/v0/chat", tags=["Chat"], response_model=None)
     async def post_chat(request: Request):
-        body = _parse_chat_body(await _json_object(request))
+        """One whole chat turn, as ``/v0/chat/stream`` (or ``/v0/chat/compare/stream`` with
+        ``compare``) would end it: its ``done`` event's data. A refusal or failure answers 400 with the
+        same codes as the streams' ``error`` events."""
+        body = await asyncio.to_thread(_parse_chat_body, await _json_object(request))
         result = await asyncio.to_thread(
             chat.reply,
             body["artifact"],
@@ -1788,6 +2235,7 @@ def create_app(
             temperature=body["temperature"],
             max_tokens=body["max_tokens"],
             thinking=body["thinking"],
+            only=body["only"],
         )
         return _finite_response(result)
 
@@ -1838,19 +2286,9 @@ def create_app(
                             in_flight += 1
                         if not _safe_enqueue(("item", item)):
                             break
-                except ActuatorRefusal as exc:
-                    if not cancel_event.is_set():
-                        _safe_enqueue(
-                            ("error", {"event": "error", "data": {"reason": str(exc)}})
-                        )
                 except Exception as exc:  # noqa: BLE001
                     if not cancel_event.is_set():
-                        _safe_enqueue(
-                            (
-                                "error",
-                                {"event": "error", "data": {"reason": plain_error(exc) or str(exc)}},
-                            )
-                        )
+                        _safe_enqueue(("error", {"event": "error", "data": coded(exc)}))
                 finally:
                     close_fn = getattr(iterator, "close", None)
                     if callable(close_fn):
@@ -1859,29 +2297,12 @@ def create_app(
                     _safe_enqueue(("end", None))
 
             threading.Thread(target=_produce, daemon=True).start()
-            stop_sub = shutdown_signal.subscribe()
-            _, stop_ev = stop_sub
             try:
-                while not shutdown_signal.is_set:
-                    get_task = asyncio.create_task(queue.get())
-                    stop_task = asyncio.create_task(stop_ev.wait())
+                while True:
                     try:
-                        done, pending = await asyncio.wait(
-                            (get_task, stop_task),
-                            return_when=asyncio.FIRST_COMPLETED,
-                        )
-                        for task in pending:
-                            task.cancel()
-                            with suppress(asyncio.CancelledError):
-                                await task
-                        if stop_task in done:
-                            break
-                        kind, payload = get_task.result()
-                    except asyncio.CancelledError:
-                        for task in (get_task, stop_task):
-                            if not task.done():
-                                task.cancel()
-                        raise
+                        kind, payload = await stopping.wait(queue.get())
+                    except Stopping:
+                        break
                     if kind == "item":
                         with cond:
                             in_flight = max(0, in_flight - 1)
@@ -1890,7 +2311,6 @@ def create_app(
                         break
                     yield _sse_frame(payload["event"], payload["data"])
             finally:
-                shutdown_signal.unsubscribe(stop_sub)
                 cancel_event.set()
                 with cond:
                     cond.notify_all()
@@ -1899,9 +2319,27 @@ def create_app(
 
     @app.post("/v0/chat/stream", tags=["Chat"], response_model=None)
     async def post_chat_stream(request: Request):
-        body = _parse_chat_body(await _json_object(request))
+        """One chat turn as server-sent events: ``meta``, ``delta`` (``{"side": "trained", "delta"}``),
+        then ``done`` with ``{"message", "usage"}``, or ``error`` with ``{"code", "reason", "plain"}``
+        (``plain``, where the code has one, the refusal record's sentence for a person using the
+        app, true of a chat). The body:
+        ``artifact`` or ``job_id``, ``messages`` (instructions are a leading ``system`` message; a
+        picture is an ``{"type": "image_url", "image_url": {"url": "data:image/...;base64,..."}}`` part
+        beside a ``text`` part, answered by the model's image-text chat as ``actuator chat --image``
+        answers it), ``temperature``, ``max_tokens`` (unset: the model's own longest answer, at least
+        1024, cut to what the context leaves) and ``thinking`` (unset: the run's own setting, where the
+        template has the switch). ``usage`` is ``{"prompt_tokens", "completion_tokens",
+        "tokens_per_second", "first_token_seconds"}``: the conversation's tokens as sent to the model
+        this turn, the answer's, its speed after the first token, and the wait for the first; each
+        ``null`` where not measured. Codes (also a refusal's ``error.code``): ``engine_missing``,
+        ``chat_busy``, ``no_model``, ``images_unsupported``, ``images_in_compare``,
+        ``image_unreadable``, ``no_original_model``, ``thinking_unsupported``, ``conversation_full``,
+        ``out_of_memory`` and the other codes of the API description, ``refused`` for any other refusal,
+        ``defect`` for a failure with no plain sentence."""
+        body = await asyncio.to_thread(_parse_chat_body, await _json_object(request))
         # Validate upfront so bad artifacts/settings return HTTP 400 immediately.
-        chat._validate_request(
+        await asyncio.to_thread(
+            chat._validate_request,
             body["artifact"],
             body["messages"],
             temperature=body["temperature"],
@@ -1925,8 +2363,18 @@ def create_app(
 
     @app.post("/v0/chat/compare/stream", tags=["Chat"], response_model=None)
     async def post_chat_compare_stream(request: Request):
-        body = _parse_chat_body(await _json_object(request))
-        chat._validate_request(
+        """The trained model and its original side by side, as server-sent events: ``meta``,
+        ``delta`` events with ``side`` ``base`` and ``trained``, then ``done`` with ``{"message",
+        "original_reply", "instant_toggle", "usage": {"trained", "base"}}`` (each ``usage`` as
+        ``/v0/chat/stream``'s), or ``error`` with ``{"code", "reason", "plain"}`` (as
+        ``/v0/chat/stream``'s). ``original_messages`` is the
+        original's own conversation (default: ``messages``); ``compare_model`` names another original.
+        With ``"only": "base"`` only the original is asked: ``base`` deltas, then ``done`` with
+        ``{"original_reply", "instant_toggle", "usage": {"base"}}`` and no ``message``. Pictures are
+        refused here (code ``images_in_compare``)."""
+        body = await asyncio.to_thread(_parse_chat_body, await _json_object(request))
+        await asyncio.to_thread(
+            chat._validate_request,
             body["artifact"],
             body["messages"],
             compare=True,
@@ -1936,6 +2384,8 @@ def create_app(
             thinking=body["thinking"],
         )
         cancel_event = threading.Event()
+        if body["only"] not in (None, "base"):
+            raise ActuatorRefusal(f'only is "base" (ask the original alone), not {body["only"]!r}')
         stream = chat.stream_compare(
             body["artifact"],
             body["messages"],
@@ -1944,6 +2394,7 @@ def create_app(
             temperature=body["temperature"],
             max_tokens=body["max_tokens"],
             thinking=body["thinking"],
+            only=body["only"],
             cancel_event=cancel_event,
         )
         return StreamingResponse(
@@ -1955,18 +2406,41 @@ def create_app(
     # ------------------------------------------------------------------ 1-click add-on installer
     @app.get("/v0/addons", tags=["Add-ons"], response_model=None)
     async def get_addons():
-        return _finite_response({"addons": addons.list_addons()})
+        """Every add-on: ``{"addons": [{"name", "title", "description", "category", "installed",
+        "version", "status", "bundled_desktop", "packages", "install_id", "error"}]}``, the training
+        engine first (``name`` ``engine``), whose entry adds ``for`` (the machine it is chosen for, in
+        plain words) and ``download_bytes`` (what installing it downloads now: the packages not
+        installed, at the wheel this Python takes, resolved by uv against the package index, plus
+        llama.cpp's tools, a file the index lists without its size sized as its server answers for
+        it; ``0`` when installed; ``null`` where it cannot be worked out, while it is being learned,
+        and with Offline on: see the API description's learned facts) and
+        ``ready`` (this computer trains now, as a plan's ``engine_installed`` says, even where a part
+        of the engine that training does not use, such as llama.cpp's tools, is not installed). Its
+        ``packages`` are this machine's requirements, platform markers kept. ``heretic`` and
+        ``vllm-export`` each install in an environment of their own beside this one (heretic's
+        Optuna below 5 cannot share the engine's search; llm-compressor's pins cannot share
+        Actuator's), as the installer's ``--with-heretic`` and ``--with-llmcompressor`` do, with this
+        environment's torch."""
+        return _finite_response({"addons": await asyncio.to_thread(addons.list_addons)})
 
     @app.post("/v0/addons/{name}/install", tags=["Add-ons"], response_model=None)
     async def post_addon_install(name: str):
-        return _finite_response(addons.start_install(name))
+        """Install an add-on in the background: ``{"addon", "status", "already_installed",
+        "install_id"}``. ``engine`` installs this machine's engine (with uv where it is found, else pip)
+        and llama.cpp's GGUF converter and ``llama-quantize`` at the pinned release, checksums checked."""
+        return _finite_response(await asyncio.to_thread(addons.start_install, name))
 
     @app.get("/v0/addons/{name}/stream", tags=["Add-ons"], response_model=None)
     async def stream_addon_install(name: str):
-        addons.get_addon(name)  # validates name -> 400 if unknown
+        """An add-on install's progress as server-sent events (its output lines, then how it
+        ended)."""
+        if name not in ADDONS_BY_NAME:
+            raise ActuatorRefusal(
+                f"Unknown add-on {name!r}; available add-ons are {sorted(ADDONS_BY_NAME)}"
+            )
 
         async def _gen() -> AsyncIterator[bytes]:
-            async for item in addons.stream_install(name, shutdown_signal=shutdown_signal):
+            async for item in addons.stream_install(name, stopping=stopping):
                 yield _sse_frame(item["event"], item["data"])
 
         return StreamingResponse(
@@ -1977,18 +2451,18 @@ def create_app(
 
     # ------------------------------------------------------------------ static UI bundle
     @app.get("/", include_in_schema=False, response_model=None)
-    async def serve_index():
+    def serve_index():
         data, mime = _static_file("index.html")
         return Response(content=data, media_type=mime, headers={"Cache-Control": "no-cache"})
 
     @app.get("/static/{path:path}", include_in_schema=False, response_model=None)
-    async def serve_static(path: str):
+    def serve_static(path: str):
         data, mime = _static_file(path)
         cache = "public, max-age=31536000, immutable" if path.startswith("assets/") else "no-cache"
         return Response(content=data, media_type=mime, headers={"Cache-Control": cache})
 
     @app.get("/assets/{path:path}", include_in_schema=False, response_model=None)
-    async def serve_assets(path: str):
+    def serve_assets(path: str):
         data, mime = _static_file(f"assets/{path}")
         return Response(
             content=data,
@@ -2052,27 +2526,16 @@ class JobAPIServer:
             log_level="warning",
             access_log=False,
         )
-        shutdown_signal = self.app.state.shutdown_signal
 
-        class _ActuatorUvicornServer(uvicorn.Server):
-            def install_signal_handlers(self) -> None:  # pragma: no cover - older uvicorn hook
-                return None
-
+        class _Server(uvicorn.Server):
             @contextlib.contextmanager
-            def capture_signals(self):
-                # Signal handling is owned by actuator.server.cli so SIGTERM/SIGINT/SIGHUP
-                # trigger ShutdownSignal immediately and never re-raise after graceful cleanup.
+            def capture_signals(self) -> Iterator[None]:
+                # actuator.server.cli owns SIGINT, SIGTERM and SIGHUP: its handler calls
+                # shutdown(), which ends every live stream at once. Uvicorn's own handler would
+                # only set should_exit, and wait on open streams for ever.
                 yield
 
-            def handle_exit(self, sig: int, frame: Any) -> None:
-                shutdown_signal.trigger()
-                super().handle_exit(sig, frame)
-
-            async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
-                shutdown_signal.trigger()
-                await super().shutdown(sockets=sockets)
-
-        self._uvicorn = _ActuatorUvicornServer(config)
+        self._uvicorn = _Server(config)
         self._started = threading.Event()
         self._done = threading.Event()
 
@@ -2097,17 +2560,18 @@ class JobAPIServer:
         try:
             asyncio.run(self._uvicorn.serve(sockets=[self._socket]))
         finally:
-            self.app.state.shutdown_signal.trigger()
+            self.app.state.stopping.trigger()
             self._done.set()
 
     def shutdown(self) -> None:
-        self.app.state.shutdown_signal.trigger()
+        # Live streams end at once; any other request (an upload, a deletion) is let finish.
+        self.app.state.stopping.trigger()
         self._uvicorn.should_exit = True
-        if self._started.is_set():
+        if self._started.is_set():  # a server that never served has nothing to wait for
             self._done.wait(timeout=5.0)
 
     def server_close(self) -> None:
-        self.app.state.shutdown_signal.trigger()
+        self.app.state.stopping.trigger()
         self._uvicorn.should_exit = True
         if self._started.is_set():
             self._done.wait(timeout=2.0)

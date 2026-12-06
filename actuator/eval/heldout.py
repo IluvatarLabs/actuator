@@ -47,6 +47,7 @@ from actuator.eval.stats import (
     ALPHA,
     continuous_paired_test,
     is_binary_outcomes,
+    sign,
     sign_counts,
     sign_test,
 )
@@ -68,7 +69,9 @@ __all__ = [
     "SplitRecommendation",
     "block",
     "examples",
+    "held_back",
     "no_split",
+    "outcomes",
     "paired",
     "pass_at_k",
     "plan",
@@ -200,11 +203,11 @@ def recommend_split(
             train_rows=total_rows,
             heldout_rows=0,
             advisory=(
-                f"Dataset has {total_rows} row(s), below the {min_total_rows}-row threshold "
-                f"for an automatic held-out split. Skipping the split so training keeps all "
-                f"{total_rows} row(s) rather than creating a tiny split that cannot reach a "
-                f"statistical verdict. Supply at least {min_total_rows} rows or pass a "
-                f"separate evaluation file to enable held-out verdicts."
+                f"Dataset has {total_rows} distinct row(s), below the {min_total_rows}-row "
+                f"threshold for an automatic held-out split. Skipping the split so training keeps "
+                f"all of them rather than creating a tiny split that cannot reach a statistical "
+                f"verdict. Supply at least {min_total_rows} distinct rows or pass a separate "
+                f"evaluation file to enable held-out verdicts."
             ),
         )
     heldout_rows = min(
@@ -219,6 +222,21 @@ def recommend_split(
         heldout_rows=heldout_rows,
         advisory=None,
     )
+
+
+def held_back(distinct: int, share: float | None = None) -> int:
+    """How many of ``distinct`` examples a run holds back to judge on, the one rule every route
+    sizes its split by (``actuator train``, its dry run and the app's preview, a recipe's run,
+    the SDK), counted on distinct examples, the units the split cuts (``rows.split``): with no
+    ``share`` asked for, :func:`recommend_split`'s (a tenth, at least :data:`MIN_HELDOUT_ROWS`, at
+    most :data:`MAX_ROWS`, the rows judged, so none is held back and left unjudged; 0, no check,
+    below :data:`MIN_SPLIT_ROWS`); a share asked for (``--unseen``, ``eval.heldout_fraction``)
+    as asked, raised to :data:`MIN_HELDOUT_ROWS` where it gives fewer (fewer can never reach a
+    verdict), and leaving one example to train on."""
+    if share is None:
+        advice = recommend_split(distinct)
+        return advice.heldout_rows if advice.should_split else 0
+    return max(min(MIN_HELDOUT_ROWS, distinct - 1), min(round(distinct * share), distinct - 1), 0)
 
 
 @dataclass(frozen=True)
@@ -293,11 +311,15 @@ def unseen(dataset: str | None) -> tuple[str, list[dict[str, Any]]] | None:
 
 def _unseen(dataset: str | None) -> Any:
     """The data step's ``Validated`` unseen part beside ``dataset`` (its rows, and the split
-    record's ``tasks`` and ``content``), or ``None`` when ``dataset`` is not a split it wrote."""
+    record's ``tasks`` and ``content``), or ``None`` when ``dataset`` is not a split it wrote or
+    its split holds nothing back (a run that makes no check still trains from a split where its
+    rows needed writing: the Mac engine's, or a system prompt's)."""
     from actuator.data.rows import split_parts, validate
 
     parts = split_parts(dataset) if dataset else None
-    return None if parts is None else validate(parts["unseen"])
+    if parts is None or not parts["unseen"].read_text(encoding="utf-8").strip():
+        return None
+    return validate(parts["unseen"])
 
 
 def _sampled(rows: Any) -> tuple[str, list[dict[str, Any]]]:
@@ -314,8 +336,9 @@ def _sampled(rows: Any) -> tuple[str, list[dict[str, Any]]]:
 
 def rows_for(data: str) -> tuple[str, list[dict[str, Any]]]:
     """``(shape, rows)`` that ``actuator eval --data FILE`` judges on: the unseen part when
-    ``FILE`` is a training split the data step wrote (:func:`unseen`), else the file's own
-    rows, read by the data step's one shape rule; at most :data:`MAX_ROWS` either way.
+    ``FILE`` is a training split the data step wrote (:func:`unseen`; refused where that part
+    holds no rows, since every row of the split was trained on), else the file's own rows, read
+    by the data step's one shape rule; at most :data:`MAX_ROWS` either way.
 
     The measurement opens each image a row carries from its file. A file's own rows whose images
     its table holds as bytes (a Parquet file's image column) name each by its digest until a split
@@ -324,11 +347,20 @@ def rows_for(data: str) -> tuple[str, list[dict[str, Any]]]:
     judging that split's ``train.jsonl`` judges: its unseen part (:func:`unseen`), the share
     ``--unseen`` holds back. No split holds every row unseen: its training part keeps one at least
     (``rows.split``)."""
-    from actuator.data.rows import validate
+    from actuator.data.rows import split_parts, validate
 
     found = unseen(data)
     if found is not None:
         return found
+    if split_parts(data) is not None:  # a split that holds nothing back: every row was trained on
+        from actuator.errors import ActuatorRefusal
+
+        raise ActuatorRefusal(
+            f"{data} is the training part of a split that holds no examples back (its run made "
+            f"no check), so there is nothing unseen to judge on, and every row in it was trained "
+            f"on. Judge on examples the model was not trained on: another file of examples, or "
+            f"a split that holds a share back. Nothing was judged."
+        )
     shape, rows = _sampled(validate(data))
     if any(isinstance(image, Mapping) for row in rows for image in row.get("images") or ()):
         from actuator.data.cli import SPLIT_DEFAULTS
@@ -351,12 +383,14 @@ def plan_rows(
     metric: str | None = None,
     reward_tokens: int | None = None,
     samples: int = 1,
+    examples: int | None = None,
 ) -> dict[str, Any]:
     """What the measurement process scores for ``heldout`` on ``rows`` of ``shape``: the
     metric (the shape's, :data:`METRICS`, unless given), the rows, and the lengths
     (:data:`MAX_LENGTH`; the answer bound: ``reward_tokens`` for the ``reward`` check, else
     ``None``, each model's own length, :data:`ANSWER_FLOOR`); ``samples`` answers per prompt on
-    the ``reward`` check."""
+    the ``reward`` check; and ``examples`` side-by-side greedy answers (default :data:`EXAMPLES`,
+    forced to ``0`` on plain text or :data:`PAIRWISE`)."""
     metric = metric or METRICS[shape]
     planned = {
         "metric": metric,
@@ -365,7 +399,11 @@ def plan_rows(
         "max_length": MAX_LENGTH,
         "max_new_tokens": reward_tokens if metric == "reward" else None,
         # A text row asks nothing, and a reward model writes no answer to show.
-        "examples": 0 if shape == "text" or metric == PAIRWISE else EXAMPLES,
+        "examples": (
+            0
+            if shape == "text" or metric == PAIRWISE
+            else (EXAMPLES if examples is None else max(0, int(examples)))
+        ),
     }
     if metric == "reward":  # only there, so the other checks' reference caches stand
         planned["samples"] = samples
@@ -376,14 +414,21 @@ def plan(recipe: Any) -> dict[str, Any] | None:
     """What the measurement process scores for ``heldout`` (``None``: no split to score):
     :func:`plan_rows` on the split's unseen rows, the reward check bounded by the recipe's
     own completion length and answered ``evaluation.samples`` times, a reward model
-    (``transform.kind: reward``) judged by :data:`PAIRWISE`. With ``training.enable_thinking``
-    set, each row carries it in its ``chat_template_kwargs``, a row's own value kept, the rule
-    training renders its rows by (``appliance._thinking``), so both models are judged in the
-    framing the run trained in. The rows keep their own form, as TRL trains a text column, but
+    (``transform.kind: reward``) judged by :data:`PAIRWISE`. With a thinking setting
+    (``appliance.thinking_setting``: ``training.enable_thinking``, or off where the run turns it
+    off), each row carries it in its ``chat_template_kwargs``, a row's own value kept, so both
+    models are judged asked as chat asks, on the sequence training learned
+    (``appliance._thinking``: the whole answer turn, which holds the empty thinking block
+    thinking off writes into the prompt, or this setting itself where the template's default
+    prompt ends inside a token of that turn). The rows keep their own form, as TRL trains a
+    text column, but
     on the mlx engine, whose trainers frame every row but a text one through the chat template
     (mlx-lm 0.32.2 ``tuner/datasets.py:88-127``; mlx-lm-lora 5.10.2's DPO, ORPO and GRPO rows,
-    ``adapters.mlx._lora_row``): there they are in TRL's conversational form
-    (``rows.conversational``), the form ``adapters.mlx._write_rows`` trains. Rows that carry
+    ``adapters.mlx._lora_row``), and for a text prompt and completion the run trains as chat
+    (``appliance.frames_as_chat``): there they are in TRL's conversational form
+    (``rows.conversational``), the form ``adapters.mlx._write_rows`` and
+    ``appliance._as_chat`` train; a text prompt of a file written with the template's markup is
+    given as training gives it (``appliance.as_written``). Rows that carry
     images add ``content``, the SHA-256 of the
     images the plan's own rows name (``rows.images_digest``), made from each image's SHA-256,
     the name the split gave the file of its own that holds it (``Validated.digests``), with
@@ -411,11 +456,22 @@ def plan(recipe: Any) -> dict[str, Any] | None:
             "content": found.content,
             "settings": play_settings(recipe),
         }
-    if recipe.trainer_settings.engine == "mlx":
+    from actuator.adapters.trl.appliance import as_written, frames_as_chat, thinking_setting
+
+    if recipe.trainer_settings.engine == "mlx" or (
+        shape == "prompt-completion" and frames_as_chat(recipe)
+    ):
         from actuator.data.rows import conversational
 
         rows = [conversational(row, shape) for row in rows]
-    thinking = recipe.trainer_settings.enable_thinking
+    elif shape == "prompt-completion":  # text kept as written, as training reads it
+        rows = [
+            {**row, "prompt": as_written(recipe, row["prompt"])}
+            if isinstance(row.get("prompt"), str)
+            else row
+            for row in rows
+        ]
+    thinking = thinking_setting(recipe)
     if thinking is not None:
         rows = [
             {
@@ -427,12 +483,21 @@ def plan(recipe: Any) -> dict[str, Any] | None:
             }
             for row in rows
         ]
+    resolved_metric = PAIRWISE if recipe.transform.kind == "reward" else METRICS[shape]
+    if (
+        resolved_metric == "reward"
+        and recipe.transform.reward is None
+        and not recipe.transform.environment
+    ):
+        return None
+    eval_section = getattr(recipe, "eval", None)
     planned = plan_rows(
         shape,
         rows,
         metric=PAIRWISE if recipe.transform.kind == "reward" else None,
         reward_tokens=recipe.trainer_settings.max_length,
         samples=recipe.evaluation.samples if recipe.evaluation is not None else 1,
+        examples=eval_section.generation_samples if eval_section is not None else None,
     )
     if found.content is not None:  # only there, so the other checks' plans stand as they are
         from actuator.data.rows import images_digest
@@ -539,18 +604,46 @@ def examples(
     ]
 
 
+OUTCOME = {1: "better", 0: "same", -1: "worse"}
+"""Each held-back example's outcome (:func:`outcomes`), by the sign the counts are made of."""
+
+
+def outcomes(
+    rows: Sequence[Mapping[str, Any]], original: HeldoutScore, trained: HeldoutScore
+) -> list[dict[str, Any]] | None:
+    """Every held-back example both models were scored on (the rows :func:`paired` keeps), in
+    the plan's order: what it asks, its own answer, and whether the trained model did better,
+    the same or worse on it, by the rule ``better``, ``ties`` and ``worse`` are counted by
+    (``stats.sign``), so the outcomes add up to the counts. Read from the scores the verdict
+    already holds: nothing is generated for it. ``None`` when the rows are not the ones the
+    scores belong to (a different count), rather than outcomes put against the wrong rows."""
+    if not (len(rows) == original.n == trained.n):
+        return None
+    return [
+        {
+            "prompt": prompt_text(row),
+            "expected": _reference_answer(row),
+            "outcome": OUTCOME[sign(before, after, higher_is_better=original.higher_is_better)],
+        }
+        for row, before, after in zip(rows, original.values, trained.values)
+        if before is not None and after is not None
+    ]
+
+
 def block(
     original: HeldoutScore,
     trained: HeldoutScore,
     *,
     verdict: str,
     shown: Sequence[Mapping[str, Any]],
+    rows: Sequence[Mapping[str, Any]] | None = None,
     alpha: float = ALPHA,
     sanity: GenerationSanity | None = None,
 ) -> dict[str, Any]:
     """The receipt's ``heldout`` block: ``metric``, ``n``, ``better``, ``worse``,
     ``ties``, ``p_value``, ``delta``, ``interval``, ``verdict`` and ``examples``,
-    plus ``unscored`` and ``confidence``.
+    plus ``unscored`` and ``confidence``; given the scored ``rows``, ``outcomes``, one per
+    example both models were scored on (:func:`outcomes`).
 
     For continuous metrics (NLL, preference margins, continuous rewards), also
     attaches magnitude-aware paired statistics (``mean_original``, ``mean_trained``,
@@ -560,6 +653,7 @@ def block(
     repetition loops, empty outputs, and garbage-token checks.
     """
     before, after, unscored = paired(original, trained)
+    scored = None if rows is None else outcomes(rows, original, trained)
     continuous_extra: dict[str, Any] = {}
     if not before:
         statistics = {
@@ -616,6 +710,7 @@ def block(
         "unscored": unscored,
         "verdict": verdict,
         "examples": [dict(example) for example in shown],
+        **({} if scored is None else {"outcomes": scored}),
         **({"generation_sanity": sanity.as_dict()} if sanity is not None else {}),
         **(
             {"pass_at_k": {"original": dict(original.passes), "trained": dict(trained.passes)}}

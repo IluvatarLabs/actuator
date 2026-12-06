@@ -127,6 +127,7 @@ instruction, a container and tests (TRL's ``HarborSpec``, ``trl/experimental/har
 from __future__ import annotations
 
 import csv
+import functools
 import hashlib
 import io
 import json
@@ -139,7 +140,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from actuator.errors import ActuatorRefusal, plain_error, refusal_record
+from actuator.errors import ActuatorRefusal, install_command, plain_error, refusal_record
 
 if TYPE_CHECKING:
     import datasets
@@ -158,6 +159,7 @@ __all__ = [
     "conversational",
     "dataset_parts",
     "decontaminate",
+    "distinct_examples",
     "hub_parts",
     "hub_rows",
     "hub_validated",
@@ -167,6 +169,8 @@ __all__ = [
     "near_duplicates",
     "parse_columns",
     "preview",
+    "prompted",
+    "rows_as_trained",
     "split",
     "split_parts",
     "validate",
@@ -421,10 +425,12 @@ def validate(
     :attr:`Validated.images`, :attr:`Validated.tasks` and :attr:`Validated.content` are the
     record's, exactly as :func:`write_split` wrote them (the kept measurement's key holds
     ``content``), and its images' :attr:`Validated.digests` are the names the split gave the
-    files it holds. Nothing the part names is read again: the split holds its images, and a task
-    set's folder is read where it is played. A task set's part is named by the task set it
-    splits, the record's ``source.path`` (:func:`_task_set`), not by its file, so a split of it
-    names that task set again."""
+    files it holds. A part that holds no rows (the unseen part of a run that holds nothing
+    back) is no dataset, and is refused as one; a reader of a split's parts skips it
+    (``heldout._unseen``, ``appliance._run_rows``). Nothing the part names is read again: the
+    split holds its images, and a task set's folder is read where it is played.
+    A task set's part is named by the task set it splits, the record's ``source.path``
+    (:func:`_task_set`), not by its file, so a split of it names that task set again."""
     path = Path(path)
     keys = _image_sources(columns)
     digest, raw = _read(path, keys)
@@ -434,6 +440,11 @@ def validate(
         held = rows.images and path.suffix.lower() == ".parquet"  # images it may hold as bytes
         return replace(rows, tables=((path.resolve(), keys),)) if held else rows
     shape = record["shape"]
+    if not raw and record.get(path.stem) == []:  # written empty: the run held nothing back
+        raise DataRefusal(
+            f"{path}: holds no examples, since the run that wrote this split held none back for "
+            f"it; name a file that holds examples"
+        )
     if not all(isinstance(row, dict) for row in raw) or not raw:
         raise DataRefusal(f"{path}: a split part whose rows are not the records it wrote")
     if kind is not None and kind not in SHAPES[shape]:
@@ -454,6 +465,46 @@ def validate(
         if record.get("images")
         else (),
     )
+
+
+def rows_as_trained(path: str | Path, kind: str | None) -> tuple[list[Any], bool]:
+    """``(the rows, whether they carry images)`` of a local file as a run that trains on it is
+    given them, read by this module's reader for the file's format, never by assuming one:
+    :func:`validate`'s rows, each in the form ``kind`` trains (``prefer``, as
+    ``pipeline.plan_held_out`` reads them; a part of a split read back as written). Rows it puts
+    in no form it reads are given as they are, as that plan says the run trains on them (TRL's own
+    test of their images, an ``image`` or ``images`` column, ``sft_trainer.py:1052-1053``); a file
+    not readable as its format at all is refused. Images a Parquet file holds inside it are read
+    out only into the split a check writes, so training on the file itself is refused. Read once
+    for every reader in a process (the checks before anything is spent, the trainer), and again
+    only if the file changes."""
+    stat = Path(path).stat()
+    return _rows_as_trained(str(path), stat.st_mtime_ns, stat.st_size, kind)
+
+
+@functools.lru_cache(maxsize=1)
+def _rows_as_trained(
+    file: str, _changed: int, _size: int, kind: str | None
+) -> tuple[list[Any], bool]:
+    from actuator.eval.heldout import MIN_SPLIT_ROWS
+
+    path = Path(file)
+    try:
+        read = validate(path, prefer=kind)
+    except DataRefusal:
+        raw = _read(path, frozenset())[1]
+        if not raw:  # no rows, or a split's part written empty: no dataset, as validate says
+            raise
+        image_keys = {"image", "images"}
+        return raw, any(isinstance(row, dict) and image_keys & row.keys() for row in raw)
+    if read.tables:
+        raise DataRefusal(
+            f"{path}: holds its images inside the file, and a run reads such images from the "
+            f"split it writes to hold examples back for its check. Train with the check (leave "
+            f"out --no-eval) on {MIN_SPLIT_ROWS} or more examples, or give each image as an image "
+            f"file's path"
+        )
+    return read.rows, read.images > 0
 
 
 def images_digest(digests: Sequence[Sequence[str]]) -> str:
@@ -786,7 +837,7 @@ def _opens(image: Path | io.BytesIO, what: str, path: Path, number: int) -> None
     except ImportError:
         raise DataRefusal(
             f"{path}: row {number} names images, and opening them needs Pillow, which comes "
-            f"with the trl extra: pip install 'actuator-train[trl]'"
+            f"with the trl extra: {install_command('trl')}"
         ) from None
     try:
         Image.open(image).close()
@@ -991,7 +1042,10 @@ def conversational(row: dict[str, Any], shape: str) -> dict[str, Any]:
     (``grpo_trainer.py:2476-2482``, ``distillation_trainer.py:1571-1577``), and a declared
     system prompt (:func:`with_system_prompt`). The Mac engine's trainers frame every row but
     plain text themselves (mlx-lm ``tuner/datasets.py:87-131``), and its rows are written in
-    their forms through this function (``adapters.mlx``)."""
+    their forms through this function (``adapters.mlx``). The TRL engines' SFT and offline
+    distillation, alone of TRL's trainers, put a text prompt and completion in turns through this
+    function as they load the rows, on a model with a chat template, and the gate scores them so
+    (``appliance.frames_as_chat``)."""
     if shape in ("text", "messages", "tasks"):
         return row
     if shape not in _ANSWERS:
@@ -1123,9 +1177,15 @@ def _hub_libraries(data: str) -> Any:
         import datasets
         import datasets.config
     except ImportError:
+        from actuator import engine
+
         raise DataRefusal(
-            f"{data}: reading a Hugging Face Hub dataset needs the datasets library, which "
-            f"comes with the trl extra: pip install 'actuator-train[trl]'"
+            f"{data}: reading a Hugging Face Hub dataset needs the datasets library, which the "
+            f"training engine installs: install the training engine for {engine.for_words()} "
+            f"from the app, or run {engine.command()}.",
+            code="engine_missing",
+            facts={"engine": None, "for": engine.for_words(), "part": True},
+            remedies=({"addon": engine.ADDON}, {"command": engine.command()}),
         ) from None
     return datasets
 
@@ -1358,9 +1418,15 @@ def _fetch_tasks(spec: str, name: str, revision: str | None) -> tuple[Path, bool
         from huggingface_hub import HfApi, constants, snapshot_download
         from huggingface_hub.errors import HfHubHTTPError
     except ImportError:
+        from actuator import engine
+
         raise DataRefusal(
             f"{spec}: fetching a task set from the Hugging Face Hub needs huggingface_hub, which "
-            f"comes with the trl extra: pip install 'actuator-train[trl]'"
+            f"the training engine installs: install the training engine for "
+            f"{engine.for_words()} from the app, or run {engine.command()}.",
+            code="engine_missing",
+            facts={"engine": None, "for": engine.for_words(), "part": True},
+            remedies=({"addon": engine.ADDON}, {"command": engine.command()}),
         ) from None
     subject, named = f"the task set {name}", "owner/name, then @revision"
     unasked: Exception | None = None
@@ -1537,7 +1603,7 @@ def _parquet(path: Path, keys: Collection[str]) -> tuple[str, list[Any]]:
     except ImportError:
         raise DataRefusal(
             f"{path}: Parquet needs pyarrow, which comes with the trl extra: "
-            f"pip install 'actuator-train[trl]'"
+            f"{install_command('trl')}"
         ) from None
     try:
         digest = "sha256:" + _file_sha256(path)
@@ -1824,6 +1890,40 @@ def with_system_prompt(rows: Validated, text: str) -> Validated:
     return replace(rows, rows=out)
 
 
+def prompted(rows: Validated) -> Validated:
+    """``rows`` as on-policy distillation reads them: each with a ``prompt`` for the student to
+    answer, TRL's ``DistillationTrainer``'s one required column (1.14.2
+    ``distillation_trainer.py:339-345``). A conversation becomes TRL's conversational
+    prompt-completion form, the turns before its last assistant turn as the prompt and that turn
+    as the completion, so the student answers what the conversation asked and the held-out check
+    scores the conversation's own answer, as it scores a completion. Prompt-completion and
+    prompt-only rows already have a prompt and are returned as they are; any other shape is
+    refused (it has nothing to ask)."""
+    if rows.shape in ("prompt-completion", "prompt-only"):
+        return rows
+    if rows.shape != "messages":
+        raise DataRefusal(
+            f"{rows.path}: holds {rows.shape} rows, and distillation on the student's own answers "
+            f"needs a prompt in each example for the student to answer; give prompts (with or "
+            f"without answers) or conversations"
+        )
+    out = []
+    for number, row in enumerate(rows.rows, start=1):
+        turns = list(row["messages"])
+        last = next(
+            (i for i in range(len(turns) - 1, -1, -1) if turns[i].get("role") == "assistant"), None
+        )
+        if not last:  # no assistant turn, or nothing asked before the first one
+            raise DataRefusal(
+                f"{rows.path}: example {number} has no assistant reply after a question, so "
+                f"there is nothing for the student to answer; every conversation needs at least "
+                f"one question and its reply"
+            )
+        kept = {key: value for key, value in row.items() if key != "messages"}
+        out.append({**kept, "prompt": turns[:last], "completion": [turns[last]]})
+    return replace(rows, shape="prompt-completion", rows=out)
+
+
 def near_duplicates(
     rows: Sequence[Mapping[str, Any]], *, shape: str, threshold: float = 0.9
 ) -> list[int]:
@@ -1845,7 +1945,7 @@ def near_duplicates(
     except ImportError:
         raise DataRefusal(
             "finding near-duplicate rows needs the datasketch library, which comes with the trl "
-            "extra: pip install 'actuator-train[trl]'"
+            f"extra: {install_command('trl')}"
         ) from None
     index = MinHashLSH(threshold=threshold, num_perm=128)
     kept: dict[int, MinHash] = {}
@@ -1993,6 +2093,12 @@ def mix(
     return mixed, out, record
 
 
+def distinct_examples(rows: Sequence[Mapping[str, Any]], shape: str) -> int:
+    """How many distinct examples ``rows`` of ``shape`` hold, told apart as :func:`split` tells
+    them apart (:func:`_content`)."""
+    return len({_content(row, shape) for row in rows})
+
+
 def _content(row: Mapping[str, Any], shape: str) -> str:
     """What tells copies apart: the fields a row of ``shape`` trains and is judged on, and its
     images by their bytes, never their names (two rows with one text and other images are two
@@ -2015,9 +2121,15 @@ def _interleaved(
     try:
         import datasets
     except ImportError:
+        from actuator import engine
+
         raise DataRefusal(
-            "mixing datasets by weight needs the datasets library, which comes with the trl "
-            "extra: pip install 'actuator-train[trl]'"
+            f"mixing datasets by weight needs the datasets library, which the training engine "
+            f"installs: install the training engine for {engine.for_words()} from the app, or "
+            f"run {engine.command()}.",
+            code="engine_missing",
+            facts={"engine": None, "for": engine.for_words(), "part": True},
+            remedies=({"addon": engine.ADDON}, {"command": engine.command()}),
         ) from None
     total = sum(weights)
     picked = datasets.interleave_datasets(
@@ -2041,7 +2153,12 @@ def split(
     ``provenance``, a reward's column, a prompt-only row's ``tools``), which would make copies
     distinct; a row's images count by their bytes (:func:`_content`), and a task by its place in
     the task set, so no task is in two parts. ``dev`` 0 holds out no development rows, and the
-    result has no ``dev``."""
+    result has no ``dev``.
+
+    The unseen part holds each distinct example once, its first copy: the held-out check judges
+    every unseen row as one example, so a copy judged again would count one example twice in
+    the comparison and in its significance test. The other copies are in no part (set aside:
+    neither trained on nor judged); :func:`write_split` records how many."""
     groups: dict[str, list[int]] = {}
     for index, row in enumerate(rows):
         groups.setdefault(_content(row, shape), []).append(index)
@@ -2071,7 +2188,8 @@ def split(
     parts = {
         "train": order[n_dev + n_unseen :],
         **({"dev": order[:n_dev]} if n_dev else {}),
-        "unseen": order[n_dev : n_dev + n_unseen],
+        # one copy of each distinct example: each is judged once
+        "unseen": [group[:1] for group in order[n_dev : n_dev + n_unseen]],
     }
     return {name: sorted(i for group in groups_ for i in group) for name, groups_ in parts.items()}
 
@@ -2097,7 +2215,10 @@ def write_split(
     it holds ``"revision_verified": false`` only where :attr:`Validated.revision_verified` is
     false (the receipt's data block carries it). ``mix`` (:func:`mix`'s record),
     ``near_duplicates`` (what :func:`near_duplicates` left out) and ``system_prompt`` (the text
-    :func:`with_system_prompt` wrote into the rows) are recorded when given. Rows that name files
+    :func:`with_system_prompt` wrote into the rows) are recorded when given, and
+    ``copies_set_aside``, the rows in no part, where there are any: copies of a held-back example
+    (:func:`split` keeps one copy of each in the unseen part; :func:`mix` leaves out a source's
+    training copy of another source's held-back row), neither trained on nor judged. Rows that name files
     add what they name: ``images`` (:attr:`Validated.images`) where rows carry images, ``tasks``
     (:attr:`Validated.tasks`) for a task set, and ``content`` (:attr:`Validated.content`) for
     either; a task set's ``source.path`` is its resolved form (:func:`_task_set`), whatever
@@ -2118,6 +2239,7 @@ def write_split(
     for name, indices in parts.items():
         lines = "".join(json.dumps(_held(rows, i, folder)) + "\n" for i in indices)
         (out / f"{name}.jsonl").write_text(lines, encoding="utf-8")
+    set_aside = len(rows.rows) - len({i for indices in parts.values() for i in indices})
     record = {
         "schema": SPLIT_SCHEMA,
         "source": {
@@ -2141,6 +2263,7 @@ def write_split(
         **({"mix": dict(mix)} if mix else {}),
         **({"near_duplicates": dict(near_duplicates)} if near_duplicates else {}),
         **({"system_prompt": system_prompt} if system_prompt else {}),
+        **({"copies_set_aside": set_aside} if set_aside > 0 else {}),
         **parts,
         "contamination": (
             decontaminate(

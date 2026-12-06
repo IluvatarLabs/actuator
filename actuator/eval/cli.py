@@ -38,7 +38,7 @@ import sys
 from importlib.metadata import version
 from pathlib import Path
 
-from actuator.errors import ActuatorRefusal
+from actuator.errors import ActuatorRefusal, install_command
 
 __all__ = ["COMMAND", "HELP", "add_arguments", "run"]
 
@@ -122,37 +122,18 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def _resolve_artifact(path: str) -> str:
-    """Resolve a bare run directory to its exported model/adapter folder; leave model dirs as-is."""
+    """A run's folder as the model it kept (``quantize.kept_model``, the one rule export, push,
+    chat and the app find a run's model by); a model or adapter folder, or anything else, as it
+    is."""
     model = Path(path)
     if (model / "config.json").is_file() or (model / "adapter_config.json").is_file():
         return path
     if model.is_dir():
-        candidates: list[Path] = []
-        if (model / "receipt.json").is_file():
-            from actuator.audit.receipt import read_receipt
+        from actuator.actuators.quantize import kept_model
 
-            exported = read_receipt(model).get("export") or {}
-            recorded_path = exported.get("path") if exported.get("performed") else None
-            if recorded_path:
-                rec = Path(str(recorded_path))
-                candidates.extend([rec, model / rec.name])
-            kept = exported.get("kept") or {}
-            if kept.get("path"):
-                kept_p = Path(str(kept["path"]))
-                candidates.extend([kept_p, model / kept_p.name])
-        candidates.extend(
-            [
-                model / "export-native",
-                model / "export-adapter",
-                model / "export-native.scoring",
-                model / "adapter",
-            ]
-        )
-        for cand in candidates:
-            if cand.is_dir() and (
-                (cand / "config.json").is_file() or (cand / "adapter_config.json").is_file()
-            ):
-                return str(cand)
+        found = kept_model(model)
+        if found is not None:
+            return str(found[0])
     return path
 
 
@@ -187,7 +168,7 @@ def run(args: argparse.Namespace) -> int:
     except ModuleNotFoundError as exc:  # PackageNotFoundError is one
         raise ActuatorRefusal(
             f"actuator eval needs the [trl] extra ({exc.name} is not installed): "
-            f'pip install "actuator-train[trl]"'
+            f"{install_command('trl')}"
         ) from exc
     if args.batch_size is not None and args.batch_size < 1:
         raise ActuatorRefusal(

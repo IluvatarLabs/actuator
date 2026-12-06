@@ -28,14 +28,15 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import IO, Any
 
 from actuator.cli._render import labelled, render_refusal
-from actuator.errors import ActuatorRefusal
+from actuator.errors import ActuatorRefusal, install_command
 
 __all__ = [
     "CHECKPOINTS_DIR",
@@ -48,6 +49,7 @@ __all__ = [
     "check",
     "check_before_download",
     "check_gpus",
+    "first_on_sigterm",
     "inside_launch",
     "needs_subprocess",
     "pin_one_card",
@@ -71,7 +73,7 @@ except Exception:
     print(
         "actuator: Unsloth failed to import (the error above), so the unsloth engine cannot "
         "train here; nothing was trained and this run's verdict is unknown. Install or repair "
-        "Unsloth with: pip install 'actuator-train[unsloth]', or train on Actuator's own engine "
+        f"Unsloth with: {install_command('unsloth')}, or train on Actuator's own engine "
         "(training.engine: actuator).",
         file=sys.stderr,
     )
@@ -358,10 +360,10 @@ def request_stop(run_dir: str | Path) -> Path:
         )
     if trains_to_end(run):
         raise ActuatorRefusal(
-            f"The run in {run} trains on the mlx engine, which cannot stop early: stop and keep "
-            f"works on every other engine. This run trains to its end and is then "
-            f"judged; `actuator explain {run} --plain` says how it did once it ends. Nothing was "
-            f"stopped."
+            f"The run in {run} trains on this Mac's engine (mlx), whose runs cannot be stopped "
+            f"and kept: it trains to its end and is then judged, and `actuator explain {run} "
+            f"--plain` says how it did once it ends. Ctrl-C in its window ends it without keeping "
+            f"a model. Nothing was stopped."
         )
     stop = run / STOP_FILE
     stop.touch()
@@ -532,10 +534,14 @@ def _run_single_process(args: Any, recipe: Any) -> int:
     if pinned:
         print(pinned, flush=True)
 
+    # The refusals that need only the recipe and the model's config first (the memory check
+    # reads no example), then those that read the examples (rows with images, a chat template's
+    # turns), then the plan, which reads and cuts them all; the model is downloaded after.
     with writes_to(Path(os.devnull) if plain else None):
         cards = check(recipe, 1, fsdp_offload=False)
-        _refuse_before_spending(recipe, args)
         check_before_download(recipe, cards, 1, offload=False, eval_mode=_eval_mode_of(recipe, args))
+        _refuse_before_spending(recipe, args)
+    _plan_run(args)
 
     run_dir = report_dir(args, recipe)
     overwrite = bool(getattr(args, "overwrite", False))
@@ -562,12 +568,22 @@ def _run_single_process(args: Any, recipe: Any) -> int:
             export_mode=export_mode,
             canary=canary,
             judge=judge,
+            **({"held": args.held_out} if hasattr(args, "held_out") else {}),
         )
         return _result_exit_code(result)
 
     from actuator.recipes.flows import run_recipe
 
     return run_recipe(args)
+
+
+def _plan_run(args: Any) -> None:
+    """The run's plan (``_main._cmd_run``'s ``plan_run``: what it holds back, read and cut, and
+    the plan said), made after the refusals that need only the recipe and the model's config and
+    before anything is downloaded; nothing where the caller made it already (``held_out``)."""
+    hook = getattr(args, "plan_run", None)
+    if hook is not None and not hasattr(args, "held_out"):
+        hook()
 
 
 def relaunch(args: Any, recipe: Any) -> int:
@@ -599,7 +615,12 @@ def _relaunch(args: Any, recipe: Any) -> int:
             print(pinned, flush=True)
     with writes_to(Path(os.devnull) if plain else None):
         cards = check(recipe, gpus, fsdp_offload=offload)
+    # As on one process: the memory check (the model's config alone) before the refusals that
+    # read the examples, then the plan, then the download.
+    check_before_download(recipe, cards, gpus, offload=offload, eval_mode=eval_mode)
+    with writes_to(Path(os.devnull) if plain else None):
         _refuse_before_spending(recipe, args)
+    _plan_run(args)
     if server:
         _refuse_taken_port()
     train_on = (cards[:-1] if server else cards)[:gpus]
@@ -620,13 +641,21 @@ def _relaunch(args: Any, recipe: Any) -> int:
         target_root, new_run_id=getattr(args, "new_run_id", None)
     )
     args.claimed = run_dir
+    # The split every kind of run trains from and is judged on, written here, by the process
+    # that measures and judges, and handed to the training it launches (SPLIT_ENV).
+    from actuator.recipes import pipeline
+
+    held = args.held_out if hasattr(args, "held_out") else pipeline.plan_held_out(recipe)
+    named = recipe.transform.dataset
+    recipe, advisory = pipeline.write_held_out(recipe, held, run_dir, processes=gpus)
+    pipeline._ADVISED[:] = [advisory]  # for the receipt after_training writes
+    handed = recipe.transform.dataset if recipe.transform.dataset != named else None
     refused_file = getattr(flows, "REFUSED_FILE", "refused.txt")
     (run_dir / refused_file).unlink(missing_ok=True)
     log = run_dir / TRAINING_LOG if plain else None
     config = (
         _accelerate_config(recipe, train_on, offload=offload, plain=plain) if gpus > 1 else None
     )
-    check_before_download(recipe, cards, gpus, offload=offload, eval_mode=eval_mode)
 
     if eval_mode != "none" and hasattr(flows, "measure_reference"):
         doing = "getting its scores first, to compare yours against (downloading it if needed) ..."
@@ -643,6 +672,13 @@ def _relaunch(args: Any, recipe: Any) -> int:
                     ending[0] = " already measured"
         except flows.ChildFailed as failed:
             return _crashed(failed.log, failed.ended)
+    else:
+        # Nothing to measure first, so the model is fetched here alone: once, before the
+        # training processes start, which then read it from the cache.
+        (run_dir / flows.PHASES_FILE).write_text("", encoding="utf-8")
+        getting = "the model (downloading it if needed) ..."
+        with saying(labelled("Getting", [getting])[0] if plain else None, log):
+            flows.download_phase(recipe, run_dir)
     argv = _run_argv(args, recipe)
     unsloth = recipe.trainer_settings.engine == "unsloth"
     if gpus > 1:
@@ -674,6 +710,7 @@ def _relaunch(args: Any, recipe: Any) -> int:
             else {}
         ),
         **playing(),
+        **({pipeline.SPLIT_ENV: str(handed)} if handed else {}),
     }
     if log is not None:
         env.setdefault("PYTHONUNBUFFERED", "1")
@@ -742,7 +779,7 @@ def _discard_scored(folder: Path) -> None:
         )
 
 
-def pin_one_card(*, plain: bool = False) -> str | None:
+def pin_one_card(*, plain: bool = False, apply: bool = True) -> str | None:
     """One process trains on one GPU: on a machine with several visible, the first of them
     (``CUDA_VISIBLE_DEVICES``'s first entry when it is set) becomes the only one this process
     and its children see, before CUDA starts here. Otherwise transformers wraps the model in
@@ -750,13 +787,17 @@ def pin_one_card(*, plain: bool = False) -> str | None:
     (5.15.0 ``training_args.py:1778``, ``:1898-1904``; ``trainer.py:2459-2465``) while the
     receipt records one process; Unsloth 2026.10.8 forces one card for the same reason.
     Inside a launch the launcher chose the cards. Returns the line
-    that says so (``plain``: without the card's id), or ``None`` when nothing changed."""
+    that says so (``plain``: without the card's id), or ``None`` when nothing changed.
+    ``apply=False`` (a dry run, the app's preview, which runs in the server's own process)
+    returns the line and changes nothing: only the process that trains is pinned, so a preview
+    never narrows what the jobs a server starts afterwards can see."""
     if inside_launch():
         return None
     cards = visible_gpus()
     if len(cards) < 2 or os.environ.get("CUDA_VISIBLE_DEVICES") == cards[0][0]:
         return None  # one card, or pinned already (``detect`` is read once per process)
-    os.environ["CUDA_VISIBLE_DEVICES"] = cards[0][0]
+    if apply:
+        os.environ["CUDA_VISIBLE_DEVICES"] = cards[0][0]
     which = "" if plain else f" ({cards[0][0]})"
     return (
         f"Training on one of the {len(cards)} GPUs visible here{which}; --gpus "
@@ -809,7 +850,12 @@ def _refuse_before_spending(recipe: Any, args: Any) -> None:
     if getattr(getattr(recipe, "transform", None), "backend", "trl") != "trl":
         return
     if importlib.util.find_spec("torch") is None or importlib.util.find_spec("trl") is None:
-        return
+        engine = getattr(getattr(recipe, "trainer_settings", None), "engine", None)
+        if engine == "mlx":
+            return  # mlx-lm trains without torch; refuse_unavailable_engine checked it above
+        from actuator.engine import refusal
+
+        raise refusal(engine)
     from actuator.adapters.trl.appliance import refuse_unavailable
 
     refuse_unavailable(recipe)
@@ -887,6 +933,14 @@ def _run_argv(args: Any, recipe: Any) -> list[str]:
         argv += ["--export", str(export_mode)]
     if getattr(args, "canary", False):
         argv.append("--canary")
+    # The controls and early stop typed beside the recipe, which the training reads again from
+    # its file (``train`` writes its own into the recipe it runs).
+    for name in ("preserve_kl", "replay_mix", "adaptive_kl"):
+        value = getattr(args, name, None)
+        if value is not None:
+            argv += [f"--{name.replace('_', '-')}", str(value)]
+    if getattr(args, "early_stop", False):
+        argv.append("--early-stop")
     if getattr(args, "overwrite", False):
         argv.append("--overwrite")
     if getattr(args, "verbose", False):
@@ -909,9 +963,14 @@ def _accelerate_config(
         or not trl.submodule_search_locations
         or not importlib.util.find_spec("accelerate")
     ):
+        from actuator import engine
+
         raise ActuatorRefusal(
-            "--gpus needs the trl extra (accelerate and TRL's launch configs): pip install "
-            "'actuator-train[trl,cuda]'. Nothing was run."
+            "--gpus needs the trl extra (accelerate and TRL's launch configs): "
+            f"{install_command('trl', 'cuda')}. Nothing was run.",
+            code="engine_missing",
+            facts={"engine": None, "for": engine.for_words(), "part": True},
+            remedies=({"addon": engine.ADDON}, {"command": engine.command()}),
         )
     configs = Path(next(iter(trl.submodule_search_locations))) / "accelerate_configs"
     count = len(cards)
@@ -945,12 +1004,14 @@ def check_before_download(
     *,
     offload: bool,
     eval_mode: str = "fast",
-) -> None:
-    """Pre-download GPU memory fit and whole-load checks on the cards the run trains on."""
+) -> dict[str, Any]:
+    """Pre-download memory fit and whole-load checks on the cards the run trains on (on an Apple
+    Silicon Mac, its unified memory); returns the fit's verdict (:func:`_check_fit`), which the
+    plan preview shows."""
     train_on = (cards[:-1] if _serves(recipe) else cards)[:gpus]
     used = train_on or visible_gpus()[:1]  # one process: the card `pin_one_card` left it
     sharded = gpus > 1 and (offload or _shared_or_whole(recipe, train_on)[0] == "fsdp2")
-    _check_fit(recipe, used, offload=offload)
+    verdict = _check_fit(recipe, used, offload=offload)
     _refuse_whole_loads(
         recipe,
         used,
@@ -959,6 +1020,7 @@ def check_before_download(
         quantization=getattr(recipe, "quantization", None),
         eval_mode=eval_mode,
     )
+    return verdict
 
 
 def _shared_or_whole(recipe: Any, cards: list[tuple[str, int | None]]) -> tuple[str, str]:
@@ -999,22 +1061,27 @@ def _shared_or_whole(recipe: Any, cards: list[tuple[str, int | None]]) -> tuple[
     )
 
 
-def _check_fit(recipe: Any, cards: list[tuple[str, int | None]], *, offload: bool) -> None:
-    """Before the download, each GPU's share of the training (``memory.share``, the one figure
-    ``hardware.fits`` reads) against the smallest of ``cards``, the
-    GPUs the run trains on, less a colocated vLLM's share (``hardware.colocated_share``, as
-    ``hardware.fits`` sets it aside). Within it, nothing is said. Above it, a value
-    the user declared (``actuator run``'s recipe, or one typed to ``train``; what ``train`` chose,
-    it fitted already) runs as declared after one line: the share and the card, the per-device
-    batch and accumulation that keep the rows per optimizer step and fit (``memory.fit_batch``),
-    as flags to paste, the ``--low-memory`` share, and ``--fsdp-offload`` by name; Unsloth Studio's
-    rule for a choice the user made, which warns that the model may not fit and proceeds.
-    Refused, exit 2, only where no batch can fit: the share with no activations
+def _check_fit(
+    recipe: Any, cards: list[tuple[str, int | None]], *, offload: bool
+) -> dict[str, Any]:
+    """Before the download, each GPU's share of the training (``memory.share``) against the
+    smallest of ``cards``, the GPUs the run trains on, less a colocated vLLM's share
+    (``hardware.colocated_share``, as ``hardware.fits`` sets it aside); on an Apple Silicon Mac
+    (no ``cards``, the run on the mlx engine or ``training.device: mps``), the plan's share
+    against the memory the Mac lets its graphics use (``hardware.mac_room``, Metal's
+    recommended working set, the wired limit mlx-lm trains in). The verdict is
+    ``hardware.judge``'s, the one rule a plan is judged by. Within it, nothing is said. Above it,
+    a value the user declared (``actuator run``'s recipe, or one typed to ``train``; what
+    ``train`` chose, it fitted already on CUDA) runs as declared after one line: the share and the
+    card, the per-device batch and accumulation that keep the rows per optimizer step and fit
+    (``memory.fit_batch``), as flags to paste, the ``--low-memory`` share, and ``--fsdp-offload``
+    by name; Unsloth Studio's rule for a choice the user made, which warns that the model may not
+    fit and proceeds. Refused, exit 2, only where no batch can fit: the share with no activations
     (``Share.floor``) above the card, the least a step needs, as :func:`_refuse_whole_loads`
     refuses on the least a write needs. The refusal names ``--low-memory``, ``--fsdp-offload`` or
     more GPUs only where the run each leads to on this machine passes this rule and
-    :func:`_refuse_whole_loads` (:func:`_admitted`). No line prints a figure for ``--fsdp-offload``:
-    not these lines where it is named, nor these lines or the route line
+    :func:`_refuse_whole_loads` (:func:`_admitted`). No line prints a figure for
+    ``--fsdp-offload``: not these lines where it is named, nor these lines or the route line
     (:func:`_accelerate_config`) under a typed ``--fsdp-offload``, where they say whether the run
     fits and not by how much. Its estimated share is far below what two runs used, cause unknown:
     one run each of a 10-step LoRA (r 16) SFT, ``actuator train --gpus 2 --fsdp-offload`` on two
@@ -1027,20 +1094,58 @@ def _check_fit(recipe: Any, cards: list[tuple[str, int | None]], *, offload: boo
     ``train`` writes for such a model (``recipes/train._floor_batch``), where the batch is above it;
     nothing where the recipe sets ``trainer_args.auto_find_batch_size`` itself. Where the estimate
     cannot be made it says why on one process (the route line says it on several) and the run
-    proceeds as written. Nothing to check against
-    without the GPUs' memory, on a declared non-CUDA device, or off the TRL backend."""
+    proceeds as written. Nothing to check against without the GPUs' memory, on the CPU, or off
+    the TRL backend.
+
+    Returns the verdict, which the plan preview shows as it is (``_main._estimate``):
+    ``{"fit", "peak_gib", "memory_gib", "reason", "basis"}``, ``fit`` as ``hardware.judge``
+    gives it (``not_checked`` where nothing was checked), ``peak_gib`` the figure compared (each
+    GPU's share at the plan's batch, the least a batch needs where the estimate counts no
+    activations; ``None`` under ``--fsdp-offload`` or where nothing was compared), ``memory_gib``
+    the memory it was compared with (the smallest card, or the Mac's), ``reason`` what the figure
+    is and the verdict, in words, and ``basis`` ``"estimated"`` where a figure was compared
+    (the estimate of this plan; no measurement is catalogued for a plan's settings), else
+    ``None``."""
     from actuator.recipes import hardware, memory
 
-    sizes = [size for _, size in cards]
+    gib = memory.GIB
     settings = recipe.trainer_settings
-    if (
-        recipe.transform.backend != "trl"
-        or not sizes
-        or None in sizes
-        or settings.device not in (None, "cuda")
-    ):
-        return
-    processes, card = len(sizes), min(sizes)
+    mac = not cards and hardware.detect().kind == "mps"
+    sizes: list[int | None] = [size for _, size in cards]
+    if mac and (settings.engine == "mlx" or settings.device == "mps"):
+        sizes = [hardware.mac_room()]
+
+    def verdict(
+        fit: str, figure: int | None, reason: str, card_bytes: int | None = None
+    ) -> dict[str, Any]:
+        shown = None if offload or figure is None else round(figure / gib, 1)
+        return {
+            "fit": fit,
+            "peak_gib": shown,
+            "memory_gib": None if card_bytes is None else round(card_bytes / gib, 1),
+            "reason": reason,
+            "basis": None if shown is None else "estimated",
+        }
+
+    if recipe.transform.backend != "trl":
+        return verdict("not_checked", None, "this run's backend is not checked for memory")
+    if not sizes:
+        return verdict(
+            "not_checked", None, "this run trains on the processor, whose memory is not checked"
+        )
+    if None in sizes:
+        return verdict(
+            "not_checked",
+            None,
+            "this Mac did not say how much of its memory its graphics may use"
+            if mac
+            else "the graphics card did not report its memory",
+        )
+    if not mac and settings.device not in (None, "cuda"):
+        return verdict(
+            "not_checked", None, f"this run trains on {settings.device}, whose memory is not checked"
+        )
+    processes, card = len(sizes), min(size for size in sizes if size is not None)
     vllm, whose = hardware.colocated_share(
         {
             "training": {
@@ -1057,7 +1162,7 @@ def _check_fit(recipe: Any, cards: list[tuple[str, int | None]], *, offload: boo
         s = memory.as_loaded(config, memory.settings_of(recipe))
         # The estimate raises Unavailable only from the model's config and its count, which this
         # first call reads; the later calls, on the same config, cannot.
-        e = memory.estimate(config, s)
+        judged = hardware.judge(config, s, card, room, processes, offload=offload)
     except memory.Unavailable as why:
         if processes == 1:
             print(
@@ -1065,22 +1170,31 @@ def _check_fit(recipe: Any, cards: list[tuple[str, int | None]], *, offload: boo
                 f"proceeds as written.",
                 flush=True,
             )
-        return
-    here = memory.share(e, processes, card, offload=offload)
-    if here.need is not None and here.need <= room:
-        return
-    gib = memory.GIB
-    smallest = "the GPU's" if processes == 1 else "the smallest GPU's"
-    against = f"{smallest} {card / gib:.1f} GiB" + (
-        f" less the {vllm:g} of it {whose}" if vllm else ""
+        return verdict("not_checked", None, f"there is no memory estimate for it ({why})", card)
+    e = memory.estimate(config, s)
+    here, low = judged.here, judged.low
+    where = "in this Mac's unified memory" if mac else here.where
+    # The plan's figure and what it is, in words, for the verdict's reason.
+    figure = here.floor if here.need is None else here.need
+    takes = (
+        "is held "
+        if offload
+        else f"takes {'at least' if here.need is None else 'about'} {figure / gib:.1f} GiB "
     )
-    low = (
-        memory.share(
-            memory.estimate(config, memory.low_memory(s)), processes, card, offload=offload
+    said = f"By the memory estimate, this plan ({memory.basis(s)}) {takes}{where}" + (
+        " before its activations, which the estimate does not count for this model"
+        if here.need is None
+        else ""
+    )
+    if mac:
+        against = f"the {card / gib:.1f} GiB of memory this Mac lets its graphics use"
+    else:
+        smallest = "the GPU's" if processes == 1 else "the smallest GPU's"
+        against = f"{smallest} {card / gib:.1f} GiB" + (
+            f" less the {vllm:g} of it {whose}" if vllm else ""
         )
-        if memory.low_keys(s)
-        else None
-    )
+    if judged.fit == "fits":
+        return verdict("fits", here.need, f"{said}, within {against}.", card)
     off = (
         memory.share(e, processes, card, offload=True)
         if processes > 1 and not offload and _offload_problem(recipe, processes) is None
@@ -1102,7 +1216,7 @@ def _check_fit(recipe: Any, cards: list[tuple[str, int | None]], *, offload: boo
             named.append("--fsdp-offload keeps the parameters in CPU memory")
         # Every GPU this machine lets the run train on (`visible_gpus` reads them once, before
         # the launch narrows them), less the vLLM server's.
-        every = visible_gpus()[: -1 if _serves(recipe) else None]
+        every = [] if mac else visible_gpus()[: -1 if _serves(recipe) else None]
         wide = [size for _, size in every]
         if not offload and len(every) > processes and None not in wide:
             more = memory.share(e, len(every), min(wide))
@@ -1123,14 +1237,28 @@ def _check_fit(recipe: Any, cards: list[tuple[str, int | None]], *, offload: boo
         remedies = (
             "; ".join([*named, "or train a smaller model"]) if named else "Train a smaller model"
         )
+        figures = {"memory_gib": round(card / gib, 1)} if mac else {"gpu_gib": round(card / gib, 1)}
+        # On a Mac a step outside training may be what does not fit (`memory.Estimate.after`):
+        # the Mac engine's fuse and scoring in 16 bits, the general engine's load.
+        step = memory.outside(s) if processes == 1 and e.after > e.floor else None
+        said_step = (
+            f"training takes{at(here.floor, ' at least ')} {where} before any batch is counted "
+            f"({held}), more than {against}, so no per-device batch fits and the run would fail "
+            f"after the download"
+            if step is None
+            else f"{step} takes{at(here.floor, ' at least ')} {where}, more than {against}, so "
+            + (
+                "the run would stop after training, before its result is saved and judged"
+                if s.engine == "mlx"
+                else "the run would fail as it loads the model, after the download"
+            )
+        )
         raise ActuatorRefusal(
-            f"By the memory estimate, training takes{at(here.floor, ' at least ')} "
-            f"{here.where} before any batch is counted ({held}), more than {against}, so no "
-            f"per-device batch fits and the run would fail after the download. {remedies}. "
-            f"Nothing was run.",
+            f"By the memory estimate, {said_step}. {remedies}. Nothing was run.",
             code="out_of_memory",
             # The figures the sentence prints (none under --fsdp-offload, `at`).
-            facts={"device": "cuda", "gpu_gib": round(card / gib, 1)}
+            facts={"device": "mps" if mac else "cuda"}
+            | figures
             | ({} if offload else {"need_gib": round(here.floor / gib, 1)}),
             remedies=(
                 [{"recipe": "low-memory"}] if any(n.startswith("--low-memory") for n in named)
@@ -1154,18 +1282,30 @@ def _check_fit(recipe: Any, cards: list[tuple[str, int | None]], *, offload: boo
             print(
                 f"The memory estimate counts no activations for this model's layers, so whether "
                 f"{s.batch} {'example at a time fits' if s.batch == 1 else 'examples at a time fit'} "
-                f"{here.where} is found when training starts{rung}. Proceeding as written.",
+                f"{where} is found when training starts{rung}. Proceeding as written.",
                 flush=True,
             )
-        return
+        return verdict(
+            "not_checked",
+            here.floor,
+            f"{said}, within {against}; whether {s.batch} "
+            f"{'example at a time fits' if s.batch == 1 else 'examples at a time fit'} is found "
+            f"when training starts.",
+            card,
+        )
     steps = settings.gradient_accumulation_steps or 1
     rows = s.batch * steps * processes
+    found = (
+        memory.fit_batch(config, s, processes, card, room, offload=offload)
+        if memory.refittable(s.kind, recipe.trainer_args)
+        else None
+    )
     if not memory.refittable(s.kind, recipe.trainer_args):
         pair = (
             "the per-device batch is not lowered here: trainer_args.steps_per_generation fixes "
             "GRPO's generation batch to it"
         )
-    elif (found := memory.fit_batch(config, s, processes, card, room, offload=offload)) is None:
+    elif found is None:
         pair = (
             f"no per-device batch that divides {s.batch}, down to {memory.least_batch(s.kind)}, "
             f"fits"
@@ -1184,11 +1324,29 @@ def _check_fit(recipe: Any, cards: list[tuple[str, int | None]], *, offload: boo
     if off:
         named.append("--fsdp-offload keeps the parameters in CPU memory")
     print(
-        f"By the memory estimate, training needs{at(here.need, ' about ')} {here.where} "
-        f"({memory.basis(s)}), more than {against}, so it may run out of GPU memory once training "
-        f"starts, after the download and the original model's measurement. {'; '.join(named)}. "
-        f"Proceeding as written.",
+        f"By the memory estimate, training needs{at(here.need, ' about ')} {where} "
+        f"({memory.basis(s)}), more than {against}, so it may run out of "
+        f"{'memory' if mac else 'GPU memory'} once training starts, after the download and the "
+        f"original model's measurement. {'; '.join(named)}. Proceeding as written.",
         flush=True,
+    )
+    ways = []
+    if found is not None:
+        batch, factor = found[0].batch, s.batch // found[0].batch
+        ways.append(
+            f"{batch} {'example' if batch == 1 else 'examples'} at a time with "
+            f"{steps * factor} steps of accumulation{at(found[2].need, ' take about ')}"
+            + (", which fits" if not offload else " fits")
+        )
+    if judged.fit == "fits_low_memory" and low is not None and low.need is not None:
+        ways.append(f"with Low Memory it takes{at(low.need, ' about ')}, which fits")
+    return verdict(
+        judged.fit,
+        here.need,
+        f"{said}, more than {against}, so it may run out of memory once training starts"
+        + (f"; {'; '.join(ways)}" if ways else "")
+        + ".",
+        card,
     )
 
 
@@ -1831,6 +1989,10 @@ def writes_to(log: Path | None) -> Iterator[None]:
         yield
 
 
+STOP_AGAIN = 0.2
+"""Seconds between the calls :func:`first_on_sigterm` makes once a stop has come."""
+
+
 class _Stopped(BaseException):
     """SIGTERM, raised in this process so that the ``finally`` blocks stopping what it started
     run (Python's default SIGTERM ends the process without them)."""
@@ -1859,3 +2021,47 @@ def stops_on_sigterm() -> Iterator[None]:
         raise SystemExit(128 + signal.SIGTERM) from None  # if the signal has not ended it yet
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_DFL if previous is None else previous)
+
+
+@contextlib.contextmanager
+def first_on_sigterm(call: Callable[[], None]) -> Iterator[None]:
+    """For the block, inside :func:`stops_on_sigterm`: a SIGTERM starts a thread that calls
+    ``call`` at once and again every :data:`STOP_AGAIN` seconds until the block is left, and is
+    then raised here as before. For a block that waits on threads an exception raised here
+    cannot end, where ``call`` ends what they are doing: a model download
+    (``recipes/pipeline.download_phase`` with ``adapters/trl/methods.abort_fetch``), which
+    otherwise kept the process downloading until the files under way were whole or the sender's
+    patience ran out (the Job API's cancel kills after :data:`STOP_GRACE`: 59 s from the app's
+    Cancel to the job's end, measured). Again and again, because one of those threads may only
+    begin what ``call`` ends after ``call`` has run (a file whose transfer opens a moment after
+    the stop). The stop itself is unchanged: the same exception, the same ``finally`` blocks, the
+    same signal death. On a thread of its own, so that ``call`` may wait for a lock this thread
+    holds.
+
+    Nothing changes where SIGTERM is not :func:`stops_on_sigterm`'s to raise, nor off the main
+    thread, where Python lets no handler be set."""
+    if (
+        threading.current_thread() is not threading.main_thread()
+        or signal.getsignal(signal.SIGTERM) is not _raise_stopped
+    ):
+        yield
+        return
+    left = threading.Event()
+
+    def until_left() -> None:
+        call()
+        while not left.wait(STOP_AGAIN):
+            call()
+
+    def stop(signum: int, frame: object) -> None:
+        try:
+            threading.Thread(target=until_left, name="actuator-stop", daemon=True).start()
+        finally:
+            _raise_stopped(signum, frame)
+
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        yield
+    finally:
+        left.set()
+        signal.signal(signal.SIGTERM, _raise_stopped)

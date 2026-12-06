@@ -873,7 +873,7 @@ wheels = [
 
 [[package]]
 name = "actuator-train"
-version = "0.2.2"
+version = "0.2.3"
 source = { editable = "." }
 dependencies = [
     { name = "pydantic" },
@@ -909,6 +909,7 @@ dev = [
     { name = "optuna", version = "5.0.0", source = { registry = "https://pypi.org/simple" } },
     { name = "playwright" },
     { name = "pytest" },
+    { name = "python-multipart" },
     { name = "ruff" },
 ]
 docs = [
@@ -933,12 +934,18 @@ merge = [
     { name = "mergekit" },
 ]
 mlx = [
+    { name = "accelerate" },
     { name = "datasets" },
     { name = "datasketch" },
     { name = "huggingface-hub" },
     { name = "math-verify" },
     { name = "mlx-lm", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine != 'arm64' and extra == 'extra-14-actuator-train-dev' and extra == 'extra-14-actuator-train-heretic') or (platform_machine != 'arm64' and extra == 'extra-14-actuator-train-heretic' and extra == 'extra-14-actuator-train-search') or (platform_machine != 'arm64' and extra == 'extra-14-actuator-train-rl' and extra == 'extra-14-actuator-train-vllm-export') or (platform_machine != 'arm64' and extra == 'extra-14-actuator-train-vllm' and extra == 'extra-14-actuator-train-vllm-export') or (sys_platform != 'darwin' and extra == 'extra-14-actuator-train-dev' and extra == 'extra-14-actuator-train-heretic') or (sys_platform != 'darwin' and extra == 'extra-14-actuator-train-heretic' and extra == 'extra-14-actuator-train-search') or (sys_platform != 'darwin' and extra == 'extra-14-actuator-train-rl' and extra != 'extra-14-actuator-train-search' and extra == 'extra-14-actuator-train-vllm-export') or (sys_platform != 'darwin' and extra != 'extra-14-actuator-train-search' and extra == 'extra-14-actuator-train-vllm' and extra == 'extra-14-actuator-train-vllm-export') or (sys_platform != 'darwin' and extra != 'extra-14-actuator-train-heretic' and extra == 'extra-14-actuator-train-rl' and extra == 'extra-14-actuator-train-vllm-export') or (sys_platform != 'darwin' and extra != 'extra-14-actuator-train-heretic' and extra == 'extra-14-actuator-train-vllm' and extra == 'extra-14-actuator-train-vllm-export')" },
     { name = "mlx-lm-lora", marker = "(platform_machine == 'arm64' and sys_platform == 'darwin') or (platform_machine != 'arm64' and extra == 'extra-14-actuator-train-dev' and extra == 'extra-14-actuator-train-heretic') or (platform_machine != 'arm64' and extra == 'extra-14-actuator-train-heretic' and extra == 'extra-14-actuator-train-search') or (platform_machine != 'arm64' and extra == 'extra-14-actuator-train-rl' and extra == 'extra-14-actuator-train-vllm-export') or (platform_machine != 'arm64' and extra == 'extra-14-actuator-train-vllm' and extra == 'extra-14-actuator-train-vllm-export') or (sys_platform != 'darwin' and extra == 'extra-14-actuator-train-dev' and extra == 'extra-14-actuator-train-heretic') or (sys_platform != 'darwin' and extra == 'extra-14-actuator-train-heretic' and extra == 'extra-14-actuator-train-search') or (sys_platform != 'darwin' and extra == 'extra-14-actuator-train-rl' and extra != 'extra-14-actuator-train-search' and extra == 'extra-14-actuator-train-vllm-export') or (sys_platform != 'darwin' and extra != 'extra-14-actuator-train-search' and extra == 'extra-14-actuator-train-vllm' and extra == 'extra-14-actuator-train-vllm-export') or (sys_platform != 'darwin' and extra != 'extra-14-actuator-train-heretic' and extra == 'extra-14-actuator-train-rl' and extra == 'extra-14-actuator-train-vllm-export') or (sys_platform != 'darwin' and extra != 'extra-14-actuator-train-heretic' and extra == 'extra-14-actuator-train-vllm' and extra == 'extra-14-actuator-train-vllm-export')" },
+    { name = "peft" },
+    { name = "sentencepiece" },
+    { name = "torch" },
+    { name = "transformers", extra = ["serving"] },
+    { name = "trl", extra = ["vlm"] },
 ]
 rl = [
     { name = "math-verify" },
@@ -978,24 +985,22 @@ vllm-export = [
 requires-dist = [
     { name = "accelerate", marker = "extra == 'trl'", specifier = ">=1.15,<1.16" },
     { name = "actuator-train", extras = ["trl"], marker = "extra == 'cuda'" },
+    { name = "actuator-train", extras = ["trl"], marker = "extra == 'mlx'" },
     { name = "bitsandbytes", marker = "sys_platform == 'linux' and extra == 'cuda'", specifier = ">=0.50,<0.51" },
-    { name = "datasets", marker = "extra == 'mlx'", specifier = ">=4.7,<5.1" },
     { name = "datasets", marker = "extra == 'trl'", specifier = ">=4.7,<5.1" },
-    { name = "datasketch", marker = "extra == 'mlx'", specifier = ">=2.0,<3" },
     { name = "datasketch", marker = "extra == 'trl'", specifier = ">=2.0,<3" },
     { name = "fastapi", marker = "extra == 'app'", specifier = ">=0.115" },
     { name = "flash-linear-attention", marker = "sys_platform == 'linux' and extra == 'cuda'", specifier = ">=0.4.1,<0.5" },
     { name = "hatchling", marker = "extra == 'dev'", specifier = ">=1.24" },
     { name = "heretic-llm", marker = "extra == 'heretic'", url = "https://github.com/p-e-w/heretic/archive/0146b2760f42cf2c70d6c213b4aa5c916c5cb911.zip" },
     { name = "httpx", marker = "extra == 'dev'", specifier = ">=0.27" },
-    { name = "huggingface-hub", marker = "extra == 'mlx'", specifier = ">=1.0" },
+    { name = "huggingface-hub", marker = "extra == 'mlx'", specifier = ">=1.20" },
     { name = "kernels", marker = "sys_platform == 'linux' and extra == 'cuda'", specifier = ">=0.16,<0.17" },
     { name = "liger-kernel", marker = "sys_platform == 'linux' and extra == 'cuda'", specifier = ">=0.8.2,<0.9" },
     { name = "llmcompressor", marker = "extra == 'vllm-export'", specifier = ">=0.14" },
     { name = "lm-eval", extras = ["hf", "ifeval"], marker = "extra == 'eval'", specifier = ">=0.4.12,<0.5" },
     { name = "lm-format-enforcer", marker = "extra == 'grammar'", url = "https://github.com/noamgat/lm-format-enforcer/archive/817f944fcc8851917c40300a47f62d1defc3ffc3.zip" },
     { name = "markitdown", extras = ["docx", "pdf"], marker = "extra == 'documents'", specifier = ">=0.1.9,<0.2" },
-    { name = "math-verify", marker = "extra == 'mlx'", specifier = ">=0.5.2" },
     { name = "math-verify", marker = "extra == 'rl'", specifier = ">=0.5.2" },
     { name = "math-verify", marker = "extra == 'trl'", specifier = ">=0.5.2" },
     { name = "mergekit", marker = "extra == 'merge'", specifier = ">=0.1.5,<0.2" },
@@ -1009,6 +1014,7 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2.9,<3" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
     { name = "python-multipart", marker = "extra == 'app'", specifier = ">=0.0.12" },
+    { name = "python-multipart", marker = "extra == 'dev'", specifier = ">=0.0.12" },
     { name = "pyyaml", specifier = ">=6,<7" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.4" },
     { name = "sentencepiece", marker = "extra == 'trl'", specifier = ">=0.1.98,<0.3.0" },

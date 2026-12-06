@@ -26,6 +26,7 @@ __all__ = [
     "loader_names",
     "loaders",
     "stored_in_4bit",
+    "trains",
     "unquantized",
 ]
 
@@ -48,6 +49,33 @@ def loader_names(kind: str | None, *, images: bool = False) -> tuple[str, str]:
         return "AutoModelForImageTextToText", "AutoProcessor"
     model = "AutoModelForSequenceClassification" if kind == "reward" else "AutoModelForCausalLM"
     return model, "AutoTokenizer"
+
+
+def trains(config: Any, kind: str | None) -> bool | None:
+    """Whether a model whose ``config.json`` is ``config`` (a dict) loads for a run of ``kind``
+    on text rows, by the test the class :func:`loader_names` names makes itself (transformers
+    5.15.1 ``models/auto/auto_factory.py:355-356``): its model type in that class's mapping
+    (``models/auto/modeling_auto.py``), or remote code whose ``auto_map`` names the class. The
+    run's own check asks the same of the loaded configuration before anything is spent
+    (``trl/appliance._refuse_quantized_base``); this reads only the file, so the default model
+    can be chosen by it (``recipes/hardware.default_model``). ``None`` where it cannot be told:
+    transformers not installed, or a configuration that names no model type."""
+    model_type = config.get("model_type") if hasattr(config, "get") else None
+    if not isinstance(model_type, str):
+        return None
+    try:
+        from transformers.models.auto import modeling_auto
+    except ImportError:
+        return None
+    named, _ = loader_names(kind)
+    if named in (config.get("auto_map") or {}):
+        return True
+    mapping = (
+        modeling_auto.MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING_NAMES
+        if named == "AutoModelForSequenceClassification"
+        else modeling_auto.MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
+    )
+    return model_type in mapping
 
 
 def loaders(
@@ -432,7 +460,12 @@ def holds_processor(folder: str | Path) -> bool:
 
     The name is read from transformers, never typed here: at the pin a processor's save writes
     ``processor_config.json`` (``processing_utils.py:1171``) and a tokenizer's save writes none,
-    so a text run's export, whatever its model, does not hold it."""
-    from transformers.utils import PROCESSOR_NAME
+    so a text run's export, whatever its model, does not hold it. Where transformers is not
+    installed (the base install, which exports with a converter of the person's own), the name
+    it writes at the pin is read."""
+    try:
+        from transformers.utils import PROCESSOR_NAME
+    except ImportError:
+        PROCESSOR_NAME = "processor_config.json"  # transformers 5.15.1 utils/__init__.py
 
     return (Path(folder) / PROCESSOR_NAME).is_file()

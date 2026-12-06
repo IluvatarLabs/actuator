@@ -472,6 +472,9 @@ def test_gguf_tools_offline_refuses_without_network_and_cache_fallback_works(
     cached = tmp_path / "cache" / "actuator" / "llama.cpp" / "convert" / "convert_hf_to_gguf.py"
     cached.parent.mkdir(parents=True)
     cached.write_text("# stub", encoding="utf-8")
+    # A copy counts only once it matches the pinned list: this stub is the list here.
+    blob = _gguf_tools._digest("convert", b"# stub")
+    monkeypatch.setattr(_gguf_tools, "_CONVERTER", f"{blob} 6 convert_hf_to_gguf.py")
     assert quantize._tools() == tmp_path / "cache" / "actuator" / "llama.cpp"
 
 
@@ -503,6 +506,19 @@ def test_gguf_locate_tools_prefers_complete_cache_over_partial_prefix_and_quanti
     (cache_root / "bin" / f"llama-quantize{exe}").write_text("#!/bin/sh\n", encoding="utf-8")
     cache_ppl = cache_root / "bin" / f"llama-perplexity{exe}"
     cache_ppl.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    # A copy counts only once it matches the pinned list: the cache's stubs are the list here,
+    # so the prefix's lone llama-quantize is an incomplete copy of the programs.
+    stub = b"#!/bin/sh\n"
+    blob = _gguf_tools._digest("convert", b"# stub\n")
+    monkeypatch.setattr(_gguf_tools, "_CONVERTER", f"{blob} 7 convert_hf_to_gguf.py")
+    monkeypatch.setattr(_gguf_tools, "_asset", lambda: ("stub.tar.gz", "0" * 64))
+    digest = _gguf_tools._digest("bin", stub)
+    monkeypatch.setattr(
+        _gguf_tools,
+        "_BINARIES",
+        {"stub.tar.gz": f"{digest} 10 llama-perplexity{exe}\n{digest} 10 llama-quantize{exe}"},
+    )
 
     # Zero-arg locate_tools() and capability-filtered locate_tools() both pick the complete cache dir.
     assert _gguf_tools.locate_tools() == cache_root
@@ -543,3 +559,75 @@ def test_attention_model_problem_surfaces_gated_repo_refusal_directly(monkeypatc
     assert "gated" in msg or "access" in msg or "token" in msg
     assert exc_info.value.code == "gated_model"
     assert exc_info.value.remedies
+
+
+def test_gguf_tools_wraps_interrupted_download_and_corrupt_archive_into_refusal(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import http.client
+    import tarfile
+    import urllib.request
+
+    from actuator.actuators import _gguf_tools, quantize
+    from actuator.errors import ActuatorRefusal
+
+    # 1. Interrupted HTTP download raises OSError (not raw IncompleteRead) and maps to refusal.
+    def incomplete_urlopen(*_a, **_kw):
+        raise http.client.IncompleteRead(b"partial", expected=100)
+
+    monkeypatch.setattr(urllib.request, "urlopen", incomplete_urlopen)
+    with pytest.raises(OSError, match="interrupted"):
+        _gguf_tools._download("https://example.invalid/llama.tar.gz", tmp_path / "dl.tar.gz")
+
+    # 2. Corrupt archive raises OSError (not raw TarError/EOFError).
+    corrupt = tmp_path / "corrupt.tar.gz"
+    corrupt.write_bytes(b"not a valid gzip tar archive")
+    with pytest.raises(OSError, match="could not extract"):
+        _gguf_tools._extract_stripped(corrupt, tmp_path / "out-corrupt")
+
+    # Truncated gzip stream inside a tar.gz triggers EOFError -> OSError.
+    import hashlib
+
+    good_tar = tmp_path / "good.tar.gz"
+    sample = tmp_path / "payload.bin"
+    sample.write_bytes(b"".join(hashlib.sha256(str(i).encode()).digest() for i in range(512)))
+    with tarfile.open(good_tar, "w:gz") as bundle:
+        bundle.add(sample, arcname="pkg/payload.bin")
+    raw_tar = good_tar.read_bytes()
+    truncated = tmp_path / "truncated.tar.gz"
+    truncated.write_bytes(raw_tar[: len(raw_tar) // 2])
+    with pytest.raises(OSError, match="could not extract"):
+        _gguf_tools._extract_stripped(truncated, tmp_path / "out-trunc")
+
+    # 3. quantize.gguf_tools surfaces ensure_tools OSError as export_tools_missing refusal.
+    monkeypatch.setattr(sys, "prefix", str(tmp_path / "empty-venv"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    monkeypatch.delenv("ACTUATOR_OFFLINE", raising=False)
+    monkeypatch.setattr(_gguf_tools, "_asset", lambda: ("llama-test.tar.gz", "0" * 64))
+    with pytest.raises(ActuatorRefusal) as exc_info:
+        quantize.gguf_tools(["q4_k_m"], verbose=False)
+    assert exc_info.value.code == "export_tools_missing"
+
+
+def test_merge_load_reads_training_precision_dtype_from_receipt(tmp_path: Path) -> None:
+    from actuator.actuators import quantize
+    from actuator.audit.receipt import write_receipt
+
+    run_dir = tmp_path / "run"
+    adp_dir = run_dir / "export-adapter"
+    adp_dir.mkdir(parents=True)
+    (adp_dir / "adapter_config.json").write_text(
+        json.dumps({"base_model_name_or_path": "org/base-model"}), encoding="utf-8"
+    )
+    write_receipt(
+        run_dir,
+        {
+            "schema": "actuator.receipt/v1",
+            "run": {"id": "run", "model": "org/base-model", "transform": "sft", "seed": 0},
+            "provenance": {"original_sources": {}},
+            "training": {"precision": {"dtype": "bfloat16", "autocast": True}},
+        },
+    )
+    loaded = quantize._merge_load(run_dir, adp_dir)
+    assert loaded["dtype"] == "bfloat16"

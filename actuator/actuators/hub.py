@@ -4,11 +4,13 @@ with a model card written from its receipt.
 The Hub's own client does the work, as Unsloth's, Axolotl's and TRL's pushes do it:
 ``HfApi.create_repo``, ``upload_folder`` for the model and ``upload_file`` for the card
 (huggingface_hub 1.32.0 ``hf_api.py:4650,5876,5689``). What is uploaded is the gated export, never
-a run's working files: given a run directory, its ``export-native``; given a run's
-``export-native``, that; given any other directory (another export, an adapter), that directory
-as it is, but for a run's log (``cli/launch.TRAINING_LOG``), which no upload holds. The card is
-TRL's shape (``ModelCardData`` with ``base_model`` unless the model was a
-local directory, ``library_name`` and ``tags``; TRL 1.14.2 ``trainer/base_trainer.py:156-160``,
+a run's working files: given a run directory, the model it kept (``quantize.kept_model``: its
+``export-native``, or ``export-adapter``, the LoRA adapter kept alone); given that model, itself;
+given any other directory (another export, an adapter), that directory as it is, but for a run's
+log (``cli/launch.TRAINING_LOG``), which no upload holds. A model the run's gate held back goes
+only with ``--export-anyway``. The card is TRL's shape (``ModelCardData`` with ``base_model``
+unless the model was a local directory, ``library_name`` and ``tags``, PEFT's for an adapter;
+TRL 1.14.2 ``trainer/base_trainer.py:156-160``,
 ``trainer/utils.py:352-359``) with the receipt's plain sentences as its text
 (:func:`actuator.audit.narrate.render_receipt_plain`, what ``actuator explain --plain`` prints),
 so a card says nothing the run's own record does not.
@@ -22,28 +24,59 @@ from actuator.errors import ActuatorRefusal
 
 __all__ = ["push"]
 
+_HELD = (
+    "This run's gate blocked export: it held this model back, and the model was uploaded anyway "
+    "(`actuator push --export-anyway`), by the choice of the person who uploaded it."
+)
+"""The sentence a held model's card carries, as an export of one carries its record
+(``cli/artifact.BLOCKED_RECORD``)."""
+
 
 def _what(artifact_dir: Path, *, export_anyway: bool = False) -> tuple[Path, Path | None, bool]:
     """The folder to upload, the run whose receipt writes its card (``None``: no card), and
-    whether the upload overrides a blocked ship-gate."""
-    from actuator.actuators.quantize import is_blocked_export, run_export
+    whether its run's gate held it back. A run's model is found by the one rule export, chat and
+    judging use (``quantize.kept_model``: given a run's folder, the model it kept; given that
+    model, itself) and checked as ``actuator export`` checks it (``quantize.run_adapter``,
+    ``quantize.run_export``): its bytes against the receipt, and a model the gate held back
+    (or any other model inside a run whose gate blocked its export, ``quantize.held_back_by``)
+    refused unless ``export_anyway`` (``--export-anyway``), the person's own choice."""
+    from actuator.actuators.quantize import (
+        held_back_by,
+        kept_model,
+        refuse_held,
+        run_adapter,
+        run_export,
+    )
+    from actuator.recipes.flows import SCORED_EXPORT
 
-    associated = run_export(artifact_dir, export_anyway=export_anyway)
-    if associated is not None:
-        run, folder = associated
-        blocked = is_blocked_export(run, folder)
-        if export_anyway and not blocked:
+    candidate = artifact_dir
+    if (candidate / "receipt.json").is_file():
+        found = kept_model(candidate)
+        if found is None:
             raise ActuatorRefusal(
-                f"--export-anyway pushes a model a run's gate blocked (that run's "
-                f"export-native.scoring or adapter), and {artifact_dir} is not one. Leave out "
-                f"--export-anyway. Nothing was uploaded."
+                f"The run in {candidate} kept no model to upload (`actuator explain {candidate}` "
+                f"says how it ended). Nothing was uploaded."
             )
-        return folder, run, blocked
-    if export_anyway:
+        candidate = found[0]
+    held: bool | None = None
+    adapter = run_adapter(candidate, export_anyway=export_anyway)
+    if adapter is not None:
+        run, folder, held = adapter
+    else:
+        associated = run_export(candidate, export_anyway=export_anyway)
+        if associated is not None:
+            run, folder = associated
+            held = folder.name == SCORED_EXPORT
+        elif (blocked := held_back_by(candidate)) is not None:  # another model in such a run
+            refuse_held(blocked, candidate, export_anyway=export_anyway)
+            run, folder, held = blocked, candidate, True
+    if export_anyway and not held:
         raise ActuatorRefusal(
-            f"--export-anyway pushes a model a run's gate blocked, and {artifact_dir} is not a "
-            f"recognized run artifact. Leave out --export-anyway. Nothing was uploaded."
+            f"--export-anyway uploads a model a run's gate held back, and {artifact_dir} is not "
+            f"one. Leave out --export-anyway. Nothing was uploaded."
         )
+    if held is not None:
+        return folder, run, held
     if not artifact_dir.is_dir() or not any(artifact_dir.iterdir()):
         raise ActuatorRefusal(
             f"{artifact_dir} is not a directory with a model in it. Give a run's directory, its "
@@ -53,11 +86,12 @@ def _what(artifact_dir: Path, *, export_anyway: bool = False) -> tuple[Path, Pat
     return artifact_dir, None, False
 
 
-def _card(
-    run_dir: Path, repo_id: str, *, adapter: bool = False, blocked: bool = False
-) -> str:
-    """The model card: TRL/PEFT metadata and the receipt's plain sentences, each a paragraph, with
-    ``explain``'s warning first when the record does not verify."""
+def _card(run_dir: Path, repo_id: str, *, adapter: bool = False, held: bool = False) -> str:
+    """The model card: TRL's metadata (PEFT's for a LoRA adapter, ``adapter``: ``library_name``
+    ``peft`` and the ``lora`` tag, as PEFT's own card writes them) and the receipt's plain
+    sentences, each a paragraph, with ``explain``'s warning first when the record does not
+    verify, and, for a model its run's gate held back (uploaded with ``--export-anyway``), a
+    sentence saying so (:data:`_HELD`)."""
     from huggingface_hub import ModelCardData
 
     from actuator.audit import narrate
@@ -84,15 +118,9 @@ def _card(
         if base
         else ""
     )
-    blocked_note = (
-        "Note: this run's ship-gate blocked export; this model was uploaded explicitly with "
-        "`actuator push --export-anyway`."
-        if blocked
-        else ""
-    )
     sentences = [
         *([narrate.PLAIN_UNVERIFIED] if problems else []),
-        *([blocked_note] if blocked_note else []),
+        *([_HELD] if held else []),
         *narrate.render_receipt_plain(document),
     ]
     body = "\n\n".join(part for part in (origin, *sentences) if part)
@@ -100,25 +128,20 @@ def _card(
 
 
 def push(
-    artifact_dir: str | Path,
-    repo_id: str,
-    *,
-    private: bool = True,
-    export_anyway: bool = False,
+    artifact_dir: str | Path, repo_id: str, *, private: bool = True, export_anyway: bool = False
 ) -> str:
     """Upload ``artifact_dir`` to the Hub repository ``repo_id`` (created when it does not exist,
     private unless ``private=False``), with a model card from the run's receipt when it has one.
+    A model its run's gate held back is uploaded only with ``export_anyway`` (:func:`_what`).
     Returns the repository's address."""
     from huggingface_hub import HfApi
     from huggingface_hub.errors import HfHubHTTPError
 
-    from actuator.actuators.quantize import is_adapter_dir
+    from actuator.actuators.quantize import is_adapter
 
-    folder, run, blocked = _what(Path(artifact_dir), export_anyway=export_anyway)
+    folder, run, held = _what(Path(artifact_dir).expanduser(), export_anyway=export_anyway)
     card = (
-        _card(run, repo_id, adapter=is_adapter_dir(folder), blocked=blocked)
-        if run is not None
-        else None
+        _card(run, repo_id, adapter=is_adapter(folder), held=held) if run is not None else None
     )
     api = HfApi()
     try:

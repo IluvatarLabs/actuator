@@ -11,7 +11,7 @@
 # Docker, which it neither installs nor starts). It changes nothing outside that directory
 # (no PATH or shell-profile edits) apart from uv's download cache, sends no telemetry, and uses the network only for uv's installer, the Python
 # build uv downloads, the package indexes (PyPI, download.pytorch.org), the Actuator source,
-# and llama.cpp's pinned release and heretic's pinned commit on GitHub.
+# and llama.cpp's pinned release and source files and heretic's pinned commit on GitHub.
 # Uninstall: delete the directory.
 #
 #   sh install.sh --source PATH_OR_URL [--constraints FILE] [--dir DIR]
@@ -39,15 +39,11 @@ UV_VERSION=0.13.1
 # Within pyproject.toml's requires-python (>=3.11); the version Actuator is tested with
 # (README.md), and the one scripts/clean_install_check.sh prefers.
 PYTHON=3.12
-# llama.cpp's stable release v0.7.0 (github.com/ggml-org/llama.cpp/releases)
-# is its build b11669, commit 620d222. Its converter (convert_hf_to_gguf.py, conversion/ and
-# gguf-py) runs under Actuator's own Python, as Unsloth's and Axolotl's exports run it: llama.cpp's
-# requirements pin transformers 4.57.6, which cannot read the tokenizer files the training stack's
-# transformers 5 writes, and [trl] installs everything the converter imports. Its llama-quantize
-# comes prebuilt. Each binary archive's sha256 is the one GitHub publishes for the release asset
-# (the release page; the API's `digest`).
-LLAMA_CPP=b11669
-LLAMA_CPP_COMMIT=620d2225cc436ab0b001e3200e590e3b286ef9ab
+# llama.cpp's GGUF converter and prebuilt llama-quantize are put in place by the Actuator this
+# installs (python -m actuator.actuators._gguf_tools, step 3), the way an export fetches them when
+# they are missing: actuator/actuators/_gguf_tools.py holds the release they are pinned to and the
+# hash of every file, checks each before it is used, and replaces a copy that fails, so this
+# script carries no copy of either.
 # The opt-in environments, each called by Actuator as a separate program. llm-compressor cannot
 # share Actuator's environment: 0.14.0.1, the current release on PyPI, requires
 # compressed-tensors==0.19.0, where vLLM 0.30.0 requires compressed-tensors==0.17.0 (its
@@ -74,10 +70,6 @@ die() { echo "actuator install: $*" >&2; exit 1; }
 say() { printf '  %-10s %s\n' "$1" "$2"; }
 # Megabytes (10^6 bytes) as gigabytes, to the nearest tenth.
 gb() { t=$(( ($1 + 50) / 100 )); echo "$((t / 10)).$((t % 10))"; }
-# A file's sha256: coreutils' sha256sum on Linux, shasum on macOS.
-sha256() {
-  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
-}
 # Prints the command so it pastes as one: arguments holding a space, bracket or @ quoted. A
 # failure ends the install with FAILED's sentence.
 run() {
@@ -301,22 +293,8 @@ main() {
     command -v docker >/dev/null 2>&1 || say docker "not on PATH: a task set's tasks run in Docker containers, which this installer neither installs nor starts; install Docker (docs.docker.com/engine/install) before training on one"
   fi
   say extras "$EXTRAS: $EXTRAS_WHY"
-  # llama-quantize runs on the CPU, so the CPU build is the one for every backend.
-  case "$OS-$ARCH" in
-    Darwin-arm64) LLAMA_ASSET=llama-$LLAMA_CPP-bin-macos-arm64.tar.gz
-      LLAMA_SHA256=dbed55493d72bc1ba2babc8770d669c2289b5bc4ee9fb2a4dfc158d45b7d13fd ;;
-    Linux-x86_64) LLAMA_ASSET=llama-$LLAMA_CPP-bin-ubuntu-x64.tar.gz
-      LLAMA_SHA256=cf07c1c112d709bd67e522017471de57ed0ec8bea031d732c5422351c07f65ac ;;
-    Linux-aarch64) LLAMA_ASSET=llama-$LLAMA_CPP-bin-ubuntu-arm64.tar.gz
-      LLAMA_SHA256=9ac6fda2058d35677608a06f751a50122ddfa4ce0ddb7f084466b8e79b6d4a99 ;;
-    *) LLAMA_ASSET="" LLAMA_SHA256="" ;;
-  esac
   GGUF=$DIR/llama.cpp
-  if [ -n "$LLAMA_ASSET" ]; then
-    say gguf "llama.cpp $LLAMA_CPP (release v0.7.0) in $GGUF, for actuator export --gguf: its converter, run by Actuator's own Python, and its prebuilt llama-quantize ($LLAMA_ASSET)"
-  else
-    say gguf "none: llama.cpp publishes no prebuilt llama-quantize for $OS $ARCH; actuator export --gguf will need --converter"
-  fi
+  say gguf "$GGUF, for actuator export --gguf: llama.cpp's converter, run by Actuator's own Python, and its prebuilt llama-quantize, at the release Actuator pins, every file checked against Actuator's list (Actuator fetches them on Linux and Apple Silicon Macs; it does not fetch the export tools on Windows yet, so there the file is made in WSL)"
   if [ "$WITH_LLMCOMPRESSOR" -eq 1 ]; then
     say compressor "llm-compressor $LLMCOMPRESSOR in $DIR/llm-compressor, an environment of its own (its pins cannot share Actuator's), for actuator export --vllm"
   fi
@@ -412,12 +390,10 @@ main() {
        [ "$FREE" -ge "$NEED" ] || die "this install downloads up to about $(gb "$DOWNLOAD") GB and takes about $(gb "$NEED") GB on disk, and the disk it installs on has $(gb "$FREE") GB free; free some space on that disk, then try again" ;;
   esac
   # The phases, one line each: the tools beside Actuator are a phase only where there are some.
-  EXTRA=
-  [ -z "$LLAMA_ASSET" ] || EXTRA="llama.cpp's GGUF converter and llama-quantize"
-  [ "$WITH_LLMCOMPRESSOR" -eq 0 ] || EXTRA="${EXTRA:+$EXTRA, }llm-compressor"
-  [ "$WITH_HERETIC" -eq 0 ] || EXTRA="${EXTRA:+$EXTRA, }heretic"
-  STEPS=3
-  [ -z "$EXTRA" ] || STEPS=4
+  EXTRA="llama.cpp's GGUF converter and llama-quantize"
+  [ "$WITH_LLMCOMPRESSOR" -eq 0 ] || EXTRA="$EXTRA, llm-compressor"
+  [ "$WITH_HERETIC" -eq 0 ] || EXTRA="$EXTRA, heretic"
+  STEPS=4
 
   command -v curl >/dev/null 2>&1 || die "curl is needed to fetch uv"
   say step "1/$STEPS: the installer and Python"
@@ -475,31 +451,15 @@ main() {
       -c "$DIR/constraints.txt" "actuator-train[$EXTRAS] @ $SOURCE"
   fi
 
-  [ -z "$EXTRA" ] || say step "3/$STEPS: the tools beside Actuator: $EXTRA"
-  if [ -n "$LLAMA_ASSET" ]; then
-    if [ "$UPDATING" -eq 1 ] && [ -x "$GGUF/bin/llama-quantize" ] && [ -f "$GGUF/convert/convert_hf_to_gguf.py" ]; then
-      say gguf "reusing existing llama.cpp toolchain in $GGUF"
-    else
-      FAILED="llama.cpp's export tools could not be downloaded; check this computer's internet connection and that its disk has room, then try again"
-      run mkdir -p "$GGUF/bin" "$GGUF/convert"
-      run curl -LsSf -o "$GGUF/bin.tar.gz" \
-        "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_CPP/$LLAMA_ASSET"
-      if [ "$DRY_RUN" -eq 0 ] && [ "$(sha256 "$GGUF/bin.tar.gz")" != "$LLAMA_SHA256" ]; then
-        die "$LLAMA_ASSET does not match the sha256 its release publishes ($LLAMA_SHA256): the download is damaged or was altered"
-      fi
-      run tar -xzf "$GGUF/bin.tar.gz" -C "$GGUF/bin" --strip-components=1
-      run rm "$GGUF/bin.tar.gz"
-      if [ "$DRY_RUN" -eq 0 ] && [ "$OS" = Linux ]; then
-        OUT=$("$GGUF/bin/llama-quantize" 2>&1 || echo "exit status $?")
-        case $OUT in *usage:*) ;; *) say gguf "llama-quantize does not start on this computer ($(printf '%s\n' "$OUT" | head -n 1)), and actuator export --gguf needs it; install the package that brings what it lacks (for libgomp.so.1, libgomp1 on Debian and Ubuntu, libgomp on Fedora)" ;; esac
-      fi
-      run curl -LsSf -o "$GGUF/src.tar.gz" \
-        "https://github.com/ggml-org/llama.cpp/archive/$LLAMA_CPP_COMMIT.tar.gz"
-      SRC=llama.cpp-$LLAMA_CPP_COMMIT
-      run tar -xzf "$GGUF/src.tar.gz" -C "$GGUF/convert" --strip-components=1 \
-        "$SRC/convert_hf_to_gguf.py" "$SRC/conversion" "$SRC/gguf-py"
-      run rm "$GGUF/src.tar.gz"
-    fi
+  say step "3/$STEPS: the tools beside Actuator: $EXTRA"
+  # -I: the Actuator just installed, never a checkout in the folder this runs from. Running this
+  # script asks for the download, from GitHub, as it asks for every package above, so the Hugging
+  # Face offline switches (which stop an export fetching the tools unasked) do not apply here.
+  FAILED="llama.cpp's export tools could not be downloaded and checked; check this computer's internet connection and that its disk has room, then try again"
+  run env HF_HUB_OFFLINE=0 ACTUATOR_OFFLINE=0 "$DIR/bin/python" -I -m actuator.actuators._gguf_tools
+  if [ "$DRY_RUN" -eq 0 ] && [ "$OS" = Linux ] && [ -x "$GGUF/bin/llama-quantize" ]; then
+    OUT=$("$GGUF/bin/llama-quantize" 2>&1 || echo "exit status $?")
+    case $OUT in *usage:*) ;; *) say gguf "llama-quantize does not start on this computer ($(printf '%s\n' "$OUT" | head -n 1)), and actuator export --gguf needs it; install the package that brings what it lacks (for libgomp.so.1, libgomp1 on Debian and Ubuntu, libgomp on Fedora)" ;; esac
   fi
 
   if [ "$WITH_LLMCOMPRESSOR" -eq 1 ] || [ "$WITH_HERETIC" -eq 1 ]; then

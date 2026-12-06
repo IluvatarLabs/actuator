@@ -85,6 +85,7 @@ __all__ = [
     "kept_path",
     "plain_canary",
     "plain_gate",
+    "plain_gate_reason",
     "plain_heldout",
     "plain_results",
     "points",
@@ -529,7 +530,7 @@ def compile_brief(run_dir: str | Path) -> RunBrief:
             None
             if not document.get("heldout")
             else {
-                **document["heldout"],
+                **(_held_out(document) or {}),
                 "outcome": heldout_outcome(
                     document["heldout"],
                     alpha=dict(document.get("ship_gate") or {}).get("alpha", ALPHA),
@@ -1262,7 +1263,7 @@ def plain_results(document: Mapping[str, Any]) -> list[str]:
     """What the trained model scored against the original, in plain sentences: the held-out
     check's (:func:`plain_heldout`) when the receipt holds one, then one per other declared
     property. ``actuator train`` and ``actuator run`` print these as a run's result."""
-    heldout = document.get("heldout")  # None when the receipt holds no held-out block
+    heldout = _held_out(document)  # None when the receipt holds no held-out block
     alpha = document["ship_gate"].get("alpha", ALPHA)
     scores = next(
         (
@@ -1278,6 +1279,17 @@ def plain_results(document: Mapping[str, Any]) -> list[str]:
         for entry in document["preserved"]
         if not (heldout and entry["probe"] == HELDOUT)  # its sentence is the one above
     ]
+
+
+def _held_out(document: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The receipt's held-out block with ``held_back``, how many examples the run held back
+    (the ``data`` block's count from the split record), beside its ``n``, how many of them
+    were judged, so a result names both where a fixed sample of them was judged."""
+    block = document.get("heldout")
+    if not block:
+        return None
+    held_back = (document.get("data") or {}).get("held_back")
+    return {**block, "held_back": held_back} if isinstance(held_back, int) else dict(block)
 
 
 def _unit(block: Mapping[str, Any] | None) -> str:
@@ -1382,10 +1394,322 @@ def plain_gate(document: Mapping[str, Any]) -> str:
         )
     if gate["status"] != "not_applicable":
         raise KeyError(gate["status"])
+    advisory = (document.get("data") or {}).get("split_advisory")
+    if isinstance(advisory, str) and advisory:
+        # Why the run made no check (too few examples, unreadable rows, no reward), not a choice.
+        return f"{advisory} It can still be exported."
     return (
         "The recipe asks for no check that your model kept what the original model could do, "
         "so nothing confirms it did; it can still be exported."
     )
+
+
+def plain_gate_reason(document: Mapping[str, Any]) -> str:
+    """The gate's verdict for a person using the app (the job's documents, ``gate_plain``): for
+    each check, what was compared, on how many examples, and what it found, then what that means
+    for exporting. Made from the receipt's own fields (``ship_gate``'s status and checks, the
+    held-out block's counts, measure and answer check, ``data.held_back``, a property's
+    ``statistics.n``, ``export.kept``), the way :func:`plain_gate` reads them, and naming no
+    statistic, command-line flag or setting key. The command line keeps its own words
+    (:func:`plain_gate`, ``ship_gate.reason``)."""
+    gate = document.get("ship_gate")
+    if not isinstance(gate, Mapping) or not isinstance(gate.get("status"), str):
+        return (
+            "This run's record holds no check of the trained model, so nothing says whether it "
+            "improved."
+        )
+    status = gate["status"]
+    if status == "not_applicable":
+        return (
+            "Nothing was checked: this run did not compare your model with the original, so "
+            "nothing says whether it improved or kept what the original could do, and it did not "
+            "take the export check. It can still be exported."
+        )
+    heldout = _held_out(document) or {}
+    unit = _unit(heldout or None)
+    measures = {
+        "nll": ("how closely each predicts the expected answers", "closer", "further"),
+        "margin": (
+            "how strongly each prefers the chosen answer to the rejected one", "stronger", "weaker"
+        ),
+        "reward": ("the reward their answers earn", "better", "worse"),
+        "task_reward": ("how well each does the tasks, by the tasks' own tests", "better", "worse"),
+        "pairwise_accuracy": (
+            "how often each ranks the chosen answer above the rejected one", "better", "worse"
+        ),
+    }
+    counted = {
+        entry.get("probe"): dict(entry.get("statistics") or {})
+        for entry in document.get("preserved") or ()
+        if isinstance(entry, Mapping)
+    }
+
+    def whole(value: Any) -> bool:
+        return isinstance(value, int) and not isinstance(value, bool)
+
+    def answers(block: Mapping[str, Any], verdict: Any) -> str:
+        """What the answer check (``generation_sanity``) found of the answers the trained model
+        wrote, read as the page reads it (``ui/web/src/answers.ts``: ``readAnswerCheck``,
+        ``failedSentence``): on a failed check, what it did more often than the original (else
+        what it did at all), each answer's problems said together, then the original's count; on
+        a passed one, how many ended properly, and why the check did not count the rest."""
+        sanity = block.get("generation_sanity")
+        n = sanity.get("n_examples") if isinstance(sanity, Mapping) else None
+        if not isinstance(sanity, Mapping) or not whole(n) or n <= 0:
+            return ""
+        each = sanity.get("per_example")
+        rows = list(each) if isinstance(each, Sequence) and not isinstance(each, str) else []
+        listed = len(rows) == n and all(isinstance(row, Mapping) for row in rows)
+        original_checked = listed and any(isinstance(row.get("base"), Mapping) for row in rows)
+        order = ("blank", "unreadable", "repeats", "no_stop")  # worst first, as the page
+
+        def stops(side: str, rate: Any) -> int | None:
+            """How many of ``side``'s answers did not stop; ``None`` where it was not recorded."""
+            if not isinstance(rate, (int, float)) or isinstance(rate, bool):
+                return None
+            if listed and all(
+                isinstance((row.get(side) or {}).get("eos_stopped"), bool) for row in rows
+            ):
+                return sum(1 for row in rows if row[side]["eos_stopped"] is False)
+            return round((1 - rate) * n)
+
+        def count(key: str) -> int | None:
+            value = sanity.get(key)
+            return value if whole(value) else None
+
+        trained = {
+            "blank": count("empty_count_trained"),
+            "unreadable": count("garbage_count_trained"),
+            "repeats": count("loop_count_trained"),
+            "no_stop": stops("trained", sanity.get("eos_rate_trained")),
+        }
+        original = {
+            "blank": count("empty_count_base"),
+            "unreadable": count("garbage_count_base"),
+            "repeats": count("loop_count_base"),
+            "no_stop": stops("base", sanity.get("eos_rate_base")),
+        } if original_checked else dict.fromkeys(order)
+
+        def problems_of(reply: Any) -> tuple[str, ...]:
+            reply = reply if isinstance(reply, Mapping) else {}
+            flags = {
+                "blank": reply.get("empty") is True,
+                "unreadable": reply.get("garbage") is True,
+                "repeats": reply.get("loop") is True,
+                "no_stop": reply.get("eos_stopped") is False,
+            }
+            return tuple(problem for problem in order if flags[problem])
+
+        def did(found: tuple[str, ...], k: int) -> str:
+            """What ``k`` answers that each had ``found`` did (the page's ``did``)."""
+            one = k == 1
+            self_ = "itself" if one else "themselves"
+            if "blank" in found:
+                return "was blank" if one else "were blank"
+            if "unreadable" in found:
+                was = "was unreadable" if one else "were unreadable"
+                if "repeats" in found:
+                    return (
+                        f"{was}, repeating {self_} until the length limit"
+                        if "no_stop" in found
+                        else f"{was} and repeated {self_}"
+                    )
+                return f"{was} and ran on to the length limit" if "no_stop" in found else was
+            if "repeats" in found:
+                return (
+                    f"repeated {self_} until {'it' if one else 'they'} hit the length limit"
+                    if "no_stop" in found
+                    else f"repeated {self_} over and over"
+                )
+            return "ran on to the length limit without stopping"
+
+        def joined(parts: list[str]) -> str:
+            return parts[0] if len(parts) == 1 else f"{', '.join(parts[:-1])} and {parts[-1]}"
+
+        none_said = {
+            "blank": "none was blank",
+            "unreadable": "none was unreadable",
+            "repeats": "none repeated itself",
+            "no_stop": "all stopped",
+        }
+
+        def counted_words(problem: str, k: int) -> str:
+            one = k == 1
+            return f"{k} " + {
+                "blank": "was blank" if one else "were blank",
+                "unreadable": "was unreadable" if one else "were unreadable",
+                "repeats": "repeated itself" if one else "repeated themselves",
+                "no_stop": "did not stop",
+            }[problem]
+
+        if sanity.get("passed") is False:
+            excess = {p: (trained[p] or 0) - (original[p] or 0) for p in order}
+            failed_on = sorted((p for p in order if excess[p] > 0), key=lambda p: -excess[p])
+            failed_on = failed_on or sorted(
+                (p for p in order if trained[p]), key=lambda p: -(trained[p] or 0)
+            )
+            if listed:
+                grouped: dict[tuple[str, ...], int] = {}
+                for row in rows:
+                    found = problems_of(row.get("trained"))
+                    if any(p in failed_on for p in found):
+                        grouped[found] = grouped.get(found, 0) + 1
+                groups = sorted(
+                    grouped.items(), key=lambda item: order.index(item[0][0]) * 10 + len(item[0])
+                )
+            else:
+                groups = [((p,), trained[p] or 0) for p in failed_on]
+            lead = ", but its" if verdict == "generation_warning" else "; its"
+            also = "" if verdict == "generation_warning" else " also"
+            if not groups:
+                return f"{lead} answers{also} failed the answer check on the {n} it wrote"
+            (first, k), *rest = groups
+            said = f"{k} of the {n} it wrote {did(first, k)}" + "".join(
+                f", and {j} {did(found, j)}" for found, j in rest
+            )
+            if original_checked:
+                # Each of the original's answers once, as the trained model's are: an answer
+                # that repeated itself and did not stop is one answer, not two.
+                theirs_grouped: dict[tuple[str, ...], int] = {}
+                for row in rows:
+                    found = problems_of(row.get("base"))
+                    if any(p in failed_on for p in found):
+                        theirs_grouped[found] = theirs_grouped.get(found, 0) + 1
+                had = {p for found in theirs_grouped for p in found}
+                theirs = [
+                    f"{j} {did(found, j)}"
+                    for found, j in sorted(
+                        theirs_grouped.items(),
+                        key=lambda item: order.index(item[0][0]) * 10 + len(item[0]),
+                    )
+                ] + [none_said[p] for p in failed_on if p not in had]
+            else:
+                theirs = [
+                    none_said[p] if original[p] == 0 else counted_words(p, original[p])
+                    for p in failed_on
+                    if original[p] is not None
+                ]
+            versus = (
+                f"; of the original's answers to the same questions, {joined(theirs)}"
+                if theirs
+                else ""
+            )
+            return f"{lead} answers{also} failed the answer check: {said}{versus}"
+        stop_recorded = trained["no_stop"] is not None
+        clean = (
+            sum(1 for row in rows if not problems_of(row.get("trained"))
+                and (row.get("trained") or {}).get("eos_stopped") is True)
+            if listed and stop_recorded
+            else None
+        )
+        if clean == n:
+            return f"; all {n} answers it wrote ended properly"
+        found = [p for p in order if trained[p]]
+        if not found:
+            return (
+                f"; none of the {n} answers it wrote was blank, unreadable or repeated itself "
+                "(whether each stopped on its own was not recorded)"
+                if not stop_recorded
+                else ""
+            )
+        why = (
+            "the original's answers did that as often"
+            if all(original[p] is not None and (trained[p] or 0) <= original[p] for p in found)
+            else f"a difference this small among {n} answers can come by chance"
+        )
+        if clean is not None:
+            return (
+                f"; of the {n} answers it wrote, {clean} ended properly, and the answer check did "
+                f"not count the other {n - clean} against it: {why}"
+            )
+        return (
+            f"; of the {n} answers it wrote, "
+            f"{joined([counted_words(p, trained[p] or 0) for p in found])}, which the answer "
+            f"check did not count against it: {why}"
+        )
+
+    sentences = []
+    for check in gate.get("checks") or ():
+        if not isinstance(check, Mapping):
+            continue
+        verdict, probe = check.get("verdict"), check.get("probe")
+        if probe == HELDOUT:
+            how, up, down = measures.get(
+                str(heldout.get("metric")), ("their scores", "better", "worse")
+            )
+            n, held_back = heldout.get("n"), heldout.get("held_back")
+            on = (
+                f"{n} of the {held_back} {unit} held back from training"
+                if whole(n) and whole(held_back) and held_back > n
+                else f"the {n} {unit} held back from training"
+                if whole(n)
+                else f"the {unit} held back from training"
+            )
+            better, worse, same = (heldout.get(key) for key in ("better", "worse", "ties"))
+        else:
+            how, up, down = "how many questions each gets right", "better", "worse"
+            numbers = counted.get(probe, {})
+            n = numbers.get("n")
+            on = f"the {n} questions of the test {probe}" if whole(n) else f"the test {probe}"
+            better, worse = numbers.get("gains"), numbers.get("losses")
+            same = n - better - worse if whole(n) and whole(better) and whole(worse) else None
+        found = (
+            f"your model was {up} on {better}, {down} on {worse} and the same on {same}"
+            if whole(better) and whole(worse) and whole(same)
+            else "your model was scored beside the original"
+        )
+        # A measure with a size (loss, preference, a continuous reward) is judged by how much
+        # each example moved (``heldout.wilcoxon`` and the range of the mean change), so its
+        # verdict can go against the counts just said: the sentence says what it rests on.
+        weighed = probe == HELDOUT and bool(heldout.get("wilcoxon"))
+        if verdict == "regressed":
+            meant = (
+                ", and weighing how much each one moved, not only which way, the drop is more "
+                "than chance explains, so it did worse than the original"
+                if weighed
+                else ", which is more than chance explains, so it did worse than the original"
+            )
+        elif verdict == "indeterminate":
+            meant = (
+                f", but with so few {unit if probe == HELDOUT else 'questions'} (or the original "
+                "scoring so low) no drop could have shown, so this check could not tell either way"
+            )
+        elif verdict == "held" and check.get("improved"):
+            meant = (
+                ", and weighing how much each one moved, not only which way, the gain is more "
+                "than chance explains, so it did better than the original"
+                if weighed
+                else ", which is more than chance explains, so it did better than the original"
+            )
+        elif verdict == "held":
+            meant = ", so it did not do worse than the original"
+        else:
+            meant = ""
+        tail = answers(heldout, verdict) if probe == HELDOUT else ""
+        sentences.append(
+            f"Actuator compared your model with the original on {on}, by {how}: "
+            f"{found}{meant}{tail}."
+        )
+    held_back = (
+        "So it did not pass the export check, and its export was held back; Export Anyway "
+        "exports the model it scored."
+        if kept_path(document)
+        else "So it did not pass the export check, and it was not exported."
+    )
+    failed = "So it did not pass the export check; it can still be exported, so you can try it."
+    sentences.append(
+        {
+            "certified": "So it passed the export check, and it can be exported.",
+            "blocked": held_back,
+            "regressed": failed,
+            "generation_warning": held_back if gate.get("blocks_export") else failed,
+            "indeterminate": (
+                "So the export check could not tell whether it kept what the original could do; "
+                "it can still be exported."
+            ),
+        }.get(status, "What this check means for exporting is not recorded.")
+    )
+    return " ".join(sentences)
 
 
 def heldout_outcome(block: Mapping[str, Any], *, alpha: float = ALPHA) -> str:
@@ -1483,7 +1807,17 @@ def plain_heldout(
             f"nothing was compared."
         )
 
-    lead = f"On the {block['n']} {unit} you held back{left_out}, "
+    held_back = block.get("held_back")
+    judged = block["n"] + unscored
+    if isinstance(held_back, int) and held_back > judged:  # a fixed sample of them was judged
+        lead = (
+            f"On {block['n']} of the {held_back:,} {unit} you held back (a fixed sample of "
+            f"{judged}"
+            f"{f'; {unscored} of them could not be scored and were left out' if unscored else ''}"
+            f"), "
+        )
+    else:
+        lead = f"On the {block['n']} {unit} you held back{left_out}, "
     checked_gen, n_gen, clean_stopped, loops, warn_text = _sanity_detail(block)
 
     if metric == "nll":

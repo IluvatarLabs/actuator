@@ -32,7 +32,7 @@ def _scorers(evals: Sequence[str], data: str | None) -> tuple[dict[str, Any], di
     ``evals`` name, refused in plain words before any model is loaded."""
     from actuator.eval import heldout
     from actuator.eval.harness import task_problem
-    from actuator.eval.spec import HELDOUT, is_pack, lm_eval_task
+    from actuator.eval.spec import CANARY, HELDOUT, canary_as_check, is_pack, lm_eval_task
     from actuator.probes import load_pack
 
     named = list(dict.fromkeys(evals))
@@ -41,6 +41,12 @@ def _scorers(evals: Sequence[str], data: str | None) -> tuple[dict[str, Any], di
             "Name what to judge the model on with --eval: heldout (your own rows, with --data), "
             "a probe pack (format-invariants, refusals) or lm-eval:<task>. Nothing was judged."
         )
+    if CANARY in named:
+        way = (
+            "a training run makes it, asked for with actuator train DATA --canary; judge here "
+            "with heldout, a probe pack or lm-eval:<task>"
+        )
+        raise ActuatorRefusal(f"{canary_as_check('--eval', way)} Nothing was judged.")
     packs = {name: load_pack(name) for name in named if is_pack(name)}
     tasks = [task for task in map(lm_eval_task, named) if task is not None]
     for task in tasks:
@@ -83,7 +89,12 @@ def _spec(
 ) -> dict[str, Any]:
     """The measurement's spec (``adapters.trl.measure``) for ``model`` with its own tokenizer:
     seed 0, the run's own generation (``appliance.run_profile``) at ``batch_size``."""
+    from actuator.actuators.quantize import adapter_load
+
     profile = None if batch_size is None else {"batch_size": batch_size}
+    # A LoRA adapter (a run's kept alone, or any other: a folder or a Hub repository) is measured
+    # on its original, merged, as its export would be.
+    loads = adapter_load(model)
     return {
         "model": str(model),
         "tokenizer": None,
@@ -91,6 +102,7 @@ def _spec(
         "device": device,
         "dtype": dtype,
         "profile": profile,
+        **(loads or {}),
         **scorers,
         **extra,
     }
@@ -252,6 +264,7 @@ def judge_model(
             held_after,
             verdict=checks[HELDOUT].verdict,
             shown=heldout.examples(scorers["heldout"]["rows"], held_before, held_after),
+            rows=scorers["heldout"]["rows"],
             alpha=gate.alpha,
         )
     )

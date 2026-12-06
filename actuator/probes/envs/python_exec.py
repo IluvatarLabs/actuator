@@ -1,24 +1,87 @@
-"""Built-in ``python-exec`` RL environment: sandboxed Python execution + unit-test pass rate.
+"""Built-in ``python-exec`` RL environment: model-written Python scored by unit tests.
 
-Runs extracted Python code against per-task assertion unit tests in an isolated subprocess
-with strict timeout, stripped environment variables, and POSIX resource caps. Reward is
-the fraction of passing unit tests in ``[0.0, 1.0]``.
+**How a score is decided.** Each test is one ``assert`` line. This process parses it into one
+expression for the child to evaluate and a check it keeps for itself. A separate Python process,
+the child, receives only the code and those expressions; it runs the code, evaluates each
+expression and writes each value as plain data. This process rebuilds the values and makes every
+check itself. The reward is the fraction of tests that pass, in ``[0.0, 1.0]``. The forms:
+
+- ``assert EXPR <op> VALUE`` (or ``VALUE <op> EXPR``, or a chain such as ``0 < EXPR < 10``) for
+  ``==``, ``!=``, ``<``, ``<=``, ``>``, ``>=``, ``in``, ``not in``, and ``is`` / ``is not``
+  with ``None``, ``True`` or ``False``;
+- ``assert EXPR`` and ``assert not EXPR`` (``not`` is applied here, so the child cannot tell
+  which answer is wanted);
+- ``assert math.isclose(EXPR, VALUE, rel_tol=..., abs_tol=...)`` and ``assert abs(EXPR - VALUE)
+  < TOLERANCE`` (or ``<=``), computed here.
+
+``VALUE`` is anything this process can build without running the model's code
+(:func:`_valued`): numbers, text, bytes, ``None``, booleans, lists, tuples, sets and dicts of
+those, ``set(...)``, ``frozenset(...)``, ``tuple(...)``, ``list(...)``, ``dict(...)``,
+``float("inf")`` and the like over them, ``math.inf`` and ``math.pi``, and arithmetic on numbers,
+each value checked against :data:`_LITERAL_ITEMS`, :data:`_SET_ITEMS` and :data:`_INT_BITS`
+before it is built. ``EXPR`` is any expression the child evaluates in the code's namespace
+(``sorted(f(x))``, ``len(f(x))``, ``f(x)[0]``, ``Solution().f(x)``), except one that makes a
+comparison or calls ``isclose`` itself: there the model's objects would decide the outcome inside
+the child. Tests in other forms are refused, by row, before anything is spent
+(:meth:`PythonExecEnvironment.rows_problem`).
+
+Nothing the child says is trusted. It never holds a ``VALUE``, and nothing it writes is read but
+the values its expressions produced, kept as their plain type (a tuple is not a list, a bool is
+not an int, NaN and infinities survive; a NumPy scalar counts as its Python value); a value of
+any other type (an object of a class the model wrote) fails its test, and so does a value past
+:data:`_RESULT_ITEMS`, :data:`_HASHED_ITEMS` or :data:`_MAX_DEPTH`, checked before it is rebuilt, so
+no value keeps this process busy. So whatever the code does inside the child (reaching the
+runner through the call stack or the garbage collector, printing, writing over its result file
+or descriptors, patching modules or builtins, leaving threads or exit hooks, returning an object
+equal to everything, exiting early) earns its answer at most what producing those values
+honestly would. Programming judges and Prime Intellect's ``i3_code`` verifier grade the same way:
+the program's output is compared outside the program. Literals written inside ``EXPR`` itself
+(arguments such as the ``2`` in ``round(f(x), 2)``) are visible to the child; the side holding
+``VALUE`` is not. That holds for each answer as it is scored, not for files the code changes
+(below).
+
+**Limits on the child, set before the code runs.** On Linux and macOS: it may not start any
+other process (``RLIMIT_NPROC`` 0, proved by a test fork that must fail; on Linux this also
+stops new threads), so nothing it starts can outlive it; a CPU-time limit; a 10 MiB cap on each
+file it writes, of which this process reads at most :data:`_RESULT_BYTES` of the result file
+(all of an answer's values together); on Linux a 512 MiB memory cap (``RLIMIT_AS``; macOS
+enforces none). Loading the code and evaluating every expression share one wall-clock limit
+(3 s by default). A value nested more than
+:data:`_MAX_DEPTH` deep fails its test. As root the child first switches to the unprivileged
+account 65534 (``nobody``), because the process limit does not bind root. If any of this cannot
+be had, the run is refused before anything is spent, not scored. On Windows only the wall-clock
+limit applies. Everywhere: an empty temporary folder, and no environment variables but ``PATH``
+and :data:`_ONE_THREAD`.
+
+**What the code can reach.** It runs with the user's account and permissions: it can read,
+change or delete anything that account can (the dataset, saved tokens, Actuator's own installed
+files), use the network and signal the user's other processes. It can import Actuator and read
+the built-in tasks' expected values, so on those tasks it can score by looking answers up
+instead of solving them; a dataset's own tests are in its file, which it can read too. A file
+it changes takes effect wherever that file is loaded next: in every later run, and in the running
+one when the run first loads that file afterwards (a training run first loads
+``torch.utils.serialization`` when it saves). So it can change how later answers are scored, or
+run anything as the user. As root it runs as ``nobody`` (65534), an account other
+programs share: it can do what that account can, and signal that account's processes. Use it only
+with models and data you trust; for anything else, a Docker task set (``harbor:``).
 """
 
 from __future__ import annotations
 
-import hmac
+import ast
 import json
+import math
+import operator
 import os
-import secrets
-import shutil
+import stat
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from actuator.errors import ActuatorRefusal
 from actuator.probes.envs.base import (
     EnvironmentTask,
     RolloutEnvironment,
@@ -34,86 +97,194 @@ __all__ = [
     "run_python_tests",
 ]
 
-_RUNNER_SCRIPT = """
-def _run():
+_ACCOUNT = 65534
+"""The unprivileged account the child switches to when this process runs as root."""
+_FILE_BYTES = 10 * 1024 * 1024
+"""The cap on each file the child writes, its result file included."""
+_RESULT_BYTES = 4 * 1024 * 1024
+"""The most of the result file this process reads: all of an answer's values together, as the
+child writes them. Past it every test of the answer fails. Reading this much plain data, however
+it is arranged, takes this process a fraction of a second."""
+_RESULT_NAME = "result.json"
+_MAX_DEPTH = 100
+"""How deeply a value the child returns may nest; deeper fails its test."""
+_RESULT_ITEMS = 100_000
+"""The most items all of one answer's values may hold together (each token of the child's result
+one item, a ``range`` its length), checked before each value is rebuilt; a value past what is
+left fails its test. Rebuilding and comparing what fits takes this process well under a second."""
+_HASHED_ITEMS = 500
+"""The most items one answer's values may hash while they are rebuilt, at any depth: every member
+of a set or frozenset and every dict key, each counted with everything it holds (a frozenset of
+200 numbers as a member counts 201). Items that all hash alike (whole numbers that are multiples
+of 2**61 - 1, and anything built only of them) are compared with each other, so a set of them
+takes time growing with the square of their number and size: past this, the test fails. The
+largest set or dict in MBPP's and HumanEval's tests holds 12."""
+_SET_ITEMS = 500
+"""The most items one set or dict written in a ``VALUE`` may hold (bounded the same way, with the
+length of a test line)."""
+_LITERAL_ITEMS = 1_000_000
+"""The most a ``VALUE``, and every value built on the way to it, may weigh (:func:`_valued`)."""
+_INT_BITS = 1 << 16
+"""The largest whole number, in bits, that a ``VALUE`` may hold, written out or made by arithmetic."""
+_ONE_THREAD = {name: "1" for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")}
+"""Set for the child: math libraries (NumPy's OpenBLAS) otherwise size their threads and buffers
+by the computer's cores, past the child's memory cap and its ban on new threads, and the code's
+``import numpy`` fails."""
+
+# The child: run as ``python -I -c _RUNNER`` with the job on stdin. Its first line of output
+# is written before the code runs and is the only thing read from its output: ``READY``, or
+# ``REFUSE <reason>`` when a limit cannot be set. Then its output goes to the null device,
+# and the values of the expressions go to ``result.json`` in its folder as a postfix list of
+# tokens per expression (``["v", scalar]``, ``["bytes", hex]``, ``["complex", re, im]``,
+# ``["range", start, stop, step]``, or ``[container, count]`` closing the last ``count``
+# items), so rebuilding them here needs no recursion and its depth is checked as it goes.
+_RUNNER = r'''
+import sys
+
+
+def _confine(job):
+    import os
+
+    if os.name != "posix":
+        return "READY"
+    import resource
+
+    def cap(kind, value):
+        hard = resource.getrlimit(kind)[1]
+        if hard != resource.RLIM_INFINITY:
+            value = min(value, hard)
+        resource.setrlimit(kind, (value, value))
+
+    needed = [path for path in sys.path if path and os.path.isdir(path)]
+    if os.geteuid() == 0:
+        try:
+            os.setgroups([])
+            os.setgid(job["account"])
+            os.setuid(job["account"])
+        except OSError as exc:
+            return "REFUSE root " + str(exc)
+        if os.getuid() == 0 or os.geteuid() == 0:
+            return "REFUSE root"
+        for path in needed:
+            if not os.access(path, os.R_OK | os.X_OK):
+                return "REFUSE unreadable " + path
+    try:
+        cap(resource.RLIMIT_CPU, job["cpu_seconds"])
+        if sys.platform.startswith("linux"):
+            cap(resource.RLIMIT_AS, job["memory_bytes"])
+        cap(resource.RLIMIT_FSIZE, job["file_bytes"])
+        resource.setrlimit(resource.RLIMIT_NPROC, (0, 0))
+    except (OSError, ValueError) as exc:
+        return "REFUSE limit " + str(exc)
+    try:
+        pid = os.fork()
+    except OSError:
+        return "READY"
+    if pid == 0:
+        os._exit(0)
+    os.waitpid(pid, 0)
+    return "REFUSE nproc"
+
+
+def _main():
     import io
     import json
-    import sys
+    import numbers
+    import os
 
-    _open = open
-    _int = int
-    _str = str
-    _len = len
-    _type = type
-    _compile = compile
-    _exec = exec
-    _enumerate = enumerate
-    _loads = json.loads
-    _dumps = json.JSONEncoder().encode
-    _exit = sys.exit
+    dumps = json.JSONEncoder().encode
+    _open, _eval, _isinstance, _int, _float, _complex, _bytes, _str, _type, _len, _range = (
+        open, eval, isinstance, int, float, complex, bytes, str, type, len, range
+    )
 
-    code_path, tests_path = sys.argv[1], sys.argv[2]
+    job = json.loads(sys.stdin.read())
+    sys.stdin.close()
+    sys.stdin = sys.__stdin__ = io.StringIO("")
     sys.argv = ["<solution>"]
-
-    _raw_cfg = sys.stdin.read()
-    try:
-        sys.stdin.close()
-    except Exception:
-        pass
-    sys.stdin = io.StringIO("")
-    sys.__stdin__ = sys.stdin
-
-    _cfg = _loads(_raw_cfg)
-    _result_path = _str(_cfg.get("result_path", ""))
-    _nonce = _str(_cfg.get("nonce", ""))
-    del _raw_cfg, _cfg
-    if not _result_path or not _nonce:
-        _exit(2)
-
-    with _open(code_path, "r", encoding="utf-8") as _fh:
-        source = _fh.read()
-    with _open(tests_path, "r", encoding="utf-8") as _fh:
-        tests = tuple(_loads(_fh.read()))
-
-    def _write_result(passed, total, error):
-        payload = _dumps(
-            {
-                "nonce": _nonce,
-                "passed": _int(passed),
-                "total": _int(total),
-                "error": _str(error),
-            }
-        )
-        with _open(_result_path, "w", encoding="utf-8") as _out:
-            _out.write(payload)
-
-    def _safe_err(exc):
+    # Opened now, before any switch of account, so it is written through this descriptor
+    # whatever the folders above it allow.
+    result = _open(job["result_name"], "w", encoding="utf-8")
+    expressions = []
+    for index, source in enumerate(job["expressions"]):
         try:
-            return f"{_type(exc).__name__}: {_str(exc)}"
-        except BaseException:
-            return _type(exc).__name__
-
-    ns = {}
-    try:
-        _exec(_compile(source, "<solution>", "exec"), ns)
-    except BaseException as exc:
-        _write_result(0, _len(tests), _safe_err(exc))
-        return
-
-    passed = 0
-    errors = []
-    for idx, test_stmt in _enumerate(tests):
-        try:
-            _exec(_compile(test_stmt, f"<test_{idx}>", "exec"), ns)
-            passed += 1
+            expressions.append(compile(source, "<test %d>" % index, "eval"))
         except BaseException as exc:
-            errors.append(f"test {idx}: {_safe_err(exc)}")
+            expressions.append(exc)
+    code = job["code"]
+    status = _confine(job)
+    sys.stdout.write(status + "\n")
+    sys.stdout.flush()
+    if status != "READY":
+        return
+    quiet = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(quiet, 1)
+    os.dup2(quiet, 2)
+    os.close(quiet)
 
-    _write_result(passed, _len(tests), "; ".join(errors[:3]))
+    def tokens(value, out):
+        if value is None or value is True or value is False:
+            out.append(["v", value])
+        elif _isinstance(value, _str):
+            out.append(["v", _str.__str__(value)])
+        elif _isinstance(value, numbers.Integral):
+            out.append(["v", _int(value)])
+        elif _isinstance(value, numbers.Real):
+            out.append(["v", _float(value)])
+        elif _isinstance(value, numbers.Complex):
+            number = _complex(value)
+            out.append(["complex", number.real, number.imag])
+        elif _isinstance(value, (bytes, bytearray, memoryview)):
+            out.append(["bytes", _bytes(value).hex()])
+        elif _isinstance(value, _range):
+            out.append(["range", value.start, value.stop, value.step])
+        elif _type(value).__module__ == "numpy" and getattr(value, "ndim", None) == 0:
+            tokens(value.item(), out)  # a NumPy scalar (numpy.bool_ is no Python number)
+        elif _isinstance(value, dict):
+            count = 0
+            for key, item in value.items():
+                tokens(key, out)
+                tokens(item, out)
+                count += 1
+            out.append(["dict", count])
+        else:
+            for kind in (list, tuple, frozenset, set):
+                if _isinstance(value, kind):
+                    count = 0
+                    for item in value:
+                        tokens(item, out)
+                        count += 1
+                    out.append([kind.__name__, count])
+                    return
+            raise TypeError("produced a " + _type(value).__name__ + ", not a plain value")
 
-if __name__ == "__main__":
-    _run()
-""".strip()
+    def describe(exc):
+        try:
+            return (_type(exc).__name__ + ": " + _str(exc))[:300]
+        except BaseException:
+            return "an error"
+
+    lines = []
+    namespace = {}
+    try:
+        exec(compile(code, "<solution>", "exec"), namespace)
+    except BaseException as exc:
+        lines = [dumps({"error": "the code failed: " + describe(exc)})] * _len(expressions)
+    else:
+        for expression in expressions:
+            try:
+                if _isinstance(expression, BaseException):
+                    raise expression
+                out = []
+                tokens(_eval(expression, namespace), out)
+                lines.append(dumps({"value": out}))
+            except BaseException as exc:
+                lines.append(dumps({"error": describe(exc)}))
+    result.write('{"results": [' + ", ".join(lines) + "]}")
+    result.close()
+
+
+_main()
+'''
 
 
 @dataclass(frozen=True)
@@ -133,6 +304,574 @@ class ExecOutcome:
         return max(0.0, min(1.0, clamped / self.total))
 
 
+# ---------------------------------------------------------------------------
+# Reading a test: the expression the child evaluates and the check kept here
+# ---------------------------------------------------------------------------
+
+
+class _Unsupported(Exception):
+    """A test this environment cannot check soundly; the message says why, in plain words."""
+
+
+_COMPARE: dict[type, Any] = {
+    ast.Eq: operator.eq,
+    ast.NotEq: operator.ne,
+    ast.Lt: operator.lt,
+    ast.LtE: operator.le,
+    ast.Gt: operator.gt,
+    ast.GtE: operator.ge,
+    ast.Is: operator.is_,
+    ast.IsNot: operator.is_not,
+    ast.In: lambda a, b: a in b,
+    ast.NotIn: lambda a, b: a not in b,
+}
+_BUILDERS: dict[str, Any] = {
+    "set": set,
+    "frozenset": frozenset,
+    "tuple": tuple,
+    "list": list,
+    "dict": dict,
+    "float": float,
+    "int": int,
+    "complex": complex,
+    "str": str,
+    "bytes": bytes,
+    "bool": bool,
+    "range": range,
+}
+_MATH_CONSTANTS = {"inf": math.inf, "nan": math.nan, "pi": math.pi, "e": math.e, "tau": math.tau}
+_ARITHMETIC: dict[type, Any] = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+}
+_SEQUENCES = (str, bytes, list, tuple)
+_SIZED = (*_SEQUENCES, set, frozenset, dict, range)
+
+
+class _TooLarge(_Unsupported):
+    """A ``VALUE`` past :data:`_LITERAL_ITEMS`, :data:`_SET_ITEMS` or :data:`_INT_BITS`, refused
+    before it is built."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "it writes out a value too large to check (more than about a million items, a set "
+            f"or dict of more than {_SET_ITEMS:,} items, or a whole number of more than "
+            f"{_INT_BITS:,} bits)"
+        )
+
+
+def _bounded(weight: int) -> int:
+    if weight > _LITERAL_ITEMS:
+        raise _TooLarge
+    return weight
+
+
+def _few(count: int) -> None:
+    if count > _SET_ITEMS:
+        raise _TooLarge
+
+
+def _scalar_weight(value: Any) -> int:
+    """What a number or a text weighs; a whole number past :data:`_INT_BITS` (written in the test
+    or made by its arithmetic) is refused. Every number :func:`_valued` makes passes here."""
+    if isinstance(value, (str, bytes)):
+        return 1 + len(value)
+    if isinstance(value, int):
+        if value.bit_length() > _INT_BITS:
+            raise _TooLarge
+        return 1 + value.bit_length() // 64
+    return 1
+
+
+def _items(nodes: Iterable[ast.AST]) -> tuple[list[Any], int]:
+    """The values of ``nodes`` and one plus their weights, refused as soon as that passes
+    :data:`_LITERAL_ITEMS`, so no more than that is ever held."""
+    items, weight = [], 1
+    for node in nodes:
+        value, size = _valued(node)
+        weight = _bounded(weight + size)
+        items.append(value)
+    return items, weight
+
+
+def _valued(node: ast.AST) -> tuple[Any, int]:
+    """``(value, weight)`` of ``node`` when this process can build it without running any code
+    from the test or the model; raises :class:`_Unsupported` otherwise.
+
+    The weight is known before the value is built, and nothing that would weigh more than
+    :data:`_LITERAL_ITEMS` is built: one for every container and every item (an item that
+    appears several times, as in ``[x] * 3``, counted each time), plus the length of text and
+    bytes and one for every 64 bits of a whole number. Text made by ``str`` or ``bytes`` is at
+    most 64 characters per unit of what it is made from (the longest a number's or a
+    character's written form gets); a container made by ``list``, ``tuple``, ``set``,
+    ``frozenset`` or ``dict`` weighs at most twice what it is made from (a text becomes one
+    text per character). A set or dict holds at most :data:`_SET_ITEMS` items, and arithmetic
+    makes no whole number past :data:`_INT_BITS` bits."""
+    if isinstance(node, ast.Constant):
+        return node.value, _bounded(_scalar_weight(node.value))
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        if isinstance(node, ast.Set):
+            _few(len(node.elts))
+        items, weight = _items(node.elts)
+        try:
+            return {ast.Tuple: tuple, ast.List: list, ast.Set: set}[type(node)](items), weight
+        except TypeError:  # an item that cannot be in a set, such as a list
+            raise _Unsupported("not a plain value") from None
+    if isinstance(node, ast.Dict):
+        if any(key is None for key in node.keys):
+            raise _Unsupported("not a plain value")
+        _few(len(node.keys))
+        items, weight = _items(
+            part for pair in zip(node.keys, node.values, strict=True) for part in pair
+        )
+        try:
+            return dict(zip(items[0::2], items[1::2], strict=True)), weight
+        except TypeError:
+            raise _Unsupported("not a plain value") from None
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd, ast.Invert)):
+        operand, _ = _valued(node.operand)
+        if isinstance(operand, bool) or not isinstance(operand, (int, float, complex)):
+            raise _Unsupported("not a plain value")
+        try:
+            value = {ast.USub: operator.neg, ast.UAdd: operator.pos, ast.Invert: operator.invert}[
+                type(node.op)
+            ](operand)
+        except TypeError:  # ~ of a number that is not whole
+            raise _Unsupported("arithmetic that fails") from None
+        return value, _bounded(_scalar_weight(value))
+    if isinstance(node, ast.BinOp) and type(node.op) in _ARITHMETIC:
+        (left, left_weight), (right, right_weight) = _valued(node.left), _valued(node.right)
+        numbers = all(
+            isinstance(x, (int, float, complex)) and not isinstance(x, bool) for x in (left, right)
+        )
+        weight: int | None = None
+        if numbers and isinstance(node.op, ast.Pow):
+            if abs(right) > 1000 or (isinstance(left, int) and abs(left) > 2**64):
+                raise _TooLarge
+        elif numbers:
+            # Only +, - and * make a whole number longer than both of theirs.
+            if isinstance(left, int) and isinstance(right, int):
+                bits = (left.bit_length(), right.bit_length())
+                grown = {ast.Add: max(bits) + 1, ast.Sub: max(bits) + 1, ast.Mult: sum(bits)}
+                if grown.get(type(node.op), 0) > _INT_BITS:
+                    raise _TooLarge
+        elif isinstance(node.op, ast.Mult):
+            count, sequence, size = (
+                (left, right, right_weight) if isinstance(left, int) else (right, left, left_weight)
+            )
+            if not isinstance(count, int) or not isinstance(sequence, _SEQUENCES):
+                raise _Unsupported("not a plain value")
+            weight = _bounded(1 + max(count, 0) * (size - 1))
+        elif (
+            isinstance(node.op, ast.Add) and type(left) is type(right) and isinstance(left, _SEQUENCES)
+        ):
+            weight = _bounded(left_weight + right_weight - 1)
+        else:
+            raise _Unsupported("not a plain value")
+        try:
+            value = _ARITHMETIC[type(node.op)](left, right)
+        except (ArithmeticError, ValueError, TypeError):
+            raise _Unsupported("arithmetic that fails") from None
+        return value, weight if weight is not None else _bounded(_scalar_weight(value))
+    if (
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "math"
+        and node.attr in _MATH_CONSTANTS
+    ):
+        return _MATH_CONSTANTS[node.attr], 1
+    if (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id in _BUILDERS
+        and not any(isinstance(arg, ast.Starred) for arg in node.args)
+        and all(keyword.arg is not None for keyword in node.keywords)
+    ):
+        values, given = _items([*node.args, *(keyword.value for keyword in node.keywords)])
+        args = values[: len(node.args)]
+        kwargs = {
+            keyword.arg: value
+            for keyword, value in zip(node.keywords, values[len(node.args) :], strict=True)
+        }
+        name = node.func.id
+        if name in ("bytes", "range") and any(
+            isinstance(a, int) and abs(a) > _LITERAL_ITEMS for a in args
+        ):
+            raise _TooLarge
+        if name in ("set", "frozenset", "dict"):
+            _few(sum(len(a) for a in args if isinstance(a, _SIZED)) + len(kwargs))
+        if name in ("tuple", "list", "set", "frozenset", "dict"):
+            _bounded(2 * given + 1)
+        elif name == "str" or (name == "bytes" and not (args and isinstance(args[0], int))):
+            _bounded(64 * given)
+        elif name == "int" and args and isinstance(args[0], (str, bytes)) and (
+            6 * len(args[0]) > _INT_BITS  # at most 6 bits per digit, in any base up to 36
+        ):
+            raise _TooLarge
+        try:
+            value = _BUILDERS[name](*args, **kwargs)
+        except (ValueError, TypeError, OverflowError, LookupError):
+            raise _Unsupported("a value that cannot be built") from None
+        if name in ("tuple", "list", "set", "frozenset", "dict"):
+            return value, 2 * given + 1
+        return value, _bounded(1 + len(value) if isinstance(value, range) else _scalar_weight(value))
+    raise _Unsupported("not a plain value")
+
+
+def _literal(node: ast.AST) -> Any:
+    """The value of ``node`` when this process can build it (:func:`_valued`)."""
+    return _valued(node)[0]
+
+
+def _is_literal(node: ast.AST) -> bool:
+    """Whether ``node`` is a ``VALUE``; one too large to check is refused, not taken for an
+    expression the child evaluates."""
+    try:
+        _valued(node)
+    except _TooLarge:
+        raise
+    except (_Unsupported, RecursionError, MemoryError):
+        return False
+    return True
+
+
+def _isclose(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id in ("isclose", "allclose")
+    return isinstance(func, ast.Attribute) and func.attr in ("isclose", "allclose")
+
+
+def _expression(node: ast.AST) -> str:
+    """``node`` as source for the child, when it is an expression the child may evaluate."""
+    for inner in ast.walk(node):
+        if isinstance(inner, ast.Compare) or _isclose(inner):
+            raise _Unsupported(
+                "the expression it checks makes a comparison itself, so the model's own objects "
+                "would decide it; compare outside the expression, against a written-out value"
+            )
+        if isinstance(inner, (ast.Await, ast.Yield, ast.YieldFrom)):
+            raise _Unsupported("it is not a plain expression")
+    source = ast.unparse(node)
+    try:
+        compile(source, "<test>", "eval")
+    except (SyntaxError, ValueError):
+        raise _Unsupported("it is not a plain expression") from None
+    return source
+
+
+def _absdiff(node: ast.AST) -> tuple[ast.AST, Any, bool] | None:
+    """``(EXPR, VALUE, EXPR first)`` for ``abs(EXPR - VALUE)`` or ``abs(VALUE - EXPR)``."""
+    if not (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "abs"
+        and len(node.args) == 1
+        and not node.keywords
+        and isinstance(node.args[0], ast.BinOp)
+        and isinstance(node.args[0].op, ast.Sub)
+    ):
+        return None
+    left, right = node.args[0].left, node.args[0].right
+    if _is_literal(right) and not _is_literal(left):
+        return left, _literal(right), True
+    if _is_literal(left) and not _is_literal(right):
+        return right, _literal(left), False
+    return None
+
+
+def _judge_of(node: ast.AST, found: list[ast.AST]) -> tuple[Any, ...]:
+    """The check kept here for ``node``; appends to ``found`` the node the child evaluates."""
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+        return ("not", _judge_of(node.operand, found))
+    if isinstance(node, ast.Compare):
+        operands = [node.left, *node.comparators]
+        for op, left, right in zip(node.ops, operands, operands[1:], strict=False):
+            if isinstance(op, (ast.Is, ast.IsNot)) and not any(
+                _is_literal(side) and any(_literal(side) is v for v in (None, True, False))
+                for side in (left, right)
+            ):
+                raise _Unsupported("'is' and 'is not' are checked only against None, True or False")
+        held: list[tuple[Any, ...]] = []
+        variable = []
+        for operand in operands:
+            closeness = _absdiff(operand)
+            if closeness is not None:
+                held.append(("absdiff", closeness[1], closeness[2]))
+                variable.append(closeness[0])
+            elif _is_literal(operand):
+                held.append(("literal", _literal(operand)))
+            else:
+                held.append(("value",))
+                variable.append(operand)
+        if len(variable) > 1:
+            raise _Unsupported(
+                "both sides need the model's code; one side must be a value written out in the test"
+            )
+        if not variable:
+            held[0] = ("value",)
+            variable.append(operands[0])
+        found.append(variable[0])
+        return ("compare", tuple(held), tuple(_COMPARE[type(op)] for op in node.ops))
+    if _isclose(node) and isinstance(node.func, ast.Name | ast.Attribute):
+        func = node.func
+        named = func.id if isinstance(func, ast.Name) else func.attr
+        module = isinstance(func, ast.Name) or (
+            isinstance(func.value, ast.Name) and func.value.id == "math"
+        )
+        if named != "isclose" or not module:
+            raise _Unsupported("only math.isclose is checked, not other closeness functions")
+        if len(node.args) != 2 or any(isinstance(arg, ast.Starred) for arg in node.args):
+            raise _Unsupported("math.isclose takes the expression and one written-out value")
+        kwargs = {}
+        for keyword in node.keywords:
+            if keyword.arg not in ("rel_tol", "abs_tol") or not _is_literal(keyword.value):
+                raise _Unsupported("math.isclose's tolerances must be written-out numbers")
+            kwargs[keyword.arg] = _literal(keyword.value)
+        first, second = node.args
+        if _is_literal(second):
+            found.append(first)
+            return ("isclose", _literal(second), kwargs, True)
+        if _is_literal(first):
+            found.append(second)
+            return ("isclose", _literal(first), kwargs, False)
+        raise _Unsupported(
+            "both sides need the model's code; one side must be a value written out in the test"
+        )
+    found.append(node)
+    return ("truth",)
+
+
+def _operand(held: tuple[Any, ...], value: Any) -> Any:
+    kind = held[0]
+    if kind == "literal":
+        return held[1]
+    if kind == "absdiff":
+        return abs(value - held[1]) if held[2] else abs(held[1] - value)
+    return value
+
+
+def _judge(node: tuple[Any, ...], value: Any) -> bool:
+    kind = node[0]
+    if kind == "not":
+        return not _judge(node[1], value)
+    if kind == "truth":
+        return bool(value)
+    if kind == "isclose":
+        _, expected, kwargs, first = node
+        return math.isclose(value, expected, **kwargs) if first else math.isclose(expected, value, **kwargs)
+    _, held, ops = node
+    sides = [_operand(h, value) for h in held]
+    return all(bool(op(sides[k], sides[k + 1])) for k, op in enumerate(ops))
+
+
+@dataclass(frozen=True)
+class _Check:
+    """One test: the expression the child evaluates, and the check made here on its value."""
+
+    expression: str
+    judge: tuple[Any, ...]
+
+    def passes(self, value: Any) -> bool:
+        """Whether ``value``, rebuilt from the child's result (:func:`_rebuild`), passes."""
+        try:
+            return bool(_judge(self.judge, value))
+        except (ValueError, TypeError, IndexError, KeyError, ArithmeticError, RecursionError):
+            return False
+
+
+_SCALARS = (type(None), bool, int, float, str)
+_CONTAINERS = {"list": list, "tuple": tuple, "set": set, "frozenset": frozenset}
+
+
+class _Allowance:
+    """What is left, for one answer, of :data:`_RESULT_ITEMS` and :data:`_HASHED_ITEMS`."""
+
+    __slots__ = ("hashed", "items")
+
+    def __init__(self) -> None:
+        self.items = _RESULT_ITEMS
+        self.hashed = _HASHED_ITEMS
+
+    def spend(self, items: int = 0, hashed: int = 0) -> None:
+        if items > self.items or hashed > self.hashed:
+            raise ValueError("past the answer's allowance")
+        self.items -= items
+        self.hashed -= hashed
+
+
+def _rebuild(tokens: list[Any], left: _Allowance) -> Any:
+    """The value an expression produced, from the child's postfix tokens, spending ``left``:
+    each token one item and a ``range`` its length, and each member of a set or frozenset and
+    each dict key as many hashed items as tokens it is made of. Raises ``ValueError`` when the
+    tokens are malformed, nest deeper than :data:`_MAX_DEPTH`, or would spend past what is left;
+    each is checked before what it pays for is built, and what was spent stays spent, so a
+    value that fails still counts. Iterative, so no input can exhaust the stack."""
+    left.spend(items=len(tokens))
+    stack: list[tuple[Any, int, int]] = []  # (value, depth, tokens it is made of)
+    for token in tokens:
+        if not isinstance(token, list) or not token or not isinstance(token[0], str):
+            raise ValueError("malformed value")
+        kind = token[0]
+        if kind == "v" and len(token) == 2 and type(token[1]) in _SCALARS:
+            stack.append((token[1], 0, 1))
+            continue
+        if kind == "bytes" and len(token) == 2 and type(token[1]) is str:
+            stack.append((bytes.fromhex(token[1]), 0, 1))
+            continue
+        if kind == "complex" and len(token) == 3 and all(type(x) in (int, float) for x in token[1:]):
+            stack.append((complex(token[1], token[2]), 0, 1))
+            continue
+        if kind == "range" and len(token) == 4 and all(type(x) is int for x in token[1:]):
+            # Three numbers, nothing made item by item; but comparing a range can step through
+            # it (``0.5 in range(10**18)``), so it counts its length.
+            try:
+                value = range(token[1], token[2], token[3])
+                length = len(value)
+            except (ValueError, OverflowError):  # a step of 0, or longer than Python counts
+                raise ValueError("malformed value") from None
+            left.spend(items=max(length, 1) - 1)
+            stack.append((value, 0, 1))
+            continue
+        count = token[1] if len(token) == 2 and type(token[1]) is int else -1
+        width = 2 * count if kind == "dict" else count
+        if not 0 <= width <= len(stack) or (kind != "dict" and kind not in _CONTAINERS):
+            raise ValueError("malformed value")
+        items = stack[len(stack) - width :]
+        del stack[len(stack) - width :]
+        depth = 1 + max((d for _, d, _ in items), default=0)
+        if depth > _MAX_DEPTH:
+            raise ValueError("value nested too deeply")
+        # What is hashed, with all it holds: items that hash alike are compared with each
+        # other, so building a set or dict of them takes time growing with the square of
+        # their number and their size.
+        if kind in ("set", "frozenset"):
+            left.spend(hashed=sum(size for _, _, size in items))
+        elif kind == "dict":
+            left.spend(hashed=sum(size for _, _, size in items[0::2]))
+        values = [value for value, _, _ in items]
+        if kind == "dict":
+            built: Any = dict(zip(values[0::2], values[1::2], strict=True))
+        else:
+            built = _CONTAINERS[kind](values)
+        stack.append((built, depth, 1 + sum(size for _, _, size in items)))
+    if len(stack) != 1:
+        raise ValueError("malformed value")
+    return stack[0][0]
+
+
+def _passed(checks: Sequence[_Check], results: list[Any]) -> int:
+    """How many of ``checks`` the child's ``results`` pass, its values rebuilt in order within
+    one :class:`_Allowance` for the whole answer: a value past what is left, or that is not a
+    plain value, fails its test."""
+    left, passed = _Allowance(), 0
+    for check, item in zip(checks, results):
+        tokens = item.get("value") if isinstance(item, dict) else None
+        if not isinstance(tokens, list):
+            continue
+        try:
+            value = _rebuild(tokens, left)
+        except (ValueError, TypeError, ArithmeticError):  # malformed, unhashable or too large
+            continue
+        passed += check.passes(value)
+    return passed
+
+
+_FORMS = (
+    "Each test must be one assert line: assert EXPRESSION == VALUE (or !=, <, <=, >, >=, in, "
+    "not in, or is / is not with None, True or False; VALUE may also come first), assert "
+    "EXPRESSION, assert not EXPRESSION, assert math.isclose(EXPRESSION, VALUE), or assert "
+    "abs(EXPRESSION - VALUE) < TOLERANCE, where VALUE is written out as plain Python values "
+    "(numbers, text, lists, tuples, sets, dicts, None, True, False) and EXPRESSION calls the "
+    "model's code without comparing anything itself. Tests in any other form need a Docker task "
+    "set (harbor:), which runs each task's own test files"
+)
+
+
+def _parse_test(test: str) -> _Check:
+    """Split one test into the expression the child evaluates and the check kept here; raises
+    :class:`_Unsupported` for any other form."""
+    try:
+        tree = ast.parse(test.strip())
+    except (SyntaxError, ValueError):
+        raise _Unsupported("it is not one line of Python") from None
+    except (RecursionError, MemoryError):  # "Parser stack overflowed"
+        raise _Unsupported("it is too deeply nested") from None
+    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Assert):
+        raise _Unsupported("it is not one assert line")
+    found: list[ast.AST] = []
+    try:
+        judge = _judge_of(tree.body[0].test, found)
+        expression = _expression(found[0])
+    except (RecursionError, MemoryError):
+        raise _Unsupported("it is too deeply nested") from None
+    return _Check(expression, judge)
+
+
+def _quoted(test: Any) -> str:
+    """``test`` quoted for a refusal: its first 200 characters, so a test of any length (one
+    nested too deeply to read can be megabytes) makes a message a person can read."""
+    text = repr(str(test))
+    return text if len(text) <= 200 else text[:200] + "..."
+
+
+def _tests_of(row: Any) -> list[Any]:
+    """A row's tests, as :meth:`PythonExecEnvironment.score` reads them: its ``tests`` (or
+    ``answer``), a list or a JSON list in text. Raises :class:`_Unsupported` for text nested
+    too deeply to read."""
+    tests: Any = None
+    if isinstance(row, EnvironmentTask):
+        tests = row.metadata.get("tests") or row.answer
+    elif isinstance(row, Mapping):
+        tests = row.get("tests") or row.get("answer")
+    if isinstance(tests, str):
+        try:
+            tests = json.loads(tests)
+        except ValueError:
+            tests = [tests]
+        except RecursionError:
+            raise _Unsupported("they are nested too deeply to read") from None
+        if isinstance(tests, str):
+            tests = [tests]
+    if not isinstance(tests, Sequence) or isinstance(tests, (str, bytes)):
+        return []
+    return list(tests)
+
+
+def _refusal(status: str) -> ActuatorRefusal:
+    """The plain refusal, in one sentence, for a child that could not set its limits
+    (``REFUSE <reason>``)."""
+    reason = status.removeprefix("REFUSE").strip()
+    docker = "use a Docker task set (harbor:), which runs code inside containers"
+    if reason.startswith("unreadable"):
+        why = (
+            "Actuator is running as root, so it runs that code as the account nobody, which "
+            f"cannot read {reason.removeprefix('unreadable').strip()}; install Python where every "
+            f"account can read it, run Actuator as a normal user, or {docker}"
+        )
+    elif reason.startswith("root"):
+        why = (
+            "Actuator is running as root and could not switch that code to an unprivileged "
+            "account, so it could not stop it starting other programs; run Actuator as a normal "
+            f"user, or {docker}"
+        )
+    elif reason.startswith("limit"):
+        why = (
+            "this computer did not let Actuator limit that code "
+            f"({reason.removeprefix('limit').strip()}); {docker}"
+        )
+    else:
+        why = f"this computer does not let Actuator stop that code starting other programs; {docker}"
+    return ActuatorRefusal(f"env:python-exec cannot run the model's code here: {why}.")
+
+
 def extract_python_code(completion: str) -> str | None:
     """Extract Python code from a completion (preferring ``python`` fenced blocks)."""
     cleaned = strip_think_block(completion)
@@ -147,32 +886,37 @@ def extract_python_code(completion: str) -> str | None:
     return cleaned
 
 
-def _make_preexec(memory_mb: int, cpu_seconds: int) -> Any:
-    if os.name != "posix":
-        return None
-
-    def _limit() -> None:
-        import resource
-
-        cpu = max(1, int(cpu_seconds))
-        try:
-            resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu))
-        except (OSError, ValueError):
-            pass
-        # RLIMIT_AS can fail to launch Python on macOS due to shared dyld cache mapping;
-        # enforce strictly on Linux where virtual address space limits are predictable.
-        if sys.platform.startswith("linux") and memory_mb > 0:
-            limit_bytes = int(memory_mb) * 1024 * 1024
-            try:
-                resource.setrlimit(resource.RLIMIT_AS, (limit_bytes, limit_bytes))
-            except (OSError, ValueError):
-                pass
-        try:
-            resource.setrlimit(resource.RLIMIT_FSIZE, (10 * 1024 * 1024, 10 * 1024 * 1024))
-        except (OSError, ValueError):
-            pass
-
-    return _limit
+def _read_results(path: str) -> list[Any]:
+    """The child's per-expression items from its result file, or ``[]`` (also when it holds more
+    than :data:`_RESULT_BYTES`). Opened without
+    following a link and without blocking, and only if it is a regular file, since the code may
+    have put anything at that path."""
+    flags = os.O_RDONLY
+    for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_BINARY"):
+        flags |= getattr(os, name, 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return []
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return []
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(_RESULT_BYTES + 1)
+    except OSError:
+        return []
+    finally:
+        if fd != -1:
+            os.close(fd)
+    if len(raw) > _RESULT_BYTES:
+        return []
+    try:
+        payload = json.loads(raw)
+    except (ValueError, RecursionError):
+        return []
+    results = payload.get("results") if isinstance(payload, dict) else None
+    return results if isinstance(results, list) else []
 
 
 def run_python_tests(
@@ -182,99 +926,114 @@ def run_python_tests(
     timeout: float = 3.0,
     memory_mb: int = 512,
 ) -> ExecOutcome:
-    """Run ``code`` against ``tests`` in an isolated temporary subprocess."""
-    test_list = list(tests)
-    if not test_list:
+    """Run ``code`` in a child process and check ``tests`` here against the values of the
+    expressions it evaluates (the module docstring has the forms and the limits).
+
+    Raises :class:`~actuator.errors.ActuatorRefusal` for a test in another form, and when the
+    child's limits cannot be set on this computer.
+    """
+    checks = []
+    for test in tests:
+        try:
+            checks.append(_parse_test(str(test)))
+        except _Unsupported as exc:
+            raise ActuatorRefusal(
+                f"env:python-exec cannot check the test {_quoted(test)}: {exc}. {_FORMS}."
+            ) from None
+    total = len(checks)
+    if not checks:
         return ExecOutcome(passed=0, total=0, error="no tests provided")
     if not code or not code.strip():
-        return ExecOutcome(passed=0, total=len(test_list), error="empty code")
-
-    total = len(test_list)
-    with tempfile.TemporaryDirectory(prefix="actuator-pyexec-") as tmpdir:
-        runner_path = os.path.join(tmpdir, "runner.py")
-        code_path = os.path.join(tmpdir, "solution.py")
-        tests_path = os.path.join(tmpdir, "tests.json")
-        with open(runner_path, "w", encoding="utf-8") as fh:
-            fh.write(_RUNNER_SCRIPT)
-        with open(code_path, "w", encoding="utf-8") as fh:
-            fh.write(code)
-        with open(tests_path, "w", encoding="utf-8") as fh:
-            json.dump(test_list, fh)
-
-        # Keep harness results in a dedicated private 0700 temp directory outside cwd and
-        # pass its path + a fresh per-run nonce over stdin (never in env, never opened before
-        # exec) so untrusted code cannot forge rewards via stdout, fd 3, env, or globals.
-        result_dir = tempfile.mkdtemp(prefix="actuator_pyexec_")
-        if os.name == "posix":
-            try:
-                os.chmod(result_dir, 0o700)
-            except OSError:
-                pass
-        expected_nonce = secrets.token_hex(16)
-        result_path = os.path.join(result_dir, f"res-{secrets.token_hex(8)}.json")
-        stdin_payload = json.dumps({"result_path": result_path, "nonce": expected_nonce})
-
-        clean_env = {
-            "PATH": os.environ.get("PATH", ""),
-            "PYTHONNOUSERSITE": "1",
-            "PYTHONDONTWRITEBYTECODE": "1",
+        return ExecOutcome(passed=0, total=total, error="empty code")
+    job = json.dumps(
+        {
+            "code": code,
+            "expressions": [check.expression for check in checks],
+            "result_name": _RESULT_NAME,
+            "account": _ACCOUNT,
+            "cpu_seconds": max(1, int(timeout) + 1),
+            "memory_bytes": int(memory_mb) * 1024 * 1024,
+            "file_bytes": _FILE_BYTES,
         }
-        try:
+    )
+    posix = os.name == "posix"
+    with tempfile.TemporaryDirectory(
+        prefix="actuator-pyexec-", ignore_cleanup_errors=True
+    ) as workdir:
+        if posix and os.geteuid() == 0:
+            # The child switches to the unprivileged account, which must own its folder.
             try:
-                proc = subprocess.run(
-                    [sys.executable, "-I", runner_path, code_path, tests_path],
-                    cwd=tmpdir,
-                    env=clean_env,
-                    input=stdin_payload,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                    preexec_fn=_make_preexec(memory_mb, max(1, int(timeout) + 1)),
-                    check=False,
-                )
-            except subprocess.TimeoutExpired:
-                return ExecOutcome(
-                    passed=0, total=total, timed_out=True, error="execution timed out"
-                )
+                os.chown(workdir, _ACCOUNT, _ACCOUNT)
             except OSError as exc:
-                return ExecOutcome(passed=0, total=total, error=f"launch failed: {exc}")
-
-            if proc.returncode != 0:
-                err = (proc.stderr or "").strip().splitlines()[-1:] or [
-                    f"runner exited with code {proc.returncode}"
-                ]
-                return ExecOutcome(passed=0, total=total, error=err[0])
-
-            try:
-                with open(result_path, encoding="utf-8") as fh:
-                    raw_result = fh.read().strip()
-            except OSError:
-                raw_result = ""
-        finally:
-            shutil.rmtree(result_dir, ignore_errors=True)
-
-        if not raw_result:
-            err = (proc.stderr or "").strip().splitlines()[-1:] or ["no test result written"]
-            return ExecOutcome(passed=0, total=total, error=err[0])
-        try:
-            payload = json.loads(raw_result)
-        except ValueError:
-            return ExecOutcome(passed=0, total=total, error="unparseable test output")
-        if not isinstance(payload, dict):
-            return ExecOutcome(passed=0, total=total, error="invalid test result payload")
-        got_nonce = payload.get("nonce")
-        if not isinstance(got_nonce, str) or not hmac.compare_digest(got_nonce, expected_nonce):
-            return ExecOutcome(passed=0, total=total, error="invalid test result nonce")
-        try:
-            raw_passed = int(payload.get("passed", 0))
-        except (TypeError, ValueError):
-            raw_passed = 0
-        passed = max(0, min(raw_passed, total))
-        return ExecOutcome(
-            passed=passed,
-            total=total,
-            error=str(payload.get("error", "")),
+                raise _refusal(f"REFUSE root {exc}") from None
+        proc = subprocess.Popen(
+            [sys.executable, "-I", "-c", _RUNNER],
+            cwd=workdir,
+            env={"PATH": os.environ.get("PATH", ""), **_ONE_THREAD},
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=posix,
         )
+        output: str | None = None
+        try:
+            output, _ = proc.communicate(input=job, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            pass
+        finally:
+            # On a timeout, or anything else that stops this process waiting: only the child
+            # itself can be running, since it may start no process (on Windows, whatever it
+            # started is not stopped). Popen does not signal a child it has already reaped,
+            # so this never reaches another process.
+            if proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            for stream in (proc.stdin, proc.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+        if output is None:
+            return ExecOutcome(passed=0, total=total, timed_out=True, error="execution timed out")
+        status = output.split("\n", 1)[0].strip()
+        if status.startswith("REFUSE"):
+            raise _refusal(status)
+        if status != "READY":
+            raise RuntimeError(
+                "env:python-exec: the runner stopped before the model's code ran "
+                f"(exit {proc.returncode}): {output.strip()[-500:]}"
+            )
+        results = _read_results(os.path.join(workdir, _RESULT_NAME))
+    passed = _passed(checks, results)
+    errors = [
+        f"test {index}: {item['error']}"
+        for index, item in enumerate(results)
+        if isinstance(item, dict) and isinstance(item.get("error"), str)
+    ]
+    if not results:
+        errors = ["no result written"]
+    return ExecOutcome(passed=passed, total=total, error="; ".join(errors[:3]))
+
+
+def _confinement_problem() -> str | None:
+    """Why the child cannot run here, found by running one trivial answer; ``None`` when it ran
+    and scored. Asked before anything is spent, so a computer where the limits cannot be set is
+    refused up front rather than at the first scored answer."""
+    try:
+        outcome = run_python_tests("def ready():\n    return 1\n", ["assert ready() == 1"])
+    except ActuatorRefusal as exc:
+        return str(exc).rstrip(".")
+    if outcome.pass_rate != 1.0:
+        return (
+            "env:python-exec could not run and score a one-line test program on this computer "
+            f"({outcome.error or 'no result'}), so it would score every answer 0"
+        )
+    return None
 
 
 _SYSTEM_PROMPT = (
@@ -445,10 +1204,21 @@ _STARTER_CODING_TASKS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 
 
 class PythonExecEnvironment(RolloutEnvironment):
-    """Sandboxed Python execution + unit-test pass-rate RL environment."""
+    """Model-written Python run in a separate local process, scored by unit-test pass rate.
+
+    Every check is made in this process on the values the code's expressions produce
+    (:func:`run_python_tests`). The code runs with the user's permissions and can change any
+    file the user can, Actuator's included (the module docstring); use it only with models and
+    data you trust, and Docker task sets (``harbor:``) for anything else.
+    """
 
     name = "python-exec"
-    description = "Sandboxed Python subprocess execution scored by unit-test pass rate."
+    title = "Python Code"
+    description = (
+        "Writes Python that runs on this computer with your account's permissions, scored by "
+        "how many of each task's tests it passes. That code can read, change or delete your "
+        "files, Actuator's included: use it only with models and data you trust."
+    )
     multi_turn = False
     max_turns = 1
 
@@ -468,6 +1238,33 @@ class PythonExecEnvironment(RolloutEnvironment):
             for task_id, prompt, tests in _STARTER_CODING_TASKS
         ]
 
+    def rows_problem(self, rows: Iterable[Any]) -> str | None:
+        """Why this environment cannot score ``rows``, asked before anything is spent: a row
+        with no tests, a test in a form it cannot check (by row number, quoted), or a computer
+        where the child's limits cannot be set. ``None`` when every row can be scored."""
+        for number, row in enumerate(rows, start=1):
+            try:
+                tests = _tests_of(row)
+            except _Unsupported as exc:
+                return (
+                    f"env:python-exec cannot read the tests in row {number} ({exc}): give every "
+                    "row a 'tests' column holding a list of assert lines"
+                )
+            if not tests:
+                return (
+                    f"env:python-exec scores each row by its tests, and row {number} has none: "
+                    "give every row a 'tests' column holding a list of assert lines"
+                )
+            for test in tests:
+                try:
+                    _parse_test(str(test))
+                except _Unsupported as exc:
+                    return (
+                        f"env:python-exec cannot check this test in row {number}: {_quoted(test)} "
+                        f"({exc}). {_FORMS}"
+                    )
+        return _confinement_problem()
+
     def score(
         self,
         state: Any,
@@ -479,17 +1276,11 @@ class PythonExecEnvironment(RolloutEnvironment):
         if code is None:
             return 0.0
         target = task if task is not None else (state.get("task") if isinstance(state, Mapping) else None)
-        tests: Any = None
-        if isinstance(target, EnvironmentTask):
-            tests = target.metadata.get("tests") or target.answer
-        elif isinstance(target, Mapping):
-            tests = target.get("tests") or target.get("answer")
-        if isinstance(tests, str):
-            try:
-                tests = json.loads(tests)
-            except ValueError:
-                tests = [tests]
-        if not isinstance(tests, Sequence) or not tests:
+        try:
+            tests = _tests_of(target)
+        except _Unsupported as exc:
+            raise ActuatorRefusal(f"env:python-exec cannot read this task's tests: {exc}.") from None
+        if not tests:
             return 0.0
         outcome = run_python_tests(
             code,

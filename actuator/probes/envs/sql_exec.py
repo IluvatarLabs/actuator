@@ -321,6 +321,7 @@ class SQLExecEnvironment(RolloutEnvironment):
     """In-memory SQLite execution + result-set equivalence RL environment."""
 
     name = "sql-exec"
+    title = "SQL Queries"
     description = "In-memory SQLite execution scored by exact result-set equivalence."
     multi_turn = False
     max_turns = 1

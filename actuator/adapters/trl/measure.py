@@ -20,7 +20,8 @@ tokenizer's, :func:`_load`), ``chat_template`` (the path or Hub id
 untouched model as training cloned it), ``kl`` (``{"against": model, "packs": [...]}``: KL to
 that model on each pack's harmless prompts, :func:`_first_token_logprobs`), ``batch`` (the
 batch to score at: the untouched model's, given to the trained model's measurement; see below)
-and ``digest``: true for the trained model's written export: its identity
+``adapter`` (a LoRA adapter kept alone, put on ``model`` once it loads and merged into it,
+``quantize.adapter_load``) and ``digest``: true for the trained model's written export: its identity
 (``export.inspect_artifact``'s hash), taken just before the load, returned as ``digest``.
 Written to ``out``: ``completions`` (pack -> greedy completions, by
 :func:`~actuator.adapters.trl.appliance.generate_with`), ``numerics`` (the device and dtype read
@@ -70,11 +71,13 @@ trained model is measured (a context lives until its process exits), and both me
 the same free memory. (``transform.merge_back``'s mergekit blend, opt-in, runs on the GPU
 in the launching process.)
 
-Each held-out row is judged in the form the run trained it in, the form the data step wrote it
-in: a text row (a prompt and its answers, or ``text``) as text, a conversation through the chat
-template, as TRL's trainers read them (TRL 1.14.2 ``sft_trainer.py:1552-1615``,
-``dpo_trainer.py:1066-1086``, ``grpo_trainer.py:1779-1856``); a Mac engine run's plan holds its
-rows as that engine trains them (``eval.heldout.plan``).
+Each held-out row is judged in the form the run trained it in: a text row (a prompt and its
+answers, or ``text``) as text, a conversation through the chat template, as TRL's trainers read
+them (TRL 1.14.2 ``sft_trainer.py:1552-1615``, ``dpo_trainer.py:1066-1086``,
+``grpo_trainer.py:1779-1856``); the plan holds the rows a run trains in turns though the data
+step wrote them as text in turns, as the run trains them: a Mac engine run's, and an SFT or
+distillation run's text prompt and completion on a model with a chat template
+(``eval.heldout.plan``, ``appliance.frames_as_chat``).
 
 **How each model loads.** Every model, and what encodes its inputs, is loaded by the classes
 ``actuator.adapters.loading.loaders`` gives for that model's configuration (:func:`_classes`): a
@@ -218,17 +221,7 @@ def measure(spec: Mapping[str, Any]) -> dict[str, Any]:
     loader, encoding, unpack = _classes(
         spec["model"], "reward" if classifier else None, shared, images=images
     )
-    from actuator.adapters.inference.transformers import adapter_base
-
     tokenizer_source, tokenizer_revision = hub_source(spec["tokenizer"] or spec["model"])
-    if (
-        spec["tokenizer"] is None
-        and Path(tokenizer_source).is_dir()
-        and not (Path(tokenizer_source) / "tokenizer_config.json").is_file()
-    ):
-        base_info = adapter_base(tokenizer_source, revision=tokenizer_revision)
-        if base_info is not None:
-            tokenizer_source, tokenizer_revision = base_info
     encoder = encoding.from_pretrained(tokenizer_source, revision=tokenizer_revision, **shared)
     if images and not isinstance(encoder, ProcessorMixin):
         # transformers' AutoProcessor hands back a tokenizer where it finds no processor
@@ -283,6 +276,12 @@ def measure(spec: Mapping[str, Any]) -> dict[str, Any]:
         template=spec.get("chat_template"),
         encoder=encoder,
     )
+    if spec.get("adapter"):
+        # A LoRA adapter kept alone (``quantize.adapter_load``): onto its original, loaded as its
+        # run loaded it, and merged, the model its export would write.
+        from peft import PeftModel
+
+        model = PeftModel.from_pretrained(model, spec["adapter"]).merge_and_unload().eval()
     if classifier:  # TRL's RewardTrainer's rule: the score is read at the last real token
         if tokenizer.pad_token is None:  # the trainer's rule (appliance._tokenizer)
             tokenizer.pad_token = tokenizer.eos_token
@@ -387,12 +386,13 @@ def _classes(
     ``kind`` is ``"reward"`` for a reward model and ``None`` for every other load
     here, which loads as a causal language model, as every non-reward kind's does; ``images``:
     the rows scored carry images."""
-    from actuator.adapters.inference.transformers import model_config
+    from transformers import AutoConfig
+
     from actuator.adapters.loading import dequantized, loaders
     from actuator.recipes.schema import hub_source
 
     source, revision = hub_source(model_id)
-    config, _ = model_config(source, revision=revision, **shared)
+    config = AutoConfig.from_pretrained(source, revision=revision, **shared)
     return (*loaders(kind, config, images=images), dequantized(config))
 
 
@@ -454,7 +454,6 @@ def _load(
     refused, plainly."""
     import torch
 
-    from actuator.adapters.inference.transformers import adapter_base
     from actuator.adapters.loading import full_precision
     from actuator.errors import ActuatorRefusal
     from actuator.recipes.schema import hub_source
@@ -464,32 +463,20 @@ def _load(
         options["dtype"] = getattr(torch, dtype)
     options.update(unpack or {})
     source, revision = hub_source(model_id)
-    base_info = adapter_base(source, revision=revision)
     placed: dict[str, Any] = {}  # not in `options`, which _spread loads with its own map
     if device.startswith("cuda"):
         index = torch.device(device).index
         placed["device_map"] = {"": torch.cuda.current_device() if index is None else index}
     try:  # one expression: nothing here holds the model when it runs out of memory
-        if base_info is not None:
-            base_name, base_rev = base_info
-            model = full_precision(
-                loader.from_pretrained(base_name, revision=base_rev, **options, **placed)
-            )
-            if template is not None:
-                model = _cloned(model, encoder, template)
-            adapter_kw = {"revision": revision} if revision is not None else None
-            model.load_adapter(source, adapter_kwargs=adapter_kw)
-            model = model.to(device).eval()
-        else:
-            model = full_precision(
-                loader.from_pretrained(source, revision=revision, **options, **placed)
-            ).to(device).eval()
-            if template is not None:
-                model = _cloned(model, encoder, template)
+        model = full_precision(
+            loader.from_pretrained(source, revision=revision, **options, **placed)
+        ).to(device).eval()
     except torch.OutOfMemoryError:
         if not device.startswith("cuda"):
             raise
     else:
+        if template is not None:
+            model = _cloned(model, encoder, template)
         return model
     spread = _spread(loader, source, revision, options, template=template, tokenizer=encoder)
     if spread is None:
@@ -567,9 +554,9 @@ def _spread(
     import gc
 
     import torch
+    from transformers import AutoConfig
     from transformers.integrations.accelerate import get_max_memory
 
-    from actuator.adapters.inference.transformers import adapter_base, model_config
     from actuator.adapters.loading import full_precision
 
     gc.collect()
@@ -579,10 +566,8 @@ def _spread(
         for device, free in get_max_memory().items()
     }
     shared = {key: options[key] for key in ("trust_remote_code",) if key in options}
-    base_info = adapter_base(source, revision=revision)
-    load_source, load_rev = base_info if base_info is not None else (source, revision)
     stored = getattr(
-        model_config(source, revision=revision, **shared)[0], "quantization_config", None
+        AutoConfig.from_pretrained(source, revision=revision, **shared), "quantization_config", None
     )
     # Stored in bitsandbytes' 4 bits, by transformers' own test (quantizers/auto.py:156-158).
     held = bool(
@@ -593,7 +578,7 @@ def _spread(
     if not held:  # held in 4 bits, its map would be drawn at its 4-bit size: placed below
         try:
             model = loader.from_pretrained(
-                load_source, revision=load_rev, **options, device_map="auto", max_memory=room
+                source, revision=revision, **options, device_map="auto", max_memory=room
             )
         except ValueError:
             return None
@@ -614,13 +599,10 @@ def _spread(
         # With no map, bitsandbytes puts it on the first GPU (quantizer_bnb_4bit.py:102-105).
         whole = {"device_map": {"": "cpu"}} if held else {}
         model = full_precision(
-            loader.from_pretrained(load_source, revision=load_rev, **options, **whole)
+            loader.from_pretrained(source, revision=revision, **options, **whole)
         )
         if template is not None:
             model = _cloned(model, tokenizer, template)
-        if base_info is not None:
-            adapter_kw = {"revision": revision} if revision is not None else None
-            model.load_adapter(source, adapter_kwargs=adapter_kw)
         unsplit = model._no_split_modules
         mapping = infer_auto_device_map(
             model,
@@ -630,12 +612,8 @@ def _spread(
         if "disk" in mapping.values():
             return None
         accelerate_dispatch(model, None, mapping, None, None, False)
-    else:
-        if template is not None:  # resized where it sits, on the GPUs
-            model = _cloned(model, tokenizer, template)
-        if base_info is not None:
-            adapter_kw = {"revision": revision} if revision is not None else None
-            model.load_adapter(source, adapter_kwargs=adapter_kw)
+    elif template is not None:  # resized where it sits, on the GPUs
+        model = _cloned(model, tokenizer, template)
     return model if _placement(model)["gpus"] else None
 
 
@@ -1148,18 +1126,54 @@ def encode(
     """One prompt-completion pair as token ids and labels, only the completion's tokens scored,
     the sequence truncated to ``max_length`` (``None``: not truncated). ``tools``: the row's
     tool definitions, and ``template`` its ``chat_template_kwargs`` (``enable_thinking``, say),
-    passed to the chat template."""
+    passed to the chat template. Chat turns are scored from where the answer's own tokens start
+    (:func:`_own_start`), never on what the template writes before it."""
     if isinstance(prompt, list):
         options = {"tools": tools, **(template or {})}
         prompt_ids = _rendered(tokenizer, prompt, add_generation_prompt=True, **options)
         full_ids = _rendered(tokenizer, [*prompt, *completion], **options)
-        start = _common_prefix_length(prompt_ids, full_ids)
+        start = _own_start(
+            prompt_ids,
+            full_ids,
+            [_rendered(tokenizer, turns, **options) for turns in _probed(prompt, completion)],
+        )
         full_ids = full_ids[:max_length]
     else:
         start = len(tokenizer(prompt)["input_ids"])
         full_ids = tokenizer(prompt + completion)["input_ids"][:max_length]
     labels = [-100] * min(start, len(full_ids)) + full_ids[start:]
     return full_ids, labels
+
+
+_PROBES = ("A", "B")
+"""Two stand-in answers that differ in their first character (:func:`_probed`)."""
+
+
+def _probed(prompt: list[Any], completion: list[Any]) -> list[list[Any]]:
+    """The conversation with its answer replaced, once by each of :data:`_PROBES`: the prompt's
+    turns, then one turn of the answer's role holding only the stand-in text (no reasoning, tool
+    calls or other fields of the real answer), what :func:`_own_start` compares the real
+    rendering with."""
+    role = completion[0].get("role", "assistant") if completion else "assistant"
+    return [[*prompt, {"role": role, "content": text}] for text in _PROBES]
+
+
+def _own_start(prompt_ids: Sequence[int], full_ids: Sequence[int], probes: Sequence[Sequence[int]]) -> int:
+    """Where the answer's own tokens start in ``full_ids``, the rendering of the prompt and its
+    answer: the first token that changes when the answer is replaced by a stand-in (``probes``,
+    :func:`_probed`, rendered as ``full_ids`` was), the earlier of the two places so a real answer
+    that begins like one stand-in is still scored from its first token; and never before the end
+    of ``prompt_ids``, the prompt rendered with its generation prompt (where the two first
+    diverge, TRL's ``common_prefix_length``). So what the chat template writes between the
+    generation prompt and every answer (an empty thinking block, say:
+    ``<think>\\n\\n</think>\\n\\n`` on a Qwen3 template with thinking unset) is never scored, and
+    a template that writes nothing there is scored from exactly where it was before. A token
+    holding both template text and the answer's first characters is the answer's. Everything
+    from that start to the end is scored, the template's end-of-turn token included, as
+    before."""
+    after_prompt = _common_prefix_length(prompt_ids, full_ids)
+    own = min(_common_prefix_length(full_ids, probe) for probe in probes)
+    return max(after_prompt, own)
 
 
 def _rendered(tokenizer: Any, turns: list[Any], **options: Any) -> list[int]:
@@ -1191,8 +1205,9 @@ def _encode_images(
     (``trl.data_utils.prepare_multimodal_messages``, ``data_utils.py:33``: before the first user
     turn's text; ``sft_trainer.py:666``, ``:711``), the prompt rendered with its generation
     prompt and the whole row without it, each through the processor's chat template with the
-    row's ``tools`` and ``chat_template_kwargs``, the completion starting where the two diverge
-    (``common_prefix_length``). The images' tokens are the same in both renderings, because a
+    row's ``tools`` and ``chat_template_kwargs``, the completion scored from where its own tokens
+    start (:func:`_own_start`, the rendering with the answer replaced by a stand-in rendered the
+    same way, its images too). The images' tokens are the same in both renderings, because a
     processor expands each image's placeholder from that image alone (transformers 5.15.1
     ``processing_utils.py:765-775``; Qwen3-VL's count, ``qwen3_vl/processing_qwen3_vl.py:76-78``;
     Gemma 4's, ``gemma4/processing_gemma4.py:169-171`` from ``image_processing_gemma4.py:229-248``).
@@ -1202,21 +1217,26 @@ def _encode_images(
     prompt, where the text rule cuts (:func:`_answer_kept`), and must stay whole beside the images
     the processor encoded, which the model checks (``qwen3_5/modeling_qwen3_5.py:1439``,
     ``gemma4/modeling_gemma4.py:2332``)."""
-    from trl.data_utils import common_prefix_length, prepare_multimodal_messages
+    from trl.data_utils import prepare_multimodal_messages
 
     asked = {"prompt": prompt, "images": images, "tools": tools, "chat_template_kwargs": template}
     prompt_ids = _asked(processor, asked)["input_ids"][0].tolist()
     if isinstance(prompt, list):
-        inputs = processor.apply_chat_template(
-            prepare_multimodal_messages([*prompt, *completion], images=list(images)),
-            tokenize=True,
-            return_dict=True,
-            return_tensors="pt",
-            tools=tools,
-            **(template or {}),
-        )
+
+        def rendered(turns: list[Any]) -> Any:
+            return processor.apply_chat_template(
+                prepare_multimodal_messages(turns, images=list(images)),
+                tokenize=True,
+                return_dict=True,
+                return_tensors="pt",
+                tools=tools,
+                **(template or {}),
+            )
+
+        inputs = rendered([*prompt, *completion])
         full_ids = inputs["input_ids"][0].tolist()
-        start = common_prefix_length(prompt_ids, full_ids)
+        probes = [rendered(turns)["input_ids"][0].tolist() for turns in _probed(prompt, completion)]
+        start = _own_start(prompt_ids, full_ids, probes)
     else:
         inputs = processor(
             text=prompt + completion, images=list(images) or None, return_tensors="pt"

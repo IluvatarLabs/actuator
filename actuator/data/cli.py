@@ -24,6 +24,7 @@ from actuator.data.rows import (
     validate,
     write_split,
 )
+from actuator.errors import install_command
 
 __all__ = ["COMMAND", "HELP", "SPLIT_DEFAULTS", "add_arguments", "run"]
 
@@ -133,7 +134,17 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="PATH",
         help=(
             "a PDF, Word, Markdown or text document, or a folder of them, whose text the rows "
-            "are written from (needs the documents extra: pip install 'actuator-train[documents]')"
+            f"are written from (needs the documents extra: {install_command('documents')})"
+        ),
+    )
+    make.add_argument(
+        "--count",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "with --documents: the questions to write from each document, shared among its "
+            "pieces (default 25, synthetic-data-kit's num_pairs)"
         ),
     )
     make.add_argument(
@@ -193,6 +204,7 @@ def run(args: argparse.Namespace) -> int:
             best_of=args.best_of,
             reward=args.reward,
             pairs=args.pairs,
+            count=args.count,
         )
         print(
             f"generated {record['rows']} rows with {record['spec']['model']}: {Path(args.out) / 'generated.jsonl'}"
@@ -248,7 +260,7 @@ def _show_tokens(rows: Validated, model: str, method: str | None) -> None:
     except ModuleNotFoundError as exc:
         raise DataRefusal(
             f"--model lays the rows out with the model's tokenizer, which needs the [trl] extra "
-            f'({exc.name} is not installed): pip install "actuator-train[trl]"'
+            f"({exc.name} is not installed): {install_command('trl')}"
         ) from exc
     shown = masked_tokens(rows.rows[0], rows.shape, load_tokenizer(model), method)
     for key, what in (("tokens", "chosen answer"), ("rejected_tokens", "rejected answer")):

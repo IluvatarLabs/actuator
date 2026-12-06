@@ -7,7 +7,10 @@ Control is strictly optional and requires zero calibration passes:
 - ``PreservationAnchor``: live-batch KL-to-reference penalty using LoRA
   ``disable_adapter()`` (no second copy of the base weights).
 - ``AdaptiveKLController``: deadband multiplicative dual KL adjustment.
-- ``PlateauEarlyStop``: dev-loss plateau LR decay followed by clean early stop.
+
+Early stopping on a development split is not part of ``actuator.control``: it is the native
+trainer's own ``EarlyStoppingCallback`` (transformers), which ``actuator train --early-stop``
+(or ``training.select_best: true`` with ``training.early_stopping_patience`` in a recipe) turns on.
 
 Run the zero-GPU walkthrough right away:
 
@@ -25,7 +28,6 @@ from actuator.control import (
     AdaptiveControllerConfig,
     ControlConfig,
     ControlSession,
-    EarlyStopConfig,
     PreservationAnchorConfig,
     SafetyConfig,
     ZClipConfig,
@@ -57,13 +59,6 @@ def default_control_config() -> ControlConfig:
             max_value=0.40,
             factor=1.25,
             deadband=0.2,
-        ),
-        early_stop=EarlyStopConfig(
-            metric="eval_loss",
-            mode="min",
-            patience=2,
-            lr_decay_factor=0.5,
-            max_lr_decays=1,
         ),
     )
 
@@ -110,13 +105,12 @@ class _DemoTrainer:
 
 
 def run_walkthrough() -> int:
-    """Exercise SafetyGuard, AdaptiveKLController, and PlateauEarlyStop locally."""
+    """Exercise SafetyGuard and AdaptiveKLController locally."""
     trainer = _DemoTrainer()
     session = attach_control(trainer, default_control_config())
     assert session.attached
     assert session.safety is not None
     assert session.adaptive_kl is not None
-    assert session.early_stop is not None
 
     optimizer = type("Opt", (), {"param_groups": [{"lr": 2e-4}]})()
 
@@ -134,14 +128,6 @@ def run_walkthrough() -> int:
         print(
             f"   step={step} loss={loss:.2f} -> status={status:<10s} "
             f"lr={optimizer.param_groups[0]['lr']:.2e}"
-        )
-
-    print("\n3. PlateauEarlyStop (decay LR once on plateau, then stop cleanly):")
-    for step, dev_loss in ((10, 1.20), (20, 1.05), (30, 1.06), (40, 1.07), (50, 1.07), (60, 1.08)):
-        decision = session.early_stop.observe(dev_loss, step=step, optimizer=optimizer)
-        print(
-            f"   step={step} eval_loss={dev_loss:.2f} -> action={decision.action:<8s} "
-            f"best={decision.best_value:.2f} lr={optimizer.param_groups[0]['lr']:.2e}"
         )
 
     print("\nSerialized checkpoint state keys:", sorted(session.state_dict()))

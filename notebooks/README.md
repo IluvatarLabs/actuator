@@ -1,6 +1,6 @@
 # Actuator Free 1-Click Colab & Kaggle Notebooks
 
-Every notebook below runs out of the box on a **free Google Colab GPU (15 GB)** or Kaggle GPU — no account or config file needed. Click a badge, press **Runtime → Run all**, watch your model train, read Actuator's plain-English **Before/After Verdict** with side-by-side replies, chat with your model, and export directly to **GGUF / Ollama** or **Hugging Face Hub**.
+Every notebook below runs out of the box on a **free Google Colab GPU (15 GB)** or Kaggle GPU — no config file needed (notebook 02's Llama model also needs a Hugging Face account that has accepted Meta's license). Click a badge, press **Runtime → Run all**, watch your model train, read Actuator's plain-English **Before/After Verdict** with side-by-side replies (in every notebook but 08, whose built-in environment brings no examples to hold back, so its run has no verdict), chat with your model, and export directly to **GGUF / Ollama** or **Hugging Face Hub**.
 
 | # | Notebook | Task & Model | Free Colab GPU | Launch |
 | --- | --- | --- | --- | --- |
@@ -11,7 +11,7 @@ Every notebook below runs out of the box on a **free Google Colab GPU (15 GB)** 
 | 05 | [05-vision-sft-gemma4.ipynb](05-vision-sft-gemma4.ipynb) | **Vision-language SFT** on images + captions (Gemma 4 E2B) | Yes (15 GB / 24 GB L4) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/IluvatarLabs/actuator/blob/main/notebooks/05-vision-sft-gemma4.ipynb) |
 | 06 | [06-dpo-alignment.ipynb](06-dpo-alignment.ipynb) | **DPO preference alignment** with safe LR & EOS loop checks | Yes (15 GB GPU) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/IluvatarLabs/actuator/blob/main/notebooks/06-dpo-alignment.ipynb) |
 | 07 | [07-grpo-reasoning-gsm8k.ipynb](07-grpo-reasoning-gsm8k.ipynb) | **GRPO math reasoning** on GSM8K (`math-verify` reward) | Yes (15 GB / 24 GB L4) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/IluvatarLabs/actuator/blob/main/notebooks/07-grpo-reasoning-gsm8k.ipynb) |
-| 08 | [08-grpo-tool-calling.ipynb](08-grpo-tool-calling.ipynb) | **Multi-turn agentic RL** with sandboxed Python & tools | Yes (15 GB / 24 GB L4) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/IluvatarLabs/actuator/blob/main/notebooks/08-grpo-tool-calling.ipynb) |
+| 08 | [08-grpo-tool-calling.ipynb](08-grpo-tool-calling.ipynb) | **Multi-turn agentic RL** with local Python runner & tools | Yes (15 GB / 24 GB L4) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/IluvatarLabs/actuator/blob/main/notebooks/08-grpo-tool-calling.ipynb) |
 | 09 | [09-own-documents-to-model.ipynb](09-own-documents-to-model.ipynb) | **PDFs & company docs → Q&A → fine-tune → Ollama** | Yes (15 GB GPU) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/IluvatarLabs/actuator/blob/main/notebooks/09-own-documents-to-model.ipynb) |
 | 10 | [10-gguf-ollama-export.ipynb](10-gguf-ollama-export.ipynb) | **Auto-judged GGUF quantization** + imatrix + Ollama export | Yes (15 GB GPU) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/IluvatarLabs/actuator/blob/main/notebooks/10-gguf-ollama-export.ipynb) |
 | 11 | [11-abliterate-and-merge.ipynb](11-abliterate-and-merge.ipynb) | **Remove refusals (`heretic`) & SLERP merge (`mergekit`)** | Yes (15 GB / 24 GB L4) | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/IluvatarLabs/actuator/blob/main/notebooks/11-abliterate-and-merge.ipynb) |
@@ -19,6 +19,6 @@ Every notebook below runs out of the box on a **free Google Colab GPU (15 GB)** 
 
 ## Running Locally or on Kaggle
 
-Every code cell in these notebooks is standard Python (no Colab-only shell magic), so the same `.ipynb` files run unmodified in **Kaggle**, **JupyterLab**, **VS Code**, and **RunPod**.
+Every code cell in these notebooks is standard Python (no Colab-only shell magic), so the same `.ipynb` files run unmodified in **Kaggle**, **JupyterLab**, **VS Code**, and **RunPod** on a machine with an NVIDIA GPU. Each notebook stops at its GPU check otherwise; on an Apple Silicon Mac, run the same `actuator` commands from the [Quickstart](../docs/quickstart.md).
 
 For a local point-and-click experience without notebooks, launch the [Actuator Desktop App or Web UI](../docs/desktop.md) (`actuator ui`).

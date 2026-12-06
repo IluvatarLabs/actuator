@@ -1,0 +1,42 @@
+import { useState } from "react";
+import { canReveal, REVEAL_LABEL, reveal } from "../desktop";
+import { errorText } from "../strings";
+
+interface PathActionProps {
+  path: string;
+  onError: (message: string) => void;
+  /** The row already prints the path: a browser then needs only the Copy button. */
+  pathShown?: boolean;
+}
+
+/** Show in Finder inside the desktop app; in a browser, the path and Copy. */
+export function PathAction({ path, onError, pathShown = false }: PathActionProps) {
+  const [copied, setCopied] = useState(false);
+  if (canReveal) {
+    return (
+      <button type="button" className="btn btn-sm" onClick={() => reveal(path).catch((err) => onError(errorText(err)))}>
+        {REVEAL_LABEL}
+      </button>
+    );
+  }
+  const copy = () =>
+    navigator.clipboard.writeText(path).then(
+      () => {
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1500);
+      },
+      () => onError("Could not copy the path."),
+    );
+  return (
+    <span className="path-action">
+      {!pathShown && (
+        <code className="path-text truncate" title={path}>
+          {path}
+        </code>
+      )}
+      <button type="button" className="btn btn-sm" onClick={copy}>
+        {copied ? "Copied" : "Copy"}
+      </button>
+    </span>
+  );
+}

@@ -1,16 +1,16 @@
 {
   "name": "actuator-desktop",
   "private": true,
-  "version": "0.2.1",
+  "version": "0.2.3",
   "description": "Actuator Studio cross-platform desktop application (Tauri 2)",
   "scripts": {
-    "tauri": "tauri",
+    "tauri": "node scripts/tauri.mjs",
     "build:ui": "npm --prefix ../actuator/ui/web run build",
-    "dev": "tauri dev",
-    "build": "tauri build",
-    "build:macos": "tauri build --target aarch64-apple-darwin --bundles dmg",
-    "build:windows": "tauri build --bundles nsis",
-    "build:linux": "tauri build --bundles appimage,deb"
+    "dev": "npm run tauri -- dev",
+    "build": "npm run tauri -- build",
+    "build:macos": "npm run tauri -- build --target aarch64-apple-darwin --bundles dmg",
+    "build:windows": "npm run tauri -- build --bundles nsis",
+    "build:linux": "npm run tauri -- build --bundles appimage,deb"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2.3.0"

@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from actuator.recipes import hardware, memory
+from actuator.recipes import hardware, memory, pipeline
 from actuator.recipes.schema import parse_recipe
 from actuator.recipes.train import (
     DEFAULT_EVAL,
@@ -26,6 +26,30 @@ MODEL = (
 )
 TINY_SFT = ROOT / "actuator" / "examples" / "tiny-sft.jsonl"
 TINY_DPO = ROOT / "examples" / "data" / "tiny-dpo.jsonl"
+
+
+def _needs_hub_files(model: str) -> pytest.MarkDecorator:
+    """Skip a test whose memory estimate reads ``model``'s configuration and tokenizer where they
+    are not in the Hugging Face cache and ``HF_HUB_OFFLINE`` keeps the Hub off, as on a clean test
+    runner."""
+    import os
+
+    offline = os.environ.get("HF_HUB_OFFLINE", "").strip().upper() in {"1", "ON", "YES", "TRUE"}
+    try:
+        from huggingface_hub import try_to_load_from_cache
+    except ImportError:
+        cached = False
+    else:
+        repo, _, revision = model.partition("@")
+        cached = all(
+            isinstance(try_to_load_from_cache(repo, name, revision=revision or None), str)
+            for name in ("config.json", "tokenizer_config.json")
+        )
+    return pytest.mark.skipif(
+        offline and not cached,
+        reason=f"needs {model.partition('@')[0]}'s configuration and tokenizer, which are not in "
+        f"this computer's Hugging Face cache, and HF_HUB_OFFLINE keeps the Hub off",
+    )
 
 
 def _args(out: Path, data: list[str] | None = None, **extra: Any) -> SimpleNamespace:
@@ -61,6 +85,50 @@ def _args(out: Path, data: list[str] | None = None, **extra: Any) -> SimpleNames
 
 def _no_levers(**_kwargs: Any) -> None:
     return None
+
+
+@_needs_hub_files(MODEL)
+@pytest.mark.parametrize(
+    ("rows", "distinct", "held"),
+    [(29, 29, 0), (30, 30, 5), (45, 45, 5), (120, 40, 5), (128, 128, 13), (2500, 2500, 200)],
+)
+def test_train_and_a_recipe_hold_back_the_same_examples(
+    tmp_path: Path, monkeypatch: Any, rows: int, distinct: int, held: int
+) -> None:
+    """One rule sizes the held-back part on every route (heldout.held_back), counted on distinct
+    examples: a tenth, at least 5 and at most the 200 judged, none below 30. ``actuator train``
+    once held back a tenth whatever the bounds (3 of 30, 250 of 2,500 with 50 never judged) and a
+    recipe counted rows where the split cuts distinct examples (4 of 120 rows holding 40)."""
+    monkeypatch.setattr(hardware, "detect", lambda: hardware.Machine("cuda", (24.0,)))
+    data = tmp_path / "data.jsonl"
+    data.write_text(
+        "".join(
+            json.dumps({"prompt": f"Question {i % distinct}?", "completion": f"Answer {i % distinct}."})
+            + "\n"
+            for i in range(rows)
+        ),
+        encoding="utf-8",
+    )
+    counts: dict[str, int] = {}
+    compile_train(
+        _args(tmp_path / "out", [str(data)]),
+        mps_available=lambda: False,
+        cuda_levers_unavailable=_no_levers,
+        vllm_unavailable=lambda: None,
+        split_counts=counts,
+    )
+    recipe = parse_recipe(
+        {
+            "model": MODEL,
+            "transform": {"kind": "sft", "dataset": str(data)},
+            "lora": {},
+            "budget": {"steps": 1},
+            "report": str(tmp_path / "run"),
+        },
+        source="<test>",
+    )
+    planned = pipeline.plan_held_out(recipe)
+    assert counts.get("unseen", 0) == (planned.counts() or {}).get("unseen", 0) == held
 
 
 def test_dry_run_is_strictly_read_only_and_yaml_parses_cleanly(
@@ -200,6 +268,7 @@ def test_compile_train_supports_env_vf_and_judge_specs(
     assert parse_recipe(judge_doc, source="<judge>").judge == "judge:gpt-4o-mini"
 
 
+@_needs_hub_files(MODEL)
 def test_compile_train_wires_strict_eval_to_hardware_and_memory(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
@@ -255,7 +324,7 @@ def test_compile_train_skips_split_below_30_rows_with_advisory(
         "".join(json.dumps({"prompt": f"q{i}", "completion": f"a{i}"}) + "\n" for i in range(10)),
         encoding="utf-8",
     )
-    notices: list[str] = []
+    notices: list[tuple[str, str]] = []
     doc, _, _ = compile_train(
         _args(tmp_path / "out", data=[str(small)], dry_run=False),
         mps_available=lambda: False,
@@ -265,9 +334,10 @@ def test_compile_train_skips_split_below_30_rows_with_advisory(
     )
     assert doc["preserve"] == []
     assert doc["transform"]["dataset"] == str(small.resolve())
-    assert any("30-row threshold" in note for note in notices)
+    assert any("30-row threshold" in note for note, _plain in notices)
 
 
+@_needs_hub_files(MODEL)
 def test_fit_two_gpus_enables_async_for_env_and_vf_but_not_harbor(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
@@ -391,7 +461,7 @@ def test_early_stop_with_no_eval_and_tiny_datasets_and_apple_silicon_fallback(
     #    and passes parse_recipe; explicit --engine mlx --early-stop refuses cleanly.
     monkeypatch.setattr(hardware, "detect", lambda: hardware.Machine("mps", (32.0,)))
     monkeypatch.setattr(mlx_adapter, "mlx_unavailable", lambda recipe=None: None)
-    notices: list[str] = []
+    notices: list[tuple[str, str]] = []
     doc_mac, _, _ = compile_train(
         _args(tmp_path / "mac-early", data=[str(rows_40)], early_stop=True, dry_run=True),
         mps_available=lambda: True,
@@ -402,7 +472,7 @@ def test_early_stop_with_no_eval_and_tiny_datasets_and_apple_silicon_fallback(
     assert doc_mac["training"]["engine"] == "trl"
     assert doc_mac["training"]["select_best"] is True
     assert doc_mac["training"]["early_stopping_patience"] == 3
-    assert any("--early-stop" in n for n in notices)
+    assert any("--early-stop" in note for note, _plain in notices)
     parsed_mac = parse_recipe(doc_mac, source="<mac-early>")
     assert parsed_mac.trainer_settings.engine == "trl"
 

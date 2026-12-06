@@ -97,6 +97,17 @@ export function IconUpload({ size = 16, ...rest }: IconProps) {
   );
 }
 
+/** Downloaded from the internet (a dataset from Hugging Face): Lucide's cloud-download, drawn on its own 24 grid. */
+export function IconCloudDown({ size = 16, ...rest }: IconProps) {
+  return (
+    <svg {...base(size)} viewBox="0 0 24 24" strokeWidth={1.8} {...rest}>
+      <path d="M 12 13 v 8" />
+      <path d="M 8 17 l 4 4 l 4 -4" />
+      <path d="M 4.393 15.269 A 7 7 0 1 1 15.71 8 h 1.79 a 4.5 4.5 0 0 1 2.436 8.284" />
+    </svg>
+  );
+}
+
 export function IconPlay({ size = 16, ...rest }: IconProps) {
   return (
     <svg {...base(size)} {...rest}>
@@ -270,6 +281,50 @@ export function IconRotateCcw({ size = 14, ...rest }: IconProps) {
   return (
     <svg {...base(size)} {...rest}>
       <path d="M 4.5 10 a 5.5 5.5 0 1 0 1.4 -3.7 M 4.5 4 v 2.8 h 2.8" />
+    </svg>
+  );
+}
+
+export function IconGear({ size = 15, ...rest }: IconProps) {
+  return (
+    <svg {...base(size)} {...rest}>
+      <circle cx="10" cy="10" r="2.6" />
+      <path d="M 10 2.8 v 2 M 10 15.2 v 2 M 2.8 10 h 2 M 15.2 10 h 2 M 4.9 4.9 l 1.4 1.4 M 13.7 13.7 l 1.4 1.4 M 15.1 4.9 l -1.4 1.4 M 6.3 13.7 l -1.4 1.4" />
+    </svg>
+  );
+}
+
+export function IconMore({ size = 15, ...rest }: IconProps) {
+  return (
+    <svg {...base(size)} {...rest}>
+      <circle cx="5" cy="10" r="0.9" fill="currentColor" />
+      <circle cx="10" cy="10" r="0.9" fill="currentColor" />
+      <circle cx="15" cy="10" r="0.9" fill="currentColor" />
+    </svg>
+  );
+}
+
+export function IconChevronDown({ size = 12, ...rest }: IconProps) {
+  return (
+    <svg {...base(size)} {...rest}>
+      <path d="M 5 7.5 L 10 12.5 L 15 7.5" />
+    </svg>
+  );
+}
+
+export function IconFile({ size = 13, ...rest }: IconProps) {
+  return (
+    <svg {...base(size)} {...rest}>
+      <path d="M 11.5 2.5 H 5.5 A 1.5 1.5 0 0 0 4 4 v 12 a 1.5 1.5 0 0 0 1.5 1.5 h 9 A 1.5 1.5 0 0 0 16 16 V 7 Z" />
+      <path d="M 11.5 2.5 V 7 H 16" />
+    </svg>
+  );
+}
+
+export function IconSortArrow({ size = 10, ...rest }: IconProps) {
+  return (
+    <svg {...base(size)} {...rest}>
+      <path d="M 6 8 L 10 4 L 14 8 M 10 4 v 12" />
     </svg>
   );
 }

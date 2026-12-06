@@ -20,8 +20,11 @@ formats, :func:`read_config` reads the exact parameter breakdown from its safete
 batch fitting works for every architecture.
 
 Apple Silicon unified-memory runs (``training.engine: mlx`` or ``device: mps``) are estimated
-natively, including ``quantization: affine4`` (4.5 bits/weight), ``mlx-lm-lora`` reference
-copies for DPO/GRPO, and native in-precision evaluation without a float32 PyTorch duplicate.
+natively, including ``quantization: affine4`` (4.5 bits/weight) and ``mlx-lm-lora`` reference
+copies for DPO/GRPO. A Mac run must also fit its steps outside training
+(:attr:`Estimate.after`): on the Mac engine, the adapter fused into a 16-bit copy of the model and
+both models scored in 16 bits, whatever the bits it trained in; on the general engine, the load
+on the CPU and the move to the GPU. The run's own check and the preview judge the larger figure.
 
 By default (``strict_eval=False``), evaluation runs in-process on the already-loaded model
 (toggling the LoRA adapter with zero extra VRAM spike), so 7B/8B QLoRA runs fit comfortably on
@@ -45,7 +48,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from actuator.errors import ActuatorRefusal, plain_error
+from actuator.errors import ActuatorRefusal, as_refusal
 from actuator.recipes import named
 from actuator.recipes.hardware import detect
 from actuator.recipes.schema import (
@@ -74,6 +77,7 @@ __all__ = [
     "low_keys",
     "low_memory",
     "model_list",
+    "outside",
     "read_config",
     "refittable",
     "settings_of",
@@ -96,8 +100,21 @@ MXFP4_BYTES = 17 / 32
 """Bytes a value of an MXFP4 stack takes as stored: 4 bits plus one 8-bit scale per 32 values."""
 OVERHEAD = GIB
 """CUDA context plus caching allocator reserve (measured ~1 GiB)."""
-MLX_OVERHEAD = int(0.5 * GIB)
-"""Apple Silicon Metal runtime and MLX buffer pool reserve."""
+MLX_OVERHEAD = int(1.1 * GIB)
+"""On the Mac engine, what runs beside the model's bytes: the Metal runtime and MLX's buffer pool
+in the mlx-lm process that holds the model, and Actuator's own process, which starts it and
+runs beside it (measured with Qwen3-0.6B and Qwen3-4B: at most 0.61 GiB and 0.42 GiB), rounded
+up."""
+FUSE_SHARD = 5 * GIB
+"""mlx-lm's fuse loads the 16-bit model whole and saves the fused one in files of at most 5 GiB
+(``utils.MAX_FILE_SIZE_GB``), computing each file's fused weights while the originals are still
+held (``fuse.py``, ``utils.save_model(donate_model=False)``): at most one file's worth more
+(measured: Qwen3-0.6B 2.8 GiB for its 1.1 GiB, Qwen3-4B 10.4 GiB for its 7.5 GiB)."""
+MPS_LEFT = 0.27
+"""On a Mac's general engine, of the weights' bytes, what the process keeps beside the model on the
+GPU after loading it on the CPU and moving it there (``model.to("mps")``): measured on this Mac
+0.22 (Qwen3-0.6B), 0.27 (Qwen3-4B), 0.13 (gemma-4-E2B-it), outside the GPU allocator's own
+(``torch.mps.driver_allocated_memory`` is within 0.5 GiB of the weights)."""
 LOSS_CHUNK = 256
 """Chunked cross-entropy chunk size in tokens (TRL / fused chunked CE)."""
 _PAIRED = ("dpo", "orpo", "reward")
@@ -217,6 +234,14 @@ class Estimate:
     """Parameters of the modules ``lora_args.modules_to_save`` trains whole."""
     strict_scoring: int = 0
     """Bytes for a standalone 16-bit full-precision reload (``--eval strict``)."""
+    after: int = 0
+    """The peak of the run's own steps outside training that hold the model in the same memory,
+    which the run must fit as it must fit training (:func:`share`): on the Mac engine, fusing the
+    adapter into a 16-bit copy of the model (the result it saves) and scoring the original and
+    the fused model in 16 bits, each in a process of its own, beside Actuator's; on a Mac's
+    general engine, loading the model on the CPU and moving it to the GPU, which holds the
+    tensor being moved twice. ``0`` elsewhere: on CUDA the model is loaded where it trains and
+    scored as it trained (``scoring``)."""
 
     @property
     def floor(self) -> int:
@@ -232,8 +257,8 @@ class Estimate:
 
     @property
     def peak(self) -> int:
-        """The larger of training and the active scoring mode's footprint."""
-        return max(self.floor if self.training is None else self.training, self.scoring)
+        """The largest of training, the active scoring mode's footprint and :attr:`after`."""
+        return max(self.floor if self.training is None else self.training, self.scoring, self.after)
 
 
 @dataclass(frozen=True)
@@ -259,7 +284,9 @@ def share(e: Estimate, processes: int, card: int | None, *, offload: bool = Fals
     card holds ``card`` bytes (``None``: unknown)."""
     whole, floor = e.training, e.floor
     if processes <= 1:
-        return Share("one", whole, floor, 1)
+        # The steps outside training (`Estimate.after`) hold the same memory: the run fits only
+        # where they fit too, at any batch.
+        return Share("one", None if whole is None else max(whole, e.after), max(floor, e.after), 1)
     if not offload and (card is None or (floor if whole is None else whole) <= card):
         return Share("ddp", whole, floor, processes)
     shards = e.weights + e.experts + e.frozen - e.local + e.optimizer + e.gradients
@@ -859,7 +886,10 @@ def estimate(config: Mapping[str, Any], s: Settings) -> Estimate:
         2 if eight else 2 * width
     )
     activations, during, loss = _activation_terms(shape, s, width, quantized=quantized)
-    overhead = MLX_OVERHEAD if is_mlx else OVERHEAD
+    whole = shape.parameters * width
+    overhead, after = _outside(
+        s, base=base, whole=whole, largest=max(n for _, n in leaves) * width, width=width
+    )
     unit_linear = (
         int(shape.dense_linear / shape.layers * (_per_4bit(base4) if linear4 else width))
         + int(shape.expert_params / shape.layers * width)
@@ -873,7 +903,9 @@ def estimate(config: Mapping[str, Any], s: Settings) -> Estimate:
         else 0
     )
     strict_scoring = (shape.parameters + parted) * width + overhead
-    fast_scoring = base + overhead
+    # The Mac engine scores the original and the fused model as stored (16 bits), not the 4 bits
+    # it may train on (adapters/mlx `evaluate_pair`).
+    fast_scoring = (whole if is_mlx else base) + overhead
     scoring = strict_scoring if s.strict_eval else fast_scoring
     frozen = s.teacher + s.reward_model + (base if s.reference else 0)
     experts_delta = max(base_sharded - base, 0)
@@ -892,7 +924,48 @@ def estimate(config: Mapping[str, Any], s: Settings) -> Estimate:
         experts=experts_delta,
         saved=saved,
         strict_scoring=strict_scoring,
+        after=after,
     )
+
+
+def _outside(
+    s: Settings, *, base: int, whole: int, largest: int, width: int
+) -> tuple[int, int]:
+    """``(overhead, after)``: what runs beside the model's bytes while it trains, and
+    :attr:`Estimate.after`. ``base`` is the model as it trains, ``whole`` as stored (as loaded, in
+    16 bits), ``largest`` its largest module's bytes, ``width`` the bytes of one of its values."""
+    if s.engine == "mlx":
+        fused = min(whole, FUSE_SHARD) if s.lora else 0
+        after = whole + fused + MLX_OVERHEAD
+        if s.strict_eval:
+            # --eval strict scores the original and the saved model in fresh processes with torch
+            # on the Mac's GPU in float32 (flows._scoring_numerics), each loaded on the CPU and
+            # moved there, as the general engine loads (below).
+            ratio = _BYTES["float32"] / width
+            loaded = int(whole * ratio)
+            after = max(after, loaded + int(largest * ratio) + OVERHEAD + int(loaded * MPS_LEFT))
+        return MLX_OVERHEAD, after
+    if s.device == "mps":
+        overhead = OVERHEAD + int(base * MPS_LEFT)
+        return overhead, base + largest + overhead
+    return OVERHEAD, 0
+
+
+def outside(s: Settings) -> str:
+    """:attr:`Estimate.after`'s steps, in words, as the subject of a sentence."""
+    if s.engine == "mlx":
+        scored = (
+            "in 32 bits for the strict check, each read on the CPU and moved to this Mac's GPU,"
+            if s.strict_eval
+            else "in 16 bits,"
+        )
+        return (
+            f"fusing the trained adapter into a 16-bit copy of the model, the result it saves, "
+            f"and scoring both models {scored}"
+            if s.lora
+            else f"scoring the original and the trained model {scored}"
+        )
+    return "loading the model, which is read on the CPU and moved to this Mac's GPU,"
 
 
 def _counted_estimate(
@@ -933,7 +1006,14 @@ def _counted_estimate(
     optimizer = trainable * (2 if eight else 2 * trained_width) + saved * (
         2 if eight else 2 * width
     )
-    overhead = MLX_OVERHEAD if is_mlx else OVERHEAD
+    whole = c.parameters * width
+    overhead, after = _outside(
+        s,
+        base=base,
+        whole=whole,
+        largest=max((n for _, n in leaves), default=0) * width,
+        width=width,
+    )
     shape = _extract_shape(config) if config is not None else None
     if shape is not None:
         activations: int | None
@@ -953,7 +1033,7 @@ def _counted_estimate(
     )
     parted = _parted(leaves, s.modules_to_save, c.vocab * c.hidden) if c.tied and not reward else 0
     strict_scoring = (c.parameters + parted) * width + overhead
-    fast_scoring = base + overhead
+    fast_scoring = (whole if is_mlx else base) + overhead
     scoring = strict_scoring if s.strict_eval else fast_scoring
     frozen = s.teacher + s.reward_model + (base if s.reference else 0)
     return Estimate(
@@ -971,6 +1051,7 @@ def _counted_estimate(
         experts=int((held - sharded) * (width - per)),
         saved=saved,
         strict_scoring=strict_scoring,
+        after=after,
     )
 
 
@@ -980,15 +1061,27 @@ def _liger_loss(s: Settings) -> bool:
     )
 
 
+MLX_LOW: dict[str, Any] = {"quantization": "affine4", "training.gradient_checkpointing": True}
+"""``--low-memory`` on the mlx engine: the base held in mlx-lm's 4 bits and gradient
+checkpointing. The named recipe ``low-memory``'s own keys are its CUDA levers (bitsandbytes'
+``nf4``, the paged 8-bit optimizer, Liger), which that engine does not take; ``actuator train``
+writes these in their place (``train.compile_train``), so the figure :func:`low_memory` gives is
+the run ``--low-memory`` starts."""
+
+
 def low_keys(s: Settings) -> dict[str, Any]:
     """``--low-memory``'s levers that are off under ``s`` and applicable to its method/engine."""
     if s.engine == "mlx":
-        low: dict[str, Any] = {}
-        if s.lora and s.quantization is None:
-            low["quantization"] = "affine4"
-        if s.gradient_checkpointing is not True:
-            low["training.gradient_checkpointing"] = True
+        low = dict(MLX_LOW)
+        if not s.lora or s.quantization is not None:
+            del low["quantization"]
+        if s.gradient_checkpointing is True:
+            del low["training.gradient_checkpointing"]
         return low
+    if s.device not in (None, "cuda"):
+        # The named recipe's levers are CUDA's (bitsandbytes' 4 bits and paged optimizer, Liger's
+        # Triton kernels), which a run on a Mac's GPU or the CPU refuses: none is offered there.
+        return {}
     low = {}
     for key, value in named.read("low-memory").items():
         field = key.removeprefix("training.")
@@ -1126,7 +1219,7 @@ def settings_of(recipe: ApplianceRecipe, *, strict_eval: bool = False) -> Settin
         lora_experts=lora and experts_adapted(recipe.lora.targets, recipe.lora.dropout, passed),
         vllm=bool(t.use_vllm),
         device=t.device,
-        strict_eval=strict_eval,
+        strict_eval=strict_eval or recipe.eval_mode == "strict",
     )
 
 
@@ -1141,7 +1234,9 @@ def _reward_model(model: str) -> int:
 def train_default_settings(
     *, engine: str | None = None, device: str | None = None, strict_eval: bool = False
 ) -> Settings:
-    """LoRA SFT at ``actuator train``'s defaults."""
+    """LoRA SFT at ``actuator train``'s defaults, as it writes them: no
+    ``training.gradient_checkpointing``, which is the trainer's own default (on with TRL; off
+    with mlx-lm, ``adapters/mlx``)."""
     train = {k.split(".")[-1]: v for k, (v, _) in training_defaults("sft", lora=True).items()}
     return Settings(
         lora=True,
@@ -1149,7 +1244,7 @@ def train_default_settings(
         batch=train["per_device_train_batch_size"],
         length=train["max_length"],
         lora_r=train["r"],
-        gradient_checkpointing=True if engine == "mlx" else None,
+        gradient_checkpointing=None,
         lora_targets=train["targets"],
         lora_experts=experts_adapted(train["targets"], train["dropout"], {}),
         engine=engine,
@@ -1225,7 +1320,7 @@ def _config_json(model: str) -> dict[str, Any]:
     try:
         cached = try_to_load_from_cache(repo, "config.json", revision=revision)
     except HFValidationError as exc:
-        raise ActuatorRefusal(plain_error(exc)) from None
+        raise as_refusal(exc) or ActuatorRefusal(str(exc)) from None
     if isinstance(cached, str):
         return _load(Path(cached))
     if _offline():
@@ -1498,14 +1593,43 @@ def _tensors(model: str) -> tuple[tuple[str, str, tuple[int, ...]], ...]:
     )
 
 
+def _cache_file(repo: str, filename: str, revision: str | None) -> str | None:
+    """The path of ``filename`` of ``repo`` at ``revision`` in the Hugging Face cache, or
+    ``None``: huggingface_hub's ``try_to_load_from_cache``, and where huggingface_hub is not
+    installed (no training engine yet) the same lookup by its rules (``file_download.py`` and
+    ``constants.py``, 1.x): the cache ``HF_HUB_CACHE`` names, else ``HUGGINGFACE_HUB_CACHE``,
+    else ``HF_HOME/hub``, else ``XDG_CACHE_HOME/huggingface/hub``, else
+    ``~/.cache/huggingface/hub``; the repository's folder ``models--owner--name``; a branch read
+    from its ``refs``; the file in ``snapshots/<commit>``."""
+    try:
+        from huggingface_hub import try_to_load_from_cache
+    except ImportError:
+        pass
+    else:
+        found = try_to_load_from_cache(repo, filename, revision=revision)
+        return found if isinstance(found, str) else None
+    environ = os.environ
+    home = environ.get("HF_HOME") or os.path.join(
+        environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"),
+        "huggingface",
+    )
+    cache = environ.get("HF_HUB_CACHE") or environ.get("HUGGINGFACE_HUB_CACHE")
+    folder = Path(os.path.expandvars(os.path.expanduser(cache or os.path.join(home, "hub"))))
+    folder /= "models--" + repo.replace("/", "--")
+    commit = revision or "main"
+    try:
+        commit = (folder / "refs" / commit).read_text(encoding="utf-8").strip() or commit
+    except OSError:  # no such branch: the revision is a commit
+        pass
+    path = folder / "snapshots" / commit / filename
+    return str(path) if path.is_file() else None
+
+
 def _cached_snapshot(
     repo: str, revision: str | None, names: Sequence[tuple[str, str]] = _WEIGHT_FILES
 ) -> Path | None:
-    from huggingface_hub import try_to_load_from_cache
-
     def cached(filename: str) -> str | None:
-        found = try_to_load_from_cache(repo, filename, revision=revision)
-        return found if isinstance(found, str) else None
+        return _cache_file(repo, filename, revision)
 
     for index, single in names:
         found = cached(index)
@@ -1525,10 +1649,6 @@ def downloaded(model: str) -> bool:
     local = Path(model).expanduser()
     if local.is_dir():
         return True
-    try:
-        import huggingface_hub  # noqa: F401
-    except ImportError:
-        return False
     repo, revision = hub_source(model)
     return _cached_snapshot(repo, revision) is not None
 
@@ -1564,7 +1684,14 @@ def describe(document: Mapping[str, Any]) -> str:
         if present
     )
     frozen = f" + the frozen {held} {gib(main.frozen)}" if main.frozen else ""
-    runtime_kind = "Apple Silicon unified memory runtime" if s.engine == "mlx" else "GPU runtime and allocator reserve"
+    runtime_kind = (
+        "the Mac engine's runtime and Actuator's own process beside it"
+        if s.engine == "mlx"
+        else "GPU runtime and allocator reserve, and what moving the model from the CPU to this "
+        "Mac's GPU leaves held"
+        if s.device == "mps"
+        else "GPU runtime and allocator reserve"
+    )
     overhead = f" + overhead {gib(main.overhead)} ({runtime_kind})."
     device_label = "unified memory" if s.engine == "mlx" else "the training device"
     if main.training is None:
@@ -1615,7 +1742,13 @@ def describe(document: Mapping[str, Any]) -> str:
             "vLLM, generating on the same GPU, takes its own share of the GPU's memory "
             "besides this (TRL's vllm_gpu_memory_utilization, 0.3 by default)."
         )
-    if main.scoring > (main.floor if main.training is None else main.training):
+    term = main.floor if main.training is None else main.training
+    if main.after > term or s.engine == "mlx" or s.device == "mps":
+        lines.append(
+            f"{outside(s)[0].upper()}{outside(s)[1:-1]}: {gib(main.after)} GiB"
+            + (", the peak." if main.after >= main.peak and main.after > term else ".")
+        )
+    elif main.scoring > term:
         final = "the exported model, merged" if s.lora else "the exported model"
         lines.append(
             f"Strict evaluation loads {final} in {main.dtype} on the same device: "
@@ -1629,8 +1762,16 @@ def describe(document: Mapping[str, Any]) -> str:
         rows.append(
             f"    {row['peak_gib']:>5.1f} GiB  {_label(row)}"
             + (
-                f" (training {gib(term)}; the peak is the full-precision load)"
-                if e.scoring > term
+                f" (training {gib(term)}; the peak is "
+                + (
+                    "the full-precision load"
+                    if e.scoring >= e.after
+                    else "the fuse and scoring after training"
+                    if s.engine == "mlx"
+                    else "loading the model"
+                )
+                + ")"
+                if max(e.scoring, e.after) > term
                 else ""
             )
         )

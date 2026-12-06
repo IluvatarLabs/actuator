@@ -21,7 +21,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from actuator.errors import ActuatorRefusal
+from actuator.errors import ActuatorRefusal, install_command
 
 __all__ = ["DENSITY", "METHODS", "OPTIONS", "merge", "merge_onto"]
 
@@ -48,9 +48,13 @@ def _mergekit() -> tuple[Any, Any, Any]:
         from mergekit.config import MergeConfiguration
         from mergekit.merge import MergeOptions, run_merge
     except ModuleNotFoundError as exc:
+        command = install_command("merge")
         raise ActuatorRefusal(
-            f"merging needs the [merge] extra ({exc.name} is not installed): "
-            f'pip install "actuator-train[merge]"'
+            f"Merging needs mergekit, which is not installed here ({exc.name} is missing): "
+            f"install Model Merging from the app, or run {command}. Nothing was run.",
+            code="addon_missing",
+            facts={"addon": "merge"},
+            remedies=({"addon": "merge"}, {"command": command}),
         ) from exc
     return MergeConfiguration, MergeOptions, run_merge
 

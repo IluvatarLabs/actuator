@@ -29,7 +29,7 @@ def test_pyproject_declares_clean_v2_extras_and_no_stale_entry_points() -> None:
     extras = project["optional-dependencies"]
 
     assert project["name"] == "actuator-train"
-    assert project["version"] == "0.2.2"
+    assert project["version"] == "0.2.3"
 
     for name in ("app", "unsloth", "documents", "merge", "heretic", "vllm-export", "rl", "cuda", "mlx", "track", "dev"):
         assert name in extras, f"missing expected optional extra [{name}] in pyproject.toml"
@@ -39,7 +39,7 @@ def test_pyproject_declares_clean_v2_extras_and_no_stale_entry_points() -> None:
     assert any(dep.startswith("python-multipart") for dep in extras["app"])
     assert any(dep.startswith("httpx") for dep in extras["dev"])
     assert any(dep == "actuator-train[trl]" for dep in extras["cuda"]), extras["cuda"]
-    assert any(dep.startswith("datasets") for dep in extras["mlx"]), extras["mlx"]
+    assert any(dep == "actuator-train[trl]" for dep in extras["mlx"]), extras["mlx"]
     assert any(dep.startswith("huggingface-hub") for dep in extras["mlx"]), extras["mlx"]
     assert all("2026.10.8" not in dep for dep in extras["unsloth"]), extras["unsloth"]
     assert any("unsloth>=2026.11" in dep for dep in extras["unsloth"]), extras["unsloth"]
@@ -47,8 +47,10 @@ def test_pyproject_declares_clean_v2_extras_and_no_stale_entry_points() -> None:
     lock = tomllib.loads((REPO / "uv.lock").read_text(encoding="utf-8"))
     locked_pkg = next(p for p in lock["package"] if p["name"] == "actuator-train")
     locked_cuda = {d["name"] for d in locked_pkg["optional-dependencies"]["cuda"]}
+    locked_mlx = {d["name"] for d in locked_pkg["optional-dependencies"]["mlx"]}
     for must in ("torch", "transformers", "trl", "peft", "datasets", "accelerate"):
         assert must in locked_cuda, f"{must} missing from uv.lock [cuda]: {sorted(locked_cuda)}"
+        assert must in locked_mlx, f"{must} missing from uv.lock [mlx]: {sorted(locked_mlx)}"
 
     entry_points = project.get("entry-points") or {}
     assert not entry_points, f"unexpected entry-points in pyproject.toml: {entry_points}"
@@ -65,9 +67,20 @@ def test_a_wheel_builds_and_carries_all_package_data(tmp_path: Path) -> None:
     builder = WheelBuilder(str(REPO))
     built = list(builder.build(directory=str(tmp_path), versions=["standard"]))
     assert len(built) == 1, built
-    assert Path(built[0]).name.startswith("actuator_train-0.2.2-"), built[0]
+    assert Path(built[0]).name.startswith("actuator_train-0.2.3-"), built[0]
     with zipfile.ZipFile(built[0]) as archive:
         names = set(archive.namelist())
+        meta_name = next(n for n in names if n.endswith("/METADATA"))
+        metadata = archive.read(meta_name).decode("utf-8")
+
+    # Self-referencing extras ([cuda], [mlx]) expand cleanly in wheel METADATA so
+    # actuator.engine.requirements(...) never sees an unexpanded actuator-train[trl].
+    mlx_reqs = [
+        line for line in metadata.splitlines() if line.startswith("Requires-Dist:") and "extra == 'mlx'" in line
+    ]
+    assert all("actuator-train" not in line for line in mlx_reqs), mlx_reqs
+    for must in ("torch", "transformers", "trl", "peft", "datasets", "accelerate", "mlx-lm"):
+        assert any(line.startswith(f"Requires-Dist: {must}") for line in mlx_reqs), (must, mlx_reqs)
 
     # Probe packs data
     expected_packs = {
@@ -78,7 +91,7 @@ def test_a_wheel_builds_and_carries_all_package_data(tmp_path: Path) -> None:
     assert expected_packs, "no probe-pack data files found at all"
     assert not (expected_packs - names), f"wheel missing probe packs: {sorted(expected_packs - names)}"
 
-    # Production 34-recipe YAML catalog shipped via force-include
+    # Production 31-recipe YAML catalog shipped via force-include
     assert "actuator/recipes/catalog_data/index.json" in names
     catalog_yamls = {
         "actuator/recipes/catalog_data/" + str(p.relative_to(REPO / "recipes" / "catalog"))
@@ -125,7 +138,7 @@ def test_catalog_resolves_from_wheel_catalog_data_outside_repo(
     assert root == site_pkg / "catalog_data"
 
     entries = recipe_catalog.list_catalog()
-    assert len(entries) >= 34
+    assert len(entries) >= 31
 
     copied = recipe_catalog.fetch_catalog("sft/qwen3-4b-qlora", dest=unrelated_cwd / "picked.yaml")
     assert copied.is_file()

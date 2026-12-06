@@ -69,6 +69,7 @@ __all__ = [
     "paired_delta_ci",
     "paired_verdict_statistics",
     "pass_is_resolvable",
+    "sign",
     "sign_counts",
     "sign_test",
     "significant_improvement",
@@ -375,20 +376,25 @@ def sign_counts(
         )
     if not reference:
         raise ValueError("paired statistics need at least one item")
-    better = worse = 0
-    for before, after in zip(reference, candidate):
-        if not math.isfinite(before):
-            raise ValueError(f"the reference's per-item value {before!r} is not a measurement")
-        if not math.isfinite(after):
-            worse += 1
-            continue
-        if after == before:
-            continue
-        if (after > before) == higher_is_better:
-            better += 1
-        else:
-            worse += 1
+    signs = [
+        sign(before, after, higher_is_better=higher_is_better)
+        for before, after in zip(reference, candidate)
+    ]
+    better, worse = signs.count(1), signs.count(-1)
     return better, worse, len(reference) - better - worse
+
+
+def sign(before: float, after: float, *, higher_is_better: bool = True) -> int:
+    """One item of :func:`sign_counts`: ``1`` when the candidate scored better than the
+    reference, ``-1`` worse, ``0`` exactly the same, by the same rule (a candidate's value that
+    is not a finite number is worse; a reference's is refused)."""
+    if not math.isfinite(before):
+        raise ValueError(f"the reference's per-item value {before!r} is not a measurement")
+    if not math.isfinite(after):
+        return -1
+    if after == before:
+        return 0
+    return 1 if (after > before) == higher_is_better else -1
 
 
 def significant_regression(*, better: int, worse: int, alpha: float = ALPHA) -> bool:

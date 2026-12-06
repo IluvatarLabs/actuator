@@ -1,693 +1,690 @@
 import { useEffect, useMemo, useState } from "react";
-import type { ActuatorClient } from "../api";
-import { IconAlert, IconChat, IconCheck, IconExport, IconPlay } from "../components/Icons";
-import { OUTCOME_META, describeRefusal } from "../strings";
-import {
-  computePairedPValue,
-  extractGenerationSanity,
-  extractHeldoutCounts,
-  formatMeanDelta,
-  isReceiptTampered,
-  resolveEffectiveOutcome,
-} from "../utils/verdict";
-import type { ExplainResponse, HeldoutExample, JobDocuments, JobSummary } from "../types";
+import { failedSentence, originalSaid, PROBLEM_WORDS, PROBLEMS, problemsSaid, readAnswerCheck, whyNotCounted, type AnswerCheck, type Problem } from "../answers";
+import { IconAlert, IconCheck, IconX } from "../components/Icons";
+import { Refusal, useRunRemedies, useTryAgain } from "../components/Refusal";
+import { examplesName } from "../draft";
+import { useApp, usePrimary } from "../context";
+import { countsSentence, fitWord, outcomeWords, projectRuns, readRun, runName, type Tone } from "../run";
+import { showValue } from "../settings";
+import { errorText, formatDuration, formatNumber, formatWhen, modelShort, plural, productName, stripPaths, took, words } from "../strings";
+import type { Ended, HeldOutcome, JobDocuments, JobSummary } from "../types";
 
 interface ResultsViewProps {
-  client: ActuatorClient;
-  job: JobSummary | null;
-  runNumber: number | null;
-  projectRuns?: JobSummary[];
-  onSamplesLoaded?: (prompts: string[]) => void;
+  job: JobSummary;
   onAskBoth: (prompt: string) => void;
-  onGoChat: () => void;
-  onGoExport: () => void;
-  onTrainAgain: (job: JobSummary) => void;
+  onResume: () => void;
 }
 
-type ExampleFilter = "all" | "better" | "same" | "worse";
-
-function extractExamples(receipt: Record<string, unknown> | null): HeldoutExample[] {
-  if (!receipt) return [];
-  const heldout = receipt.heldout as Record<string, unknown> | undefined;
-  if (!heldout) return [];
-  const list =
-    (heldout.rows as HeldoutExample[] | undefined) ||
-    (heldout.examples as HeldoutExample[] | undefined) ||
-    (heldout.samples as HeldoutExample[] | undefined) ||
-    (heldout.generations as HeldoutExample[] | undefined) ||
-    [];
-  return Array.isArray(list) ? list : [];
+interface Shown {
+  prompt: string;
+  reference?: string;
+  original?: string;
+  trained?: string;
 }
 
-function normalizeOutcome(raw?: string): "better" | "same" | "worse" | null {
-  if (!raw) return null;
-  const v = raw.toLowerCase();
-  if (v === "better" || v === "win" || v === "improved") return "better";
-  if (v === "worse" || v === "loss" || v === "regressed") return "worse";
-  if (v === "same" || v === "tie") return "same";
-  return null;
-}
+/** What each held-back measure is (`eval.heldout.METRICS`, `PAIRWISE`, `TASK_REWARD`), in plain
+ * words, and which way is better (`heldout.HIGHER_IS_BETTER`). */
+const MEASURES: Record<string, { name: string; lowerBetter: boolean }> = {
+  nll: { name: "how closely it predicts the expected answer, as a loss", lowerBetter: true },
+  margin: { name: "how much more it prefers the better answer of each pair", lowerBetter: false },
+  reward: { name: "the score its answers get", lowerBetter: false },
+  pairwise_accuracy: { name: "whether it scores the better answer of each pair above the worse one", lowerBetter: false },
+  task_reward: { name: "the score it gets on each task", lowerBetter: false },
+};
 
-export function ResultsView({
-  client,
-  job,
-  runNumber,
-  projectRuns = [],
-  onSamplesLoaded,
-  onAskBoth,
-  onGoChat,
-  onGoExport,
-  onTrainAgain,
-}: ResultsViewProps) {
-  const [docs, setDocs] = useState<JobDocuments | null>(null);
-  const [explain, setExplain] = useState<ExplainResponse | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [filter, setFilter] = useState<ExampleFilter>("all");
-  const [evidenceTab, setEvidenceTab] = useState<"examples" | "compare">("examples");
-  const [runDocsById, setRunDocsById] = useState<Record<string, JobDocuments>>({});
+/** The export check's state (`ship_gate.status`) in words; its finding is the server's `gate_plain`. */
+const GATE_WORDS: Record<string, string> = {
+  certified: "Passed",
+  generation_warning: "Answers failed a check",
+  not_applicable: "Not checked",
+  regressed: "Worse",
+  indeterminate: "Too few examples to tell",
+  blocked: "Holds the model back from export",
+};
 
-  useEffect(() => {
-    if (!job) {
-      setDocs(null);
-      setExplain(null);
-      return;
-    }
-    let active = true;
-    setLoading(true);
-    setError(null);
-    setFilter("all");
-    Promise.all([client.jobDocuments(job.id), client.jobExplain(job.id)])
-      .then(([d, e]) => {
-        if (!active) return;
-        setDocs(d);
-        setExplain(e);
-        if (onSamplesLoaded) {
-          const ex = extractExamples(d?.receipt || null);
-          const prompts = ex
-            .map((item) => item.prompt || item.question || "")
-            .filter(Boolean)
-            .slice(0, 3);
-          if (prompts.length > 0) onSamplesLoaded(prompts);
-        }
-      })
-      .catch((err) => {
-        if (active) setError((err as Error).message);
-      })
-      .finally(() => {
-        if (active) setLoading(false);
-      });
-    return () => {
-      active = false;
-    };
-  }, [client, job?.id, job?.status, onSamplesLoaded]);
+/** How a run ended, as the time it ended is said: "cancelled today 4:07 PM". */
+const ENDED_WORD: Record<Ended, string> = {
+  completed: "finished",
+  stopped: "finished",
+  cancelled: "cancelled",
+  refused: "refused",
+  failed: "failed",
+  lost: "ended",
+};
 
-  useEffect(() => {
-    if (evidenceTab !== "compare" || projectRuns.length < 2) return;
-    let active = true;
-    Promise.all(
-      projectRuns.slice(0, 4).map(async (r) => {
-        try {
-          const d = await client.jobDocuments(r.id);
-          return [r.id, d] as const;
-        } catch {
-          return null;
-        }
-      }),
-    ).then((pairs) => {
-      if (!active) return;
-      const next: Record<string, JobDocuments> = {};
-      for (const p of pairs) if (p) next[p[0]] = p[1];
-      setRunDocsById(next);
-    });
-    return () => {
-      active = false;
-    };
-  }, [evidenceTab, client, projectRuns]);
-
-  const receipt = docs?.receipt || null;
-  const heldout =
-    (receipt?.heldout as Record<string, unknown> | undefined) ||
-    (job?.heldout as Record<string, unknown> | undefined) ||
-    null;
-  const shipGate = (receipt?.ship_gate as Record<string, unknown> | undefined) || null;
-  const integrityProblems =
-    (receipt?.integrity_problems as string[] | undefined) ||
-    (Array.isArray(job?.integrity_problems) ? job.integrity_problems : []);
-  const integrityFailed = isReceiptTampered(receipt, job, docs);
-  const examples = useMemo(() => extractExamples(receipt), [receipt]);
-  const counts = useMemo(() => extractHeldoutCounts(heldout), [heldout]);
-  const sanity = useMemo(() => extractGenerationSanity(heldout, job), [heldout, job]);
-
-  const hasPerExampleOutcomes = useMemo(
-    () => examples.some((ex) => normalizeOutcome(ex.outcome) !== null),
-    [examples],
-  );
-
-  const visibleExamples = useMemo(() => {
-    if (filter === "all" || !hasPerExampleOutcomes) return examples;
-    return examples.filter((ex) => normalizeOutcome(ex.outcome) === filter);
-  }, [examples, filter, hasPerExampleOutcomes]);
-
-  // Build up to 80 crisp discrete ticks representing the real held-out distribution
-  const ticks = useMemo(() => {
-    if (!counts || counts.total <= 0) return [];
-    const targetCount = Math.min(80, Math.max(20, counts.total));
-    const g = Math.round((counts.better / counts.total) * targetCount);
-    const b = Math.round((counts.worse / counts.total) * targetCount);
-    const s = Math.max(0, targetCount - g - b);
-    const items: ("good" | "same" | "bad" | "gap")[] = [];
-    for (let i = 0; i < g; i++) items.push("good");
-    if (g > 0 && (s > 0 || b > 0)) items.push("gap");
-    for (let i = 0; i < s; i++) items.push("same");
-    if (s > 0 && b > 0) items.push("gap");
-    for (let i = 0; i < b; i++) items.push("bad");
-    return items;
-  }, [counts]);
-
-  if (!job) {
-    return (
-      <div className="workspace-page">
-        <div className="empty-state">
-          <h2>No verdict yet</h2>
-          <p className="muted">Complete a training run to inspect its paired Verdict and examples.</p>
-        </div>
-      </div>
-    );
+/** `P(X >= k)` for `X ~ Binomial(d, 1/2)`: the exact sign test's one-sided tail (`stats._binomial_tail`),
+ * summed in logs so a long run of examples does not underflow. */
+function binomialTail(k: number, d: number): number {
+  if (k <= 0) return 1;
+  if (k > d) return 0;
+  let logC = 0; // log C(d, i), from i = 0
+  const half = d * Math.log(2);
+  const logs: number[] = [];
+  for (let i = 0; i <= d; i += 1) {
+    if (i >= k) logs.push(logC - half);
+    logC += Math.log(d - i) - Math.log(i + 1);
   }
+  const top = Math.max(...logs);
+  return Math.min(1, Math.exp(top) * logs.reduce((sum, l) => sum + Math.exp(l - top), 0));
+}
 
-  const effectiveOutcome = resolveEffectiveOutcome(job, receipt, docs);
-  const isFailedNoReceipt = !receipt && job.status === "finished" && job.exit_code !== 0;
-  const outcomeMeta = (effectiveOutcome && OUTCOME_META[effectiveOutcome]) || {
-    label: job.exit_code === 0 ? "Run completed" : "Run ended without a verdict",
-    short: job.exit_code === 0 ? "Complete" : "Failed",
-    tone: job.exit_code === 0 ? ("neutral" as const) : ("bad" as const),
-  };
+/** The range the average change likely lies in, in the measure's direction of better. */
+function rangeWords(low: number, high: number): string {
+  if (low > 0) return `between ${formatNumber(low)} and ${formatNumber(high)} better on average`;
+  if (high < 0) return `between ${formatNumber(-high)} and ${formatNumber(-low)} worse on average`;
+  return `from ${formatNumber(-low)} worse to ${formatNumber(high)} better on average, so not clearly either`;
+}
 
-  const qualificationSchema =
-    typeof docs?.qualification?.schema === "string" ? docs.qualification.schema : null;
-  const receiptSchema = typeof receipt?.schema === "string" ? receipt.schema : null;
-  const unsupportedSchema =
-    qualificationSchema &&
-    !qualificationSchema.startsWith("actuator.workflow/v1") &&
-    !qualificationSchema.startsWith("actuator.qualification/")
-      ? qualificationSchema
-      : receiptSchema && !receiptSchema.startsWith("actuator.receipt/")
-        ? receiptSchema
-        : null;
+/** The verdict's interval rule applies from this many scored examples (`stats._BOOTSTRAP_GATE_MIN_N`). */
+const RANGE_FROM = 10;
 
-  const hasGenWarning = !integrityFailed && sanity.hasWarning;
-  const effectiveTone = integrityFailed
-    ? "bad"
-    : hasGenWarning
-      ? "warn"
-      : !effectiveOutcome && shipGate?.status === "certified"
-        ? "good"
-        : outcomeMeta.tone;
-
-  const headlineText = integrityFailed
-    ? "Record does not verify"
-    : hasGenWarning
-      ? OUTCOME_META.generation_warning.label
-      : isFailedNoReceipt
-        ? job.cancelled
-          ? "Run stopped before a verdict"
-          : "Run failed — no verdict"
-        : !effectiveOutcome && shipGate?.status === "certified"
-          ? "Certified on declared invariants"
-          : outcomeMeta.label;
-
-  const shipGateLabel = integrityFailed
-    ? "Unverified"
-    : isFailedNoReceipt
-      ? "None"
-      : shipGate?.blocks_export
-        ? "Held"
-        : hasGenWarning || shipGate?.status === "generation_warning"
-          ? "Warning"
-          : typeof shipGate?.status === "string" && shipGate.status.trim()
-            ? shipGate.status === "not_applicable"
-              ? "Advisory"
-              : shipGate.status[0].toUpperCase() + shipGate.status.slice(1).replace(/_/g, " ")
-            : receipt
-              ? "Advisory"
-              : "None";
-
-  const meanDelta = !integrityFailed ? formatMeanDelta(heldout) : null;
-  const pairedP = !integrityFailed ? computePairedPValue(heldout, effectiveOutcome) : null;
-
-  const eosStatDisplay = (() => {
-    if (integrityFailed) return { main: "—", sub: "Suppressed (unverified)", tone: "" };
-    if (!sanity.checked && !sanity.hasWarning) return { main: "—", sub: "Not checked", tone: "" };
-    const parts: string[] = [];
-    if (sanity.loopCountTrained > 0) {
-      parts.push(`${sanity.loopCountTrained}/${sanity.nExamples || "?"} loops`);
-    }
-    if (sanity.emptyCountTrained > 0) {
-      parts.push(`${sanity.emptyCountTrained} empty`);
-    }
-    if (sanity.garbageCountTrained > 0) {
-      parts.push(`${sanity.garbageCountTrained} corrupted`);
-    }
-    if (sanity.eosRateTrained !== null) {
-      const pctStr = `${Math.round(sanity.eosRateTrained * 100)}% EOS`;
-      const baseNote =
-        sanity.eosRateBase !== null ? `base ${Math.round(sanity.eosRateBase * 100)}%` : "";
-      const sub =
-        parts.length > 0
-          ? parts.join(" · ")
-          : [baseNote, sanity.nExamples ? `${sanity.nExamples} checked` : ""]
-              .filter(Boolean)
-              .join(" · ");
-      return {
-        main: pctStr,
-        sub,
-        tone: sanity.hasWarning ? "tone-warn" : "tone-good",
-      };
-    }
-    if (sanity.hasWarning) {
-      return {
-        main: "Warning",
-        sub: parts.join(" · ") || "Sanity check failed",
-        tone: "tone-warn",
-      };
-    }
-    return {
-      main: sanity.passed ? "Clean" : "—",
-      sub: sanity.nExamples > 0 ? `0 loops · ${sanity.nExamples} checked` : "",
-      tone: sanity.passed ? "tone-good" : "",
-    };
-  })();
-
-  const plainLines = (
-    (explain?.document?.plain as string[] | undefined) ||
-    explain?.lines ||
-    []
-  ).filter(Boolean);
-
-  const modelName = String((job.request as Record<string, unknown> | null)?.model || "Base Model");
-  const comparedRuns = projectRuns.slice(0, 3);
-  const canUseModelActions = !isFailedNoReceipt && !integrityFailed;
-
+function VerdictIcon({ tone }: { tone: Tone }) {
   return (
-    <div className="workspace-page">
-      <div className="page-header">
-        <div>
-          <h1 className="page-title">
-            {job.project || "Verdict"}
-            {runNumber ? ` — Run ${runNumber}` : ""}
-          </h1>
-          <p className="page-sub">
-            {modelName}
-            {job.source ? ` · ${job.source.split("/").pop()}` : ""}
-          </p>
-        </div>
-        <div className="header-actions">
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            onClick={() => onTrainAgain(job)}
-          >
-            <IconPlay size={13} />
-            Train Again
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            disabled={isFailedNoReceipt}
-            onClick={onGoExport}
-          >
-            <IconExport size={13} />
-            Export
-          </button>
-          <button
-            type="button"
-            className="btn btn-primary btn-sm"
-            disabled={!canUseModelActions}
-            onClick={onGoChat}
-          >
-            <IconChat size={13} />
-            Compare in Chat
-          </button>
-        </div>
-      </div>
+    <span className={`verdict-icon is-${tone}`} aria-hidden="true">
+      {tone === "good" ? <IconCheck size={15} /> : tone === "bad" ? <IconX size={14} /> : <IconAlert size={14} />}
+    </span>
+  );
+}
 
-      {loading && <div className="skeleton-box">Loading receipt and paired verdict…</div>}
-      {error && <div className="banner banner-bad">{error}</div>}
-
-      {docs?.refusal && (
-        <div className="refusal-panel" role="alert">
-          <div className="refusal-head">
-            <IconAlert size={16} />
-            <strong>{describeRefusal(docs.refusal).title}</strong>
-          </div>
-          <p className="refusal-body">{describeRefusal(docs.refusal).body}</p>
-        </div>
-      )}
-
-      {hasGenWarning && (
-        <div className="banner banner-warn" role="alert">
-          <IconAlert size={15} />
-          <span>
-            <strong>Generation warning:</strong>{" "}
-            {sanity.warnings.length > 0
-              ? sanity.warnings.join("; ")
-              : "Greedy replies showed broken EOS termination, repetition loops, or empty/corrupted output. Inspect outputs below before shipping."}
-          </span>
-        </div>
-      )}
-      {integrityProblems.length > 0 && (
-        <div className="banner banner-bad" role="alert">
-          <IconAlert size={15} />
-          <span>Integrity mismatch: {integrityProblems.join("; ")}</span>
-        </div>
-      )}
-
-      {unsupportedSchema ? (
-        <div className="refusal-panel" role="alert">
-          <div className="refusal-head">
-            <IconAlert size={16} />
-            <strong>This report type is not supported by this version of the app</strong>
-          </div>
-          <p className="refusal-body">
-            Found unrecognized document schema <code>{unsupportedSchema}</code>. No verdict summary
-            was generated.
-          </p>
+/** Better / same / worse as ticks (approved layout), one per scored example, drawn from the counts.
+ * Where the run's answers failed their check, closer / same / further, drawn faint. */
+function Tally({ better, same, worse, n, outcome }: { better: number; same: number; worse: number; n: number; outcome: string | null }) {
+  const ticks = n <= 200;
+  const unsure = outcome === "generation_warning";
+  return (
+    <div className={`tally ${unsure ? "is-unsure" : ""}`}>
+      {ticks ? (
+        <div className="ticks" aria-hidden="true">
+          {Array.from({ length: better }, (_, i) => <span key={`b${i}`} className="tick is-better" />)}
+          {better > 0 && same + worse > 0 && <span className="tick-gap" />}
+          {Array.from({ length: same }, (_, i) => <span key={`s${i}`} className="tick is-same" />)}
+          {same > 0 && worse > 0 && <span className="tick-gap" />}
+          {Array.from({ length: worse }, (_, i) => <span key={`w${i}`} className="tick is-worse" />)}
         </div>
       ) : (
-        <div className="stack-sm">
-          <div className="verdict-lead">
-            <span className={`verdict-mark verdict-mark-${effectiveTone}`}>
-              {effectiveTone === "good" ? <IconCheck size={15} /> : <IconAlert size={15} />}
-            </span>
-            <h2 className="verdict-headline">{headlineText}</h2>
-          </div>
-
-          <p className="verdict-prose">
-            {integrityFailed
-              ? "One or more evidence artifacts no longer match the digest recorded in the receipt. Do not trust the numbers or ship this artifact."
-              : isFailedNoReceipt
-                ? docs?.refusal?.message ||
-                  `This run ended with exit code ${job.exit_code ?? "unknown"} before a receipt or weights were produced.`
-                : plainLines[0] ||
-                  (shipGate?.blocks_export
-                    ? "Strict Ship-Gate held automatic export — inspect the examples below before overriding."
-                    : hasGenWarning
-                      ? "Greedy decoding sanity checks failed; inspect generated examples before shipping."
-                      : "Run completed. Inspect held-out comparisons or open Compare in Chat below.")}
-          </p>
-
-          {ticks.length > 0 && counts && !integrityFailed && (
-            <div className="ticks-wrap">
-              <div
-                className="ticks-row"
-                role="img"
-                aria-label={`${counts.better} better, ${counts.ties} same, ${counts.worse} worse of ${counts.n} held-out examples`}
-              >
-                {ticks.map((cls, i) => (
-                  <span key={i} className={`tick ${cls}`} />
-                ))}
-              </div>
-              <div className="ticks-meta">
-                <span>
-                  <strong>{counts.better}</strong> better
-                </span>
-                <span>
-                  <strong>{counts.ties}</strong> same
-                </span>
-                <span>
-                  <strong>{counts.worse}</strong> worse
-                </span>
-                <span>of {counts.n} unseen examples</span>
-              </div>
-            </div>
-          )}
-
-          <div className="verdict-stats" style={{ marginTop: 10 }}>
-            <div>
-              <div className="bk-k">Mean delta</div>
-              <div className="bk-v" style={{ fontSize: 21 }}>
-                {meanDelta ? meanDelta.text : "—"}
-              </div>
-              {meanDelta && <div className="bk-sub">{meanDelta.direction}</div>}
-            </div>
-            <div>
-              <div className="bk-k">Paired p-value</div>
-              <div className="bk-v" style={{ fontSize: 21 }}>
-                {pairedP ? pairedP.text : "—"}
-              </div>
-              {pairedP && <div className="bk-sub">{pairedP.label}</div>}
-            </div>
-            <div>
-              <div className="bk-k">Generation health</div>
-              <div className={`bk-v ${eosStatDisplay.tone}`} style={{ fontSize: 21 }}>
-                {eosStatDisplay.main}
-              </div>
-              {eosStatDisplay.sub && <div className="bk-sub">{eosStatDisplay.sub}</div>}
-            </div>
-            <div>
-              <div className="bk-k">Ship-Gate</div>
-              <div
-                className={`bk-v ${
-                  integrityFailed || shipGate?.blocks_export || effectiveOutcome === "worse"
-                    ? "tone-bad"
-                    : hasGenWarning
-                      ? "tone-warn"
-                      : effectiveTone === "good"
-                        ? "tone-good"
-                        : ""
-                }`}
-                style={{ fontSize: 21 }}
-              >
-                {shipGateLabel}
-              </div>
-            </div>
-          </div>
+        <div className="tally-bar" aria-hidden="true">
+          <span className="is-better" style={{ flex: better }} />
+          <span className="is-same" style={{ flex: same }} />
+          <span className="is-worse" style={{ flex: worse }} />
         </div>
       )}
+      <div className="tally-meta">
+        <span>
+          <strong>{better}</strong> {fitWord("better", outcome).toLowerCase()}
+        </span>
+        <span>
+          <strong>{same}</strong> {fitWord("same", outcome).toLowerCase()}
+        </span>
+        <span>
+          <strong>{worse}</strong> {fitWord("worse", outcome).toLowerCase()}
+        </span>
+        <span>of {n} held-back examples</span>
+      </div>
+    </div>
+  );
+}
 
-      {/* Evidence Switcher: Held-Out Examples | Compare Runs */}
-      <div className="row-between" style={{ marginTop: 10 }}>
-        <div className="segmented segmented-sm" role="tablist" aria-label="Verdict evidence">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={evidenceTab === "examples"}
-            className={`seg-btn ${evidenceTab === "examples" ? "is-active" : ""}`}
-            onClick={() => setEvidenceTab("examples")}
-          >
-            Held-Out Examples ({examples.length})
-          </button>
-          {projectRuns.length >= 2 && (
-            <button
-              type="button"
-              role="tab"
-              aria-selected={evidenceTab === "compare"}
-              className={`seg-btn ${evidenceTab === "compare" ? "is-active" : ""}`}
-              onClick={() => setEvidenceTab("compare")}
-            >
-              Compare Runs ({projectRuns.length})
+/** The answer check as tiles: how many of its answers had each problem, beside the original's. */
+function AnswerTiles({ check }: { check: AnswerCheck }) {
+  return (
+    <div className="stats" aria-label="Answer check">
+      {PROBLEMS.map((p) => {
+        const c = check.counts[p];
+        const flagged = check.failedOn.includes(p);
+        return (
+          <div key={p} className="stat">
+            <div className="stat-label">{PROBLEM_WORDS[p].tile}</div>
+            <div className={`stat-value ${flagged ? "tone-warn" : ""}`}>{c.trained === null ? "Not recorded" : `${c.trained} of ${check.n}`}</div>
+            {c.trained !== null && c.original !== null && <div className="stat-note">The original: {c.original} of {check.n}</div>}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+/** An answer that is there and holds no text. */
+function blank(answer: string | undefined): boolean {
+  return typeof answer === "string" && !answer.trim();
+}
+
+function capital(text: string): string {
+  return text ? text[0].toUpperCase() + text.slice(1) : text;
+}
+
+/** The answer check in sentences, for a run whose answers passed it, or whose verdict already
+ * says it is not better (worse): every problem found, each answer once, why a problem that did not
+ * fail the check does not count, and where stopping was not recorded. The check reads how an
+ * answer is written, never whether it is right, and says so. */
+function answersLine(check: AnswerCheck, original: string): string {
+  const found = PROBLEMS.filter((p) => (check.counts[p].trained ?? 0) > 0);
+  const stopNote = check.stopRecorded ? "" : " Whether each answer stopped on its own was not recorded on this computer.";
+  const how = "(this checks how an answer is written, not whether it is right)";
+  if (found.length === 0) {
+    return check.stopRecorded
+      ? `It also answered ${check.n} of these questions, and none of its answers was blank, repeated itself or was unreadable, and each stopped on its own ${how}.`
+      : `It also answered ${check.n} of these questions, and none of its answers was blank, repeated itself or was unreadable ${how}.${stopNote}`;
+  }
+  if (check.failed) {
+    return `It also answered ${check.n} of these questions, and its answers failed the check: ${problemsSaid(check)}${originalSaid(check, found, original)}.${stopNote}`;
+  }
+  const why = whyNotCounted(check);
+  return `It also answered ${check.n} of these questions: ${problemsSaid(check)}${why ? "" : originalSaid(check, found, original)}.${why ? ` ${why}` : ""}${stopNote}`;
+}
+
+/** The counts of a run whose answers failed their check, said for what they measure. */
+function fitDespite(metric: string | null, original: string, c: { n: number; better: number; same: number; worse: number }): string {
+  const on = `on ${c.better} of ${c.n} examples held back from training, the same on ${c.same}`;
+  if (metric === "nll") {
+    return `It did predict the expected answers more closely than ${original} ${on} and less closely on ${c.worse}, but that measures how closely it predicts the wording of your examples, not the answers it writes.`;
+  }
+  if (metric === "margin") {
+    return `It did prefer the better answer of each pair more strongly than ${original} ${on} and less strongly on ${c.worse}, but that measures which answer it prefers, not the answers it writes.`;
+  }
+  return `It scored higher than ${original} ${on} and lower on ${c.worse}, but its own answers failed their check.`;
+}
+
+/** What a verdict on how closely it predicts the expected text rests on, where no answer was checked. */
+const FIT_ALONE: Record<string, string> = {
+  nll: "how closely it predicts the expected text of your held-back examples",
+  margin: "how much more strongly it prefers the preferred answers in your held-back examples",
+};
+
+export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
+  const { client, jobs, go, trainAgain, everySetting } = useApp();
+  const reading = readRun(job);
+  const [docs, setDocs] = useState<JobDocuments | null>(null);
+  const [docsError, setDocsError] = useState<string | null>(null);
+  const [filter, setFilter] = useState<"all" | "better" | "same" | "worse">("all");
+  const [logTail, setLogTail] = useState<string[] | null>(null);
+  /** Only a run that broke shows the last lines it printed; a finished run that came out worse does not. */
+  const broke = reading.ended === "failed" || reading.ended === "lost";
+
+  useEffect(() => {
+    if (reading.phase !== "ended") return;
+    let live = true;
+    client.jobDocuments(job.id).then(
+      (d) => live && (setDocs(d), setDocsError(null)),
+      (err) => live && setDocsError(errorText(err)),
+    );
+    if (broke) {
+      client.jobLog(job.id).then(
+        (r) => live && setLogTail(r.lines.filter((l) => l.trim()).slice(-14)),
+        () => {},
+      );
+    }
+    return () => {
+      live = false;
+    };
+  }, [client, job.id, reading.phase, broke]);
+
+  usePrimary(reading.hasModel ? "Open in Chat" : null, () => go({ to: "run", jobId: job.id, stage: "chat" }));
+
+  const req = (job.request || {}) as Record<string, unknown>;
+  const original = typeof req.model === "string" ? modelShort(req.model) : "the original";
+  const name = runName(job);
+  const receipt = docs?.receipt ?? null;
+  // A search's result is its own record: what it found, in the core's sentences (`plain`).
+  const search = job.kind === "search" ? docs?.search ?? null : null;
+  const found = Array.isArray(search?.plain) ? (search!.plain as string[]) : null;
+  const problems = ((receipt ?? search)?.integrity_problems as string[] | undefined) ?? [];
+  const unverified = reading.unverified || problems.length > 0;
+  const held = (!unverified && receipt?.heldout ? receipt.heldout : null) as Record<string, unknown> | null;
+  const counts = unverified ? null : reading.counts;
+  const outcomes = (Array.isArray(held?.outcomes) ? held!.outcomes : null) as HeldOutcome[] | null;
+  const shownExamples = (Array.isArray(held?.examples) ? held!.examples : []) as Shown[];
+  const gate = (!unverified && receipt?.ship_gate ? receipt.ship_gate : null) as Record<string, unknown> | null;
+  const training = (!unverified && receipt?.training ? receipt.training : null) as Record<string, unknown> | null;
+  const source = typeof req.source_name === "string" ? req.source_name : typeof req.source_hub === "string" ? examplesName(req.source_hub) : null;
+  const runs = job.project ? projectRuns(jobs, job.project) : [];
+  const earlier = runs.filter((r) => r.id !== job.id && readRun(r).phase === "ended");
+
+  const check = useMemo(() => readAnswerCheck(held), [held]);
+  /** The run's answers failed their check: its counts are never called better here. */
+  const answersBad = reading.outcome === "generation_warning";
+
+  const items = useMemo(() => {
+    // Each shown answer goes with the first scored example that asks the same, once: held-back rows
+    // can repeat a question, and the answers are the record's first ones, in its order.
+    const used = new Set<number>();
+    const shown = (prompt: string) => {
+      const i = shownExamples.findIndex((e, j) => !used.has(j) && e.prompt === prompt);
+      if (i !== -1) used.add(i);
+      return i;
+    };
+    const problem = (i: number): Problem | null => (i === -1 ? null : check?.perAnswer[i] ?? null);
+    if (outcomes) {
+      return outcomes.map((o) => {
+        const i = shown(o.prompt);
+        return { ...o, answers: i === -1 ? null : shownExamples[i], problem: problem(i) };
+      });
+    }
+    return shownExamples.map((e, i) => ({ prompt: e.prompt, expected: e.reference ?? null, outcome: null as HeldOutcome["outcome"] | null, answers: e, problem: problem(i) }));
+  }, [outcomes, shownExamples, check]);
+  const filtered = filter === "all" || !outcomes ? items : items.filter((i) => i.outcome === filter);
+
+  const remedies = useRunRemedies(job);
+  const again = useTryAgain(job);
+
+  const sub = [
+    typeof req.model === "string" ? original : null,
+    source,
+    job.finished_at
+      ? reading.stop
+        ? `${reading.stop} · ended ${formatWhen(job.finished_at)}`
+        : `${reading.ended ? ENDED_WORD[reading.ended] : "ended"} ${formatWhen(job.finished_at)}`
+      : null,
+    took(job.started_at, job.finished_at) ? `took ${took(job.started_at, job.finished_at)}` : null,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  const metric = typeof held?.metric === "string" ? held.metric : null;
+  const metricWords = metric ? MEASURES[metric] : undefined;
+  // The tests the verdict rests on (`narrate.heldout_outcome`): where the block has a Wilcoxon
+  // test, its two tails and, from RANGE_FROM examples, the bootstrap range of the average change
+  // (`stats.continuous_significant_*`); else the exact sign test on the counts, both ways
+  // (`stats.significant_regression` and `significant_improvement`). The sign test's `p_value` is not
+  // shown where the verdict did not use it.
+  const wilcoxon = (held?.wilcoxon && typeof held.wilcoxon === "object" ? held.wilcoxon : null) as Record<string, unknown> | null;
+  const tails: { worse: number | null; better: number | null; worseWords: string; betterWords: string } | null = !held
+    ? null
+    : wilcoxon
+      ? {
+          worse: typeof wilcoxon.p_regression === "number" ? wilcoxon.p_regression : null,
+          better: typeof wilcoxon.p_improvement === "number" ? wilcoxon.p_improvement : null,
+          worseWords: "how often a drop at least this large would appear if training had changed nothing",
+          betterWords: "how often an improvement at least this large would appear if training had changed nothing",
+        }
+      : typeof held.better === "number" && typeof held.worse === "number"
+        ? {
+            worse: typeof held.p_value === "number" ? held.p_value : null,
+            better: binomialTail(held.better, held.better + held.worse),
+            worseWords: "how often at least this many examples would come out worse if training had changed nothing",
+            betterWords: "how often at least this many examples would come out better if training had changed nothing",
+          }
+        : null;
+  const range =
+    wilcoxon && typeof held?.n === "number" && held.n >= RANGE_FROM && Array.isArray(held.bootstrap_ci) && held.bootstrap_ci.every((v) => typeof v === "number")
+      ? (held.bootstrap_ci as [number, number])
+      : null;
+  const confidence = typeof held?.confidence === "number" ? `${Math.round(held.confidence * 100)}%` : null;
+  const broken = typeof held?.non_finite_candidate === "number" ? held.non_finite_candidate : 0;
+  const gatePlain = typeof docs?.gate_plain === "string" && docs.gate_plain ? docs.gate_plain : null;
+  // How training went: what a person reads at a glance; every recorded field under Every Setting.
+  const trainingRows: [string, string][] = training
+    ? (
+        [
+          ["Steps", typeof (training.max_steps ?? training.steps) === "number" ? String(training.max_steps ?? training.steps) : null],
+          ["Training took", typeof training.train_runtime_s === "number" ? formatDuration(training.train_runtime_s) : null],
+          ["Text it read", typeof training.tokens_seen === "number" ? plural(training.tokens_seen, "token") : null],
+          ["Learning rate", typeof training.learning_rate === "number" ? showValue(training.learning_rate) : null],
+          ["Training engine", typeof training.training_engine === "string" ? productName(training.training_engine) : null],
+        ] as [string, string | null][]
+      ).filter((row): row is [string, string] => row[1] !== null && row[1] !== "")
+    : [];
+  const failedWords = answersBad && check ? failedSentence(check) : null;
+  // The verdict's own headline: what its answers did where they failed their check, else the
+  // verdict; a run stopped early says where it stopped in its own line below.
+  const headline =
+    reading.phase !== "ended"
+      ? "The verdict comes when training ends"
+      : unverified
+        ? "Record does not verify"
+        : failedWords
+          ? capital(failedWords)
+          : reading.stop && reading.outcome
+            ? outcomeWords(reading.outcome).headline
+            : reading.headline;
+  const fitAlone = !unverified && counts && !check && metric ? FIT_ALONE[metric] : undefined;
+
+  return (
+    <div className="view">
+      <header className="view-head">
+        <div>
+          <h1>
+            {job.project} — {name}
+          </h1>
+          <p className="subline">{sub}</p>
+        </div>
+        <div className="head-actions">
+          {reading.canResume && (
+            <button type="button" className="btn" onClick={onResume}>
+              Resume
+            </button>
+          )}
+          {reading.phase === "ended" && ["train", "recipe"].includes(job.kind) && (
+            <button type="button" className="btn" onClick={() => trainAgain(job)}>
+              Train Again
+            </button>
+          )}
+          {reading.hasModel && !unverified && (
+            <button type="button" className="btn" onClick={() => go({ to: "run", jobId: job.id, stage: "export" })}>
+              Export Model
             </button>
           )}
         </div>
+      </header>
 
-        {evidenceTab === "examples" && hasPerExampleOutcomes && (
-          <div className="segmented segmented-sm" role="tablist" aria-label="Filter examples">
-            {(
-              [
-                ["all", "All"],
-                ["better", "Better"],
-                ["same", "Same"],
-                ["worse", "Worse"],
-              ] as const
-            ).map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                role="tab"
-                aria-selected={filter === id}
-                className={`seg-btn ${filter === id ? "is-active" : ""}`}
-                onClick={() => setFilter(id)}
-              >
-                {label}
-              </button>
+      <section className="verdict" aria-label="Verdict">
+        <div className="verdict-row">
+          <VerdictIcon tone={unverified ? "bad" : reading.phase === "ended" ? reading.tone : "neutral"} />
+          <h2 className="verdict-headline">{headline}</h2>
+        </div>
+
+        {reading.stop && !unverified && (
+          <p className="verdict-prose">
+            {capital(reading.stop)}: what it had learned by then was kept{held ? " and judged" : ""}.
+          </p>
+        )}
+
+        {/* Why it ended, where the summary says more than the headline, and that it can go on. */}
+        {(reading.reason || reading.canResume) && (
+          <p className="verdict-prose">
+            {[reading.reason, reading.canResume ? "The progress it saved is in its folder, so Resume can carry on from it." : null].filter(Boolean).join(" ")}
+          </p>
+        )}
+
+        {reading.phase !== "ended" && (
+          <p className="verdict-prose">
+            <button type="button" className="link" onClick={() => go({ to: "run", jobId: job.id, stage: "training" })}>
+              Watch it train
+            </button>
+          </p>
+        )}
+
+        {unverified && (
+          <div className="verdict-prose">
+            <p>This verdict cannot be checked against the files it was worked out from, so none of its figures are shown.</p>
+            {problems.length > 0 && (
+              <ul className="plain-list">
+                {[...new Set(problems.map(problemWords))].map((p) => (
+                  <li key={p}>{p}</li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
+
+        {/* Answers that failed their check come first: they are why the figures below do not count as better. */}
+        {!unverified && reading.phase === "ended" && answersBad && (
+          <p className="verdict-prose">
+            {check && failedWords
+              ? `It was asked ${check.n} of the questions held back from training${originalSaid(check, check.failedOn, original)}. A model that answers like this is not an improvement, so do not use it yet.`
+              : "Its answers to the questions held back from training failed the answer check, so this is not an improvement; do not use it yet. What the check found is under The numbers behind it."}
+          </p>
+        )}
+
+        {!unverified && counts && (
+          <>
+            <p className="verdict-prose">
+              {answersBad ? (
+                fitDespite(metric, original, counts)
+              ) : (
+                <>
+                  On {counts.n}
+                  {counts.held_back && counts.held_back > counts.n ? ` of the ${counts.held_back}` : ""} examples held back from training, {name} was better than {original} on {counts.better}, the same on {counts.same} and worse on {counts.worse}.
+                </>
+              )}
+              {check && !answersBad && ` ${answersLine(check, original)}`}
+              {fitAlone && ` No answers were written or checked, so this result rests on fit alone: ${fitAlone}, not how well it answers questions.`}
+            </p>
+            <Tally better={counts.better} same={counts.same} worse={counts.worse} n={counts.n} outcome={reading.outcome} />
+          </>
+        )}
+
+        {!unverified && found && (
+          <div className="verdict-prose">
+            {found.map((line) => (
+              <p key={line}>{stripPaths(line)}</p>
             ))}
           </div>
         )}
-      </div>
 
-      {evidenceTab === "examples" ? (
-        <div className="compare-box-table">
-          <div className="cb-head">
-            <span>Original {modelName.split("/").pop()}</span>
-            <span>Your trained model {runNumber ? `(Run ${runNumber})` : ""}</span>
+        {!unverified && !search && !answersBad && reading.ended && ["completed", "stopped"].includes(reading.ended) && !counts && docs && (
+          <p className="verdict-prose">{held ? "This record's counts are not listed." : "This run kept no verdict: nothing was held back to judge it on."}</p>
+        )}
+
+        {/* Why it could not start, or why it stopped, and what fixes it. */}
+        {(reading.ended === "refused" || reading.ended === "failed") && docs?.refusal && (
+          <Refusal record={docs.refusal} where={reading.ended === "refused" ? "start" : "stopped"} act={remedies} retry={again} />
+        )}
+
+        {broke && logTail && logTail.length > 0 && (
+          <div className="verdict-prose">
+            <p>The last lines it printed:</p>
+            <pre className="log log-short">{logTail.join("\n")}</pre>
+            <button type="button" className="link" onClick={() => go({ to: "run", jobId: job.id, stage: "training" })}>
+              Everything It Printed
+            </button>
           </div>
-          {visibleExamples.length === 0 ? (
-            <div className="panel-empty-pad muted">
-              {examples.length === 0
-                ? "No held-out generations were saved for this run."
-                : `No examples marked "${filter}".`}
-            </div>
-          ) : (
-            visibleExamples.slice(0, 12).map((ex, idx) => {
-              const prompt = ex.prompt || ex.question || `Example ${idx + 1}`;
-              const before = ex.before || ex.original || ex.baseline;
-              const after = ex.after || ex.trained;
-              const outcome = normalizeOutcome(ex.outcome);
-              return (
-                <div key={idx} className="cb-item">
-                  <div className="cb-q">
-                    <span className="cb-q-title">
-                      {outcome && !integrityFailed && (
-                        <span
-                          className={`pill ${
-                            outcome === "better"
-                              ? "pill-good"
-                              : outcome === "worse"
-                                ? "pill-bad"
-                                : "pill-neutral"
-                          }`}
-                        >
-                          {outcome === "better"
-                            ? "Better"
-                            : outcome === "worse"
-                              ? "Worse"
-                              : "Same"}
-                        </span>
-                      )}
-                      <span>{prompt}</span>
-                    </span>
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      disabled={!canUseModelActions}
-                      onClick={() => onAskBoth(prompt)}
-                    >
-                      Ask Both →
+        )}
+
+        {!unverified && check && <AnswerTiles check={check} />}
+        {docsError && <p className="muted">{docsError}</p>}
+      </section>
+
+      {!unverified && items.length > 0 && (
+        <section className="evidence">
+          <div className="evidence-bar">
+            <h2>Held-Back Examples</h2>
+            {outcomes && (
+              <div className="seg" role="radiogroup" aria-label="Show">
+                {(["all", "better", "same", "worse"] as const).map((f) => {
+                  const n = f === "all" ? items.length : items.filter((i) => i.outcome === f).length;
+                  return (
+                    <button key={f} type="button" role="radio" aria-checked={filter === f} className={filter === f ? "is-active" : ""} onClick={() => setFilter(f)}>
+                      {f === "all" ? "All" : fitWord(f, reading.outcome)} ({n})
                     </button>
-                  </div>
-                  {(before || after) && (
-                    <div className="cb-cols">
-                      <div className="cb-base">{before || "—"}</div>
-                      <div>{after || "—"}</div>
-                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+          <div className="examples">
+            <div className="examples-head">
+              <span>The original · {original}</span>
+              <span>Your model · {name}</span>
+            </div>
+            {filtered.map((it, idx) => (
+              <div key={`${idx}-${it.prompt}`} className="example">
+                <div className="example-q">
+                  <span>
+                    {/* An answer with a problem is tagged with it, never with how the example scored. */}
+                    {it.problem ? (
+                      <span className="badge badge-warn">{PROBLEM_WORDS[it.problem].tag}</span>
+                    ) : (
+                      it.outcome && (
+                        <span className={`badge badge-${answersBad ? "neutral" : it.outcome === "better" ? "good" : it.outcome === "worse" ? "bad" : "neutral"}`}>{fitWord(it.outcome, reading.outcome)}</span>
+                      )
+                    )}
+                    {it.prompt}
+                  </span>
+                  {reading.hasModel && (
+                    <button type="button" className="btn btn-sm" onClick={() => onAskBoth(it.prompt)}>
+                      Ask Both in Chat
+                    </button>
                   )}
                 </div>
-              );
-            })
-          )}
-        </div>
-      ) : (
-        <div className="compare-box-table">
-          <div className="table-scroll">
-            <table className="data-table">
-              <thead>
-                <tr>
-                  <th>Metric / Setting</th>
-                  <th>Baseline</th>
-                  {comparedRuns.map((r, idx) => {
-                    const num = projectRuns.length - idx;
-                    return (
-                      <th
-                        key={r.id}
-                        style={r.id === job.id ? { color: "var(--accent-text)" } : undefined}
-                      >
-                        Run {num} ({String((r.request as Record<string, unknown> | null)?.mode || r.kind)})
-                      </th>
-                    );
-                  })}
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td>
-                    <strong>Held-out better</strong>
-                  </td>
-                  <td className="muted">Reference</td>
-                  {comparedRuns.map((r) => {
-                    const rDocs = runDocsById[r.id] || null;
-                    const rReceipt = rDocs?.receipt || null;
-                    if (isReceiptTampered(rReceipt, r, rDocs)) {
-                      return (
-                        <td key={r.id} className="tone-bad">
-                          Unverified
-                        </td>
-                      );
-                    }
-                    const h =
-                      (rReceipt?.heldout as Record<string, unknown> | undefined) ||
-                      (r.heldout as Record<string, unknown> | undefined) ||
-                      null;
-                    const c = extractHeldoutCounts(h);
-                    const eff = resolveEffectiveOutcome(r, rReceipt, rDocs);
-                    return (
-                      <td key={r.id}>
-                        <strong>
-                          {c ? `${c.better} / ${c.n}` : (eff && OUTCOME_META[eff]?.short) || "—"}
-                        </strong>
-                      </td>
-                    );
-                  })}
-                </tr>
-                <tr>
-                  <td>
-                    <strong>Mean delta</strong>
-                  </td>
-                  <td className="muted">—</td>
-                  {comparedRuns.map((r) => {
-                    const rDocs = runDocsById[r.id] || null;
-                    const rReceipt = rDocs?.receipt || null;
-                    if (isReceiptTampered(rReceipt, r, rDocs)) return <td key={r.id}>—</td>;
-                    const h =
-                      (rReceipt?.heldout as Record<string, unknown> | undefined) ||
-                      (r.heldout as Record<string, unknown> | undefined) ||
-                      null;
-                    const d = formatMeanDelta(h);
-                    return <td key={r.id}>{d ? d.text : "—"}</td>;
-                  })}
-                </tr>
-                <tr>
-                  <td>
-                    <strong>Model</strong>
-                  </td>
-                  <td className="muted">{modelName.split("/").pop()}</td>
-                  {comparedRuns.map((r) => (
-                    <td key={r.id}>
-                      {String((r.request as Record<string, unknown> | null)?.model || "—").split("/").pop()}
-                    </td>
-                  ))}
-                </tr>
-                <tr>
-                  <td>
-                    <strong>Overrides</strong>
-                  </td>
-                  <td className="muted">—</td>
-                  {comparedRuns.map((r) => {
-                    const ov = (r.request as { overrides?: Record<string, unknown> } | null)?.overrides || {};
-                    const pairs = Object.entries(ov).map(([k, v]) => `${k.split(".").pop()}=${String(v)}`);
-                    return <td key={r.id}>{pairs.length > 0 ? pairs.join(", ") : "Defaults"}</td>;
-                  })}
-                </tr>
-              </tbody>
-            </table>
+                {it.answers?.original !== undefined || it.answers?.trained !== undefined ? (
+                  <div className="example-cols">
+                    <div className="muted">{blank(it.answers?.original) ? <em>Blank: it wrote nothing</em> : it.answers?.original}</div>
+                    <div>{blank(it.answers?.trained) ? <em className="muted">Blank: it wrote nothing</em> : it.answers?.trained}</div>
+                  </div>
+                ) : it.expected ? (
+                  <div className="example-expected">
+                    <span className="muted">Expected:</span> {it.expected}
+                  </div>
+                ) : null}
+              </div>
+            ))}
+            {filtered.length === 0 && filter !== "all" && <p className="examples-empty">No example came out {fitWord(filter, reading.outcome).toLowerCase()}.</p>}
           </div>
+        </section>
+      )}
+
+      {!unverified && reading.phase === "ended" && (
+        <div className="folds">
+          {(held || gate) && (
+            <details className="fold">
+              <summary>The numbers behind it</summary>
+              <dl className="kv">
+                {gate && typeof gate.status === "string" && (
+                  <div className="kv-row">
+                    <dt>Export check</dt>
+                    <dd>
+                      <span className={gate.blocks_export ? "tone-bad" : undefined}>
+                        {gate.blocks_export ? GATE_WORDS.blocked : GATE_WORDS[gate.status] ?? words(gate.status)}
+                      </span>
+                      {gatePlain && <div className="muted">{stripPaths(gatePlain)}</div>}
+                    </dd>
+                  </div>
+                )}
+                {counts && (
+                  <div className="kv-row">
+                    <dt>Counted</dt>
+                    <dd>{countsSentence(counts, reading.outcome)}</dd>
+                  </div>
+                )}
+                {metric && (
+                  <div className="kv-row">
+                    <dt>Measured by</dt>
+                    <dd>{metricWords ? `${metricWords.name} (${metricWords.lowerBetter ? "lower is better" : "higher is better"})` : words(metric)}</dd>
+                  </div>
+                )}
+                {typeof held?.mean_original === "number" && typeof held?.mean_trained === "number" && (
+                  <div className="kv-row">
+                    <dt>Average</dt>
+                    <dd>
+                      {formatNumber(held.mean_original)} for the original, {formatNumber(held.mean_trained)} for yours
+                    </dd>
+                  </div>
+                )}
+                {typeof held?.mean_raw_delta === "number" && typeof held?.mean_delta === "number" && (
+                  <div className="kv-row">
+                    <dt>Average change</dt>
+                    <dd>
+                      {/* mean_raw_delta: yours minus the original, in the measure's units; mean_delta: the same change, positive when better. */}
+                      {held.mean_raw_delta > 0 ? "+" : ""}
+                      {formatNumber(held.mean_raw_delta)} ({held.mean_delta > 0 ? "better" : held.mean_delta < 0 ? "worse" : "no change"} on average)
+                    </dd>
+                  </div>
+                )}
+                {tails && tails.worse !== null && (
+                  <div className="kv-row">
+                    <dt>Worse by chance</dt>
+                    <dd>
+                      p = {formatNumber(tails.worse)}: {tails.worseWords}
+                    </dd>
+                  </div>
+                )}
+                {tails && tails.better !== null && (
+                  <div className="kv-row">
+                    <dt>Better by chance</dt>
+                    <dd>
+                      p = {formatNumber(tails.better)}: {tails.betterWords}
+                    </dd>
+                  </div>
+                )}
+                {range && (
+                  <div className="kv-row">
+                    <dt>Likely range of the change</dt>
+                    <dd>
+                      {rangeWords(range[0], range[1])}
+                      {confidence ? ` (${confidence} of resamplings of these examples fall in this range)` : ""}
+                    </dd>
+                  </div>
+                )}
+                {broken > 0 && (
+                  <div className="kv-row">
+                    <dt>Scores that broke</dt>
+                    <dd>{plural(broken, "of its scores was not a number", "of its scores were not numbers")}, which counts as worse</dd>
+                  </div>
+                )}
+                {everySetting &&
+                  held &&
+                  Object.entries(held)
+                    .filter(([k, v]) => !["examples", "outcomes", "generation_sanity"].includes(k) && (typeof v !== "object" || v === null))
+                    .map(([k, v]) => (
+                      <div key={k} className="kv-row">
+                        <dt className="mono">{k}</dt>
+                        <dd className="mono">{showValue(v)}</dd>
+                      </div>
+                    ))}
+              </dl>
+            </details>
+          )}
+          {training && (trainingRows.length > 0 || everySetting) && (
+            <details className="fold">
+              <summary>How training went</summary>
+              <dl className="kv">
+                {trainingRows.map(([label, value]) => (
+                  <div key={label} className="kv-row">
+                    <dt>{label}</dt>
+                    <dd>{value}</dd>
+                  </div>
+                ))}
+                {everySetting &&
+                  Object.entries(training)
+                    .filter(([, v]) => v !== null)
+                    .map(([k, v]) => (
+                      <div key={k} className="kv-row">
+                        <dt className="mono">{k}</dt>
+                        <dd className="mono">{showValue(v)}</dd>
+                      </div>
+                    ))}
+              </dl>
+            </details>
+          )}
+          {receipt && <WholeReport jobId={job.id} />}
         </div>
       )}
 
-      {plainLines.length > 1 && !integrityFailed && (
-        <details className="panel">
-          <summary style={{ cursor: "pointer", fontWeight: 600, fontSize: 13 }}>
-            Full paired explanation ({plainLines.length} notes)
-          </summary>
-          <div className="stack-xs" style={{ marginTop: 10 }}>
-            {plainLines.slice(0, 14).map((line, i) => (
-              <p key={i} className="muted">
-                {line}
-              </p>
-            ))}
-          </div>
-        </details>
+      {reading.phase === "ended" && (
+        <div className="view-foot">
+          {reading.hasModel && (
+            <button type="button" className="btn" onClick={() => go({ to: "setup", project: job.project ?? null, kind: "eval", from: job.id })}>
+              Judge on Another Test…
+            </button>
+          )}
+          {earlier.length > 0 && (
+            <button type="button" className="btn" onClick={() => go({ to: "compare", project: job.project!, ids: [earlier[earlier.length - 1].id, job.id] })}>
+              Compare with {runName(earlier[earlier.length - 1])}
+            </button>
+          )}
+        </div>
       )}
     </div>
   );
+}
+
+function WholeReport({ jobId }: { jobId: string }) {
+  const { client } = useApp();
+  const [open, setOpen] = useState(false);
+  const [lines, setLines] = useState<string[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    if (!open || lines) return;
+    client.jobExplain(jobId).then(
+      (r) => setLines(r.lines),
+      (err) => setError(errorText(err)),
+    );
+  }, [client, jobId, open, lines]);
+  return (
+    <details className="fold" onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}>
+      <summary>The whole report</summary>
+      {error ? <p className="muted">{error}</p> : lines ? <pre className="log">{lines.join("\n")}</pre> : <p className="muted">Reading…</p>}
+    </details>
+  );
+}
+
+/** The server's integrity problems (file: recorded sha256:…, found sha256:…) in plain words; anything else as written. */
+function problemWords(p: string): string {
+  if (/^audit row \d+/.test(p)) return "The training log does not match what was recorded.";
+  const m = /^(.+?): (recorded sha256:\S+, found sha256:\S+|missing|unreadable \((.*)\))$/.exec(p);
+  if (!m) return stripPaths(p);
+  const file = m[1].split(/[\\/]/).pop() || m[1];
+  if (m[2] === "missing") return `${file} is missing.`;
+  if (m[3] !== undefined) return `${file} cannot be read (${stripPaths(m[3])}).`;
+  return `${file} has changed since the verdict was written.`;
 }

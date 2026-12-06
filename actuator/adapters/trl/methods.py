@@ -90,7 +90,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from actuator.errors import ActuatorDefect
+from actuator.errors import ActuatorDefect, install_command
 from actuator.recipes.schema import ApplianceRecipe, hub_source
 
 logger = logging.getLogger(__name__)
@@ -98,6 +98,7 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "HF_WEIGHTS",
     "LOADER_FILES",
+    "abort_fetch",
     "best_metric",
     "build_method_trainer",
     "drop_page_cache",
@@ -191,26 +192,31 @@ def pinned_snapshot(
     if local.exists():
         return local
     bars = None if on_bytes is None else _byte_bars(on_bytes)
+
+    def fetched(patterns: list[str]) -> Path:
+        # A Hub that cannot be reached leaves the cache to answer, by the library's own rule for
+        # an unpinned revision (httpx's ConnectError and TimeoutException, 1.33.0 ``:283-286``),
+        # which a commit-hash revision skips: it lists the repository's files when no listing is
+        # cached (``:393-405``) and that error is not caught. From the cache, a snapshot its
+        # cached listing shows incomplete, or none, is the library's LocalEntryNotFoundError.
+        # httpx is the Hub client's, read from ``sys.modules`` as ``errors`` reads it.
+        asked = {"revision": revision, "allow_patterns": patterns, "tqdm_class": bars}
+        if not is_offline_mode():
+            import sys
+
+            try:
+                return Path(snapshot_download(source, **asked))
+            except Exception as exc:
+                httpx = sys.modules.get("httpx")
+                cut = () if httpx is None else (httpx.ConnectError, httpx.TimeoutException)
+                if not isinstance(exc, cut):
+                    raise
+        return Path(snapshot_download(source, local_files_only=True, **asked))
+
     if not weights:
-        return Path(
-            snapshot_download(
-                source,
-                revision=revision,
-                allow_patterns=list(LOADER_FILES),
-                local_files_only=is_offline_mode(),
-                tqdm_class=bars,
-            )
-        )
+        return fetched(list(LOADER_FILES))
     for pattern in weights:
-        folder = Path(
-            snapshot_download(
-                source,
-                revision=revision,
-                allow_patterns=[*LOADER_FILES, pattern],
-                local_files_only=is_offline_mode(),
-                tqdm_class=bars,
-            )
-        )
+        folder = fetched([*LOADER_FILES, pattern])
         if any(folder.glob(pattern)):
             return folder
     info = HfApi().model_info(source, revision=revision)  # its failure is the fetch's: not caught
@@ -242,13 +248,112 @@ def pinned_snapshot(
     )
 
 
+_NO_ABORT: list[bool] = []
+"""Non-empty once :func:`abort_fetch` has said that it cannot end a transfer (a stop calls it again
+and again, and says so once)."""
+
+
+def abort_fetch() -> None:
+    """End the file transfers :func:`pinned_snapshot` has under way in this process, for a stop
+    that must not wait for them. ``snapshot_download`` fetches on threads of its own and, when
+    the thread that called it is interrupted, waits for every file already started
+    (huggingface_hub 1.32.0 ``utils/tqdm.py:434-448``: the thread pool is left only once its
+    workers end). The library ends a transfer itself only on Ctrl-C in the thread that fetches
+    (``file_download.py:597-599``, ``abort_xet_session``), which a snapshot's fetching threads
+    never see; this makes the same call. A transfer under way then fails where it is, and the
+    library removes the file it was writing (``file_download.py:2035-2039``; a file is fetched
+    under a name of its own and never continued, so one left behind is only lost space). The
+    call ends the transfers open when it is made: a file whose transfer opens after it gets a
+    new session (``utils/_xet.py:267-300``), so a stop makes this call again until the download
+    has been left (``cli/launch.first_on_sigterm``).
+
+    Measured on an 8 GB model, SIGTERM 12 s in (huggingface_hub 1.33.0, hf_xet 1.8.0): with this
+    call the stop left ``snapshot_download`` 3.5 s later and no part-written file remained;
+    without it the download was still running 33 s later, and killed there it left 2.7 GB in two
+    part-written files.
+
+    What it does not end, which is waited for as before: a file coming over plain HTTP (the Hub
+    serves weight files over Xet; plain HTTP is ``HF_HUB_DISABLE_XET``, no ``hf_xet``, or an
+    endpoint without Xet), and every transfer where the installed library has no such call
+    (1.10.0 has none, 1.20.0 has it), which is said once."""
+    try:
+        from huggingface_hub.utils._xet import abort_xet_session
+    except ImportError:
+        if not _NO_ABORT:
+            _NO_ABORT.append(True)
+            import huggingface_hub
+
+            logger.warning(
+                "The installed huggingface_hub (%s) cannot end a download under way, so this "
+                "stop waits for the files already downloading. huggingface_hub 1.20 or later "
+                "can end them.",
+                huggingface_hub.__version__,
+            )
+        return
+    try:
+        abort_xet_session()
+    except Exception as exc:  # noqa: BLE001 - the stop goes on either way, by waiting
+        if not _NO_ABORT:
+            _NO_ABORT.append(True)
+            logger.warning("could not end the model download under way: %s", exc)
+
+
+def snapshot_bytes(model: str, weights: Sequence[str]) -> int | None:
+    """The bytes :func:`pinned_snapshot` will fetch for ``model`` with these ``weights``, told
+    before it starts: ``snapshot_download``'s ``dry_run`` with the same patterns (there from
+    1.0.0; 1.33.0 ``_snapshot_download.py:310-316``, ``:393-405``, ``:540-542``) lists each file
+    without fetching it, and the sizes of those not in the cache (``will_download``) are summed,
+    for the first of ``weights`` the listing holds, the one :func:`pinned_snapshot` then keeps. 0
+    for a local folder and offline, where nothing is fetched and nothing is asked. ``None`` where
+    it cannot be told: a library without ``dry_run``, a size the listing leaves out, none of
+    ``weights`` listed, or the Hub not answering (the fetch itself then reads the cache or says
+    why)."""
+    from huggingface_hub import is_offline_mode, snapshot_download
+    from huggingface_hub.utils import filter_repo_objects
+    from huggingface_hub.utils import tqdm as hub_tqdm
+
+    source, revision = hub_source(model)
+    if Path(source).expanduser().exists() or is_offline_mode():
+        return 0
+    if "dry_run" not in inspect.signature(snapshot_download).parameters:
+        return None
+
+    class Silent(hub_tqdm):  # the listing draws no bars
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **{**kwargs, "disable": True})
+
+    for pattern in weights:
+        try:
+            listed = snapshot_download(
+                source,
+                revision=revision,
+                allow_patterns=[*LOADER_FILES, pattern],
+                dry_run=True,
+                tqdm_class=Silent,
+            )
+        except Exception:  # noqa: BLE001 - only the size is lost; the fetch says why it failed
+            return None
+        names = [entry.filename for entry in listed]
+        if next(filter_repo_objects(items=names, allow_patterns=[pattern]), None) is not None:
+            sizes = [entry.file_size for entry in listed if entry.will_download]
+            return None if None in sizes else sum(sizes)
+    return None
+
+
 def _byte_bars(on_bytes: Callable[[int, int], None]) -> Any:
     """The progress bar class :func:`pinned_snapshot` hands ``snapshot_download``, which calls
-    ``on_bytes(done, total)`` as the bytes arrive. huggingface_hub 1.32.0 makes two byte bars of
-    it per snapshot (``_snapshot_download.py:437-463``), and each file's download adds its size
-    to them and advances the one named ``huggingface_hub.snapshot_download`` by the bytes written,
-    over HTTP and Xet alike (``:465-505``): ``done`` and ``total`` are those, summed over this
-    call's snapshots. The library's own class, subclassed, so it draws exactly what it drew
+    ``on_bytes(done, total)`` as the bytes arrive. huggingface_hub (1.32.0 and 1.33.0) makes two
+    byte bars of it per snapshot (``_snapshot_download.py:439-463``), and each file's download
+    adds its size to both: ``huggingface_hub.snapshot_download.transfer``, advanced by the bytes
+    received from the network, and ``huggingface_hub.snapshot_download``, by the bytes written to
+    disk (``:465-505``). Over HTTP both advance with each chunk; over Xet the written bar moves
+    only as buffered chunks are flushed (``utils/_xet_progress_reporting.py:63-67``): measured on
+    a 1.52 GB file, 15 updates with gaps up to 10 s and the last 1.1 GB at once, against the
+    received bar's 250 updates, no gap above 0.7 s. ``total`` is the files' sizes (the written
+    bars' totals); ``done`` the larger of the bytes written and received, at most ``total``:
+    Xet sends compressed bytes (1.27 GB received for that file), so the received count never
+    overstates, and the written count reaches ``total`` at the end. Both summed over this call's
+    snapshots. The library's own class, subclassed, so it draws exactly what it drew
     (``utils/tqdm.py:233-244``, ``:337-343``: a bar on a terminal, none in a log); the bar
     ``hf_thread_map`` makes for the file count has no name and is not counted. tqdm keeps no
     count on a bar it does not draw (``tqdm/std.py:990-999``, and ``update``'s early return), so
@@ -256,22 +361,26 @@ def _byte_bars(on_bytes: Callable[[int, int], None]) -> Any:
     from huggingface_hub.utils import tqdm as hub_tqdm
 
     written: list[Any] = []  # the bytes-written bar of each snapshot
+    received: list[Any] = []  # the bytes-received bar of each snapshot
 
     class Bars(hub_tqdm):
         def __init__(self, *args: Any, **kwargs: Any) -> None:
-            self.written = kwargs.get("name") == "huggingface_hub.snapshot_download"
+            self.counted = {
+                "huggingface_hub.snapshot_download": written,
+                "huggingface_hub.snapshot_download.transfer": received,
+            }.get(kwargs.get("name"))
             super().__init__(*args, **kwargs)
-            if self.written:
-                written.append(self)
+            if self.counted is not None:
+                self.counted.append(self)
 
         def update(self, n: float | None = 1) -> bool | None:
             shown = super().update(n)
             if self.disable:
                 self.n += n or 0
-            if self.written:
-                on_bytes(
-                    sum(int(bar.n) for bar in written), sum(int(bar.total or 0) for bar in written)
-                )
+            if self.counted is not None:
+                total = sum(int(bar.total or 0) for bar in written)
+                done = max(sum(int(bar.n) for bar in written), sum(int(bar.n) for bar in received))
+                on_bytes(min(done, total), total)
             return shown
 
     return Bars
@@ -888,7 +997,7 @@ def _lora_config(recipe: ApplianceRecipe) -> Any:
 
         raise FlowError(
             "lora: training an adapter needs PEFT, which is not installed; it comes with "
-            "the trl extra: pip install 'actuator-train[trl]'. Nothing was trained."
+            f"the trl extra: {install_command('trl')}. Nothing was trained."
         ) from None
 
     task = "SEQ_CLS" if recipe.transform.kind == "reward" else "CAUSAL_LM"
@@ -959,11 +1068,15 @@ def merge_onto_base(spec: Mapping[str, Any]) -> Any:
     declared one, else the checkpoint's own), and under ``merge`` the run's ``kind``, the
     ``adapter`` directory (the run's ``adapter/``: PEFT's ``save_pretrained`` with the run's
     tokenizer) and ``trained``, the stage's :func:`trained_config`: the export carries the
-    trained model's special tokens and generation config, as a 16-bit, one-process run's does.
+    trained model's special tokens and generation config, as a 16-bit, one-process run's does
+    (``None`` for an adapter merged after its run, ``quantize.merged``, which kept no such record:
+    then transformers' own alignment of them with the run's tokenizer, as its trainer made it).
     An adapter key that does not land is refused: merged without it, the export would be the
     untouched base.
 
-    **The base's placement** is the measurement's (``measure._spread``): the run's GPUs first,
+    **The base's placement** on a computer without an NVIDIA GPU (an adapter exported after its
+    run, ``quantize.merged``) is whole in its memory, as PEFT and Axolotl merge on a CPU; with
+    one, it is the measurement's (``measure._spread``): the run's GPUs first,
     the remainder in this computer's memory, never the disk, a tenth of each GPU kept for the
     merge's temporaries, in place of reading it whole into host memory (``disable_mmap``, which
     would hold the whole base in host memory for every merge). The merge runs no forward,
@@ -1045,6 +1158,8 @@ def merge_onto_base(spec: Mapping[str, Any]) -> Any:
     options = dict(spec["model_args"])  # the dtype, which Actuator sets, wins (_model_options)
     if spec["dtype"]:
         options["dtype"] = getattr(torch, spec["dtype"])
+    else:  # none recorded (an adapter merged after its run): the checkpoint's own, never float32
+        options.setdefault("dtype", "auto")
     source, revision = hub_source(spec["model"])
     config = AutoConfig.from_pretrained(source, revision=revision, **shared)
     unpack = dequantized(config)  # a base stored in MXFP4, unpacked as the run loaded it
@@ -1056,23 +1171,35 @@ def merge_onto_base(spec: Mapping[str, Any]) -> Any:
     if template is not None:  # a text run's (the setting is refused beside rows with images)
         tokenizer_source, tokenizer_revision = hub_source(spec["tokenizer"] or spec["model"])
         tokenizer = encoder.from_pretrained(tokenizer_source, revision=tokenizer_revision, **shared)
-    base = _spread(loader, source, revision, options, template=template, tokenizer=tokenizer)
-    if base is None:
-        raise FlowError(
-            f"{spec['model']} in 16 bits does not fit the GPUs this run uses and this computer's "
-            f"memory together. Run on a computer with more memory; the adapter is kept in "
-            f"adapter/. Nothing was exported."
-        )
-    remove_hook_from_submodules(base)
-    base.__dict__.pop("hf_device_map", None)
+    if torch.cuda.is_available():
+        base = _spread(loader, source, revision, options, template=template, tokenizer=tokenizer)
+        if base is None:
+            raise FlowError(
+                f"{spec['model']} in 16 bits does not fit the GPUs this run uses and this "
+                f"computer's memory together. Run on a computer with more memory; the adapter is "
+                f"kept in adapter/. Nothing was exported."
+            )
+        remove_hook_from_submodules(base)
+        base.__dict__.pop("hf_device_map", None)
+    else:
+        # No NVIDIA GPU (a Mac, a computer with none; only an adapter exported after its run
+        # merges here): the base whole in this computer's memory, as PEFT and Axolotl merge on a
+        # CPU. The merge runs no forward, so no accelerator is asked for.
+        from actuator.adapters.loading import full_precision
+        from actuator.adapters.trl.measure import _cloned
+
+        base = full_precision(loader.from_pretrained(source, revision=revision, **options))
+        if template is not None:
+            base = _cloned(base, tokenizer, template)
     if unpack:  # saved as the plain model, not under the unpacking's keys
         base = unquantized(base)
     # A base stored in bitsandbytes 4-bit arrives in full precision: _spread dequantizes it in
     # this computer's memory before placing it (loading.full_precision).
-    for name in _SPECIAL_TOKENS:
-        setattr(base.config, name, trained[name])
-    if base.can_generate():  # a reward model has no generation config (modeling_utils.py:1357)
-        base.generation_config = GenerationConfig.from_dict(trained["generation_config"])
+    if trained is not None:
+        for name in _SPECIAL_TOKENS:
+            setattr(base.config, name, trained[name])
+        if base.can_generate():  # a reward model has no generation config (modeling_utils.py:1357)
+            base.generation_config = GenerationConfig.from_dict(trained["generation_config"])
     config = PeftConfig.from_pretrained(str(saved))
     rebuild = (
         MODEL_TYPE_TO_PEFT_MODEL_MAPPING["SEQ_CLS"] if config.task_type == "SEQ_CLS" else PeftModel
@@ -1102,7 +1229,15 @@ def merge_onto_base(spec: Mapping[str, Any]) -> Any:
         )
     merged = _merged(adapted)
     drop_page_cache(spec["model"], spec["model_args"], saved / SAFETENSORS_WEIGHTS_NAME)
-    return merged, encoder.from_pretrained(str(saved), **shared)
+    tokenizer = encoder.from_pretrained(str(saved), **shared)
+    if trained is None:
+        # A run that kept no record of its trained model (an adapter exported after the run,
+        # quantize.merged): transformers' own alignment of the special tokens with the run's
+        # tokenizer, the one its trainer made on the trained model at train start (trainer.py:1407).
+        from transformers.trainer_utils import align_special_tokens
+
+        align_special_tokens(merged, tokenizer)
+    return merged, tokenizer
 
 
 def drop_page_cache(model: str, model_args: Mapping[str, Any], adapter: Path | None = None) -> None:
@@ -1282,123 +1417,6 @@ def _merged(model: Any) -> Any:
             "numbers), so nothing was exported. Run it again with a lower "
             "training.learning_rate."
         ) from None
-
-
-def merge_adapter_to_dir(
-    adapter_dir: str | Path,
-    out_dir: str | Path,
-    *,
-    base_model: str | None = None,
-    revision: str | None = None,
-    model_args: Mapping[str, Any] | None = None,
-    dtype: str | None = None,
-    chat_template: str | None = None,
-    tokenizer: str | None = None,
-    kind: str | None = None,
-) -> Path:
-    """Merge a saved LoRA adapter directory onto its 16-bit base model and write a standalone
-    ``save_pretrained`` checkpoint (weights + tokenizer/processor) into ``out_dir``.
-
-    Works on CUDA (spreading across GPUs + host RAM if needed) as well as CPU/MPS, handles
-    pinned ``owner/repo@sha`` base strings cleanly, and releases model memory before returning.
-    """
-    import gc
-
-    import torch
-    from peft import PeftModel
-    from transformers import AutoConfig
-
-    from actuator.adapters.inference.transformers import adapter_base
-    from actuator.adapters.loading import (
-        dequantized,
-        full_precision,
-        holds_processor,
-        loaders,
-        unquantized,
-    )
-    from actuator.errors import ActuatorRefusal
-    from actuator.recipes.flows import save_model_and_tokenizer
-
-    adp = Path(adapter_dir)
-    if base_model is not None:
-        base_source, base_rev = hub_source(base_model)
-        if base_rev is None:
-            base_rev = revision
-    else:
-        resolved = adapter_base(str(adp))
-        if resolved is None:
-            raise ActuatorRefusal(
-                f"{adp} is not a LoRA adapter directory with a base_model_name_or_path. "
-                f"Nothing was exported."
-            )
-        base_source, base_rev = resolved
-        if base_rev is None:
-            base_rev = revision
-
-    shared = {k: v for k, v in (model_args or {}).items() if k == "trust_remote_code"}
-    options: dict[str, Any] = dict(model_args or {})
-    if dtype:
-        options["dtype"] = getattr(torch, dtype)
-    else:
-        options.setdefault("dtype", "auto")
-    config = AutoConfig.from_pretrained(base_source, revision=base_rev, **shared)
-    unpack = dequantized(config)
-    options.update(unpack)
-    images = holds_processor(adp)
-    loader, encoder_cls = loaders("reward" if kind == "reward" else None, config, images=images)
-
-    template_tok = None
-    if chat_template is not None:
-        tok_source, tok_rev = (
-            hub_source(tokenizer) if tokenizer is not None else (base_source, base_rev)
-        )
-        template_tok = encoder_cls.from_pretrained(tok_source, revision=tok_rev, **shared)
-
-    base = None
-    if torch.cuda.is_available():
-        from accelerate.hooks import remove_hook_from_submodules
-
-        from actuator.adapters.trl.measure import _spread
-
-        base = _spread(
-            loader,
-            base_source,
-            base_rev,
-            options,
-            template=str(pinned_snapshot(chat_template, ())) if chat_template is not None else None,
-            tokenizer=template_tok,
-        )
-        if base is not None:
-            remove_hook_from_submodules(base)
-            base.__dict__.pop("hf_device_map", None)
-    if base is None:
-        base = full_precision(
-            loader.from_pretrained(base_source, revision=base_rev, **options)
-        )
-        if chat_template is not None:
-            from actuator.adapters.trl.measure import _cloned
-
-            base = _cloned(base, template_tok, str(pinned_snapshot(chat_template, ())))
-
-    if unpack:
-        base = unquantized(base)
-
-    peft_model = PeftModel.from_pretrained(base, str(adp))
-    merged = _merged(peft_model)
-    merged.config._name_or_path = base_source
-
-    if (adp / "tokenizer_config.json").is_file():
-        encoder = encoder_cls.from_pretrained(str(adp), **shared)
-    else:
-        encoder = encoder_cls.from_pretrained(base_source, revision=base_rev, **shared)
-
-    target = Path(out_dir)
-    save_model_and_tokenizer((merged, encoder), target)
-    del merged, peft_model, base, encoder, template_tok
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
-    return target
 
 
 def merge_lora(model: Any) -> Any:
@@ -1782,7 +1800,7 @@ def vllm_unavailable(recipe: ApplianceRecipe | None = None) -> str | None:
     if importlib.util.find_spec("vllm") is None:
         return (
             "vLLM is not installed here. It runs on Linux with an NVIDIA GPU: install it there "
-            "with pip install 'actuator-train[vllm]', or switch training.use_vllm off and transformers "
+            f"with {install_command('vllm')}, or switch training.use_vllm off and transformers "
             "generates the answers."
         )
     import warnings
@@ -1794,7 +1812,7 @@ def vllm_unavailable(recipe: ApplianceRecipe | None = None) -> str | None:
         is_vllm_available()
     outside = [str(warning.message) for warning in caught if "vLLM" in str(warning.message)]
     if outside:
-        return f"{outside[0]} pip install 'actuator-train[vllm]' installs the version TRL supports."
+        return f"{outside[0]} {install_command('vllm')} installs the version TRL supports."
     import torch
 
     if not torch.cuda.is_available():

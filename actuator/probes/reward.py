@@ -145,9 +145,11 @@ def spec_problem(spec: str) -> str | None:
                     f"functions are {', '.join(f'trl:{n}' for n in TRL_REWARDS)}."
                 )
             if name in _NEEDS_MATH_VERIFY and importlib.util.find_spec("math_verify") is None:
+                from actuator.errors import install_command
+
                 return (
                     f"transform.reward: trl:{name} checks answers with math-verify, which "
-                    f"is not installed here. Install it with pip install 'actuator-train[trl]', "
+                    f"is not installed here. Install it with {install_command('trl')}, "
                     f"or reward with a probe pack."
                 )
             continue
@@ -175,9 +177,12 @@ def reward_problem(spec: str, rows: Iterable[Mapping[str, Any]]) -> str | None:
     for the SQuAD rubric, as text or as a list). A row without it, or a value the rubric
     cannot grade (an unknown check, malformed aliases), is a problem; so is a row without the
     ``solution`` that ``trl:accuracy_reward`` and ``trl:reasoning_accuracy_reward`` compare
-    with (:data:`_NEEDS_MATH_VERIFY`). Unchecked, the first reward call raises mid-run, or in
-    the reference measurement (exit 3). ``flows.refuse_before_spending`` asks this of a
-    local dataset's rows before any model work; :func:`reward_functions` asks it of the
+    with (:data:`_NEEDS_MATH_VERIFY`); so is whatever a built-in environment's ``rows_problem``
+    finds (``env:python-exec``: a row without tests, a test in a form it cannot check, a
+    computer where its code cannot be limited). Unchecked, the first reward call raises mid-run,
+    or in the reference measurement (exit 3). ``flows.refuse_before_spending`` asks this of a
+    local dataset's rows before any model work (and, for :func:`row_checking_environments`, of a
+    split's other files and a Hub dataset's rows too); :func:`reward_functions` asks it of the
     loaded rows, which is where a Hub dataset's are first seen. ``rows`` is a list or a
     dataset, read once per entry. A file entry reads whatever columns its function names and
     is not checked here; a reward model reads the prompt and completion only.
@@ -185,8 +190,10 @@ def reward_problem(spec: str, rows: Iterable[Mapping[str, Any]]) -> str | None:
     for entry, _weight in _entries(spec):
         if entry.startswith("trl:"):
             problem = _solution_problem(entry, rows)
+        elif entry.startswith("env:"):
+            problem = _environment_problem(entry, rows)
         elif (
-            entry.startswith(("rm:", "judge:", "env:"))
+            entry.startswith(("rm:", "judge:"))
             or _file_entry(entry) is not None
         ):
             continue
@@ -195,6 +202,27 @@ def reward_problem(spec: str, rows: Iterable[Mapping[str, Any]]) -> str | None:
         if problem is not None:
             return problem
     return None
+
+
+def _environment_problem(entry: str, rows: Iterable[Mapping[str, Any]]) -> str | None:
+    """What a built-in environment's ``rows_problem`` finds in ``rows`` (``None`` for one that
+    declares no such check)."""
+    from actuator.probes.envs import load_environment
+
+    check = getattr(load_environment(entry), "rows_problem", None)
+    return None if check is None else check(rows)
+
+
+def row_checking_environments(spec: str) -> list[str]:
+    """The built-in environments in ``spec`` (a reward spec or one ``env:`` name) that check
+    every row before a run (``rows_problem``: ``env:python-exec``), in order."""
+    from actuator.probes.envs import load_environment
+
+    return [
+        entry
+        for entry, _weight in _entries(spec)
+        if entry.startswith("env:") and hasattr(load_environment(entry), "rows_problem")
+    ]
 
 
 def _solution_problem(entry: str, rows: Iterable[Mapping[str, Any]]) -> str | None:

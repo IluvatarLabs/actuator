@@ -139,8 +139,18 @@ THIRD_PARTY_SANCTIONS: dict[str, frozenset[str]] = {
     "control": frozenset({"torch", "transformers", "datasets"}),
     "recipes": frozenset({"pydantic", "yaml", "huggingface_hub"}),
     "cli": frozenset({"pydantic", "yaml", "huggingface_hub"}),
+    # packaging: the engine add-on reads requirement markers and wheel tags, only where installed.
     "server": frozenset(
-        {"fastapi", "uvicorn", "yaml", "huggingface_hub", "peft", "torch", "transformers"}
+        {
+            "fastapi",
+            "uvicorn",
+            "yaml",
+            "huggingface_hub",
+            "peft",
+            "torch",
+            "transformers",
+            "packaging",
+        }
     ),
     "doors": frozenset({"mergekit", "yaml"}),
     "data": frozenset(

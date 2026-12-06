@@ -48,6 +48,7 @@ from actuator.data import rows
 from actuator.doors import abliterate_cli, merge_cli
 from actuator.errors import (
     ActuatorRefusal,
+    install_command,
     own_refusal_file,
     plain_error,
     refusal_record,
@@ -240,7 +241,12 @@ def _add_v2_execution_flags(parser: argparse.ArgumentParser, *, is_train: bool) 
             "greedy EOS/loop check), strict (fresh-process verification of serialized export "
             "bytes), none (skip eval, train on 100%% of rows), or judge:<model> (blind A/B "
             "pairwise LLM judge)"
-            + ("; train also accepts heldout, lm-eval:<task>, or a probe pack" if is_train else "")
+            + (
+                "; train also accepts heldout or a probe pack, or lm-eval:<task>, which only the "
+                "strict check scores, so it runs that check"
+                if is_train
+                else ""
+            )
         ),
     )
     eval_group.add_argument(
@@ -271,7 +277,10 @@ def _add_v2_execution_flags(parser: argparse.ArgumentParser, *, is_train: bool) 
     eval_group.add_argument(
         "--canary",
         action="store_true",
-        help="run the 48-prompt general-capability forgetting canary alongside held-out eval",
+        help=(
+            "run the 48-prompt general-capability forgetting canary alongside held-out eval "
+            "(the default check, --eval fast, alone scores it)"
+        ),
     )
     eval_group.add_argument(
         "--judge",
@@ -369,6 +378,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="command",
         title="Primary commands",
         metavar="COMMAND",
+        prog="actuator",  # each command's usage: `actuator serve ...`, not the root's usage line
     )
 
     # ------------------------------------------------------------------ 10 Primary Verbs
@@ -411,7 +421,10 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         metavar="F",
-        help=f"fraction of distinct rows held out unseen for Verdict (default: {data_cli.SPLIT_DEFAULTS['unseen']})",
+        help=(
+            "fraction of distinct rows held out unseen for Verdict, at least 5 (default: a tenth, "
+            "at least 5 and at most 200, the rows judged; none below 30 distinct rows)"
+        ),
     )
     train.add_argument(
         "--model",
@@ -612,8 +625,15 @@ def build_parser() -> argparse.ArgumentParser:
 def resolve_eval_flags(args: Any) -> tuple[str, str | None, str | None]:
     """Resolve ``--eval``, ``--no-eval``, ``--verify-export``, and ``--judge`` into ``(eval_mode, judge, eval_spec)``.
 
-    Raises :class:`ActuatorRefusal` on conflicting combinations or empty ``judge:`` targets.
+    Raises :class:`ActuatorRefusal` on conflicting combinations or empty ``judge:`` targets. On
+    ``train``, ``lm-eval:<task>`` runs the strict check, the only one that makes it
+    (``adapters/trl/measure._lm_eval``); ``canary`` is refused, being asked for by itself
+    (``--canary``).
     """
+    from actuator.eval.spec import CANARY, canary_as_check, lm_eval_task
+
+    on_run = getattr(args, "command", None) == "run"
+    ends = "Nothing was run." if on_run else "Nothing was written."
     no_eval = bool(getattr(args, "no_eval", False))
     verify_export = bool(getattr(args, "verify_export", False))
     raw_eval = getattr(args, "eval", None)
@@ -639,12 +659,13 @@ def resolve_eval_flags(args: Any) -> tuple[str, str | None, str | None]:
             )
         return "none", None, None
 
+    lm_eval = not on_run and lm_eval_task(str(raw_eval or "")) is not None
     if verify_export:
-        if raw_eval not in (None, "", DEFAULT_EVAL_MODE, "strict", "heldout"):
+        if raw_eval not in (None, "", DEFAULT_EVAL_MODE, "strict", "heldout") and not lm_eval:
             raise ActuatorRefusal(
                 f"--verify-export conflicts with --eval {raw_eval!r}: leave out one of them."
             )
-        return "strict", explicit_judge, "heldout"
+        return "strict", explicit_judge, str(raw_eval) if lm_eval else "heldout"
 
     if raw_eval is None or raw_eval == "":
         return DEFAULT_EVAL_MODE, explicit_judge, "heldout"
@@ -665,20 +686,69 @@ def resolve_eval_flags(args: Any) -> tuple[str, str | None, str | None]:
         return "fast", judge_model, "heldout"
     if text == "heldout":
         return "fast", explicit_judge, "heldout"
-    if getattr(args, "command", None) == "run":
+    if text == CANARY:
+        raise ActuatorRefusal(
+            f"{canary_as_check('--eval', 'pass --canary instead, and the default check makes it')} "
+            f"{ends}"
+        )
+    if lm_eval:
+        return "strict", explicit_judge, text
+    if on_run:
         raise ActuatorRefusal(
             f"--eval {text!r} is not supported by `actuator run`; use fast, strict, none, or judge:<model>."
         )
-    # Probe pack or lm-eval:<task> on `train`
+    # A probe pack on `train`
     return "fast", explicit_judge, text
 
 
-def parse_control_flags(args: Any) -> dict[str, Any] | None:
+def _typed_mode(args: Any) -> str | None:
+    """The flags that set the check's mode, as typed (``--verify-export``, ``--no-eval``,
+    ``--eval strict``, ...), else ``None``. ``train``'s ``--eval`` reads ``fast`` when not typed,
+    and ``fast`` or ``heldout`` there sets nothing train would not set anyway."""
+    raw = getattr(args, "eval", None)
+    on_run = getattr(args, "command", None) == "run"
+    typed = [
+        flag
+        for flag, on in (
+            ("--verify-export", getattr(args, "verify_export", False)),
+            ("--no-eval", getattr(args, "no_eval", False)),
+            (f"--eval {raw}", raw not in (None, "") and (on_run or raw not in (DEFAULT_EVAL_MODE, "heldout"))),
+        )
+        if on
+    ]
+    return " and ".join(typed) or None
+
+
+def _refuse_unscored_canary(args: Any, eval_mode: str) -> None:
+    """``train``'s ``--canary`` beside a check that does not score it, refused as typed before
+    anything is read (:func:`actuator.eval.spec.canary_unscored`)."""
+    from actuator.eval.spec import canary_unscored
+
+    if not getattr(args, "canary", False):
+        return
+    typed = _typed_mode(args) or f"--eval {eval_mode}"
+    refusal = canary_unscored(
+        "--canary",
+        eval_mode,
+        typed,
+        leave_mode=f"Leave out {typed}",
+        leave_canary="leave out --canary",
+    )
+    if refusal is not None:
+        raise ActuatorRefusal(f"{refusal} Nothing was written.")
+
+
+def parse_control_flags(
+    args: Any, base: Mapping[str, Any] | None = None
+) -> dict[str, Any] | None:
     """Translate optional CLI ML-native control flags into a ``ControlConfig.from_dict`` dict.
 
-    Returns ``None`` when no control flags were passed (complete omission). Note that
-    ``--early-stop`` maps directly to TRL's ``training.select_best`` +
-    ``training.early_stopping_patience`` rather than ``control``.
+    Returns ``None`` when no control flags were passed (complete omission). With ``base``, the
+    recipe's ``control:`` block, returns that block with each typed flag written over the key it
+    names and the rest kept (:func:`actuator.recipes.schema.merge_control`): ``--adaptive-kl``
+    names the controller's target, and ``--preserve-kl`` the KL weight, which a controller (typed
+    or the recipe's) starts from. Note that ``--early-stop`` maps directly to TRL's
+    ``training.select_best`` + ``training.early_stopping_patience`` rather than ``control``.
     """
     preserve_kl = getattr(args, "preserve_kl", None)
     replay_mix = getattr(args, "replay_mix", None)
@@ -686,6 +756,12 @@ def parse_control_flags(args: Any) -> dict[str, Any] | None:
 
     if preserve_kl is None and replay_mix is None and adaptive_kl is None:
         return None
+    recipe_control: dict[str, Any] = {}
+    if base:
+        from actuator.recipes.schema import normalize_control_dict
+
+        with contextlib.suppress(ValueError):  # refused where the recipe itself is read
+            recipe_control = normalize_control_dict(base)
 
     cfg: dict[str, Any] = {"enabled": True}
     preserve: dict[str, Any] = {}
@@ -732,10 +808,32 @@ def parse_control_flags(args: Any) -> dict[str, Any] | None:
             raise ActuatorRefusal(
                 f"--adaptive-kl must be a finite number >= 0, got {adaptive_kl!r}."
             )
-        init_kl = float(preserve_kl) if preserve_kl is not None and preserve_kl > 0 else 0.05
-        cfg["adaptive_kl"] = {"target": float(adaptive_kl), "init_value": init_kl}
+        cfg["adaptive_kl"] = {"target": float(adaptive_kl)}
+    # An adaptive controller starts the KL weight it steers (control.attach_control): from
+    # --preserve-kl where that is typed, else from the recipe's own start, else from the
+    # recipe's KL weight, else 0.05.
+    own_adaptive = recipe_control.get("adaptive_kl")
+    own_start = own_adaptive.get("init_value") if isinstance(own_adaptive, Mapping) else None
+    if preserve_kl is not None and preserve_kl > 0 and (
+        adaptive_kl is not None or isinstance(own_adaptive, Mapping)
+    ):
+        cfg.setdefault("adaptive_kl", {})["init_value"] = float(preserve_kl)
+    elif adaptive_kl is not None:
+        own_preserve = recipe_control.get("preserve")
+        weight = own_preserve.get("kl_coef") if isinstance(own_preserve, Mapping) else None
+        cfg["adaptive_kl"]["init_value"] = (
+            own_start
+            if own_start is not None
+            else float(weight)
+            if isinstance(weight, (int, float)) and weight > 0
+            else 0.05
+        )
 
-    return cfg
+    if not recipe_control:
+        return cfg
+    from actuator.recipes.schema import merge_control
+
+    return merge_control(recipe_control, cfg)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -975,9 +1073,17 @@ def _stopped(args: Any) -> list[str]:
         then = f"actuator resume {args.run}   (trains on from step {at})"
     else:
         written = folder / _RECIPE_FILENAME
-        document = yaml.safe_load(written.read_text(encoding="utf-8")) if written.is_file() else {}
-        every = ((document or {}).get("training") or {}).get("save_steps")
-        if every:
+        if not written.is_file() and args.command == "run":
+            written = Path(str(getattr(args, "recipe", "") or ""))
+        try:
+            document = yaml.safe_load(written.read_text(encoding="utf-8")) if written.is_file() else {}
+        except (OSError, yaml.YAMLError):
+            document = {}
+        training = (document if isinstance(document, dict) else {}).get("training") or {}
+        every = training.get("save_steps")
+        if training.get("engine") == "mlx":  # mlx-lm saves its adapters in a temporary folder
+            kept = f"{folder}, but a run on this Mac's engine keeps no checkpoint to resume from"
+        elif every:
             kept = f"{folder}, but no checkpoint had been saved yet (it saves one every {every} steps)"
         else:
             save = " (--save-steps N saves one every N steps)" if args.command == "train" else ""
@@ -1148,7 +1254,11 @@ def _cmd_recipes(args: Any) -> int:
         out = Path(args.out)
         _write_file(out, text, overwrite=bool(getattr(args, "overwrite", False)))
         print(f"  wrote {out} ({canonical_id})")
-        print(f"  next: actuator run {out} --dry-run")
+        if _is_mergekit(text):  # a merge configuration: `actuator merge` reads it
+            print(f"  next: actuator validate {out}")
+            print(f"  then: actuator merge {out} --out DIR [--data FILE]")
+        else:
+            print(f"  next: actuator run {out} --dry-run")
         return EXIT_OK
 
     # Default `actuator recipes` (no subcommand): show named presets + catalog hint
@@ -1198,8 +1308,70 @@ def _write_file(out: Path, text: str, *, overwrite: bool = False) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _is_mergekit(text: str) -> bool:
+    """Whether ``text`` is a mergekit configuration (its ``merge_method``), the file
+    ``actuator merge`` reads, rather than a recipe."""
+    import yaml
+
+    try:
+        parsed = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return False
+    return isinstance(parsed, dict) and "merge_method" in parsed
+
+
+def _validate_mergekit(parsed: Mapping[str, Any], path: Path) -> int:
+    """``actuator validate`` on a mergekit configuration: read by mergekit's own model where
+    mergekit is installed (as ``actuator merge`` reads it, ``doors.mergekit.merge``), else its
+    shape (a method, and models or slices that name each model); each model it names that is a
+    path not on this computer yet is said, with the command that reads the file."""
+    import importlib.util
+
+    models: list[str] = []
+    for entry in parsed.get("models") or ():
+        if isinstance(entry, Mapping) and entry.get("model"):
+            models.append(str(entry["model"]))
+    for piece in parsed.get("slices") or ():
+        for source in (piece or {}).get("sources") or () if isinstance(piece, Mapping) else ():
+            if isinstance(source, Mapping) and source.get("model"):
+                models.append(str(source["model"]))
+    if importlib.util.find_spec("mergekit") is not None:
+        from actuator.doors import mergekit as door  # the merge door holds mergekit's imports
+
+        try:
+            door._mergekit()[0].model_validate(dict(parsed))
+        except (ValueError, RuntimeError) as exc:
+            raise ActuatorRefusal(
+                f"{path} is not a configuration mergekit can read: {exc}. Nothing was checked "
+                f"further."
+            ) from None
+        how = "read by mergekit"
+    else:
+        if not isinstance(parsed.get("merge_method"), str) or not models:
+            raise ActuatorRefusal(
+                f"{path}: a mergekit configuration names its merge_method and the models it "
+                f"merges (under models: or slices:), and this one does not. Nothing was checked "
+                f"further."
+            )
+        how = "its shape checked (mergekit, the merge extra, is not installed here to read it)"
+    base = parsed.get("base_model")
+    named = list(dict.fromkeys([*models, *([str(base)] if base else [])]))
+    missing = [m for m in named if m.startswith(("runs/", "./", "/", "~")) and not Path(m).expanduser().exists()]
+    print(f"  {path}: a mergekit configuration for actuator merge, {how}")
+    print(f"  method {parsed['merge_method']}; models: {', '.join(named)}")
+    if missing:
+        print(
+            f"  not on this computer yet: {', '.join(missing)} (export each run as a merged model "
+            f"first: actuator export RUN --merged --out RUN/merged)"
+        )
+    print(f"  next: actuator merge {path} --out DIR [--data FILE]")
+    return EXIT_OK
+
+
 def _cmd_validate(args: Any) -> int:
-    """``actuator validate RECIPE.yaml`` — read-only recipe check without loading torch."""
+    """``actuator validate RECIPE.yaml`` — read-only recipe check without loading torch. A
+    mergekit configuration (the catalog's merge files) is checked as ``actuator merge`` reads
+    it."""
     import yaml
 
     recipe_path = Path(args.recipe)
@@ -1212,6 +1384,8 @@ def _cmd_validate(args: Any) -> int:
         raise ActuatorRefusal(f"{recipe_path}: invalid YAML syntax: {exc}") from None
     if not isinstance(parsed, dict):
         raise ActuatorRefusal(f"{recipe_path}: recipe YAML must be a mapping at the top level.")
+    if "merge_method" in parsed:
+        return _validate_mergekit(parsed, recipe_path)
 
     recipe: Any = None
     report: Any = None
@@ -1337,7 +1511,9 @@ def _inject_v2_document_fields(
     judge: str | None,
     control: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    """Attach v2 evaluation, export, and optional control settings onto a compiled recipe dict."""
+    """Attach v2 evaluation, export, and optional control settings onto a compiled recipe dict:
+    the typed controls written over the block train chose (its always-on guard against broken
+    gradients is kept beside them, :func:`actuator.recipes.schema.merge_control`)."""
     doc = dict(document)
     doc["eval_mode"] = eval_mode
     doc["strict_gate"] = strict_gate
@@ -1347,7 +1523,9 @@ def _inject_v2_document_fields(
     if judge:
         doc["judge"] = judge
     if control is not None:
-        doc["control"] = control
+        from actuator.recipes.schema import merge_control
+
+        doc["control"] = merge_control(doc.get("control"), control)
     if eval_mode == "none":
         doc["preserve"] = []
     return doc
@@ -1520,6 +1698,7 @@ def _train(args: Any, preview: dict[str, Any] | None = None) -> int:
         )
 
     eval_mode, judge, eval_spec = resolve_eval_flags(args)
+    _refuse_unscored_canary(args, eval_mode)
     strict_gate = bool(getattr(args, "strict_gate", False))
     export_mode = getattr(args, "export_mode", None) or DEFAULT_EXPORT_MODE
     canary = bool(getattr(args, "canary", False))
@@ -1597,7 +1776,7 @@ def _train(args: Any, preview: dict[str, Any] | None = None) -> int:
 
     detail = args.verbose or args.dry_run
     one_card = (
-        launch.pin_one_card(plain=not detail)
+        launch.pin_one_card(plain=not detail, apply=not args.dry_run)
         if args.gpus == 1 and typed_map.get("training.vllm_mode") not in ("server", "async")
         else None
     )
@@ -1633,7 +1812,7 @@ def _train(args: Any, preview: dict[str, Any] | None = None) -> int:
     args.out = str(out)
     args.claimed = out
     path = out / RECIPE_FILENAME
-    notices: list[str] = []
+    notices: list[tuple[str, str]] = []
     reading = f"{' and '.join(args.data)} and checking the run (downloading if needed) ..."
     try:
         with launch.saying(
@@ -1698,7 +1877,7 @@ def _train(args: Any, preview: dict[str, Any] | None = None) -> int:
         print(text, end="")
         print(f"\n  wrote {path}")
     else:
-        plan = _plan(recipe, out, " and ".join(args.data), args.gpus, notices)
+        plan = _plan(recipe, out, " and ".join(args.data), args.gpus, [cli for cli, _ in notices])
         for line in [*plan, *labelled("Recipe", [f"{path} (every setting, with the reason for it)"])]:
             print(line)
         if one_card:
@@ -1718,7 +1897,7 @@ def _train(args: Any, preview: dict[str, Any] | None = None) -> int:
             export_mode=export_mode,
             canary=canary,
             judge=judge,
-            control=control,
+            control=None,  # written into the recipe with the block train chose
             overwrite=overwrite,
             verbose=args.verbose,
             gpus=args.gpus,
@@ -1759,12 +1938,14 @@ def _train_dry_run(
         orig_out = args.out
         args.out = str(scratch_dir)
         try:
-            notices: list[str] = []
+            notices: list[tuple[str, str]] = []
+            split_counts: dict[str, int] = {}
             compile_kwargs: dict[str, Any] = {
                 "mps_available": _mps_available,
                 "cuda_levers_unavailable": _cuda_levers_unavailable,
                 "vllm_unavailable": _vllm_unavailable,
                 "notices": notices,
+                "split_counts": split_counts,
             }
             if "dry_run" in inspect.signature(compile_train).parameters:
                 compile_kwargs["dry_run"] = True
@@ -1783,6 +1964,9 @@ def _train_dry_run(
                 runnable_transform = dict(document["transform"])
                 if runnable_transform.get("dataset") is not None and len(args.data) == 1:
                     runnable_transform["dataset"] = args.data[0]
+                elif runnable_transform.get("dataset") is not None:
+                    # Several datasets: the mixed split the run writes into OUT/data first.
+                    runnable_transform["dataset"] = str(out / "data" / "train.jsonl")
                 runnable_doc = {
                     **document,
                     "report": str(out),
@@ -1796,25 +1980,18 @@ def _train_dry_run(
                     source=str(out / recipe_filename),
                 )
                 if validate_document is not None:
-                    if "split_pending" in inspect.signature(validate_document).parameters:
-                        validate_document(recipe, processes=args.gpus, split_pending=True)
-                    else:
-                        validate_document(recipe, processes=args.gpus)
-                _refuse_unavailable(recipe)
+                    validate_document(recipe, processes=args.gpus)
+                _refuse_unavailable(recipe, runs=False)
+                fit = None
                 try:
                     cards = launch.check(recipe, args.gpus, fsdp_offload=args.fsdp_offload)
                     if preview is not None:
-                        launch.check_before_download(
+                        # The run's own start-up check, whose verdict the preview shows.
+                        fit = launch.check_before_download(
                             recipe, cards, args.gpus, offload=args.fsdp_offload, eval_mode=eval_mode
                         )
                 except ActuatorRefusal as exc:
                     raise _written(exc) from None
-
-            split_counts = None
-            split_file = Path(local).parent / "split.json"
-            if split_file.is_file():
-                written_split = json.loads(split_file.read_text(encoding="utf-8"))
-                split_counts = {k: len(written_split.get(k, ())) for k in ("train", "dev", "unseen")}
 
             target_path = out / recipe_filename
             rendered = render_recipe(runnable_doc, comments, path=target_path, written=False, split=False)
@@ -1825,14 +2002,15 @@ def _train_dry_run(
                 preview.update(
                     recipe=rendered,
                     settings=chosen,
-                    split=split_counts,
+                    split=split_counts or None,
                     command=shlex.join(
                         ["actuator", "run", str(target_path), "--out", str(out)]
                         + (["--gpus", str(args.gpus)] if args.gpus != 1 else [])
                         + (["--fsdp-offload"] if args.fsdp_offload else [])
                     ),
                     out=str(out),
-                    estimate=_estimate(runnable_doc),
+                    estimate=_estimate(runnable_doc, fit),
+                    plan=_preview_plan(recipe, notices, split_counts),
                 )
                 return EXIT_OK
 
@@ -1846,24 +2024,77 @@ def _train_dry_run(
                 reason = " ".join(str(exc).split())
                 print(f"# memory estimate unavailable: {type(exc).__name__}: {reason}\n")
             print(rendered, end="")
-            print(
-                "# Dry run (read-only): nothing was written to disk. Save this YAML as "
-                "recipe.yaml and run: actuator run recipe.yaml"
-            )
+            if len(args.data) > 1:
+                print(
+                    "# Dry run (read-only): nothing was written to disk. The run mixes the "
+                    "datasets into the split this recipe names as it starts: run the same "
+                    "command without --dry-run."
+                )
+            else:
+                print(
+                    "# Dry run (read-only): nothing was written to disk. Save this YAML as "
+                    "recipe.yaml and run: actuator run recipe.yaml"
+                )
             return EXIT_OK
         finally:
             args.out = orig_out
 
 
-def _estimate(document: dict[str, Any]) -> dict[str, Any] | None:
+def _preview_plan(
+    recipe: Any, notices: Sequence[tuple[str, str]], split: Mapping[str, int] | None = None
+) -> dict[str, Any]:
+    """The Job API preview's ``plan``: the engine this run uses here (the recipe's
+    ``training.engine``; unset is TRL), its step count where the recipe sets one, the 4-bit
+    scheme that engine takes on this machine (mlx-lm's ``affine4``; bitsandbytes' ``nf4``, on
+    CUDA only) and train's own notes, each in the app's words (``train.Note``: no flag, command
+    or library), and whether that engine is installed here (``engine.unavailable``)."""
+    from actuator import engine as engines
+    from actuator.recipes import hardware
+
+    named = getattr(getattr(recipe, "trainer_settings", None), "engine", None)
+    engine = named or "trl"
+    steps = getattr(getattr(recipe, "budget", None), "steps", None)
+    if engine == "mlx":
+        quant = "affine4"
+    else:
+        quant = "nf4" if hardware.detect().kind == "cuda" else None
+    return {
+        "engine": engine,
+        "engine_installed": engines.unavailable(named) is None,
+        "steps": steps if isinstance(steps, int) and not isinstance(steps, bool) else None,
+        "quant_4bit": quant,
+        # and every call to a service outside this computer, with about how many
+        "notes": [
+            *(plain for _, plain in notices),
+            *_outside_calls(recipe, (split or {}).get("unseen", 0)),
+        ],
+    }
+
+
+def _outside_calls(recipe: Any, unseen: int) -> list[str]:
+    from actuator.eval.heldout import MAX_ROWS
+    from actuator.recipes import pipeline
+
+    return pipeline.outside_calls(recipe, None, judged=min(unseen, MAX_ROWS))
+
+
+def _estimate(document: dict[str, Any], fit: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The Job API preview's ``estimate``: ``memory.summary``'s, with ``fit``, the verdict the
+    run's own start-up check gives this plan here (``launch.check_before_download``), and its
+    ``peak_gib`` the figure that check compared, so the plan has one peak; the estimate's own
+    where the check compared none. ``None`` where the plan cannot be estimated."""
     from actuator.recipes import memory
 
     try:
-        return memory.summary(document)
+        found = memory.summary(document)
     except Exception as exc:  # noqa: BLE001
         reason = " ".join(str(exc).split())
         print(f"# memory estimate unavailable: {type(exc).__name__}: {reason}", file=sys.stderr)
         return None
+    found["fit"] = fit
+    if fit is not None and fit.get("peak_gib") is not None:
+        found["peak_gib"] = fit["peak_gib"]
+    return found
 
 
 def _claim(out: Path, *, numbered: bool) -> tuple[Path, bool]:
@@ -1933,12 +2164,12 @@ def _processes_of(checkpoint: Path) -> int:
     return len(list(checkpoint.glob("rng_state_*.pth"))) or 1
 
 
-def _cmd_resume(args: Any) -> int:
-    import yaml
-
+def resume_point(run: Path) -> Path:
+    """The checkpoint ``actuator resume RUN`` resumes ``run`` from: its last checkpoint written in
+    full, when the run wrote its recipe and has not finished. Refused, saying why, otherwise. The
+    server's ``resumable`` reads this same rule."""
     from actuator.cli import launch
 
-    run = Path(args.run)
     written = run / _RECIPE_FILENAME
     if not written.is_file():
         last = _last_checkpoint(run / launch.CHECKPOINTS_DIR)
@@ -1964,6 +2195,17 @@ def _cmd_resume(args: Any) -> int:
             f"{run} holds no checkpoint to resume from (none in {saved} was written in full). "
             f"Nothing was run."
         )
+    return checkpoint
+
+
+def _cmd_resume(args: Any) -> int:
+    import yaml
+
+    from actuator.cli import launch
+
+    run = Path(args.run)
+    written = run / _RECIPE_FILENAME
+    checkpoint = resume_point(run)
     gpus = _processes_of(checkpoint) if args.gpus is None else args.gpus
     launch.check_gpus(gpus, fsdp_offload=args.fsdp_offload)
     document = yaml.safe_load(written.read_text(encoding="utf-8"))
@@ -2033,7 +2275,7 @@ def _cmd_resume(args: Any) -> int:
 
 def _unsloth_unavailable() -> str | None:
     if importlib.util.find_spec("torch") is None or importlib.util.find_spec("trl") is None:
-        return "the trl extra is not installed here: pip install 'actuator-train[trl,unsloth]'"
+        return f"the trl extra is not installed here: {install_command('trl', 'unsloth')}"
     from actuator.adapters.trl.unsloth import unsloth_unavailable
 
     return unsloth_unavailable()
@@ -2041,7 +2283,7 @@ def _unsloth_unavailable() -> str | None:
 
 def _vllm_unavailable() -> str | None:
     if importlib.util.find_spec("torch") is None or importlib.util.find_spec("trl") is None:
-        return "the trl extra is not installed here: pip install 'actuator-train[trl,rl]'"
+        return f"the trl extra is not installed here: {install_command('trl', 'rl')}"
     from actuator.adapters.trl.methods import vllm_unavailable
 
     return vllm_unavailable()
@@ -2055,17 +2297,25 @@ def _mps_available() -> bool | None:
     return mps_available()
 
 
-def _refuse_unavailable(recipe: Any) -> None:
+def _refuse_unavailable(recipe: Any, *, runs: bool = True) -> None:
+    """This machine's refusals of ``recipe``. ``runs``: the engine must be installed (a run); a
+    dry run only validates, and the base install, with no engine, still gives its plan (the
+    app's preview says whether the engine is installed, ``_preview_plan``)."""
     named_mod = _load_named()
+    engine = getattr(getattr(recipe, "trainer_settings", None), "engine", None)
     try:
-        if getattr(getattr(recipe, "trainer_settings", None), "engine", None) == "mlx":
-            from actuator.adapters.mlx import mlx_unavailable
+        if engine == "mlx":
+            from actuator.adapters.mlx import mlx_missing, mlx_unavailable
 
             problem = mlx_unavailable(recipe)
             if problem is not None:
-                raise ActuatorRefusal(problem)
+                raise mlx_missing(recipe) or ActuatorRefusal(problem)
         if importlib.util.find_spec("torch") is None or importlib.util.find_spec("trl") is None:
-            return
+            if engine == "mlx" or not runs:
+                return  # mlx-lm trains without torch (its check is above); nothing runs
+            from actuator.engine import refusal
+
+            raise refusal(engine)
         from actuator.adapters.trl.appliance import refuse_unavailable
 
         refuse_unavailable(recipe)
@@ -2098,7 +2348,7 @@ def _cuda_levers_unavailable(
     *, liger: bool, bitsandbytes: bool, model: str, padding_free: bool = False, **shared: Any
 ) -> str | None:
     if importlib.util.find_spec("torch") is None or importlib.util.find_spec("trl") is None:
-        return "the trl extra is not installed here: pip install 'actuator-train[cuda]'"
+        return f"the trl extra is not installed here: {install_command('cuda')}"
     from actuator.adapters.trl.appliance import cuda_levers_unavailable
 
     return cuda_levers_unavailable(
@@ -2137,19 +2387,9 @@ def _apply_cli_overrides_to_recipe(
     if control is not None:
         updates["control"] = control
     if early_stop:
-        from actuator.recipes.schema import TrainingSettings
+        from actuator.recipes.pipeline import early_stopped
 
-        current_training = getattr(recipe, "training", None)
-        if current_training is None:
-            updates["training"] = TrainingSettings(select_best=True, early_stopping_patience=3)
-        elif hasattr(current_training, "model_copy"):
-            t_upd: dict[str, Any] = {}
-            if not current_training.select_best:
-                t_upd["select_best"] = True
-            if current_training.early_stopping_patience is None:
-                t_upd["early_stopping_patience"] = 3
-            if t_upd:
-                updates["training"] = current_training.model_copy(update=t_upd)
+        recipe = early_stopped(recipe)
     if not updates:
         return recipe
     if hasattr(recipe, "model_copy"):
@@ -2164,7 +2404,67 @@ def _apply_cli_overrides_to_recipe(
     return recipe
 
 
+def _recipe_file(spec: str) -> str:
+    """The recipe file ``actuator run`` reads: ``spec`` where it is a file (a file always wins),
+    else the catalog recipe it names (``sft/qwen3-4b-qlora``, with or without ``.yaml``, or a
+    unique name), as ``actuator recipes fetch`` finds it."""
+    if Path(spec).expanduser().is_file():
+        return spec
+    from actuator.recipes.catalog import fetch_catalog
+
+    try:
+        return str(fetch_catalog(spec))
+    except ActuatorRefusal as exc:
+        why = str(exc).split(" Use list_catalog()")[0].strip().rstrip(".")
+        raise ActuatorRefusal(
+            f"{spec}: no such file, and not a catalog recipe ({why}). Give a path to a recipe "
+            f"YAML, or a catalog id from `actuator recipes list`. Nothing was run."
+        ) from None
+
+
+def _refuse_merge_configuration(spec: str, path: str) -> None:
+    """A model-merge configuration given to ``actuator run`` (a catalog id or a file), refused
+    in one sentence with the command that reads it, as ``actuator recipes fetch`` prints it."""
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return  # the recipe's own reading says why
+    if not _is_mergekit(text):
+        return
+    merge = "actuator merge {} --out DIR [--data FILE]"
+    how = (
+        merge.format(spec)
+        if Path(spec).expanduser().is_file()
+        else f"actuator recipes fetch {spec} --out {Path(path).name}, then "
+        + merge.format(Path(path).name)
+    )
+    raise ActuatorRefusal(
+        f"{spec} is a model-merge configuration, which actuator merge reads, not a training "
+        f"recipe: {how}. Nothing was run."
+    )
+
+
+def _recipe_control(path: str) -> Mapping[str, Any] | None:
+    """The ``control:`` block the recipe file at ``path`` writes, as written; ``None`` where it
+    writes none, or where the file cannot be read (the recipe's own reading says why)."""
+    import yaml
+
+    try:
+        raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return None
+    block = raw.get("control") if isinstance(raw, dict) else None
+    return block if isinstance(block, Mapping) else None
+
+
+_CONTROL_FLAGS = ("preserve_kl", "replay_mix", "adaptive_kl")
+
+
 def _cmd_run(args: Any) -> int:
+    if not getattr(args, "by_train", False):
+        spec = str(args.recipe)
+        args.recipe = _recipe_file(spec)
+        _refuse_merge_configuration(spec, args.recipe)
     # Resolve v2 flags upfront (validates flag conflicts even on --dry-run)
     has_explicit_eval = (
         bool(getattr(args, "no_eval", False))
@@ -2191,8 +2491,16 @@ def _cmd_run(args: Any) -> int:
     export_mode = getattr(args, "export_mode", None)
     canary = bool(getattr(args, "canary", False))
     early_stop = bool(getattr(args, "early_stop", False))
-    control = getattr(args, "control", None) or parse_control_flags(args)
+    control = getattr(args, "control", None)
+    if control is None and any(getattr(args, name, None) is not None for name in _CONTROL_FLAGS):
+        # Each flag changes the key it names in the recipe's own block and keeps the rest.
+        control = parse_control_flags(args, base=_recipe_control(args.recipe))
     args.control = control
+    if not getattr(args, "by_train", False):
+        _refuse_typed_checks(
+            args, eval_mode=eval_mode if has_explicit_eval else None, canary=canary
+        )
+        _refuse_typed_on_mac(args, eval_mode=eval_mode, canary=canary, early_stop=early_stop)
 
     if getattr(args, "dry_run", False):
         return _cmd_run_dry_run(
@@ -2238,9 +2546,22 @@ def _cmd_run(args: Any) -> int:
     by_train = bool(getattr(args, "by_train", False))
     run_dir = launch.report_dir(args, recipe)
     args.claimed = run_dir
-    if plain and not by_train:
-        for line in _plan(recipe, run_dir, None, getattr(args, "gpus", None) or 1):
-            print(line)
+    if not launch.inside_launch():
+        from actuator.recipes import pipeline
+
+        def plan_run() -> None:
+            """What the run holds back, read and cut once (a check asked for and impossible is
+            refused here), and the plan said: called by the launch after the refusals that need
+            only the recipe and the model's config (a model too large for this computer), and
+            before the model is downloaded, so a Hub dataset is not read for a run refused
+            anyway. The split is written into the run's folder as it starts."""
+            args.held_out = pipeline.plan_held_out(recipe)
+            if plain and not by_train:
+                gpus = getattr(args, "gpus", None) or 1
+                for line in _plan(recipe, run_dir, None, gpus, held=args.held_out):
+                    print(line, flush=True)
+
+        args.plan_run = plan_run
     with launch.stops_on_sigterm():
         try:
             code = _run(args, recipe)
@@ -2256,15 +2577,103 @@ def _cmd_run(args: Any) -> int:
         from actuator.audit.receipt import RECEIPT_FILENAME, read_receipt
 
         if (run_dir / RECEIPT_FILENAME).is_file():
+            document = read_receipt(run_dir)
             account = render_account(
-                read_receipt(run_dir),
+                document,
                 run_dir,
                 typed_flags=by_train,
                 recipe=getattr(args, "again", None),
             )
-            for line in account:
+            for line in [*account, *_copies_line(document)]:
                 print(line)
     return code
+
+
+def _refuse_typed_checks(args: Any, *, eval_mode: str | None, canary: bool) -> None:
+    """``actuator run``'s own ``--canary`` and check flags, refused as typed where the check the
+    run would make does not do what is asked (``pipeline.unmade_check``: the canary beside a
+    check that does not score it, an lm-eval task the recipe names beside the default check),
+    before anything is read or downloaded: the recipe's own check would name the keys these
+    flags write, which the recipe file does not hold. ``eval_mode`` is the typed mode's, else
+    ``None``."""
+    mode_as = _typed_mode(args) if eval_mode is not None else None
+    if not canary and mode_as is None:
+        return
+    from actuator.recipes import pipeline
+    from actuator.recipes.schema import load_recipe
+
+    update: dict[str, Any] = {"eval_mode": eval_mode} if eval_mode is not None else {}
+    if canary:
+        update["canary"] = True
+    refusal = pipeline.unmade_check(
+        load_recipe(args.recipe).model_copy(update=update),
+        canary_as="--canary" if canary else None,
+        mode_as=mode_as,
+    )
+    if refusal is not None:
+        raise ActuatorRefusal(f"{refusal} Nothing was run.")
+
+
+def _refuse_typed_on_mac(
+    args: Any, *, eval_mode: str | None, canary: bool, early_stop: bool
+) -> None:
+    """``actuator run``'s own flags that ask what the general engine makes and the Mac engine
+    cannot (``adapters.mlx.MLX_CANNOT``), refused as typed where the recipe names the Mac
+    engine, before anything is read or downloaded, beside what the recipe itself asks
+    (``pipeline.mac_cannot``): the recipe's own check would name the keys these flags write,
+    which the recipe file does not hold. A control flag changes the key it names in the recipe's
+    ``control`` and keeps the rest (:func:`parse_control_flags`), so the recipe's own controls
+    count beside it; the canary counts in the one-process check alone, as the recipe's does."""
+    flags = [
+        (name, flag)
+        for name, flag, asked in (
+            ("canary", "--canary", canary),
+            *(
+                (name, f"--{name.replace('_', '-')}", getattr(args, name, None) is not None)
+                for name in ("preserve_kl", "replay_mix", "adaptive_kl")
+            ),
+            ("early_stop", "--early-stop", early_stop),
+        )
+        if asked
+    ]
+    if not flags:
+        return
+    from actuator.adapters.mlx import MLX_CANNOT, mlx_refusal
+    from actuator.recipes import pipeline
+    from actuator.recipes.schema import load_recipe
+
+    recipe = load_recipe(args.recipe)
+    if recipe.trainer_settings.engine != "mlx":
+        return
+    mode = eval_mode or recipe.eval_mode
+    typed = [
+        (MLX_CANNOT[name], flag, "leave out", flag)
+        for name, flag in flags
+        if name != "canary" or mode == "fast"
+    ]
+    if not typed:
+        return
+    own = pipeline.mac_cannot(recipe.model_copy(update={"eval_mode": mode}))
+    raise ActuatorRefusal(
+        mlx_refusal(
+            [*own, *typed],
+            engine="Remove training.engine: mlx from the recipe",
+            ends="Nothing was run.",
+        )
+    )
+
+
+def _copies_line(document: Mapping[str, Any]) -> list[str]:
+    """The line saying how many copies of held-back examples were set aside, so that each
+    distinct example was judged once (the receipt's ``data.copies_set_aside``)."""
+    copies = (document.get("data") or {}).get("copies_set_aside")
+    if not copies:
+        return []
+    said = (
+        f"{copies:,} repeated example{'s were' if copies != 1 else ' was'} set aside, so each "
+        f"held-back example was judged once and none of them was trained on."
+    )
+    return labelled("Copies", [said])
 
 
 def _cmd_run_dry_run(
@@ -2307,31 +2716,74 @@ def _cmd_run_dry_run(
     if args.out is not None:
         raw["report"] = str(args.out)
 
+    said: list[str] = []
     try:
+        from actuator.recipes import pipeline
         from actuator.recipes.schema import parse_recipe
 
-        parse_recipe(raw, source=str(recipe_path))
+        recipe = parse_recipe(raw, source=str(recipe_path))
+        pipeline.validate_document(recipe, processes=getattr(args, "gpus", None) or 1)
+        # What the run will judge: the rows of a file here are read and cut as the run cuts
+        # them (a check asked for and impossible is refused now); a Hub dataset is read when
+        # the run starts.
+        held = pipeline.plan_held_out(recipe, read_hub=False)
+        said = [*pipeline.check_summary(recipe, held), *pipeline.outside_calls(recipe, held)]
     except ModuleNotFoundError:
         _namespace_recipe_from_dict(raw, source=str(recipe_path))
 
     print(yaml.safe_dump(raw, sort_keys=False), end="")
+    for line in said:
+        print(f"# {line}")
     print("# Dry run (read-only): nothing was written to disk.")
     return EXIT_OK
 
 
 def _plan(
-    recipe: Any, folder: Path, data: str | None, gpus: int, notes: Sequence[str] = ()
+    recipe: Any,
+    folder: Path,
+    data: str | None,
+    gpus: int,
+    notes: Sequence[str] = (),
+    *,
+    held: Any = None,
 ) -> list[str]:
+    """The plan said before a run: ``held`` is what it holds back (``pipeline.plan_held_out``)
+    where its split is not written yet, else the split its dataset names is read. Its notes say
+    why no check is made where none is, how many copies of held-back examples are set aside, and
+    every call to a service outside this computer (``pipeline.outside_calls``)."""
     from actuator.recipes import hardware
 
     dataset = getattr(getattr(recipe, "transform", None), "dataset", None)
     environment = getattr(getattr(recipe, "transform", None), "environment", None)
     settings = getattr(recipe, "trainer_settings", None)
     split = None
+    notes = list(notes)
     if dataset and rows.split_parts(dataset) is not None:
         record = Path(dataset).expanduser().parent / "split.json"
         if record.is_file():
             split = json.loads(record.read_text(encoding="utf-8"))
+    elif held is not None and held.counts() is not None:
+        counts = held.counts()
+        split = {
+            "source": {"path": held.source},
+            "rows": counts["rows"],
+            "shape": held.rows.shape,
+            "unseen": held.parts["unseen"],
+            **({"dev": held.parts["dev"]} if held.parts.get("dev") else {}),
+            "copies_set_aside": counts["copies_set_aside"],
+        }
+    if held is not None and held.advisory:
+        notes.append(held.advisory)
+    if split and split.get("copies_set_aside"):
+        copies = split["copies_set_aside"]
+        notes.append(
+            f"{copies:,} repeated example{'s are' if copies != 1 else ' is'} set aside, so each "
+            f"held-back example is judged once and none of them is trained on"
+        )
+    if hasattr(recipe, "transform"):
+        from actuator.recipes import pipeline
+
+        notes += pipeline.outside_calls(recipe, held)
     if getattr(settings, "engine", None) == "mlx" or getattr(settings, "device", None) == "mps":
         where = "this Mac"
     elif getattr(settings, "device", None) == "cpu" or hardware.detect().kind != "cuda":
@@ -2452,23 +2904,26 @@ _DOCTOR_PACKAGES = (
 )
 
 
-def _doctor() -> dict[str, Any]:
-    """Hardware, libraries, engines, tools, disk space, and model fit report."""
+def _doctor(*, models: bool = True) -> dict[str, Any]:
+    """Hardware, libraries, engines, tools, disk space, and model fit report. ``models``: with
+    the listed models' fit and the default model (:func:`_doctor_models`), which read each listed
+    model's files, from the Hugging Face Hub where they are not on this computer; without, both
+    are ``None`` (the server learns them off the request, ``server/learned.py``)."""
     import importlib.metadata
     import platform
 
-    from actuator.actuators.quantize import INSTALLER
     from actuator.adapters.mlx import mlx_unavailable
     from actuator.recipes import hardware
 
     def version(name: str) -> str | None:
-        names = ("actuator-train", "actuator") if name == "actuator" else (name,)
-        for dist_name in names:
-            try:
-                return importlib.metadata.version(dist_name)
-            except importlib.metadata.PackageNotFoundError:
-                continue
-        return None
+        if name == "actuator":
+            from actuator import version as own
+
+            return own()
+        try:
+            return importlib.metadata.version(name)
+        except importlib.metadata.PackageNotFoundError:
+            return None
 
     def disk(path: Path) -> dict[str, Any]:
         where = path.expanduser()
@@ -2485,7 +2940,7 @@ def _doctor() -> dict[str, Any]:
     trl_missing = (
         None
         if importlib.util.find_spec("torch") and importlib.util.find_spec("trl")
-        else "the trl extra is not installed here: pip install 'actuator-train[trl]'"
+        else f"the trl extra is not installed here: {install_command('trl')}"
     )
     beside = Path(sys.prefix)
     hub: dict[str, Any] = {"installed": importlib.util.find_spec("huggingface_hub") is not None}
@@ -2514,18 +2969,11 @@ def _doctor() -> dict[str, Any]:
     ]
     gguf = (
         f"{' and '.join(missing)} {'is' if len(missing) == 1 else 'are'} not installed yet "
-        f"(downloaded automatically on first `actuator export --gguf` when online). {INSTALLER}."
+        f"(downloaded automatically on first `actuator export --gguf` when online)."
         if missing
         else None
     )
-    try:
-        entry, why = hardware.default_model(machine)
-    except Exception:
-        entry, why = None, "model fit check unavailable"
-    try:
-        model_fits = hardware.fits(machine)
-    except Exception:
-        model_fits = []
+    listed = _doctor_models(machine) if models else {"models": None, "default_model": None}
     host = hardware.host_memory()
     return {
         "schema": "actuator.doctor/v1",
@@ -2569,14 +3017,105 @@ def _doctor() -> dict[str, Any]:
             "root": disk(hardware.home())["free_gib"],
             "hf_home": disk(Path(hub["cache"]))["free_gib"] if hub["installed"] else None,
         },
+        **listed,
+        "home": str(hardware.home()),
+    }
+
+
+def _doctor_models(machine: Any) -> dict[str, Any]:
+    """The report's ``models`` (each listed model's fit here, ``hardware.fits``) and
+    ``default_model`` (the one ``train`` trains without ``--model``, ``hardware.default_model``).
+    Both read each listed model's files, from the Hugging Face Hub where they are not on this
+    computer."""
+    from actuator.recipes import hardware
+
+    try:
+        entry, why = hardware.default_model(machine)
+    except Exception:
+        entry, why = None, "model fit check unavailable"
+    try:
+        model_fits = hardware.fits(machine)
+    except Exception:
+        model_fits = []
+    return {
         "models": model_fits,
         "default_model": {
             "id": entry["id"] if entry else None,
             "revision": entry["revision"] if entry else None,
             "reason": why,
         },
-        "home": str(hardware.home()),
     }
+
+
+_JOINS = "Comes with the Training Engine, which is not installed on this computer yet."
+
+
+def _doctor_plain(report: Mapping[str, Any]) -> dict[str, dict[str, str]]:
+    """For each engine and tool of ``report`` (:func:`_doctor`'s) that is not ready, one sentence
+    for a person using the app, from the report's facts alone: what is true of it on this
+    computer, naming no flag, command, setting key, library or file path (``errors.plain``'s
+    rule); ``{"engines": {name: sentence}, "tools": {name: sentence}}``. What cannot run here says
+    so; the command line's reasons (``engines``, ``tools``) keep their own words."""
+    from actuator import engine
+
+    packages, device = report["packages"], report["device"]
+    trains = packages.get("torch") is not None and packages.get("trl") is not None
+    apple = report["os"]["system"] == "Darwin" and report["os"]["machine"] == "arm64"
+    nvidia = "Trains only on an NVIDIA graphics card, and this computer has none."
+
+    def unsloth() -> str:
+        missing = packages.get("unsloth") is None
+        if device != "cuda":
+            return nvidia
+        if not trains:
+            return (
+                "Needs the Training Engine and the Unsloth add-on, neither installed on this "
+                "computer yet."
+                if missing
+                else "Needs the Training Engine, which is not installed on this computer yet."
+            )
+        if missing:
+            return "The Unsloth add-on is not installed on this computer yet."
+        return "Installed, but it cannot use this computer's NVIDIA graphics card."
+
+    def vllm() -> str:
+        if device != "cuda":
+            return (
+                "Runs only on an NVIDIA graphics card, which this computer does not have; "
+                "training works without it."
+            )
+        if packages.get("vllm") is None:
+            return "Not installed on this computer; training works without it."
+        if not trains:
+            return "Needs the Training Engine, which is not installed on this computer yet."
+        return (
+            "Installed, but the training libraries here cannot use it; training works without it."
+        )
+
+    said = {
+        "actuator": lambda: _JOINS,
+        "trl": lambda: _JOINS,
+        "unsloth": unsloth,
+        "mlx": lambda: (
+            _JOINS if apple else "Trains only on a Mac with Apple silicon, and this computer is "
+            "not one."
+        ),
+        "vllm": vllm,
+    }
+    engines = {
+        name: said[name]()
+        for name, why in report["engines"].items()
+        if why is not None and name in said
+    }
+    tools = {}
+    if report["tools"].get("gguf") is not None:
+        tools["gguf"] = (
+            "The tools that make a model file are not on this computer yet. They are downloaded "
+            "the first time a model file is made, and come with the Training Engine."
+            if engine.tools_published()
+            else "The tools that make a model file are not made for this kind of computer."
+        )
+    return {"engines": engines, "tools": tools}
 
 
 def _gpu_names() -> dict[str, str]:

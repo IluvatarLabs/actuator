@@ -2,29 +2,45 @@
 
 Desktop and web users never need to run terminal commands or clone repositories to unlock
 optional features like document conversion, model merging, refusal removal, vLLM export,
-Unsloth backend, RL environments, or experiment tracking.
+Unsloth backend, RL environments, or experiment tracking; and the training engine itself
+(:mod:`actuator.engine`), the add-on named ``engine``, whose entry also says the machine it is
+chosen for (``for``) and what installing it downloads (``download_bytes``).
+
+The installer is ``uv`` (on ``PATH``, or beside this environment's Python), else this Python's
+``pip``, which ``ensurepip`` puts in an environment made without it. Refusal removal goes in an
+environment of its own, where ``scripts/install.sh --with-heretic`` puts it and the door runs it
+(``doors/heretic.program``): heretic holds Optuna below 5, and the engine's search needs 5.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib.metadata
 import importlib.util
+import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
-from contextlib import suppress
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from actuator.errors import ActuatorRefusal
-from actuator.server.jobs import EventBus, _now
-
-_IS_APPLE_SILICON = sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64")
+from actuator import engine
+from actuator.adapters import llmcompressor
+from actuator.doors import heretic
+from actuator.errors import ActuatorRefusal, installer_command
+from actuator.server.jobs import EventBus, ShutdownSignal, Stopping, _now
+from actuator.server.learned import Learned
 
 
 @dataclass(frozen=True)
@@ -35,8 +51,11 @@ class AddonSpec:
     category: str
     modules: tuple[str, ...]
     packages: tuple[str, ...]
-    tool_dir: str | None = None
     bundled_desktop: bool = False
+    program: Callable[[], Path] | None = None
+    """A program in an environment of its own (``engine.program``), which the add-on makes
+    and fills with Actuator's extra named as the add-on, as ``scripts/install.sh`` does; it is
+    installed when the program is there."""
 
 
 ADDON_CATALOG: tuple[AddonSpec, ...] = (
@@ -48,32 +67,6 @@ ADDON_CATALOG: tuple[AddonSpec, ...] = (
         modules=("markitdown",),
         packages=("markitdown[docx,pdf]>=0.1.9,<0.2",),
         bundled_desktop=True,
-    ),
-    AddonSpec(
-        name="mlx",
-        title="Apple Silicon MLX Trainer",
-        description="Native Apple Silicon training and evaluation via mlx-lm and mlx-lm-lora.",
-        category="Engines",
-        modules=("mlx_lm", "mlx_lm_lora"),
-        packages=("mlx-lm", "mlx-lm-lora"),
-        bundled_desktop=_IS_APPLE_SILICON,
-    ),
-    AddonSpec(
-        name="cuda",
-        title="NVIDIA CUDA Fast-Path",
-        description="PyTorch, Transformers, TRL, PEFT, bitsandbytes 4-bit QLoRA, and datasets for NVIDIA GPUs.",
-        category="Engines",
-        modules=("torch", "transformers", "trl", "peft", "bitsandbytes", "datasets"),
-        packages=("torch", "transformers", "trl", "peft", "bitsandbytes", "datasets"),
-    ),
-    AddonSpec(
-        name="trl",
-        title="PyTorch / TRL Trainer",
-        description="Core PyTorch, Transformers, TRL, PEFT, and datasets training engine (CUDA, MPS, or CPU).",
-        category="Engines",
-        modules=("torch", "transformers", "trl", "peft", "datasets"),
-        packages=("torch", "transformers", "trl", "peft", "datasets"),
-        bundled_desktop=not _IS_APPLE_SILICON,
     ),
     AddonSpec(
         name="merge",
@@ -88,18 +81,20 @@ ADDON_CATALOG: tuple[AddonSpec, ...] = (
         title="Refusal Removal",
         description="Directional refusal removal (abliteration) for open models.",
         category="Transforms",
-        modules=("heretic",),
-        packages=("heretic-llm",),
-        tool_dir="heretic",
+        modules=(),
+        packages=(),
+        # Its own environment: heretic holds Optuna below 5 and the engine's search needs 5.
+        program=heretic.program,
     ),
     AddonSpec(
         name="vllm-export",
         title="vLLM Quantization",
         description="Quantize trained models for vLLM serving (FP8, AWQ, 4-bit) via llm-compressor.",
         category="Export",
-        modules=("llmcompressor",),
-        packages=("llmcompressor",),
-        tool_dir="llm-compressor",
+        modules=(),
+        packages=(),
+        # Its own environment, where `actuator export --vllm` runs it: its pins cannot share ours.
+        program=llmcompressor.python,
     ),
     AddonSpec(
         name="unsloth",
@@ -127,11 +122,226 @@ ADDON_CATALOG: tuple[AddonSpec, ...] = (
     ),
 )
 
-ADDONS_BY_NAME: dict[str, AddonSpec] = {spec.name: spec for spec in ADDON_CATALOG}
+ENGINE = AddonSpec(
+    name=engine.ADDON,
+    title="Training Engine",
+    description=(
+        "What this computer needs to train models, judge them, chat with them and export them: "
+        "PyTorch, Transformers and TRL, the engine for this computer, and llama.cpp's export "
+        "tools."
+    ),
+    category="Engines",
+    modules=(),
+    packages=(),
+)
+"""The training engine, whose packages are this machine's (:func:`actuator.engine.requirements`)
+and whose installed state is :func:`engine_missing`'s."""
+
+ADDONS_BY_NAME: dict[str, AddonSpec] = {spec.name: spec for spec in (ENGINE, *ADDON_CATALOG)}
+
+SIZE_TIMEOUT = 120.0
+"""The longest the package index's resolution is waited for before the size is ``None``."""
+HEAD_TIMEOUT = 15.0
+"""The longest a file's server is waited for when asked its size (:func:`_sizes`)."""
+
+
+def uv_command() -> str | None:
+    """``uv``: on ``PATH``, else beside this environment's Python (where ``pip install uv`` and
+    an installer that keeps it with the environment put it), else in the folders uv's own
+    installer and Homebrew put it, which a terminal's ``PATH`` may not hold."""
+    found = shutil.which("uv")
+    if found:
+        return found
+    beside = engine.program(Path(sys.prefix), "uv")
+    if beside.is_file():
+        return str(beside)
+    program = "uv.exe" if os.name == "nt" else "uv"
+    for folder in (
+        Path.home() / ".local" / "bin",
+        Path.home() / ".cargo" / "bin",
+        Path("/opt/homebrew/bin"),
+        Path("/usr/local/bin"),
+    ):
+        if (folder / program).is_file():
+            return str(folder / program)
+    return None
+
+
+def _torch_backend() -> list[str]:
+    """uv's ``--torch-backend auto`` (the CUDA build for this machine's driver, as the installer
+    picks it), except on a Mac, where PyPI's default build is the one (``scripts/install.sh``)."""
+    return [] if platform.system() == "Darwin" else ["--torch-backend", "auto"]
+
+
+def _wheel_rank(url: str, order: dict[Any, int]) -> int | None:
+    from packaging.utils import InvalidWheelFilename, parse_wheel_filename
+
+    # The address spells a build's "+" as %2B (PyTorch's index: torch-2.13.0%2Bcu132-...whl).
+    name = urllib.parse.unquote(url.rsplit("/", 1)[-1].split("#", 1)[0])
+    try:
+        tags = parse_wheel_filename(name)[3]
+    except InvalidWheelFilename:
+        return None
+    ranks = [order[tag] for tag in tags if tag in order]
+    return min(ranks) if ranks else None
+
+
+def _sizes(urls: list[str]) -> list[int | None]:
+    """Each file's size as its server answers a HEAD request (``Content-Length``), asked together,
+    each within :data:`HEAD_TIMEOUT`; ``None`` for one whose size cannot be had."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def size(url: str) -> int | None:
+        request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "actuator"})
+        try:
+            with urllib.request.urlopen(request, timeout=HEAD_TIMEOUT) as answer:
+                length = answer.headers.get("Content-Length")
+        except (OSError, ValueError):
+            return None
+        return int(length) if length is not None and str(length).isdigit() else None
+
+    if not urls:
+        return []
+    with ThreadPoolExecutor(max_workers=min(len(urls), 8)) as pool:
+        return list(pool.map(size, urls))
+
+
+def _tools_failure(exc: OSError) -> str:
+    """What the engine's install says where its packages are in and only llama.cpp's export
+    tools are not: that this computer trains, which part is missing and why, and what installs
+    it. Offline mode is said as the app's own switch, with turning it off as the first step; an
+    error the release's server answered with, as that; a failure to reach it (``urllib``'s, a
+    timeout, a dropped connection), as that; any other keeps its own words (a checksum that
+    does not match, a folder that cannot be written)."""
+    from actuator.actuators._gguf_tools import offline
+
+    then = "Try Again installs them."
+    if offline(asked=True):
+        why = "Actuator is set to work offline"
+        then = "Turn Offline off in Settings, then choose Try Again."
+    elif isinstance(exc, urllib.error.HTTPError):
+        why = f"github.com answered the download with an error ({exc.code})"
+    elif isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError)):
+        why = "this computer could not reach github.com to download them"
+    else:
+        why = str(exc).rstrip(".")
+    return (
+        "This computer can train now. One part of the engine was not installed: llama.cpp's "
+        f"export tools, which saving a model as one file needs. The reason: {why}. {then}"
+    )
+
+
+def packages_download(requirements: list[str]) -> int | None:
+    """The bytes installing ``requirements`` here downloads, from the package index: uv resolves
+    them for this Python (``uv pip compile --format pylock.toml``, which lists each file with its
+    size, PEP 751), and each package not installed at that version counts the wheel pip would
+    take for this interpreter (the best of ``packaging.tags.sys_tags``), or its source archive
+    where no wheel fits. A file the lock lists with its address and no size (PyTorch's own index
+    lists none, for torch, torchvision, torchao and triton's CUDA builds) is sized as its server
+    answers for it (:func:`_sizes`), as the engine's llama.cpp tools are
+    (``engine.tools_download``). ``None`` where uv or ``packaging`` is not here, the resolution
+    fails, or a file's size cannot be had either way."""
+    uv = uv_command()
+    if uv is None:
+        return None
+    try:
+        import tomllib
+
+        from packaging.markers import Marker
+        from packaging.tags import sys_tags
+    except ImportError:
+        return None
+    with tempfile.TemporaryDirectory(prefix="actuator-engine-size-") as scratch:
+        listed, lock = Path(scratch) / "requirements.txt", Path(scratch) / "pylock.toml"
+        listed.write_text("\n".join(requirements) + "\n", encoding="utf-8")
+        try:
+            subprocess.run(
+                [uv, "pip", "compile", str(listed), "--format", "pylock.toml", "--python",
+                 sys.executable, "--quiet", "-o", str(lock), *_torch_backend()],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                check=True,
+                timeout=SIZE_TIMEOUT,
+            )
+            document = tomllib.loads(lock.read_text(encoding="utf-8"))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+    order = {tag: rank for rank, tag in enumerate(sys_tags())}
+    total = 0
+    unsized: list[str] = []
+    for package in document.get("packages", ()):
+        marker = package.get("marker")
+        if marker and not Marker(marker).evaluate():
+            continue
+        try:
+            if importlib.metadata.version(package["name"]) == package.get("version"):
+                continue
+        except importlib.metadata.PackageNotFoundError:
+            pass
+        ranked = [
+            (rank, wheel)
+            for wheel in package.get("wheels", ())
+            if (rank := _wheel_rank(str(wheel.get("url") or wheel.get("name") or ""), order))
+            is not None
+        ]
+        chosen = min(ranked, key=lambda pair: pair[0])[1] if ranked else package.get("sdist")
+        size = (chosen or {}).get("size")
+        if isinstance(size, int):
+            total += size
+        elif isinstance((chosen or {}).get("url"), str):
+            unsized.append(chosen["url"])
+        else:
+            return None
+    asked = _sizes(unsized)
+    if any(size is None for size in asked):
+        return None
+    return total + sum(size for size in asked if size is not None)
+
+
+_NAME = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+
+
+def _applies(requirement: str) -> bool | None:
+    """Whether ``requirement``'s marker holds here (``True`` without one); ``None`` where it has
+    one and ``packaging`` is not installed to read it."""
+    _, _, marker = requirement.partition(" ; ")
+    if not marker:
+        return True
+    try:
+        from packaging.markers import Marker
+    except ImportError:
+        return None
+    return Marker(marker).evaluate()
+
+
+def engine_missing() -> list[str] | None:
+    """The distributions the engine installs here that are not installed (``[]`` when all
+    are), llama.cpp's tools named ``llama.cpp`` among them; ``None`` where the requirements
+    cannot be read (:func:`actuator.engine.requirements`). A requirement whose marker cannot be
+    read is not counted: the training engine itself has none."""
+    wanted = engine.requirements()
+    if wanted is None:
+        return None
+    absent = []
+    for requirement in wanted:
+        if not _applies(requirement):
+            continue
+        name = _NAME.match(requirement)
+        if name is None:
+            continue
+        try:
+            importlib.metadata.version(name.group(1))
+        except importlib.metadata.PackageNotFoundError:
+            absent.append(name.group(1))
+    if engine.tools_missing():
+        absent.append("llama.cpp")
+    return absent
 
 
 def _check_installed(spec: AddonSpec) -> tuple[bool, str | None]:
     """Return ``(installed, version_or_path)`` using fast metadata/spec checks."""
+    if spec.program is not None:
+        return spec.program().is_file(), None
     found_versions: list[str] = []
     for mod in spec.modules:
         if importlib.util.find_spec(mod) is not None:
@@ -148,12 +358,43 @@ def _check_installed(spec: AddonSpec) -> tuple[bool, str | None]:
             found_versions.append(ver or "installed")
     if len(found_versions) == len(spec.modules):
         return True, found_versions[0]
-
-    if spec.tool_dir:
-        beside = Path(sys.prefix).parent / spec.tool_dir
-        if beside.is_dir():
-            return True, str(beside)
     return False, None
+
+
+def _own_environment(spec: AddonSpec) -> list[list[str]]:
+    """The commands that install an add-on in an environment of its own, as
+    ``scripts/install.sh`` installs heretic: a virtual environment where its program goes, made
+    from this Python; Actuator's extra named as the add-on, read from Actuator's own metadata;
+    and this environment's torch where it has one, so both run one build (``--torch-backend``
+    as the engine's)."""
+    assert spec.program is not None
+    packages = engine.requirements(extra=spec.name)
+    if not packages:
+        flag = f"--with-{'llmcompressor' if spec.name == 'vllm-export' else spec.name}"
+        raise ActuatorRefusal(
+            f"Actuator is not installed as a package here (it runs from its source), so what "
+            f"{spec.title} installs cannot be read from it; make an Actuator environment that "
+            f"has it with Actuator's installer: {installer_command(flag)}."
+        )
+    index: list[str] = []
+    with contextlib.suppress(importlib.metadata.PackageNotFoundError):
+        torch = importlib.metadata.version("torch")
+        packages.append(f"torch=={torch}")
+        build = torch.partition("+")[2]  # cu128, cpu, rocm6.4: a build PyTorch's index alone has
+        if build:  # pip finds it there (uv's --torch-backend picks that index itself)
+            index = ["--extra-index-url", f"https://download.pytorch.org/whl/{build}"]
+    folder = spec.program().parent.parent
+    python = engine.program(folder, "python")
+    uv = uv_command()
+    if uv:
+        return [
+            [uv, "venv", "--allow-existing", "--python", sys.executable, str(folder)],
+            [uv, "pip", "install", "--python", str(python), *_torch_backend(), *packages],
+        ]
+    return [
+        [sys.executable, "-m", "venv", str(folder)],
+        [str(python), "-m", "pip", "install", *index, *packages],
+    ]
 
 
 @dataclass
@@ -176,16 +417,79 @@ class AddonManager:
         events: EventBus | None = None,
         *,
         command_builder: Any | None = None,
+        download_size: Any | None = None,
     ) -> None:
         self._events = events or EventBus()
         self._lock = threading.Lock()
         self._installs: dict[str, InstallRecord] = {}
         self._command_builder = command_builder
+        self._download_size = download_size  # () -> bytes or None, in place of the index's
+        # Learned off the request (``server.learned``): asking the package index and llama.cpp's
+        # releases takes the network's time, which no screen waits for.
+        self._size = Learned(
+            self._learn_size, changed=lambda: self._events.publish("addons.changed", {})
+        )
 
-    def list_addons(self) -> list[dict[str, Any]]:
+    def _engine_installed(self) -> bool:
+        missing = engine_missing()
+        if missing is None:  # no metadata to read: the engine's own modules decide
+            return engine.unavailable("trl") is None and not engine.tools_missing()
+        return not missing
+
+    def download_bytes(self) -> int | None:
+        """What installing the engine downloads now (:func:`packages_download` and the llama.cpp
+        tools' :func:`actuator.engine.tools_download`); ``0`` when it is installed; ``None``
+        where either cannot be worked out, while it is being worked out, and with Offline on,
+        when the network is not asked. Learned as :class:`~actuator.server.learned.Learned`
+        learns: kept until an install, an unknown one asked again after a minute."""
+        from actuator.server.settings import offline_now
+
+        if self._engine_installed():
+            return 0
+        if offline_now():
+            return None
+        return self._size.get("engine")
+
+    def _learn_size(self, _key: str) -> int | None:
+        if self._download_size is not None:
+            return self._download_size()
+        requirements = engine.requirements()
+        if requirements is None:
+            return None
+        packages, tools = packages_download(requirements), engine.tools_download()
+        return None if packages is None or tools is None else packages + tools
+
+    def _engine_entry(self, record: InstallRecord | None, *, sized: bool) -> dict[str, Any]:
+        installed = self._engine_installed()
+        status = "installed" if installed else (record.status if record else "not_installed")
+        entry = {
+            "name": ENGINE.name,
+            "title": ENGINE.title,
+            "description": ENGINE.description,
+            "category": ENGINE.category,
+            "installed": installed,
+            # This computer trains with what it has, even where a part (llama.cpp's export tools,
+            # the judge's or search's libraries) is still to install.
+            "ready": installed or engine.unavailable() is None,
+            "version": None,
+            "status": status,
+            "bundled_desktop": False,
+            "packages": engine.requirements() or [],
+            "install_id": record.install_id if record else None,
+            "error": record.error if record and not installed else None,
+            "for": engine.for_words(),
+        }
+        if sized:
+            entry["download_bytes"] = 0 if installed else self.download_bytes()
+        return entry
+
+    def list_addons(self, *, sized: bool = True) -> list[dict[str, Any]]:
+        """Every add-on, the engine first; ``sized=False`` leaves out the engine's
+        ``download_bytes``, which asks the package index (the doctor's list)."""
         result = []
         with self._lock:
             records = dict(self._installs)
+        result.append(self._engine_entry(records.get(ENGINE.name), sized=sized))
         for spec in ADDON_CATALOG:
             installed, version = _check_installed(spec)
             rec = records.get(spec.name)
@@ -200,7 +504,9 @@ class AddonManager:
                     "version": version,
                     "status": status,
                     "bundled_desktop": spec.bundled_desktop,
-                    "packages": list(spec.packages),
+                    "packages": list(spec.packages)
+                    if spec.program is None
+                    else engine.requirements(extra=spec.name) or [],
                     "install_id": rec.install_id if rec else None,
                     "error": rec.error if rec and not installed else None,
                 }
@@ -212,25 +518,33 @@ class AddonManager:
             raise ActuatorRefusal(
                 f"Unknown add-on {name!r}; available add-ons are {sorted(ADDONS_BY_NAME)}"
             )
-        return next(item for item in self.list_addons() if item["name"] == name)
+        return next(item for item in self.list_addons(sized=False) if item["name"] == name)
 
-    def _build_command(self, spec: AddonSpec) -> list[str]:
+    def _commands(self, spec: AddonSpec) -> list[list[str]]:
+        """The commands that install ``spec``: uv's, else pip's (after ``ensurepip`` where this
+        environment has no pip)."""
         if self._command_builder is not None:
-            return list(self._command_builder(spec))
-        uv = shutil.which("uv")
-        if uv is None:
-            for candidate in (
-                Path.home() / ".local" / "bin" / "uv",
-                Path.home() / ".cargo" / "bin" / "uv",
-                Path("/opt/homebrew/bin/uv"),
-                Path("/usr/local/bin/uv"),
-            ):
-                if candidate.is_file():
-                    uv = str(candidate)
-                    break
+            return [list(self._command_builder(spec))]
+        if spec.program is not None:
+            return _own_environment(spec)
+        packages = list(spec.packages)
+        backend: list[str] = []
+        if spec is ENGINE:
+            requirements = engine.requirements()
+            if requirements is None:
+                raise ActuatorRefusal(
+                    f"Actuator is not installed as a package here (it runs from its source), so "
+                    f"the engine's requirements cannot be read from it; install them with "
+                    f"{engine.command()}."
+                )
+            packages, backend = requirements, _torch_backend()
+        uv = uv_command()
         if uv:
-            return [uv, "pip", "install", "--python", sys.executable, *spec.packages]
-        return [sys.executable, "-m", "pip", "install", *spec.packages]
+            return [[uv, "pip", "install", "--python", sys.executable, *backend, *packages]]
+        install = [sys.executable, "-m", "pip", "install", *packages]
+        if importlib.util.find_spec("pip") is None:
+            return [[sys.executable, "-m", "ensurepip", "--upgrade"], install]
+        return [install]
 
     def start_install(self, name: str) -> dict[str, Any]:
         spec = ADDONS_BY_NAME.get(name)
@@ -238,7 +552,10 @@ class AddonManager:
             raise ActuatorRefusal(
                 f"Unknown add-on {name!r}; available add-ons are {sorted(ADDONS_BY_NAME)}"
             )
-        installed, version = _check_installed(spec)
+        if spec is ENGINE:
+            installed, version = self._engine_installed(), None
+        else:
+            installed, version = _check_installed(spec)
         if installed:
             return {
                 "addon": name,
@@ -271,34 +588,48 @@ class AddonManager:
         }
 
     def _run_install(self, spec: AddonSpec, record: InstallRecord) -> None:
-        cmd = self._build_command(spec)
         self._emit(record, f"Installing {spec.title}...")
         try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-            )
-            assert proc.stdout is not None
-            for raw_line in proc.stdout:
-                line = raw_line.rstrip("\r\n")
-                if line:
-                    self._emit(record, line)
-            code = proc.wait()
-        except OSError as exc:
+            code = 0
+            for cmd in self._commands(spec):
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                )
+                assert proc.stdout is not None
+                for raw_line in proc.stdout:
+                    line = raw_line.rstrip("\r\n")
+                    if line:
+                        self._emit(record, line)
+                code = proc.wait()
+                if code != 0:
+                    break
+            if code == 0 and spec is ENGINE and self._command_builder is None:
+                try:
+                    engine.install_tools(lambda line: self._emit(record, line))
+                except OSError as exc:
+                    raise OSError(_tools_failure(exc)) from exc
+        except Exception as exc:  # noqa: BLE001 - every failure ends the install, said plainly
             with self._lock:
                 record.status = "failed"
                 record.exit_code = -1
-                record.error = str(exc)
+                record.error = str(exc) if isinstance(exc, (OSError, ActuatorRefusal)) else (
+                    f"{type(exc).__name__}: {exc}"
+                )
                 record.finished_at = _now()
+            self._emit(record, str(exc))
+            self._finished(spec)
             self._events.publish(
                 "addon.done",
-                {"addon": spec.name, "status": "failed", "error": record.error},
+                {"addon": spec.name, "status": "failed", "exit_code": -1, "error": record.error},
             )
             return
 
+        self._finished(spec)
         with self._lock:
             record.exit_code = code
             record.finished_at = _now()
@@ -318,6 +649,12 @@ class AddonManager:
             },
         )
 
+    def _finished(self, spec: AddonSpec) -> None:
+        """What an install changed is read afresh: the import system's view of the
+        environment, and the engine's download size."""
+        importlib.invalidate_caches()
+        self._size.forget()
+
     def _emit(self, record: InstallRecord, line: str) -> None:
         with self._lock:
             record.lines.append(line)
@@ -332,12 +669,13 @@ class AddonManager:
         with self._lock:
             return self._installs.get(name)
 
-    async def stream_install(self, name: str, *, shutdown_signal: Any | None = None):
-        """Async generator of SSE dicts for an add-on install."""
+    async def stream_install(self, name: str, *, stopping: ShutdownSignal | None = None):
+        """Async generator of SSE dicts for an add-on install; it ends when ``stopping`` is set (the
+        server is stopping)."""
         if name not in ADDONS_BY_NAME:
             raise ActuatorRefusal(f"Unknown add-on {name!r}")
+        stopping = stopping or ShutdownSignal()
         sub = self._events.subscribe()
-        stop_sub = shutdown_signal.subscribe() if shutdown_signal is not None else None
         try:
             rec = self.get_record(name)
             sent = 0
@@ -357,45 +695,19 @@ class AddonManager:
                     }
                     return
             else:
-                info = self.get_addon(name)
+                info = await asyncio.to_thread(self.get_addon, name)
                 if info["installed"]:
                     yield {"event": "done", "data": {"addon": name, "status": "installed"}}
                     return
             _, queue = sub
-            stop_ev = stop_sub[1] if stop_sub is not None else None
             while True:
-                if shutdown_signal is not None and shutdown_signal.is_set:
+                try:
+                    msg = await stopping.wait(queue.get(), timeout=15.0)
+                except Stopping:
                     return
-                if stop_ev is not None:
-                    get_task = asyncio.create_task(queue.get())
-                    stop_task = asyncio.create_task(stop_ev.wait())
-                    try:
-                        done, pending = await asyncio.wait(
-                            (get_task, stop_task),
-                            timeout=15.0,
-                            return_when=asyncio.FIRST_COMPLETED,
-                        )
-                        for task in pending:
-                            task.cancel()
-                            with suppress(asyncio.CancelledError):
-                                await task
-                        if not done:
-                            yield {"event": "ping", "data": {"addon": name}}
-                            continue
-                        if stop_task in done:
-                            return
-                        msg = get_task.result()
-                    except asyncio.CancelledError:
-                        for task in (get_task, stop_task):
-                            if not task.done():
-                                task.cancel()
-                        raise
-                else:
-                    try:
-                        msg = await asyncio.wait_for(queue.get(), timeout=15.0)
-                    except asyncio.TimeoutError:
-                        yield {"event": "ping", "data": {"addon": name}}
-                        continue
+                except TimeoutError:
+                    yield {"event": "ping", "data": {"addon": name}}
+                    continue
                 if msg.get("addon") != name:
                     continue
                 if msg["type"] == "addon.log":
@@ -405,5 +717,3 @@ class AddonManager:
                     return
         finally:
             self._events.unsubscribe(sub)
-            if shutdown_signal is not None and stop_sub is not None:
-                shutdown_signal.unsubscribe(stop_sub)

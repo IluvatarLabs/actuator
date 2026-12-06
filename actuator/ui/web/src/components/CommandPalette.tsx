@@ -1,155 +1,113 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { IconSearch } from "./Icons";
 
-export interface PaletteCommand {
+export interface PaletteItem {
   id: string;
   group: string;
   label: string;
   detail?: string;
-  shortcut?: string;
+  /** Words it is also found by, not shown (a setting's command-line name). */
+  keywords?: string;
+  key?: string;
   run: () => void;
 }
 
 interface CommandPaletteProps {
   open: boolean;
-  commands: PaletteCommand[];
+  items: PaletteItem[];
   onClose: () => void;
 }
 
-const MAX_VISIBLE = 14;
-
-export function CommandPalette({ open, commands, onClose }: CommandPaletteProps) {
+/** ⌘K finds projects, runs, settings and commands. */
+export function CommandPalette({ open, items, onClose }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
-  const [selectedIndex, setSelectedIndex] = useState(0);
+  const [active, setActive] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (open) {
-      previousFocusRef.current = document.activeElement as HTMLElement | null;
       setQuery("");
-      setSelectedIndex(0);
-      inputRef.current?.focus();
-      const onGlobalKey = (ev: KeyboardEvent) => {
-        if (ev.key === "Escape") {
-          ev.preventDefault();
-          onClose();
-        }
-      };
-      window.addEventListener("keydown", onGlobalKey);
-      return () => window.removeEventListener("keydown", onGlobalKey);
-    } else if (previousFocusRef.current) {
-      previousFocusRef.current.focus();
-      previousFocusRef.current = null;
+      setActive(0);
+      setTimeout(() => inputRef.current?.focus(), 0);
     }
-  }, [open, onClose]);
+  }, [open]);
 
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return commands;
-    return commands.filter(
-      (c) =>
-        c.label.toLowerCase().includes(q) ||
-        c.group.toLowerCase().includes(q) ||
-        (c.detail && c.detail.toLowerCase().includes(q)),
-    );
-  }, [commands, query]);
+  const shown = useMemo(() => {
+    const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (words.length === 0) return items.filter((i) => i.group === "Commands" || i.group === "Projects");
+    return items.filter((i) => {
+      const hay = `${i.label} ${i.detail || ""} ${i.keywords || ""} ${i.group}`.toLowerCase();
+      return words.every((w) => hay.includes(w));
+    });
+  }, [items, query]);
 
-  const visible = useMemo(() => filtered.slice(0, MAX_VISIBLE), [filtered]);
-
+  useEffect(() => setActive(0), [query]);
   useEffect(() => {
-    setSelectedIndex((prev) =>
-      visible.length === 0 ? 0 : Math.min(prev, visible.length - 1),
-    );
-  }, [visible.length]);
-
-  useEffect(() => {
-    setSelectedIndex(0);
-  }, [query]);
+    listRef.current?.querySelector(`[data-index="${active}"]`)?.scrollIntoView({ block: "nearest" });
+  }, [active]);
 
   if (!open) return null;
 
-  const clampedIdx = visible.length > 0 ? Math.min(selectedIndex, visible.length - 1) : 0;
-  const active = visible[clampedIdx];
-
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      onClose();
-    } else if (e.key === "ArrowDown") {
-      e.preventDefault();
-      setSelectedIndex((i) => (visible.length > 0 ? Math.min(visible.length - 1, i + 1) : 0));
-    } else if (e.key === "ArrowUp") {
-      e.preventDefault();
-      setSelectedIndex((i) => (visible.length > 0 ? Math.max(0, i - 1) : 0));
-    } else if (e.key === "Enter" && active) {
-      e.preventDefault();
-      onClose();
-      active.run();
-    } else if (e.key === "Tab") {
-      e.preventDefault();
-      inputRef.current?.focus();
-    }
+  const choose = (item: PaletteItem | undefined) => {
+    if (!item) return;
+    onClose();
+    item.run();
   };
 
+  let lastGroup = "";
   return (
-    <div
-      className="palette-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Command Palette"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-      onKeyDown={handleKeyDown}
-    >
-      <div className="palette-card">
-        <div className="palette-input-row">
-          <IconSearch size={15} className="muted" />
+    <div className="sheet-backdrop is-top" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <div className="palette" role="dialog" aria-modal="true" aria-label="Find">
+        <div className="palette-search">
+          <IconSearch size={16} />
           <input
             ref={inputRef}
-            autoFocus
-            className="palette-input"
-            placeholder="Jump to a project, run, stage, or command..."
-            aria-label="Search commands"
-            aria-activedescendant={active ? `cmd-${active.id}` : undefined}
             value={query}
+            placeholder="Find a project, run, setting or command"
+            aria-label="Find"
             onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                onClose();
+              } else if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setActive((a) => Math.min(shown.length - 1, a + 1));
+              } else if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setActive((a) => Math.max(0, a - 1));
+              } else if (e.key === "Enter") {
+                e.preventDefault();
+                choose(shown[active]);
+              }
+            }}
           />
-          <kbd className="kbd">Esc</kbd>
         </div>
-        <div className="palette-list" role="listbox" aria-label="Matching commands">
-          {visible.length === 0 ? (
-            <div className="palette-empty">No matching commands for &ldquo;{query}&rdquo;</div>
-          ) : (
-            visible.map((cmd, idx) => {
-              const isSelected = idx === clampedIdx;
-              return (
+        <div ref={listRef} className="palette-list" role="listbox" aria-label="Results">
+          {shown.length === 0 && <p className="palette-empty">Nothing matches “{query}”.</p>}
+          {shown.map((item, idx) => {
+            const head = item.group !== lastGroup ? item.group : null;
+            lastGroup = item.group;
+            return (
+              <div key={item.id}>
+                {head && <div className="palette-group">{head}</div>}
                 <button
-                  key={cmd.id}
-                  id={`cmd-${cmd.id}`}
                   type="button"
                   role="option"
-                  aria-selected={isSelected}
-                  className={`palette-item ${isSelected ? "is-selected" : ""}`}
-                  onMouseEnter={() => setSelectedIndex(idx)}
-                  onClick={() => {
-                    onClose();
-                    cmd.run();
-                  }}
+                  aria-selected={idx === active}
+                  data-index={idx}
+                  className={`palette-item ${idx === active ? "is-active" : ""}`}
+                  onMouseMove={() => setActive(idx)}
+                  onClick={() => choose(item)}
                 >
-                  <span className="palette-item-main">
-                    <span className="palette-item-label">{cmd.label}</span>
-                    {cmd.detail && <span className="palette-item-detail">{cmd.detail}</span>}
-                  </span>
-                  <span className="palette-item-meta">
-                    <span className="palette-item-group">{cmd.group}</span>
-                    {cmd.shortcut && <kbd className="kbd">{cmd.shortcut}</kbd>}
-                  </span>
+                  <span className="palette-label">{item.label}</span>
+                  {item.detail && <span className="palette-detail">{item.detail}</span>}
+                  {item.key && <kbd>{item.key}</kbd>}
                 </button>
-              );
-            })
-          )}
+              </div>
+            );
+          })}
         </div>
       </div>
     </div>

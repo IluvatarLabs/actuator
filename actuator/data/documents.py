@@ -45,9 +45,17 @@ def texts(path: str | Path) -> list[str]:
     try:
         from markitdown import MarkItDown, MarkItDownException
     except ImportError:
+        from actuator.errors import install_command
+
         raise DataRefusal(
-            "reading documents needs markitdown, which comes with the documents extra: pip "
-            "install 'actuator-train[documents]'"
+            "reading documents needs markitdown, which comes with the documents extra: "
+            f"{install_command('documents')}",
+            code="addon_missing",
+            facts={"addon": "documents"},
+            remedies=(
+                {"addon": "documents"},
+                {"command": install_command("documents")},
+            ),
         ) from None
     reader = MarkItDown()
     out = []

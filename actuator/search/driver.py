@@ -69,7 +69,7 @@ from typing import Any
 
 from actuator.audit.evidence import Artifact, EvidenceBundle, digest_file
 from actuator.audit.receipt import read_receipt
-from actuator.errors import ActuatorRefusal
+from actuator.errors import ActuatorRefusal, install_command
 from actuator.eval.harness import (
     EvalConfig,
     EvalRefusal,
@@ -407,9 +407,14 @@ def run_search(
     try:
         import optuna
     except ImportError:
+        from actuator import engine
+
         raise ActuatorRefusal(
             "`actuator search` drives Optuna, which is not installed: "
-            'pip install "actuator-train[search]"'
+            f"{install_command('search')}",
+            code="engine_missing",
+            facts={"engine": None, "for": engine.for_words(), "part": True},
+            remedies=({"addon": engine.ADDON}, {"command": engine.command()}),
         ) from None
     out = Path(out_dir)
     if out.exists() and (not out.is_dir() or any(out.iterdir())):

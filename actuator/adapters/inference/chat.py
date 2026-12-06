@@ -42,7 +42,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from actuator.errors import ActuatorRefusal
+from actuator.errors import ActuatorRefusal, install_command
 
 __all__ = [
     "MAX_NEW_TOKENS_FLOOR",
@@ -218,8 +218,14 @@ lock, so a read that hangs (a lost network mount) holds its own request alone.""
 def _encoder(model: Path) -> Any:
     """What renders a conversation for the model folder ``model``, loaded: its processor when it
     holds one (:func:`chat_images`' rule for a folder), its tokenizer otherwise, the class
-    :func:`~actuator.adapters.loading.loaders` gives. Supports both merged model directories and
-    LoRA adapter directories (resolving base config via ``model_config``)."""
+    :func:`~actuator.adapters.loading.loaders` gives. It is what ``transformers serve`` renders
+    with (it loads ``AutoProcessor``, which is the tokenizer for a text model,
+    ``cli/serving/model_manager.py:225-234``, and renders with it, ``chat_completion.py:139``) and
+    what :func:`load_chat` renders with for the same folder. A LoRA adapter's folder is read
+    through the model it goes onto (the one rule,
+    :func:`~actuator.adapters.inference.transformers.adapter_base`): that model's configuration
+    names the class, and the adapter's own tokenizer, where its run saved one beside it, is what
+    loads. The server's chat routes reach transformers here first (:data:`_IMPORTING`)."""
     with _IMPORTING:
         import transformers  # noqa: F401 - the whole package, before any name of it
 
@@ -413,9 +419,76 @@ def load_chat(
     model_args: Mapping[str, Any] | None = None,
 ) -> Callable[[list[dict[str, Any]]], dict[str, Any]]:
     """``answer(messages) -> {"role": "assistant", "content": ...}`` for the model at
-    ``model_dir`` (a merged model directory, a LoRA adapter directory, or a Hub model at
-    ``revision``). Raises ``OSError`` when no loadable model is there, and refuses a directory
-    with no tokenizer or a tokenizer with no chat template, before the model's weights load."""
+    ``model_dir``, or the Hub model it names at ``revision``. Raises ``OSError`` when no
+    loadable model is there, and refuses a directory with no tokenizer or a tokenizer with no
+    chat template, before the model's weights load.
+
+    ``tokenizer``: where what renders a conversation loads from instead of the model's own place
+    (``owner/repo@revision`` or a path, split by ``recipes.schema.hub_source``), as the run's
+    measurement loads it (``adapters/trl/measure.py`` ``hub_source(spec["tokenizer"] or
+    spec["model"])``).
+
+    ``model_args``: a run's load options for the model's ``from_pretrained``, as the run's
+    measurement passes them (``adapters/trl/measure._load``: they, with the dtype chat sets over
+    them, as the measurement's dtype is set over them), and :func:`shared_options` of them to the
+    configuration and the tokenizer.
+
+    ``chat_template``: a run's chat template, as its receipt names the source preparation
+    resolved (``owner/repo@commit`` or a path), cloned onto the model and its tokenizer once the
+    model loads, as the run's measurement clones it onto the model the run started from before it
+    scores it: that template's files resolved as the measurement resolves them
+    (``adapters/trl/methods.pinned_snapshot``, the call ``appliance.template_source`` makes), and
+    cloned by the measurement's own ``adapters/trl/measure._cloned`` (TRL's
+    ``clone_chat_template``: the template, its tokens and end token, the embeddings resized). So
+    ``actuator chat --compare`` talks to the original in the format its verdict scored it in.
+
+    Generated as ``transformers serve`` generates a turn for :class:`ChatServer`
+    (``cli/serving/utils.py:1149-1157``, ``chat_completion.py:347-348``): with the model's own
+    generation config, copied, its longest reply raised to :data:`MAX_NEW_TOKENS_FLOOR` when it
+    gives a shorter one or none; ``max_tokens`` sets the longest reply; where the model's context
+    has an end, either is cut to what the conversation, rendered as the pipeline renders it, leaves
+    of it, and one that fills it is refused (:func:`_left`); ``temperature`` 0 decodes
+    greedily, and above it the reply is sampled at that temperature (transformers'
+    ``do_sample``). That config is handed to every turn, so the pipeline's own generation
+    defaults (sampling at 0.7, 256 tokens: ``_default_generation_config`` of each pipeline, merged
+    in ``pipelines/base.py:886-898``) never apply: a config given with the call is the one
+    generation uses (``text_generation.py:399-401``, ``image_text_to_text.py:389-391``), its unset
+    values filled from the model's own (``generation/utils.py:1806-1808``). ``thinking`` on or off
+    is given to the chat template as :data:`THINKING` where the template reads it
+    (:func:`chosen_thinking` decides what the caller passes): to the tokenizer's
+    ``apply_chat_template`` through the text pipeline's ``tokenizer_encode_kwargs``
+    (``text_generation.py:284-286``, ``:324``, ``:332-341``), and to the processor's through the
+    image-text pipeline's own keyword arguments (``image_text_to_text.py:151``, ``:337-356``),
+    each a variable of the template (``tokenization_utils_base.py:3107``,
+    ``processing_utils.py:2173``). Where the template does not read it, it is not given: the
+    processor would hand a variable its template does not read to the processor itself
+    (``processing_utils.py:2044-2049``). ``None`` leaves the template's own default.
+
+    The model and what encodes its input load with the classes
+    :func:`~actuator.adapters.loading.loaders` gives for a load that belongs to no run, with the
+    arguments transformers' pipeline gives them when it loads a model by name (``revision`` and
+    ``dtype="auto"``, ``pipelines/__init__.py:1004-1040`` and ``pipelines/base.py:221-241``; the
+    tokenizer with ``revision``, ``pipelines/__init__.py:507-516``), and the pipeline places the
+    model as it places one it loads itself (``pipelines/base.py`` ``Pipeline.__init__``).
+    Without ``images``: the text-generation pipeline over the model and its tokenizer, the
+    classes that pipeline loads by name. With ``images`` (:func:`chat_images`): the
+    image-text class and its processor, answering through the image-text-to-text pipeline,
+    transformers' documented chat with such a model, where a user message's content may hold
+    :func:`image_part` beside its text (``pipelines/image_text_to_text.py:74-104``); it hands
+    the same generation settings over as ``generate_kwargs`` (``:159-179``) and returns the
+    assistant's message in the same place (``:443-481``).
+
+    A model named by its LoRA adapter alone (no ``config.json`` of its own) goes onto its
+    original by the one rule (:func:`~actuator.adapters.inference.transformers.adapter_base`: a
+    run's adapter onto the model its run started from, at the revision its receipt pinned, which
+    the adapter configuration does not record; any other onto the base its configuration names),
+    ``base_revision`` where that names none: its configuration and what encodes its input are the
+    original's (the adapter's own tokenizer where its run saved one beside it), the original
+    loads, the run's chat template is cloned onto it, and the adapter goes on as transformers
+    puts it on once it has resolved the base (``load_adapter``, ``modeling_utils.py:4376-4383``).
+
+    The returned ``answer`` sets ``answer.last_truncated`` after each reply: the longest reply it
+    was allowed, where the reply reached it (``actuator chat`` says so), else ``None``."""
     from actuator.adapters.inference.transformers import adapter_base, model_config
     from actuator.recipes.schema import hub_source
 
@@ -609,7 +682,7 @@ class ChatServer:
         if not is_serve_available():
             raise ActuatorRefusal(
                 "chat needs the packages transformers serve runs on (fastapi, uvicorn, openai), "
-                'which the [trl] extra installs: pip install "actuator-train[trl]"'
+                f"which the [trl] extra installs: {install_command('trl')}"
             )
         logging.set_verbosity_error()
         encoder = _encoder(model)  # what the model server renders with

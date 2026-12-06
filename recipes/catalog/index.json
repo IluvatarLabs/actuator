@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "count": 34,
+  "count": 31,
   "categories": [
     "sft",
     "vision",
@@ -288,13 +288,13 @@
     {
       "id": "rl/grpo-python-code-exec",
       "category": "rl",
-      "title": "Sandboxed Python Code-Execution RL (Built-In Environment)",
+      "title": "Python Code-Execution RL (Built-In Environment)",
       "model": "Qwen/Qwen3-4B",
       "method": "grpo",
       "min_vram_gb": 15,
       "hardware": "1x 15-24 GB CUDA GPU (free Colab 15 GB GPU, RTX 3090, 24 GB L4)",
       "path": "recipes/catalog/rl/grpo-python-code-exec.yaml",
-      "description": "Zero-config built-in Python execution RL environment: model writes Python, executes against hidden tests, and receives exact pass/fail rewards."
+      "description": "Built-in Python execution RL environment, no Docker or account needed: the model writes Python, which runs in a separate local process with your account's permissions against unit tests, and receives exact pass/fail rewards. Use it only with models and data you trust; use harbor: for Docker-isolated untrusted code."
     },
     {
       "id": "rl/grpo-llm-judge-rubric",
@@ -350,39 +350,6 @@
       "hardware": "CPU or 1x 16-24 GB CUDA GPU",
       "path": "recipes/catalog/transform/merge-ties-llama3.1-8b.yaml",
       "description": "Combine multiple task-specific Llama-3.1-8B fine-tunes using TIES sign-consensus merging and verify quality with Actuator's Verdict."
-    },
-    {
-      "id": "transform/abliterate-qwen3-8b",
-      "category": "transform",
-      "title": "Remove Refusals (Abliterate) with Quality Verdict",
-      "model": "Qwen/Qwen3-8B",
-      "method": "abliterate",
-      "min_vram_gb": 16,
-      "hardware": "1x 16-24 GB CUDA GPU (RTX 4080, RTX 3090, 24 GB L4)",
-      "path": "recipes/catalog/transform/abliterate-qwen3-8b.yaml",
-      "description": "Remove over-refusal directions with heretic while measuring refusal-rate drop, KL divergence, and task capability preservation."
-    },
-    {
-      "id": "transform/export-gguf-ollama",
-      "category": "transform",
-      "title": "Auto-Judged GGUF + Imatrix + Ollama Export",
-      "model": "runs/qwen3-4b-qlora/export-native",
-      "method": "export",
-      "min_vram_gb": 8,
-      "hardware": "CPU, CUDA GPU, or Apple Silicon Mac",
-      "path": "recipes/catalog/transform/export-gguf-ollama.yaml",
-      "description": "Convert a trained model to GGUF (q4_k_m, q5_k_m, q8_0) with importance-matrix calibration, judge each quantized build against 16-bit, and register in Ollama."
-    },
-    {
-      "id": "transform/export-vllm-fp8",
-      "category": "transform",
-      "title": "Production vLLM FP8 / W4A16 Quantized Serving Export",
-      "model": "runs/qwen3-8b-lora/export-native",
-      "method": "export",
-      "min_vram_gb": 16,
-      "hardware": "1x 16-24 GB+ CUDA GPU (Ada / Hopper / Blackwell for FP8, Turing+ for W4A16)",
-      "path": "recipes/catalog/transform/export-vllm-fp8.yaml",
-      "description": "Export a trained model to vLLM-ready FP8_DYNAMIC (or W4A16 AWQ) via llm-compressor for high-throughput production serving."
     }
   ]
 }

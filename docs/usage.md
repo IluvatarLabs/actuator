@@ -9,7 +9,7 @@ Actuator's documentation is organized into crisp, task-focused guides. Pick the 
 | Guide | Covers |
 | --- | --- |
 | **[Quickstart](quickstart.md)** | Install (`pip` / `uv` / script), data formats, first run, reading the Verdict, chat, and resume |
-| **[Recipes & YAML Catalog](recipes.md)** | 34 production YAML recipes, presets, engines (`actuator` \| `unsloth` \| `trl` \| `mlx`), FSDP2, and ML-native control |
+| **[Recipes & YAML Catalog](recipes.md)** | 31 production YAML recipes, presets, engines (`actuator` \| `unsloth` \| `trl` \| `mlx`), FSDP2, and ML-native control |
 | **[Reinforcement Learning & Agents](rl.md)** | 1-GPU GRPO, multi-GPU Async RL, built-in environments, `vf:` verifiers, Harbor containers, and LLM-as-a-judge |
 | **[Export, Quantize & Transform](export.md)** | Auto-judged GGUF/Ollama, vLLM FP8/W4A16, MLX, `torchao`, `merge`, `abliterate`, and Hugging Face Hub push |
 | **[Desktop App & Web UI](desktop.md)** | Cross-platform Tauri 2 Desktop App (Windows/macOS/Linux), Compare Chat, PDF-to-model, and remote GPU attach |
@@ -17,7 +17,7 @@ Actuator's documentation is organized into crisp, task-focused guides. Pick the 
 
 Also browse:
 - **[12 Free 1-Click Colab Notebooks](../notebooks/README.md)** — run on a free 15 GB Colab GPU or Kaggle GPU
-- **[34 Production YAML Recipes](../recipes/catalog/README.md)** — ready-to-run configs from 3B to 70B FSDP2
+- **[31 Production YAML Recipes](../recipes/catalog/README.md)** — ready-to-run configs from 3B to 70B FSDP2
 - **[OpenAPI Job Contract](api/job-api-v0.yaml)** — HTTP + SSE schema for custom integrations
 
 ---
@@ -31,12 +31,12 @@ Also browse:
 | `actuator ui` | Open the local Web UI in your browser |
 | `actuator train DATA [flags]` | Auto-fit hardware, train a model, and compute its Before/After Verdict |
 | `actuator run RECIPE.yaml [flags]` | Execute a YAML recipe end-to-end (`--dry-run` for read-only preview) |
-| `actuator chat MODEL [--compare]` | Stream chat or 0-second adapter-toggled Compare Chat (`--image`, `--thinking`) |
+| `actuator chat MODEL [--compare]` | Chat with a model, or put each message to it and the original side by side (`--image`, `--thinking`) |
 | `actuator export MODEL --out DIR` | Export to `--gguf` (`--quant`, `--imatrix`, `--ollama`), `--vllm`, `--mlx`, `--torchao`, or `--adapter` |
 | `actuator eval MODEL --eval SPEC` | Score any saved checkpoint or judge it `--against ORIGINAL` |
 | `actuator push MODEL --repo ID` | Upload a trained model + model card to Hugging Face Hub (private by default) |
 | `actuator merge CONFIG.yml --out DIR` | Merge models via `mergekit` and judge against every parent model |
-| `actuator recipes [list \| fetch ID]` | Browse presets and fetch any of the 34 catalog YAML recipes |
+| `actuator recipes [list \| fetch ID]` | Browse presets and fetch any of the 31 catalog YAML recipes |
 | `actuator doctor` | Inspect GPUs, VRAM, installed extras, and model fit on this machine |
 
 ### Secondary & Utility Commands
@@ -56,6 +56,6 @@ Also browse:
 
 ## Supported Hardware
 
-- **NVIDIA CUDA (Linux & WSL2):** CUDA 12.x and 13.x, SM 7.5 (Turing / free Colab 15 GB GPU) through Blackwell, single card or multi-GPU DDP / FSDP2.
-- **Apple Silicon Macs:** Native `mlx` training and native `mlx_lm` held-out evaluation on `Apple M1` through `Apple M4` unified memory.
-- **AMD ROCm & CPU:** Supported via `scripts/install.sh` ROCm PyTorch route or CPU fallback.
+- **NVIDIA CUDA (Linux & WSL2):** SM 7.5 (Turing / free Colab 15 GB GPU) through Blackwell, single card or multi-GPU DDP / FSDP2. `pip install` brings PyTorch's CUDA 13 build (a driver supporting CUDA 13, version 580 or newer); for a CUDA 12.x driver, `scripts/install.sh` installs PyTorch's CUDA 12.6 build.
+- **Apple Silicon Macs (macOS 14 or newer):** Native `mlx` training and native `mlx_lm` held-out evaluation in unified memory.
+- **AMD ROCm & CPU:** `scripts/install.sh` installs PyTorch's ROCm build where it finds ROCm, else the CPU build (training on a CPU is slow).

@@ -1,23 +1,18 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
+import { platform } from "./desktop";
 import "./styles.css";
 
-// Set data-desktop synchronously before first paint so macOS traffic-light clearance never flashes.
-const desktopWin = window as unknown as {
-  __TAURI__?: unknown;
-  __TAURI_INTERNALS__?: unknown;
-  __ACTUATOR_DESKTOP__?: { platform?: string };
-};
-if (desktopWin.__ACTUATOR_DESKTOP__?.platform) {
-  document.documentElement.dataset.desktop = desktopWin.__ACTUATOR_DESKTOP__.platform;
-} else if (desktopWin.__TAURI__ || desktopWin.__TAURI_INTERNALS__) {
-  const ua = navigator.userAgent || "";
-  document.documentElement.dataset.desktop = /Mac/i.test(ua)
-    ? "macos"
-    : /Win/i.test(ua)
-      ? "windows"
-      : "linux";
+// Before the first render: the shell's platform, and the appearance last chosen, so neither flashes.
+const root = document.documentElement;
+if (platform) root.dataset.desktop = platform;
+try {
+  const theme = localStorage.getItem("actuator.theme");
+  root.dataset.theme =
+    theme === "light" || theme === "dark" ? theme : window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+} catch {
+  // Storage unavailable: the app sets the appearance once it starts.
 }
 
 const rootEl = document.getElementById("root");

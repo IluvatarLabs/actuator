@@ -1,1739 +1,1402 @@
-import { useEffect, useRef, useState } from "react";
-import type { ActuatorClient } from "../api";
+import { Failure, focusWhenShown, Refusal, refusalTitle } from "../components/Refusal";
+import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { usePrimary, useApp } from "../context";
+import { commandLine, type InspectorTab } from "../components/Inspector";
+import { IconCheck, IconChevronDown, IconCloudDown, IconEdit, IconFile, IconSliders, IconUpload, IconX } from "../components/Icons";
+import { Menu, useMenu } from "../components/Menu";
+import { SettingControl } from "../components/SettingControl";
+import { MOD } from "../desktop";
 import {
-  BUILTIN_RL_ENVIRONMENTS,
-  BUILTIN_RL_REWARDS,
-  GOAL_OPTIONS,
-  SHAPE_LABELS,
-  TARGET_LABELS,
-  describeRefusal,
-  formatBytes,
-} from "../strings";
+  awaitsModel,
+  draftModel,
+  examplesName,
+  FIT_WORDS,
+  generateRequest,
+  needsMark,
+  newPair,
+  pairsToJsonl,
+  SAMPLE_SPEC,
+  withRemedy,
+} from "../draft";
+import { readRun, runName } from "../run";
+import { ADVANCED_NAMES, BIND, optionForFlag, optionHelp, optionLabel, optionMap, showValue } from "../settings";
+import { errorText, formatBytes, formatGib, modelShort, plural, productName, words } from "../strings";
+import { ApiError } from "../api";
+import { machineName } from "../components/Sidebar";
 import type {
-  AddonInfo,
   DataPreviewResponse,
-  DoctorReport,
-  LocalModelsResponse,
-  ModelCatalogEntry,
-  QaPair,
+  JobSummary,
+  LocalModelItem,
+  RefusalRecord,
   RemedyItem,
   SetupDraft,
+  TrainOption,
   TrainPreviewResponse,
 } from "../types";
-import type { InspectorTab } from "../components/Inspector";
-import {
-  IconAlert,
-  IconCheck,
-  IconPlay,
-  IconPlus,
-  IconTrash,
-  IconUpload,
-} from "../components/Icons";
+
+/** The core's fit (`estimate.fit.fit`) as the pill's and meter's tone. */
+const FIT_TONE: Record<string, string> = { fits: "is-good", fits_low_memory: "is-warn", too_big: "is-bad", not_checked: "" };
+
+const DATA_TYPES = ".jsonl,.json,.csv,.parquet,.txt";
+const DOC_TYPES = ".pdf,.docx,.pptx,.xlsx,.md,.txt";
+
+const DEPTH_WORDS: Record<string, string> = { fast: "Quick try", balanced: "Balanced", best: "Thorough" };
+/** Shortest to longest, as the words read; any other length the server lists follows. */
+const depthRank = (name: string) => {
+  const i = ["fast", "balanced", "best"].indexOf(name);
+  return i < 0 ? 3 : i;
+};
+/** A goal in the server's own words (its option's `choice_words`), first letter capital. */
+function goalWords(goal: TrainOption | undefined, value: string): string {
+  const said = goal?.choice_words?.[value];
+  return said ? said[0].toUpperCase() + said.slice(1) : words(value);
+}
 
 interface SetupViewProps {
-  client: ActuatorClient;
   draft: SetupDraft;
-  onChangeDraft: (patch: Partial<SetupDraft>) => void;
-  models: ModelCatalogEntry[];
-  doctor: DoctorReport | null;
-  addons: AddonInfo[];
+  setDraft: Dispatch<SetStateAction<SetupDraft>>;
   preview: TrainPreviewResponse | null;
   previewError: string | null;
   previewLoading: boolean;
-  changedCount: number;
-  onOpenInspector: (tab?: InspectorTab) => void;
-  onRequestAddon: (addonName: string, onReady?: () => void) => void;
-  onOpenAddons: () => void;
-  onOpenModels: () => void;
-  onOpenServer: () => void;
-  onStartTrain: () => Promise<void>;
-  onStartGenerateDocs: () => Promise<void>;
+  /** Why the request cannot be sent yet. */
+  missing: string | null;
   submitting: boolean;
-  submitError: string | null;
+  /** Start Training's own refused request. */
+  submitError: unknown;
+  onStart: () => void;
+  onOpenInspector: (tab: InspectorTab) => void;
 }
 
-const SAMPLE_SYSTEM = "You are a concise, accurate customer support assistant.";
+export function SetupView(props: SetupViewProps) {
+  const { draft, setDraft, preview } = props;
+  const app = useApp();
+  const { client, options, addons, jobs, doctor, usable, installEngine, everySetting, upsertJob, go } = app;
+  const listed = useMemo(() => optionMap(options), [options]);
+  const [mode, setMode] = useState<"basic" | "advanced">("basic");
+  const [generating, setGenerating] = useState(false);
+  const [generateError, setGenerateError] = useState<unknown>(null);
+  useEffect(() => setGenerateError(null), [usable]);
 
-const SAMPLE_QA: QaPair[] = [
-  { id: "sample-01", system: SAMPLE_SYSTEM, prompt: "How do I reset my account password if I no longer have access to my old email?", completion: "Contact support with your account ID and a recent invoice number. Once verified, we update your primary email and send a one-time reset link." },
-  { id: "sample-02", system: SAMPLE_SYSTEM, prompt: "What is the standard return window for hardware orders?", completion: "Hardware orders can be returned within 30 calendar days of delivery in original packaging for a full refund." },
-  { id: "sample-03", system: SAMPLE_SYSTEM, prompt: "How can I export my billing history as a CSV file?", completion: "Open Settings, choose Billing, select the date range you need, and click Export CSV in the top-right corner." },
-  { id: "sample-04", system: SAMPLE_SYSTEM, prompt: "Can I pause a monthly subscription instead of canceling it?", completion: "Yes. Under Billing > Plan, choose Pause Subscription for up to 60 days. Your workspace data stays intact while paused." },
-  { id: "sample-05", system: SAMPLE_SYSTEM, prompt: "Why did my webhook delivery fail with status 408?", completion: "Status 408 means your endpoint did not respond within 10 seconds. Return HTTP 200 immediately and process the event payload asynchronously." },
-  { id: "sample-06", system: SAMPLE_SYSTEM, prompt: "How do I add a second administrator to our team workspace?", completion: "Go to Settings > Members, invite the person by email, and set their role to Administrator." },
-  { id: "sample-07", system: SAMPLE_SYSTEM, prompt: "Does the desktop client work offline without an internet connection?", completion: "Yes. Local models and cached projects run completely offline; an internet connection is only needed when downloading new checkpoints or pushing to a hub." },
-  { id: "sample-08", system: SAMPLE_SYSTEM, prompt: "How do I rotate my API access key without downtime?", completion: "Create a second active key under Settings > API Keys, update your clients to the new key, confirm traffic switches over, and revoke the previous key." },
-  { id: "sample-09", system: SAMPLE_SYSTEM, prompt: "What file formats are accepted for bulk customer imports?", completion: "Bulk imports accept UTF-8 encoded CSV, JSON, and JSON Lines files up to 2 GB per upload." },
-  { id: "sample-10", system: SAMPLE_SYSTEM, prompt: "Why is my invoice showing VAT when our company is tax-exempt?", completion: "Add your tax exemption certificate under Billing > Tax Details. Future invoices automatically reflect the exemption, and support can credit the recent charge." },
-  { id: "sample-11", system: SAMPLE_SYSTEM, prompt: "How long are audit logs retained on standard plans?", completion: "Standard plans retain searchable audit logs for 90 days. Enterprise plans retain logs for 365 days with optional archive export." },
-  { id: "sample-12", system: SAMPLE_SYSTEM, prompt: "Can I transfer ownership of a project to another team member?", completion: "Yes. Open Project Settings, choose Transfer Ownership, and select any existing workspace administrator." },
-  { id: "sample-13", system: SAMPLE_SYSTEM, prompt: "What happens to scheduled reports when a user leaves the organization?", completion: "Reports owned by a deactivated account pause automatically until an administrator reassigns them to an active member." },
-  { id: "sample-14", system: SAMPLE_SYSTEM, prompt: "How do I enable two-factor authentication using an authenticator app?", completion: "Visit Profile > Security, click Enable Two-Factor Auth, scan the QR code with your authenticator app, and save the recovery codes offline." },
-  { id: "sample-15", system: SAMPLE_SYSTEM, prompt: "Why did my CSV upload report a column mismatch error?", completion: "Verify that the first row contains column headers with no trailing empty commas and that the file is saved as UTF-8 without a BOM." },
-  { id: "sample-16", system: SAMPLE_SYSTEM, prompt: "Is there a rate limit on the REST API?", completion: "Standard workspaces allow 120 requests per minute per key. Responses include X-RateLimit-Remaining and Retry-After headers." },
-  { id: "sample-17", system: SAMPLE_SYSTEM, prompt: "How can I change the default timezone for workspace timestamps?", completion: "Open Workspace Settings > Localization and select your preferred IANA timezone. All charts and exports update immediately." },
-  { id: "sample-18", system: SAMPLE_SYSTEM, prompt: "Can we restrict login access to our corporate single sign-on provider?", completion: "Yes. Configure SAML or OIDC under Settings > Identity and toggle Enforce SSO once you verify a test sign-in." },
-  { id: "sample-19", system: SAMPLE_SYSTEM, prompt: "How do I restore a deleted project?", completion: "Deleted projects stay in Trash for 14 days. Open Trash from the sidebar and click Restore to recover files and history." },
-  { id: "sample-20", system: SAMPLE_SYSTEM, prompt: "Why are email notifications landing in our spam folder?", completion: "Add our sending domain to your mail server allowlist and verify that SPF and DKIM records pass in your email gateway logs." },
-  { id: "sample-21", system: SAMPLE_SYSTEM, prompt: "What is the maximum number of rows allowed in one dataset upload?", completion: "There is no hard row cap, provided the file stays under the 2 GB upload limit and fits available disk space." },
-  { id: "sample-22", system: SAMPLE_SYSTEM, prompt: "How do I verify the integrity of a downloaded release installer?", completion: "Compare the SHA-256 hash of the downloaded installer against the checksums-sha256.txt file published alongside the release." },
-  { id: "sample-23", system: SAMPLE_SYSTEM, prompt: "Can I connect the app to a remote Linux GPU workstation over SSH?", completion: "Yes. Forward the server port over SSH or bind with --allow-remote, then enter the URL and bearer token under Hardware & Remote." },
-  { id: "sample-24", system: SAMPLE_SYSTEM, prompt: "How do I clear cached model weights to free disk space?", completion: "Open Starting Models, scroll to Downloaded Local Models, and click the trash icon next to any checkpoint you no longer need." },
-  { id: "sample-25", system: SAMPLE_SYSTEM, prompt: "Why does the upload reject a binary Excel file with an unsupported format notice?", completion: "Ensure the file uses the .xlsx extension rather than the older .xls binary format, then re-upload." },
-  { id: "sample-26", system: SAMPLE_SYSTEM, prompt: "How can I switch between light and dark appearance?", completion: "Click the sun or moon icon in the top-left sidebar, or choose System, Light, or Dark under Hardware & Remote." },
-  { id: "sample-27", system: SAMPLE_SYSTEM, prompt: "What should I do if a scheduled job stays in the queued state?", completion: "Only one GPU job executes at a time. Wait for the active job to finish, or cancel an unneeded active job from the Training view." },
-  { id: "sample-28", system: SAMPLE_SYSTEM, prompt: "How do I compare outputs from two different runs side by side?", completion: "Open the project overview, check two to four runs in the table, and click Compare Runs to overlay loss curves and diff settings." },
-  { id: "sample-29", system: SAMPLE_SYSTEM, prompt: "Can I cancel a run and still keep the weights trained so far?", completion: "Use Stop & Save during an active run to finish the current step cleanly, save the weights, and compute a verdict. Cancel aborts immediately." },
-  { id: "sample-30", system: SAMPLE_SYSTEM, prompt: "How do I report a bug with enough detail for engineering to reproduce it?", completion: "Run the built-in diagnostics check, copy the hardware and version summary, and include the exact steps and error message." },
-  { id: "sample-31", system: SAMPLE_SYSTEM, prompt: "Do you support annual billing with a purchase order?", completion: "Yes. Annual plans over 10 seats support invoicing and purchase orders with net-30 payment terms." },
-  { id: "sample-32", system: SAMPLE_SYSTEM, prompt: "How do I update my credit card without interrupting service?", completion: "Open Billing > Payment Methods, add the new card, mark it as default, and remove the expired card." },
-  { id: "sample-33", system: SAMPLE_SYSTEM, prompt: "Why did my API request return HTTP 401 Unauthorized?", completion: "Confirm that you sent the Authorization: Bearer header with the current session token and no extra trailing whitespace." },
-  { id: "sample-34", system: SAMPLE_SYSTEM, prompt: "Can multiple team members share a read-only link to a report?", completion: "Export the report summary as Markdown or JSON and share it directly, or grant Viewer permissions to team members in the workspace." },
-  { id: "sample-35", system: SAMPLE_SYSTEM, prompt: "How do I filter training examples before starting a run?", completion: "Click Preview rows in the Training Data card to inspect detected columns, remap fields, and confirm row counts before launching." },
-  { id: "sample-36", system: SAMPLE_SYSTEM, prompt: "What happens if my laptop sleeps during a long local run?", completion: "The desktop app requests an active sleep-prevention assertion while jobs are running, and rolling checkpoints allow resuming if interrupted." },
-];
+  const engine = addons.find((a) => a.name === "engine") ?? null;
+  const refused = preview?.refused ?? null;
+  // Whether this computer trains comes from the plan where there is one, else from the engine's
+  // own report; a part the engine adds that training does not use is offered where it is needed.
+  const plan = preview?.plan;
+  const engineMissing = plan
+    ? plan.engine_installed === false
+    : refused?.code === "engine_missing" || (engine !== null && engine.ready === false);
+  /** The engine card is shown: it alone says the engine is missing. */
+  const engineCard = engineMissing && engine !== null;
+  const documents = draft.source?.type === "documents";
+  const gen = generateRequest(draft);
 
-const DEPTH_META: Record<SetupDraft["preset"], { label: string; desc: string }> = {
-  fast: {
-    label: "Quick try",
-    desc: "20-step smoke run to confirm data format and memory fit.",
-  },
-  balanced: {
-    label: "Balanced",
-    desc: "1 full pass with coherent LoRA defaults and rolling checkpoints.",
-  },
-  best: {
-    label: "Thorough",
-    desc: "Multi-epoch schedule with best development checkpoint selection.",
-  },
-  "low-memory": {
-    label: "Low Memory",
-    desc: "4-bit QLoRA + paged 8-bit AdamW for smaller GPUs.",
-  },
-};
-
-export function qaPairsToJsonl(pairs: SetupDraft["qaPairs"]): string {
-  return pairs
-    .filter((p) => p.prompt.trim() || p.completion.trim())
-    .map((p) => {
-      if (p.system.trim()) {
-        return JSON.stringify({
-          messages: [
-            { role: "system", content: p.system.trim() },
-            { role: "user", content: p.prompt.trim() },
-            { role: "assistant", content: p.completion.trim() },
-          ],
-        });
-      }
-      return JSON.stringify({ prompt: p.prompt.trim(), completion: p.completion.trim() });
-    })
-    .join("\n");
-}
-
-function findSetting(
-  preview: TrainPreviewResponse | null,
-  key: string,
-): { key: string; value: unknown; why?: string } | undefined {
-  return preview?.settings?.find((s) => s.key === key);
-}
-
-export function SetupView({
-  client,
-  draft,
-  onChangeDraft,
-  models,
-  doctor,
-  addons,
-  preview,
-  previewError,
-  previewLoading,
-  changedCount,
-  onOpenInspector,
-  onRequestAddon,
-  onOpenAddons,
-  onOpenModels,
-  onOpenServer,
-  onStartTrain,
-  onStartGenerateDocs,
-  submitting,
-  submitError,
-}: SetupViewProps) {
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const docInputRef = useRef<HTMLInputElement | null>(null);
-  const [dragging, setDragging] = useState(false);
-  const [uploadPct, setUploadPct] = useState<number | null>(null);
-  const [uploadError, setUploadError] = useState<string | null>(null);
-  const [dataPreview, setDataPreview] = useState<DataPreviewResponse | null>(null);
-  const [dataPreviewErr, setDataPreviewErr] = useState<string | null>(null);
-  const [showRowPreview, setShowRowPreview] = useState(false);
-  const [showAllQa, setShowAllQa] = useState(false);
-  const [paramMode, setParamMode] = useState<"basic" | "advanced">("basic");
-  const [showModelPicker, setShowModelPicker] = useState(false);
-  const [rlMode, setRlMode] = useState<"env" | "reward">(() =>
-    draft.rlReward && !draft.rlEnvironment ? "reward" : "env",
-  );
-
-  const [hubQuery, setHubQuery] = useState("");
-  const [hubResults, setHubResults] = useState<
-    { id: string; revision: string | null; downloads: number | null; gated: boolean }[]
-  >([]);
-  const [hubSearching, setHubSearching] = useState(false);
-  const [localModels, setLocalModels] = useState<LocalModelsResponse | null>(null);
-
-  useEffect(() => {
-    if (draft.inputMode !== "documents") return;
-    let active = true;
-    client
-      .localModels()
-      .then((res) => {
-        if (!active) return;
-        setLocalModels(res);
-        if (!draft.docLocalModel && res.recommended) {
-          onChangeDraft({
-            docLocalModel: res.recommended.spec || res.recommended.id,
-            docBackend: res.recommended.backend,
-            docEndpoint: res.recommended.endpoint || "http://127.0.0.1:11434",
-          });
-        }
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-    };
-  }, [draft.inputMode, client]);
-
-  useEffect(() => {
-    let cancelled = false;
-    const timer = setTimeout(async () => {
-      const payload: Record<string, unknown> = {
-        columns: Object.keys(draft.columns).length > 0 ? draft.columns : undefined,
-        goal:
-          draft.goal === "auto" || draft.goal === "grpo" ? undefined : draft.goal,
-      };
-      if (draft.inputMode === "upload" && draft.uploadedFile) {
-        if (draft.uploadedFile.kind === "document") {
-          setDataPreview(null);
-          return;
-        }
-        payload.source = draft.uploadedFile.path;
-      } else if (draft.inputMode === "paste") {
-        const text =
-          draft.pasteSubMode === "qa" ? qaPairsToJsonl(draft.qaPairs) : draft.rawText.trim();
-        if (!text) {
-          setDataPreview(null);
-          setDataPreviewErr(null);
-          return;
-        }
-        payload.source_text = text;
-        payload.source_name = draft.pasteSubMode === "qa" ? "examples.jsonl" : draft.rawFormat;
-      } else if (draft.inputMode === "hub" && draft.hubDataset.trim()) {
-        payload.source = draft.hubDataset.trim();
-      } else {
-        setDataPreview(null);
-        setDataPreviewErr(null);
-        return;
-      }
-
-      try {
-        const res = await client.dataPreview(payload);
-        if (!cancelled) {
-          setDataPreview(res);
-          setDataPreviewErr(null);
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setDataPreview(null);
-          setDataPreviewErr((err as Error).message);
-        }
-      }
-    }, 280);
-    return () => {
-      cancelled = true;
-      clearTimeout(timer);
-    };
-  }, [
-    client,
-    draft.inputMode,
-    draft.pasteSubMode,
-    draft.uploadedFile,
-    draft.qaPairs,
-    draft.rawText,
-    draft.rawFormat,
-    draft.hubDataset,
-    draft.columns,
-    draft.goal,
-  ]);
-
-  const handleUpload = async (file: File, target: "dataset" | "document") => {
-    setUploadError(null);
-    setUploadPct(0.05);
+  const writeExamples = async () => {
+    if (!gen.body) return;
+    setGenerating(true);
+    setGenerateError(null);
     try {
-      const record = await client.uploadFile(file, draft.project, (p) => setUploadPct(p));
-      if (target === "document" || record.kind === "document") {
-        onChangeDraft({
-          uploadedDoc: record,
-          inputMode: "documents",
-          project: draft.project || record.filename.replace(/\.[^.]+$/, ""),
-        });
-      } else {
-        onChangeDraft({
-          uploadedFile: record,
-          inputMode: "upload",
-          project: draft.project || record.filename.replace(/\.[^.]+$/, ""),
-        });
-      }
+      const created = await client.createJob(gen.body);
+      upsertJob(created);
+      go({ to: "run", jobId: created.id, stage: "training" });
     } catch (err) {
-      setUploadError((err as Error).message);
+      setGenerateError(err);
     } finally {
-      setUploadPct(null);
+      setGenerating(false);
     }
   };
 
-  const loadSampleProject = () => {
-    setShowAllQa(false);
-    onChangeDraft({
-      project: draft.project || "Support Replies",
-      inputMode: "paste",
-      pasteSubMode: "qa",
-      qaPairs: SAMPLE_QA,
+  let primaryLabel = "Start Training";
+  let primaryRun = props.onStart;
+  let blocked: string | null = null;
+  if (documents) {
+    primaryLabel = "Write Examples";
+    primaryRun = writeExamples;
+    blocked = gen.missing || (generating ? "Starting…" : null);
+  } else if (engineMissing) {
+    primaryLabel = "Install the Training Engine";
+    primaryRun = installEngine;
+  } else {
+    blocked =
+      props.missing ||
+      (refused ? refusalTitle(refused, "start") : null) ||
+      props.previewError ||
+      (props.submitting ? "Starting…" : null);
+  }
+  usePrimary(primaryLabel, primaryRun, blocked);
+
+  const set = (name: string, value: unknown) =>
+    setDraft((d) => {
+      const values = { ...d.values };
+      if (value === undefined) delete values[name];
+      else values[name] = value;
+      return { ...d, values };
     });
-  };
 
-  const searchHub = async () => {
-    if (!hubQuery.trim()) return;
-    setHubSearching(true);
-    try {
-      const res = await client.hubDatasets(hubQuery.trim());
-      setHubResults(res.datasets);
-    } catch (err) {
-      setDataPreviewErr((err as Error).message);
-    } finally {
-      setHubSearching(false);
-    }
-  };
+  // Low Memory takes the 4-bit scheme this machine's engine uses, once the plan names it.
+  const quant4 = preview?.plan?.quant_4bit ?? null;
+  const lowName = optionForFlag(options, "--low-memory")?.name ?? null;
+  const quantName = listed.get(BIND.quantization)?.name ?? null;
+  const lowOn = lowName !== null && draft.values[lowName] === true;
+  const quantSet = quantName !== null && draft.values[quantName] !== undefined;
+  useEffect(() => {
+    if (lowOn && quantName && quant4 && !quantSet) set(quantName, quant4);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [lowOn, quantSet, quantName, quant4]);
 
-  const applyRemedy = (remedy: RemedyItem) => {
-    if (remedy.recipe) {
-      if (remedy.recipe === "low-memory") {
-        onChangeDraft({ preset: "low-memory", adaptation: "qlora" });
-      } else if (
-        remedy.recipe === "fast" ||
-        remedy.recipe === "balanced" ||
-        remedy.recipe === "best"
-      ) {
-        onChangeDraft({ preset: remedy.recipe });
-      }
-    } else if (remedy.set) {
-      onChangeDraft({ overrides: { ...draft.overrides, ...remedy.set } });
-    } else if (remedy.choose === "model") {
-      onOpenModels();
-    } else if (remedy.choose === "data") {
-      fileInputRef.current?.click();
-    } else if (remedy.choose === "reward") {
-      setRlMode("reward");
-      onChangeDraft({ goal: "grpo", rlReward: draft.rlReward || "trl:accuracy_reward" });
-    }
-  };
-
-  const setOverride = (key: string, raw: string) => {
-    const next = { ...draft.overrides };
-    const trimmed = raw.trim();
-    if (!trimmed) {
-      delete next[key];
-    } else {
-      const num = Number(trimmed);
-      next[key] = !Number.isNaN(num) ? num : trimmed;
-    }
-    onChangeDraft({ overrides: next });
-  };
-
-  // Real detected engine availability from /v0/doctor (null means ready, string means missing reason)
-  const trainingEngines = doctor?.engines
-    ? Object.entries(doctor.engines).filter(([name]) => name !== "vllm")
-    : [];
-  const availableEngines = trainingEngines
-    .filter(([, reason]) => reason === null)
-    .map(([name]) => name);
-  const noEngineInstalled = trainingEngines.length > 0 && availableEngines.length === 0;
-
-  const previewEngineSetting = findSetting(preview, "training.engine")?.value;
-  const resolvedEngineLabel = (() => {
-    if (noEngineInstalled) return "None installed";
-    if (typeof previewEngineSetting === "string" && previewEngineSetting) {
-      return previewEngineSetting;
-    }
-    if (draft.engine !== "actuator") return draft.engine;
-    if (doctor?.engines?.mlx === null && doctor.device === "mps") return "mlx (Apple Silicon)";
-    if (doctor?.engines?.actuator === null) return "actuator";
-    if (availableEngines.length > 0) return availableEngines[0];
-    return "Auto";
-  })();
-
-  const documentsAddon = addons.find((a) => a.name === "documents");
-  const fitByModel = new Map((doctor?.models || []).map((m) => [m.id, m]));
-  const selectedModelEntry = models.find((m) => m.id === draft.model);
-  const selectedFit = fitByModel.get(draft.model);
-  const refused = preview?.refused;
-  const refusedCopy = refused ? describeRefusal(refused) : null;
-
-  const filledQaCount = draft.qaPairs.filter((p) => p.prompt.trim() && p.completion.trim()).length;
-  const hasRlEnv = draft.goal === "grpo" && Boolean(draft.rlEnvironment.trim());
-  const hasTrainingData =
-    hasRlEnv ||
-    (draft.inputMode === "upload" && Boolean(draft.uploadedFile)) ||
-    (draft.inputMode === "paste" &&
-      (draft.pasteSubMode === "qa" ? filledQaCount > 0 : Boolean(draft.rawText.trim()))) ||
-    (draft.inputMode === "hub" && Boolean(draft.hubDataset.trim())) ||
-    (draft.inputMode === "documents" && Boolean(draft.uploadedDoc));
-
-  const distillNeedsTeacher = draft.goal === "distill" && !draft.teacherModel.trim();
-  const canTrain =
-    draft.inputMode === "documents"
-      ? Boolean(draft.uploadedDoc && draft.docLocalModel)
-      : hasTrainingData && !distillNeedsTeacher;
-
-  const peakGib = (preview?.estimate as { peak_gib?: number } | null | undefined)?.peak_gib;
-  const estPeakGib =
-    peakGib ?? selectedModelEntry?.peak_memory_gib ?? selectedModelEntry?.min_vram_gib;
-  const hostMem =
-    (doctor && Array.isArray(doctor.gpus) && doctor.gpus[0]?.memory_gib) ||
-    doctor?.host_memory_gib ||
-    null;
-  const memPct =
-    estPeakGib !== undefined && hostMem
-      ? Math.min(100, Math.max(8, Math.round((estPeakGib / hostMem) * 100)))
-      : 0;
-
-  const primaryDataLabel = hasRlEnv
-    ? draft.rlEnvironment.trim()
-    : draft.inputMode === "upload" && draft.uploadedFile
-      ? draft.uploadedFile.filename
-      : draft.inputMode === "documents" && draft.uploadedDoc
-        ? draft.uploadedDoc.filename
-        : draft.inputMode === "hub" && draft.hubDataset.trim()
-          ? draft.hubDataset.trim()
-          : draft.inputMode === "paste" && hasTrainingData
-            ? draft.pasteSubMode === "qa"
-              ? `${filledQaCount} Q&A examples`
-              : draft.rawFormat
-            : null;
-
-  const detectedRows =
-    typeof dataPreview?.rows === "number"
-      ? dataPreview.rows
-      : draft.inputMode === "paste" && draft.pasteSubMode === "qa" && filledQaCount > 0
-        ? filledQaCount
+  // A remedy applied to this draft: the field it names, or the settings it sets; none where it
+  // would change nothing (a setting the server does not list, or one already set).
+  const applyRemedy = (remedy: RemedyItem): (() => void) | null => {
+    if (remedy.choose === "model")
+      return listed.has(BIND.model)
+        ? () => {
+            setMode("basic");
+            focusWhenShown("setup-model");
+          }
         : null;
+    if (remedy.choose === "data") return () => document.getElementById("data-choose")?.click();
+    if (remedy.choose === "reward")
+      return listed.has(BIND.reward)
+        ? () => {
+            setMode("basic");
+            focusWhenShown("setup-reward");
+          }
+        : null;
+    const quant = preview?.plan?.quant_4bit ?? null;
+    const changes = JSON.stringify(withRemedy(draft, remedy, options, quant).values) !== JSON.stringify(draft.values);
+    return changes ? () => setDraft((d) => withRemedy(d, remedy, options, quant)) : null;
+  };
 
-  const primaryDataSub = hasRlEnv
-    ? "Built-in / managed RL environment"
-    : draft.inputMode === "upload" && draft.uploadedFile
-      ? `${dataPreview?.rows ? `${dataPreview.rows} rows · ` : ""}${formatBytes(draft.uploadedFile.size_bytes)}`
-      : draft.inputMode === "documents" && draft.uploadedDoc
-        ? `Document · ${formatBytes(draft.uploadedDoc.size_bytes)}`
-        : detectedRows !== null
-          ? `${detectedRows} rows detected`
-          : "JSONL, CSV, Parquet, PDF, DOCX";
-
-  const activeGoal = GOAL_OPTIONS.find((g) => g.id === draft.goal) || GOAL_OPTIONS[0];
-  const depthInfo = DEPTH_META[draft.preset] || DEPTH_META.balanced;
-
-  // Real compiled planned length & method from /v0/train/preview (NEVER hardcoded "~200 steps" / "~4m 20s"!)
-  const stepsSetting = findSetting(preview, "budget.steps");
-  const epochsSetting = findSetting(preview, "budget.epochs");
-  const kindSetting = findSetting(preview, "transform.kind");
-
-  const plannedLengthLabel = (() => {
-    if (previewLoading) return "Calculating…";
-    if (typeof stepsSetting?.value === "number") {
-      return `${stepsSetting.value} ${stepsSetting.value === 1 ? "step" : "steps"}`;
-    }
-    if (typeof epochsSetting?.value === "number") {
-      return `${epochsSetting.value} ${epochsSetting.value === 1 ? "epoch" : "epochs"}`;
-    }
-    if (previewError || refused) return "Needs fix";
-    if (!hasTrainingData) return "Add data to plan";
-    return "Run preview pending";
-  })();
-
-  const resolvedMethodLabel = (() => {
-    const kind =
-      typeof kindSetting?.value === "string"
-        ? kindSetting.value.toUpperCase()
-        : draft.goal === "auto"
-          ? "Auto"
-          : draft.goal === "preference"
-            ? "DPO"
-            : draft.goal.toUpperCase();
-    const adapt =
-      draft.adaptation === "qlora"
-        ? "4-bit QLoRA"
-        : draft.adaptation === "full"
-          ? "Full"
-          : "LoRA";
-    return `${kind} · ${adapt}`;
-  })();
-
-  const splitSummaryLabel = (() => {
-    if (draft.evalMode === "none") return "100% train (no split)";
-    if (hasRlEnv) return "Environment tasks";
-    if (preview?.split?.train != null && preview?.split?.unseen != null) {
-      return `${preview.split.train} train · ${preview.split.unseen} held out`;
-    }
-    if (detectedRows !== null) {
-      if (detectedRows < 30) {
-        return `${detectedRows} rows (need ≥30 for Verdict)`;
-      }
-      const held = Math.max(1, Math.round(detectedRows * 0.1));
-      return `${detectedRows - held} train · ~${held} held out`;
-    }
-    return "Run preview pending";
-  })();
-
-  const well2SubLabel = (() => {
-    if (draft.evalMode === "none") return "Train only without paired check";
-    if (hasRlEnv) return "Evaluated on held-out environment tasks";
-    if (preview?.split?.unseen) return `${preview.split.unseen} unseen examples held back`;
-    if (detectedRows !== null) {
-      if (detectedRows < 30) {
-        return `${detectedRows} rows — add ≥30 rows for a held-out Verdict`;
-      }
-      return `~${Math.max(1, Math.round(detectedRows * 0.1))} of ${detectedRows} rows held out (10%)`;
-    }
-    return "Holds 10% out automatically when ≥30 rows";
-  })();
-
-  const lrValue =
-    draft.overrides["training.learning_rate"] !== undefined
-      ? String(draft.overrides["training.learning_rate"])
-      : "";
-  const loraRValue =
-    draft.overrides["lora.r"] !== undefined ? String(draft.overrides["lora.r"]) : "";
-  const batchValue =
-    draft.overrides["training.per_device_train_batch_size"] !== undefined
-      ? String(draft.overrides["training.per_device_train_batch_size"])
-      : "";
-
-  const visibleQaPairs = showAllQa ? draft.qaPairs : draft.qaPairs.slice(0, 6);
-  const inlineSummaryError =
-    submitError ||
-    previewError ||
-    (refused && refusedCopy ? `${refusedCopy.title}: ${refusedCopy.body}` : null) ||
-    (distillNeedsTeacher ? "Enter a teacher model ID to run distillation." : null);
+  const again = draft.againFrom ? jobs.find((j) => j.id === draft.againFrom) ?? null : null;
+  const rows = useDataPreview(draft);
+  // How answers are scored: asked of prompts without answers (an environment scores its own tasks).
+  const scored =
+    draft.source?.type !== "environment" &&
+    (rows.data?.shape === "prompt-only" || refused?.code === "reward_needed" || draft.values[BIND.reward] !== undefined);
 
   return (
-    <div className="workspace-page">
-      <div className="page-header">
+    <div className="view">
+      <header className="view-head">
         <div>
-          <h1 className="page-title">Setup Training</h1>
-          <p className="page-sub">
-            Drop examples, leave the rest on Auto, or switch to Advanced or Inspector for full
-            control.
+          <h1>{again ? "Train Again" : "New Training Run"}</h1>
+          <p className="subline">
+            {again
+              ? `${again.project ?? ""} · starting from ${runName(again)}'s examples and settings`
+              : "Choose your examples. Everything else can stay as it is, or open Advanced to change it."}
           </p>
         </div>
+      </header>
+
+      {/* Said once: this card names what is missing, for which computer and its size; Start
+          Training (the toolbar's and Run Preview's) is the one Install. */}
+      {engineCard && engine && (
+        <section className="engine-card">
+          <div>
+            <h2>This computer needs the Training Engine to train</h2>
+            <p className="muted">
+              {engine.status === "installing"
+                ? "Installing…"
+                : [
+                    engine.for ? `For ${engine.for}` : machineName(doctor),
+                    engine.download_bytes ? `${formatBytes(engine.download_bytes)} to download` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ") || engine.description}
+            </p>
+          </div>
+          <div className="engine-actions">
+            <button type="button" className="btn btn-plain" onClick={() => go({ to: "library", page: "computer" })}>
+              Train on Another Computer…
+            </button>
+          </div>
+        </section>
+      )}
+
+      <div className="wells">
+        <DataWell draft={draft} setDraft={setDraft} preview={preview} rows={rows} />
+        <HeldBackWell draft={draft} set={set} preview={preview} />
+        <ObjectiveWell draft={draft} set={set} />
       </div>
 
-      {noEngineInstalled && (
-        <div className="banner banner-warn" role="alert" style={{ justifyContent: "space-between", flexWrap: "wrap" }}>
-          <span className="row-inline-gap">
-            <IconAlert size={15} />
-            <span>
-              <strong>No training engine installed.</strong> Install PyTorch/TRL or Apple Silicon
-              MLX before starting local training, or attach to a remote GPU server.
-            </span>
-          </span>
-          <div className="btn-group">
-            <button type="button" className="btn btn-secondary btn-sm" onClick={onOpenAddons}>
-              Install Engine / Add-ons
-            </button>
-            <button type="button" className="btn btn-ghost btn-sm" onClick={onOpenServer}>
-              Hardware &amp; Remote
-            </button>
-          </div>
-        </div>
+      {/* The examples' refusal, once, with its action (the engine's is the card's). */}
+      {rows.refusal && !(engineCard && needsEngine(rows.refusal)) && (
+        <Refusal record={rows.refusal} where={{ failed: "Can't read these examples" }} act={applyRemedy} />
       )}
+      <SourceEditor draft={draft} setDraft={setDraft} rows={rows} engineSaid={engineCard} />
+      {documents && generateError !== null && <Failure error={generateError} where={{ failed: "Can't write the examples" }} />}
 
-      {submitError && <div className="banner banner-bad">{submitError}</div>}
-      {previewError && (
-        <div className="banner banner-bad" role="alert">
-          <IconAlert size={15} />
-          <span>Preview error: {previewError}</span>
-        </div>
-      )}
-
-      {/* Structured Refusal with Clickable Remedies */}
-      {refused && refusedCopy && (
-        <div className="refusal-panel" role="alert">
-          <div className="refusal-head">
-            <IconAlert size={16} />
-            <strong>{refusedCopy.title}</strong>
-          </div>
-          <p className="refusal-body">{refusedCopy.body}</p>
-          <div className="remedy-row">
-            {(refused.remedies || []).map((rem, idx) => {
-              const label = rem.recipe
-                ? `Apply ${rem.recipe}`
-                : rem.choose === "model"
-                  ? "Choose Another Model"
-                  : rem.choose === "data"
-                    ? "Choose Other Examples"
-                    : rem.choose === "reward"
-                      ? "Configure Reward / Environment"
-                      : rem.set
-                        ? `Set ${Object.entries(rem.set)
-                            .map(([k, v]) => `${k}=${String(v)}`)
-                            .join(", ")}`
-                        : null;
-              if (!label) return null;
-              return (
-                <button
-                  key={idx}
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => applyRemedy(rem)}
-                >
-                  {label}
+      {!documents && (
+        <div className="setup-lower">
+          <div>
+            <div className="section-head">
+              <h2>Model and Settings</h2>
+              <div className="seg" role="radiogroup" aria-label="How much to show">
+                <button type="button" role="radio" aria-checked={mode === "basic"} className={mode === "basic" ? "is-active" : ""} onClick={() => setMode("basic")}>
+                  Basic
                 </button>
-              );
-            })}
-            {(refused.code === "gated_model" || refused.code === "hub_denied") && (
-              <button type="button" className="btn btn-secondary btn-sm" onClick={onOpenServer}>
-                Sign In to Hugging Face
-              </button>
-            )}
-            {refused.code === "out_of_memory" && (
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() =>
-                  onChangeDraft({
-                    preset:
-                      draft.engine === "mlx" ? draft.preset : "low-memory",
-                    adaptation: "qlora",
-                  })
-                }
-              >
-                Switch to 4-bit QLoRA
-              </button>
-            )}
+                <button type="button" role="radio" aria-checked={mode === "advanced"} className={mode === "advanced" ? "is-active" : ""} onClick={() => setMode("advanced")}>
+                  Advanced
+                </button>
+                <button type="button" role="radio" aria-checked={false} onClick={() => props.onOpenInspector("settings")} title="Every setting, in the Inspector">
+                  All
+                </button>
+              </div>
+            </div>
+            <div className="group">
+              <div className="g-row">
+                <label className="g-label" htmlFor="setup-project">
+                  Project
+                </label>
+                <input
+                  id="setup-project"
+                  className="input"
+                  placeholder="Named after the examples"
+                  value={draft.project}
+                  maxLength={80}
+                  onChange={(e) => setDraft((d) => ({ ...d, project: e.target.value }))}
+                />
+              </div>
+              {listed.has(BIND.model) && <ModelRow draft={draft} set={set} />}
+              <DepthRow draft={draft} setDraft={setDraft} preview={preview} />
+              {draft.values[BIND.goal] === "distill" && listed.has(BIND.teacher) && (
+                <OptionRow opt={listed.get(BIND.teacher)!} value={draft.values[BIND.teacher]} set={set} id="setup-teacher" />
+              )}
+              {scored && listed.has(BIND.reward) && (
+                <OptionRow opt={listed.get(BIND.reward)!} value={draft.values[BIND.reward]} set={set} id="setup-reward" />
+              )}
+              {mode === "advanced" && <AdvancedGrid draft={draft} set={set} preview={preview} onAll={() => props.onOpenInspector("settings")} />}
+            </div>
           </div>
+          <RunPreview {...props} engineSaid={engineCard} label={primaryLabel} run={primaryRun} blocked={blocked} onRemedy={applyRemedy} />
         </div>
       )}
+      {documents && everySetting && gen.body && (
+        <pre className="code code-under">{JSON.stringify(gen.body, null, 2)}</pre>
+      )}
+      {!options && (
+        <p className="muted note">
+          Actuator did not list its training settings, so only the examples and the project can be chosen here.
+        </p>
+      )}
+    </div>
+  );
+}
 
-      {/* ==================== 3 TACTILE DATA WELLS ==================== */}
-      <div className="section-kicker">
-        <span>Data &amp; Objective</span>
-        <span className="muted" style={{ fontWeight: 450, fontSize: 12 }}>
-          Drag any JSONL, CSV, Parquet, or PDF onto Training Data
-        </span>
+// ------------------------------------------------------------------ the three wells
+
+type Rows = { data: DataPreviewResponse | null; error: string | null; refusal: RefusalRecord | null };
+
+/** A refusal that installing the training engine answers. */
+function needsEngine(refusal: RefusalRecord | null | undefined): boolean {
+  return Boolean(refusal?.remedies?.some((r) => r.addon === "engine"));
+}
+
+function DataWell({
+  draft,
+  setDraft,
+  preview,
+  rows,
+}: {
+  draft: SetupDraft;
+  setDraft: Dispatch<SetStateAction<SetupDraft>>;
+  preview: TrainPreviewResponse | null;
+  rows: Rows;
+}) {
+  const { client, environments } = useApp();
+  const menu = useMenu();
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const docRef = useRef<HTMLInputElement | null>(null);
+  const [sending, setSending] = useState<{ name: string; fraction: number } | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const src = draft.source;
+
+  const send = async (file: File, asDocuments: boolean) => {
+    setError(null);
+    setSending({ name: file.name, fraction: 0 });
+    try {
+      const rec = await client.uploadFile(file, (fraction) => setSending({ name: file.name, fraction }));
+      setDraft((d) => ({
+        ...d,
+        columns: {},
+        source: asDocuments
+          ? { type: "documents", path: rec.path, name: rec.filename, size: rec.size_bytes }
+          : { type: "file", path: rec.path, name: rec.filename, size: rec.size_bytes },
+      }));
+    } catch (err) {
+      setError(errorText(err));
+    } finally {
+      setSending(null);
+    }
+  };
+
+  let main = "Drop a file here";
+  let sub = "JSONL, JSON, CSV, Parquet or text; or documents to write examples from";
+  let icon = <IconUpload size={18} />;
+  let tone = "";
+  if (src?.type === "file") {
+    main = src.name;
+    sub = [rows.data ? plural(rows.data.rows, "row") : null, formatBytes(src.size)].filter(Boolean).join(" · ") || "Reading…";
+    icon = <IconFile size={18} />;
+    tone = "is-good";
+  } else if (src?.type === "sample") {
+    main = "The sample";
+    sub = rows.data ? `${plural(rows.data.rows, "short answer")} to try training with` : "Short answers to try training with";
+    icon = <IconFile size={18} />;
+    tone = "is-good";
+  } else if (src?.type === "pairs") {
+    const n = pairsToJsonl(draft.pairs).split("\n").filter(Boolean).length;
+    main = n ? plural(n, "typed example") : "Type your examples below";
+    sub = "Each is a question and the answer to give";
+    icon = <IconEdit size={18} />;
+    tone = n ? "is-good" : "";
+  } else if (src?.type === "text") {
+    main = "Pasted examples";
+    sub = rows.data ? plural(rows.data.rows, "row") : draft.rawText.trim() ? "Reading…" : "Paste them below";
+    icon = <IconEdit size={18} />;
+  } else if (src?.type === "hub") {
+    main = src.id || "A Hugging Face dataset";
+    sub = rows.data ? plural(rows.data.rows, "row") : src.id ? "From Hugging Face" : "Name it below";
+    icon = <IconCloudDown size={18} />;
+  } else if (src?.type === "environment") {
+    const env = environments?.find((e) => e.spec === src.spec);
+    main = env ? env.title : "A built-in environment";
+    sub = env ? `${plural(env.num_tasks, "task")} a checker scores` : "Choose it below";
+    icon = <IconSliders size={18} />;
+    tone = env ? "is-good" : "";
+  } else if (src?.type === "documents") {
+    main = src.name;
+    sub = "Examples are written from it first";
+    icon = <IconFile size={18} />;
+  }
+  if (sending) {
+    main = sending.name;
+    sub = `Sending… ${Math.round(sending.fraction * 100)}%`;
+  }
+  const split = preview?.split;
+  const sampleNote =
+    src?.type === "sample" && split && (split.unseen ?? 0) === 0
+      ? "This sample is too small to hold examples back, so it trains without a verdict."
+      : null;
+
+  return (
+    <section
+      className="well is-primary"
+      aria-label="Training data"
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={(e) => {
+        e.preventDefault(); // this well takes the drop; the window does not start a new project
+        const file = e.dataTransfer.files?.[0];
+        if (file) void send(file, /\.(pdf|docx|pptx|xlsx|md)$/i.test(file.name));
+      }}
+    >
+      <div className="well-top">
+        <span>Training Data</span>
+        {!src && (
+          <button type="button" className="link" onClick={() => setDraft((d) => ({ ...d, source: { type: "sample" }, columns: {} }))}>
+            Try the Sample
+          </button>
+        )}
+        {src && (
+          <button type="button" className="link" onClick={() => setDraft((d) => ({ ...d, source: null, columns: {} }))}>
+            Clear
+          </button>
+        )}
       </div>
-
-      <input
-        ref={fileInputRef}
-        type="file"
-        hidden
-        accept=".jsonl,.json,.csv,.parquet,.txt,.md,.pdf,.docx,.pptx,.xlsx"
-        onChange={(e) => {
-          const file = e.target.files?.[0];
-          if (file) void handleUpload(file, "dataset");
-        }}
-      />
-      <input
-        ref={docInputRef}
-        type="file"
-        hidden
-        accept=".pdf,.docx,.pptx,.xlsx,.md,.txt"
-        onChange={(e) => {
-          const file = e.target.files?.[0];
-          if (file) void handleUpload(file, "document");
-        }}
-      />
-
-      <div className="wells-3">
-        {/* Well 1: Training Data */}
-        <div
-          className={`data-well is-primary ${dragging ? "is-dragging" : ""}`}
-          onDragOver={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            setDragging(true);
-          }}
-          onDragLeave={() => setDragging(false)}
-          onDrop={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            setDragging(false);
-            const file = e.dataTransfer.files?.[0];
-            if (file) void handleUpload(file, "dataset");
-          }}
+      <div className="well-center">
+        <span className={`well-icon ${tone}`}>{icon}</span>
+        <div className="well-main truncate" title={main}>
+          {main}
+        </div>
+        <div className="well-sub">{error || (rows.refusal ? null : rows.error) || sampleNote || sub}</div>
+      </div>
+      <div className="well-foot">
+        <button
+          id="data-choose"
+          type="button"
+          className="select-button"
+          aria-haspopup="menu"
+          onClick={(e) => menu.openUnder(e.currentTarget)}
         >
-          <div className="well-top">
-            <span>Training Data</span>
-            {hasTrainingData && !hasRlEnv ? (
-              <button
-                type="button"
-                className="link-btn"
-                onClick={() => setShowRowPreview((v) => !v)}
-              >
-                {showRowPreview ? "Hide preview" : "Preview rows"}
-              </button>
-            ) : (
-              <button type="button" className="link-btn" onClick={loadSampleProject}>
-                Try Sample ({SAMPLE_QA.length} rows)
-              </button>
-            )}
-          </div>
+          <span>Choose…</span>
+          <IconChevronDown size={12} />
+        </button>
+      </div>
+      <input ref={fileRef} type="file" hidden accept={DATA_TYPES} onChange={(e) => e.target.files?.[0] && void send(e.target.files[0], false)} />
+      <input ref={docRef} type="file" hidden accept={DOC_TYPES} onChange={(e) => e.target.files?.[0] && void send(e.target.files[0], true)} />
+      {menu.at && (
+        <Menu
+          label="Training data"
+          at={menu.at}
+          onClose={menu.close}
+          items={[
+            { label: "Choose File…", run: () => fileRef.current?.click() },
+            { label: "Try the Sample", run: () => setDraft((d) => ({ ...d, source: { type: "sample" }, columns: {} })) },
+            "separator",
+            { label: "Type Examples", run: () => setDraft((d) => ({ ...d, source: { type: "pairs" }, columns: {} })) },
+            { label: "Paste a File's Text", run: () => setDraft((d) => ({ ...d, source: { type: "text", format: "source.jsonl" }, columns: {} })) },
+            { label: "From Hugging Face…", run: () => setDraft((d) => ({ ...d, source: { type: "hub", id: "" }, columns: {} })) },
+            ...(environments && environments.length > 0
+              ? [
+                  {
+                    label: "From a Built-in Environment…",
+                    run: () => setDraft((d) => ({ ...d, source: { type: "environment" as const, spec: "" }, columns: {} })),
+                  },
+                ]
+              : []),
+            "separator",
+            { label: "Write Examples from Documents…", run: () => docRef.current?.click() },
+          ]}
+        />
+      )}
+    </section>
+  );
+}
 
-          <div
-            className="well-center"
-            style={{ cursor: "pointer" }}
-            onClick={() => {
-              if (draft.inputMode === "upload") fileInputRef.current?.click();
-              else if (draft.inputMode === "documents") docInputRef.current?.click();
-            }}
+function HeldBackWell({ draft, set, preview }: { draft: SetupDraft; set: (n: string, v: unknown) => void; preview: TrainPreviewResponse | null }) {
+  const { options } = useApp();
+  const listed = optionMap(options);
+  const none = draft.values[BIND.noEval] === true;
+  const strict = draft.values[BIND.strict] === true;
+  const share = draft.values[BIND.unseen];
+  const unseenOpt = listed.get(BIND.unseen);
+  const choice = none ? "none" : share !== undefined ? "share" : strict ? "strict" : "auto";
+  const split = preview?.split;
+
+  // The core holds examples back only when there are enough of them; then the run has no verdict.
+  const tooFew = !none && split?.unseen === 0;
+  const main = none || tooFew ? "No verdict" : share !== undefined ? `${Math.round(Number(share) * 100)}% held back` : "Automatic";
+  const sub = none
+    ? "Trains on every example and skips the verdict"
+    : tooFew
+      ? "Too few examples to hold any back, so this run will have no verdict"
+      : split && split.unseen !== undefined
+      ? `${plural(split.unseen, "example")} held back${split.dev ? `, ${split.dev} to watch training` : ""}`
+      : "How many is decided from your examples";
+
+  const choose = (next: string) => {
+    if (listed.has(BIND.noEval)) set(BIND.noEval, next === "none" ? true : undefined);
+    if (listed.has(BIND.strict)) set(BIND.strict, next === "strict" ? true : undefined);
+    if (unseenOpt) set(BIND.unseen, next === "share" ? (typeof unseenOpt.default === "number" ? unseenOpt.default : 0.1) : undefined);
+  };
+
+  return (
+    <section className="well" aria-label="Held back for the verdict">
+      <div className="well-top">
+        <span>Held Back for the Verdict</span>
+        <span className={none || tooFew ? "tone-warn" : "tone-good"}>{none || tooFew ? "Off" : "On"}</span>
+      </div>
+      <div className="well-center">
+        <span className="well-icon is-neutral">
+          <IconCheck size={18} />
+        </span>
+        <div className="well-main">{main}</div>
+        <div className="well-sub">{sub}</div>
+        {choice === "share" && unseenOpt && (
+          <label className="inline-field">
+            <span>Share held back</span>
+            <input
+              className="input input-sm is-number"
+              inputMode="decimal"
+              value={String(share ?? "")}
+              aria-label="Share of examples held back"
+              onChange={(e) => {
+                const n = Number(e.target.value);
+                set(BIND.unseen, e.target.value.trim() === "" ? undefined : Number.isFinite(n) ? n : e.target.value);
+              }}
+            />
+          </label>
+        )}
+      </div>
+      <div className="well-foot">
+        <select className="select" aria-label="How examples are held back" value={choice} onChange={(e) => choose(e.target.value)}>
+          <option value="auto">Automatic (recommended)</option>
+          {unseenOpt && <option value="share">Hold Back a Share…</option>}
+          {listed.has(BIND.strict) && <option value="strict">Automatic, Judged on the Saved File</option>}
+          {listed.has(BIND.noEval) && <option value="none">None (skip the verdict)</option>}
+        </select>
+      </div>
+    </section>
+  );
+}
+
+function ObjectiveWell({ draft, set }: { draft: SetupDraft; set: (n: string, v: unknown) => void }) {
+  const { options } = useApp();
+  const goal = optionMap(options).get(BIND.goal);
+  const value = (draft.values[BIND.goal] as string | undefined) ?? (typeof goal?.default === "string" ? goal.default : "auto");
+  const main = goalWords(goal, value);
+  return (
+    <section className="well" aria-label="What it learns">
+      <div className="well-top">
+        <span>What It Learns</span>
+        {value === "auto" && <span className="muted">Automatic</span>}
+      </div>
+      <div className="well-center">
+        <span className="well-icon is-neutral">
+          <IconSliders size={18} />
+        </span>
+        <div className="well-main">{main}</div>
+      </div>
+      <div className="well-foot">
+        {goal?.choices ? (
+          <select
+            className="select"
+            aria-label="What it learns"
+            value={value}
+            onChange={(e) => set(BIND.goal, e.target.value === goal.default ? undefined : e.target.value)}
           >
-            <span className={`well-icon ${hasTrainingData ? "is-good" : ""}`}>
-              {hasTrainingData ? <IconCheck size={17} /> : <IconUpload size={17} />}
-            </span>
-            <div className="well-main-val" title={primaryDataLabel || undefined}>
-              {primaryDataLabel || "Drop file or documents"}
-            </div>
-            <div className="well-sub-val">{primaryDataSub}</div>
-          </div>
+            {goal.choices.map((c) => (
+              <option key={c} value={c}>
+                {goalWords(goal, c) + (c === goal.default ? " (default)" : "")}
+              </option>
+            ))}
+          </select>
+        ) : (
+          <span className="muted">Read from your examples</span>
+        )}
+      </div>
+    </section>
+  );
+}
 
-          <div className="well-foot">
-            <select
-              className="input input-sm"
-              aria-label="Training data source"
-              value={draft.inputMode}
-              onChange={(e) => {
-                const mode = e.target.value as SetupDraft["inputMode"];
-                onChangeDraft({ inputMode: mode });
-              }}
-            >
-              <option value="upload">Local File</option>
-              <option value="paste">Q&amp;A / Paste</option>
-              <option value="hub">Hugging Face</option>
-              <option value="documents">Documents (PDF, DOCX)</option>
-            </select>
-            {draft.inputMode === "upload" && (
+// ------------------------------------------------------------------ the chosen source
+
+function useDataPreview(draft: SetupDraft): Rows {
+  const { client, usable } = useApp();
+  const [state, setState] = useState<Rows>({ data: null, error: null, refusal: null });
+  const src = draft.source;
+  const body = useMemo((): Record<string, unknown> | null => {
+    const columns = Object.keys(draft.columns).length ? draft.columns : undefined;
+    if (src?.type === "file") return { source: src.path, columns };
+    if (src?.type === "hub" && src.id.trim()) return { source: src.id.trim(), columns };
+    if (src?.type === "sample") return { source: SAMPLE_SPEC, columns };
+    if (src?.type === "text" && draft.rawText.trim()) return { source_text: draft.rawText, source_name: src.format, columns };
+    return null;
+  }, [src, draft.columns, draft.rawText]);
+  const key = JSON.stringify(body);
+  useEffect(() => {
+    if (!body) {
+      setState({ data: null, error: null, refusal: null });
+      return;
+    }
+    let live = true;
+    const t = setTimeout(() => {
+      client.dataPreview(body).then(
+        (data) => live && setState({ data, error: null, refusal: null }),
+        (err) => live && setState({ data: null, error: errorText(err), refusal: err instanceof ApiError ? (err.refusal ?? null) : null }),
+      );
+    }, 350);
+    return () => {
+      live = false;
+      clearTimeout(t);
+    };
+    // `usable`: rows refused for want of an add-on are read again once it can be used.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [client, key, usable]);
+  return state;
+}
+
+function SourceEditor({
+  draft,
+  setDraft,
+  rows,
+  engineSaid,
+}: {
+  draft: SetupDraft;
+  setDraft: Dispatch<SetStateAction<SetupDraft>>;
+  rows: Rows;
+  /** The page already says the training engine is missing. */
+  engineSaid: boolean;
+}) {
+  const src = draft.source;
+  const [showRows, setShowRows] = useState(false);
+  if (!src) return null;
+
+  if (src.type === "pairs") {
+    return (
+      <section className="panel" aria-label="Typed examples">
+        <div className="panel-head">
+          <h2>Your Examples</h2>
+          <span className="muted">A question, and the answer the trained model should give.</span>
+        </div>
+        <div className="pairs">
+          {draft.pairs.map((p, i) => (
+            <div key={p.id} className="pair">
+              <textarea
+                className="input"
+                rows={2}
+                placeholder="Question"
+                aria-label={`Question ${i + 1}`}
+                value={p.prompt}
+                onChange={(e) => setDraft((d) => ({ ...d, pairs: d.pairs.map((x) => (x.id === p.id ? { ...x, prompt: e.target.value } : x)) }))}
+              />
+              <textarea
+                className="input"
+                rows={2}
+                placeholder="Answer"
+                aria-label={`Answer ${i + 1}`}
+                value={p.completion}
+                onChange={(e) => setDraft((d) => ({ ...d, pairs: d.pairs.map((x) => (x.id === p.id ? { ...x, completion: e.target.value } : x)) }))}
+              />
               <button
                 type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => fileInputRef.current?.click()}
+                className="icon-btn"
+                aria-label={`Remove example ${i + 1}`}
+                disabled={draft.pairs.length === 1}
+                onClick={() => setDraft((d) => ({ ...d, pairs: d.pairs.filter((x) => x.id !== p.id) }))}
               >
-                Choose…
+                <IconX size={14} />
               </button>
-            )}
-          </div>
-        </div>
-
-        {/* Well 2: Held-Out Verdict Split */}
-        <div className="data-well">
-          <div className="well-top">
-            <span>Held-Out Verdict</span>
-            <span
-              className={
-                draft.evalMode === "none"
-                  ? "muted"
-                  : detectedRows !== null && detectedRows < 30 && !hasRlEnv
-                    ? "tone-warn"
-                    : "tone-good"
-              }
-            >
-              {draft.evalMode === "none"
-                ? "Skipped"
-                : detectedRows !== null && detectedRows < 30 && !hasRlEnv
-                  ? "Small dataset"
-                  : "Automatic"}
-            </span>
-          </div>
-
-          <div className="well-center">
-            <span className="well-icon is-neutral">
-              <IconCheck size={17} />
-            </span>
-            <div className="well-main-val">
-              {draft.evalMode === "fast"
-                ? "Auto · In-Process Verdict"
-                : draft.evalMode === "strict"
-                  ? "Strict · Full Export Eval"
-                  : "Skip Held-Out Verdict"}
             </div>
-            <div className="well-sub-val">{well2SubLabel}</div>
-          </div>
+          ))}
+        </div>
+        <button type="button" className="btn btn-sm" onClick={() => setDraft((d) => ({ ...d, pairs: [...d.pairs, newPair()] }))}>
+          Add Example
+        </button>
+      </section>
+    );
+  }
 
-          <div className="well-foot">
+  if (src.type === "text") {
+    return (
+      <section className="panel" aria-label="Pasted examples">
+        <div className="panel-head">
+          <h2>Paste Your Examples</h2>
+          <select
+            className="select select-auto"
+            aria-label="Format"
+            value={src.format}
+            onChange={(e) => setDraft((d) => ({ ...d, source: { type: "text", format: e.target.value as "source.jsonl" | "source.csv" | "source.txt" } }))}
+          >
+            <option value="source.jsonl">JSON Lines</option>
+            <option value="source.csv">CSV</option>
+            <option value="source.txt">Plain text</option>
+          </select>
+        </div>
+        <textarea
+          className="input code-edit"
+          rows={10}
+          spellCheck={false}
+          aria-label="Examples"
+          value={draft.rawText}
+          onChange={(e) => setDraft((d) => ({ ...d, rawText: e.target.value }))}
+        />
+        {rows.data && <ColumnsPanel data={rows.data} draft={draft} setDraft={setDraft} />}
+      </section>
+    );
+  }
+
+  if (src.type === "hub") return <HubPicker draft={draft} setDraft={setDraft} rows={rows} engineSaid={engineSaid} />;
+  if (src.type === "environment") return <EnvironmentPicker draft={draft} setDraft={setDraft} />;
+  if (src.type === "documents") return <DocumentsPanel draft={draft} setDraft={setDraft} />;
+
+  // A file or the sample: its rows and columns, one click away.
+  if (!rows.data) return null;
+  return (
+    <section className="panel is-quiet" aria-label="Rows">
+      <div className="panel-head">
+        <h2>
+          {plural(rows.data.rows, "row")}
+          {rows.data.shape ? <span className="muted"> · read as {words(rows.data.shape)}</span> : null}
+        </h2>
+        <button type="button" className="link" onClick={() => setShowRows((v) => !v)}>
+          {showRows ? "Hide Rows" : "Show Rows and Columns"}
+        </button>
+      </div>
+      {(showRows || !rows.data.shape) && <ColumnsPanel data={rows.data} draft={draft} setDraft={setDraft} />}
+    </section>
+  );
+}
+
+/** The rows as training reads them, and which column fills which field (Change Columns). */
+export function ColumnsPanel({
+  data,
+  draft,
+  setDraft,
+}: {
+  data: DataPreviewResponse;
+  draft: { columns: Record<string, string> };
+  setDraft: (update: (d: SetupDraft) => SetupDraft) => void;
+}) {
+  const readAs = useMemo(() => {
+    const out: Record<string, string> = {};
+    for (const [field, column] of Object.entries(data.read || {})) out[column] = field;
+    return out;
+  }, [data.read]);
+  const current = Object.keys(draft.columns).length ? draft.columns : readAs;
+  const sample = data.sample.slice(0, 5);
+  const shownColumns = sample.length ? Array.from(new Set(sample.flatMap((r) => Object.keys(r)))).slice(0, 6) : [];
+
+  return (
+    <div className="columns-panel">
+      {!data.shape && (
+        <div className="banner banner-warn">
+          These columns are not ones training knows. Say which column is the question and which the answer.
+        </div>
+      )}
+      <div className="column-map">
+        {data.columns.map((col) => (
+          <label key={col} className="column-map-row">
+            <span className="mono truncate">{col}</span>
             <select
-              className="input input-sm"
-              aria-label="Held-out verdict mode"
-              value={draft.evalMode}
+              className="select"
+              value={current[col] ?? ""}
               onChange={(e) =>
-                onChangeDraft({ evalMode: e.target.value as SetupDraft["evalMode"] })
+                setDraft((d) => {
+                  const next = { ...current };
+                  if (e.target.value) next[col] = e.target.value;
+                  else delete next[col];
+                  return { ...d, columns: next };
+                })
               }
             >
-              <option value="fast">Auto — Fast in-process</option>
-              <option value="strict">Strict — Fresh 16-bit verification</option>
-              <option value="none">None — Skip verdict</option>
-            </select>
-          </div>
-        </div>
-
-        {/* Well 3: Training Objective */}
-        <div className="data-well">
-          <div className="well-top">
-            <span>Objective</span>
-            <span className="muted">
-              {draft.goal === "auto" ? "Auto-detected" : "Manual"}
-            </span>
-          </div>
-
-          <div className="well-center">
-            <span className="well-icon is-neutral">
-              <IconPlay size={16} />
-            </span>
-            <div className="well-main-val">{activeGoal.label}</div>
-            <div className="well-sub-val">
-              {dataPreview?.shape
-                ? SHAPE_LABELS[dataPreview.shape] || dataPreview.shape
-                : activeGoal.detail}
-            </div>
-          </div>
-
-          <div className="well-foot">
-            <select
-              className="input input-sm"
-              aria-label="Training objective"
-              value={draft.goal}
-              onChange={(e) => {
-                const nextGoal = e.target.value as SetupDraft["goal"];
-                const patch: Partial<SetupDraft> = { goal: nextGoal };
-                if (nextGoal === "grpo" && !draft.rlEnvironment && !draft.rlReward) {
-                  patch.rlEnvironment = "env:math-verify";
-                  setRlMode("env");
-                }
-                if (nextGoal === "distill" && !draft.teacherModel) {
-                  patch.teacherModel = "Qwen/Qwen3-8B";
-                }
-                onChangeDraft(patch);
-              }}
-            >
-              {GOAL_OPTIONS.map((g) => (
-                <option key={g.id} value={g.id}>
-                  {g.label}
+              <option value="">Not used</option>
+              {data.targets.map((t) => (
+                <option key={t} value={t}>
+                  {t}
                 </option>
               ))}
             </select>
-          </div>
-        </div>
+          </label>
+        ))}
       </div>
-
-      {/* Contextual Distill Teacher Configuration */}
-      {draft.goal === "distill" && (
-        <section className="panel">
-          <div className="panel-head">
-            <h2>Distillation Teacher Model</h2>
-            <span className="muted">Required for --goal distill</span>
-          </div>
-          <div className="grid-2">
-            <label className="field">
-              <span>Teacher model (Hugging Face ID or local path)</span>
-              <input
-                className="input"
-                placeholder="e.g. Qwen/Qwen3-8B or meta-llama/Llama-3.1-8B-Instruct"
-                value={draft.teacherModel}
-                onChange={(e) => onChangeDraft({ teacherModel: e.target.value })}
-              />
-            </label>
-            <div className="field">
-              <span>Quick teacher picks</span>
-              <div className="chip-row">
-                {["Qwen/Qwen3-8B", "Qwen/Qwen3-14B", "Qwen/Qwen3-32B"].map((id) => (
-                  <button
-                    key={id}
-                    type="button"
-                    className={`compare-chip ${draft.teacherModel === id ? "is-active" : ""}`}
-                    onClick={() => onChangeDraft({ teacherModel: id })}
-                  >
-                    {id.split("/").pop()}
-                  </button>
+      {Object.keys(draft.columns).length > 0 && (
+        <button type="button" className="link" onClick={() => setDraft((d) => ({ ...d, columns: {} }))}>
+          Read the Columns as Training Would
+        </button>
+      )}
+      {sample.length > 0 && (
+        <div className="table-wrap">
+          <table className="table">
+            <thead>
+              <tr>
+                {shownColumns.map((c) => (
+                  <th key={c}>{c}</th>
                 ))}
-              </div>
-            </div>
-          </div>
-        </section>
-      )}
-
-      {/* Contextual RL (GRPO) Environment or Reward Configuration */}
-      {draft.goal === "grpo" && (
-        <section className="panel">
-          <div className="panel-head">
-            <h2>RL (GRPO) Environment &amp; Reward</h2>
-            <div className="segmented segmented-sm">
-              <button
-                type="button"
-                className={`seg-btn ${rlMode === "env" ? "is-active" : ""}`}
-                onClick={() => {
-                  setRlMode("env");
-                  onChangeDraft({
-                    rlEnvironment: draft.rlEnvironment || "env:math-verify",
-                    rlReward: "",
-                  });
-                }}
-              >
-                Managed Environment
-              </button>
-              <button
-                type="button"
-                className={`seg-btn ${rlMode === "reward" ? "is-active" : ""}`}
-                onClick={() => {
-                  setRlMode("reward");
-                  onChangeDraft({
-                    rlEnvironment: "",
-                    rlReward: draft.rlReward || "trl:accuracy_reward",
-                  });
-                }}
-              >
-                Prompt Data + Reward
-              </button>
-            </div>
-          </div>
-
-          {rlMode === "env" ? (
-            <div className="grid-2">
-              <label className="field">
-                <span>Built-in starter environment</span>
-                <select
-                  className="input"
-                  value={
-                    BUILTIN_RL_ENVIRONMENTS.some((e) => e.spec === draft.rlEnvironment)
-                      ? draft.rlEnvironment
-                      : ""
-                  }
-                  onChange={(e) => {
-                    if (e.target.value) onChangeDraft({ rlEnvironment: e.target.value });
-                  }}
-                >
-                  <option value="">Custom env:/vf:/harbor: spec…</option>
-                  {BUILTIN_RL_ENVIRONMENTS.map((env) => (
-                    <option key={env.spec} value={env.spec}>
-                      {env.label} — {env.detail}
-                    </option>
+              </tr>
+            </thead>
+            <tbody>
+              {sample.map((row, i) => (
+                <tr key={i}>
+                  {shownColumns.map((c) => (
+                    <td key={c} className="cell-text">
+                      {typeof row[c] === "string" ? (row[c] as string) : JSON.stringify(row[c] ?? "")}
+                    </td>
                   ))}
-                </select>
-              </label>
-              <label className="field">
-                <span>Environment spec (env:, vf:, or harbor:)</span>
-                <input
-                  className="input mono-area"
-                  placeholder="env:math-verify or vf:wordle"
-                  value={draft.rlEnvironment}
-                  onChange={(e) => onChangeDraft({ rlEnvironment: e.target.value })}
-                />
-              </label>
-            </div>
-          ) : (
-            <div className="grid-2">
-              <label className="field">
-                <span>Reward verifier preset</span>
-                <select
-                  className="input"
-                  value={
-                    BUILTIN_RL_REWARDS.some((r) => r.spec === draft.rlReward)
-                      ? draft.rlReward
-                      : ""
-                  }
-                  onChange={(e) => {
-                    if (e.target.value) onChangeDraft({ rlReward: e.target.value });
-                  }}
-                >
-                  <option value="">Custom reward spec…</option>
-                  {BUILTIN_RL_REWARDS.map((r) => (
-                    <option key={r.spec} value={r.spec}>
-                      {r.label} — {r.detail}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="field">
-                <span>Reward specification (--reward)</span>
-                <input
-                  className="input mono-area"
-                  placeholder="trl:accuracy_reward, format-invariants, or reward.py:score"
-                  value={draft.rlReward}
-                  onChange={(e) => onChangeDraft({ rlReward: e.target.value })}
-                />
-              </label>
-            </div>
-          )}
-        </section>
-      )}
-
-      {uploadPct !== null && (
-        <div className="progress-track">
-          <div className="progress-fill" style={{ width: `${Math.round(uploadPct * 100)}%` }} />
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       )}
-      {uploadError && <div className="banner banner-bad">{uploadError}</div>}
-      {dataPreviewErr && <div className="banner banner-warn">{dataPreviewErr}</div>}
+    </div>
+  );
+}
 
-      {/* Contextual Source Editor Drawer */}
-      {draft.inputMode === "paste" && (
-        <section className="panel">
-          <div className="panel-head">
-            <div className="segmented segmented-sm">
-              <button
-                type="button"
-                className={`seg-btn ${draft.pasteSubMode === "qa" ? "is-active" : ""}`}
-                onClick={() => onChangeDraft({ pasteSubMode: "qa" })}
-              >
-                Q&amp;A Editor ({draft.qaPairs.length})
-              </button>
-              <button
-                type="button"
-                className={`seg-btn ${draft.pasteSubMode === "raw" ? "is-active" : ""}`}
-                onClick={() => onChangeDraft({ pasteSubMode: "raw" })}
-              >
-                Raw JSONL / CSV
-              </button>
-            </div>
-            <div className="btn-group">
-              <button type="button" className="btn btn-ghost btn-sm" onClick={loadSampleProject}>
-                Load Sample ({SAMPLE_QA.length} rows)
-              </button>
-              {draft.pasteSubMode === "qa" && (
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => {
-                    setShowAllQa(true);
-                    onChangeDraft({
-                      qaPairs: [
-                        ...draft.qaPairs,
-                        { id: `qa-${Date.now()}`, system: "", prompt: "", completion: "" },
-                      ],
-                    });
-                  }}
-                >
-                  <IconPlus size={13} />
-                  Add Pair
-                </button>
-              )}
-            </div>
-          </div>
-
-          {draft.pasteSubMode === "qa" ? (
-            <div className="stack-sm">
-              {visibleQaPairs.map((pair, index) => (
-                <div key={pair.id} className="qa-card">
-                  <div className="row-between">
-                    <span className="muted">Example {index + 1}</span>
-                    {draft.qaPairs.length > 1 && (
-                      <button
-                        type="button"
-                        className="icon-btn-subtle"
-                        aria-label={`Remove example ${index + 1}`}
-                        onClick={() =>
-                          onChangeDraft({
-                            qaPairs: draft.qaPairs.filter((p) => p.id !== pair.id),
-                          })
-                        }
-                      >
-                        <IconTrash size={13} />
-                      </button>
-                    )}
-                  </div>
-                  <div className="grid-2">
-                    <textarea
-                      className="input"
-                      rows={2}
-                      placeholder="User prompt / question…"
-                      value={pair.prompt}
-                      onChange={(e) =>
-                        onChangeDraft({
-                          qaPairs: draft.qaPairs.map((p) =>
-                            p.id === pair.id ? { ...p, prompt: e.target.value } : p,
-                          ),
-                        })
-                      }
-                    />
-                    <textarea
-                      className="input"
-                      rows={2}
-                      placeholder="Desired assistant response…"
-                      value={pair.completion}
-                      onChange={(e) =>
-                        onChangeDraft({
-                          qaPairs: draft.qaPairs.map((p) =>
-                            p.id === pair.id ? { ...p, completion: e.target.value } : p,
-                          ),
-                        })
-                      }
-                    />
-                  </div>
-                </div>
-              ))}
-              {draft.qaPairs.length > 6 && (
-                <button
-                  type="button"
-                  className="btn btn-ghost btn-sm"
-                  style={{ alignSelf: "flex-start" }}
-                  onClick={() => setShowAllQa((v) => !v)}
-                >
-                  {showAllQa
-                    ? "Show fewer examples"
-                    : `Show all ${draft.qaPairs.length} examples`}
-                </button>
-              )}
-            </div>
-          ) : (
-            <div className="stack-sm">
-              <select
-                className="input input-sm"
-                style={{ maxWidth: 200 }}
-                value={draft.rawFormat}
-                onChange={(e) =>
-                  onChangeDraft({ rawFormat: e.target.value as SetupDraft["rawFormat"] })
-                }
-              >
-                <option value="source.jsonl">JSONL (recommended)</option>
-                <option value="source.csv">CSV</option>
-                <option value="source.txt">Plain Text</option>
-              </select>
-              <textarea
-                className="input mono-area"
-                rows={5}
-                placeholder='{"prompt": "Question...", "completion": "Answer..."}'
-                value={draft.rawText}
-                onChange={(e) => onChangeDraft({ rawText: e.target.value })}
-              />
-            </div>
-          )}
-        </section>
-      )}
-
-      {draft.inputMode === "hub" && (
-        <section className="panel">
-          <div className="panel-head">
-            <h2>Hugging Face Dataset</h2>
-          </div>
-          <div className="grid-2">
-            <label className="field">
-              <span>Dataset repository ID</span>
-              <input
-                className="input"
-                placeholder="e.g. tatsu-lab/alpaca or HuggingFaceH4/ultrafeedback_binarized"
-                value={draft.hubDataset}
-                onChange={(e) => onChangeDraft({ hubDataset: e.target.value })}
-              />
-            </label>
-            <label className="field">
-              <span>Search Hugging Face Hub</span>
-              <div className="row-inline-gap">
-                <input
-                  className="input"
-                  placeholder="Search datasets…"
-                  value={hubQuery}
-                  onChange={(e) => setHubQuery(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      void searchHub();
-                    }
-                  }}
-                />
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  disabled={hubSearching}
-                  onClick={() => void searchHub()}
-                >
-                  {hubSearching ? "…" : "Search"}
-                </button>
-              </div>
-            </label>
-          </div>
-          {hubResults.length > 0 && (
-            <div className="hub-list">
-              {hubResults.slice(0, 6).map((ds) => (
-                <button
-                  key={ds.id}
-                  type="button"
-                  className="hub-row"
-                  onClick={() =>
-                    onChangeDraft({
-                      hubDataset: ds.id,
-                      project: draft.project || ds.id.split("/").pop() || "",
-                    })
-                  }
-                >
-                  <span className="strong">{ds.id}</span>
-                  <span className="muted">
-                    {ds.downloads ? `${ds.downloads.toLocaleString()} downloads` : ""}
-                  </span>
-                </button>
-              ))}
-            </div>
-          )}
-        </section>
-      )}
-
-      {draft.inputMode === "documents" && (
-        <section className="panel">
-          <div className="panel-head">
-            <h2>Turn Documents into Training Examples</h2>
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={() => docInputRef.current?.click()}
-            >
-              {draft.uploadedDoc ? "Replace Document…" : "Choose PDF / DOCX…"}
-            </button>
-          </div>
-          <div className="grid-2">
-            <label className="field">
-              <span>Local generator model</span>
-              <select
-                className="input"
-                value={draft.docLocalModel}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  const isOllama =
-                    Array.isArray(localModels?.ollama) &&
-                    localModels.ollama.some((m) => m.id === val);
-                  onChangeDraft({
-                    docLocalModel: val,
-                    docBackend: isOllama ? "ollama" : "transformers",
-                  });
-                }}
-              >
-                <option value="">Select a local model…</option>
-                {Array.isArray(localModels?.ollama) && localModels.ollama.length > 0 && (
-                  <optgroup label="Installed in Ollama">
-                    {localModels.ollama.map((m) => (
-                      <option key={`ollama-${m.id}`} value={m.id}>
-                        Ollama: {m.id}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-                {Array.isArray(localModels?.cached_hf) && localModels.cached_hf.length > 0 && (
-                  <optgroup label="Downloaded Local Models">
-                    {localModels.cached_hf.map((m) => (
-                      <option key={`hf-${m.id}`} value={m.spec || m.id}>
-                        Local: {m.id}
-                      </option>
-                    ))}
-                  </optgroup>
-                )}
-                <optgroup label="Starting Models">
-                  {models.slice(0, 6).map((m) => (
-                    <option key={`cat-${m.id}`} value={m.id}>
-                      {m.name || m.id}
-                    </option>
-                  ))}
-                </optgroup>
-              </select>
-            </label>
-            <div className="grid-2-tight">
-              <label className="field">
-                <span>Max tokens (max_new_tokens)</span>
-                <input
-                  className="input"
-                  type="number"
-                  min={64}
-                  max={8192}
-                  step={64}
-                  value={draft.docMaxTokens}
-                  onChange={(e) =>
-                    onChangeDraft({ docMaxTokens: Math.max(64, Number(e.target.value) || 1024) })
-                  }
-                />
-              </label>
-              <label className="field">
-                <span>Passes per chunk (samples)</span>
-                <input
-                  className="input"
-                  type="number"
-                  min={1}
-                  max={8}
-                  value={draft.docSamples}
-                  onChange={(e) =>
-                    onChangeDraft({ docSamples: Math.max(1, Number(e.target.value) || 1) })
-                  }
-                />
-              </label>
-            </div>
-          </div>
-          <p className="muted" style={{ fontSize: 12 }}>
-            Generates ~25 Q&amp;A pairs per document pass locally using your selected model.
-          </p>
-        </section>
-      )}
-
-      {showRowPreview && dataPreview && (
-        <section className="panel">
-          <div className="panel-head">
-            <div className="row-inline-gap">
-              <strong>Detected format:</strong>
-              <span>{SHAPE_LABELS[dataPreview.shape || ""] || dataPreview.shape || "Examples"}</span>
-              {typeof dataPreview.rows === "number" && (
-                <span className="pill pill-neutral">{dataPreview.rows.toLocaleString()} rows</span>
-              )}
-            </div>
-            <button type="button" className="link-btn" onClick={() => setShowRowPreview(false)}>
-              Close preview
-            </button>
-          </div>
-          {dataPreview.targets && dataPreview.targets.length > 0 && dataPreview.columns && (
-            <div className="grid-2-tight">
-              {dataPreview.targets.map((t) => (
-                <label key={t} className="field">
-                  <span>{TARGET_LABELS[t] || t}</span>
-                  <select
-                    className="input input-sm"
-                    value={draft.columns[t] || dataPreview.mapping?.[t] || ""}
-                    onChange={(e) =>
-                      onChangeDraft({ columns: { ...draft.columns, [t]: e.target.value } })
-                    }
-                  >
-                    <option value="">Auto ({dataPreview.mapping?.[t] || "detect"})</option>
-                    {dataPreview.columns!.map((c) => (
-                      <option key={c} value={c}>
-                        {c}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              ))}
-            </div>
-          )}
-          {dataPreview.sample && dataPreview.sample.length > 0 && (
-            <div className="table-scroll">
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    {Object.keys(dataPreview.sample[0])
-                      .slice(0, 4)
-                      .map((k) => (
-                        <th key={k}>{k}</th>
-                      ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {dataPreview.sample.slice(0, 3).map((row, idx) => (
-                    <tr key={idx}>
-                      {Object.keys(dataPreview.sample![0])
-                        .slice(0, 4)
-                        .map((k) => (
-                          <td key={k}>{String(row[k] ?? "").slice(0, 120)}</td>
-                        ))}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </section>
-      )}
-
-      {/* ==================== LOWER SPLIT: MODEL & PARAMS + STICKY RUN PREVIEW ==================== */}
-      <div className="setup-lower">
-        <div className="stack-sm">
-          <div className="section-kicker" style={{ marginTop: 0 }}>
-            <span>Model &amp; Parameters</span>
-            <div className="row-inline-gap">
-              <div className="segmented segmented-sm" role="radiogroup" aria-label="Parameter level">
-                <button
-                  type="button"
-                  className={`seg-btn ${paramMode === "basic" ? "is-active" : ""}`}
-                  onClick={() => setParamMode("basic")}
-                >
-                  Basic
-                </button>
-                <button
-                  type="button"
-                  className={`seg-btn ${paramMode === "advanced" ? "is-active" : ""}`}
-                  onClick={() => setParamMode("advanced")}
-                >
-                  Advanced
-                </button>
-              </div>
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm"
-                onClick={() => onOpenInspector("yaml")}
-              >
-                All (YAML)
-              </button>
-            </div>
-          </div>
-
-          <div className="apple-group-box">
-            <div className="g-row">
-              <div className="g-label">Project name</div>
-              <div>
-                <input
-                  className="input input-sm"
-                  style={{ maxWidth: 320 }}
-                  placeholder="Untitled project"
-                  value={draft.project}
-                  onChange={(e) => onChangeDraft({ project: e.target.value })}
-                />
-              </div>
-              <span />
-            </div>
-
-            <div className="g-row">
-              <div className="g-label">Starting model</div>
-              <div>
-                <div className="g-val">{selectedModelEntry?.name || draft.model}</div>
-                <div className="g-meta">
-                  {draft.model}
-                  {selectedModelEntry?.size_label ? ` · ${selectedModelEntry.size_label}` : ""}
-                  {selectedFit?.fit === "fits" && (
-                    <span className="tone-good" style={{ fontWeight: 550 }}>
-                      {" "}
-                      · Fits cleanly
-                    </span>
-                  )}
-                  {selectedFit?.fit === "fits_low_memory" && (
-                    <span className="tone-warn" style={{ fontWeight: 550 }}>
-                      {" "}
-                      · Fits in 4-bit
-                    </span>
-                  )}
-                  {selectedFit?.fit === "too_big" && (
-                    <span className="tone-bad" style={{ fontWeight: 550 }}>
-                      {" "}
-                      · Tight on memory
-                    </span>
-                  )}
-                </div>
-              </div>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => setShowModelPicker((v) => !v)}
-              >
-                {showModelPicker ? "Done" : "Change…"}
-              </button>
-            </div>
-
-            {showModelPicker && (
-              <div className="model-quick-popover">
-                <div className="row-between">
-                  <input
-                    className="input input-sm"
-                    style={{ maxWidth: 320 }}
-                    placeholder="Hugging Face ID or local folder…"
-                    value={draft.model}
-                    onChange={(e) => onChangeDraft({ model: e.target.value })}
-                  />
-                  <button type="button" className="link-btn" onClick={onOpenModels}>
-                    Browse all models →
-                  </button>
-                </div>
-                <div className="quick-models">
-                  {models.slice(0, 6).map((m) => {
-                    const fit = fitByModel.get(m.id);
-                    const active = draft.model === m.id;
-                    return (
-                      <button
-                        key={m.id}
-                        type="button"
-                        className={`model-chip ${active ? "is-active" : ""}`}
-                        onClick={() => {
-                          onChangeDraft({ model: m.id });
-                          setShowModelPicker(false);
-                        }}
-                      >
-                        <span className="model-chip-name">{m.name || m.id}</span>
-                        <span className="model-chip-meta">
-                          {m.size_label}
-                          {fit?.fit === "fits" ? " · Fits" : fit?.fit === "too_big" ? " · Tight" : ""}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-
-            <div className="g-row">
-              <div className="g-label">Training depth</div>
-              <div>
-                <div className="segmented segmented-sm" role="radiogroup" aria-label="Training depth">
-                  {(["fast", "balanced", "best", "low-memory"] as const).map((id) => (
-                    <button
-                      key={id}
-                      type="button"
-                      className={`seg-btn ${draft.preset === id ? "is-active" : ""}`}
-                      onClick={() =>
-                        onChangeDraft({
-                          preset: id,
-                          adaptation: id === "low-memory" ? "qlora" : draft.adaptation,
-                        })
-                      }
-                    >
-                      {DEPTH_META[id].label}
-                    </button>
-                  ))}
-                </div>
-                <div className="g-meta">{depthInfo.desc}</div>
-              </div>
-              <span />
-            </div>
-
-            {/* Inline Advanced Grid — exact schema keys only */}
-            {paramMode === "advanced" && (
-              <div className="adv-grid">
-                <label className="field">
-                  <span>Learning rate</span>
-                  <input
-                    className="input input-sm mono-area"
-                    placeholder="2e-4"
-                    value={lrValue}
-                    onChange={(e) => setOverride("training.learning_rate", e.target.value)}
-                  />
-                </label>
-                <label className="field">
-                  <span>LoRA rank (r)</span>
-                  <input
-                    className="input input-sm mono-area"
-                    placeholder="16"
-                    value={loraRValue}
-                    onChange={(e) => setOverride("lora.r", e.target.value)}
-                  />
-                </label>
-                <label className="field">
-                  <span>Per-device batch</span>
-                  <input
-                    className="input input-sm mono-area"
-                    placeholder="2"
-                    value={batchValue}
-                    onChange={(e) =>
-                      setOverride("training.per_device_train_batch_size", e.target.value)
-                    }
-                  />
-                </label>
-                <label className="field">
-                  <span>Adaptation</span>
-                  <select
-                    className="input input-sm"
-                    value={draft.adaptation}
-                    onChange={(e) =>
-                      onChangeDraft({ adaptation: e.target.value as SetupDraft["adaptation"] })
-                    }
-                  >
-                    <option value="qlora">4-bit QLoRA</option>
-                    <option value="lora">16-bit LoRA</option>
-                    <option value="full">Full Fine-Tune</option>
-                  </select>
-                </label>
-                <label className="field">
-                  <span>Engine</span>
-                  <select
-                    className="input input-sm"
-                    value={draft.engine}
-                    onChange={(e) =>
-                      onChangeDraft({ engine: e.target.value as SetupDraft["engine"] })
-                    }
-                  >
-                    <option value="actuator">Actuator (auto)</option>
-                    <option value="mlx">Apple MLX</option>
-                    <option value="unsloth">Unsloth</option>
-                    <option value="trl">TRL</option>
-                  </select>
-                </label>
-                <label className="field">
-                  <span>Closed-loop control</span>
-                  <select
-                    className="input input-sm"
-                    value={
-                      draft.controlAdaptiveKl
-                        ? "kl"
-                        : draft.controlSafetyGuard
-                          ? "guard"
-                          : "off"
-                    }
-                    onChange={(e) => {
-                      const v = e.target.value;
-                      if (v === "kl") {
-                        onChangeDraft({
-                          controlSafetyGuard: true,
-                          controlAdaptiveKl: true,
-                          controlPreserveKl: draft.controlPreserveKl || "0.1",
-                          controlAdaptiveKlTarget: draft.controlAdaptiveKlTarget || "0.15",
-                        });
-                      } else if (v === "guard") {
-                        onChangeDraft({
-                          controlSafetyGuard: true,
-                          controlAdaptiveKl: false,
-                        });
-                      } else {
-                        onChangeDraft({
-                          controlSafetyGuard: false,
-                          controlAdaptiveKl: false,
-                          controlPreserveKl: "",
-                        });
-                      }
-                    }}
-                  >
-                    <option value="guard">Safety Interlock</option>
-                    <option value="kl">Adaptive KL Anchor</option>
-                    <option value="off">Off</option>
-                  </select>
-                </label>
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* Sticky Run Preview Card — Live Values Only, Errors Surfaced Right Above CTA */}
-        <aside className="run-summary">
-          <div className="rs-head">
-            <span className="rs-title">Run Preview</span>
-            <span
-              className={`pill ${
-                refused || previewError || selectedFit?.fit === "too_big"
-                  ? "pill-bad"
-                  : noEngineInstalled
-                    ? "pill-warn"
-                    : previewLoading || !canTrain
-                      ? "pill-neutral"
-                      : "pill-good"
-              }`}
-            >
-              {previewLoading
-                ? "Checking…"
-                : refused || previewError
-                  ? "Needs fix"
-                  : noEngineInstalled
-                    ? "Engine missing"
-                    : selectedFit?.fit === "too_big"
-                      ? "Tight VRAM"
-                      : !canTrain
-                        ? "Add data"
-                        : peakGib !== undefined && hostMem
-                          ? `Fits · ${memPct}%`
-                          : "Ready"}
-            </span>
-          </div>
-
-          <div>
-            <div className="row-between" style={{ fontSize: 12, marginBottom: 6 }}>
-              <span className="muted">Estimated peak memory</span>
-              <strong>
-                {estPeakGib !== undefined
-                  ? `${peakGib === undefined ? "~" : ""}${estPeakGib.toFixed(1)} GB${hostMem ? ` / ${Math.round(hostMem)} GB` : ""}`
-                  : hostMem
-                    ? `${Math.round(hostMem)} GB available`
-                    : "Pending"}
-              </strong>
-            </div>
-            {estPeakGib !== undefined && hostMem && (
-              <div className="sb-mini-bar is-good" style={{ marginTop: 0, height: 6 }}>
-                <span style={{ width: `${memPct}%` }} />
-              </div>
-            )}
-          </div>
-
-          <div className="rs-kv">
-            <div className="rs-kv-row">
-              <span>Engine</span>
-              <strong className={noEngineInstalled ? "tone-warn" : undefined}>
-                {resolvedEngineLabel}
-              </strong>
-            </div>
-            <div className="rs-kv-row">
-              <span>Method</span>
-              <strong>{resolvedMethodLabel}</strong>
-            </div>
-            <div className="rs-kv-row">
-              <span>Planned length</span>
-              <strong>{plannedLengthLabel}</strong>
-            </div>
-            <div className="rs-kv-row">
-              <span>Data split</span>
-              <strong>{splitSummaryLabel}</strong>
-            </div>
-            <div className="rs-kv-row">
-              <span>Verdict check</span>
-              <strong>
-                {draft.evalMode === "fast"
-                  ? "Fast in-process"
-                  : draft.evalMode === "strict"
-                    ? "Strict export"
-                    : "Skipped"}
-              </strong>
-            </div>
-            <div className="rs-kv-row">
-              <span>Settings</span>
-              <strong>{changedCount > 0 ? `${changedCount} customized` : "Defaults"}</strong>
-            </div>
-          </div>
-
-          {inlineSummaryError && (
-            <div className="rs-inline-error" role="alert">
-              <IconAlert size={14} />
-              <span>{inlineSummaryError}</span>
-            </div>
-          )}
-
-          {noEngineInstalled && (
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              style={{ width: "100%" }}
-              onClick={onOpenAddons}
-            >
-              Install Engine in Add-ons
-            </button>
-          )}
-
-          {draft.inputMode === "documents" ? (
-            <button
-              type="button"
-              className="rs-start-btn"
-              disabled={!canTrain || submitting}
-              onClick={() => {
-                if (documentsAddon && !documentsAddon.installed) {
-                  onRequestAddon("documents", () => void onStartGenerateDocs());
-                } else {
-                  void onStartGenerateDocs();
-                }
-              }}
-            >
-              <IconPlay size={14} />
-              {submitting ? "Starting…" : "Generate Examples"}
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="rs-start-btn"
-              disabled={!canTrain || submitting || Boolean(refused) || Boolean(previewError)}
-              onClick={() => void onStartTrain()}
-            >
-              <IconPlay size={14} />
-              {submitting ? "Starting…" : "Start Training"}
-            </button>
-          )}
-
-          <div className="rs-yaml-row">
-            <button type="button" className="link-btn" onClick={() => onOpenInspector("settings")}>
-              Open Inspector
-            </button>
-            <button
-              type="button"
-              className="link-btn"
-              onClick={() => setParamMode(paramMode === "advanced" ? "basic" : "advanced")}
-            >
-              {paramMode === "advanced" ? "Hide Advanced" : "Tune parameters"}
-            </button>
-          </div>
-        </aside>
+/** A built-in environment, from the server's list: tasks the model tries and a checker scores. */
+function EnvironmentPicker({ draft, setDraft }: { draft: SetupDraft; setDraft: Dispatch<SetStateAction<SetupDraft>> }) {
+  const { environments } = useApp();
+  const spec = draft.source?.type === "environment" ? draft.source.spec : "";
+  return (
+    <section className="panel" aria-label="Built-in environment">
+      <div className="panel-head">
+        <h2>A Built-in Environment</h2>
+        <span className="muted">The model tries each task, and learns from how a checker scores its answers.</span>
       </div>
+      <div className="choice-list" role="radiogroup" aria-label="Environment">
+        {(environments ?? []).map((env) => (
+          <button
+            key={env.spec}
+            type="button"
+            role="radio"
+            aria-checked={env.spec === spec}
+            className={`choice is-stacked${env.spec === spec ? " is-selected" : ""}`}
+            onClick={() => setDraft((d) => ({ ...d, source: { type: "environment", spec: env.spec }, columns: {} }))}
+          >
+            <span className="choice-name">{env.title}</span>
+            <span className="muted">{env.description}</span>
+          </button>
+        ))}
+      </div>
+    </section>
+  );
+}
+
+function HubPicker({
+  draft,
+  setDraft,
+  rows,
+  engineSaid,
+}: {
+  draft: SetupDraft;
+  setDraft: Dispatch<SetStateAction<SetupDraft>>;
+  rows: Rows;
+  engineSaid: boolean;
+}) {
+  const { client, usable } = useApp();
+  const id = draft.source?.type === "hub" ? draft.source.id : "";
+  const [found, setFound] = useState<{ id: string; downloads: number | null; gated: boolean }[]>([]);
+  const [error, setError] = useState<unknown>(null);
+  useEffect(() => {
+    if (id.trim().length < 2) {
+      setFound([]);
+      setError(null);
+      return;
+    }
+    let live = true;
+    const t = setTimeout(() => {
+      client.hubDatasets(id.trim()).then(
+        (r) => live && (setFound(r.datasets.slice(0, 8)), setError(null)),
+        (err) => live && setError(err),
+      );
+    }, 350);
+    return () => {
+      live = false;
+      clearTimeout(t);
+    };
+  }, [client, id, usable]);
+  // Said once: the search's refusal is not repeated where the rows' refusal or the engine card says it.
+  const refusal = error instanceof ApiError ? error.refusal ?? null : null;
+  const said = refusal !== null && ((engineSaid && needsEngine(refusal)) || (rows.refusal !== null && rows.refusal.code === refusal.code));
+  return (
+    <section className="panel" aria-label="Hugging Face dataset">
+      <div className="panel-head">
+        <h2>A Dataset from Hugging Face</h2>
+      </div>
+      <input
+        className="input"
+        placeholder="owner/name"
+        aria-label="Dataset"
+        spellCheck={false}
+        value={id}
+        onChange={(e) => setDraft((d) => ({ ...d, source: { type: "hub", id: e.target.value }, columns: {} }))}
+      />
+      {error !== null && !said && <Failure error={error} where={{ failed: "Can't search Hugging Face" }} />}
+      {found.length > 0 && !found.some((f) => f.id === id) && (
+        <div className="choice-list">
+          {found.map((f) => (
+            <button key={f.id} type="button" className="choice" onClick={() => setDraft((d) => ({ ...d, source: { type: "hub", id: f.id }, columns: {} }))}>
+              <span className="mono">{f.id}</span>
+              <span className="muted">
+                {f.downloads != null ? `${f.downloads.toLocaleString()} downloads` : ""}
+                {f.gated ? " · needs access" : ""}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+      {rows.data && <ColumnsPanel data={rows.data} draft={draft} setDraft={setDraft} />}
+    </section>
+  );
+}
+
+function DocumentsPanel({ draft, setDraft }: { draft: SetupDraft; setDraft: Dispatch<SetStateAction<SetupDraft>> }) {
+  const { client, go } = useApp();
+  const [local, setLocal] = useState<LocalModelItem[] | null>(null);
+  const [ollama, setOllama] = useState<boolean | null>(null);
+  useEffect(() => {
+    let live = true;
+    client.localModels().then(
+      (r) => {
+        if (!live) return;
+        setLocal([...r.ollama, ...r.cached_hf]);
+        setOllama(r.ollama_reachable);
+        if (!draft.docModel && r.recommended) {
+          const rec = r.recommended;
+          setDraft((d) => ({ ...d, docModel: rec.spec || rec.id, docBackend: rec.backend, docEndpoint: rec.endpoint || "" }));
+        }
+      },
+      () => live && setLocal([]),
+    );
+    return () => {
+      live = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [client]);
+
+  const pick = (spec: string) => {
+    const item = (local || []).find((m) => (m.spec || m.id) === spec);
+    setDraft((d) => ({ ...d, docModel: spec, docBackend: item?.backend ?? d.docBackend, docEndpoint: item?.endpoint || "" }));
+  };
+
+  return (
+    <section className="panel" aria-label="Write examples from documents">
+      <div className="panel-head">
+        <h2>Write Examples from {draft.source?.type === "documents" ? draft.source.name : "Documents"}</h2>
+        <span className="muted">A model on this computer reads it and writes questions and answers. You train on them next.</span>
+      </div>
+      <div className="group">
+        <div className="g-row">
+          <label className="g-label" htmlFor="doc-model">
+            Model that writes
+          </label>
+          {local === null ? (
+            <span className="muted">Looking for models on this computer…</span>
+          ) : local.length === 0 ? (
+            <span className="muted">
+              No model is on this computer yet.{" "}
+              <button type="button" className="link" onClick={() => go({ to: "library", page: "models" })}>
+                Starting Models
+              </button>
+            </span>
+          ) : (
+            <select id="doc-model" className="select" value={draft.docModel} onChange={(e) => pick(e.target.value)}>
+              {!draft.docModel && <option value="">Choose a model</option>}
+              {local.map((m) => (
+                <option key={`${m.backend}-${m.spec || m.id}`} value={m.spec || m.id}>
+                  {m.id} · {m.backend === "ollama" ? "Ollama" : "downloaded"}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+        {draft.docBackend === "ollama" && ollama === false && (
+          <div className="g-row">
+            <span className="g-label" />
+            <span className="tone-warn">Ollama is not answering on this computer.</span>
+          </div>
+        )}
+        <div className="g-row">
+          <label className="g-label" htmlFor="doc-count">
+            How many
+          </label>
+          <input
+            id="doc-count"
+            className="input is-number input-short"
+            inputMode="numeric"
+            placeholder="Default"
+            value={draft.docCount > 0 ? String(draft.docCount) : ""}
+            onChange={(e) => setDraft((d) => ({ ...d, docCount: Math.max(0, Math.floor(Number(e.target.value) || 0)) }))}
+          />
+        </div>
+      </div>
+    </section>
+  );
+}
+
+// ------------------------------------------------------------------ model and settings
+
+function OptionRow({ opt, value, set, id }: { opt: TrainOption; value: unknown; set: (n: string, v: unknown) => void; id: string }) {
+  const { everySetting } = useApp();
+  return (
+    <div className="g-row">
+      <label className="g-label" htmlFor={id}>
+        {optionLabel(opt)}
+      </label>
+      <div>
+        <SettingControl id={id} opt={opt} value={value} onChange={(v) => set(opt.name, v)} label={optionLabel(opt)} />
+        <div className="g-meta">
+          {optionHelp(opt)}
+          {everySetting && <code className="flag">{opt.flag}</code>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ModelRow({ draft, set }: { draft: SetupDraft; set: (n: string, v: unknown) => void }) {
+  const { catalog, doctor, go, everySetting, options } = useApp();
+  const chosen = draftModel(draft, catalog);
+  const models = catalog?.models ?? [];
+  const inCatalog = chosen ? models.some((m) => m.id === chosen) : true;
+  const [other, setOther] = useState(!inCatalog);
+  const entry = models.find((m) => m.id === chosen);
+  const mark = needsMark(entry, catalog?.device);
+  const fit = doctor?.models?.find((m) => m.id === chosen);
+  const recommended = catalog?.default?.id ?? null;
+  // Nothing to show as chosen (none picked, none recommended): the server is still finding one
+  // (`awaitsModel`), or has none to recommend here. The list's first model is never shown instead.
+  const finding = chosen === null && awaitsModel({}, options, catalog);
+
+  return (
+    <div className="g-row">
+      <label className="g-label" htmlFor="setup-model">
+        Starting model
+      </label>
+      <div>
+        {other || models.length === 0 ? (
+          <input
+            id="setup-model"
+            className="input mono"
+            placeholder="owner/name, or a folder on this computer"
+            spellCheck={false}
+            value={typeof draft.values.model === "string" ? draft.values.model : ""}
+            onChange={(e) => set(BIND.model, e.target.value.trim() ? e.target.value : undefined)}
+          />
+        ) : (
+          <select
+            id="setup-model"
+            className="select"
+            value={chosen ?? ""}
+            onChange={(e) => {
+              if (e.target.value === "__other") {
+                setOther(true);
+                set(BIND.model, undefined);
+              } else set(BIND.model, e.target.value); // chosen: it stays, even when the recommendation changes
+            }}
+          >
+            {chosen === null && (
+              <option value="" disabled>
+                {finding ? "Finding the best model for this computer…" : "Choose a starting model"}
+              </option>
+            )}
+            {models.map((m) => {
+              const needs = needsMark(m, catalog?.device);
+              return (
+                <option key={m.id} value={m.id}>
+                  {(m.name || modelShort(m.id)) + (m.size_label ? ` · ${m.size_label}` : "") + (m.id === recommended ? " (recommended here)" : "") + (needs ? ` · ${needs}` : "")}
+                </option>
+              );
+            })}
+            <option value="__other">Another Model…</option>
+          </select>
+        )}
+        <div className="g-meta" title={chosen === recommended && catalog?.default?.reason ? catalog.default.reason : undefined}>
+          {[chosen, fit ? FIT_WORDS[fit.fit] ?? words(fit.fit) : null, fit ? (fit.downloaded ? "Downloaded" : "Downloads when training starts") : null]
+            .filter(Boolean)
+            .join(" · ")}
+          {entry?.gated && <span className="tone-warn"> · Needs access on Hugging Face</span>}
+          {mark && <span className="tone-warn"> · {mark}</span>}
+          {everySetting && <code className="flag">--model</code>}
+        </div>
+      </div>
+      <div className="g-actions">
+        {other && models.length > 0 && (
+          <button type="button" className="btn btn-sm" onClick={() => setOther(false)}>
+            From the List
+          </button>
+        )}
+        <button type="button" className="btn btn-sm" onClick={() => go({ to: "library", page: "models" })}>
+          Browse…
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function DepthRow({ draft, setDraft, preview }: { draft: SetupDraft; setDraft: Dispatch<SetStateAction<SetupDraft>>; preview: TrainPreviewResponse | null }) {
+  const { options, recipes } = useApp();
+  const lengths = (recipes?.recipes || [])
+    .filter((r) => r.length)
+    .map((r) => ({ recipe: r, opt: optionForFlag(options, `--${r.name}`) }))
+    .filter((x): x is { recipe: typeof x.recipe; opt: TrainOption } => x.opt !== null)
+    .sort((a, b) => depthRank(a.recipe.name) - depthRank(b.recipe.name));
+  if (lengths.length === 0) return null;
+  const picked = lengths.find((x) => draft.values[x.opt.name] === true) ?? lengths.find((x) => x.recipe.name === recipes?.default) ?? null;
+  const pick = (name: string) =>
+    setDraft((d) => {
+      const values = { ...d.values };
+      for (const x of lengths) delete values[x.opt.name];
+      if (name !== recipes?.default) {
+        const hit = lengths.find((x) => x.opt.name === name);
+        if (hit) values[hit.opt.name] = true;
+      }
+      return { ...d, values };
+    });
+  const steps = preview?.plan?.steps;
+  return (
+    <div className="g-row">
+      <span className="g-label">Training length</span>
+      <div>
+        <div className="seg" role="radiogroup" aria-label="Training length">
+          {lengths.map((x) => (
+            <button
+              key={x.opt.name}
+              type="button"
+              role="radio"
+              aria-checked={picked?.opt.name === x.opt.name}
+              className={picked?.opt.name === x.opt.name ? "is-active" : ""}
+              title={x.recipe.about || undefined}
+              onClick={() => pick(x.opt.name)}
+            >
+              {DEPTH_WORDS[x.recipe.name] ?? words(x.recipe.name)}
+            </button>
+          ))}
+        </div>
+        {typeof steps === "number" && <div className="g-meta">{plural(steps, "step")} planned</div>}
+      </div>
+    </div>
+  );
+}
+
+function AdvancedGrid({
+  draft,
+  set,
+  preview,
+  onAll,
+}: {
+  draft: SetupDraft;
+  set: (n: string, v: unknown) => void;
+  preview: TrainPreviewResponse | null;
+  onAll: () => void;
+}) {
+  const { options, doctor, everySetting } = useApp();
+  const listed = optionMap(options);
+  const quantOpt = listed.get(BIND.quantization);
+  const full = listed.get(BIND.fullFinetuning);
+  const low = optionForFlag(options, "--low-memory");
+  const gpus = listed.get(BIND.gpus);
+  const quant4 = preview?.plan?.quant_4bit ?? null;
+  const adaptation = draft.values[BIND.fullFinetuning] === true ? "full" : quantOpt && draft.values[quantOpt.name] !== undefined ? "4bit" : "lora";
+  const fields = ADVANCED_NAMES.map((n) => listed.get(n)).filter((o): o is TrainOption => Boolean(o));
+  const gpuCount = doctor?.gpus?.length ?? 0;
+
+  return (
+    <div className="adv-grid">
+      {(full || (quantOpt && quant4)) && (
+        <label className="adv-field">
+          <span>What trains</span>
+          <select
+            className="select"
+            value={adaptation}
+            onChange={(e) => {
+              if (full) set(full.name, e.target.value === "full" ? true : undefined);
+              if (quantOpt) set(quantOpt.name, e.target.value === "4bit" && quant4 ? quant4 : undefined);
+            }}
+          >
+            <option value="lora">An adapter (LoRA)</option>
+            {quantOpt && quant4 && <option value="4bit">An adapter on a 4-bit model ({quant4})</option>}
+            {full && <option value="full">Every weight</option>}
+          </select>
+          {everySetting && <code className="flag">{[full?.flag, quantOpt?.flag].filter(Boolean).join(" ")}</code>}
+        </label>
+      )}
+      {low && (
+        <label className="adv-field">
+          <span>Low memory</span>
+          <input
+            type="checkbox"
+            role="switch"
+            className="switch"
+            checked={draft.values[low.name] === true}
+            onChange={(e) => {
+              set(low.name, e.target.checked ? true : undefined);
+              if (quantOpt && quant4) set(quantOpt.name, e.target.checked ? quant4 : undefined);
+            }}
+          />
+          {everySetting && <code className="flag">{low.flag}</code>}
+        </label>
+      )}
+      {gpus && gpuCount > 1 && (
+        <label className="adv-field">
+          <span>Graphics cards to use</span>
+          <SettingControl opt={gpus} value={draft.values[gpus.name]} onChange={(v) => set(gpus.name, v)} label="Graphics cards to use" />
+          {everySetting && <code className="flag">{gpus.flag}</code>}
+        </label>
+      )}
+      {fields.map((o) => (
+        <label key={o.name} className="adv-field" title={optionHelp(o)}>
+          <span>{optionLabel(o)}</span>
+          <SettingControl opt={o} value={draft.values[o.name]} onChange={(v) => set(o.name, v)} label={optionLabel(o)} />
+          {everySetting && <code className="flag">{o.flag}</code>}
+        </label>
+      ))}
+      <div className="adv-more">
+        <button type="button" className="link" onClick={onAll}>
+          Every Setting…
+        </button>
+      </div>
+    </div>
+  );
+}
+
+// ------------------------------------------------------------------ run preview
+
+function RunPreview(
+  props: SetupViewProps & { engineSaid: boolean; label: string; run: () => void; blocked: string | null; onRemedy: (r: RemedyItem) => (() => void) | null },
+) {
+  const { preview, previewError, previewLoading, draft } = props;
+  const { catalog, everySetting, options } = useApp();
+  const plan = preview?.plan ?? null;
+  const refused = preview?.refused ?? null;
+  // The engine card says it, and Start Training installs it: the refusal is not said again here.
+  const shownRefusal = refused && !(props.engineSaid && needsEngine(refused)) ? refused : null;
+  // The run's own start-up check: its figure, what it compared it with, its verdict and reason. The
+  // figure is called what the server says it is (`basis`), and nothing where it does not say.
+  const fit = preview?.estimate?.fit ?? null;
+  const judged = fit && fit.fit !== "not_checked" ? fit : null;
+  const fitPeak = fit?.peak_gib ?? null;
+  const peak = fitPeak ?? preview?.estimate?.peak_gib ?? null;
+  const memory = fitPeak !== null ? fit?.memory_gib ?? null : null;
+  const peakLabel =
+    fitPeak !== null && fit?.basis === "measured"
+      ? "Measured peak memory"
+      : fitPeak !== null && fit?.basis === "estimated"
+        ? "Estimated peak memory"
+        : "Peak memory";
+  const reason = fit?.reason?.trim() ? fit.reason.trim()[0].toUpperCase() + fit.reason.trim().slice(1) : null;
+  const tone = judged ? FIT_TONE[judged.fit] : "";
+  const catalogPeak = catalog?.models.find((m) => m.id === draftModel(draft, catalog))?.peak_memory_gib ?? null;
+  const changed = Object.keys(draft.values).filter((n) => optionMap(options).has(n)).length;
+  const verdict = draft.values[BIND.noEval] === true ? "None" : draft.values[BIND.strict] === true ? "Judged on the saved file" : "Automatic";
+  const method = preview?.settings?.find((s) => /(^|\.)method$/.test(s.key))?.value;
+
+  return (
+    <aside className="run-preview" aria-label="Run preview">
+      <div className="rp-head">
+        <span className="rp-title">Run Preview</span>
+        {refused ? (
+          <span className="pill-status is-bad">Won't start</span>
+        ) : judged ? (
+          <span className={`pill-status ${tone}`} title={judged.reason}>
+            {FIT_WORDS[judged.fit]}
+          </span>
+        ) : previewLoading ? (
+          <span className="pill-status">Checking…</span>
+        ) : null}
+      </div>
+
+      {peak !== null ? (
+        <div className="rp-memory">
+          <div className="rp-line">
+            <span>{peakLabel}</span>
+            <strong>{memory ? `${formatGib(peak)} of ${formatGib(memory)}` : formatGib(peak)}</strong>
+          </div>
+          {memory ? (
+            <div className={`meter ${tone}`}>
+              <span style={{ width: `${Math.min(100, (peak / memory) * 100)}%` }} />
+            </div>
+          ) : null}
+          {reason && <p className="rp-reason">{reason}</p>}
+        </div>
+      ) : catalogPeak !== null ? (
+        <div className="rp-line">
+          <span>Peak memory, the catalog's figure for this model</span>
+          <strong>{formatGib(catalogPeak)}</strong>
+        </div>
+      ) : reason ? (
+        <p className="rp-reason">{reason}</p>
+      ) : null}
+
+      <dl className="kv">
+        {/* What the plan says; nothing where there is no plan (no examples yet, or refused). */}
+        {plan?.engine && (
+          <div className="kv-row">
+            <dt>Engine</dt>
+            <dd>
+              {productName(plan.engine)}
+              {plan.engine_installed === false ? " (not installed)" : ""}
+            </dd>
+          </div>
+        )}
+        {method !== undefined && (
+          <div className="kv-row">
+            <dt>Method</dt>
+            <dd>{showValue(method)}</dd>
+          </div>
+        )}
+        {/* Without the engine nothing was planned, so the length is not said to be unknowable. */}
+        {plan && plan.engine_installed !== false && (
+          <div className="kv-row">
+            <dt>Planned length</dt>
+            <dd>{typeof plan.steps === "number" ? plural(plan.steps, "step") : "Not known before it starts"}</dd>
+          </div>
+        )}
+        {preview?.split && (
+          <div className="kv-row">
+            <dt>Examples</dt>
+            <dd>
+              {[
+                preview.split.train !== undefined ? `${preview.split.train} to train on` : null,
+                preview.split.unseen !== undefined ? `${preview.split.unseen} held back` : null,
+              ]
+                .filter(Boolean)
+                .join(", ")}
+            </dd>
+          </div>
+        )}
+        <div className="kv-row">
+          <dt>Verdict</dt>
+          <dd>{verdict}</dd>
+        </div>
+        <div className="kv-row">
+          <dt>Settings</dt>
+          <dd>
+            <button type="button" className="link" onClick={() => props.onOpenInspector("settings")}>
+              {changed ? `${changed} changed` : "Defaults"}
+            </button>
+          </dd>
+        </div>
+      </dl>
+
+      {plan?.notes && plan.notes.length > 0 && (
+        <ul className="rp-notes">
+          {plan.notes.map((n) => (
+            <li key={n}>{n}</li>
+          ))}
+        </ul>
+      )}
+
+      {shownRefusal && <Refusal record={shownRefusal} where="start" act={props.onRemedy} />}
+      {previewError && (
+        <div className="banner banner-bad" role="alert">
+          {previewError}
+        </div>
+      )}
+      {props.submitError !== null && props.submitError !== undefined && <Failure error={props.submitError} where="start" act={props.onRemedy} />}
+
+      <button type="button" className="rp-start" disabled={Boolean(props.blocked)} onClick={props.run}>
+        {props.submitting ? "Starting…" : props.label}
+        {!props.blocked && <kbd>{MOD}↵</kbd>}
+      </button>
+      {props.blocked && !shownRefusal && !previewError && <p className="rp-why">{props.blocked}</p>}
+      {everySetting && preview?.command && <pre className="code code-under">{preview.command}</pre>}
+      <div className="rp-links">
+        <button type="button" className="link" onClick={() => props.onOpenInspector("recipe")}>
+          Recipe and Command
+        </button>
+        <button type="button" className="link" onClick={() => props.onOpenInspector("settings")}>
+          Every Setting
+        </button>
+      </div>
+    </aside>
+  );
+}
+
+// ------------------------------------------------------------------ a run's own setup
+
+/** The Setup tab of a run that has started: what it was started with, read-only. */
+export function RunPlan({ job }: { job: JobSummary }) {
+  const { options, everySetting, trainAgain } = useApp();
+  const listed = optionMap(options);
+  const req = (job.request || {}) as Record<string, unknown>;
+  const reading = readRun(job);
+  const entries = Object.entries(req).filter(
+    ([k, v]) => v !== null && v !== undefined && !["kind", "project", "source_text", "source_path", "source_name", "source_hub", "again_from"].includes(k),
+  );
+  const source = typeof req.source_hub === "string" ? examplesName(req.source_hub) : (req.source_name as string) || job.source;
+  return (
+    <div className="view">
+      <header className="view-head">
+        <div>
+          <h1>
+            {job.project} — {runName(job)}
+          </h1>
+          <p className="subline">How this run was set up. {reading.phase === "ended" ? "Train Again starts a new run from it." : ""}</p>
+        </div>
+        {["train", "recipe"].includes(job.kind) && reading.phase === "ended" && (
+          <button type="button" className="btn" onClick={() => trainAgain(job)}>
+            Train Again
+          </button>
+        )}
+      </header>
+      <div className="group">
+        <div className="g-row">
+          <span className="g-label">Examples</span>
+          <span className="g-val truncate">{source}</span>
+        </div>
+        {entries.map(([k, v]) => {
+          const opt = listed.get(k);
+          return (
+            <div key={k} className="g-row">
+              <span className="g-label">{opt ? optionLabel(opt) : words(k)}</span>
+              <span className="g-val">
+                {showValue(v)}
+                {everySetting && opt && <code className="flag">{opt.flag}</code>}
+              </span>
+            </div>
+          );
+        })}
+      </div>
+      {everySetting && job.command?.length > 0 && <pre className="code code-under">{commandLine(job.command)}</pre>}
     </div>
   );
 }
