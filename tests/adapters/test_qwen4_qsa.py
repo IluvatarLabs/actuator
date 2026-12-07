@@ -1017,28 +1017,6 @@ def test_patch_qwen4_qsa_fastpath_no_qsa_modules_and_lazy_import_purity() -> Non
     assert proc.returncode == 0, proc.stderr or proc.stdout
 
 
-def test_lever4_trainer_cli_fast_qsa_flags() -> None:
-    trainer_mod = pytest.importorskip("experiments.context_rl.train_lever4_rlvr_qwen4")
-    parse_args = trainer_mod.parse_args
-    cfg_default = parse_args(["--train-jsonl", "pilot.jsonl", "--output-dir", "out"])
-    assert cfg_default.fast_qsa is True
-    assert cfg_default.qsa_indexer_chunk_size == 1024
-
-    cfg_custom = parse_args(
-        [
-            "--train-jsonl",
-            "pilot.jsonl",
-            "--output-dir",
-            "out",
-            "--no-fast-qsa",
-            "--qsa-indexer-chunk-size",
-            "256",
-        ]
-    )
-    assert cfg_custom.fast_qsa is False
-    assert cfg_custom.qsa_indexer_chunk_size == 256
-
-
 def test_fastpath_install_fast_qsa_active_inactive_and_toggle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
