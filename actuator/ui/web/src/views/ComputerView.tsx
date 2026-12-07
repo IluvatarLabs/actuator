@@ -1,7 +1,10 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 import { useState } from "react";
 import { ActuatorClient, localConnection } from "../api";
 import { installLabel } from "../components/AddonSheet";
-import { machineName, memoryWords } from "../components/Sidebar";
+import { machineName, memoryWords, processorNote } from "../components/Sidebar";
 import { useApp } from "../context";
 import { errorText, formatGib, productName, stripPaths } from "../strings";
 import type { AddonInfo, DoctorReport, ServerConnection } from "../types";
@@ -130,6 +133,11 @@ export function ComputerView({ connection, onChangeConnection }: ComputerViewPro
         <div className="empty-card">{connected ? "Reading the report…" : "Actuator is not answering."}</div>
       ) : (
         <>
+          {processorNote(doctor) && (
+            <div className="banner banner-warn" role="note">
+              {processorNote(doctor)}
+            </div>
+          )}
           <div className="group">
             <div className="g-row">
               <span className="g-label">Trains on</span>

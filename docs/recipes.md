@@ -4,9 +4,9 @@ Start with one command (`actuator train`) or start directly from a reproducible 
 
 ---
 
-## 1. Using the 31-Recipe Production Catalog
+## 1. Using the 34-Recipe Production Catalog
 
-Actuator ships 31 ready-to-run YAML files across **SFT, Vision, DPO/KTO/ORPO, GRPO/Agentic RL, Distillation, and Merging** (refusal removal and quantized export are the `actuator abliterate` and `actuator export` commands, which take no file) in [recipes/catalog/](../recipes/catalog/README.md).
+Actuator ships 34 ready-to-run YAML files across **SFT, Vision, DPO/KTO/ORPO, GRPO/Agentic RL, Distillation, and Merging** (refusal removal and quantized export are the `actuator abliterate` and `actuator export` commands, which take no file) in [recipes/catalog/](../recipes/catalog/README.md).
 
 ```bash
 # List all catalog recipes and minimum VRAM requirements
@@ -116,6 +116,8 @@ model_args:
     factor: 2.0
 engine_args:
   fused_lora: true
+  fast_attention: true
+  fast_qsa: true
   fused_norm: true
   fused_loss: true
   compile_layers: true
@@ -125,7 +127,26 @@ engine_args:
 
 ---
 
-## 5. Swapping Engines (`--engine`)
+## 5. Long-Context & MoE Toggles (`fast_qsa`, `experts_in_4bit`, `moe_chunk_size`, `ple_cpu_offload`)
+
+Actuator pairs sane defaults with full per-lever optionality for long-context training and inference:
+
+### MoE Long-Context Memory & Speed Toggles (Training)
+
+| Key | Type / Default | Purpose |
+| --- | --- | --- |
+| `engine_args.fast_qsa` | `bool` (`true` on `actuator`) | Exact chunked QSA indexer and indexed sparse attention on QSA architectures for sparse long-context training (gracefully inactive on non-QSA models) |
+| `training.experts_in_4bit` | `bool \| null` (`null` = auto on `quantization: nf4`) | Hold frozen stacked 3D MoE routed expert weights in 4-bit NF4 while keeping adapted linear layers in their declared precision (e.g. BF16); incompatible with `training.use_vllm: true` |
+| `training.moe_chunk_size` | `int \| null` (`null` / `0` = off) | Slice sparse MoE MLP forwards along sequence length (for example `16384`) to cap long-context backward activation spikes |
+| `training.ple_cpu_offload` | `bool \| null` (`null` = off) | Keep frozen per-layer / n-gram embedding tables in host CPU RAM while active layers stay on CUDA |
+
+### Open-DBSA Sparse Attention (Inference & No-Grad Evaluation Only)
+
+Open-DBSA's Triton FlashAttention kernel is forward-only (no-grad inference and evaluation). Training recipes refuse `open_dbsa: {enabled: true}` rather than falling back to slow per-block PyTorch autograd gathers. Use `engine_args.fast_qsa: true` for sparse training, and enable Open-DBSA for 24 GB long-context inference and evaluation from the Python SDK (`OpenDBSAConfig.preset("balanced" | "equal8k_fast" | "recall_fine" | "cpu_offload_1m")` + `actuator.enable_open_dbsa(model, cfg)` — see [Python SDK](python-sdk.md#51-open-dbsa-sparse-attention-opendbsaconfig-enable_open_dbsa-disable_open_dbsa)).
+
+---
+
+## 6. Swapping Engines (`--engine`)
 
 Every engine runs the same data pipeline, split, and held-out Verdict. The `mlx` engine cannot run the canary, closed-loop control, probe scoring during training, best-checkpoint selection, early stopping, or a probe pack in the default check: a recipe that names `training.engine: mlx` with one of them is refused before anything is downloaded, and `actuator train` picks the general engine for them on a Mac:
 
@@ -144,7 +165,7 @@ actuator train my-data.jsonl --model Qwen/Qwen3-4B --engine unsloth
 
 ---
 
-## 6. Multi-GPU Training (DDP & FSDP2)
+## 7. Multi-GPU Training (DDP & FSDP2)
 
 Scale any run across multiple GPUs with `--gpus N`:
 
@@ -156,7 +177,7 @@ Actuator chooses DDP when the model fits on one GPU and FSDP2 sharding when it s
 
 ---
 
-## 7. Optional ML-Native Closed-Loop Control
+## 8. Optional ML-Native Closed-Loop Control
 
 Closed-loop control is **strictly optional** (omit the `control:` block completely for plain training) and uses direct PyTorch/TRL hooks with **zero calibration passes**. The `mlx` engine cannot apply it or early stopping: a recipe naming `training.engine: mlx` with a `control:` block, `training.select_best` or `training.early_stopping_patience` is refused before anything is downloaded, and `actuator train` picks the general engine for them on a Mac:
 

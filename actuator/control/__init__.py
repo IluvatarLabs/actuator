@@ -66,7 +66,7 @@ __all__ = [
     "walk_gradients",
 ]
 
-_KL_LOG_KEYS = ("kl", "objective/kl", "train/kl")
+_KL_LOG_KEYS = ("kl", "async/kl", "objective/kl", "train/kl")
 _COMPONENTS = ("safety", "preserve", "adaptive_kl")
 
 
@@ -198,6 +198,9 @@ class _ControlCallbackCore:
                 self.session.preserve.kl_coef = self.session.adaptive_kl.kl_coef
             elif trainer is not None and hasattr(trainer, "beta"):
                 trainer.beta = self.session.adaptive_kl.kl_coef
+                off_loss = getattr(getattr(trainer, "async_config", None), "off_policy_loss", None)
+                if off_loss is not None and hasattr(off_loss, "beta"):
+                    off_loss.beta = self.session.adaptive_kl.kl_coef
 
     def on_train_begin(self, args, state, control, **kwargs):
         if self.control_state is not None and not self._restored:
@@ -233,6 +236,11 @@ class _ControlCallbackCore:
                 self.session.adaptive_kl.update(kl, step=step)
                 if trainer is not None and hasattr(trainer, "beta"):
                     trainer.beta = self.session.adaptive_kl.kl_coef
+                    off_loss = getattr(
+                        getattr(trainer, "async_config", None), "off_policy_loss", None
+                    )
+                    if off_loss is not None and hasattr(off_loss, "beta"):
+                        off_loss.beta = self.session.adaptive_kl.kl_coef
         return control
 
     def on_save(self, args, state, control, **kwargs):

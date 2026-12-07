@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 //! A process known by its id and the moment it started. The system gives an ended process's id to
 //! the next program that starts, so an id alone can name another program; every signal the shell
 //! sends to a process it did not start checks, just before, that the id still has the start time

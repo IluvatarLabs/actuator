@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 // Shapes the screens read from the server. A field the server has not sent is not known, never zero.
 
 export type Stage = "setup" | "training" | "results" | "chat" | "export";
@@ -42,6 +45,8 @@ export interface Progress {
   fraction: number | null;
   loss: number | null;
   eta_seconds: number | null;
+  /** The run's newest active phase (`measure_original`, `train`, `measure_trained`, `save`, `export`); null when not reported. */
+  phase?: string | null;
   /** The model's download while it is the run's newest phase; null otherwise. Both figures are 0
    * where nothing is to fetch or the size is not known yet. */
   download?: { bytes_done: number; bytes_total: number } | null;

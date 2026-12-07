@@ -9,6 +9,9 @@ unless the recipe switches it off (``engine_args: {fused_lora: false}``):
 - ``fast_attention`` (:mod:`.attention`): Actuator's attention function, registered with
   transformers' ``AttentionInterface`` and loaded as the model's ``attn_implementation`` for the
   families it is built for (:func:`attention_implementation`);
+- ``fast_qsa`` (:mod:`.qwen4_qsa`): exact, memory-bounded chunked QSA indexer and indexed sparse
+  attention for models exposing QSA sparse-attention modules (gracefully inactive on non-QSA
+  architectures);
 - ``fused_nf4`` (:mod:`.nf4`, :mod:`.mxfp4`): a 4-bit base weight decoded in one kernel launch
   (into a reused buffer outside a compiled region, into a new tensor inside one); and a
   mixture-of-experts block whose expert stacks a checkpoint stored in MXFP4 keeps packed
@@ -42,22 +45,34 @@ package imports on a machine with no CUDA, triton or bitsandbytes.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from typing import Any
 
 from actuator.errors import ActuatorDefect
 
 __all__ = [
+    "OpenDBSAConfig",
     "attention_implementation",
     "attention_model_problem",
+    "chunked_qsa_indexer_forward",
+    "disable_open_dbsa",
+    "enable_open_dbsa",
     "install",
     "lean_step_arguments",
+    "open_dbsa_config_from_recipe",
     "packs_experts",
+    "patch_chunked_moe_mlp",
+    "patch_qwen4_qsa_fastpath",
+    "qsa_sparse_attention",
+    "unpatch_chunked_moe_mlp",
+    "unpatch_qwen4_qsa_fastpath",
 ]
 
 _ORDER = (
     "fused_lora",
     "fused_nf4",
     "fast_attention",
+    "fast_qsa",
     "fused_norm",
     "compile_layers",
     "lean_step",
@@ -84,7 +99,7 @@ REPORT_KEYS = ("active", "modules", "why_not")
 """The keys every part's report carries."""
 
 FSDP2_ACTIVE_PARTS = frozenset(
-    {"fused_lora", "fused_loss", "fused_norm", "fast_attention", "lean_step"}
+    {"fused_lora", "fused_loss", "fused_norm", "fast_attention", "fast_qsa", "lean_step"}
 )
 """Per-module fastpath parts that remain active under FSDP2 sharding.
 
@@ -102,11 +117,54 @@ def _needs_preservation_logits(recipe: Any) -> bool:
     return ctrl.preserve.kl_coef > 0.0 or ctrl.adaptive_kl is not None
 
 
+def _has_open_dbsa(recipe: Any) -> bool:
+    """Whether ``recipe`` enables Open-DBSA sparse attention."""
+    section = getattr(recipe, "open_dbsa", None)
+    if section is None:
+        return False
+    if isinstance(section, Mapping):
+        return bool(section.get("enabled", True))
+    return bool(getattr(section, "enabled", True))
+
+
+def open_dbsa_config_from_recipe(recipe: Any) -> Any:
+    """Resolve ``recipe.open_dbsa`` into an :class:`OpenDBSAConfig`, or ``None`` if inactive."""
+    if not _has_open_dbsa(recipe):
+        return None
+    from actuator.adapters.trl.fastpath.sparse_attn import OpenDBSAConfig
+
+    section = getattr(recipe, "open_dbsa", None)
+    if isinstance(section, Mapping):
+        preset = section.get("preset")
+        overrides = {
+            k: v
+            for k, v in section.items()
+            if k not in ("enabled", "preset") and (v is not None or k == "top_p")
+        }
+    else:
+        preset = getattr(section, "preset", None)
+        overrides = (
+            section.overrides_dict()
+            if hasattr(section, "overrides_dict")
+            else {
+                k: v
+                for k, v in vars(section).items()
+                if k not in ("enabled", "preset")
+                and not k.startswith("_")
+                and (v is not None or k == "top_p")
+            }
+        )
+    if preset is not None:
+        return OpenDBSAConfig.preset(str(preset), **overrides)
+    return OpenDBSAConfig(**overrides)
+
+
 def _why_not(recipe: Any, part: str) -> str | None:
     """Why ``part`` is not installed for ``recipe`` in this process, or ``None``.
 
     - Switched off in ``engine_args``;
     - ``fused_loss`` disabled when preservation KL anchor computes logits;
+    - ``fast_attention`` and ``compile_layers`` stand aside when ``open_dbsa`` is active;
     - Under FSDP1 / DeepSpeed: all parts stand aside;
     - Under FSDP2: per-module parts (:data:`FSDP2_ACTIVE_PARTS`) stay active, disabling only
       whole-layer / shard-conflicting parts (``compile_layers``, ``fused_nf4``);
@@ -119,6 +177,15 @@ def _why_not(recipe: Any, part: str) -> str | None:
         return f"switched off (engine_args.{part}: false)"
     if part == "fused_loss" and _needs_preservation_logits(recipe):
         return "disabled while preservation KL anchor computes logits"
+    if _has_open_dbsa(recipe):
+        if part == "fast_attention":
+            return "replaced by open_dbsa sparse attention"
+        if part == "compile_layers":
+            return "disabled while open_dbsa sparse attention is active"
+    if part == "compile_layers" and getattr(
+        getattr(recipe, "trainer_settings", None), "moe_chunk_size", 0
+    ):
+        return "disabled while training.moe_chunk_size chunked MoE MLP is active"
     sharded = launch_engine()
     if sharded == "FSDP2":
         if part not in FSDP2_ACTIVE_PARTS:
@@ -315,11 +382,21 @@ def _install_part(
         from actuator.adapters.trl.fastpath import attention
 
         return attention.install(model, trainer.args)
+    if part == "fast_qsa":
+        from actuator.adapters.trl.fastpath import qwen4_qsa
+
+        return qwen4_qsa.patch_qwen4_qsa_fastpath(model)
     if part == "fused_norm":
         from actuator.adapters.trl.fastpath import norm
 
         return norm.install(model)
     if part == "compile_layers":
+        if reports.get("fast_qsa", {}).get("active"):
+            return {
+                "active": False,
+                "modules": 0,
+                "why_not": "disabled while fast_qsa Triton sparse attention is active",
+            }
         from actuator.adapters.trl.fastpath import compile as compiling
 
         attending = reports["fast_attention"]
@@ -456,3 +533,25 @@ def install(trainer: Any, recipe: Any) -> dict[str, dict[str, Any]]:
         apply_liger_kernel(trainer.model, dict(trainer.actuator_liger_kernel_config))
     trainer.actuator_fast_path = {part: reports[part] for part in FAST_PATH_PARTS}
     return trainer.actuator_fast_path
+
+
+def __getattr__(name: str) -> Any:
+    """Lazy exports for opt-in sparse attention utilities without eager ML imports."""
+    if name in ("OpenDBSAConfig", "enable_open_dbsa", "disable_open_dbsa"):
+        from actuator.adapters.trl.fastpath import sparse_attn
+
+        return getattr(sparse_attn, name)
+    if name in (
+        "chunked_qsa_indexer_forward",
+        "patch_qwen4_qsa_fastpath",
+        "qsa_sparse_attention",
+        "unpatch_qwen4_qsa_fastpath",
+    ):
+        from actuator.adapters.trl.fastpath import qwen4_qsa
+
+        return getattr(qwen4_qsa, name)
+    if name in ("patch_chunked_moe_mlp", "unpatch_chunked_moe_mlp"):
+        from actuator.adapters.trl.fastpath import moe
+
+        return getattr(moe, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

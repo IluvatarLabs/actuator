@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import path from "node:path";

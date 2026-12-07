@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 import { useEffect, useState } from "react";
 import { useApp } from "../context";
 import { PathAction } from "../components/PathAction";
@@ -14,6 +17,11 @@ interface SettingsViewProps {
 }
 
 type Folder = "models_folder" | "runs_folder";
+
+function setByWords(setBy: string): string {
+  if (setBy === "--root") return "Chosen when Actuator was started, so it can't be changed here.";
+  return "Set in the environment where Actuator was started, so it can't be changed here.";
+}
 
 /** Hugging Face, Offline, Storage folders, Show Every Setting, About (after LM Studio's and Ollama's settings). */
 export function SettingsView({ everySetting, onEverySetting, remote }: SettingsViewProps) {
@@ -180,11 +188,16 @@ export function SettingsView({ everySetting, onEverySetting, remote }: SettingsV
               <span className="g-val">Not reported by this version of Actuator</span>
             )}
             <div className="g-meta">
-              {offline?.set_by
-                ? `Set by ${offline.set_by} where Actuator was started.`
-                : offline?.pending
-                  ? "Takes effect when Actuator restarts."
-                  : "Nothing is downloaded: only models and examples already on this computer are used."}
+              {offline?.set_by ? (
+                <>
+                  {setByWords(offline.set_by)}
+                  {everySetting && <code className="flag">{offline.set_by}</code>}
+                </>
+              ) : offline?.pending ? (
+                "Takes effect when Actuator restarts."
+              ) : (
+                "Nothing is downloaded: only models and examples already on this computer are used."
+              )}
             </div>
           </div>
         </div>
@@ -202,6 +215,7 @@ export function SettingsView({ everySetting, onEverySetting, remote }: SettingsV
           free={cache?.disks.downloads.free_bytes}
           consequence={consequence.models_folder}
           remote={remote}
+          everySetting={everySetting}
           onSaved={refreshSettings}
           onError={setError}
         />
@@ -213,6 +227,7 @@ export function SettingsView({ everySetting, onEverySetting, remote }: SettingsV
           free={cache?.disks.jobs.free_bytes}
           consequence={consequence.runs_folder}
           remote={remote}
+          everySetting={everySetting}
           onSaved={refreshSettings}
           onError={setError}
         />
@@ -281,6 +296,7 @@ interface FolderRowProps {
   free: number | undefined;
   consequence: (old: string) => string;
   remote: boolean;
+  everySetting: boolean;
   onSaved: () => void;
   onError: (message: string) => void;
 }
@@ -288,7 +304,7 @@ interface FolderRowProps {
 /** A storage folder: typed or chosen with the system's picker, applied only after the sentence
  * on what happens to what the folder in use holds (after Ollama's Model location and LM Studio's
  * Models Directory). */
-function FolderRow({ name, label, title, setting, free, consequence, remote, onSaved, onError }: FolderRowProps) {
+function FolderRow({ name, label, title, setting, free, consequence, remote, everySetting, onSaved, onError }: FolderRowProps) {
   const { client } = useApp();
   const chosen = setting ? (setting.set_by ? setting.value : (setting.saved ?? setting.value)) : "";
   const [typed, setTyped] = useState<string | null>(null);
@@ -297,17 +313,22 @@ function FolderRow({ name, label, title, setting, free, consequence, remote, onS
   const field = typed ?? chosen;
   const changing = typed !== null && typed.trim() !== "" && typed.trim() !== chosen;
   const id = `folder-${name}`;
-  const meta = setting?.set_by
-    ? `Set by ${setting.set_by} where Actuator was started.`
-    : setting?.missing
-      ? `Not there now, so ${setting.value} is used until its drive is connected and Actuator restarts.`
-      : setting?.pending
-        ? setting.saved == null
-          ? `The default folder is used once Actuator restarts; nothing is moved. Until then: ${setting.value}.`
-          : `Takes effect when Actuator restarts. Until then: ${setting.value}.`
-        : free != null
-          ? `${formatBytes(free)} free`
-          : null;
+  const meta = setting?.set_by ? (
+    <>
+      {setByWords(setting.set_by)}
+      {everySetting && <code className="flag">{setting.set_by}</code>}
+    </>
+  ) : setting?.missing ? (
+    `Not there now, so ${setting.value} is used until its drive is connected and Actuator restarts.`
+  ) : setting?.pending ? (
+    setting.saved == null ? (
+      `The default folder is used once Actuator restarts; nothing is moved. Until then: ${setting.value}.`
+    ) : (
+      `Takes effect when Actuator restarts. Until then: ${setting.value}.`
+    )
+  ) : free != null ? (
+    `${formatBytes(free)} free`
+  ) : null;
 
   const choose = () => {
     chooseFolder(title, chosen || undefined).then(

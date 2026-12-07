@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026 Iluvatar Labs
+
 """Stops the desktop build before anything is built when the app's version is not one version.
 
 The app installs its Python side from the tag ``v<app version>`` (``desktop/src-tauri/src/install.rs``),

@@ -189,4 +189,6 @@ Browse the documentation at **[iluvatarlabs.com/actuator/docs/quickstart](https:
 
 ## License
 
-Actuator is source-available under the PolyForm Noncommercial License 1.0.0, free for non-commercial use. See [LICENSE](LICENSE) and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+Actuator is open source. The core (the command line, the Python SDK, the training engines and the recipes) is licensed under [Apache-2.0](LICENSE). Actuator Studio (the web interface and the local server behind it) and the desktop app are licensed under [AGPL-3.0](COPYING). [NOTICE](NOTICE) lists which folders are which, and [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) the sample data that keeps its own license.
+
+Neither license covers the models you train with Actuator: those follow the base model's license and your data.

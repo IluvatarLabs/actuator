@@ -86,6 +86,7 @@ import itertools
 import json
 import logging
 import os
+import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -854,32 +855,51 @@ def embedding_layers_problem(recipe: ApplianceRecipe, trainer: Any) -> str | Non
     )
 
 
+def _merge_exclude_modules(existing: Any, pattern: str) -> str:
+    """Merge ``pattern`` (a PEFT regex) with any user-supplied ``exclude_modules``.
+
+    PEFT matches a string ``exclude_modules`` with ``re.fullmatch`` and a list/set of strings by
+    exact or dotted-suffix match (``key == name or key.endswith('.' + name)``). Converting suffix
+    lists to an equivalent suffix regex preserves both exclusions without dropping either.
+    """
+    if existing is None:
+        return pattern
+    if isinstance(existing, str):
+        if not existing:
+            return pattern
+        return existing if pattern in existing else f"(?:{existing})|(?:{pattern})"
+    names = [str(item) for item in existing if str(item)]
+    if not names:
+        return pattern
+    escaped = "|".join(re.escape(name) for name in names)
+    suffix_re = rf"(?:^|.*\.)(?:{escaped})"
+    return f"(?:{suffix_re})|(?:{pattern})"
+
+
 def peft_config_for(recipe: ApplianceRecipe, model: Any = None) -> Any:
     """PEFT's ``LoraConfig`` for the recipe's adapter (:func:`_lora_config`); ``None`` without
     ``lora:``, and on the unsloth engine, whose loader has already applied the adapter
     (``FastLanguageModel.get_peft_model``), so every builder hands its trainer a PEFT model
     and no ``peft_config``. The loaded ``model``, where given: one whose expert weights are held
-    in 4 bits gets :data:`PARAMETRIZED` as its ``exclude_modules`` where ``lora_args`` sets none
-    (set on every other model, PEFT would warn that it excluded nothing, ``:1088-1093``); and
-    the adapter's layers are those Unsloth's ``get_peft_model`` adapts for the same
-    ``lora.targets``, named in full: ``all-linear`` as :func:`_all_linear` takes it, a list of
-    names as :func:`_inner_linear` does, and the expert weights :func:`_expert_parameters` finds
-    where ``memory.experts_adapted`` says the adapter takes them (never where ``lora_args`` names
-    its own ``target_parameters``)."""
+    in 4 bits merges :data:`PARAMETRIZED` into ``exclude_modules`` (preserving any user
+    ``lora_args.exclude_modules``; set on every other model, PEFT would warn that it excluded
+    nothing, ``:1088-1093``); and the adapter's layers are those Unsloth's ``get_peft_model``
+    adapts for the same ``lora.targets``, named in full: ``all-linear`` as :func:`_all_linear`
+    takes it, a list of names as :func:`_inner_linear` does, and the expert weights
+    :func:`_expert_parameters` finds where ``memory.experts_adapted`` says the adapter takes them
+    (never where ``lora_args`` names its own ``target_parameters``)."""
     if recipe.lora is None or recipe.trainer_settings.engine == "unsloth":
         return None
     config = _lora_config(recipe)
     if model is None:
         return config
+    from actuator.adapters.trl.appliance import experts_held
     from actuator.recipes.memory import experts_adapted
 
-    if config.exclude_modules is None:
-        from actuator.adapters.trl.appliance import experts_held
-
-        if experts_held(model)[0] and any(
-            getattr(module, "parametrizations", None) for module in model.modules()
-        ):
-            config.exclude_modules = PARAMETRIZED
+    if experts_held(model)[0] and any(
+        getattr(module, "parametrizations", None) for module in model.modules()
+    ):
+        config.exclude_modules = _merge_exclude_modules(config.exclude_modules, PARAMETRIZED)
     if recipe.lora.targets == "all-linear":
         config.target_modules = _all_linear(model, config)
     else:
@@ -1064,8 +1084,9 @@ def merge_onto_base(spec: Mapping[str, Any]) -> Any:
     in the merge's own process once the stage has exited (:func:`merged_export`). ``spec`` is
     that process's (``measure``'s module docstring): the run's ``model``, ``tokenizer``,
     ``model_args`` and ``chat_template`` (``appliance.template_source``'s path or id), as the
-    measurement takes them, ``dtype`` (``appliance._model_options``' dtype for a LoRA run: the
-    declared one, else the checkpoint's own), and under ``merge`` the run's ``kind``, the
+    measurement takes them, ``dtype`` (the run's declared one, else the checkpoint's own, as a
+    graphics-card LoRA run loads it, ``appliance._model_options``; never the processor's
+    float32), and under ``merge`` the run's ``kind``, the
     ``adapter`` directory (the run's ``adapter/``: PEFT's ``save_pretrained`` with the run's
     tokenizer) and ``trained``, the stage's :func:`trained_config`: the export carries the
     trained model's special tokens and generation config, as a 16-bit, one-process run's does
@@ -1419,10 +1440,14 @@ def _merged(model: Any) -> Any:
         ) from None
 
 
-def merge_lora(model: Any) -> Any:
+def merge_lora(model: Any, dtype: Any = None) -> Any:
     """A one-process 16-bit run's trained adapter merged into the weights it adapted, on the
     GPU it trained on (PEFT's ``merge_and_unload``, :func:`_merged`). A 4-bit run's and a sharded
     run's are merged after the training stage (:func:`merged_export`), by the same rule.
+    ``dtype``, where not ``None``, is what the merged weights are cast to before they are written
+    (and, where the final measurement reads the written files, scored):
+    ``appliance.merged_dtype``, the checkpoint's own for a LoRA run the processor trained in
+    float32, so its export is stored as a graphics-card run's is.
 
     Called once training ends and before the final measurement, so the ship-gate scores
     and the export writes one model. Merging after scoring is not the same artifact: float
@@ -1433,7 +1458,8 @@ def merge_lora(model: Any) -> Any:
     from accelerate.utils.memory import clear_device_cache
 
     clear_device_cache()  # training's free blocks are in pieces: the merge's are mapped afresh
-    return _merged(model)
+    merged = _merged(model)
+    return merged if dtype is None else merged.to(dtype)
 
 
 def build_method_trainer(
@@ -1568,6 +1594,12 @@ def build_method_trainer(
             # Zero-config built-in RL environment (env:<name>) or Prime Intellect verifiers
             # environment (vf:<name>): supplies tasks, multi-turn stepping, and scoring.
             rollout_env = resolve_environment(str(recipe.transform.environment))
+            bind_runtime = getattr(rollout_env, "bind_runtime", None)
+            if callable(bind_runtime):
+                bind_runtime(
+                    tokenizer=tokenizer,
+                    disable_thinking=(settings.enable_thinking is False),
+                )
             if dataset is None or len(dataset) == 0:
                 from datasets import Dataset
 
@@ -1910,6 +1942,14 @@ def _four_bit_problem(recipe: ApplianceRecipe) -> tuple[str, str] | None:
     from actuator.adapters.trl.appliance import _dequantized, _stored_4bit
     from actuator.recipes.hardware import vllm_4bit_unavailable
 
+    if recipe.trainer_settings.experts_in_4bit is True:
+        return (
+            (
+                "training.experts_in_4bit holds 3D MoE expert weights in 4-bit parametrized form "
+                "(*.parametrizations.*.original), which TRL's vLLM weight sync cannot stream into vLLM"
+            ),
+            "set training.experts_in_4bit: false (--no-experts-in-4bit)",
+        )
     declared = recipe.quantization == "nf4"
     stored = _stored_4bit(recipe)
     if not declared and not stored:

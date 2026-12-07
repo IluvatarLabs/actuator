@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 import { Failure, focusWhenShown, Refusal, refusalTitle } from "../components/Refusal";
 import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { usePrimary, useApp } from "../context";
@@ -19,10 +22,10 @@ import {
   withRemedy,
 } from "../draft";
 import { readRun, runName } from "../run";
-import { ADVANCED_NAMES, BIND, optionForFlag, optionHelp, optionLabel, optionMap, showValue } from "../settings";
+import { ADVANCED_NAMES, BIND, optionForFlag, optionForMachine, optionHelp, optionLabel, optionMap, showValue } from "../settings";
 import { errorText, formatBytes, formatGib, modelShort, plural, productName, words } from "../strings";
 import { ApiError } from "../api";
-import { machineName } from "../components/Sidebar";
+import { machineName, processorNote } from "../components/Sidebar";
 import type {
   DataPreviewResponse,
   JobSummary,
@@ -168,6 +171,7 @@ export function SetupView(props: SetupViewProps) {
 
   const again = draft.againFrom ? jobs.find((j) => j.id === draft.againFrom) ?? null : null;
   const rows = useDataPreview(draft);
+  const onProcessor = processorNote(doctor);
   // How answers are scored: asked of prompts without answers (an environment scores its own tasks).
   const scored =
     draft.source?.type !== "environment" &&
@@ -241,6 +245,12 @@ export function SetupView(props: SetupViewProps) {
                 </button>
               </div>
             </div>
+            {/* Standing, not a toast: training here is on the processor, slow, and not recommended. */}
+            {onProcessor && (
+              <div className="banner banner-warn" role="note">
+                {onProcessor}
+              </div>
+            )}
             <div className="group">
               <div className="g-row">
                 <label className="g-label" htmlFor="setup-project">
@@ -975,14 +985,15 @@ function DocumentsPanel({ draft, setDraft }: { draft: SetupDraft; setDraft: Disp
 // ------------------------------------------------------------------ model and settings
 
 function OptionRow({ opt, value, set, id }: { opt: TrainOption; value: unknown; set: (n: string, v: unknown) => void; id: string }) {
-  const { everySetting } = useApp();
+  const { doctor, catalog, everySetting } = useApp();
+  const shownOpt = optionForMachine(opt, doctor, catalog, value);
   return (
     <div className="g-row">
       <label className="g-label" htmlFor={id}>
         {optionLabel(opt)}
       </label>
       <div>
-        <SettingControl id={id} opt={opt} value={value} onChange={(v) => set(opt.name, v)} label={optionLabel(opt)} />
+        <SettingControl id={id} opt={shownOpt} value={value} onChange={(v) => set(opt.name, v)} label={optionLabel(opt)} />
         <div className="g-meta">
           {optionHelp(opt)}
           {everySetting && <code className="flag">{opt.flag}</code>}
@@ -1128,7 +1139,7 @@ function AdvancedGrid({
   preview: TrainPreviewResponse | null;
   onAll: () => void;
 }) {
-  const { options, doctor, everySetting } = useApp();
+  const { options, doctor, catalog, everySetting } = useApp();
   const listed = optionMap(options);
   const quantOpt = listed.get(BIND.quantization);
   const full = listed.get(BIND.fullFinetuning);
@@ -1182,13 +1193,16 @@ function AdvancedGrid({
           {everySetting && <code className="flag">{gpus.flag}</code>}
         </label>
       )}
-      {fields.map((o) => (
-        <label key={o.name} className="adv-field" title={optionHelp(o)}>
-          <span>{optionLabel(o)}</span>
-          <SettingControl opt={o} value={draft.values[o.name]} onChange={(v) => set(o.name, v)} label={optionLabel(o)} />
-          {everySetting && <code className="flag">{o.flag}</code>}
-        </label>
-      ))}
+      {fields.map((o) => {
+        const shownOpt = optionForMachine(o, doctor, catalog, draft.values[o.name]);
+        return (
+          <label key={o.name} className="adv-field" title={optionHelp(o)}>
+            <span>{optionLabel(o)}</span>
+            <SettingControl opt={shownOpt} value={draft.values[o.name]} onChange={(v) => set(o.name, v)} label={optionLabel(o)} />
+            {everySetting && <code className="flag">{o.flag}</code>}
+          </label>
+        );
+      })}
       <div className="adv-more">
         <button type="button" className="link" onClick={onAll}>
           Every Setting…
@@ -1229,6 +1243,8 @@ function RunPreview(
   const verdict = draft.values[BIND.noEval] === true ? "None" : draft.values[BIND.strict] === true ? "Judged on the saved file" : "Automatic";
   const method = preview?.settings?.find((s) => /(^|\.)method$/.test(s.key))?.value;
 
+  const pendingPreview = Boolean(preview && !preview.plan && !preview.recipe && !preview.refused && preview.command);
+
   return (
     <aside className="run-preview" aria-label="Run preview">
       <div className="rp-head">
@@ -1239,7 +1255,7 @@ function RunPreview(
           <span className={`pill-status ${tone}`} title={judged.reason}>
             {FIT_WORDS[judged.fit]}
           </span>
-        ) : previewLoading ? (
+        ) : previewLoading || pendingPreview ? (
           <span className="pill-status">Checking…</span>
         ) : null}
       </div>

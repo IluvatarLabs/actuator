@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026 Iluvatar Labs
+
 """FastAPI + SSE backend for ``actuator serve`` and the Actuator Studio web/desktop app.
 
 Interactive endpoints (recipe preview, validation, doctor, explain, model catalog,
@@ -71,6 +74,7 @@ from actuator.server.jobs import (
     tail_file,
     train_suffix,
 )
+from actuator.server.learned import WAIT as LEARN_WAIT
 from actuator.server.learned import Learned
 from actuator.server.summary import gate_words, summarize, verified
 
@@ -132,6 +136,19 @@ _DTYPE_BYTES = (
 _SEARCHED_TAGS = ("text-generation", "image-text-to-text")
 PROGRESS_SECONDS = 1.0
 """How often ``/v0/events`` looks at a running job's progress, sending it when it moved."""
+HUB_META_TIMEOUT = 5.0
+"""Bounded HTTP timeout (seconds) for server-side Hugging Face Hub metadata lookups."""
+PREVIEW_WAIT = LEARN_WAIT
+"""Maximum seconds ``POST /v0/train/preview`` waits on network Hub lookups before answering with
+plan/memory unknown while metadata finishes loading in the background."""
+_HUB_TOKENIZER_FILES = (
+    "tokenizer_config.json",
+    "chat_template.jinja",
+    "tokenizer.json",
+    "special_tokens_map.json",
+)
+_HUB_TIMEOUTS_CONFIGURED = False
+_HUB_TIMEOUTS_LOCK = threading.Lock()
 API_GUIDE = """Local and remote-attachable API for Actuator Studio: in-process recipe preview, \
 validation, hardware diagnostics, real-time SSE job streaming, multipart binary uploads, warm \
 adapter-toggled Compare Chat, and 1-click add-on installation.
@@ -167,11 +184,13 @@ record that were judged (`n`) and how they came out, and how many the run held b
 (`held_back`, more than `n` when a fixed sample of them was judged; `null` when the record does \
 not say); `null` otherwise.
 - `progress`: a running job's `{"step", "total_steps", "fraction", "loss", "eta_seconds", \
-"download"}` from the rows it logged, each `null` until logged (`eta_seconds` is the run's own \
-estimate from its measured step rate); `download` is `{"bytes_done", "bytes_total"}` while the \
-run is getting its model (the newest phase it started is `download`), `bytes_total` `0` where \
-nothing was counted (all of it already on this computer, or before the first count), and \
-`null` otherwise; `null` when not running.
+"phase", "download"}` from the rows it logged, each `null` until logged (`eta_seconds` is the \
+run's own estimate from its measured step rate, cleared to `null` once training steps finish so \
+post-training scoring never shows a stale countdown; `phase` is the newest active phase name \
+such as `download`, `measure_original`, `train`, `measure_trained`, `save` or `export`); \
+`download` is `{"bytes_done", "bytes_total"}` while the run is getting its model (the newest \
+phase it started is `download`), `bytes_total` `0` where nothing was counted (all of it already \
+on this computer, or before the first count), and `null` otherwise; `null` when not running.
 - `artifact`: a completed export's `{"path", "size_bytes"}` (its one GGUF file, else the folder \
 it wrote); absent otherwise.
 - `resumable`: `true` when a training run's job has ended and `actuator resume` would resume its \
@@ -245,11 +264,11 @@ when Offline was turned on in Actuator's settings.
 
 **Learned facts.** What the server learns from the network (the default model of \
 `GET /v0/models`, the listed models' fit and the default model in `GET /v0/doctor` (`models`, \
-`default_model`), the training engine's `download_bytes` in `GET /v0/addons`) is learned off the \
-request, once, and kept: a request waits at most two seconds for it and is otherwise answered \
-with `null` in its place (unknown), and `GET /v0/events` sends `models.changed` or \
-`addons.changed` (`{"type", "at"}`) when it arrives, so the screen asks again. With Offline on, \
-the network is not asked.
+`default_model`), a named model's Hub metadata for `POST /v0/train/preview`, and the training \
+engine's `download_bytes` in `GET /v0/addons`) is learned off the request, once, and kept: a \
+request waits at most two seconds for it and is otherwise answered with `null` in its place \
+(unknown), and `GET /v0/events` sends `models.changed` or `addons.changed` (`{"type", "at"}`) \
+when it arrives, so the screen asks again. With Offline on, the network is not asked.
 
 **The training engine** is the add-on `engine` (`GET /v0/addons`). Where it is not installed, \
 each request that needs it is refused before any process starts, with code `engine_missing`, \
@@ -722,6 +741,266 @@ def _listed_models(key: tuple[Any, ...]) -> dict[str, Any]:
     return {"default": {**pick, "reason": reason}, **report}
 
 
+def _configure_hub_timeouts() -> None:
+    """Install bounded per-request HTTP timeouts on ``huggingface_hub`` inside the server process
+    so a stalled Hub connection never hangs preview/metadata threads indefinitely."""
+    global _HUB_TIMEOUTS_CONFIGURED
+    if _HUB_TIMEOUTS_CONFIGURED:
+        return
+    with _HUB_TIMEOUTS_LOCK:
+        if _HUB_TIMEOUTS_CONFIGURED:
+            return
+        try:
+            import huggingface_hub
+            from huggingface_hub import constants
+            from huggingface_hub.utils import _http
+        except ImportError:
+            return
+        if "HF_HUB_ETAG_TIMEOUT" not in os.environ:
+            constants.HF_HUB_ETAG_TIMEOUT = HUB_META_TIMEOUT
+        if "HF_HUB_DOWNLOAD_TIMEOUT" not in os.environ:
+            constants.HF_HUB_DOWNLOAD_TIMEOUT = max(HUB_META_TIMEOUT, 10.0)
+        default_factory = getattr(_http, "default_client_factory", None)
+        set_factory = getattr(huggingface_hub, "set_client_factory", None)
+        if callable(default_factory) and callable(set_factory):
+
+            def _bounded_client() -> Any:
+                client = default_factory()
+                client.timeout = HUB_META_TIMEOUT
+                return client
+
+            set_factory(_bounded_client)
+        _HUB_TIMEOUTS_CONFIGURED = True
+
+
+def _learn_model_meta(key: tuple[str, bool]) -> dict[str, Any]:
+    """Warm lightweight Hub metadata (``config.json``, tokenizer config, and memory safetensors
+    header cache) for model ``spec`` in a background daemon thread with a single bounded HTTP
+    probe so a refused or stalled network never stalls preview requests or server shutdown."""
+    spec, offline = key
+    if Path(spec).expanduser().is_dir():
+        return {"ok": True, "retry": False, "refusal": None}
+    from actuator.recipes.schema import hub_source
+
+    try:
+        repo, revision = hub_source(spec)
+    except ActuatorRefusal as exc:
+        return {"ok": False, "retry": False, "refusal": refusal_record(exc)}
+    try:
+        from huggingface_hub import hf_hub_download, hf_hub_url, try_to_load_from_cache
+        from huggingface_hub.errors import (
+            EntryNotFoundError,
+            GatedRepoError,
+            HfHubHTTPError,
+            RepositoryNotFoundError,
+            RevisionNotFoundError,
+        )
+        from huggingface_hub.utils import build_hf_headers, get_session, hf_raise_for_status
+    except ImportError:
+        return {"ok": True, "retry": False, "refusal": None}
+
+    _configure_hub_timeouts()
+    endpoint = os.environ.get("HF_ENDPOINT") or None
+    try:
+        cached = try_to_load_from_cache(repo, "config.json", revision=revision)
+    except Exception as exc:  # noqa: BLE001 - e.g. HFValidationError on malformed model id
+        refused = as_refusal(exc)
+        if refused is not None:
+            return {"ok": False, "retry": False, "refusal": refusal_record(refused)}
+        return {"ok": True, "retry": False, "refusal": None}
+
+    if isinstance(cached, str):
+        with suppress(Exception):
+            from actuator.recipes import memory
+
+            memory.read_config(spec)
+        if not offline:
+            missing_tok = [
+                f
+                for f in _HUB_TOKENIZER_FILES
+                if not isinstance(try_to_load_from_cache(repo, f, revision=revision), str)
+            ]
+            if missing_tok:
+                with suppress(Exception):
+                    url = hf_hub_url(repo, missing_tok[0], revision=revision, endpoint=endpoint)
+                    resp = get_session().head(
+                        url,
+                        headers=build_hf_headers(),
+                        timeout=HUB_META_TIMEOUT,
+                        follow_redirects=True,
+                    )
+                    if resp.status_code < 500:
+                        for filename in missing_tok:
+                            with suppress(Exception):
+                                hf_hub_download(
+                                    repo,
+                                    filename,
+                                    revision=revision,
+                                    etag_timeout=HUB_META_TIMEOUT,
+                                    endpoint=endpoint,
+                                )
+        return {"ok": True, "retry": False, "refusal": None}
+    if offline:
+        return {"ok": True, "retry": False, "refusal": None}
+
+    # Single bounded HEAD probe (no 5-attempt 23s backoff loop) before downloading metadata files.
+    try:
+        url = hf_hub_url(repo, "config.json", revision=revision, endpoint=endpoint)
+        resp = get_session().head(
+            url,
+            headers=build_hf_headers(),
+            timeout=HUB_META_TIMEOUT,
+            follow_redirects=True,
+        )
+        hf_raise_for_status(resp)
+    except EntryNotFoundError:
+        return {"ok": True, "retry": False, "refusal": None}
+    except (GatedRepoError, RepositoryNotFoundError, RevisionNotFoundError, HfHubHTTPError) as exc:
+        refused = as_refusal(exc) or ActuatorRefusal(str(exc), code="hub_denied")
+        return {"ok": False, "retry": False, "refusal": refusal_record(refused)}
+    except Exception as exc:  # noqa: BLE001 - connection refused, DNS failure, timeout
+        refused = as_refusal(exc) or ActuatorRefusal(
+            f"Could not reach Hugging Face to inspect {repo} ({' '.join(str(exc).split())}).",
+            code="hub_unreachable",
+        )
+        return {"ok": False, "retry": True, "refusal": refusal_record(refused)}
+
+    try:
+        hf_hub_download(
+            repo,
+            "config.json",
+            revision=revision,
+            etag_timeout=HUB_META_TIMEOUT,
+            endpoint=endpoint,
+        )
+    except Exception as exc:  # noqa: BLE001
+        refused = as_refusal(exc)
+        if refused is not None:
+            return {
+                "ok": False,
+                "retry": refused.code == "hub_unreachable",
+                "refusal": refusal_record(refused),
+            }
+        return {"ok": True, "retry": False, "refusal": None}
+
+    with suppress(Exception):
+        from actuator.recipes import memory
+
+        memory.read_config(spec)
+
+    for filename in _HUB_TOKENIZER_FILES:
+        with suppress(Exception):
+            if not isinstance(try_to_load_from_cache(repo, filename, revision=revision), str):
+                hf_hub_download(
+                    repo,
+                    filename,
+                    revision=revision,
+                    etag_timeout=HUB_META_TIMEOUT,
+                    endpoint=endpoint,
+                )
+    return {"ok": True, "retry": False, "refusal": None}
+
+
+def _preview_hub_models(body: dict[str, Any]) -> list[str]:
+    """Remote Hub model ids named in a train preview request (local directories excluded)."""
+    overrides = body.get("overrides") if isinstance(body.get("overrides"), dict) else {}
+    raw = (
+        body.get("model"),
+        overrides.get("model"),
+        body.get("teacher"),
+        overrides.get("transform.teacher_model"),
+        body.get("tokenizer"),
+        overrides.get("tokenizer"),
+    )
+    found: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        spec = item.strip()
+        if spec in found or Path(spec).expanduser().is_dir():
+            continue
+        found.append(spec)
+    return found
+
+
+def _is_remote_hub_dataset(body: dict[str, Any]) -> bool:
+    hub = body.get("source_hub")
+    if not isinstance(hub, str) or not hub.strip():
+        return False
+    return not hub.strip().startswith(("example:", "env:", "vf:", "harbor:"))
+
+
+def _empty_preview(command: str, *, refused: dict[str, Any] | None = None) -> dict[str, Any]:
+    preview: dict[str, Any] = dict.fromkeys(
+        ("recipe", "settings", "split", "command", "out", "estimate", "refused", "plan")
+    )
+    preview["command"] = command
+    preview["refused"] = refused
+    return preview
+
+
+def _preview_prepare(body: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
+    """Fast local validation and engine check for ``POST /v0/train/preview`` (zero network).
+    Returns ``(command, early_preview)`` where ``early_preview`` is non-None if the engine is
+    missing."""
+    from actuator import engine
+
+    with tempfile.TemporaryDirectory(prefix="actuator-preview-check-") as tmp:
+        folder = Path(tmp)
+        source, text, flags = job_request("train", body, folder)
+        assert source is not None
+        display_source = (
+            (body.get("source_name") or Path(source).name) if text is not None else source
+        )
+        command = _build_cli_command(display_source, flags)
+        argv = [*COMMANDS["train"], source, *flags, "--dry-run", "--json", "--out", str(folder / "out")]
+        parse_argv(argv)
+        typed = (body.get("overrides") or {}).get("training.engine")
+        named_engine = body.get("engine") or (typed if isinstance(typed, str) else None)
+        missing = engine.unavailable(named_engine)
+        if missing is not None:
+            early = _empty_preview(command, refused=refusal_record(missing))
+            early["plan"] = _no_engine_plan(named_engine)
+            return command, early
+        return command, None
+
+
+async def _run_daemon(
+    fn: Any,
+    *args: Any,
+    stopping: ShutdownSignal,
+    timeout: float | None = None,
+    on_late: Any = None,
+) -> Any:
+    """Execute ``fn(*args)`` on a daemon thread, waking immediately on ``stopping`` or ``timeout``.
+    Unlike ``asyncio.to_thread``, stalled threads never hold server shutdown open."""
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future[Any] = loop.create_future()
+
+    def _target() -> None:
+        try:
+            value = fn(*args)
+        except BaseException as exc:  # noqa: BLE001
+            if not loop.is_closed():
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(
+                        lambda e=exc: None if fut.done() else fut.set_exception(e)
+                    )
+        else:
+            timed_out = fut.done()
+            if not loop.is_closed() and not timed_out:
+                with suppress(RuntimeError):
+                    loop.call_soon_threadsafe(
+                        lambda v=value: None if fut.done() else fut.set_result(v)
+                    )
+            elif timed_out and callable(on_late):
+                with suppress(Exception):
+                    on_late()
+
+    threading.Thread(target=_target, daemon=True, name="actuator-request").start()
+    return await stopping.wait(fut, timeout=timeout)
+
+
 def _no_engine_plan(engine: str | None) -> dict[str, Any]:
     """The preview's plan where the engine is not installed: the engine named, if any, since the
     one train would choose is not known until one is installed (on a Mac, mlx-lm decides it)."""
@@ -814,6 +1093,7 @@ def _hub() -> Any:
             facts={"engine": None, "for": engine.for_words()},
             remedies=({"addon": engine.ADDON}, {"command": engine.command()}),
         ) from None
+    _configure_hub_timeouts()
     return huggingface_hub
 
 
@@ -1106,6 +1386,7 @@ def create_app(
     """Create the FastAPI ASGI application for Actuator."""
     fastapi, _ = _require_server_deps()
     from fastapi import FastAPI, File, Form
+    from fastapi.openapi.utils import get_openapi
     from fastapi.responses import RedirectResponse, Response, StreamingResponse
 
     server_token = token or secrets.token_urlsafe(32)
@@ -1130,8 +1411,19 @@ def create_app(
         if warm is not None and any(Path(warm).is_relative_to(folder) for folder in folders):
             chat.unload_locked()
 
+    _configure_hub_timeouts()
     store.before_remove = _close_chat_in
-    listed = Learned(_listed_models, changed=lambda: store.events.publish("models.changed", {}))
+    listed = Learned(
+        _listed_models,
+        changed=lambda: store.events.publish("models.changed", {}),
+        stop=stopping.flag,
+    )
+    model_meta = Learned(
+        _learn_model_meta,
+        changed=lambda: store.events.publish("models.changed", {}),
+        stop=stopping.flag,
+        retry_if=lambda value: value is None or bool(isinstance(value, dict) and value.get("retry")),
+    )
 
     @contextlib.asynccontextmanager
     async def _lifespan(_app: Any) -> AsyncIterator[None]:
@@ -1139,6 +1431,9 @@ def create_app(
             yield
         finally:  # however the server ends, its live streams end with it
             stopping.trigger()
+            if "huggingface_hub.utils" in sys.modules:
+                with suppress(Exception):
+                    sys.modules["huggingface_hub.utils"].close_session()
 
     app = FastAPI(
         title="Actuator Job API",
@@ -1149,6 +1444,32 @@ def create_app(
         redoc_url=None,
         lifespan=_lifespan,
     )
+
+    def _custom_openapi() -> dict[str, Any]:
+        if app.openapi_schema is not None:
+            return app.openapi_schema
+        schema = get_openapi(
+            title=app.title,
+            version=app.version,
+            openapi_version=app.openapi_version,
+            description=app.description,
+            routes=app.routes,
+        )
+        schema.setdefault("components", {})["securitySchemes"] = {
+            "bearerAuth": {"type": "http", "scheme": "bearer"},
+            "cookieAuth": {"type": "apiKey", "in": "cookie", "name": cookie_name},
+        }
+        schema["servers"] = [
+            {
+                "url": f"http://127.0.0.1:{port}",
+                "description": "Local Actuator server (loopback default)",
+            }
+        ]
+        schema["security"] = [{"bearerAuth": []}, {"cookieAuth": []}]
+        app.openapi_schema = schema
+        return schema
+
+    app.openapi = _custom_openapi  # type: ignore[method-assign]
     app.state.store = store
     app.state.token = server_token
     app.state.cookie_name = cookie_name
@@ -1431,11 +1752,14 @@ def create_app(
         "reason", "plain"}``) read each listed model's files, so they are learned (see the API
         description's learned facts): ``null`` while they are, and ``models.changed`` says when
         they arrive."""
-        report, learned, listed_addons = await asyncio.gather(
-            asyncio.to_thread(_doctor_report, refresh),
-            asyncio.to_thread(_doctor_listed),
-            asyncio.to_thread(addons.list_addons, sized=False),
-        )
+        try:
+            report, learned, listed_addons = await asyncio.gather(
+                _run_daemon(_doctor_report, refresh, stopping=stopping),
+                _run_daemon(_doctor_listed, stopping=stopping),
+                _run_daemon(lambda: addons.list_addons(sized=False), stopping=stopping),
+            )
+        except Stopping:
+            return _finite_response(_error("refused", "the server is stopping"), status_code=503)
         report.update(learned)
         report["addons"] = listed_addons
         report["quarantined_jobs"] = list(store.quarantined)
@@ -1542,26 +1866,90 @@ def create_app(
         machine), whether it is installed, the run's step count where the recipe sets one (else
         ``null``), the 4-bit scheme that engine takes here (``nf4`` on an NVIDIA GPU, ``affine4`` with
         mlx, else ``null``) and train's own notes, each a sentence in plain words (no flag, command
-        or setting key). No time estimate. When the engine is not installed,
-        ``refused`` is the engine's refusal (code ``engine_missing``, remedy ``{"addon": "engine"}``) and
-        ``plan`` is ``{"engine": <the one named, or null>, "engine_installed": false, "steps": null,
-        "quant_4bit": null, "notes": []}``. ``estimate`` is the plan's memory, ``{"peak_gib", "basis",
-        "toggles", "fit"}``, or ``null`` where it cannot be estimated; ``fit`` is the verdict this
-        exact plan gets from the run's own start-up check (``launch.check_before_download``, the
-        check that refuses a run that does not fit before anything downloads):
-        ``{"fit", "peak_gib", "memory_gib", "reason", "basis"}``, ``fit`` one of ``fits``,
-        ``fits_low_memory``, ``too_big`` or ``not_checked``, ``peak_gib`` the figure it compared
-        (each GPU's share on an NVIDIA machine; also the estimate's ``peak_gib``, so the plan has one
-        peak), ``memory_gib`` what it compared it with (the smallest GPU the run trains on, or the
-        Mac's unified memory; ``null`` where not reported), ``reason`` why, and ``basis``
-        ``"estimated"`` (Actuator's memory estimate of this plan; ``"measured"`` is kept for a peak
-        measured on a run of this plan, which no check gives yet), ``null`` where no figure was
-        compared. A model that cannot train the
-        examples is refused here (code ``model_unsupported``, remedy ``{"choose": "model"}``). Options
-        are named as ``GET /v0/train/options`` lists them, beside ``overrides`` (recipe keys); an
-        option the command line refuses is refused here with its reason."""
+        or setting key). No time estimate. Hub metadata for uncached models is learned off the
+        request (see the API description's learned facts): this route waits at most two seconds and
+        returns ``plan`` and ``estimate`` as ``null`` while metadata is still fetching, then
+        publishes ``models.changed`` once cached so a subsequent preview resolves cleanly. When the
+        engine is not installed, ``refused`` is the engine's refusal (code ``engine_missing``,
+        remedy ``{"addon": "engine"}``) and ``plan`` is ``{"engine": <the one named, or null>,
+        "engine_installed": false, "steps": null, "quant_4bit": null, "notes": []}``. ``estimate``
+        is the plan's memory, ``{"peak_gib", "basis", "toggles", "fit"}``, or ``null`` where it
+        cannot be estimated; ``fit`` is the verdict this exact plan gets from the run's own start-up
+        check (``launch.check_before_download``, the check that refuses a run that does not fit
+        before anything downloads): ``{"fit", "peak_gib", "memory_gib", "reason", "basis"}``,
+        ``fit`` one of ``fits``, ``fits_low_memory``, ``too_big`` or ``not_checked``, ``peak_gib``
+        the figure it compared (each GPU's share on an NVIDIA machine; also the estimate's
+        ``peak_gib``, so the plan has one peak), ``memory_gib`` what it compared it with (the
+        smallest GPU the run trains on, or the Mac's unified memory; ``null`` where not reported),
+        ``reason`` why, and ``basis`` ``"estimated"`` (Actuator's memory estimate of this plan;
+        ``"measured"`` is kept for a peak measured on a run of this plan, which no check gives yet),
+        ``null`` where no figure was compared. A model that cannot train the examples is refused here
+        (code ``model_unsupported``, remedy ``{"choose": "model"}``). Options are named as
+        ``GET /v0/train/options`` lists them, beside ``overrides`` (recipe keys); an option the
+        command line refuses is refused here with its reason."""
         body = await _json_object(request)
-        result = await asyncio.to_thread(_train_preview_in_process, body)
+
+        def _warm_preview_hub() -> tuple[str, dict[str, Any] | None, bool]:
+            from actuator.recipes import hardware
+            from actuator.server.settings import offline_now
+
+            command, early = _preview_prepare(body)
+            if early is not None:
+                return command, early, False
+            offline = offline_now()
+            if offline:
+                return command, None, False
+            deadline = time.monotonic() + PREVIEW_WAIT
+            models = _preview_hub_models(body)
+            overrides = body.get("overrides") if isinstance(body.get("overrides"), dict) else {}
+            has_model = bool(body.get("model") or overrides.get("model"))
+            has_recipe = bool(body.get("recipe"))
+            if not has_model and not has_recipe:
+                default_info = listed.get(
+                    _listed_key(hardware.detect()),
+                    wait=max(0.0, deadline - time.monotonic()),
+                )
+                if default_info is None:
+                    return command, _empty_preview(command), False
+                default_model = default_info.get("default_model")
+                if isinstance(default_model, dict) and isinstance(default_model.get("id"), str):
+                    mid = default_model["id"]
+                    rev = default_model.get("revision")
+                    spec = f"{mid}@{rev}" if isinstance(rev, str) and rev else mid
+                    if spec not in models and not Path(spec).expanduser().is_dir():
+                        models.append(spec)
+            for spec in models:
+                meta = model_meta.get(
+                    (spec, False),
+                    wait=max(0.0, deadline - time.monotonic()),
+                )
+                if meta is None:
+                    return command, _empty_preview(command), False
+                if not meta.get("ok") and meta.get("refusal") is not None:
+                    return command, _empty_preview(command, refused=meta["refusal"]), False
+            may_hit_hub = _is_remote_hub_dataset(body) or bool(models) or not has_model or has_recipe
+            return command, None, may_hit_hub
+
+        try:
+            command, early, may_hit_hub = await _run_daemon(_warm_preview_hub, stopping=stopping)
+            if early is not None:
+                return _finite_response(early)
+            try:
+                result = await _run_daemon(
+                    _train_preview_in_process,
+                    body,
+                    stopping=stopping,
+                    timeout=PREVIEW_WAIT if may_hit_hub else None,
+                    on_late=(
+                        (lambda: store.events.publish("models.changed", {}))
+                        if may_hit_hub
+                        else None
+                    ),
+                )
+            except TimeoutError:
+                result = _empty_preview(command)
+        except Stopping:
+            return _finite_response(_error("refused", "the server is stopping"), status_code=503)
         return _finite_response(result)
 
     # ------------------------------------------------------------------ projects
@@ -1638,11 +2026,11 @@ def create_app(
         merge) stays. All of them go, or none where one folder cannot be moved
         aside (refused, naming it); ``job.removed`` is sent for each removed, and a folder that
         could not be wholly deleted after is named in a refusal (the server deletes it when it
-        next starts). Refused (409) while any job is queued or running, and (400) where a job's
-        folder in the server's folder is a link, which only the person can judge. A job whose
-        report folder is outside the server's folder (its request's ``out``, as an export saved
-        elsewhere) leaves that folder and every file in it, ``artifact.path`` among them, where it
-        is."""
+        next starts). Refused (409) while the job itself, any job made from it, or another active
+        job using its files is queued or running, and (400) where a job's folder in the server's
+        folder is a link, which only the person can judge. A job whose report folder is outside the
+        server's folder (its request's ``out``, as an export saved elsewhere) leaves that folder and
+        every file in it, ``artifact.path`` among them, where it is."""
         if not store.remove(job_id):
             raise _NotFound(f"no job {job_id}")
 
@@ -1976,11 +2364,24 @@ def create_app(
     # ------------------------------------------------------------------ multipart binary uploads
     uploads_root = store.root / ".uploads"
 
+    def _check_uploads_root() -> None:
+        if uploads_root.is_symlink():
+            raise ActuatorRefusal(
+                f"Uploads folder {uploads_root} is a link to {os.readlink(uploads_root)}, not a "
+                "folder this server made; remove the link yourself so Actuator can manage uploads."
+            )
+        if uploads_root.exists() and not uploads_root.is_dir():
+            raise ActuatorRefusal(
+                f"Uploads path {uploads_root} is not a folder; remove or move it so Actuator can "
+                "save uploads."
+            )
+
     @app.post("/v0/uploads", tags=["Uploads"], status_code=201, response_model=None)
     def post_upload(
         file: UploadFile = File(...),
         project: str | None = Form(default=None),
     ):
+        _check_uploads_root()
         safe_name = _sanitize_filename(file.filename)
         suffix = Path(safe_name).suffix.lower()
         if suffix not in UPLOAD_EXTENSIONS:
@@ -1990,7 +2391,10 @@ def create_app(
             )
         upload_id = str(uuid.uuid4())
         target_dir = uploads_root / upload_id
-        target_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise ActuatorRefusal(f"Could not create upload folder {target_dir}: {exc}") from None
         dest = target_dir / safe_name
         digest = hashlib.sha256()
         total = 0
@@ -2028,60 +2432,63 @@ def create_app(
 
     @app.get("/v0/uploads", tags=["Uploads"], response_model=None)
     def get_uploads():
+        _check_uploads_root()
         items = []
         if uploads_root.is_dir():
             for meta_path in sorted(uploads_root.glob("*/.meta.json"), reverse=True):
+                if meta_path.parent.is_symlink() or meta_path.is_symlink():
+                    continue
                 with suppress(OSError, ValueError):
                     items.append(json.loads(meta_path.read_text(encoding="utf-8")))
         return _finite_response({"uploads": items})
 
     @app.delete("/v0/uploads/{upload_id}", tags=["Uploads"], status_code=204, response_class=Response)
     def delete_upload(upload_id: str) -> None:
+        _check_uploads_root()
         try:
             if str(uuid.UUID(upload_id)) != upload_id:
                 raise _NotFound(f"no upload {upload_id}")
         except ValueError:
             raise _NotFound(f"no upload {upload_id}") from None
         target = uploads_root / upload_id
+        if target.is_symlink():
+            raise ActuatorRefusal(
+                f"Nothing was removed: {target} is a link to {os.readlink(target)}, not a "
+                "folder this server made, so delete the link yourself if you no longer need this "
+                "upload, and the folder it points to stays as it is."
+            )
         if not target.is_dir():
             raise _NotFound(f"no upload {upload_id}")
         shutil.rmtree(target)
 
     # ------------------------------------------------------------------ models, hub, cache, data
     @app.get("/v0/models", tags=["Models"], response_model=None)
-    def get_models():
+    async def get_models():
         """The model catalog (``actuator/ui/models.json``) with ``device`` (``cuda``, ``mps`` or
         ``cpu``), ``gpu_memory_gib`` and ``default``, ``{"id", "revision", "reason"}``: the listed
         model that trains best here by the memory estimate, among those that can train text
         examples, and why, in plain words; ``id`` ``null`` where none can, and every field
         ``null`` while it is being learned (see the API description's learned facts)."""
-        from actuator.recipes import hardware
 
-        models_path = Path(str(resources.files("actuator.ui") / "models.json"))
-        catalog = json.loads(models_path.read_text(encoding="utf-8"))
-        machine = hardware.detect()
-        learned = listed.get(_listed_key(machine))
-        unknown = {"id": None, "revision": None, "reason": None}
-        return _finite_response(
-            {
+        def _read() -> dict[str, Any]:
+            from actuator.recipes import hardware
+
+            models_path = Path(str(resources.files("actuator.ui") / "models.json"))
+            catalog = json.loads(models_path.read_text(encoding="utf-8"))
+            machine = hardware.detect()
+            learned = listed.get(_listed_key(machine))
+            unknown = {"id": None, "revision": None, "reason": None}
+            return {
                 **catalog,
                 "device": machine.kind,
                 "gpu_memory_gib": list(machine.gpu_memory_gib),
                 "default": learned["default"] if learned else unknown,
             }
-        )
 
-    @app.get("/v0/models/memory", tags=["Models"], response_model=None)
-    def get_models_memory(id: str | None = None, revision: str | None = None):
-        from actuator.recipes.memory import model_list
-
-        if id:
-            if not revision:
-                raise ActuatorRefusal("give revision, the commit of id to estimate")
-            return _finite_response({"models": model_list([{"id": id, "revision": revision}])})
-        models_path = Path(str(resources.files("actuator.ui") / "models.json"))
-        catalog = json.loads(models_path.read_text(encoding="utf-8"))["models"]
-        return _finite_response({"models": model_list(catalog)})
+        try:
+            return _finite_response(await _run_daemon(_read, stopping=stopping))
+        except Stopping:
+            return _finite_response(_error("refused", "the server is stopping"), status_code=503)
 
     @app.get("/v0/local-models", tags=["Models"], response_model=None)
     async def get_local_models():
@@ -2111,14 +2518,22 @@ def create_app(
     async def get_hub_token():
         return _finite_response(await asyncio.to_thread(_hub_token))
 
+    def _forget_model_caches() -> None:
+        model_meta.forget()
+        listed.forget()
+        store.events.publish("models.changed", {})
+
     @app.post("/v0/hub/token", tags=["Hub"], response_model=None)
     async def post_hub_token(request: Request):
         body = await _json_object(request)
-        return _finite_response(await asyncio.to_thread(_hub_login, body.get("token")))
+        result = await asyncio.to_thread(_hub_login, body.get("token"))
+        _forget_model_caches()
+        return _finite_response(result)
 
     @app.delete("/v0/hub/token", tags=["Hub"], status_code=204, response_class=Response)
     async def delete_hub_token() -> None:
         await asyncio.to_thread(_hub_logout)
+        _forget_model_caches()
 
     @app.get("/v0/cache", tags=["Cache"], response_model=None)
     async def get_cache():
@@ -2151,7 +2566,9 @@ def create_app(
                 info.delete_revisions(*revisions).execute()
                 return _cache(store.root)
 
-        return _finite_response(await asyncio.to_thread(_do_delete))
+        result = await asyncio.to_thread(_do_delete)
+        _forget_model_caches()
+        return _finite_response(result)
 
     @app.post("/v0/data/preview", tags=["Data"], response_model=None)
     async def post_data_preview(request: Request):
@@ -2243,6 +2660,7 @@ def create_app(
         iterator: Iterable[dict[str, Any]],
         *,
         cancel_event: threading.Event,
+        request: Request | None = None,
     ) -> AsyncIterator[bytes]:
         async def _async_gen() -> AsyncIterator[bytes]:
             loop = asyncio.get_running_loop()
@@ -2299,10 +2717,14 @@ def create_app(
             threading.Thread(target=_produce, daemon=True).start()
             try:
                 while True:
+                    if request is not None and await request.is_disconnected():
+                        break
                     try:
-                        kind, payload = await stopping.wait(queue.get())
+                        kind, payload = await stopping.wait(queue.get(), timeout=0.1)
                     except Stopping:
                         break
+                    except TimeoutError:
+                        continue
                     if kind == "item":
                         with cond:
                             in_flight = max(0, in_flight - 1)
@@ -2356,7 +2778,7 @@ def create_app(
             cancel_event=cancel_event,
         )
         return StreamingResponse(
-            _iter_to_sse(stream, cancel_event=cancel_event),
+            _iter_to_sse(stream, cancel_event=cancel_event, request=request),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
@@ -2364,14 +2786,16 @@ def create_app(
     @app.post("/v0/chat/compare/stream", tags=["Chat"], response_model=None)
     async def post_chat_compare_stream(request: Request):
         """The trained model and its original side by side, as server-sent events: ``meta``,
-        ``delta`` events with ``side`` ``base`` and ``trained``, then ``done`` with ``{"message",
+        ``delta`` events with ``side`` ``base`` and ``trained``, ``side_done`` with ``{"side",
+        "content", "usage"}`` as each side finishes, then ``done`` with ``{"message",
         "original_reply", "instant_toggle", "usage": {"trained", "base"}}`` (each ``usage`` as
-        ``/v0/chat/stream``'s), or ``error`` with ``{"code", "reason", "plain"}`` (as
-        ``/v0/chat/stream``'s). ``original_messages`` is the
-        original's own conversation (default: ``messages``); ``compare_model`` names another original.
-        With ``"only": "base"`` only the original is asked: ``base`` deltas, then ``done`` with
-        ``{"original_reply", "instant_toggle", "usage": {"base"}}`` and no ``message``. Pictures are
-        refused here (code ``images_in_compare``)."""
+        ``/v0/chat/stream``'s), or ``error`` with ``{"code", "reason", "plain", "side"}`` (as
+        ``/v0/chat/stream``'s, naming the side that failed so an already-finished side stays intact).
+        ``original_messages`` is the original's own conversation (default: ``messages``);
+        ``compare_model`` names another original. With ``"only": "base"`` only the original is
+        asked: ``base`` deltas, then ``done`` with ``{"original_reply", "instant_toggle",
+        "usage": {"base"}}`` and no ``message``. Pictures are refused here (code
+        ``images_in_compare``)."""
         body = await asyncio.to_thread(_parse_chat_body, await _json_object(request))
         await asyncio.to_thread(
             chat._validate_request,
@@ -2398,7 +2822,7 @@ def create_app(
             cancel_event=cancel_event,
         )
         return StreamingResponse(
-            _iter_to_sse(stream, cancel_event=cancel_event),
+            _iter_to_sse(stream, cancel_event=cancel_event, request=request),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )

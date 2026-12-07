@@ -23,7 +23,7 @@ from importlib import resources
 from typing import Annotated, Any
 
 import yaml
-from pydantic import Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 from pydantic.fields import FieldInfo
 
 from actuator.errors import ActuatorDefect, ActuatorRefusal
@@ -292,7 +292,10 @@ def _value(key: str, text: str) -> Any:
 
 def _plain(value: Any) -> Any:
     """A validated value as the recipe's YAML holds it: a tuple (``lora.targets``,
-    ``training.report_to``) as a list, which ``yaml.safe_dump`` writes."""
+    ``training.report_to``) as a list and a nested schema model (``open_dbsa``) as a mapping,
+    which ``yaml.safe_dump`` writes."""
+    if isinstance(value, BaseModel):
+        return value.model_dump(exclude_unset=True)
     return list(value) if isinstance(value, tuple) else value
 
 

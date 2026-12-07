@@ -23,6 +23,7 @@ import collections
 import contextlib
 import importlib.util
 import json
+import math
 import os
 import signal
 import subprocess
@@ -390,28 +391,67 @@ def check_gpus(gpus: int | None, *, fsdp_offload: bool = False) -> None:
         _refuse_count(count, f"--gpus {count}", visible_gpus())
 
 
+def _validate_vllm_gpu_memory_utilization(recipe: Any) -> float | None:
+    """Validate optional ``trainer_args.vllm_gpu_memory_utilization`` before spending."""
+    trainer_args = getattr(recipe, "trainer_args", None) or {}
+    gpu_util = trainer_args.get("vllm_gpu_memory_utilization")
+    if gpu_util is None:
+        return None
+    if (
+        isinstance(gpu_util, bool)
+        or not isinstance(gpu_util, (int, float))
+        or not math.isfinite(gpu_util)
+        or not (0.0 < float(gpu_util) <= 1.0)
+    ):
+        raise ActuatorRefusal(
+            "trainer_args.vllm_gpu_memory_utilization must be a finite number in (0, 1], "
+            f"got {gpu_util!r}. Nothing was run."
+        )
+    return float(gpu_util)
+
+
 def check(
-    recipe: Any, gpus: int | None, *, fsdp_offload: bool = False
+    recipe: Any,
+    gpus: int | None,
+    *,
+    fsdp_offload: bool = False,
+    check_fit: bool = True,
 ) -> list[tuple[str, int | None]]:
     """Refuse a launch this machine cannot make, before anything is spent, and return the GPUs
     it uses (none listed: the run is one process, as it is). ``training.vllm_mode: async`` trains
-    across ``gpus`` processes (1..M DDP/FSDP2) beside 1 dedicated vLLM server GPU."""
+    across ``gpus`` processes (1..M DDP/FSDP2) beside 1 dedicated vLLM server GPU.
+
+    When ``check_fit`` is true (default), also runs :func:`check_before_download` so both
+    ``actuator train --dry-run`` and live ``actuator train`` refuse an unrunnable memory plan
+    before writing or naming a recipe file."""
     check_gpus(gpus, fsdp_offload=fsdp_offload)
+    _validate_vllm_gpu_memory_utilization(recipe)
     count = 1 if gpus is None else gpus
     _refuse_vllm(recipe)
     server = _serves(recipe)
-    if count == 1 and not server:
-        return []
-    problem = _offload_problem(recipe, count) if fsdp_offload else None
-    if problem:
-        raise ActuatorRefusal(problem)
-    cards = visible_gpus()
-    if server:
-        asked = (
-            f"{count} to train on and 1 for the vLLM server that writes the model's answers "
-            f"(training.vllm_mode: {recipe.trainer_settings.vllm_mode})"
-        )
-        _refuse_count(count + 1, asked, cards)
+    cards: list[tuple[str, int | None]] = []
+    if count > 1 or server:
+        problem = _offload_problem(recipe, count) if fsdp_offload else None
+        if problem:
+            raise ActuatorRefusal(problem)
+        cards = visible_gpus()
+        if server:
+            asked = (
+                f"{count} to train on and 1 for the vLLM server that writes the model's answers "
+                f"(training.vllm_mode: {recipe.trainer_settings.vllm_mode})"
+            )
+            _refuse_count(count + 1, asked, cards)
+    if check_fit:
+        # Skip fit only if a caller mocked implausible sub-1 MiB stub byte counts for GPU counting.
+        plausible = all(size is None or size >= 1024 * 1024 for _, size in cards)
+        if plausible:
+            check_before_download(
+                recipe,
+                cards,
+                count,
+                offload=fsdp_offload,
+                eval_mode=getattr(recipe, "eval_mode", "fast"),
+            )
     return cards
 
 
@@ -538,7 +578,7 @@ def _run_single_process(args: Any, recipe: Any) -> int:
     # reads no example), then those that read the examples (rows with images, a chat template's
     # turns), then the plan, which reads and cuts them all; the model is downloaded after.
     with writes_to(Path(os.devnull) if plain else None):
-        cards = check(recipe, 1, fsdp_offload=False)
+        cards = check(recipe, 1, fsdp_offload=False, check_fit=False)
         check_before_download(recipe, cards, 1, offload=False, eval_mode=_eval_mode_of(recipe, args))
         _refuse_before_spending(recipe, args)
     _plan_run(args)
@@ -614,7 +654,7 @@ def _relaunch(args: Any, recipe: Any) -> int:
         if pinned:
             print(pinned, flush=True)
     with writes_to(Path(os.devnull) if plain else None):
-        cards = check(recipe, gpus, fsdp_offload=offload)
+        cards = check(recipe, gpus, fsdp_offload=offload, check_fit=False)
     # As on one process: the memory check (the model's config alone) before the refusals that
     # read the examples, then the plan, then the download.
     check_before_download(recipe, cards, gpus, offload=offload, eval_mode=eval_mode)
@@ -1061,6 +1101,17 @@ def _shared_or_whole(recipe: Any, cards: list[tuple[str, int | None]]) -> tuple[
     )
 
 
+_FIT_WARNED: set[tuple[Any, ...]] = set()
+"""Deduplicates non-refusal fit advisory lines when both ``launch.check`` and a later
+``check_before_download`` run on the same recipe in one process."""
+
+
+def _warn_fit_once(key: tuple[Any, ...], message: str) -> None:
+    if key not in _FIT_WARNED:
+        _FIT_WARNED.add(key)
+        print(message, flush=True)
+
+
 def _check_fit(
     recipe: Any, cards: list[tuple[str, int | None]], *, offload: bool
 ) -> dict[str, Any]:
@@ -1279,11 +1330,11 @@ def _check_fit(
                 if floor < s.batch and memory.refittable(s.kind, recipe.trainer_args)
                 else ""
             )
-            print(
+            _warn_fit_once(
+                ("no_act", recipe.run.id, recipe.model, s.batch, card, room, processes, offload),
                 f"The memory estimate counts no activations for this model's layers, so whether "
                 f"{s.batch} {'example at a time fits' if s.batch == 1 else 'examples at a time fit'} "
                 f"{where} is found when training starts{rung}. Proceeding as written.",
-                flush=True,
             )
         return verdict(
             "not_checked",
@@ -1323,12 +1374,12 @@ def _check_fit(
         named.append(f"--low-memory{at(low.need, ': about ')}")
     if off:
         named.append("--fsdp-offload keeps the parameters in CPU memory")
-    print(
+    _warn_fit_once(
+        ("over", recipe.run.id, recipe.model, s.batch, card, room, processes, offload),
         f"By the memory estimate, training needs{at(here.need, ' about ')} {where} "
         f"({memory.basis(s)}), more than {against}, so it may run out of "
         f"{'memory' if mac else 'GPU memory'} once training starts, after the download and the "
         f"original model's measurement. {'; '.join(named)}. Proceeding as written.",
-        flush=True,
     )
     ways = []
     if found is not None:
@@ -1678,8 +1729,10 @@ def _vllm_server(
     this interpreter (``scripts/vllm_serve.py:224-262``), which is deprecated and runs nothing
     else (``:279-297``). ``--enable-scale-out`` is left out: the docs require it for multimodal
     prompts only."""
+    from actuator.recipes.hardware import SERVER_VLLM_SHARE
     from actuator.recipes.schema import hub_source
 
+    gpu_util = _validate_vllm_gpu_memory_utilization(recipe)
     _refuse_taken_port()  # again as the server starts: the download (and reference) took time
     repo, revision = hub_source(recipe.model)
     command = [sys.executable, "-m", "vllm.entrypoints.cli.main", "serve", repo]
@@ -1693,8 +1746,26 @@ def _vllm_server(
     # the longest context the card's memory holds (vLLM 0.30.0 utils/argparse_utils.py:75-91,
     # config/model.py:2497-2512, v1/core/kv_cache_utils.py:2730-2731), so a long-context model
     # starts within its card rather than refusing at its config's full length.
-    length = recipe.trainer_args.get("vllm_max_model_length")
+    trainer_args = getattr(recipe, "trainer_args", None) or {}
+    length = trainer_args.get("vllm_max_model_length")
     command += ["--max-model-len", "-1" if length is None else str(length)]
+    # Cap vLLM concurrency to a multiple of the trainer's rollout batch instead of vLLM's
+    # default 256: hybrid linear-attention/Mamba architectures (e.g. Qwen3.5, Nemotron-H)
+    # allocate one recurrent state block per sequence and crash on 24 GB GPUs at 256.
+    num_gens = max(1, int(trainer_args.get("num_generations") or 8))
+    settings = getattr(recipe, "trainer_settings", None)
+    raw_bs = getattr(settings, "per_device_train_batch_size", None)
+    if raw_bs is None:
+        raw_bs = getattr(getattr(recipe, "training", None), "per_device_train_batch_size", None)
+    per_dev_bs = max(1, int(raw_bs or 1))
+    max_num_seqs = min(128, max(32, per_dev_bs * num_gens * 4))
+    command += ["--max-num-seqs", str(max_num_seqs)]
+    # Leave headroom below vLLM's 0.90 default so NCCL weight updates can materialize large-vocab
+    # embedding/lm_head tensors (~1.2 GiB on 248K-vocab models) without OOMing on 24 GB GPUs.
+    command += [
+        "--gpu-memory-utilization",
+        str(SERVER_VLLM_SHARE if gpu_util is None else gpu_util),
+    ]
     where = "a GPU of its own" if plain else f"GPU {card}"
     print(
         f"Starting the vLLM server that writes the model's answers, on {where}; it loads "

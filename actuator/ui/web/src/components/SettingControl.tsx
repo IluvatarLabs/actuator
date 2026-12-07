@@ -1,5 +1,9 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 import { useEffect, useState } from "react";
 import { parseValue, showValue } from "../settings";
+import { productName } from "../strings";
 import type { TrainOption } from "../types";
 
 interface SettingControlProps {
@@ -29,6 +33,7 @@ export function SettingControl({ opt, value, onChange, id, label }: SettingContr
     );
   }
   if (opt.type === "choice" && opt.choices) {
+    const labelOf = (c: string) => (opt.name === "engine" ? productName(c) : c);
     return (
       <select
         id={id}
@@ -37,10 +42,10 @@ export function SettingControl({ opt, value, onChange, id, label }: SettingContr
         value={value === undefined ? "" : String(value)}
         onChange={(e) => onChange(parseValue(opt, e.target.value))}
       >
-        <option value="">{opt.default != null ? `Default (${showValue(opt.default)})` : "Default"}</option>
+        <option value="">{opt.default != null ? `Default (${labelOf(showValue(opt.default))})` : "Default"}</option>
         {opt.choices.map((c) => (
           <option key={c} value={c}>
-            {c}
+            {labelOf(c)}
           </option>
         ))}
       </select>

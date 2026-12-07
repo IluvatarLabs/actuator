@@ -1,7 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useApp, usePrimary } from "../context";
 import { projectRuns, readRun, runName } from "../run";
 import { KindOptionRows, useKindOptions } from "../components/KindOptions";
+import { processorNote } from "../components/Sidebar";
 import { Failure, RecipeCheck } from "../components/Refusal";
 import { listedValues, optionMap } from "../settings";
 import { formatBytes, lastPart } from "../strings";
@@ -162,7 +166,7 @@ function ExamplesFile({ label, value, onValue }: { label: string; value: { path:
 
 /** The setup for each other kind of run, and the recipe catalog. */
 export function KindSetupView({ kind, project: initialProject, from }: KindSetupViewProps) {
-  const { client, jobs, catalog, recipes, usable, go, upsertJob } = useApp();
+  const { client, jobs, catalog, recipes, usable, go, upsertJob, doctor } = useApp();
   const again = kind === "recipe" && from ? jobs.find((j) => j.id === from) ?? null : null;
   const meta = KINDS[kind];
   // A recipe file is run as written; every other kind's settings come from the server's list.
@@ -237,6 +241,12 @@ export function KindSetupView({ kind, project: initialProject, from }: KindSetup
         </div>
       </header>
 
+      {/* A search and a recipe file train, as a training run does: said before Start, as there. */}
+      {(kind === "search" || kind === "recipe") && processorNote(doctor) && (
+        <div className="banner banner-warn" role="note">
+          {processorNote(doctor)}
+        </div>
+      )}
       <div className="group">
         <div className="g-row">
           <label className="g-label" htmlFor="kind-project">

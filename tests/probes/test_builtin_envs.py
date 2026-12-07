@@ -28,7 +28,7 @@ from actuator.probes.envs.tool_call import ToolCallEnvironment, parse_tool_calls
 from actuator.probes.reward import reward_functions, spec_problem
 
 
-def test_registry_lists_and_loads_all_six_builtin_environments() -> None:
+def test_registry_lists_and_loads_all_seven_builtin_environments() -> None:
     expected = {
         "math-verify",
         "python-exec",
@@ -36,6 +36,7 @@ def test_registry_lists_and_loads_all_six_builtin_environments() -> None:
         "tool-call",
         "sql-exec",
         "format-follow",
+        "context-compaction",
     }
     assert set(BUILTIN_ENV_NAMES) == expected
     catalog = list_environments()
@@ -374,6 +375,378 @@ def test_python_exec_code_cannot_leave_a_process_running(tmp_path: Path) -> None
                 os.kill(int(mark.read_text()), signal.SIGKILL)
             except (OSError, ValueError):
                 pass
+
+
+def test_python_exec_adversarial_result_files_stay_within_tiny_memory_bound(
+    tmp_path: Path,
+) -> None:
+    """Adversarial multi-MiB or tiny-object-flooded result files must be rejected without
+    expanding ~25x into Python objects."""
+    import tracemalloc
+
+    from actuator.probes.envs.python_exec import _read_results
+
+    payloads = [
+        ("10 MiB dicts", ('{"results":[' + "{}," * 3_495_000 + "{}]}").encode()),
+        ("1 MiB dicts", ('{"results":[' + "{}," * 349_000 + "{}]}").encode()),
+        ("1 MiB zeros", ('{"results":[{"value":[' + "0," * 499_000 + "0]}]}").encode()),
+        ("deep nesting", ("[" * 500_000 + "]" * 500_000).encode()),
+        ("unterminated string", b'"' + b"a" * (1024 * 1024 - 10)),
+    ]
+    for label, payload in payloads:
+        result_file = tmp_path / "result.json"
+        result_file.write_bytes(payload)
+        tracemalloc.start()
+        try:
+            parsed = _read_results(str(result_file), max_results=4)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        assert parsed == [], label
+        assert peak < 8 * 1024 * 1024, f"{label} peaked at {peak / 1048576:.1f} MiB"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="per-test ITIMER_REAL runs on POSIX")
+def test_python_exec_per_test_timeout_bounds_single_stalling_test() -> None:
+    """One test stalling inside a row must hit per_test_timeout instead of stalling the whole
+    row, leaving fast sibling tests to score honestly."""
+    code = (
+        "def f(x):\n"
+        "    if x == 2:\n"
+        "        while True:\n"
+        "            pass\n"
+        "    return x * 10\n"
+    )
+    tests = ["assert f(1) == 10", "assert f(2) == 20", "assert f(3) == 30"]
+    start = time.monotonic()
+    outcome = run_python_tests(code, tests, timeout=3.0, per_test_timeout=0.3)
+    elapsed = time.monotonic() - start
+    assert outcome.passed == 2
+    assert outcome.total == 3
+    assert outcome.timed_out is True
+    assert "test timed out" in outcome.error
+    assert elapsed < 2.0
+
+
+def test_python_exec_test_line_hash_collisions_and_kwarg_bypass_are_refused_fast() -> None:
+    """Colliding nested tuples in a set/dict literal, bytes(source=10**10) keyword bypass,
+    oversized chained comparisons, and excessive test counts must be refused immediately."""
+    env = PythonExecEnvironment()
+    colliding_set = (
+        "assert f() == {"
+        + ",".join(f"((2**61-1,)*1900, (2**61-1)*{k + 1})" for k in range(500))
+        + "}"
+    )
+    colliding_dict = (
+        "assert f() == {"
+        + ",".join(f"((2**61-1,)*1900, (2**61-1)*{k + 1}): 0" for k in range(500))
+        + "}"
+    )
+    cases = [
+        [colliding_set],
+        [colliding_dict],
+        ["assert f() == bytes(source=10**10)"],
+        ["assert " + " == ".join(["[0]*50000"] * 5) + " == f()"],
+        ["assert f() == 1"] * 201,
+    ]
+    for tests in cases:
+        start = time.monotonic()
+        problem = env.rows_problem([{"prompt": "p", "tests": tests}])
+        assert problem is not None and "row 1" in problem
+        assert time.monotonic() - start < 1.0
+
+
+def test_python_exec_docker_isolation_refuses_loudly_when_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Docker isolation is off by default; when requested via isolation='docker' or
+    ACTUATOR_PYTHON_EXEC_DOCKER=1 and Docker is absent, Actuator must refuse loudly and never
+    silently fall back to local execution."""
+    import actuator.probes.envs.python_exec as pyexec
+
+    monkeypatch.setattr(pyexec.shutil, "which", lambda _name: None)
+
+    # Default local execution still works with no docker on PATH.
+    monkeypatch.delenv("ACTUATOR_PYTHON_EXEC_DOCKER", raising=False)
+    assert run_python_tests("def f():\n    return 42\n", ["assert f() == 42"]).passed == 1
+
+    # Explicit isolation="docker" refuses loudly.
+    with pytest.raises(ActuatorRefusal, match="not fall back to local"):
+        run_python_tests("def f():\n    return 42\n", ["assert f() == 42"], isolation="docker")
+
+    # Env var ACTUATOR_PYTHON_EXEC_DOCKER=1 refuses loudly in both run_python_tests and rows_problem.
+    monkeypatch.setenv("ACTUATOR_PYTHON_EXEC_DOCKER", "1")
+    with pytest.raises(ActuatorRefusal, match="not fall back to local"):
+        run_python_tests("def f():\n    return 42\n", ["assert f() == 42"])
+    problem = PythonExecEnvironment().rows_problem([{"prompt": "p", "tests": ["assert f() == 1"]}])
+    assert problem is not None and "Docker" in problem
+
+    # Invalid isolation mode or flag-like image name is refused.
+    with pytest.raises(ActuatorRefusal, match="unknown isolation"):
+        PythonExecEnvironment(isolation="sandbox")
+    with pytest.raises(ActuatorRefusal, match="invalid Docker image"):
+        PythonExecEnvironment(isolation="docker", docker_image="--privileged")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="executable shell shim test requires POSIX")
+def test_python_exec_docker_isolation_flags_scoring_stderr_and_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Docker mode passes hardened flags with zero host mounts, scores cleanly even with
+    Docker stderr warnings, refuses daemon failure loudly, and runs `docker rm -f` on timeout."""
+    import sys
+
+    import actuator.probes.envs.python_exec as pyexec
+
+    log_file = tmp_path / "docker_calls.jsonl"
+    mode_file = tmp_path / "mode.txt"
+    mode_file.write_text("run", encoding="utf-8")
+
+    fake_docker = tmp_path / "docker"
+    fake_docker.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, subprocess, sys, time\n"
+        f"log = {str(log_file)!r}\n"
+        f"mode = open({str(mode_file)!r}).read().strip()\n"
+        "argv = sys.argv[1:]\n"
+        "with open(log, 'a') as fh:\n"
+        "    fh.write(json.dumps(argv) + '\\n')\n"
+        "if argv[:1] == ['info']:\n"
+        "    sys.exit(0 if mode != 'daemon_down' else 1)\n"
+        "if argv[:2] == ['rm', '-f']:\n"
+        "    sys.exit(0)\n"
+        "if mode == 'daemon_down':\n"
+        "    sys.stderr.write('Cannot connect to the Docker daemon\\n')\n"
+        "    sys.exit(125)\n"
+        "if mode == 'hang':\n"
+        "    sys.stdout.write('READY\\n')\n"
+        "    sys.stdout.flush()\n"
+        "    time.sleep(30)\n"
+        "    sys.exit(0)\n"
+        "if mode == 'flood':\n"
+        "    sys.stdout.buffer.write(b'READY\\n' + b'x' * (2 * 1024 * 1024))\n"
+        "    sys.stdout.buffer.flush()\n"
+        "    sys.exit(0)\n"
+        "# Normal run: emit a warning on stderr (must not corrupt stdout) and execute the runner.\n"
+        "sys.stderr.write('WARNING: platform mismatch\\n')\n"
+        "sys.stderr.flush()\n"
+        "idx = argv.index('python3')\n"
+        "proc = subprocess.run([sys.executable, *argv[idx + 1:]])\n"
+        "sys.exit(proc.returncode)\n",
+        encoding="utf-8",
+    )
+    fake_docker.chmod(0o755)
+    monkeypatch.setattr(pyexec.shutil, "which", lambda name: str(fake_docker) if name == "docker" else None)
+
+    # 1. Honest scoring succeeds through Docker shim despite stderr warning, with hardened flags.
+    env = PythonExecEnvironment(isolation="docker", docker_image="python:3.12-slim", memory_mb=256)
+    assert env.rows_problem([{"prompt": "p", "tests": ["assert add(2, 3) == 5"]}]) is None
+    outcome = run_python_tests(
+        "def add(a, b):\n    print('noisy')\n    return a + b\n",
+        ["assert add(2, 3) == 5", "assert add(-1, 1) == 0"],
+        isolation="docker",
+        docker_image="python:3.12-slim",
+        memory_mb=256,
+    )
+    assert outcome.passed == 2 and outcome.total == 2 and not outcome.timed_out
+
+    calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+    run_args = [c for c in calls if c[:1] == ["run"]][-1]
+    assert "--rm" in run_args
+    assert "--network=none" in run_args
+    assert "--read-only" in run_args
+    assert "--cap-drop=ALL" in run_args
+    assert "--security-opt=no-new-privileges:true" in run_args
+    assert "--pids-limit" in run_args
+    assert "--memory" in run_args and "256m" in run_args
+    assert "--memory-swap" in run_args
+    assert "--user" in run_args
+    assert "-v" not in run_args and "--volume" not in run_args and "--mount" not in run_args
+
+    # 2. Stdout flood is rejected cleanly without blowing up memory.
+    mode_file.write_text("flood", encoding="utf-8")
+    flood_out = run_python_tests(
+        "def f():\n    return 1\n", ["assert f() == 1"], isolation="docker", timeout=2.0
+    )
+    assert flood_out.passed == 0 and "size limit" in flood_out.error
+
+    # 3. Timeout triggers `docker rm -f <container_name>` cleanup.
+    mode_file.write_text("hang", encoding="utf-8")
+    hang_out = run_python_tests(
+        "def f():\n    return 1\n", ["assert f() == 1"], isolation="docker", timeout=0.4
+    )
+    assert hang_out.timed_out is True and hang_out.passed == 0
+    calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+    assert any(c[:2] == ["rm", "-f"] and c[2].startswith("actuator-pyexec-") for c in calls)
+
+    # 4. Daemon failure raises ActuatorRefusal loudly (never falls back locally).
+    mode_file.write_text("daemon_down", encoding="utf-8")
+    with pytest.raises(ActuatorRefusal, match="not fall back to local"):
+        run_python_tests("def f():\n    return 1\n", ["assert f() == 1"], isolation="docker")
+    assert env.rows_problem([{"prompt": "p", "tests": ["assert f() == 1"]}]) is not None
+
+
+def test_python_exec_docker_env_var_fails_closed_on_unknown_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ACTUATOR_PYTHON_EXEC_DOCKER must fail closed on unknown non-empty values instead of
+    silently falling back to local execution."""
+    import actuator.probes.envs.python_exec as pyexec
+
+    for raw in ("", "   ", "0", "false", "FALSE", "no", " Off ", "local", "LOCAL"):
+        monkeypatch.setenv("ACTUATOR_PYTHON_EXEC_DOCKER", raw)
+        assert pyexec._resolve_isolation(None) == "local", raw
+
+    for raw in ("1", "true", "TRUE", "yes", " On ", "docker", "DOCKER"):
+        monkeypatch.setenv("ACTUATOR_PYTHON_EXEC_DOCKER", raw)
+        assert pyexec._resolve_isolation(None) == "docker", raw
+
+    for bad in ("enabled", "ture", "podman", "2", "sandbox"):
+        monkeypatch.setenv("ACTUATOR_PYTHON_EXEC_DOCKER", bad)
+        with pytest.raises(ActuatorRefusal, match="not fall back to local"):
+            run_python_tests("def f():\n    return 1\n", ["assert f() == 1"])
+        problem = PythonExecEnvironment().rows_problem([{"prompt": "p", "tests": ["assert f() == 1"]}])
+        assert problem is not None and "ACTUATOR_PYTHON_EXEC_DOCKER" in problem
+
+
+def test_python_exec_run_bounded_docker_cleanup_on_double_interrupt_and_nonzero_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_run_bounded must invoke docker rm -f on non-zero exit codes and even if a second
+    KeyboardInterrupt fires while terminating the process."""
+    import sys
+
+    import actuator.probes.envs.python_exec as pyexec
+
+    removed: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        pyexec, "_force_remove_container", lambda binary, name: removed.append((binary, name))
+    )
+
+    # Non-zero exit without timeout/overflow still runs docker rm -f.
+    _out, _err, timed_out, overflow, rc = pyexec._run_bounded(
+        [sys.executable, "-c", "import sys; sys.exit(137)"],
+        b"",
+        timeout=5.0,
+        max_stdout_bytes=1024,
+        posix=os.name == "posix",
+        docker_cleanup=("docker", "c-nonzero"),
+    )
+    assert not timed_out and not overflow and rc == 137
+    assert ("docker", "c-nonzero") in removed
+
+    # Clean exit 0 does not run unnecessary docker rm -f.
+    removed.clear()
+    _out, _err, timed_out, overflow, rc = pyexec._run_bounded(
+        [sys.executable, "-c", "print('ok')"],
+        b"",
+        timeout=5.0,
+        max_stdout_bytes=1024,
+        posix=os.name == "posix",
+        docker_cleanup=("docker", "c-clean"),
+    )
+    assert not timed_out and not overflow and rc == 0
+    assert removed == []
+
+    # Second KeyboardInterrupt during _terminate_process still executes _force_remove_container.
+    real_terminate = pyexec._terminate_process
+
+    def _interrupting_terminate(proc, *, posix: bool) -> None:
+        real_terminate(proc, posix=posix)
+        raise KeyboardInterrupt("second interrupt")
+
+    monkeypatch.setattr(pyexec, "_terminate_process", _interrupting_terminate)
+    with pytest.raises(KeyboardInterrupt, match="second interrupt"):
+        pyexec._run_bounded(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            b"",
+            timeout=0.1,
+            max_stdout_bytes=1024,
+            posix=os.name == "posix",
+            docker_cleanup=("docker", "c-interrupt"),
+        )
+    assert removed == [("docker", "c-interrupt")]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="ITIMER_REAL SIGALRM tests require POSIX")
+def test_python_exec_sigalrm_disarm_and_parent_slack_preserve_partial_credit() -> None:
+    """Parent timeout slack lets the child flush partial credit when a test exhausts the full
+    row_timeout, and disarming ITIMER_REAL prevents repeating/boundary SIGALRM from escaping."""
+    # 1. Partial credit flush when test 2 consumes the entire row_timeout budget.
+    code_partial = (
+        "def f(x):\n"
+        "    if x == 2:\n"
+        "        while True:\n"
+        "            pass\n"
+        "    return x * 10\n"
+    )
+    outcome = run_python_tests(
+        code_partial,
+        ["assert f(1) == 10", "assert f(2) == 20", "assert f(3) == 30"],
+        timeout=0.45,
+        per_test_timeout=0.45,
+    )
+    assert outcome.passed == 1
+    assert outcome.total == 3
+    assert outcome.timed_out is True
+
+    # 2. Repeating ITIMER_REAL installed by user code (both returning and raising) cannot escape.
+    code_repeat_return = (
+        "import signal\n"
+        "def f(x):\n"
+        "    if x == 1:\n"
+        "        signal.setitimer(signal.ITIMER_REAL, 0.002, 0.002)\n"
+        "        return 10\n"
+        "    return x * 10\n"
+    )
+    out_ret = run_python_tests(
+        code_repeat_return,
+        ["assert f(1) == 10", "assert f(2) == 20", "assert f(3) == 30"],
+        timeout=2.0,
+    )
+    assert out_ret.passed == 3 and "no result written" not in out_ret.error
+
+    code_repeat_raise = (
+        "import signal\n"
+        "def f(x):\n"
+        "    if x == 1:\n"
+        "        signal.setitimer(signal.ITIMER_REAL, 0.002, 0.002)\n"
+        "        raise ValueError('boom')\n"
+        "    return x * 10\n"
+    )
+    out_exc = run_python_tests(
+        code_repeat_raise,
+        ["assert f(1) == 10", "assert f(2) == 20"],
+        timeout=2.0,
+    )
+    assert out_exc.passed == 1 and "no result written" not in out_exc.error
+
+
+def test_python_exec_parse_cache_respects_entry_item_and_char_bounds() -> None:
+    """_parse_tests_cached stays strictly within its entry, literal-item, and source-char caps
+    while keeping hot rollout rows cached."""
+    import actuator.probes.envs.python_exec as pyexec
+
+    # Hot rollout row hits cache cleanly.
+    hot = ("assert add(1, 2) == 3", "assert add(4, 5) == 9")
+    first = pyexec._parse_tests_cached(hot)
+    second = pyexec._parse_tests_cached(hot)
+    assert first is second
+
+    # Many distinct rows never exceed max entries.
+    for idx in range(pyexec._PARSE_CACHE_MAX_ENTRIES + 40):
+        pyexec._parse_tests_cached((f"assert f({idx}) == {idx}",))
+    assert len(pyexec._PARSE_CACHE) <= pyexec._PARSE_CACHE_MAX_ENTRIES
+    assert pyexec._PARSE_CACHE_ITEMS <= pyexec._PARSE_CACHE_MAX_ITEMS
+    assert pyexec._PARSE_CACHE_CHARS <= pyexec._PARSE_CACHE_MAX_CHARS
+
+    # Heavy literal rows stay strictly within item and char caps.
+    for idx in range(12):
+        heavy_row = (f"assert f({idx}) == [0] * 80000",)
+        pyexec._parse_tests_cached(heavy_row)
+        assert len(pyexec._PARSE_CACHE) <= pyexec._PARSE_CACHE_MAX_ENTRIES
+        assert pyexec._PARSE_CACHE_ITEMS <= pyexec._PARSE_CACHE_MAX_ITEMS
+        assert pyexec._PARSE_CACHE_CHARS <= pyexec._PARSE_CACHE_MAX_CHARS
 
 
 # ---------------------------------------------------------------------------

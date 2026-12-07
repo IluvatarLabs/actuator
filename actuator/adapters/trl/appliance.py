@@ -31,11 +31,12 @@ import importlib.util
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import traceback
 import weakref
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -551,10 +552,26 @@ def trains_at_default(tokenizer: Any, template: Any, asked: bool) -> bool:
     )
 
 
-_ANSWER_KINDS = ("sft", "distill")
-"""The kinds trained on the data's own answers by TRL's SFT tokenizing (offline distillation is
-SFT with a teacher's channel beside it): the ones whose text prompt-completion rows
-:func:`frames_as_chat` frames and whose thinking :func:`thinking_setting` may turn off."""
+_FRAMED_KINDS = ("sft", "distill", "dpo", "kto", "orpo", "grpo", "reward")
+"""Every training kind whose text-prompt rows :func:`frames_as_chat` frames as chat turns when the
+model has a chat template (and most prompts do not already carry that template's markup)."""
+
+_ANSWER_KINDS = ("sft", "distill", "dpo", "kto", "orpo", "reward")
+"""The kinds trained on dataset-supplied answers (every kind except GRPO and on-policy
+distillation, which sample answers from prompts alone): the ones whose undeclared
+``training.enable_thinking`` :func:`thinking_setting` may turn off when none of their answers holds
+reasoning."""
+
+_REASONING_SCAN_ROWS = 200_000
+"""Upper bound on streamed rows examined by :func:`_scan_chat_reasoning`."""
+
+_REASONING_SAMPLE_ROWS = 16
+"""Leading rows always probed directly by :func:`_scan_chat_reasoning`, even when no static marker
+matches, so opaque or dynamically computed templates are still exercised."""
+
+_REASONING_PROBE_BUDGET = 64
+"""Maximum direct template probes after the initial sample before bounding work on adversarial
+inputs whose prose repeats template delimiters without triggering reasoning."""
 
 _TEMPLATES: dict[tuple[Any, ...], Any] = {}
 
@@ -584,27 +601,39 @@ def _answers_kind(recipe: ApplianceRecipe) -> bool:
     )
 
 
+def _text_prompt_shape(row: Mapping[str, Any]) -> str | None:
+    """The data step's shape for a row carrying a plain-text ``prompt`` that can be framed as chat
+    turns, or ``None`` for already-conversational rows, plain ``text`` rows, or unknown shapes."""
+    if not isinstance(row.get("prompt"), str):
+        return None
+    if isinstance(row.get("chosen"), str) and isinstance(row.get("rejected"), str):
+        return "preference"
+    if isinstance(row.get("completion"), str):
+        return "unpaired-preference" if "label" in row else "prompt-completion"
+    if not any(key in row for key in ("chosen", "rejected", "completion", "messages")):
+        return "prompt-only"
+    return None
+
+
 def frames_as_chat(recipe: ApplianceRecipe) -> bool:
-    """Whether this run trains, and judges, a prompt and completion given as text as the chat
-    they become: one user turn and one assistant turn (``actuator.data.rows.conversational``)
-    laid out by the model's chat template, on SFT and offline distillation on the TRL engines
-    when the model has a chat template.
+    """Whether this run trains, and judges, text prompts (and their text answers: prompt-completion,
+    preference, unpaired preference, or prompt-only rows) as chat turns
+    (``actuator.data.rows.conversational``) laid out by the model's chat template on the TRL
+    engines when the model has a chat template.
 
     Why: everything after training asks the model through its chat template (``actuator
     chat``, the app, every export), and the Mac engine already trains these rows so (mlx-lm
-    0.32.2 ``CompletionsDataset``, ``tuner/datasets.py:87-131``), as LLaMA-Factory lays out an
-    Alpaca row with the model's template. As text, TRL joins prompt and answer with nothing
-    between them (``sft_trainer.py:1571-1578``): a chat model is trained and judged in a form it
-    is never used in, and the two strings' tokens merge where they meet (``terms.`` and
-    ``Artificial`` tokenize to ``terms``, ``.Art``), so a prompt ending in a full stop leaves
-    the model a final ``.`` it only ever saw before its end token, and it answers nothing.
+    0.32.2 ``CompletionsDataset``, ``tuner/datasets.py:87-131``; mlx-lm-lora DPO/ORPO/GRPO), as
+    LLaMA-Factory lays out an Alpaca row with the model's template. As raw text, TRL joins prompt
+    and answer with nothing between them (``sft_trainer.py:1571-1578``, ``dpo_trainer.py:1084``):
+    a chat model is trained and judged in a form it is never used in, and tokens merge at the seam.
     A model with no chat template keeps the rows as text, as TRL trains them, and so do rows
     whose prompts, most of them, were already written with the template's own markup
     (:func:`_kept_as_written`): wrapped again, a prompt written as ``<|im_start|>user
     ...<|im_start|>assistant`` would be trained and judged inside a second user turn, so such
     rows train and are judged as written (:func:`as_written`), and the run says so once
     (:func:`_say_templated`)."""
-    if recipe.trainer_settings.engine == "mlx" or not _answers_kind(recipe):
+    if recipe.trainer_settings.engine == "mlx" or recipe.transform.kind not in _FRAMED_KINDS:
         return False
     return _template(recipe) is not None and not _kept_as_written(recipe)
 
@@ -613,17 +642,17 @@ _SAID: set[tuple[Any, ...]] = set()
 
 
 def _as_chat(recipe: ApplianceRecipe, dataset: Any) -> Any:
-    """``dataset``'s prompt and completion rows given as text put in turns where
-    :func:`frames_as_chat` says so (every other row, and every other run's rows, as they are).
-    Where they are kept as text because most of their prompts were written with the template's
-    markup (:func:`_kept_as_written`), each prompt is as the tokenizer is to read it
-    (:func:`as_written`). A run whose prompts were written so says what it does with them once,
-    in the first process (:func:`_say_templated`)."""
+    """``dataset``'s text-prompt rows (prompt-completion, preference, unpaired preference, and
+    prompt-only) put in turns where :func:`frames_as_chat` says so (every other row, and every
+    other run's rows, as they are). Where they are kept as text because most of their prompts were
+    written with the template's markup (:func:`_kept_as_written`), each prompt is as the tokenizer
+    is to read it (:func:`as_written`). A run whose prompts were written so says what it does with
+    them once, in the first process (:func:`_say_templated`)."""
     columns = set(getattr(dataset, "column_names", None) or ())
-    if not {"prompt", "completion"} <= columns or "label" in columns or not len(dataset):
+    if "prompt" not in columns or not len(dataset):
         return dataset
-    first = dataset[0]
-    if not (isinstance(first["prompt"], str) and isinstance(first["completion"], str)):
+    shape = _text_prompt_shape(dataset[0])
+    if shape is None:
         return dataset
     _say_templated(recipe)
     if not frames_as_chat(recipe):
@@ -635,15 +664,18 @@ def _as_chat(recipe: ApplianceRecipe, dataset: Any) -> Any:
         return dataset
     from actuator.data.rows import conversational
 
-    return dataset.map(
-        lambda prompt, completion: {
-            key: conversational(
-                {"prompt": prompt, "completion": completion}, "prompt-completion"
-            )[key]
-            for key in ("prompt", "completion")
-        },
-        input_columns=["prompt", "completion"],
-    )
+    keys = {
+        "prompt-completion": ("prompt", "completion"),
+        "unpaired-preference": ("prompt", "completion"),
+        "preference": ("prompt", "chosen", "rejected"),
+        "prompt-only": ("prompt",),
+    }[shape]
+
+    def wrap(*values: Any) -> dict[str, Any]:
+        converted = conversational(dict(zip(keys, values, strict=True)), shape)
+        return {key: converted[key] for key in keys}
+
+    return dataset.map(wrap, input_columns=list(keys))
 
 
 def _say_templated(recipe: ApplianceRecipe) -> None:
@@ -700,17 +732,16 @@ def _rows_key(recipe: ApplianceRecipe) -> tuple[Any, ...]:
     )
 
 
-def _run_rows(recipe: ApplianceRecipe) -> list[Any] | None:
-    """The run's own rows, as the trainer is given them, read before it trains: every part of the
-    data step's split beside ``transform.dataset`` (training, development and unseen; a part
-    that holds no rows adds none), a local file's rows as :func:`load_dataset_for` reads them
-    (:func:`_read_file`, whatever the file's format), or a Hub dataset's, normalized as it
-    normalizes them, their text columns alone (no image is decoded); ``None`` where the run
-    names no dataset."""
+def _iter_run_rows(recipe: ApplianceRecipe) -> Iterator[Any] | None:
+    """Stream the run's own rows lazily, as the trainer is given them, without loading all rows
+    into memory: every non-empty part of the data step's split beside ``transform.dataset``
+    (training, development and unseen), a local file streamed by its format
+    (``iter_rows_as_trained``), or a Hub dataset's text columns alone (no image decoded); ``None``
+    where the run names no dataset."""
     dataset = recipe.transform.dataset
     if not dataset:
         return None
-    from actuator.data.rows import split_parts, validate
+    from actuator.data.rows import iter_rows_as_trained, split_parts
     from actuator.recipes.flows import local_dataset_path
 
     path = local_dataset_path(dataset)
@@ -719,51 +750,74 @@ def _run_rows(recipe: ApplianceRecipe) -> list[Any] | None:
 
         hub = _normalize_hub_dataset(recipe, load_hub(dataset))
         text = [name for name in hub.column_names if name not in _IMAGE_COLUMNS]
-        return list(hub.select_columns(text))
+        selected = hub.select_columns(text)
+        return (row for row in selected)
     parts = split_parts(path)
     if parts is None:
-        return list(_read_file(recipe, path)[0])
+        return iter_rows_as_trained(path, recipe.transform.kind)
     held = [parts[name] for name in ("train", "dev", "unseen") if name in parts]
-    # A part that holds no rows (the unseen part of a run that holds nothing back) adds none, as
-    # heldout._unseen reads it.
-    return [
-        row
-        for part in held
-        if part.read_text(encoding="utf-8").strip()
-        for row in validate(part).rows
-    ]
+
+    def _stream_parts() -> Iterator[Any]:
+        for part in held:
+            if part.stat().st_size == 0:
+                continue
+            yield from iter_rows_as_trained(part, recipe.transform.kind)
+
+    return _stream_parts()
+
+
+def _run_rows(recipe: ApplianceRecipe) -> list[Any] | None:
+    """Materialize :func:`_iter_run_rows` as a list where callers require a sequence."""
+    stream = _iter_run_rows(recipe)
+    return None if stream is None else list(stream)
 
 
 _TEMPLATED: dict[tuple[Any, ...], tuple[int, int, str, str]] = {}
 
 
 def _templated(recipe: ApplianceRecipe) -> tuple[int, int, str, str]:
-    """``(rows, of how many, one marker, beginning)``: how many of the run's prompt and
-    completion rows given as text (:func:`_run_rows`) were written with the model's chat
-    template (:func:`written_with`: the prompt starts with what the template writes before a
-    user's words, or ends with its generation prompt), and the markup one of them was written
-    with; ``(0, rows, "", "")`` where none was. Read from the tokenizer and its template, never
-    from a list of models. The prompt alone is read, and only at its ends: a prompt that asks
-    about chat markup, naming ``<|im_start|>`` in its words, was not written with it, and an
-    answer that holds markup (an end token written after it, ``</s>`` closing a struck-out word)
-    says nothing of how its prompt was written. ``beginning`` is, where the rows are kept as
+    """``(rows, of how many, one marker, beginning)``: how many of the run's text-prompt rows
+    (:func:`_iter_run_rows`) were written with the model's chat template (:func:`written_with`:
+    the prompt starts with what the template writes before a user's words, or ends with its
+    generation prompt), and the markup one of them was written with; ``(0, rows, "", "")`` where
+    none was. Streamed lazily without materializing all rows in memory. Read from the tokenizer
+    and its template, never from a list of models. ``beginning`` is, where the rows are kept as
     written (:func:`_kept_as_written`), the beginning-of-text token the tokenizer starts every
     text with itself (Mistral's ``<s>``, Llama 3's ``<|begin_of_text|>``; ``""`` where it adds
     none, as Qwen's), which :func:`as_written` leaves to it."""
-    if recipe.trainer_settings.engine == "mlx" or not _answers_kind(recipe):
+    if recipe.transform.kind not in _FRAMED_KINDS:
         return 0, 0, "", ""
     key = _rows_key(recipe)
     if key not in _TEMPLATED:
-        prompts = [
-            row["prompt"]
-            for row in _run_rows(recipe) or ()
-            if isinstance(row.get("prompt"), str) and isinstance(row.get("completion"), str)
-        ]
-        tokenizer = _tokenizer(recipe, images=False) if prompts else None
-        frame = template_frame(tokenizer, _template(recipe)) if tokenizer is not None else None
-        found = [marker for marker in (written_with(p, frame) for p in prompts) if marker]
-        beginning = beginning_of_text(tokenizer) if 2 * len(found) > len(prompts) else ""
-        _TEMPLATED[key] = (len(found), len(prompts), found[0] if found else "", beginning)
+        stream = _iter_run_rows(recipe)
+        if stream is None:
+            _TEMPLATED[key] = (0, 0, "", "")
+            return _TEMPLATED[key]
+        tokenizer = None
+        frame = None
+        held = 0
+        total = 0
+        first_marker = ""
+        for row in stream:
+            if not isinstance(row, Mapping) or _text_prompt_shape(row) is None:
+                continue
+            if tokenizer is None:
+                tpl = _template(recipe)
+                if tpl is None:
+                    _TEMPLATED[key] = (0, 0, "", "")
+                    return _TEMPLATED[key]
+                tokenizer = _tokenizer(recipe, images=False)
+                frame = template_frame(tokenizer, tpl)
+            total += 1
+            marker = written_with(row["prompt"], frame)
+            if marker:
+                held += 1
+                if not first_marker:
+                    first_marker = marker
+        beginning = (
+            beginning_of_text(tokenizer) if tokenizer is not None and 2 * held > total else ""
+        )
+        _TEMPLATED[key] = (held, total, first_marker, beginning)
     return _TEMPLATED[key]
 
 
@@ -851,41 +905,26 @@ def as_written(recipe: ApplianceRecipe, prompt: str) -> str:
 
 def thinking_setting(recipe: ApplianceRecipe) -> bool | None:
     """The thinking setting the run is judged and chats with: ``training.enable_thinking`` where
-    the recipe sets it; else off (``False``) on SFT and offline distillation when the chat
-    template reads ``enable_thinking`` (the template engine's own account of its variables,
-    transformers' ``_get_template_variables``, as ``actuator chat`` asks it, never a model name)
-    and the run's rows are chats (a text prompt and completion as the run frames them,
-    :func:`_rows_of`) none of whose answers holds reasoning (:func:`_holds_reasoning`); else
-    ``None``, the template's own default. One rule for every run, read from the run's own rows
-    wherever they are (:func:`_run_rows`): a split, a file that was not split (a run too small
-    to hold examples back, or one that makes no check), or a Hub dataset.
-
-    Why off: the original model, asked by such a template's default, thinks at length before it
-    answers, where the trained one, taught answers without reasoning, answers directly; asked
-    with thinking off, both answer directly, so the verdict compares them answering the same
-    way (the model card's own advice for answering without thinking). Data with reasoning in its
-    answers keeps the template's default, which asks for the reasoning. Training is told this
-    setting and learns the sequence it is judged on (:func:`_thinking`), but, undeclared, where
-    the template's default writes that same sequence with a clean start to the answer turn
-    (:func:`trains_at_default`, Qwen3's), it learns the whole answer turn at the default, so the
-    model answers directly asked either way. The receipt records the setting
-    (``training.enable_thinking``, the read-back), which ``actuator chat`` and the app then chat
-    with."""
+    the recipe sets it; else off (``False``) on answer-bearing kinds (SFT, offline distillation,
+    DPO, KTO, ORPO, reward) when the chat template reads ``enable_thinking`` (the template
+    engine's own account of its variables, transformers' ``_get_template_variables``, as
+    ``actuator chat`` asks it, never a model name) and the run's rows are chats (text rows framed
+    as turns where the run frames them, :func:`_iter_rows_of`) none of whose answers holds
+    reasoning (:func:`_scan_chat_reasoning`); else ``None``, the template's own default. Prompt-only
+    RL (GRPO) and on-policy distillation have no dataset answers and keep the template's default
+    unless ``training.enable_thinking`` is declared. One streaming pass over the run's rows
+    wherever they are (:func:`_iter_run_rows`), with early exit as soon as reasoning is detected."""
     declared = recipe.trainer_settings.enable_thinking
     if declared is not None or not _answers_kind(recipe) or not recipe.transform.dataset:
         return declared
-    # Asked several times in one run (as _template is), and the scan reads every answer: once
-    # per run, and again only if the files it reads change.
     key = _rows_key(recipe)
     if key not in _THINKING:
-        rows = _rows_of(recipe) if reads_thinking(_template(recipe)) else None
-        _THINKING[key] = (
-            False
-            if rows
-            and any("messages" in row or isinstance(row.get("prompt"), list) for row in rows)
-            and not _holds_reasoning(_tokenizer(recipe, images=False), rows)
-            else None
-        )
+        rows = _iter_rows_of(recipe) if reads_thinking(_template(recipe)) else None
+        if rows is None:
+            _THINKING[key] = None
+        else:
+            has_chat, has_reasoning = _scan_chat_reasoning(_tokenizer(recipe, images=False), rows)
+            _THINKING[key] = False if has_chat and not has_reasoning else None
     return _THINKING[key]
 
 
@@ -907,63 +946,284 @@ def reads_thinking(template: Any) -> bool:
 
 def trained_as_chat(recipe: ApplianceRecipe) -> bool:
     """Whether the run trains its text prompts and answers as chat turns laid out by the chat
-    template: on the TRL engines where :func:`frames_as_chat` says so, and on the Mac engine,
-    whose trainers frame every such row (``adapters.mlx``). Asked of the run's rows here
-    (:func:`_rows_of`) and by the export's calibration (``quantize.calibration_texts``)."""
-    return recipe.trainer_settings.engine == "mlx" or frames_as_chat(recipe)
+    template: on every engine when the model has a chat template and most prompts do not already
+    carry that template's markup (:func:`_kept_as_written`). Asked of the run's rows here
+    (:func:`_iter_rows_of`) and by the export's calibration (``quantize.calibration_texts``)."""
+    if recipe.transform.kind not in _FRAMED_KINDS:
+        return False
+    return _template(recipe) is not None and not _kept_as_written(recipe)
+
+
+def _iter_rows_of(recipe: ApplianceRecipe) -> Iterator[Any] | None:
+    """Stream the run's own rows (:func:`_iter_run_rows`), framing text prompts and answers in
+    turns (``conversational``) where the run trains them so (:func:`trained_as_chat`); ``None``
+    where the run names no dataset."""
+    stream = _iter_run_rows(recipe)
+    if stream is None:
+        return None
+    if not trained_as_chat(recipe):
+        return stream
+    from actuator.data.rows import conversational
+
+    def _framed() -> Iterator[Any]:
+        for row in stream:
+            shape = _text_prompt_shape(row) if isinstance(row, Mapping) else None
+            yield conversational(row, shape) if shape is not None else row
+
+    return _framed()
 
 
 def _rows_of(recipe: ApplianceRecipe) -> list[Any] | None:
-    """The run's own rows (:func:`_run_rows`), a text prompt and its answer in turns as a chat
-    template lays them out (``conversational``) where the run trains them so
-    (:func:`trained_as_chat`); ``None`` where the run names no dataset."""
-    from actuator.data.rows import conversational
+    """Materialize :func:`_iter_rows_of` as a list where callers require a sequence."""
+    stream = _iter_rows_of(recipe)
+    return None if stream is None else list(stream)
 
-    rows = _run_rows(recipe)
-    if rows is None or not trained_as_chat(recipe):
-        return rows
-    return [
-        conversational(row, "prompt-completion")
-        if "label" not in row
-        and isinstance(row.get("prompt"), str)
-        and isinstance(row.get("completion"), str)
-        else row
-        for row in rows
+
+_JINJA_TAG = re.compile(r"\{[%\{](.*?)[%\}]\}", re.DOTALL)
+_JINJA_STR = re.compile(r"'((?:\\.|[^'\\])*)'|\"((?:\\.|[^\"\\])*)\"")
+
+
+def _decode_jinja_string(raw: str) -> str:
+    """Decode a Jinja string literal body without corrupting non-ASCII UTF-8 characters."""
+    normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+    try:
+        return normalized.encode("ascii", "backslashreplace").decode("unicode_escape")
+    except UnicodeDecodeError:
+        return normalized
+
+
+def _template_string_literals(template: Any) -> list[str]:
+    """Distinct non-whitespace string literals inside a Jinja chat template's expressions,
+    extracted with Jinja2's lexer (falling back to regexes if lexing is unavailable)."""
+    if isinstance(template, dict):
+        template = template.get("default")
+    if not isinstance(template, str) or not template:
+        return []
+    found: set[str] = set()
+    lexed = False
+    try:
+        from transformers.utils import chat_template_utils
+
+        jinja2_mod = getattr(chat_template_utils, "jinja2", None)
+        if jinja2_mod is not None:
+            env = jinja2_mod.Environment()
+            for _, token_type, raw in env.lex(template):
+                if token_type == "string" and len(raw) >= 2:
+                    value = _decode_jinja_string(raw[1:-1])
+                    if value.strip():
+                        found.add(value)
+            lexed = True
+    except Exception:  # noqa: BLE001 - Jinja syntax errors or missing optional lexer fall back to regex
+        lexed = False
+    if not lexed:
+        for block in _JINJA_TAG.findall(template):
+            for single, double in _JINJA_STR.findall(block):
+                raw = single if single else double
+                if not raw:
+                    continue
+                value = _decode_jinja_string(raw)
+                if value.strip():
+                    found.add(value)
+    return sorted(found)
+
+
+def _turn_holds_reasoning(
+    tokenizer: Any, prefix: list[dict[str, Any]], turn: Mapping[str, Any], options: Mapping[str, Any]
+) -> bool:
+    """Exact template-agnostic probe on one assistant turn."""
+    from actuator.adapters.trl.measure import _common_prefix_length, _probed, _rendered
+
+    answer = {key: value for key, value in turn.items() if key != "tool_calls"}
+    full = _rendered(tokenizer, [*prefix, answer], **options)
+    first, second = (
+        _rendered(tokenizer, probe, **options) for probe in _probed(prefix, [turn])
+    )
+    own = min(_common_prefix_length(full, first), _common_prefix_length(full, second))
+    return own < _common_prefix_length(first, second)
+
+
+def _reasoning_markers(tokenizer: Any) -> tuple[str, ...] | None:
+    """The substring markers in ``tokenizer.chat_template`` that can trigger inline reasoning
+    rendering inside an assistant turn's ``content``, discovered by probing the template's own
+    string literals once (template-agnostic, zero hardcoded tag lists). Returns ``None`` when no
+    string template can be inspected (caller falls back to bounded direct probing)."""
+    from actuator.adapters.trl.measure import _common_prefix_length, _probed, _rendered
+
+    text = getattr(tokenizer, "tokenizer", tokenizer)
+    template = getattr(text, "chat_template", None)
+    if isinstance(template, dict):
+        template = template.get("default")
+    if not isinstance(template, str) or not template:
+        return None
+    literals = _template_string_literals(template)
+    if not literals:
+        return ()
+    # Candidate delimiters/tags checked in templates (skip huge boilerplate strings).
+    candidates = [lit for lit in literals if len(lit) <= 48]
+    user = [{"role": "user", "content": "a"}]
+    first, second = (
+        _rendered(tokenizer, probe)
+        for probe in _probed(user, [{"role": "assistant", "content": ""}])
+    )
+    base_prefix = _common_prefix_length(first, second)
+
+    def _triggers(content: str) -> bool:
+        full = _rendered(tokenizer, [*user, {"role": "assistant", "content": content}])
+        own = min(_common_prefix_length(full, first), _common_prefix_length(full, second))
+        return own < base_prefix
+
+    kept: list[str] = []
+    # Single-literal probes: test both leading (`lit + x + lit + y`) and interior (`x + lit + y`)
+    # so closing-only tags like `</think>` (where `content.split('</think>')[0]` is non-empty)
+    # trigger cleanly.
+    for lit in candidates:
+        if _triggers(f"{lit}x{lit}y") or _triggers(f"x{lit}y"):
+            kept.append(lit)
+
+    # Catch templates requiring an open+close pair (e.g. `<think>` AND `</think>`): combine in
+    # both sorted and reversed orders, and exclude all superstrings containing `lit` during
+    # ablation so literals like `\n</think>\n\n` or `<think>\n\n</think>\n\n` never mask `</think>`.
+    remaining = [lit for lit in candidates if not any(marker in lit for marker in kept)]
+    if remaining:
+        for ordered in (remaining, list(reversed(remaining))):
+            combined = "x" + "".join(f"{lit}x" for lit in ordered)
+            if _triggers(combined):
+                for lit in ordered:
+                    if lit in kept:
+                        continue
+                    without = "x" + "".join(f"{other}x" for other in ordered if lit not in other)
+                    if not _triggers(without):
+                        kept.append(lit)
+
+    # Also catch templates requiring `content.startswith(open)` + another closing tag, with no
+    # literal-count cliff (tool-calling templates routinely hold 20-50 non-alnum literals).
+    rest = [lit for lit in candidates if not any(marker in lit for marker in kept)]
+    still = [lit for lit in rest if not lit.isalnum()]
+    if still:
+        for lit in still:
+            tail = "".join(f"{other}y" for other in rest if lit not in other)
+            if _triggers(f"{lit}x{tail}") and not _triggers(f"x{tail}"):
+                kept.append(lit)
+
+    # Keep only minimal markers (drop superstrings already covered by a shorter marker).
+    minimal = [
+        marker
+        for marker in kept
+        if not any(other != marker and other in marker for other in kept)
     ]
+    return tuple(minimal)
 
 
-def _holds_reasoning(tokenizer: Any, rows: Sequence[Mapping[str, Any]]) -> bool:
-    """Whether any answer in ``rows`` holds reasoning the chat template lays out: rendered
-    alone after the turns before it, the answer (with every field it carries but its tool
-    calls) parts from the same answer replaced by a stand-in (``measure._probed``) before the
-    point where two stand-ins part, inside the text the template writes before every answer.
-    A plain answer parts exactly there, where its own text starts (``measure._own_start``); one
-    whose reasoning the template renders, from a reasoning field or from tags in its text that
-    the template splits off, parts earlier. Template-agnostic: it reads only what the template
-    renders."""
-    from actuator.adapters.trl.measure import _common_prefix_length, _probed, _rendered, _tools
+def _answer_turn_sequences(row: Mapping[str, Any]) -> list[list[dict[str, Any]]]:
+    """Every conversation sequence in ``row`` whose assistant turns hold dataset answers."""
+    if "messages" in row and isinstance(row["messages"], list):
+        return [list(row["messages"])]
+    prompt = row.get("prompt")
+    if isinstance(prompt, list) and isinstance(row.get("completion"), list):
+        return [[*prompt, *row["completion"]]]
+    sequences: list[list[dict[str, Any]]] = []
+    prefix = list(prompt) if isinstance(prompt, list) else []
+    for key in ("chosen", "rejected"):
+        answer = row.get(key)
+        if isinstance(answer, list):
+            sequences.append([*prefix, *answer])
+    return sequences
 
+
+def _scan_chat_reasoning(
+    tokenizer: Any,
+    rows: Iterable[Mapping[str, Any]],
+    *,
+    max_rows: int = _REASONING_SCAN_ROWS,
+    sample_rows: int = _REASONING_SAMPLE_ROWS,
+    probe_budget: int = _REASONING_PROBE_BUDGET,
+) -> tuple[bool, bool]:
+    """Stream ``rows`` in one bounded pass and return ``(has_chat_rows, holds_reasoning)``.
+
+    Exits immediately on the first assistant turn that triggers template reasoning rendering.
+    Leading ``sample_rows`` rows are probed directly so short calls (such as single-row preview)
+    never pay marker-discovery overhead. Thereafter, plain answers lacking extra turn keys and
+    lacking any template reasoning marker discovered by :func:`_reasoning_markers` skip Jinja
+    rendering, while turns matching discovered markers or unseen extra keys are verified directly
+    without silent false-negative cutoffs."""
+    from actuator.adapters.trl.measure import _tools
+
+    markers: tuple[str, ...] | None = ()
+    markers_ready = False
+    ignored_extra_keys: set[str] = set()
+    has_chat = False
+    scanned = 0
+    speculative_probes = 0
     for row in rows:
-        tools = _tools(row)
-        options = {"tools": tools, **(row.get("chat_template_kwargs") or {})}
-        if "messages" in row:
-            turns = list(row["messages"])
-        elif isinstance(row.get("prompt"), list) and isinstance(row.get("completion"), list):
-            turns = [*row["prompt"], *row["completion"]]
-        else:
+        if scanned >= max_rows:
+            break
+        scanned += 1
+        if not isinstance(row, Mapping):
             continue
-        for index, turn in enumerate(turns):
-            if not index or turn.get("role") != "assistant":
-                continue
-            answer = {key: value for key, value in turn.items() if key != "tool_calls"}
-            full = _rendered(tokenizer, [*turns[:index], answer], **options)
-            first, second = (
-                _rendered(tokenizer, probe, **options) for probe in _probed(turns[:index], [turn])
-            )
-            own = min(_common_prefix_length(full, first), _common_prefix_length(full, second))
-            if own < _common_prefix_length(first, second):
-                return True
-    return False
+        if (
+            "messages" in row
+            or isinstance(row.get("prompt"), list)
+            or isinstance(row.get("chosen"), list)
+        ):
+            has_chat = True
+        sequences = _answer_turn_sequences(row)
+        if not sequences:
+            continue
+        in_sample = scanned <= sample_rows
+        if not in_sample and not markers_ready:
+            markers = _reasoning_markers(tokenizer)
+            markers_ready = True
+        row_kwargs = row.get("chat_template_kwargs") or {}
+        options: dict[str, Any] | None = None
+        for turns in sequences:
+            for index, turn in enumerate(turns):
+                if not index or not isinstance(turn, Mapping) or turn.get("role") != "assistant":
+                    continue
+                if not in_sample:
+                    row_extra_keys = {
+                        key
+                        for key, value in turn.items()
+                        if key not in ("role", "content", "tool_calls") and value not in (None, "")
+                    }
+                    unseen_extra = row_extra_keys - ignored_extra_keys
+                    content = turn.get("content")
+                    has_marker = (
+                        isinstance(content, str)
+                        and bool(markers)
+                        and any(marker in content for marker in markers)
+                    )
+                    if not (has_marker or unseen_extra):
+                        if not (row_kwargs or markers is None):
+                            continue
+                        if speculative_probes >= probe_budget:
+                            continue
+                        speculative_probes += 1
+                else:
+                    unseen_extra = set()
+                if options is None:
+                    options = {"tools": _tools(row), **row_kwargs}
+                if _turn_holds_reasoning(tokenizer, turns[:index], turn, options):
+                    return True, True
+                if not in_sample and unseen_extra and not row_kwargs:
+                    for extra_key in unseen_extra:
+                        try:
+                            if not _turn_holds_reasoning(
+                                tokenizer,
+                                [{"role": "user", "content": "a"}],
+                                {"role": "assistant", "content": "a", extra_key: "x"},
+                                {},
+                            ):
+                                ignored_extra_keys.add(extra_key)
+                        except Exception:  # noqa: BLE001 - keep probing keys whose template expects structured values
+                            logger.debug("synthetic reasoning probe raised for extra key %r", extra_key)
+    return has_chat, False
+
+
+def _holds_reasoning(tokenizer: Any, rows: Iterable[Mapping[str, Any]]) -> bool:
+    """Whether any answer in ``rows`` holds reasoning the chat template lays out (rendered via
+    :func:`_scan_chat_reasoning`, streaming lazily with early exit and template-agnostic
+    pre-filtering)."""
+    return _scan_chat_reasoning(tokenizer, rows)[1]
 
 
 def _jsonl(path: Path) -> list[Any]:
@@ -1023,6 +1283,23 @@ def appliance_device(recipe: ApplianceRecipe) -> str:
     if settings.engine == "mlx":
         return "mps" if torch.backends.mps.is_available() else "cpu"
     return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def appliance_dtype(recipe: ApplianceRecipe) -> str | None:
+    """``schema.run_dtype`` on :func:`appliance_device`: the declared ``training.dtype``, else
+    float32 on a processor where PyTorch has no fast bfloat16
+    (``hardware.processor_bfloat16``), else ``None``. Read by every load of the run's model
+    (:func:`_model_options`), TRL's autocast (:func:`trainer_arguments`) and the precision both
+    measurements are scored in (``flows._scoring_numerics``), so such a run that declares no
+    dtype trains and is judged as the declared ``device: cpu, dtype: float32`` lane does."""
+    from actuator.recipes.hardware import processor_bfloat16
+    from actuator.recipes.schema import run_dtype
+
+    return run_dtype(
+        recipe.trainer_settings.dtype,
+        appliance_device(recipe),
+        fast_bfloat16=processor_bfloat16(),
+    )
 
 
 def launched_processes(recipe: ApplianceRecipe) -> tuple[int, int]:
@@ -1738,6 +2015,8 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe) -> None:
         name
         for name, on in (
             ("quantization: nf4", nf4),
+            ("training.experts_in_4bit", settings.experts_in_4bit is True),
+            ("training.ple_cpu_offload", settings.ple_cpu_offload is True),
             ("training.use_liger_kernel", settings.use_liger_kernel),
             ("training.padding_free", settings.padding_free),
             ("training.activation_offloading", settings.activation_offloading),
@@ -1754,13 +2033,14 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe) -> None:
             f"on a CUDA machine. Nothing was run."
         )
     extra = f"The cuda extra installs it on Linux: {install_command('cuda')}."
-    if nf4:
+    if nf4 or settings.experts_in_4bit is True:
         from transformers.quantizers import AutoHfQuantizer
 
         try:
             AutoHfQuantizer.from_config(_nf4(recipe)).validate_environment(device_map=None)
         except (ImportError, RuntimeError, ValueError) as exc:
-            raise FlowError(f"quantization: nf4: {exc} {extra} Nothing was run.") from None
+            label = "quantization: nf4" if recipe.quantization is not None else "training.experts_in_4bit"
+            raise FlowError(f"{label}: {exc} {extra} Nothing was run.") from None
     # The model's config reads take model_args' trust_remote_code, as _tokenizer's load does.
     shared = {k: v for k, v in recipe.model_args.items() if k == "trust_remote_code"}
     if settings.use_liger_kernel or (settings.padding_free and settings.engine == "actuator"):
@@ -1880,7 +2160,11 @@ def _owned_loading(recipe: ApplianceRecipe) -> dict[str, str]:
         "quantization_config": "quantization:",
         "device_map": "Actuator, which places the model on the device it trains on",
     }
-    if recipe.trainer_settings.engine == "actuator":
+    if recipe.open_dbsa is not None and recipe.open_dbsa.enabled:
+        owned["attn_implementation"] = (
+            "open_dbsa (disable open_dbsa to choose another attention implementation)"
+        )
+    elif recipe.trainer_settings.engine == "actuator":
         if recipe.engine_args.get("fast_attention", True):
             owned["attn_implementation"] = (
                 "engine_args.fast_attention (Actuator's attention where it applies; set it to "
@@ -2131,18 +2415,21 @@ def _nf4(recipe: ApplianceRecipe) -> Any:
 
 
 def _model_options(recipe: ApplianceRecipe) -> dict[str, Any]:
-    """``from_pretrained``'s dtype for the run's weights: ``training.dtype`` (or ``sft.dtype``,
-    also accepted) when declared; else
+    """``from_pretrained``'s dtype for the run's weights: :func:`appliance_dtype`, the declared
+    ``training.dtype`` (or ``sft.dtype``, also accepted), else float32 on a processor without
+    fast bfloat16; else
     float32 when the run trains full weights (no ``lora:``, so no ``quantization:``), TRL's
     own default for a model it loads (``trl/trainer/utils.py:1292``), the master copy its
     bf16 autocast computes from (``base_config.py:105``): in the checkpoint's bf16 an update
     below half a weight's ulp is rounded away; else the checkpoint's own (PEFT
     keeps a LoRA adapter in float32; TRL casts a QLoRA adapter to bfloat16,
-    ``sft_trainer.py:1162-1169``). One rule for the model trained, a full-weight
-    run's frozen reference (DPO, KTO) and the 16-bit base a 4-bit or sharded LoRA run's adapter
-    is merged into (``methods.merge_onto_base``, in a process of its own, which
-    ``flows.after_training`` hands this rule's LoRA case: the declared dtype, else the
-    checkpoint's own).
+    ``sft_trainer.py:1162-1169``). One rule for the model trained and a full-weight
+    run's frozen reference (DPO, KTO). The 16-bit base an adapter is merged into in a process
+    of its own (``methods.merge_onto_base``: a 4-bit or sharded run's, handed it by
+    ``flows.after_training``, and ``actuator export``'s merge, ``quantize.merged``) takes the
+    declared dtype, else the checkpoint's own, never the processor's float32, and a one-process
+    merge is cast to the same (:func:`merged_dtype`): a LoRA run's merged export is stored as a
+    graphics-card run of the same recipe stores it.
 
     With them, ``model_args``: every load of the model is the same model, so a RoPE scaling, an
     attention or remote code the trained model loads with, its reference and its merge base
@@ -2151,12 +2438,48 @@ def _model_options(recipe: ApplianceRecipe) -> dict[str, Any]:
     import torch
 
     options: dict[str, Any] = dict(recipe.model_args)
-    dtype = recipe.trainer_settings.dtype
+    dtype = appliance_dtype(recipe)
     if dtype is not None:
         options["dtype"] = getattr(torch, dtype)
     elif recipe.lora is None:
         options["dtype"] = torch.float32
     return options
+
+
+def merged_dtype(recipe: ApplianceRecipe) -> Any:
+    """The dtype a one-process LoRA run's merged weights are written in
+    (``methods.merge_lora``): ``None``, as trained, except where the processor's float32
+    (:func:`appliance_dtype`) replaced the checkpoint's own for an undeclared LoRA run; then the
+    checkpoint's own as the top level of its configuration at the pinned revision names it,
+    which a graphics-card run loads in (transformers' ``dtype="auto"`` reads the configuration
+    first, 5.15.1 ``modeling_utils.py:835-838``). ``None``, so the export stays float32 as
+    trained, where the top level names none (a composite model's configuration, an old
+    checkpoint's: ``auto`` then reads the weights' own, ``:839-854``, which is not read here) or
+    the configuration cannot be read again: it is read from the Hugging Face cache first, where
+    the load left it (:func:`_dequantized`), and a failed read never fails a trained run."""
+    settings = recipe.trainer_settings
+    if recipe.lora is None or settings.dtype is not None or appliance_dtype(recipe) is None:
+        return None
+    import torch
+    from transformers import AutoConfig
+
+    from actuator.recipes.schema import hub_source
+
+    source, revision = hub_source(recipe.model)
+    shared = {k: v for k, v in recipe.model_args.items() if k == "trust_remote_code"}
+    try:
+        try:
+            config = AutoConfig.from_pretrained(
+                source, revision=revision, local_files_only=True, **shared
+            )
+        except OSError:
+            config = AutoConfig.from_pretrained(source, revision=revision, **shared)
+    except (OSError, ValueError):
+        return None
+    dtype = getattr(config, "dtype", None)
+    if isinstance(dtype, str):
+        dtype = getattr(torch, dtype, None)
+    return dtype if isinstance(dtype, torch.dtype) else None
 
 
 def _dequantized(recipe: ApplianceRecipe) -> dict[str, Any]:
@@ -2432,13 +2755,32 @@ def build_trainer(
             "qat_scheme": settings.qat_scheme,
             "chat_template": settings.chat_template,
             "enable_thinking": thinking_setting(recipe),
+            "experts_in_4bit": settings.experts_in_4bit,
+            "moe_chunk_size": settings.moe_chunk_size,
+            "ple_cpu_offload": settings.ple_cpu_offload,
         }
         trainer.actuator_train_kwargs = train_kwargs(recipe)
         trainer.actuator_scratch = workdir.name
+        if settings.moe_chunk_size:
+            from actuator.adapters.trl.fastpath import patch_chunked_moe_mlp
+
+            trainer.actuator_moe_chunk = patch_chunked_moe_mlp(
+                trainer.model, chunk_size=int(settings.moe_chunk_size)
+            )
         if engine == "actuator":
             from actuator.adapters.trl.fastpath import install
 
             install(trainer, recipe)
+        if getattr(recipe, "open_dbsa", None) is not None and recipe.open_dbsa.enabled:
+            from actuator.recipes.flows import FlowError
+
+            raise FlowError(
+                "open_dbsa is inference and no-grad evaluation only (its Triton kernel is "
+                "forward-only and falls back to per-block PyTorch gathers under autograd). "
+                "Use engine_args.fast_qsa: true for sparse training, and call "
+                'actuator.enable_open_dbsa(model, actuator.OpenDBSAConfig.preset("balanced")) '
+                "for 24 GB long-context inference and evaluation. Nothing was trained."
+            )
     except Exception as exc:
         workdir.cleanup()
         # PEFT failing to apply the run's own adapter: TRL's trainers do it with get_peft_model, and
@@ -2529,15 +2871,41 @@ def _load_model(recipe: ApplianceRecipe, tokenizer: Any, *, images: bool) -> Any
     unpack = _dequantized(recipe)
     options = {**_model_options(recipe), **unpack}
     stored_4bit = _stored_4bit(recipe)
-    experts = recipe.quantization is not None and not stored_4bit and not is_fsdp_enabled()
+    explicit_experts = settings.experts_in_4bit
+    want_experts = (
+        explicit_experts if explicit_experts is not None else (recipe.quantization is not None)
+    )
+    experts = bool(want_experts) and not stored_4bit and not is_fsdp_enabled()
+    ple_offload_active = (
+        settings.ple_cpu_offload is True
+        and not is_fsdp_enabled()
+        and appliance_device(recipe) == "cuda"
+        and torch.cuda.is_available()
+    )
+    source, revision = hub_source(recipe.model)
+    if ple_offload_active:
+        from transformers import AutoConfig
+
+        from actuator.adapters.trl.fastpath.moe import build_ple_cpu_load_kwargs
+
+        shared = {k: v for k, v in recipe.model_args.items() if k == "trust_remote_code"}
+        cfg = AutoConfig.from_pretrained(source, revision=revision, **shared)
+        ple_kwargs = build_ple_cpu_load_kwargs(
+            cfg,
+            target_device=torch.device("cuda", torch.cuda.current_device()),
+            trust_remote_code=bool(shared.get("trust_remote_code", False)),
+        )
+        options.update(ple_kwargs)
     if recipe.quantization is not None and not stored_4bit:
         if "quantization_config" not in options:
             # No device_map: transformers' bitsandbytes quantizer then places the whole model
             # on the current CUDA device (quantizer_bnb_4bit.py `update_device_map`), the one
             # device the appliance trains on.
             options["quantization_config"] = _nf4(recipe)
-        elif experts:  # MXFP4, unpacked: its experts held in 4 bits on the training device
+        elif experts and "device_map" not in options:  # MXFP4, unpacked: its experts held in 4 bits on the training device
             options["device_map"] = {"": torch.cuda.current_device()}
+    elif experts and "device_map" not in options and torch.cuda.is_available():
+        options["device_map"] = {"": torch.cuda.current_device()}
     if settings.engine == "actuator":
         from actuator.adapters.trl.fastpath import attention_implementation
 
@@ -2546,7 +2914,6 @@ def _load_model(recipe: ApplianceRecipe, tokenizer: Any, *, images: bool) -> Any
             options["attn_implementation"] = attention
     elif settings.padding_free:
         options["attn_implementation"] = PADDING_FREE_ATTENTION
-    source, revision = hub_source(recipe.model)
     loader, _ = _classes(recipe, images=images)
     # A checkpoint stored in MXFP4 under nf4: on the actuator engine, where its fast path says it
     # multiplies a packed stack for this run (fastpath.packs_experts), a LoRA run keeps the stacks
@@ -2563,11 +2930,18 @@ def _load_model(recipe: ApplianceRecipe, tokenizer: Any, *, images: bool) -> Any
     holding = _experts_in_4bit() if experts and packing is None else contextlib.nullcontext()
     with packing or holding:
         model = loader.from_pretrained(source, revision=revision, **options)
+    if ple_offload_active:
+        from actuator.adapters.trl.fastpath.moe import ensure_ple_on_cpu
+
+        ensure_ple_on_cpu(
+            model,
+            execution_device=torch.device("cuda", torch.cuda.current_device()),
+        )
     if unpack:  # saved whole by a full fine-tune's writers and a one-process merge's export
         from actuator.adapters.loading import unquantized
 
         model = unquantized(model)
-    if recipe.quantization is not None or stored_4bit:
+    if (recipe.quantization is not None and explicit_experts is not False) or stored_4bit or explicit_experts is True:
         held, total = experts_held(model)
         if held < total:
             if stored_4bit:
@@ -2589,7 +2963,12 @@ def _load_model(recipe: ApplianceRecipe, tokenizer: Any, *, images: bool) -> Any
     # A 4-bit model stays where bitsandbytes put it. Under FSDP's rank-0 loading
     # (transformers' `is_fsdp_enabled`) the model stays on the CPU for the engine to
     # shard and place, as accelerate's FSDP preparation expects.
-    held_4bit = recipe.quantization is not None or stored_4bit
+    held_4bit = (
+        recipe.quantization is not None
+        or stored_4bit
+        or experts
+        or ("device_map" in options)
+    )
     if settings.device is not None and not held_4bit and not is_fsdp_enabled():
         model.to(settings.device)
     template = template_source(recipe)
@@ -2703,13 +3082,13 @@ _IMAGE_COLUMNS = frozenset({"image", "images"})
 
 def _images(recipe: ApplianceRecipe) -> bool:
     """Whether the run's rows carry images, which loads the model as an image-text model with its
-    processor (``loading.loaders``): for a local file, the data step's own answer for the rows
-    the trainer is given (:func:`_read_file`: a split's record, or the file read by the data
-    step's reader for its format); for a Hub dataset, TRL's own test of the rows the trainer is
-    given, an ``image`` or ``images`` column (``sft_trainer.py:1052-1053``), in its columns (the
-    data step's one Hub loader, ``actuator.data.rows.load_hub``)."""
+    processor (``loading.loaders``): for a data-step split, read from its ``split.json`` without
+    loading the rows; for an unsplit local file, streamed lazily for JSONL/CSV/JSON/text (or via
+    :func:`_read_file` for Parquet, where embedded image tables are refused); for a Hub dataset,
+    TRL's own test of an ``image`` or ``images`` column (``sft_trainer.py:1052-1053``)."""
     if not recipe.transform.dataset:
         return False
+    from actuator.data.rows import iter_rows_as_trained, split_parts
     from actuator.recipes.flows import local_dataset_path
 
     path = local_dataset_path(recipe.transform.dataset)
@@ -2717,7 +3096,17 @@ def _images(recipe: ApplianceRecipe) -> bool:
         from actuator.data.rows import load_hub
 
         return bool(_IMAGE_COLUMNS & set(load_hub(recipe.transform.dataset).column_names))
-    return _read_file(recipe, path)[1]
+    if split_parts(path) is not None:
+        record = json.loads((path.parent / "split.json").read_text(encoding="utf-8"))
+        return bool(record.get("images"))
+    if path.suffix.lower() == ".parquet":
+        return _read_file(recipe, path)[1]
+    for row in iter_rows_as_trained(path, recipe.transform.kind):
+        if isinstance(row, Mapping) and any(
+            row.get(col) not in (None, "", []) for col in _IMAGE_COLUMNS
+        ):
+            return True
+    return False
 
 
 def _decoded(dataset: Any) -> Any:
@@ -2853,8 +3242,9 @@ def trainer_arguments(recipe: ApplianceRecipe, output_dir: str, budget: int) -> 
     file read as transformers reads one, ``training_args.py:1594-1606``), never in place of it,
     and whatever that holds, an explicit ``false`` included, as Unsloth sets it (``:428-435``).
     ``max_length`` is the caller's: GRPO's config names the completion bound differently. On
-    the declared precision lane (``training.dtype``, or ``sft:``) no autocast, TRL's bf16
-    default off, so the declared arithmetic is the one trained in, for every method.
+    the declared precision lane (``training.dtype``, or ``sft:``) and on a processor that takes
+    float32 (:func:`appliance_dtype`) no autocast, TRL's bf16 default off, so the loaded
+    arithmetic is the one trained in, for every method.
 
     The memory and speed toggles pass through when declared or switched on, so an
     undeclared one is the trainer's own default; the schema refuses one a method's config
@@ -2944,7 +3334,7 @@ def trainer_arguments(recipe: ApplianceRecipe, output_dir: str, budget: int) -> 
         "use_cpu": device == "cpu",
         "seed": recipe.run.seed,
         **({"dataloader_pin_memory": False} if device == "mps" else {}),
-        **({"bf16": False, "fp16": False} if settings.dtype is not None else {}),
+        **({"bf16": False, "fp16": False} if appliance_dtype(recipe) is not None else {}),
         **(
             {"chat_template_kwargs": {"enable_thinking": settings.enable_thinking}}
             if thinking
@@ -3238,6 +3628,18 @@ def discard_scratch(trainer: Any) -> None:
     the training stage has ended, however it ended (``cli/launch.after_playing``)."""
     from actuator.adapters.trl.progress import ROWS
 
+    model = getattr(trainer, "model", None)
+    if model is not None:
+        if getattr(trainer, "actuator_open_dbsa", None) is not None:
+            from actuator.adapters.trl.fastpath import disable_open_dbsa
+
+            with contextlib.suppress(Exception):
+                disable_open_dbsa(model)
+        if getattr(trainer, "actuator_moe_chunk", None) is not None:
+            from actuator.adapters.trl.fastpath import unpatch_chunked_moe_mlp
+
+            with contextlib.suppress(Exception):
+                unpatch_chunked_moe_mlp(model)
     try:
         trainer.actuator_scratch_finalizer()
     finally:
@@ -3658,7 +4060,7 @@ def _save_single_process_artifact(
     run_dir: Path,
     export_mode: str,
     gate: Any,
-    merge_lora: Callable[[Any], Any],
+    merge_lora: Callable[..., Any],
     drop_page_cache: Callable[[str, Mapping[str, Any]], Any],
     export_backend_native: Callable[..., Any],
     save_model_and_tokenizer: Callable[[tuple[Any, Any], Path], None],
@@ -3704,7 +4106,11 @@ def _save_single_process_artifact(
     # Full fine-tuning OR explicit export_mode="merged".
     if recipe.lora is not None:
         save_model_and_tokenizer((model, tokenizer), run_dir / adapter_dir_name)
-        held4 = recipe.quantization is not None or getattr(model, "is_loaded_in_4bit", False)
+        held4 = (
+            recipe.quantization is not None
+            or getattr(model, "is_loaded_in_4bit", False)
+            or experts_held(model)[0] > 0
+        )
         if held4:
             # 4-bit base cannot merge in-place cleanly without a 16-bit base reload; export
             # adapter cleanly and note merge command if 16-bit weights are needed.
@@ -3723,7 +4129,7 @@ def _save_single_process_artifact(
             return base
         if getattr(trainer, "optimizer", None) is not None:
             trainer.optimizer.state.clear()
-        model = merge_lora(model)
+        model = merge_lora(model, merged_dtype(recipe))
 
     drop_page_cache(recipe.model, recipe.model_args)
     target = run_dir / "export-native"

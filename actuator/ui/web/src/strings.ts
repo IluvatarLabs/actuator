@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 /** A server name (low-memory, generation_warning) as words: spaces, first letter capital. */
 export function words(name: string): string {
   const t = name.replace(/[._-]+/g, " ").trim();
@@ -68,7 +71,7 @@ export function formatDuration(seconds: number | null | undefined): string {
 }
 
 export function timeLeft(seconds: number | null | undefined): string {
-  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return "";
+  if (seconds == null || !Number.isFinite(seconds) || seconds <= 0) return "";
   if (seconds < 60) return "under a minute left";
   return `${formatDuration(seconds)} left`;
 }

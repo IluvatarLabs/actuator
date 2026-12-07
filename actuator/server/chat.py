@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026 Iluvatar Labs
+
 """Warm in-process streaming chat and instant adapter-toggled Compare Chat.
 
 Maintains a single warm base model in memory. When comparing a LoRA run against its base
@@ -786,32 +789,63 @@ class ChatSessionManager:
             base_chunks: list[str] = []
             usage = {"trained": _no_usage(), "base": _no_usage()}
             asked = {"settings": settings, "cancel_event": cancel_event}
+            failing_side = "base" if (adapter_toggle or only == "base") else "trained"
             try:
                 if adapter_toggle:
                     # 1. Base model answer with LoRA adapter disabled — 0s switch, 1x VRAM!
+                    failing_side = "base"
                     yield from self._answer(
                         session, base_msgs, "base", base_chunks, use_adapter=False, **asked
                     )
                     usage["base"] = getattr(session, "last_usage", None) or _no_usage()
                     if cancel_event is not None and cancel_event.is_set():
                         return
+                    yield {
+                        "event": "side_done",
+                        "data": {
+                            "side": "base",
+                            "content": "".join(base_chunks),
+                            "usage": usage["base"],
+                        },
+                    }
                     if only is None:
                         # 2. Trained answer with LoRA adapter enabled — same warm weights!
+                        failing_side = "trained"
                         yield from self._answer(
                             session, messages, "trained", trained_chunks, use_adapter=True,
                             **asked,
                         )
                         usage["trained"] = getattr(session, "last_usage", None) or _no_usage()
+                        if cancel_event is not None and cancel_event.is_set():
+                            return
+                        yield {
+                            "event": "side_done",
+                            "data": {
+                                "side": "trained",
+                                "content": "".join(trained_chunks),
+                                "usage": usage["trained"],
+                            },
+                        }
                 else:
                     # Merged/full checkpoint: stream trained from warm session, then base model.
                     if only is None:
+                        failing_side = "trained"
                         yield from self._answer(
                             session, messages, "trained", trained_chunks, use_adapter=True,
                             **asked,
                         )
                         usage["trained"] = getattr(session, "last_usage", None) or _no_usage()
-                    if cancel_event is not None and cancel_event.is_set():
-                        return
+                        if cancel_event is not None and cancel_event.is_set():
+                            return
+                        yield {
+                            "event": "side_done",
+                            "data": {
+                                "side": "trained",
+                                "content": "".join(trained_chunks),
+                                "usage": usage["trained"],
+                            },
+                        }
+                    failing_side = "base"
                     if not base_id:
                         raise ActuatorRefusal(
                             "No original base model was recorded for this merged checkpoint; "
@@ -825,13 +859,26 @@ class ChatSessionManager:
                             **asked,
                         )
                         usage["base"] = getattr(base_session, "last_usage", None) or _no_usage()
+                        if cancel_event is not None and cancel_event.is_set():
+                            return
+                        yield {
+                            "event": "side_done",
+                            "data": {
+                                "side": "base",
+                                "content": "".join(base_chunks),
+                                "usage": usage["base"],
+                            },
+                        }
                     finally:
                         with suppress(Exception):
                             base_session.close()
             except Exception as exc:  # noqa: BLE001
-                if not isinstance(exc, ActuatorRefusal):
+                error = coded(exc)
+                if not isinstance(exc, ActuatorRefusal) and (
+                    adapter_toggle or failing_side == "trained" or error["code"] == "out_of_memory"
+                ):
                     self._close_locked()
-                yield {"event": "error", "data": coded(exc)}
+                yield {"event": "error", "data": {**error, "side": failing_side}}
                 return
 
             if cancel_event is not None and cancel_event.is_set():

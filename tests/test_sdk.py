@@ -23,11 +23,33 @@ def test_import_actuator_is_lazy_and_zero_torch() -> None:
         "import sys, actuator\n"
         "heavy_after_import = [m for m in ('torch', 'transformers', 'trl', 'datasets', 'peft', 'pydantic', 'yaml') if m in sys.modules]\n"
         "assert not heavy_after_import, f'eager imports on import actuator: {heavy_after_import}'\n"
-        "from actuator import ControlConfig, attach_control\n"
+        "from actuator import (\n"
+        "    ControlConfig,\n"
+        "    LongContextClient,\n"
+        "    LongContextConfig,\n"
+        "    OpenDBSAConfig,\n"
+        "    attach_control,\n"
+        "    disable_open_dbsa,\n"
+        "    enable_open_dbsa,\n"
+        "    multidoc_reward_fn,\n"
+        "    patch_chunked_moe_mlp,\n"
+        "    score_multidoc_response,\n"
+        "    unpatch_chunked_moe_mlp,\n"
+        ")\n"
+        "from actuator.adapters.trl import fastpath\n"
         "assert ControlConfig.none().is_active is False\n"
         "assert callable(attach_control)\n"
-        "heavy_after_control = [m for m in ('torch', 'transformers', 'trl', 'datasets', 'peft') if m in sys.modules]\n"
-        "assert not heavy_after_control, f'eager ML imports on ControlConfig: {heavy_after_control}'\n"
+        "assert LongContextClient is not None and LongContextConfig is not None\n"
+        "assert fastpath.OpenDBSAConfig is OpenDBSAConfig\n"
+        "assert fastpath.enable_open_dbsa is enable_open_dbsa\n"
+        "assert fastpath.disable_open_dbsa is disable_open_dbsa\n"
+        "assert fastpath.patch_chunked_moe_mlp is patch_chunked_moe_mlp\n"
+        "assert fastpath.unpatch_chunked_moe_mlp is unpatch_chunked_moe_mlp\n"
+        "assert callable(score_multidoc_response) and callable(multidoc_reward_fn)\n"
+        "assert 'patch_qwen4_qsa_fastpath' in actuator.__all__\n"
+        "assert 'unpatch_qwen4_qsa_fastpath' in actuator.__all__\n"
+        "heavy_after_exports = [m for m in ('torch', 'triton', 'transformers', 'trl', 'datasets', 'peft', 'pydantic', 'yaml') if m in sys.modules]\n"
+        "assert not heavy_after_exports, f'eager heavy imports on lazy exports: {heavy_after_exports}'\n"
         "assert actuator.eval is actuator.evaluate\n"
         "print('OK')\n"
     )
@@ -40,6 +62,14 @@ def test_import_actuator_is_lazy_and_zero_torch() -> None:
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
     assert proc.stdout.strip() == "OK"
+
+
+def test_sdk_lazy_qsa_fastpath_exports() -> None:
+    pytest.importorskip("torch")
+    from actuator.adapters.trl import fastpath
+
+    assert actuator.patch_qwen4_qsa_fastpath is fastpath.patch_qwen4_qsa_fastpath
+    assert actuator.unpatch_qwen4_qsa_fastpath is fastpath.unpatch_qwen4_qsa_fastpath
 
 
 def test_sdk_train_dry_run_is_read_only_and_returns_run_result(

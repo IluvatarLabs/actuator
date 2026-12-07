@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026 Iluvatar Labs
+
 """Changing where projects are kept moves, deletes and hides nothing a person has without saying so."""
 
 from __future__ import annotations

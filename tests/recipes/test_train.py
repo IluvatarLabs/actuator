@@ -490,3 +490,94 @@ def test_early_stop_with_no_eval_and_tiny_datasets_and_apple_silicon_fallback(
             cuda_levers_unavailable=_no_levers,
             vllm_unavailable=lambda: "no vllm on mac",
         )
+
+
+def test_unseen_floor_emits_plain_english_note(tmp_path: Path, monkeypatch) -> None:
+    """When user-typed --unseen computes fewer than 5 rows and is raised to the 5-row floor,
+    compile_train emits a plain-English note in comments and notices."""
+    monkeypatch.setattr(hardware, "detect", lambda: hardware.Machine("cpu"))
+    data = tmp_path / "rows100.jsonl"
+    data.write_text(
+        "".join(json.dumps({"prompt": f"q{i}", "completion": f"a{i}"}) + "\n" for i in range(100)),
+        encoding="utf-8",
+    )
+    notices: list[tuple[str, str]] = []
+    split_counts: dict[str, int] = {}
+    _doc, comments, _local = compile_train(
+        _args(tmp_path / "out", data=[str(data)], unseen=0.01, dry_run=True),
+        mps_available=lambda: False,
+        cuda_levers_unavailable=_no_levers,
+        vllm_unavailable=lambda: "no vllm",
+        notices=notices,
+        split_counts=split_counts,
+    )
+    assert split_counts["unseen"] == 5
+    assert any("--unseen 0.01" in cli and "5 are held back" in cli for cli, _plain in notices)
+    assert any("below the 5 a verdict needs" in plain for _cli, plain in notices)
+    assert any("unseen=5:" in line for line in comments)
+
+
+def test_launch_check_refuses_unrunnable_model_before_recipe_write(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """launch.check runs check_before_download so dry-run and live train refuse an oversized model
+    before writing or printing a recipe path."""
+    from actuator.cli import _main, launch
+    from actuator.recipes import memory
+
+    giant_cfg = {
+        "model_type": "llama",
+        "vocab_size": 128256,
+        "hidden_size": 8192,
+        "num_hidden_layers": 80,
+        "intermediate_size": 28672,
+        "num_attention_heads": 64,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "tie_word_embeddings": False,
+        "torch_dtype": "bfloat16",
+    }
+    monkeypatch.setattr(memory, "read_config", lambda _m: giant_cfg)
+    monkeypatch.setattr(
+        hardware,
+        "detect",
+        lambda: hardware.Machine("cuda", (8.0,), ("GPU-0",), (8.0,)),
+    )
+    monkeypatch.setattr(launch, "visible_gpus", lambda: [("GPU-0", 8 * memory.GIB)])
+    monkeypatch.setattr(_main, "_refuse_unavailable", lambda *_a, **_kw: None)
+
+    data = tmp_path / "rows.jsonl"
+    data.write_text(
+        "".join(json.dumps({"prompt": f"q{i}", "completion": f"a{i}"}) + "\n" for i in range(40)),
+        encoding="utf-8",
+    )
+    out = tmp_path / "refused-run"
+    # Dry run refuses cleanly rather than silently succeeding.
+    code_dry = _main.main(
+        [
+            "train",
+            str(data),
+            "--model",
+            "fake/giant-70b",
+            "--out",
+            str(out),
+            "--dry-run",
+        ]
+    )
+    assert code_dry == _main.EXIT_REFUSED
+    assert not out.exists()
+
+    # Live run refuses before writing recipe.yaml or naming it on stdout.
+    out_live = tmp_path / "refused-live"
+    code_live = _main.main(
+        [
+            "train",
+            str(data),
+            "--model",
+            "fake/giant-70b",
+            "--out",
+            str(out_live),
+        ]
+    )
+    assert code_live == _main.EXIT_REFUSED
+    assert not (out_live / "recipe.yaml").exists()

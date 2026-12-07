@@ -298,3 +298,149 @@ def test_share_fsdp2_and_ddp_generic_models() -> None:
     sh = share(e, 2, card_12g)
     assert sh.route == "fsdp2"
     assert sh.need is not None and sh.need > sh.floor
+
+
+def test_mac_general_engine_memory_estimate_for_multimodal_per_layer_input_model() -> None:
+    """Mac general engine (--engine trl on mps) defaults to float32 and accounts for per-layer
+    input embeddings, double-wide MLP, global head dim, and CPU-to-MPS load peak so a 32 GB Mac
+    is not falsely told a Gemma-4-E2B-shaped model fits."""
+    gemma4_e2b = {
+        "model_type": "gemma4",
+        "vision_config": {"hidden_size": 768},
+        "audio_config": {"hidden_size": 1024},
+        "text_config": {
+            "model_type": "gemma4_text",
+            "vocab_size": 262144,
+            "vocab_size_per_layer_input": 262144,
+            "hidden_size": 1536,
+            "hidden_size_per_layer_input": 256,
+            "num_hidden_layers": 35,
+            "intermediate_size": 6144,
+            "use_double_wide_mlp": True,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 1,
+            "head_dim": 256,
+            "global_head_dim": 512,
+            "tie_word_embeddings": True,
+            "torch_dtype": "bfloat16",
+        },
+    }
+    s_default = memory.train_default_settings(engine="trl", device="mps")
+    assert s_default.dtype == "float32"
+
+    # Config-only estimate accounts for per-layer input table (8.75 GiB in float32) and MPS load.
+    e_cfg = estimate(gemma4_e2b, s_default)
+    assert e_cfg.dtype == "float32"
+    assert e_cfg.activations is not None
+    assert e_cfg.after > e_cfg.training
+    assert e_cfg.peak / GIB > 28.0
+
+    # With exact multimodal safetensors parameter count (~5.12B total incl. vision+audio+PLE):
+    counted = memory._Count(
+        parameters=5_123_178_979,
+        quantizable=1_900_000_000,
+        experts=0,
+        leaves=(
+            ("model.language_model.embed_tokens_per_layer", 262144 * 256 * 35),
+            ("model.language_model.embed_tokens", 262144 * 1536),
+            ("lm_head", 262144 * 1536),
+        ),
+        adapted=(("model.language_model.layers.0.mlp.gate_proj", 1536 + 6144),),
+        expert_features=(),
+        kind="gemma4_text Gemma4ForConditionalGeneration",
+        tied=True,
+        stored4=False,
+        mxfp4=False,
+        vocab=262144,
+        hidden=1536,
+        layers=35,
+        dtype="bfloat16",
+    )
+    e_full = estimate({**gemma4_e2b, memory._COUNTED: counted}, s_default)
+    # Measured peak on a 48 GB Mac was 32.2 GiB; estimate stays conservative above 32 GiB.
+    assert e_full.peak / GIB >= 32.0
+    assert e_full.peak / GIB < 36.0
+
+
+def test_describe_emits_fit_warning_when_plan_exceeds_hardware(monkeypatch) -> None:
+    """memory.describe adds a plain-English warning when the plan exceeds detected GPU room."""
+    from actuator.recipes import hardware
+
+    cfg = _config_llama8b()
+    monkeypatch.setattr(memory, "read_config", lambda _m: cfg)
+    monkeypatch.setattr(
+        hardware,
+        "detect",
+        lambda: hardware.Machine("cuda", (8.0,), ("GPU-0",), (8.0,)),
+    )
+    doc = {
+        "run": {"id": "too-big"},
+        "model": "fake/llama-8b",
+        "transform": {"kind": "sft", "dataset": "fake.jsonl"},
+        "budget": {"steps": 1},
+        "lora": {"r": 16, "alpha": 16, "dropout": 0.0, "targets": "all-linear"},
+        "training": {"per_device_train_batch_size": 2, "max_length": 2048},
+    }
+    text = memory.describe(doc)
+    assert "will be refused before the download" in text
+
+
+def test_describe_respects_gpus_and_omits_low_memory_when_unavailable(monkeypatch) -> None:
+    """memory.describe checks fit against the requested GPU count (not hardcoded 1) and only
+    suggests --low-memory when low_keys(s) is non-empty (omitting it on Mac --engine trl)."""
+    from actuator.recipes import hardware
+
+    cfg = _config_llama8b()
+    monkeypatch.setattr(memory, "read_config", lambda _m: cfg)
+
+    # 2x 16 GiB CUDA GPUs: Llama-8B LoRA exceeds 1 card's floor (>16 GiB) but shards cleanly on 2.
+    monkeypatch.setattr(
+        hardware,
+        "detect",
+        lambda: hardware.Machine("cuda", (16.0, 16.0), ("GPU-0", "GPU-1"), (16.0, 16.0)),
+    )
+    doc_cuda = {
+        "run": {"id": "two-gpu"},
+        "model": "fake/llama-8b",
+        "transform": {"kind": "sft", "dataset": "fake.jsonl"},
+        "budget": {"steps": 1},
+        "lora": {"r": 16, "alpha": 16, "dropout": 0.0, "targets": "all-linear"},
+        "training": {"per_device_train_batch_size": 1, "max_length": 512},
+    }
+    text_1gpu = memory.describe(doc_cuda, gpus=1)
+    text_2gpu = memory.describe(doc_cuda, gpus=2)
+    assert "will be refused before the download" in text_1gpu
+    assert "will be refused before the download" not in text_2gpu
+
+    # Mac --engine trl (device: mps): low_keys(s) is empty, so warning must NOT suggest --low-memory.
+    monkeypatch.setattr(
+        hardware,
+        "detect",
+        lambda: hardware.Machine("mps", (), ("Apple M4",), ()),
+    )
+    doc_mac_trl = {
+        "run": {"id": "mac-trl"},
+        "model": "fake/llama-8b",
+        "transform": {"kind": "sft", "dataset": "fake.jsonl"},
+        "budget": {"steps": 1},
+        "lora": {"r": 16, "alpha": 16, "dropout": 0.0, "targets": "all-linear"},
+        "training": {
+            "engine": "trl",
+            "device": "mps",
+            "dtype": "float32",
+            "per_device_train_batch_size": 8,
+            "max_length": 4096,
+            "gradient_checkpointing": False,
+        },
+    }
+    s_mac, main_mac, _ = memory._estimated(doc_mac_trl)
+    assert memory.low_keys(s_mac) == {}
+    # Pick Mac room strictly between floor and peak so the soft batch-size warning triggers.
+    assert main_mac.training is not None
+    room = (max(main_mac.floor, main_mac.after) + max(main_mac.training, main_mac.after)) // 2
+    assert room >= max(main_mac.floor, main_mac.after)
+    assert room < max(main_mac.training, main_mac.after)
+    monkeypatch.setattr(hardware, "mac_room", lambda: room)
+    text_mac = memory.describe(doc_mac_trl)
+    assert "lower the per-device batch size." in text_mac
+    assert "--low-memory" not in text_mac

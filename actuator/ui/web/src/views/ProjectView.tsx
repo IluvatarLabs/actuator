@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 import { useMemo, useState } from "react";
 import { IconChevronDown, IconMore } from "../components/Icons";
 import { Menu, useMenu, type MenuEntry } from "../components/Menu";
@@ -5,7 +8,7 @@ import { useApp, usePrimary } from "../context";
 import { PathAction } from "../components/PathAction";
 import { canReveal, REVEAL_LABEL, revealOrCopy } from "../desktop";
 import { emptyDraft } from "../draft";
-import { isLeftover, KIND_WORDS, projectRuns, readRun, runName } from "../run";
+import { busyForRemoval, isLeftover, KIND_WORDS, projectRuns, readRun, runName } from "../run";
 import { formatBytes, formatWhen, modelShort, took } from "../strings";
 import type { JobSummary, RunKind } from "../types";
 import { exportLabel } from "./ExportView";
@@ -44,7 +47,6 @@ export function ProjectView({ project }: { project: string }) {
   const newRun = useMenu();
   const rowMenu = useMenu();
   const [menuJob, setMenuJob] = useState<JobSummary | null>(null);
-  const anyActive = jobs.some((j) => j.status !== "finished");
 
   usePrimary("New Training Run", () => startDraft(emptyDraft(project)));
 
@@ -99,8 +101,8 @@ export function ProjectView({ project }: { project: string }) {
       {
         label: "Remove…",
         danger: true,
-        disabled: anyActive,
-        detail: anyActive ? "after what is running ends" : undefined,
+        disabled: busyForRemoval(job, jobs),
+        detail: busyForRemoval(job, jobs) ? "while it or a job using it is running" : undefined,
         run: () => removeRun(job),
       },
     ];
@@ -264,8 +266,8 @@ export function ProjectView({ project }: { project: string }) {
                   <button
                     type="button"
                     className="btn btn-sm"
-                    disabled={anyActive}
-                    title={anyActive ? "Can be removed after what is running ends" : undefined}
+                    disabled={busyForRemoval(j, jobs)}
+                    title={busyForRemoval(j, jobs) ? "Can be removed once it finishes" : undefined}
                     onClick={() => removeRun(j, what)}
                   >
                     Remove…

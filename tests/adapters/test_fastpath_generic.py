@@ -297,14 +297,23 @@ def test_fsdp2_keeps_per_module_fastpath_active(monkeypatch) -> None:
     monkeypatch.setattr(fastpath, "attention_model_problem", lambda *_a, **_k: None)
 
     recipe = SimpleNamespace(engine_args={}, model_args={}, model="local/model")
-    for part in ("fused_lora", "fused_loss", "fused_norm", "fast_attention", "lean_step"):
+    for part in ("fused_lora", "fused_loss", "fused_norm", "fast_attention", "fast_qsa", "lean_step"):
         assert fastpath._why_not(recipe, part) is None, part
     for part in ("compile_layers", "fused_nf4"):
         reason = fastpath._why_not(recipe, part)
         assert reason is not None and "FSDP2" in reason, (part, reason)
 
     monkeypatch.setattr(appliance, "launch_engine", lambda: "DEEPSPEED")
-    for part in ("fused_lora", "fused_loss", "fused_norm", "fast_attention", "lean_step", "compile_layers", "fused_nf4"):
+    for part in (
+        "fused_lora",
+        "fused_loss",
+        "fused_norm",
+        "fast_attention",
+        "fast_qsa",
+        "lean_step",
+        "compile_layers",
+        "fused_nf4",
+    ):
         assert fastpath._why_not(recipe, part) is not None
 
 

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 // What the desktop shell gives the page and what the page may ask of
 // it. In a plain browser none of this exists and every caller works without it.
 

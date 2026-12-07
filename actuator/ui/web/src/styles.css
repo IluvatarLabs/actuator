@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: AGPL-3.0-only | Copyright 2026 Iluvatar Labs */
+
 /* Actuator — the desktop app's one stylesheet.
  * One spacing scale (--s-*) and one type scale (--t-*). Text meets 4.5:1 in light and dark.
  * The window: a source-list sidebar, a 52 px toolbar with the run's tabs centred, the canvas,
@@ -894,6 +896,9 @@ textarea {
 }
 .view > .banner {
   margin-top: var(--s-4);
+}
+.banner + .group {
+  margin-top: var(--s-3);
 }
 
 .bootstrap {

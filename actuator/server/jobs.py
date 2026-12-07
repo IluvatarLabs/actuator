@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026 Iluvatar Labs
+
 """Isolated GPU job management, projects, resilient persistence, and live event pub-sub.
 
 GPU-heavy work (training, export, strict evaluation, merge, refusal removal, search,
@@ -59,6 +62,7 @@ from typing import Any
 from actuator.data.rows import SUFFIXES
 from actuator.errors import ActuatorRefusal
 from actuator.recipes import named, train
+from actuator.server.runner import is_cli_argv, is_cli_line, is_runner_argv, is_runner_line
 
 try:
     import fcntl
@@ -687,6 +691,8 @@ class Job:
     boot: str | None = field(default=None, repr=False)
     unended: bool = field(default=False, repr=False)
     """A process of the job still ran after this server ended its process group."""
+    late_stop_noted: bool = field(default=False, repr=False)
+    """Stop and Keep after training ended was already recorded in this job's log."""
 
     def summary(self) -> dict[str, Any]:
         summary = {key: getattr(self, key) for key in SUMMARY_KEYS}
@@ -788,6 +794,19 @@ def _started(pid: int) -> str | None:
     return " ".join(words[1:])
 
 
+def _command_argv(pid: int) -> list[str] | None:
+    """Process ``pid``'s exact argument vector on Linux (``/proc/<pid>/cmdline``), or ``None``
+    elsewhere or when unreadable."""
+    if pid <= 0 or not sys.platform.startswith("linux"):
+        return None
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return None
+    parts = [os.fsdecode(part) for part in raw.split(b"\0") if part]
+    return parts or None
+
+
 def _command_line(pid: int) -> str | None:
     """Process ``pid``'s command line, its arguments joined by spaces, or ``None`` where it cannot
     be read. Linux: ``/proc/<pid>/cmdline``; Windows: ``Win32_Process.CommandLine``; elsewhere
@@ -795,18 +814,22 @@ def _command_line(pid: int) -> str | None:
     if pid <= 0:
         return None
     if sys.platform.startswith("linux"):
-        try:
-            raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-        except OSError:
-            return None
-        return " ".join(os.fsdecode(part) for part in raw.split(b"\0") if part) or None
+        argv = _command_argv(pid)
+        return " ".join(argv) if argv else None
     if os.name == "nt":
         try:
             done = subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                 f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine"],
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+                    f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine",
+                ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 errors="replace",
                 timeout=60,
                 check=False,
@@ -819,28 +842,28 @@ def _command_line(pid: int) -> str | None:
     return (found.strip() or None) if found is not None else None
 
 
-def _runner_line(line: str, job_id: str) -> bool:
-    """Whether command line ``line`` is the runner of job ``job_id`` (``JobStore._run``): it holds
-    the text ``actuator.server.runner`` and the text ``<job_id>/exit_code`` or
-    ``<job_id>\\exit_code``. Only the job's id (a canonical UUID, so plain ASCII) and the file's
-    name are compared, never the rest of the path, which a system may print otherwise (macOS
-    ``ps`` in the C locale escapes every byte outside ASCII). The desktop shell applies the same
-    rule (``desktop/src-tauri/src/process.rs``)."""
-    return RUNNER in line and any(f"{job_id}{sep}{EXIT_NAME}" in line for sep in ("/", "\\"))
+def _runner_line(line: str, job_id: str, exit_file: str | Path | None = None) -> bool:
+    """Whether command line ``line`` is the runner of job ``job_id`` (``JobStore._run``): exact
+    ``<python> -m actuator.server.runner <exit_file> [...]``, matching ``<job_id>/exit_code``
+    (or ``<job_id>\\exit_code``) and, when given, the exact ``exit_file`` path (including macOS
+    ``ps`` C-locale escaped forms for non-ASCII folders)."""
+    return is_runner_line(line, job_id, exit_file)
 
 
-def _is_runner(pid: int, job_id: str) -> bool:
-    """Whether process ``pid`` is the runner of job ``job_id`` (:func:`_runner_line`)."""
+def _is_runner(pid: int, job_id: str, exit_file: str | Path | None = None) -> bool:
+    """Whether process ``pid`` is the runner of job ``job_id`` (:func:`is_runner_argv` on Linux,
+    :func:`_runner_line` elsewhere)."""
+    argv = _command_argv(pid)
+    if argv is not None:
+        return is_runner_argv(argv, job_id, exit_file)
     line = _command_line(pid)
-    return line is not None and _runner_line(line, job_id)
+    return line is not None and _runner_line(line, job_id, exit_file)
 
 
 def _command_of(line: str, job_id: str) -> bool:
-    """Whether command line ``line`` runs job ``job_id``'s own command (``JobStore.create``): it
-    holds ``actuator.cli`` and the job's id, which every job's report folder carries
-    (``<root>/<id>/report``, or ``<out>/<id>``; a push and a data check write none, so theirs is
-    not recognised); as :func:`_runner_line`, nothing else of a path."""
-    return "actuator.cli" in line and job_id in line
+    """Whether command line ``line`` runs job ``job_id``'s own command (``JobStore.create``):
+    exact ``<python> -m actuator.cli ...`` carrying the job's id at a path boundary."""
+    return is_cli_line(line, job_id)
 
 
 def _left_group(pgid: int, job_id: str) -> bool:
@@ -848,11 +871,11 @@ def _left_group(pgid: int, job_id: str) -> bool:
     command still runs in that group (POSIX): no process holds the id ``pgid`` (an id is never
     given again while a process group it names lives, so one that holds it means the group has
     ended), and a process of the group runs the job's command (:func:`_command_of`)."""
-    return (
-        os.name == "posix"
-        and _started(pgid) is None
-        and any(_command_of(line, job_id) for line in _group_commands(pgid))
-    )
+    if os.name != "posix" or _started(pgid) is not None:
+        return False
+    if sys.platform.startswith("linux"):
+        return any(is_cli_argv(argv, job_id) for argv in _group_argvs(pgid))
+    return any(_command_of(line, job_id) for line in _group_commands(pgid))
 
 
 def _started_windows(pid: int) -> str | None:
@@ -914,7 +937,7 @@ def _ours(job: Job) -> bool:
     """Whether ``job``'s recorded process is running and is this job's runner
     (:func:`_running`, :func:`_is_runner`): the only process the server takes up as a job, or
     signals, that it did not start itself."""
-    return _running(job) and job.pid is not None and _is_runner(job.pid, job.id)
+    return _running(job) and job.pid is not None and _is_runner(job.pid, job.id, job.exit_file)
 
 
 def _grace() -> float:
@@ -936,6 +959,25 @@ def _group_alive(pgid: int) -> bool:
     return True
 
 
+def _group_argvs(pgid: int) -> list[list[str]]:
+    """Linux: exact argument vectors of non-zombie processes in group ``pgid``."""
+    if not sys.platform.startswith("linux"):
+        return []
+    found: list[list[str]] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            fields = (entry / "stat").read_text(errors="replace").rpartition(")")[2].split()
+        except OSError:
+            continue
+        if len(fields) > 2 and fields[0] not in ("Z", "X") and fields[2] == str(pgid):
+            argv = _command_argv(int(entry.name))
+            if argv is not None:
+                found.append(argv)
+    return found
+
+
 def _group_commands(pgid: int) -> list[str]:
     """The command lines of the processes in group ``pgid`` (POSIX; zombies left out). Linux:
     ``/proc/<pid>/stat``'s group (field 5) and ``cmdline``; elsewhere ``ps -A -ww -o
@@ -943,19 +985,7 @@ def _group_commands(pgid: int) -> list[str]:
     if os.name != "posix":
         return []
     if sys.platform.startswith("linux"):
-        found = []
-        for entry in Path("/proc").iterdir():
-            if not entry.name.isdigit():
-                continue
-            try:
-                fields = (entry / "stat").read_text(errors="replace").rpartition(")")[2].split()
-            except OSError:
-                continue
-            if len(fields) > 2 and fields[0] not in ("Z", "X") and fields[2] == str(pgid):
-                line = _command_line(int(entry.name))
-                if line is not None:
-                    found.append(line)
-        return found
+        return [" ".join(argv) for argv in _group_argvs(pgid)]
     listed = _ps("-A", "-ww", "-o", "pgid=,command=") or ""
     rows = (line.strip().partition(" ") for line in listed.splitlines())
     return [rest.strip() for group, _, rest in rows if group == str(pgid)]
@@ -995,6 +1025,83 @@ def _signal_name(number: int) -> str:
         return signal.Signals(number).name
     except ValueError:
         return f"signal {number}"
+
+
+_YAML_SPEC_KINDS = ("merge", "recipe", "generate", "search")
+_YAML_SCAN_MAX_BYTES = 10 * 1024 * 1024
+_NON_PATH_REQUEST_KEYS = frozenset({"again_from", "project", "kind", "source_name", "source_text"})
+
+
+def _collect_strings(value: Any, out: list[str]) -> None:
+    """Recursively collect every non-empty string inside nested dicts, lists, and tuples."""
+    if isinstance(value, str):
+        if value:
+            out.append(value)
+    elif isinstance(value, dict):
+        for item in value.values():
+            _collect_strings(item, out)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            _collect_strings(item, out)
+
+
+def _candidate_paths(raw: str, *, base: Path | None = None) -> list[Path]:
+    """Resolve candidate local filesystem paths represented by ``raw`` (handling ``~``, ``..``,
+    symlinks, ``path:weight`` and ``path@rev`` annotations, and optional YAML-relative ``base``)."""
+    if not raw or "\x00" in raw or "\n" in raw or "\r" in raw or len(raw) > 4096:
+        return []
+    variants = [raw]
+    if ":" in raw:
+        stem, _, _tail = raw.rpartition(":")
+        if len(stem) > 1 and stem not in variants:
+            variants.append(stem)
+    if "@" in raw:
+        stem = raw.split("@", 1)[0]
+        if stem and stem not in variants:
+            variants.append(stem)
+    resolved: list[Path] = []
+    for item in variants:
+        try:
+            expanded = Path(item).expanduser()
+            if expanded.is_absolute():
+                path = expanded.resolve(strict=False)
+            elif base is not None:
+                path = (base / expanded).resolve(strict=False)
+            else:
+                continue
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if path not in resolved:
+            resolved.append(path)
+    return resolved
+
+
+def _path_in_dirs(raw: str, going_dirs: list[Path], *, base: Path | None = None) -> bool:
+    """Whether ``raw`` resolves inside any resolved directory in ``going_dirs``."""
+    return any(
+        candidate.is_relative_to(folder)
+        for candidate in _candidate_paths(raw, base=base)
+        for folder in going_dirs
+    )
+
+
+def _scan_yaml_strings(yaml_path: Path) -> list[str] | None:
+    """Read and extract all strings from YAML file ``yaml_path``, returning ``None`` if the file
+    is missing, non-regular, oversized, unreadable, or unparseable."""
+    import yaml
+
+    try:
+        st = yaml_path.stat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size > _YAML_SCAN_MAX_BYTES:
+            return None
+        docs = list(yaml.safe_load_all(yaml_path.read_text(encoding="utf-8")))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return None
+    found: list[str] = []
+    for doc in docs:
+        if doc is not None:
+            _collect_strings(doc, found)
+    return found
 
 
 def _origin(job: Job, jobs: dict[str, Job], reports: list[tuple[str, Path]]) -> str | None:
@@ -1197,6 +1304,11 @@ class ShutdownSignal:
         self._flag = threading.Event()
         self._lock = threading.Lock()
         self._waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = []
+
+    @property
+    def flag(self) -> threading.Event:
+        """Threading event set when :meth:`trigger` runs."""
+        return self._flag
 
     def trigger(self) -> None:
         self._flag.set()
@@ -1429,7 +1541,8 @@ class JobStore:
         except (OSError, ValueError, KeyError, TypeError):
             return False
         if _running(job):
-            if job.pid is not None and _is_runner(job.pid, job.id):
+            exit_file = job.exit_file or (self.root / job.id / EXIT_NAME)
+            if job.pid is not None and _is_runner(job.pid, job.id, exit_file):
                 logger.info("job %s is still running (process %s); watching it", job.id, job.pid)
                 return True
             logger.warning(
@@ -1633,18 +1746,35 @@ class JobStore:
                 raise ActuatorRefusal(
                     f"A project named {new!r} already exists; projects are renamed, never merged."
                 )
+            # If the target name previously held runs that were removed, bump any moved run whose
+            # number would reuse one of those removed numbers, keeping relative order and never
+            # shrinking a number; both project names retain their high-water marks.
+            prior_new = self._numbers.get(new, 0) if new != name else 0
+            next_num = prior_new
+            new_numbers: dict[str, int | None] = {}
+            for job in sorted(members, key=lambda j: (j.run_number or 0, j.created_at)):
+                if job.kind in NUMBERED and job.run_number is not None:
+                    if prior_new > 0 and job.run_number <= next_num:
+                        next_num += 1
+                        new_numbers[job.id] = next_num
+                    else:
+                        next_num = max(next_num, job.run_number)
+                        new_numbers[job.id] = job.run_number
+                else:
+                    new_numbers[job.id] = job.run_number
+
             staged: list[tuple[Job, Path, Path]] = []
             try:
                 for job in members:
-                    prev = job.project
-                    job.project = new
+                    prev_project, prev_number = job.project, job.run_number
+                    job.project, job.run_number = new, new_numbers[job.id]
                     target = self.root / job.id / "job.json"
                     tmp = target.with_suffix(".json.rename.tmp")
                     tmp.write_text(
                         json.dumps(job.summary(), indent=2, sort_keys=True) + "\n",
                         encoding="utf-8",
                     )
-                    job.project = prev
+                    job.project, job.run_number = prev_project, prev_number
                     staged.append((job, tmp, target))
             except OSError as exc:
                 for _, tmp, _ in staged:
@@ -1652,10 +1782,12 @@ class JobStore:
                 raise ActuatorRefusal(f"Could not rename project {name!r}: {exc}") from None
             for job, tmp, target in staged:
                 os.replace(tmp, target)
-                job.project = new
-            # The runs keep their numbers; the new name goes on from the higher of the two, and
-            # the old keeps its own, so no name a person has seen is given to another run.
-            self._numbers[new] = max(self._numbers.get(new, 0), self._numbers.get(name, 0))
+                job.project, job.run_number = new, new_numbers[job.id]
+            self._numbers[new] = max(
+                self._numbers.get(new, 0),
+                next_num,
+                self._numbers.get(name, 0) if prior_new == 0 else 0,
+            )
             self._write_projects()
         self.events.publish("project.renamed", {"from": name, "to": new})
         return {"name": new, "previous": name, "count": len(members)}
@@ -1708,8 +1840,10 @@ class JobStore:
         # A finished job named by id is its saved model, for export, push and eval; an eval judges
         # it against the model its run started from (Compare Chat's original) unless told another.
         resolved_body = dict(body)
+        by_job_id: str | None = None
         if kind in BY_JOB and not resolved_body.get("artifact") and resolved_body.get("job"):
-            model, held = self.run_model(str(resolved_body["job"]))
+            by_job_id = str(resolved_body["job"])
+            model, held = self.run_model(by_job_id)
             resolved_body["artifact"] = str(model)
             # A model its run's gate held back leaves only by the person's choice, as `actuator
             # export` and `actuator push` refuse it otherwise: refused here, before any process.
@@ -1755,6 +1889,45 @@ class JobStore:
         else:
             report = directory / "report"
 
+        # Record local paths that exist now (from the request and any YAML spec) so they are
+        # re-verified under admission_lock against a concurrent DELETE before the job is admitted.
+        referenced_existing: list[Path] = []
+        seen_ref: set[Path] = set()
+
+        def _remember_existing(raw_strings: list[str], *, base: Path | None = None) -> None:
+            for item in raw_strings:
+                for candidate in _candidate_paths(item, base=base):
+                    if candidate in seen_ref:
+                        continue
+                    with suppress(OSError):
+                        if candidate.exists():
+                            seen_ref.add(candidate)
+                            referenced_existing.append(candidate)
+
+        req_strings: list[str] = []
+        if source is not None and text is None:
+            req_strings.append(source)
+        for key, value in resolved_body.items():
+            if key in _NON_PATH_REQUEST_KEYS or key == "out":
+                continue
+            _collect_strings(value, req_strings)
+        _remember_existing(req_strings)
+        if kind in _YAML_SPEC_KINDS:
+            if text is not None:
+                import yaml
+
+                with suppress(yaml.YAMLError):
+                    yaml_strings: list[str] = []
+                    for doc in yaml.safe_load_all(text):
+                        if doc is not None:
+                            _collect_strings(doc, yaml_strings)
+                    _remember_existing(yaml_strings, base=directory)
+            elif source is not None:
+                src_path = Path(source).expanduser().resolve(strict=False)
+                yaml_strings_file = _scan_yaml_strings(src_path)
+                if yaml_strings_file:
+                    _remember_existing(yaml_strings_file, base=src_path.parent)
+
         request = {key: value for key, value in resolved_body.items() if key != "source_text"}
         made = False
         try:
@@ -1762,38 +1935,73 @@ class JobStore:
             made = True
             if text is not None and source is not None:
                 Path(source).write_text(text, encoding="utf-8")
-            with self.admission_lock, self._lock:
-                if kind == "resume":
-                    source = self._resumed(resolved_body.get("job"))
-                words = command_words(kind, resolved_body)
-                command = [sys.executable, "-m", "actuator.cli", *words]
-                if source is not None:
-                    command.append(source)
-                command.extend(options)
-                report_flag = REPORT_FLAGS[kind]
-                if report_flag is not None:
-                    target = report / FILTERED if kind == "data-filter" else report
-                    command += [report_flag, str(target)]
-                parse_argv(command[3:])
-                job = Job(
-                    job_id,
-                    kind,
-                    str(report),
-                    source or str(resolved_body.get("documents") or ""),
-                    command,
-                    _now(),
-                    project=proj,
-                    again_from=again_from,
-                    request=request,
-                )
-                job.exit_file = str(directory / EXIT_NAME)
-                if kind in NUMBERED:
-                    self._number(job)
-                    self._write_projects()
-                job.future = self._executor.submit(self._run, job)
-                self._jobs[job_id] = job
-                self._mirror(job)
-                shown = self._shown(job)
+            with self.admission_lock:
+                # Re-verify referenced job and local paths under admission_lock so a concurrent
+                # DELETE cannot race between validation and job admission.
+                if by_job_id is not None:
+                    current_model, _ = self.run_model(by_job_id)
+                    if not Path(current_model).is_dir():
+                        raise ActuatorRefusal(
+                            f"artifact {str(current_model)!r} is not a directory this server can read",
+                            code="no_model",
+                        )
+                source_key = SOURCE_KEYS.get(kind)
+                if source_key is not None and kind in FOLDER_SOURCES and source is not None:
+                    if not Path(source).is_dir():
+                        raise ActuatorRefusal(
+                            f"{source_key} {resolved_body.get(source_key)!r} is not a directory "
+                            "this server can read"
+                        )
+                elif kind == "generate" and resolved_body.get("documents") is not None:
+                    if not Path(str(resolved_body["documents"])).expanduser().exists():
+                        raise ActuatorRefusal(
+                            f"documents {resolved_body['documents']!r} is not a path this server "
+                            "can read"
+                        )
+                elif resolved_body.get("source_path") is not None and source is not None:
+                    if not Path(source).is_file():
+                        raise ActuatorRefusal(
+                            f"source_path {resolved_body['source_path']!r} is not a file this "
+                            "server can read"
+                        )
+                for ref_path in referenced_existing:
+                    if not ref_path.exists():
+                        raise ActuatorRefusal(
+                            f"Referenced path {ref_path} was removed before this job could start; "
+                            "nothing was started."
+                        )
+                with self._lock:
+                    if kind == "resume":
+                        source = self._resumed(resolved_body.get("job"))
+                    words = command_words(kind, resolved_body)
+                    command = [sys.executable, "-m", "actuator.cli", *words]
+                    if source is not None:
+                        command.append(source)
+                    command.extend(options)
+                    report_flag = REPORT_FLAGS[kind]
+                    if report_flag is not None:
+                        target = report / FILTERED if kind == "data-filter" else report
+                        command += [report_flag, str(target)]
+                    parse_argv(command[3:])
+                    job = Job(
+                        job_id,
+                        kind,
+                        str(report),
+                        source or str(resolved_body.get("documents") or ""),
+                        command,
+                        _now(),
+                        project=proj,
+                        again_from=again_from,
+                        request=request,
+                    )
+                    job.exit_file = str(directory / EXIT_NAME)
+                    if kind in NUMBERED:
+                        self._number(job)
+                        self._write_projects()
+                    job.future = self._executor.submit(self._run, job)
+                    self._jobs[job_id] = job
+                    self._mirror(job)
+                    shown = self._shown(job)
         except BaseException:
             if made and job_id not in self._jobs:  # only the folder this request made
                 shutil.rmtree(directory, ignore_errors=True)
@@ -1849,12 +2057,19 @@ class JobStore:
                     "to keep: cancel it to end it now, or stop and keep it once its progress shows."
                 )
             if training_ended(report):
-                if not job.stop_requested:
-                    self._note(
-                        job,
-                        "Stop and Keep came after training had ended, so it changed nothing: the "
-                        "run finishes checking and saving its model as planned.",
-                    )
+                note = (
+                    "Stop and Keep came after training had ended, so it changed nothing: the "
+                    "run finishes checking and saving its model as planned."
+                )
+                if not job.stop_requested and not job.late_stop_noted:
+                    job.late_stop_noted = True
+                    log_path = self.log_path(job.id)
+                    already = False
+                    if log_path.is_file():
+                        with suppress(OSError):
+                            already = note in log_path.read_text(encoding="utf-8", errors="replace")
+                    if not already:
+                        self._note(job, note)
                 return self._shown(job)
             request_stop(job.report)
             job.stop_requested = True
@@ -1917,10 +2132,67 @@ class JobStore:
                     grew = True
         return going
 
+    def _active_dependent(self, other: Job, going_ids: set[str], going_dirs: list[Path]) -> bool:
+        """Whether active job ``other`` (not itself in ``going_ids``) actively depends on any job
+        or directory being removed: via ``request.job``, any resolved path in its source, nested
+        request values (including ``overrides`` dicts), command, or (for ``merge``/``recipe``/
+        ``generate``/``search``) its saved YAML file."""
+        req = other.request or {}
+        if isinstance(req.get("job"), str) and req["job"] in going_ids:
+            return True
+        candidates: list[str] = []
+        if isinstance(other.source, str) and other.source:
+            candidates.append(other.source)
+        for key, value in req.items():
+            if key in _NON_PATH_REQUEST_KEYS:
+                continue
+            _collect_strings(value, candidates)
+        for token in other.command:
+            if not isinstance(token, str):
+                continue
+            cleaned = token.split("=", 1)[1] if token.startswith("-") and "=" in token else token
+            if cleaned and not cleaned.startswith("-"):
+                candidates.append(cleaned)
+                if "=" in cleaned:
+                    rhs = cleaned.split("=", 1)[1]
+                    if rhs:
+                        candidates.append(rhs)
+        if any(_path_in_dirs(raw, going_dirs) for raw in candidates):
+            return True
+        if other.kind in _YAML_SPEC_KINDS:
+            yaml_paths: list[Path] = []
+            for raw_yaml in (other.source, req.get("source_path")):
+                if isinstance(raw_yaml, str) and raw_yaml:
+                    yaml_paths.append(Path(raw_yaml).expanduser())
+            saved_yaml = self.root / other.id / "source.yaml"
+            if saved_yaml.exists() and saved_yaml not in yaml_paths:
+                yaml_paths.append(saved_yaml)
+            if not yaml_paths:
+                return True
+            seen_yaml: set[Path] = set()
+            for yaml_path in yaml_paths:
+                try:
+                    resolved_yaml = yaml_path.resolve(strict=False)
+                except (OSError, ValueError, RuntimeError):
+                    return True
+                if resolved_yaml in seen_yaml:
+                    continue
+                seen_yaml.add(resolved_yaml)
+                yaml_strings = _scan_yaml_strings(resolved_yaml)
+                if yaml_strings is None:
+                    return True
+                if any(
+                    _path_in_dirs(raw, going_dirs, base=resolved_yaml.parent)
+                    for raw in yaml_strings
+                ):
+                    return True
+        return False
+
     def remove(self, job_id: str) -> bool:
         """Remove ``job_id`` and every job made from it (:meth:`_made_from`), each with its folder
         in the root: all of them, or none where one folder cannot be moved aside. An event for
-        each removed. Refused while anything is queued or running, for a record this server did
+        each removed. Refused (409) while the job itself, any job made from it, or another active
+        job reading its files is queued or running; refused (400) for a record this server did
         not write, and for a job whose folder in the root is a link (only the person can say what
         the folder it points to holds). A report folder outside the root (a request's ``out``) is
         not the job's folder and stays, with every file in it."""
@@ -1928,12 +2200,30 @@ class JobStore:
             job = self._jobs.get(job_id)
             if job is None:
                 return False
-            if any(j.status != "finished" for j in self._jobs.values()):
-                raise NotFinished(
-                    "Runs are removed while nothing is queued or running: let what is running "
-                    "end, or cancel it, then remove this one."
-                )
             going = self._made_from(job)
+            going_ids = {each.id for each in going}
+            if any(each.status != "finished" for each in going):
+                raise NotFinished(
+                    "This run cannot be removed while it, or an export or check made from it, is "
+                    "queued or running: let it finish, or cancel it first."
+                )
+            going_dirs: list[Path] = []
+            for each in going:
+                going_dirs.append((self.root / each.id).resolve(strict=False))
+                if isinstance(each.report, str):
+                    expanded_report = Path(each.report).expanduser()
+                    if expanded_report.is_absolute():
+                        going_dirs.append(expanded_report.resolve(strict=False))
+            for other in self._jobs.values():
+                if (
+                    other.id not in going_ids
+                    and other.status != "finished"
+                    and self._active_dependent(other, going_ids, going_dirs)
+                ):
+                    raise NotFinished(
+                        "This run cannot be removed while another queued or running job is using "
+                        "its files: let that job finish, or cancel it first."
+                    )
             for each in going:
                 try:
                     named_here = str(uuid.UUID(each.id)) == each.id

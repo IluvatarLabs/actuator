@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 // The one reading of a job's state. Every screen asks `readRun` what a run is; none
 // works it out for itself. It reads only the job summary: `status`, `ended`,
 // `outcome`, `counts`, `progress`, `stopped_at` (where a failed or stopped run stopped), `model`,
@@ -308,6 +311,26 @@ export function isLeftover(job: JobSummary, jobs: JobSummary[]): boolean {
   return MADE_KINDS.has(job.kind) && madeFromJob(job, jobs) === null;
 }
 
+/** Whether `job`, a job made from it, or another active job reading from its folder is still
+ * queued or running (matches `DELETE /v0/jobs/{id}`'s conflict rule). */
+export function busyForRemoval(job: JobSummary, jobs: JobSummary[]): boolean {
+  const going = [job, ...jobs.filter((j) => belongsTo(j, job, jobs))];
+  if (going.some((j) => j.status !== "finished")) return true;
+  const goingIds = new Set(going.map((j) => j.id));
+  const goingFolders = going.map((j) => j.report).filter(Boolean);
+  for (const other of jobs) {
+    if (other.status === "finished" || goingIds.has(other.id)) continue;
+    const req = other.request || {};
+    if (typeof req.job === "string" && goingIds.has(req.job)) return true;
+    if (other.source && goingFolders.some((f) => inside(other.source, f))) return true;
+    for (const key of ["model", "source_path", "resume_from", "from"]) {
+      const val = req[key];
+      if (typeof val === "string" && goingFolders.some((f) => inside(val, f))) return true;
+    }
+  }
+  return false;
+}
+
 /** "a, b and c"; "a, b, and c" where a part holds a comma of its own, so the parts stay apart. */
 function listed(parts: string[]): string {
   if (parts.length < 2) return parts[0] ?? "";
@@ -423,12 +446,12 @@ export function fitWord(o: "better" | "same" | "worse", outcome?: string | null)
   return outcomeWords(o).word;
 }
 
-/** A run's short text in a list (the sidebar): its counts ("31/40") where its verdict can be
- * taken as it stands, else its word; a run stopped early says so first, where `stopped` asks
- * (a run's own row; a project's row has its name to fit beside it). */
+/** A run's short text in a list (the sidebar): its counts ("31/40") only when the verdict is
+ * better, else its verdict word ("Worse", "Same", "Bad answers"); a run stopped early says so
+ * first, where `stopped` asks (a run's own row; a project's row has its name to fit beside it). */
 export function listText(reading: RunReading, stopped = true): string {
   if (!stopped && reading.stop && !reading.outcome) return "Stopped";
-  const text = reading.counts && reading.outcome !== "generation_warning" ? countsShort(reading.counts) : reading.word;
+  const text = reading.counts && reading.outcome === "better" ? countsShort(reading.counts) : reading.word;
   // Without a verdict its word already says where it was stopped.
   return stopped && reading.stop && reading.outcome ? `Stopped · ${text}` : text;
 }

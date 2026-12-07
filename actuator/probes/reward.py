@@ -15,6 +15,8 @@ The grammar is a comma-separated list of entries, each optionally followed by
 - ``env:<name>``: a built-in zero-config RL environment verifier (:mod:`actuator.probes.envs`,
   e.g. ``env:math-verify``, ``env:python-exec``, ``env:json-schema``, ``env:sql-exec``,
   ``env:format-follow``, ``env:tool-call``);
+- ``verifier:<name>``: a built-in stdlib deterministic RLVR reward verifier
+  (:mod:`actuator.probes.verifiers`, e.g. ``verifier:multidoc``);
 - ``<path.py>:<function>``: a function in the user's own file, called as TRL calls every
   reward function: the completions and the prompts, plus each dataset column by name
   (TRL 1.14.2 ``grpo_trainer.py:193-203``; the call, ``:1679-1689,1721-1722``). The
@@ -103,6 +105,7 @@ def spec_problem(spec: str) -> str | None:
     from actuator.probes import PACK_NAMES
     from actuator.probes.envs import BUILTIN_ENV_NAMES
     from actuator.probes.judge import parse_judge_spec
+    from actuator.probes.verifiers import BUILTIN_VERIFIER_NAMES
 
     try:
         entries = _entries(spec)
@@ -121,6 +124,14 @@ def spec_problem(spec: str) -> str | None:
                 return (
                     f"transform.reward: unknown built-in RL environment {name!r}. "
                     f"Available environments are {', '.join(f'env:{n}' for n in BUILTIN_ENV_NAMES)}."
+                )
+            continue
+        if entry.startswith("verifier:"):
+            name = entry.removeprefix("verifier:").strip().lower()
+            if name not in BUILTIN_VERIFIER_NAMES:
+                return (
+                    f"transform.reward: unknown built-in verifier {name!r}. "
+                    f"Available verifiers are {', '.join(f'verifier:{n}' for n in BUILTIN_VERIFIER_NAMES)}."
                 )
             continue
         if entry.startswith("rm:"):
@@ -163,8 +174,9 @@ def spec_problem(spec: str) -> str | None:
             return (
                 f"transform.reward: {entry!r} is not an installed probe pack "
                 f"({', '.join(PACK_NAMES)}), a built-in environment (env:<name>), "
-                f"an LLM judge (judge:<model>), a TRL reward (trl:<name>), or a function in "
-                f"a reward file (path/to/file.py:function). Name one of those."
+                f"a built-in verifier (verifier:<name>), an LLM judge (judge:<model>), "
+                f"a TRL reward (trl:<name>), or a function in a reward file "
+                f"(path/to/file.py:function). Name one of those."
             )
     return None
 
@@ -190,6 +202,8 @@ def reward_problem(spec: str, rows: Iterable[Mapping[str, Any]]) -> str | None:
     for entry, _weight in _entries(spec):
         if entry.startswith("trl:"):
             problem = _solution_problem(entry, rows)
+        elif entry.startswith("verifier:"):
+            problem = _verifier_problem(entry, rows)
         elif entry.startswith("env:"):
             problem = _environment_problem(entry, rows)
         elif (
@@ -201,6 +215,43 @@ def reward_problem(spec: str, rows: Iterable[Mapping[str, Any]]) -> str | None:
             problem = _pack_problem(entry, rows)
         if problem is not None:
             return problem
+    return None
+
+
+def _verifier_problem(entry: str, rows: Iterable[Mapping[str, Any]]) -> str | None:
+    """Pre-flight validate grading metadata/answer columns required by a built-in verifier."""
+    name = entry.removeprefix("verifier:").strip().lower()
+    if name != "multidoc":
+        return None
+    from actuator.probes.verifiers.multidoc import validate_multidoc_metadata
+
+    for number, row in enumerate(rows, start=1):
+        meta = row.get("metadata")
+        if meta is None:
+            meta = row.get("metadata_json")
+        if meta is not None:
+            problem = validate_multidoc_metadata(meta)
+            if problem is not None:
+                return (
+                    f"transform.reward: {entry} cannot grade row {number} of transform.dataset: "
+                    f"{problem}"
+                )
+            continue
+        ans = row.get("answer")
+        sol = row.get("solution")
+        if ans is None and sol is None:
+            return (
+                f"transform.reward: {entry} grades each completion against a 'metadata', "
+                f"'metadata_json', 'answer', or 'solution' column, and row {number} of "
+                f"transform.dataset has none (its fields: {sorted(row)})"
+            )
+        has_ans = ans is not None and bool(str(ans).strip())
+        has_sol = sol is not None and bool(str(sol).strip())
+        if not has_ans and not has_sol:
+            return (
+                f"transform.reward: {entry} requires a non-empty answer/solution on row {number} "
+                f"of transform.dataset"
+            )
     return None
 
 
@@ -274,6 +325,11 @@ def reward_functions(
             from actuator.probes.envs import load_environment
 
             funcs.append(load_environment(entry).reward_func())
+            continue
+        if entry.startswith("verifier:"):
+            from actuator.probes.verifiers import load_verifier
+
+            funcs.append(load_verifier(entry))
             continue
         if entry.startswith("trl:"):
             from actuator.adapters.trl.methods import trl_reward

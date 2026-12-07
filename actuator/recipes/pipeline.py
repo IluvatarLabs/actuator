@@ -469,6 +469,7 @@ def validate_document(
     if recipe.transform.dataset is not None:
         local_dataset_path(recipe.transform.dataset)
     refuse_before_spending(recipe, processes=processes)
+    plan_held_out(recipe, read_hub=False)
     for name in dict.fromkeys(recipe.probes):
         if is_pack(name):
             load_pack(name)
@@ -888,6 +889,7 @@ class HeldOut:
     fractions: Mapping[str, float] | None = None
     advisory: str | None = None
     deferred: bool = False
+    write: bool = True
 
     def counts(self) -> dict[str, int] | None:
         """Examples in each part, and ``copies_set_aside`` (copies of a held-back example,
@@ -945,9 +947,24 @@ def plan_held_out(recipe: ApplianceRecipe, *, read_hub: bool = True) -> HeldOut 
         )
     checks = recipe.eval_mode != "none"
     writes = _engine(recipe) == "mlx" or bool(recipe.transform.system_prompt)
-    if not checks and not writes:
-        return None
     local = local_dataset_path(dataset)
+    if not checks and not writes:
+        if local is not None and local.is_file():
+            from actuator.data.rows import validate as validate_rows
+
+            try:
+                read = validate_rows(local, prefer=recipe.transform.kind)
+            except DataRefusal:
+                return None
+            total = len(read.rows)
+            return HeldOut(
+                source=str(local.resolve()),
+                rows=read,
+                parts={"train": list(range(total)), "unseen": []},
+                fractions={"dev": 0.0, "unseen": 0.0},
+                write=False,
+            )
+        return None
     if local is not None and not local.is_file():
         raise FlowError(
             f"transform.dataset: {local} is a folder, not a file of examples. Name the file. "
@@ -993,6 +1010,7 @@ def plan_held_out(recipe: ApplianceRecipe, *, read_hub: bool = True) -> HeldOut 
     why = _unjudged(recipe, read.shape, asked) if checks else None
     fractions = {"dev": 0.0, "unseen": 0.0}
     cut: dict[str, list[int]] | None = None
+    floor_note: str | None = None
     if checks and why is None:
         from actuator.data.cli import SPLIT_DEFAULTS
 
@@ -1001,6 +1019,13 @@ def plan_held_out(recipe: ApplianceRecipe, *, read_hub: bool = True) -> HeldOut 
         # is counted: heldout.held_back, the rule every route sizes its split by.
         distinct = distinct_examples(read.rows, read.shape)
         held = heldout_check.held_back(distinct, declared)
+        if declared is not None and held and held > round(distinct * declared):
+            raw_count = round(distinct * declared)
+            floor_note = (
+                f"eval.heldout_fraction ({declared:g}) is {raw_count} of your {distinct:,} "
+                f"distinct examples, below the {heldout_check.MIN_HELDOUT_ROWS} a verdict needs, "
+                f"so {held} are held back."
+            )
         if select_best:
             if distinct < SELECT_BEST_ROWS:
                 raise FlowError(
@@ -1075,7 +1100,7 @@ def plan_held_out(recipe: ApplianceRecipe, *, read_hub: bool = True) -> HeldOut 
         )
     if cut is None:  # no check (eval_mode none), the rows written for the engine or the prompt
         cut = {"train": list(range(total)), "unseen": []}
-    return HeldOut(source=source, rows=read, parts=cut, fractions=fractions)
+    return HeldOut(source=source, rows=read, parts=cut, fractions=fractions, advisory=floor_note)
 
 
 _NO_REWARD = (
@@ -1186,12 +1211,15 @@ def check_summary(recipe: ApplianceRecipe, held: HeldOut | None) -> list[str]:
         else ""
     )
     on = "all of them" if judged == unseen else f"{judged} of them"
-    return [
+    summary_lines = [
         (
             f"Judged: the run holds back {unseen:,}{of}{aside} and judges the trained model "
             f"against the original on {on}."
         )
     ]
+    if held is not None and held.advisory:
+        summary_lines.append(held.advisory)
+    return summary_lines
 
 
 def outside_calls(
@@ -1299,7 +1327,7 @@ def write_held_out(
         held = plan_held_out(recipe)
     if held is None:
         return recipe, None
-    if held.rows is None:
+    if not held.write or held.rows is None:
         return recipe, held.advisory
     from actuator.data.rows import write_split
 
@@ -1361,13 +1389,19 @@ def _with_handed_split(recipe: ApplianceRecipe) -> ApplianceRecipe:
 # ---------------------------------------------------------------------------
 
 
+def _framed_heldout_plan(recipe: ApplianceRecipe) -> dict[str, Any] | None:
+    """Delegate directly to :func:`heldout_check.plan`, which applies unified chat-template
+    framing and pre-templated text preservation across every text-prompt shape and engine."""
+    return heldout_check.plan(recipe)
+
+
 def _scorers(recipe: ApplianceRecipe, packs: Mapping[str, ProbePack]) -> dict[str, Any]:
     """What the measurement process scores on the original and the trained model: the packs,
     the held-back examples wherever the run's split holds some (declared in preserve or not, as
     the one-process path judges them), and the lm-eval tasks."""
     probes = dict.fromkeys(recipe.probes)
     planned = (
-        heldout_check.plan(recipe)
+        _framed_heldout_plan(recipe)
         if recipe.transform.dataset is not None and recipe.eval_mode != "none"
         else None
     )
@@ -2044,10 +2078,10 @@ def _scoring_numerics(
         return profile.device, profile.dtype
     if reference is not None:
         return reference.device, reference.dtype
-    from actuator.adapters.trl.appliance import appliance_device
+    from actuator.adapters.trl.appliance import appliance_device, appliance_dtype
 
     device = appliance_device(recipe)
-    dtype = recipe.trainer_settings.dtype
+    dtype = appliance_dtype(recipe)  # declared, else float32 on a processor slow in bfloat16
     return device, ("float32" if dtype is None and device == "mps" else dtype)
 
 
@@ -2540,7 +2574,7 @@ def _run_fast_pipeline(
     """``eval_mode == 'fast'``: unified 1-process train + in-process Verdict, on the split
     :func:`run_pipeline` wrote."""
     split_advisory = _ADVISED.pop() if _ADVISED else None
-    heldout_plan = heldout_check.plan(recipe) if recipe.transform.dataset is not None else None
+    heldout_plan = _framed_heldout_plan(recipe) if recipe.transform.dataset is not None else None
     is_managed_env = bool(recipe.transform.environment) and str(
         recipe.transform.environment
     ).startswith(MANAGED_ENV_PREFIXES)
@@ -3010,6 +3044,7 @@ def _run_trl_training_only(
         gather_adapter,
         gather_sharded,
         launch_read_back,
+        merged_dtype,
         probe_score_callback,
         saved_dir,
         train_kwargs,
@@ -3073,7 +3108,7 @@ def _run_trl_training_only(
                 if not held4:
                     if getattr(trainer, "optimizer", None) is not None:
                         trainer.optimizer.state.clear()
-                    model = merge_lora(model)
+                    model = merge_lora(model, merged_dtype(recipe))
                 else:
                     merge = trained_config(model)
                     model = None

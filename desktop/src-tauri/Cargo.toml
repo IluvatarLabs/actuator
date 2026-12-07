@@ -2,6 +2,7 @@
 name = "actuator-desktop"
 version = "0.2.3"
 description = "Actuator Studio cross-platform desktop shell"
+license = "AGPL-3.0-only"
 edition = "2021"
 rust-version = "1.94"
 

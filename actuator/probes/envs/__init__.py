@@ -1,6 +1,6 @@
 """Zero-config starter RL environments and unified environment registry.
 
-Exposes six zero-setup built-in environments (``env:<name>``):
+Exposes seven zero-setup built-in environments (``env:<name>``):
 
 1. ``math-verify`` — exact symbolic and numeric math equivalence (GSM8K / MATH)
 2. ``python-exec`` — model-written Python run in a separate local process, scored by unit-test pass rate checked outside it (not isolated from files or the network)
@@ -8,6 +8,7 @@ Exposes six zero-setup built-in environments (``env:<name>``):
 4. ``tool-call`` — multi-turn calculator, search, and KV-store tool calling
 5. ``sql-exec`` — in-memory SQLite execution + result-set equivalence
 6. ``format-follow`` — verifiable instruction-following constraints (IFEval-style)
+7. ``context-compaction`` — multi-turn streaming-context compaction and session archive
 
 :func:`load_environment` also dispatches ``vf:<name>`` (Prime Intellect ``verifiers``)
 and ``harbor:<dataset>`` (Harbor Docker container task sets) through the TRL adapter so
@@ -29,6 +30,7 @@ from actuator.probes.envs.base import (
     completion_text,
     strip_think_block,
 )
+from actuator.probes.envs.context_compaction import ContextCompactionEnv
 from actuator.probes.envs.format_follow import FormatFollowEnvironment
 from actuator.probes.envs.json_schema import JsonSchemaEnvironment
 from actuator.probes.envs.math_verify import MathVerifyEnvironment
@@ -38,6 +40,7 @@ from actuator.probes.envs.tool_call import ToolCallEnvironment
 
 __all__ = [
     "BUILTIN_ENV_NAMES",
+    "ContextCompactionEnv",
     "EnvironmentTask",
     "FormatFollowEnvironment",
     "JsonSchemaEnvironment",
@@ -63,6 +66,7 @@ _REGISTRY: dict[str, Callable[..., RolloutEnvironment]] = {
     "tool-call": ToolCallEnvironment,
     "sql-exec": SQLExecEnvironment,
     "format-follow": FormatFollowEnvironment,
+    "context-compaction": ContextCompactionEnv,
 }
 
 BUILTIN_ENV_NAMES: tuple[str, ...] = tuple(_REGISTRY)

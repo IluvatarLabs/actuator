@@ -32,9 +32,18 @@ from actuator.probes.pack import (
     read_pack,
     sha256_of,
 )
+from actuator.probes.verifiers import (
+    BUILTIN_VERIFIER_NAMES,
+    extract_committed_answer,
+    list_verifiers,
+    load_verifier,
+    multidoc_reward_fn,
+    score_multidoc_response,
+)
 
 __all__ = [
     "BUILTIN_ENV_NAMES",
+    "BUILTIN_VERIFIER_NAMES",
     "PACKS_ROOT",
     "PACK_NAMES",
     "EnvironmentTask",
@@ -47,13 +56,18 @@ __all__ = [
     "RolloutEnvironment",
     "Rubric",
     "UnknownProbePack",
+    "extract_committed_answer",
     "judge_reward",
     "list_environments",
+    "list_verifiers",
     "load_environment",
     "load_pack",
     "load_pack_from",
+    "load_verifier",
+    "multidoc_reward_fn",
     "pack_dir",
     "read_pack",
+    "score_multidoc_response",
     "sha256_of",
 ]
 

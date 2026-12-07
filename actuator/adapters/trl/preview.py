@@ -98,12 +98,17 @@ def masked_tokens(
 
     options.update(row.get("chat_template_kwargs") or {})  # sft_trainer.py:1547-1551
     framed = row
-    answers = method in (None, "sft", "distill") and isinstance(template, str)
-    written = answers and _templated(row, tokenizer)
-    if answers and shape == "prompt-completion" and not written:
+    can_frame = isinstance(template, str) and shape in (
+        "prompt-completion",
+        "preference",
+        "unpaired-preference",
+        "prompt-only",
+    )
+    written = can_frame and _templated(row, tokenizer)
+    if can_frame and not written:
         from actuator.data.rows import conversational
 
-        framed = conversational(row, shape)  # appliance.frames_as_chat: a text prompt in turns
+        framed = conversational(row, shape)  # appliance.frames_as_chat: text prompt in turns
     elif written:  # appliance.as_written: the beginning-of-text token the tokenizer adds, once
         from actuator.adapters.trl.appliance import beginning_of_text
 
@@ -111,10 +116,15 @@ def masked_tokens(
         if start and row["prompt"].startswith(start):
             framed = {**row, "prompt": row["prompt"][len(start):]}
     if (
-        answers
-        and shape in ("messages", "prompt-completion")
+        isinstance(template, str)
+        and method in (None, "sft", "distill", "dpo", "kto", "orpo", "reward")
+        and shape in ("messages", "prompt-completion", "preference", "unpaired-preference")
         and "enable_thinking" not in options
-        and (shape == "messages" or isinstance(framed["prompt"], list))
+        and (
+            shape == "messages"
+            or isinstance(framed.get("prompt"), list)
+            or isinstance(framed.get("chosen"), list)
+        )
     ):
         from actuator.adapters.trl.appliance import (
             _holds_reasoning,
@@ -160,7 +170,7 @@ def masked_tokens(
         trained = [bool(m) for m in processed["assistant_masks"]] if masked else [True] * len(ids)
         out["tokens"] = _shown(tokenizer, ids, trained)
     elif shape == "prompt-only":
-        prompt = row["prompt"]
+        prompt = framed["prompt"]
         ids = (
             chat(prompt, add_generation_prompt=True)["input_ids"]
             if isinstance(prompt, list)
@@ -188,14 +198,14 @@ def masked_tokens(
 
 
 def _templated(row: dict[str, Any], tokenizer: Any) -> bool:
-    """Whether a text prompt (of a text prompt and completion) was written with the chat
-    template (``appliance.written_with``: it starts with what the template writes before a
-    user's words, or ends with its generation prompt), as most prompts of a file the appliance
-    trains as written were (``appliance._kept_as_written``)."""
+    """Whether a text prompt was written with the chat template (``appliance.written_with``: it
+    starts with what the template writes before a user's words, or ends with its generation
+    prompt), as most prompts of a file the appliance trains as written were
+    (``appliance._kept_as_written``)."""
     from actuator.adapters.trl.appliance import template_frame, written_with
 
-    prompt, completion = row.get("prompt"), row.get("completion")
-    if not (isinstance(prompt, str) and isinstance(completion, str)):
+    prompt = row.get("prompt")
+    if not isinstance(prompt, str):
         return False
     return bool(written_with(prompt, template_frame(tokenizer, tokenizer.chat_template)))
 

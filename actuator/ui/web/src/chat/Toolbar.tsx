@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 // The model switcher (Unsloth's model chip with LM Studio's Eject) and New Chat, which sit in
 // the window's toolbar, and the context meter, which sits in the composer.
 

@@ -1,8 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 // Every `actuator train` setting comes from `GET /v0/train/options`. The screens send
 // only names that list holds. The simple path binds a handful of those names to its own
 // controls below; each control shows only when the server lists its name.
 
-import type { TrainOption } from "./types";
+import type { DoctorReport, ModelsResponse, TrainOption } from "./types";
 
 /** Names the simple path's controls bind to (each shown only when the server lists it). */
 export const BIND = {
@@ -141,6 +144,32 @@ export function optionMap(options: TrainOption[] | null): Map<string, TrainOptio
 /** The option whose flag is `--<name>`: how a named recipe (fast, best, low-memory) is sent. */
 export function optionForFlag(options: TrainOption[] | null, flag: string): TrainOption | null {
   return (options || []).find((o) => o.flag === flag) ?? null;
+}
+
+/** Narrow an option's choices to what the server's computer can run (`mlx` only on Apple Silicon
+ * Macs, `unsloth` only on Linux with CUDA). A value already chosen stays visible. */
+export function optionForMachine(
+  opt: TrainOption,
+  doctor: DoctorReport | null,
+  catalog: ModelsResponse | null,
+  current?: unknown,
+): TrainOption {
+  if (opt.name !== BIND.engine || !opt.choices) return opt;
+  const plat = (doctor?.platform ?? "").toLowerCase();
+  const device = (doctor?.device ?? catalog?.device ?? "").toLowerCase();
+  if (!plat && !device) return opt;
+  const onMac = plat ? plat.includes("macos") || plat.includes("darwin") : device === "mps";
+  const onAppleSilicon =
+    device === "mps" || (onMac && !device && (plat.includes("arm64") || plat.includes("aarch64")));
+  const onLinux = plat ? plat.includes("linux") : false;
+  const hasCuda = device === "cuda";
+  const kept = opt.choices.filter((c) => {
+    if (current !== undefined && String(current) === c) return true;
+    if (c === "mlx") return onAppleSilicon;
+    if (c === "unsloth") return (onLinux && hasCuda) || (!plat && hasCuda);
+    return true;
+  });
+  return kept.length === opt.choices.length ? opt : { ...opt, choices: kept };
 }
 
 /** A typed value in the option's own type; undefined means "back to its default". */

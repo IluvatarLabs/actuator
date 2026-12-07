@@ -1,11 +1,16 @@
 # CI: the fast tier and
 # the clean-install journey (scripts/clean_install_check.sh) on the two OS classes,
 # Linux and macOS on Apple Silicon. Hosted runners have no CUDA; the Linux job is CPU.
-# It runs on every push and pull request. The Linux job takes torch's CPU-only build (the
+# It runs on pushes to main, pull requests, and manual dispatch. The Linux job takes torch's CPU-only build (the
 # step below): PyPI's Linux torch is the CUDA build, and installed twice, here and in the
 # script's clean venv, it runs the runner out of disk ("No space left on device").
 name: ci
-on: [push, pull_request]
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:

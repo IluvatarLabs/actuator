@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 //! The logs the shell writes (the install's and the server's): created readable only by the
 //! person, and read back with every key removed before anything of them reaches the window.
 

@@ -164,6 +164,7 @@ __all__ = [
     "hub_rows",
     "hub_validated",
     "images_digest",
+    "iter_rows_as_trained",
     "load_hub",
     "mix",
     "near_duplicates",
@@ -505,6 +506,134 @@ def _rows_as_trained(
             f"file's path"
         )
     return read.rows, read.images > 0
+
+
+def _iter_raw(path: Path) -> Iterator[Any]:
+    """Stream raw records from ``path`` lazily without reading the whole file into memory."""
+    suffix = path.suffix.lower()
+    if suffix == ".partial":
+        raise DataRefusal(
+            f"{path}: a generation that did not finish; only a completed one is renamed "
+            f"to .jsonl, and a partial one is never a dataset"
+        )
+    if suffix not in SUFFIXES:
+        raise DataRefusal(f"{path}: reads {', '.join(SUFFIXES)} files, not {suffix!r}")
+    if suffix == ".parquet":
+        try:
+            import pyarrow.parquet  # noqa: F401 - refused here by name; read in _table_rows
+        except ImportError:
+            raise DataRefusal(
+                f"{path}: Parquet needs pyarrow, which comes with the trl extra: "
+                f"{install_command('trl')}"
+            ) from None
+        for row in _table_rows(path):
+            yield _unfilled(row)
+        return
+    if suffix == ".csv":
+        try:
+            with path.open("r", encoding="utf-8-sig", newline="") as stream:
+                for row in csv.DictReader(stream):
+                    yield dict(row)
+        except (OSError, UnicodeDecodeError) as exc:
+            raise DataRefusal(f"{path}: cannot be read as UTF-8 text: {exc}") from None
+        return
+    if suffix == ".txt":
+        try:
+            with path.open("r", encoding="utf-8-sig") as stream:
+                for line in stream:
+                    cleaned = line.rstrip("\r\n")
+                    if cleaned.strip():
+                        yield {"text": cleaned}
+        except (OSError, UnicodeDecodeError) as exc:
+            raise DataRefusal(f"{path}: cannot be read as UTF-8 text: {exc}") from None
+        return
+    try:
+        with path.open("r", encoding="utf-8-sig", newline="\n") as stream:
+            if suffix == ".json":
+                first = ""
+                while True:
+                    ch = stream.read(1)
+                    if not ch:
+                        break
+                    if not ch.isspace():
+                        first = ch
+                        break
+                stream.seek(0)
+                if first == "[":
+                    try:
+                        parsed = json.load(stream)
+                    except ValueError as exc:
+                        raise DataRefusal(
+                            f"{path}: is not a JSON array of records: {exc}"
+                        ) from None
+                    if isinstance(parsed, list):
+                        yield from parsed
+                    return
+            number = 0
+            for raw_line in stream:
+                line = raw_line.rstrip("\n")
+                if not line.strip():
+                    continue
+                number += 1
+                try:
+                    yield json.loads(line)
+                except ValueError as exc:
+                    raise DataRefusal(f"{path}: row {number} is not JSON: {exc}") from None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise DataRefusal(f"{path}: cannot be read as UTF-8 text: {exc}") from None
+
+
+_CANONICAL_TRL_KEYS = (
+    frozenset(("prompt", "completion")),
+    frozenset(("prompt", "chosen", "rejected")),
+    frozenset(("prompt", "completion", "label")),
+    frozenset(("messages",)),
+    frozenset(("text",)),
+    frozenset(("prompt",)),
+)
+
+
+def iter_rows_as_trained(path: str | Path, kind: str | None) -> Iterator[Any]:
+    """Stream rows from a local file lazily in the form ``kind`` trains, matching
+    :func:`rows_as_trained` without materializing the whole file in memory.
+
+    A part of a split written by the data step (verified via :func:`_split_record`) is already in
+    TRL's JSON Lines form and streams directly; any other supported format (JSONL, JSON array,
+    CSV, Parquet, plain text) streams through :func:`_map` while preserving non-empty ``image`` /
+    ``images`` columns, falling back to raw rows where no format matches."""
+    target = Path(path)
+    if _split_record(target) is not None:
+        try:
+            with target.open("r", encoding="utf-8-sig", newline="\n") as stream:
+                for raw_line in stream:
+                    line = raw_line.rstrip("\n")
+                    if line.strip():
+                        yield json.loads(line)
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            raise DataRefusal(f"{target}: cannot be read as JSON Lines: {exc}") from None
+        return
+    for number, row in enumerate(_iter_raw(target), start=1):
+        if not isinstance(row, dict):
+            yield row
+            continue
+        keys = row.keys()
+        if keys in _CANONICAL_TRL_KEYS and (
+            "label" not in row or isinstance(row["label"], bool)
+        ) and (
+            "messages" not in row or _role_turns(row["messages"])
+        ) and (
+            "chosen" not in row or _conversational(row["prompt"]) == _conversational(row["chosen"])
+        ):
+            yield row
+            continue
+        try:
+            _, mapped, _ = _map(row, target, number, kind, {k: k for k in row})
+            for col in _IMAGE_COLUMNS:
+                if row.get(col) not in (None, "", []):
+                    mapped[col] = row[col]
+            yield mapped
+        except DataRefusal:
+            yield row
 
 
 def images_digest(digests: Sequence[Sequence[str]]) -> str:
@@ -1042,9 +1171,10 @@ def conversational(row: dict[str, Any], shape: str) -> dict[str, Any]:
     (``grpo_trainer.py:2476-2482``, ``distillation_trainer.py:1571-1577``), and a declared
     system prompt (:func:`with_system_prompt`). The Mac engine's trainers frame every row but
     plain text themselves (mlx-lm ``tuner/datasets.py:87-131``), and its rows are written in
-    their forms through this function (``adapters.mlx``). The TRL engines' SFT and offline
-    distillation, alone of TRL's trainers, put a text prompt and completion in turns through this
-    function as they load the rows, on a model with a chat template, and the gate scores them so
+    their forms through this function (``adapters.mlx``). The TRL engines put text prompts and
+    their answers (prompt-completion, preference, unpaired preference, and prompt-only rows) in
+    turns through this function as they load the rows, on a model with a chat template whose
+    prompts were not already written with its markup, and the gate scores them so
     (``appliance.frames_as_chat``)."""
     if shape in ("text", "messages", "tasks"):
         return row

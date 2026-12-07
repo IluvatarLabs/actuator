@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026 Iluvatar Labs
+
 """``actuator serve`` — CLI entry point for the local or opt-in remote Job API and Studio UI.
 
 Keeps module-level imports lightweight (stdlib only) so importing from ``actuator/cli``

@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026 Iluvatar Labs
+
 """What every listing and stream of the Job API says about a job, beside its record: how it
 ended, the run's outcome and counts from its verified record, a running job's progress, and a
 finished export's file.
@@ -272,26 +275,43 @@ def _downloading(report: Path) -> dict[str, int] | None:
     }
 
 
+def _active_phase(report: Path) -> str | None:
+    """The phase currently running (the newest ``phases.jsonl`` row in state ``started``), else
+    ``None``."""
+    phases = [row for row in _rows(report / PHASES) if isinstance(row.get("phase"), str)]
+    if not phases or phases[-1].get("state") != "started":
+        return None
+    return phases[-1]["phase"]
+
+
 def progress(report: Path) -> dict[str, Any]:
     """A running job's progress from its last logged rows: ``step``, ``total_steps``,
-    ``fraction``, ``loss`` (the latest logged) and ``eta_seconds`` (the run's own estimate from
-    its measured step rate, ``eta_s``), each ``None`` until the run has logged it; and
-    ``download`` (:func:`_downloading`), ``None`` but while the run is getting its model."""
+    ``fraction``, ``loss`` (the latest logged), ``eta_seconds`` (the run's own estimate from
+    its measured step rate, ``eta_s``; ``None`` once training has ended or all planned steps
+    completed, so final scoring never shows a stale countdown), ``phase`` (the newest active
+    phase name, e.g. ``download``, ``measure_original``, ``train``, ``measure_trained``, ``save``,
+    ``export``; ``None`` between phases), and ``download`` (:func:`_downloading`), ``None`` but
+    while the run is getting its model."""
     shown: dict[str, Any] = dict.fromkeys(
-        ("step", "total_steps", "fraction", "loss", "eta_seconds")
+        ("step", "total_steps", "fraction", "loss", "eta_seconds", "phase")
     )
     shown["download"] = _downloading(report)
+    shown["phase"] = _active_phase(report)
     for row in reversed(_rows(report / METRICS)):
         if shown["step"] is None and isinstance(row.get("step"), int):
             shown["step"] = row["step"]
             total = row.get("max_steps")
             shown["total_steps"] = total if isinstance(total, int) and total > 0 else None
             eta = row.get("eta_s")
-            shown["eta_seconds"] = eta if isinstance(eta, (int, float)) else None
+            shown["eta_seconds"] = eta if isinstance(eta, (int, float)) and eta > 0 else None
         if shown["loss"] is None and isinstance(row.get("loss"), (int, float)):
             shown["loss"] = row["loss"]
     if shown["step"] is not None and shown["total_steps"]:
         shown["fraction"] = min(1.0, max(0.0, shown["step"] / shown["total_steps"]))
+        if shown["step"] >= shown["total_steps"]:
+            shown["eta_seconds"] = None
+    if training_ended(report):
+        shown["eta_seconds"] = None
     return shown
 
 

@@ -14,7 +14,8 @@ Both are thin over :mod:`actuator.actuators.quantize` and :mod:`actuator.actuato
   (``actuators/_gguf_tools``; ``scripts/install.sh`` and the app's Training Engine add-on place
   them the same way); ``--converter`` names another converter.
 * ``--merged``: the model as one standalone Hugging Face checkpoint (a LoRA adapter merged onto
-  its original, in the precision its run loaded the original in; a whole model copied as it is).
+  its original, in its run's declared ``training.dtype``, else the original's own precision, as
+  a run on a graphics card loads it; a whole model copied as it is).
 * ``--torchao [SCHEME]`` (``training.qat_scheme``'s names; a QAT run's own scheme when none is
   given), ``--vllm SCHEME`` (llm-compressor, in its own environment) and
   ``--mlx [--q-bits 4|8]``: a quantized checkpoint directory at ``--out``.

@@ -51,7 +51,7 @@ from actuator.data.rows import (
     write_split,
 )
 from actuator.errors import ActuatorRefusal, install_command
-from actuator.eval.heldout import held_back, recommend_split
+from actuator.eval.heldout import MIN_HELDOUT_ROWS, held_back, recommend_split
 from actuator.eval.spec import HELDOUT, is_pack, judge_target
 from actuator.recipes import hardware, named
 from actuator.recipes.flows import local_dataset_path, looks_like_local_dataset_path
@@ -859,6 +859,26 @@ def compile_train(
                     "--early-stop"
                 )
         split_ = cut(bool(document.get("training", {}).get("select_best")))
+        if (
+            sources
+            and typed_unseen is not None
+            and not (skip_split and not document.get("training", {}).get("select_best"))
+        ):
+            held = held_back(total_distinct, typed_unseen)
+            raw_count = round(total_distinct * typed_unseen)
+            if held and held > raw_count:
+                cli_note = (
+                    f"--unseen {typed_unseen:g} is {raw_count} of your {total_distinct:,} distinct "
+                    f"examples, below the {MIN_HELDOUT_ROWS} a verdict needs, so {held} are held "
+                    f"back."
+                )
+                plain_note = (
+                    f"Your held-back share ({typed_unseen:g}) is {raw_count} of your "
+                    f"{total_distinct:,} distinct examples, below the {MIN_HELDOUT_ROWS} a verdict "
+                    f"needs, so {held} are held back."
+                )
+                comments.append(f"unseen={held}: {cli_note}")
+                warned.append((cli_note, plain_note))
         if document.get("training", {}).get("select_best") and sources and "dev" not in split_[1]:
             raise ActuatorRefusal(
                 "training.select_best keeps the checkpoint scoring best on development rows, "
@@ -883,6 +903,13 @@ def compile_train(
                 "the device: CUDA when present, else the CPU, unless training.device declares "
                 "one (with training.dtype)"
                 + ("; torch cannot use this Mac's GPU here" if apple else "")
+                + (
+                    "; on the CPU the model loads, trains and is judged in float32 with no "
+                    "autocast unless training.dtype declares another, since PyTorch computes "
+                    "bfloat16 several times slower on this processor"
+                    if no_cuda is not None and not hardware.processor_bfloat16()
+                    else ""
+                )
             )
         if kind == "sft" and "training.assistant_only_loss" not in typed:
             comments.append(
@@ -897,14 +924,19 @@ def compile_train(
                 else "training.assistant_only_loss: undeclared: trains on the assistant's turns "
                 "only wherever TRL can, as Axolotl and Unsloth do; the receipt records it"
             )
-        if kind in ("sft", "distill") and not on_policy:  # appliance.thinking_setting, frames_as_chat
-            if rows is not None and rows.shape == "prompt-completion" and not images:
-                comments.append(
-                    "your prompts and completions train and are judged as chat turns (one user "
-                    "turn, one assistant turn) through the model's chat template, the form chat "
-                    "and every export ask it in; a model with no chat template, or a file whose "
-                    "prompts were mostly written with its chat markup, trains them as written"
-                )
+        if rows is not None and rows.shape in (
+            "prompt-completion",
+            "preference",
+            "unpaired-preference",
+            "prompt-only",
+        ) and not images:
+            comments.append(
+                "your text prompts and answers train and are judged as chat turns through the "
+                "model's chat template, the form chat and every export ask it in; a model with no "
+                "chat template, or a file whose prompts were mostly written with its chat markup, "
+                "trains them as written"
+            )
+        if kind in ("sft", "distill", "dpo", "kto", "orpo", "reward") and not on_policy:
             if "training.enable_thinking" not in typed:
                 comments.append(
                     "training.enable_thinking: undeclared: where the model's chat template can "

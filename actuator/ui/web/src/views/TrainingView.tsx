@@ -1,8 +1,12 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Chart, measurementName, measurements, type ChartSeries } from "../components/Chart";
 import { commandLine } from "../components/Inspector";
 import { PathAction } from "../components/PathAction";
 import { Refusal, useTryAgain } from "../components/Refusal";
+import { processorNote } from "../components/Sidebar";
 import { useApp, usePrimary } from "../context";
 import { emptyDraft, reportFile } from "../draft";
 import { gettingModel, isRun, KIND_WORDS, PHASE_WORDS, readRun, runName } from "../run";
@@ -84,6 +88,9 @@ function useJobStream(job: JobSummary) {
 
 /** The sampled answers kept from the stream (`completion` events): enough for the latest step's. */
 const TRIES_KEPT = 64;
+
+/** The kinds of job that train a model (a recipe file, Resume, and a search train too). */
+const TRAINS = new Set(["train", "recipe", "resume", "search"]);
 /** How many of the latest step's answers are shown. */
 const TRIES_SHOWN = 4;
 
@@ -192,7 +199,7 @@ function useJobRefusal(job: JobSummary): RefusalRecord | null {
 }
 
 export function TrainingView({ job, onStopKeep, onCancel, onResume }: TrainingViewProps) {
-  const { go, everySetting, trainAgain, startDraft } = useApp();
+  const { go, everySetting, trainAgain, startDraft, doctor } = useApp();
   const refusal = useJobRefusal(job);
   const again = useTryAgain(job);
   const { log, rows, phases, tries, error } = useJobStream(job);
@@ -207,6 +214,16 @@ export function TrainingView({ job, onStopKeep, onCancel, onResume }: TrainingVi
     const el = logRef.current;
     if (el && el.scrollHeight - el.scrollTop - el.clientHeight < 80) el.scrollTop = el.scrollHeight;
   }, [log, consoleTab, showConsole]);
+
+  const phaseList = useMemo(() => {
+    const order: string[] = [];
+    const state = new Map<string, string>();
+    for (const r of phases) {
+      if (!state.has(r.phase)) order.push(r.phase);
+      state.set(r.phase, r.state);
+    }
+    return order.map((name) => ({ name, done: state.get(name) === "done" }));
+  }, [phases]);
 
   // The bar: the summary's progress while it runs; full only for a completed run; else the last logged step.
   const lastStep = typeof last?.step === "number" ? last.step : null;
@@ -227,7 +244,14 @@ export function TrainingView({ job, onStopKeep, onCancel, onResume }: TrainingVi
           ? loggedFraction
           : null;
   const total = p?.total_steps ?? lastTotal;
-  const eta = p?.eta_seconds ?? (typeof last?.eta_s === "number" ? last.eta_s : null);
+  const activePhase = [...phaseList].reverse().find((ph) => !ph.done)?.name ?? p?.phase ?? null;
+  const trainDone =
+    phaseList.some((ph) => ph.name === "train" && ph.done) ||
+    (activePhase !== null && ["measure_trained", "save", "export"].includes(activePhase)) ||
+    (step !== null && total !== null && total > 0 && step >= total);
+  const eta = trainDone ? null : p?.eta_seconds ?? (typeof last?.eta_s === "number" && last.eta_s > 0 ? last.eta_s : null);
+  const afterTrain = trainDone && activePhase && activePhase !== "train" ? (PHASE_WORDS[activePhase] ?? words(activePhase)) : null;
+  const beforeStepPhase = activePhase ? (PHASE_WORDS[activePhase] ?? words(activePhase)) : null;
 
   const subline = reading.cancelling
     ? reading.headline
@@ -235,9 +259,9 @@ export function TrainingView({ job, onStopKeep, onCancel, onResume }: TrainingVi
       ? "Waiting to start"
       : reading.phase === "running"
         ? [
-            step !== null ? `Step ${step}${total ? ` of ${total}` : ""}` : getting ? getting.words : "Starting",
-            fraction !== null ? `${Math.floor(fraction * 100)}%` : null,
-            timeLeft(eta),
+            step !== null ? `Step ${step}${total ? ` of ${total}` : ""}` : getting ? getting.words : beforeStepPhase || "Starting",
+            fraction !== null && !afterTrain ? `${Math.floor(fraction * 100)}%` : null,
+            afterTrain || timeLeft(eta),
             reading.stopping,
           ]
             .filter(Boolean)
@@ -268,16 +292,6 @@ export function TrainingView({ job, onStopKeep, onCancel, onResume }: TrainingVi
           ? ["See the Verdict", () => go({ to: "run", jobId: job.id, stage: "results" })]
           : [null, () => {}];
   usePrimary(primary[0], primary[1]);
-
-  const phaseList = useMemo(() => {
-    const order: string[] = [];
-    const state = new Map<string, string>();
-    for (const r of phases) {
-      if (!state.has(r.phase)) order.push(r.phase);
-      state.set(r.phase, r.state);
-    }
-    return order.map((name) => ({ name, done: state.get(name) === "done" }));
-  }, [phases]);
 
   const kpis = [
     ["loss", "Training loss", ""],
@@ -349,6 +363,13 @@ export function TrainingView({ job, onStopKeep, onCancel, onResume }: TrainingVi
               {ph.done ? "✓" : reading.phase === "running" ? "●" : "○"} {PHASE_WORDS[ph.name] ?? showValue(ph.name)}
             </span>
           ))}
+        </div>
+      )}
+
+      {/* While a run that trains is running here on the processor: why it is slow. */}
+      {reading.phase === "running" && !reading.cancelling && TRAINS.has(job.kind) && processorNote(doctor, true) && (
+        <div className="banner banner-note" role="note">
+          {processorNote(doctor, true)}
         </div>
       )}
 

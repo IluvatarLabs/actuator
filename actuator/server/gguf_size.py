@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026 Iluvatar Labs
+
 """The size of the GGUF file ``actuator export --gguf`` writes for one of ``llama-quantize``'s types,
 worked out before it is written, from the model's own files, by llama.cpp's rules at the pinned
 release (b11669, ``src/llama-quant`` C++ source).

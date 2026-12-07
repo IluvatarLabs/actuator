@@ -234,6 +234,9 @@ def read_back(trainer: Any, method: str) -> dict[str, Any]:
     cls = type(optimizer)
     # Liger's kernels the fast path applied itself on the actuator engine (SFT), else None.
     liger = getattr(trainer, "actuator_liger_kernel_config", None)
+    raw_attn = model.config._attn_implementation
+    if isinstance(raw_attn, str) and raw_attn.startswith("actuator_open_dbsa_"):
+        raw_attn = "open_dbsa"
     training.update(
         training_engine=engine,
         versions=_versions(engine),
@@ -249,7 +252,7 @@ def read_back(trainer: Any, method: str) -> dict[str, Any]:
         optim=getattr(args.optim, "value", args.optim),
         optimizer_class=None if optimizer is None else f"{cls.__module__}.{cls.__qualname__}",
         use_liger_kernel=args.use_liger_kernel or liger is not None,
-        attn_implementation=model.config._attn_implementation,
+        attn_implementation=raw_attn,
         quantization=_quantization(model),
         gradient_checkpointing=bool(args.gradient_checkpointing),
         precision={
@@ -271,6 +274,12 @@ def read_back(trainer: Any, method: str) -> dict[str, Any]:
     if engine == "actuator":
         training["fast_path"] = _fast_path(trainer)
         training["logging_nan_inf_filter"] = args.logging_nan_inf_filter
+    open_dbsa = getattr(trainer, "actuator_open_dbsa", None)
+    if open_dbsa is not None:
+        training["open_dbsa"] = dict(open_dbsa)
+    moe_chunk = getattr(trainer, "actuator_moe_chunk", None)
+    if moe_chunk is not None:
+        training["moe_chunk"] = dict(moe_chunk)
     callbacks = trainer.callback_handler.callbacks
     stopping = next((c for c in callbacks if isinstance(c, EarlyStoppingCallback)), None)
     periodic = getattr(args.save_strategy, "value", args.save_strategy) == "steps"
@@ -292,6 +301,10 @@ def read_back(trainer: Any, method: str) -> dict[str, Any]:
         chat_template=loaded.get("chat_template"),
         enable_thinking=loaded.get("enable_thinking"),
     )
+    if loaded.get("experts_in_4bit") is not None:
+        training["experts_in_4bit"] = loaded["experts_in_4bit"]
+    if loaded.get("ple_cpu_offload"):
+        training["ple_cpu_offload"] = True
     return training
 
 

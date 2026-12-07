@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 // One conversation per run, kept for as long as the app is open, and through a reload of the
 // page (the browser's session storage, this server's page only). The store owns each reply's
 // stream, so changing tab or run mid-reply does not stop it, and coming back finds the
@@ -378,15 +381,22 @@ function run({ actuator, key, turnId, sides, request, words: context, onLoaded, 
   let accepted = false;
   let ended = false;
   /** The end of a request the server never took: undone where the caller can undo it, else
-   * a failed (or stopped) reply like any other. */
-  const fail = (error: PlainError | null) => {
+   * a failed (or stopped) reply like any other. When `failedSide` names the side that errored
+   * in compare mode, an already-finished or streaming other side is kept rather than marked failed. */
+  const fail = (error: PlainError | null, failedSide: Side | null = null) => {
     if (!accepted && onUntaken) {
       cancelFrame();
       onUntaken(error);
       idle();
       emit();
     } else if (error) {
-      finish((r) => (r.status === "done" ? r : { ...r, status: "failed", error }));
+      finish((r, side) => {
+        if (r.status === "done") return r;
+        if (failedSide && side !== failedSide) {
+          return r.status === "streaming" ? { ...r, status: "done" } : { ...r, status: "stopped" };
+        }
+        return { ...r, status: "failed", error };
+      });
     } else {
       finish((r) => (r.status === "done" ? r : { ...r, status: "stopped" }));
     }
@@ -409,9 +419,27 @@ function run({ actuator, key, turnId, sides, request, words: context, onLoaded, 
       if (mark.thoughtEndAt === undefined && mark.seen.includes("</think>")) mark.thoughtEndAt = now;
       pending[side] += data.delta;
       schedule();
+    } else if (ev.event === "side_done") {
+      const side: Side = request.compare && data.side === "base" ? "base" : "trained";
+      if (!sides.includes(side)) return;
+      cancelFrame();
+      flush();
+      patchTurn((t) => {
+        const reply = replyOf(t, side);
+        if (!reply) return t;
+        return withReply(t, side, {
+          ...reply,
+          text: typeof data.content === "string" ? data.content : reply.text,
+          status: "done",
+          usage: usageOf(data, side, false) ?? reply.usage,
+        });
+      });
+      emit();
     } else if (ev.event === "error") {
       ended = true;
-      fail(plainError(data, words));
+      const failedSide: Side | null =
+        request.compare && (data.side === "base" || data.side === "trained") ? data.side : null;
+      fail(plainError(data, words), failedSide);
     } else if (ev.event === "done") {
       ended = true;
       const message = data.message as { content?: unknown } | undefined;
@@ -420,7 +448,7 @@ function run({ actuator, key, turnId, sides, request, words: context, onLoaded, 
         ...r,
         text: typeof finals[side] === "string" ? (finals[side] as string) : r.text,
         status: "done",
-        usage: usageOf(data, side, request.compare),
+        usage: usageOf(data, side, request.compare) ?? r.usage,
       }));
     }
   };

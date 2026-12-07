@@ -114,8 +114,8 @@ GGUF_TYPES: tuple[str, ...] = (
     "q4_k_m", "q5_k", "q5_k_s", "q5_k_m", "q6_k", "q8_0", "f16", "bf16", "f32",
 )
 """Every type the pinned ``llama-quantize`` writes, by the name it takes, in the order of its own
-type table (``tools/quantize/quantize.cpp:34-74`` at b11669, the release ``scripts/install.sh``
-places; ``COPY``, which quantizes nothing, is left out). ``llama-quantize`` reads a name in any
+type table (``tools/quantize/quantize.cpp:34-74`` at b11669, the release ``_gguf_tools``
+pins; ``COPY``, which quantizes nothing, is left out). ``llama-quantize`` reads a name in any
 case (``quantize.cpp:92-118``), and ``llama-quantize --help`` prints every type with llama.cpp's
 own description of it."""
 
@@ -149,7 +149,7 @@ GGUF_DROPS_OUTPUT = ("GemmaForCausalLM", "Gemma2ForCausalLM", "GraniteSwitchForC
 """Every language model whose ``lm_head.weight`` the pinned converter leaves out of the file without
 a word, whether or not it differs from the embeddings, by the name in ``config.json`` the converter
 chooses its code by: ``conversion/gemma.py:59,111`` and ``conversion/granite.py:385`` at llama.cpp
-b11669, commit 620d222, the pin in ``scripts/install.sh``. For every other it leaves the output
+b11669, commit 620d222, the pin in ``_gguf_tools``. For every other it leaves the output
 layer out only when the configuration ties it or it equals the embeddings, or stops with an error.
 Recheck all of ``conversion/`` when that pin moves."""
 
@@ -211,17 +211,17 @@ INSTALLER = (
     "ACTUATOR_NO_AUTO_INSTALL_TOOLS turns off: unset it and export again while online"
 )
 """How llama.cpp's tools get here when an export found none and fetched none: the export's own
-download (``_gguf_tools.ensure_tools``), the release ``scripts/install.sh`` pins, into the place
+download (``_gguf_tools.ensure_tools``), at the release ``_gguf_tools`` pins, into the place
 this Actuator looks (``_gguf_tools.locate_tools``). It works from every install; the installer,
 which needs a clone, puts them in the environment it makes, not in this one."""
 
 
 def tools_facts(tool: str, path: Path) -> dict[str, Any]:
     """The facts of a refusal for want of llama.cpp's tools (``export_tools_missing``): the tool
-    and where it was looked for; ``published``, whether llama.cpp publishes its tools for this
-    platform (where not, nothing installs them, and no add-on is named); ``offline``, whether
-    offline mode (``HF_HUB_OFFLINE``, ``ACTUATOR_OFFLINE``) keeps anything here from fetching
-    them, the add-on's install included (``_gguf_tools.offline``)."""
+    and where it was looked for; ``published``, whether Actuator pins llama.cpp's prebuilt tools
+    for this platform (where not, nothing installs them, and no add-on is named); ``offline``,
+    whether offline mode (``HF_HUB_OFFLINE``, ``ACTUATOR_OFFLINE``) keeps anything here from
+    fetching them, the add-on's install included (``_gguf_tools.offline``)."""
     from actuator.actuators import _gguf_tools
 
     return {
@@ -235,7 +235,7 @@ def tools_facts(tool: str, path: Path) -> dict[str, Any]:
 def _installer() -> tuple[str, tuple[dict[str, str], ...]]:
     """How a refusal for want of llama.cpp's tools says to get them, and its remedies. An export
     fetches them itself the first time it needs them (``_gguf_tools.ensure_tools``), so they are
-    missing only where llama.cpp publishes no build for this platform (neither the app nor the
+    missing only where Actuator pins no build for this platform (neither the app nor the
     installer can put them here: that is said and nothing is offered), where offline mode kept
     the export from fetching them (then turning it off), or where the fetch could not finish or
     ``ACTUATOR_NO_AUTO_INSTALL_TOOLS`` turned it off; then

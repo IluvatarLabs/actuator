@@ -68,6 +68,8 @@ Machine-readable metadata for every recipe lives in [index.json](index.json).
 | [grpo-harbor-coding-agent.yaml](rl/grpo-harbor-coding-agent.yaml) | `Qwen/Qwen3-8B` | `harbor:` Docker RL *(exp.)* | 24 GB × 2 | Isolated container tests + timeout resilience |
 | [grpo-python-code-exec.yaml](rl/grpo-python-code-exec.yaml) | `Qwen/Qwen3-4B` | Built-in `env:python-exec` | 15 GB | Zero-config local Python subprocess runner + safety interlock |
 | [grpo-llm-judge-rubric.yaml](rl/grpo-llm-judge-rubric.yaml) | `Qwen/Qwen3-4B` | `judge:` rubric RL | 16 GB | Async LLM-as-a-judge reward + blind A/B Verdict |
+| [grpo-context-compaction.yaml](rl/grpo-context-compaction.yaml) | `Qwen/Qwen3.5-4B` | Built-in `env:context-compaction` | 24 GB × 2 | Streaming archive & compaction RL (Segment-Wise GRPO) |
+| [grpo-long-context-rlvr.yaml](rl/grpo-long-context-rlvr.yaml) | `Qwen/Qwen3.5-4B` | Multi-doc RLVR (`verifier:multidoc`) | 24 GB × 2 | Dr.GRPO + DAPO + Adaptive KL + `fast_qsa` + MoE toggles |
 
 ## Knowledge Distillation (`distill/`)
 

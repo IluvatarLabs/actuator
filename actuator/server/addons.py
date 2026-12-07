@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026 Iluvatar Labs
+
 """1-Click In-App Add-On status detection and on-demand installation via ``uv``/``pip``.
 
 Desktop and web users never need to run terminal commands or clone repositories to unlock

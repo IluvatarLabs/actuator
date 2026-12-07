@@ -674,7 +674,7 @@ def tools_unavailable(recipe: ApplianceRecipe) -> str | None:
         from actuator.probes.envs import load_environment
 
         env = load_environment(environment)
-        if not env.multi_turn and not env.tools_schema:
+        if not env.tools_schema:
             return None
     if tools is None and environment is not None and environment.startswith(VERIFIERS):
         return None

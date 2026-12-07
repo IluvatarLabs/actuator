@@ -361,6 +361,8 @@ def test_agent_docs_is_deterministic_and_complete(capsys) -> None:
         "actuator.train(",
         "ControlConfig",
         "env:python-exec",
+        "env:context-compaction",
+        "fast_qsa",
         "vf:",
         "harbor:",
         "judge:",
@@ -378,6 +380,17 @@ def test_agent_docs_is_deterministic_and_complete(capsys) -> None:
     payload = json.loads(capsys.readouterr().out)
     assert payload["schema"] == "actuator.agent-docs/v1"
     assert len(payload["primary_commands"]) == 10
+    assert "env:context-compaction" in payload["rl_environments"]["builtin"]
+    for export_name in (
+        "actuator.LongContextClient",
+        "actuator.LongContextConfig",
+        "actuator.OpenDBSAConfig",
+        "actuator.enable_open_dbsa",
+        "actuator.disable_open_dbsa",
+        "actuator.patch_qwen4_qsa_fastpath",
+        "actuator.unpatch_qwen4_qsa_fastpath",
+    ):
+        assert export_name in payload["sdk"], export_name
 
 
 # ---------------------------------------------------------------------------
@@ -473,3 +486,52 @@ def test_relaunch_runs_single_process_pipeline_directly(tmp_path: Path, monkeypa
     assert calls[0]["overwrite"] is True
     assert calls[0]["eval_mode"] == "fast"
     assert calls[0]["canary"] is True
+
+
+def test_vllm_server_uses_trainer_settings_batch_and_validates_gpu_util(monkeypatch) -> None:
+    from actuator.errors import ActuatorRefusal
+    from actuator.recipes.hardware import SERVER_VLLM_SHARE
+
+    # 1) Invalid vllm_gpu_memory_utilization values are refused up front in launch.check().
+    for bad_util in (True, False, 0, -0.1, 1.05, float("nan"), float("inf"), "0.8"):
+        bad_recipe = _fake_recipe(kind="grpo", use_vllm=True, vllm_mode="server")
+        bad_recipe.trainer_args = {"vllm_gpu_memory_utilization": bad_util}
+        with pytest.raises(ActuatorRefusal, match="vllm_gpu_memory_utilization"):
+            launch.check(bad_recipe, 1)
+
+    # 2) _vllm_server handles stubs with trainer_settings only (no .training attr),
+    #    reads per_device_train_batch_size from trainer_settings, and matches SERVER_VLLM_SHARE.
+    captured_cmds: list[list[str]] = []
+
+    class _FakeProc:
+        def poll(self):
+            return None
+
+    def _fake_popen(cmd, **_kw):
+        captured_cmds.append(list(cmd))
+        return _FakeProc()
+
+    monkeypatch.setattr(launch, "_refuse_taken_port", lambda: None)
+    monkeypatch.setattr(launch, "_wait_until_up", lambda *_a, **_kw: None)
+    monkeypatch.setattr(launch, "_stop", lambda *_a, **_kw: None)
+    monkeypatch.setattr(launch.subprocess, "Popen", _fake_popen)
+
+    stub_recipe = _fake_recipe(kind="grpo", use_vllm=True, vllm_mode="server")
+    stub_recipe.trainer_settings.per_device_train_batch_size = 4
+    stub_recipe.trainer_args = {"num_generations": 8}
+    assert not hasattr(stub_recipe, "training")
+
+    with launch._vllm_server(stub_recipe, "GPU-0", plain=True):
+        pass
+
+    assert len(captured_cmds) == 1
+    cmd = captured_cmds[0]
+    assert cmd[cmd.index("--max-num-seqs") + 1] == "128"
+    assert cmd[cmd.index("--gpu-memory-utilization") + 1] == str(SERVER_VLLM_SHARE)
+    assert SERVER_VLLM_SHARE == 0.80
+
+    # Explicit valid override passes through verbatim.
+    stub_recipe.trainer_args["vllm_gpu_memory_utilization"] = 0.65
+    with launch._vllm_server(stub_recipe, "GPU-0", plain=True):
+        pass
+    assert captured_cmds[1][captured_cmds[1].index("--gpu-memory-utilization") + 1] == "0.65"

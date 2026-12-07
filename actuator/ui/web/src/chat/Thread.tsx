@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 // The conversation: the person's messages, each reply with its thought, its actions and its
 // speed, and the scroll area that follows a reply as it arrives.
 

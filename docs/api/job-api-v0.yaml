@@ -44,8 +44,11 @@ info:
     judged; `null` when the record does not say); `null` otherwise.
 
     - `progress`: a running job''s `{"step", "total_steps", "fraction", "loss", "eta_seconds",
-    "download"}` from the rows it logged, each `null` until logged (`eta_seconds`
-    is the run''s own estimate from its measured step rate); `download` is `{"bytes_done",
+    "phase", "download"}` from the rows it logged, each `null` until logged (`eta_seconds`
+    is the run''s own estimate from its measured step rate, cleared to `null` once
+    training steps finish so post-training scoring never shows a stale countdown;
+    `phase` is the newest active phase name such as `download`, `measure_original`,
+    `train`, `measure_trained`, `save` or `export`); `download` is `{"bytes_done",
     "bytes_total"}` while the run is getting its model (the newest phase it started
     is `download`), `bytes_total` `0` where nothing was counted (all of it already
     on this computer, or before the first count), and `null` otherwise; `null` when
@@ -139,11 +142,12 @@ info:
 
     **Learned facts.** What the server learns from the network (the default model
     of `GET /v0/models`, the listed models'' fit and the default model in `GET /v0/doctor`
-    (`models`, `default_model`), the training engine''s `download_bytes` in `GET /v0/addons`)
-    is learned off the request, once, and kept: a request waits at most two seconds
-    for it and is otherwise answered with `null` in its place (unknown), and `GET
-    /v0/events` sends `models.changed` or `addons.changed` (`{"type", "at"}`) when
-    it arrives, so the screen asks again. With Offline on, the network is not asked.
+    (`models`, `default_model`), a named model''s Hub metadata for `POST /v0/train/preview`,
+    and the training engine''s `download_bytes` in `GET /v0/addons`) is learned off
+    the request, once, and kept: a request waits at most two seconds for it and is
+    otherwise answered with `null` in its place (unknown), and `GET /v0/events` sends
+    `models.changed` or `addons.changed` (`{"type", "at"}`) when it arrives, so the
+    screen asks again. With Offline on, the network is not asked.
 
 
     **The training engine** is the add-on `engine` (`GET /v0/addons`). Where it is
@@ -439,53 +443,65 @@ paths:
         mlx, else ``null``) and train''s own notes, each a sentence in plain words
         (no flag, command
 
-        or setting key). No time estimate. When the engine is not installed,
+        or setting key). No time estimate. Hub metadata for uncached models is learned
+        off the
 
-        ``refused`` is the engine''s refusal (code ``engine_missing``, remedy ``{"addon":
-        "engine"}``) and
+        request (see the API description''s learned facts): this route waits at most
+        two seconds and
 
-        ``plan`` is ``{"engine": <the one named, or null>, "engine_installed": false,
-        "steps": null,
+        returns ``plan`` and ``estimate`` as ``null`` while metadata is still fetching,
+        then
 
-        "quant_4bit": null, "notes": []}``. ``estimate`` is the plan''s memory, ``{"peak_gib",
-        "basis",
+        publishes ``models.changed`` once cached so a subsequent preview resolves
+        cleanly. When the
 
-        "toggles", "fit"}``, or ``null`` where it cannot be estimated; ``fit`` is
-        the verdict this
+        engine is not installed, ``refused`` is the engine''s refusal (code ``engine_missing``,
 
-        exact plan gets from the run''s own start-up check (``launch.check_before_download``,
-        the
+        remedy ``{"addon": "engine"}``) and ``plan`` is ``{"engine": <the one named,
+        or null>,
 
-        check that refuses a run that does not fit before anything downloads):
+        "engine_installed": false, "steps": null, "quant_4bit": null, "notes": []}``.
+        ``estimate``
 
-        ``{"fit", "peak_gib", "memory_gib", "reason", "basis"}``, ``fit`` one of ``fits``,
+        is the plan''s memory, ``{"peak_gib", "basis", "toggles", "fit"}``, or ``null``
+        where it
 
-        ``fits_low_memory``, ``too_big`` or ``not_checked``, ``peak_gib`` the figure
-        it compared
+        cannot be estimated; ``fit`` is the verdict this exact plan gets from the
+        run''s own start-up
 
-        (each GPU''s share on an NVIDIA machine; also the estimate''s ``peak_gib``,
-        so the plan has one
+        check (``launch.check_before_download``, the check that refuses a run that
+        does not fit
 
-        peak), ``memory_gib`` what it compared it with (the smallest GPU the run trains
-        on, or the
+        before anything downloads): ``{"fit", "peak_gib", "memory_gib", "reason",
+        "basis"}``,
 
-        Mac''s unified memory; ``null`` where not reported), ``reason`` why, and ``basis``
+        ``fit`` one of ``fits``, ``fits_low_memory``, ``too_big`` or ``not_checked``,
+        ``peak_gib``
 
-        ``"estimated"`` (Actuator''s memory estimate of this plan; ``"measured"``
-        is kept for a peak
+        the figure it compared (each GPU''s share on an NVIDIA machine; also the estimate''s
 
-        measured on a run of this plan, which no check gives yet), ``null`` where
-        no figure was
+        ``peak_gib``, so the plan has one peak), ``memory_gib`` what it compared it
+        with (the
 
-        compared. A model that cannot train the
+        smallest GPU the run trains on, or the Mac''s unified memory; ``null`` where
+        not reported),
 
-        examples is refused here (code ``model_unsupported``, remedy ``{"choose":
-        "model"}``). Options
+        ``reason`` why, and ``basis`` ``"estimated"`` (Actuator''s memory estimate
+        of this plan;
 
-        are named as ``GET /v0/train/options`` lists them, beside ``overrides`` (recipe
-        keys); an
+        ``"measured"`` is kept for a peak measured on a run of this plan, which no
+        check gives yet),
 
-        option the command line refuses is refused here with its reason.'
+        ``null`` where no figure was compared. A model that cannot train the examples
+        is refused here
+
+        (code ``model_unsupported``, remedy ``{"choose": "model"}``). Options are
+        named as
+
+        ``GET /v0/train/options`` lists them, beside ``overrides`` (recipe keys);
+        an option the
+
+        command line refuses is refused here with its reason.'
       operationId: post_train_preview_v0_train_preview_post
       responses:
         '200':
@@ -693,19 +709,19 @@ paths:
         could not be wholly deleted after is named in a refusal (the server deletes
         it when it
 
-        next starts). Refused (409) while any job is queued or running, and (400)
-        where a job''s
+        next starts). Refused (409) while the job itself, any job made from it, or
+        another active
 
-        folder in the server''s folder is a link, which only the person can judge.
-        A job whose
+        job using its files is queued or running, and (400) where a job''s folder
+        in the server''s
 
-        report folder is outside the server''s folder (its request''s ``out``, as
-        an export saved
+        folder is a link, which only the person can judge. A job whose report folder
+        is outside the
 
-        elsewhere) leaves that folder and every file in it, ``artifact.path`` among
-        them, where it
+        server''s folder (its request''s ``out``, as an export saved elsewhere) leaves
+        that folder and
 
-        is.'
+        every file in it, ``artifact.path`` among them, where it is.'
       operationId: delete_job_v0_jobs__job_id__delete
       parameters:
       - name: job_id
@@ -1341,41 +1357,6 @@ paths:
           content:
             application/json:
               schema: {}
-  /v0/models/memory:
-    get:
-      tags:
-      - Models
-      summary: Get Models Memory
-      operationId: get_models_memory_v0_models_memory_get
-      parameters:
-      - name: id
-        in: query
-        required: false
-        schema:
-          anyOf:
-          - type: string
-          - type: 'null'
-          title: Id
-      - name: revision
-        in: query
-        required: false
-        schema:
-          anyOf:
-          - type: string
-          - type: 'null'
-          title: Revision
-      responses:
-        '200':
-          description: Successful Response
-          content:
-            application/json:
-              schema: {}
-        '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
   /v0/local-models:
     get:
       tags:
@@ -1726,27 +1707,30 @@ paths:
       description: 'The trained model and its original side by side, as server-sent
         events: ``meta``,
 
-        ``delta`` events with ``side`` ``base`` and ``trained``, then ``done`` with
-        ``{"message",
+        ``delta`` events with ``side`` ``base`` and ``trained``, ``side_done`` with
+        ``{"side",
+
+        "content", "usage"}`` as each side finishes, then ``done`` with ``{"message",
 
         "original_reply", "instant_toggle", "usage": {"trained", "base"}}`` (each
         ``usage`` as
 
-        ``/v0/chat/stream``''s), or ``error`` with ``{"code", "reason", "plain"}``
+        ``/v0/chat/stream``''s), or ``error`` with ``{"code", "reason", "plain", "side"}``
         (as
 
-        ``/v0/chat/stream``''s). ``original_messages`` is the
+        ``/v0/chat/stream``''s, naming the side that failed so an already-finished
+        side stays intact).
 
-        original''s own conversation (default: ``messages``); ``compare_model`` names
-        another original.
+        ``original_messages`` is the original''s own conversation (default: ``messages``);
 
-        With ``"only": "base"`` only the original is asked: ``base`` deltas, then
-        ``done`` with
+        ``compare_model`` names another original. With ``"only": "base"`` only the
+        original is
 
-        ``{"original_reply", "instant_toggle", "usage": {"base"}}`` and no ``message``.
-        Pictures are
+        asked: ``base`` deltas, then ``done`` with ``{"original_reply", "instant_toggle",
 
-        refused here (code ``images_in_compare``).'
+        "usage": {"base"}}`` and no ``message``. Pictures are refused here (code
+
+        ``images_in_compare``).'
       operationId: post_chat_compare_stream_v0_chat_compare_stream_post
       responses:
         '200':
@@ -1875,7 +1859,6 @@ components:
       properties:
         file:
           type: string
-          format: binary
           contentMediaType: application/octet-stream
           title: File
         project:

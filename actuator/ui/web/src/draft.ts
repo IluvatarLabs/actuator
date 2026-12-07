@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 // A new training run as the person is setting it up, and the request it becomes.
 
 import { listedValues, optionForFlag, optionMap } from "./settings";

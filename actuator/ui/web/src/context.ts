@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 import { createContext, useContext, useEffect, useRef } from "react";
 import type { ActuatorClient } from "./api";
 import type { Where } from "./components/Refusal";

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 //! The Python environment the server runs in.
 //!
 //! Everything lives in the app's own data folder, which every function here takes as an

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 // The chat's settings: instructions, creativity, longest answer, and the model to compare
 // with; each maps to a field of the chat request, and an empty field is the model's own,
 // as in `actuator chat` (its --temperature and --max-tokens help).

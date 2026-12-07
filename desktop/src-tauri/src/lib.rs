@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 //! Actuator's desktop shell: one window around the product's screens, the local server behind it
 //! (`backend`, `install`), and the platform's own window, menus, tray or menu-bar item, Dock,
 //! notifications and files.

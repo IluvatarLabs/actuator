@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 import type { ReactNode } from "react";
 import { ApiError } from "../api";
 import { useApp } from "../context";

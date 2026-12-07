@@ -30,6 +30,7 @@ import functools
 import importlib.metadata
 import importlib.util
 import json
+import math
 import os
 import platform
 import re
@@ -74,9 +75,11 @@ UNSLOTH_VLLM_SHARE = 0.5
 the share its vLLM engine, holding the weights the policy
 trains on, takes on the unsloth engine (``adapters/trl/unsloth.py`` passes
 ``trainer_args.vllm_gpu_memory_utilization`` in its place when set)."""
-SERVER_VLLM_SHARE = 0.92
-"""vLLM 0.30.0's own ``CacheConfig.gpu_memory_utilization`` default (``vllm/config/cache.py:103``):
-the server mode's GPU, where ``cli/launch.py`` starts vLLM with no share of its own."""
+SERVER_VLLM_SHARE = 0.80
+"""Default GPU memory share ``cli/launch._vllm_server`` passes to vLLM via
+``--gpu-memory-utilization`` (leaving headroom below vLLM's 0.90 default for NCCL weight
+updates on dedicated rollout GPUs; ``trainer_args.vllm_gpu_memory_utilization`` overrides it
+when set)."""
 
 
 def home() -> Path:
@@ -205,6 +208,28 @@ def placement_memory(cards: Sequence[str]) -> tuple[int, int] | None:
     except (OSError, subprocess.SubprocessError, ValueError, TypeError, IndexError):
         return None
     return int(gpus), int(host)
+
+
+@functools.cache
+def processor_bfloat16() -> bool:
+    """Whether PyTorch computes bfloat16 fast on this computer's processor: one with Intel AMX's
+    bfloat16 instructions (``amx_bf16`` among ``/proc/cpuinfo``'s flags). There a default LoRA
+    run already worked in the checkpoint's bfloat16 and trained no slower than in float32 (15
+    steps in 69 s against 95 s in one pair of runs and 46 s against 48 s in another, on a shared
+    machine: Qwen3-0.6B, 16 cores of a 56-core Xeon, torch 2.13.0) at half the weight memory, so
+    ``schema.run_dtype`` leaves such a run as it was. ``False`` on every other processor, and
+    where the flags cannot be read (macOS, Windows): float32 works on all of them, and bfloat16
+    measured 9 times slower on a Ryzen 9 5900XT and 15 times on an Apple M5 Pro, which has ARM's
+    BF16 instructions."""
+    try:
+        text = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    for line in text.splitlines():
+        name, _, value = line.partition(":")
+        if name.strip() == "flags":
+            return "amx_bf16" in value.split()
+    return False
 
 
 @functools.cache
@@ -640,7 +665,10 @@ def _cuda_fits(
         settings = memory.train_default_settings(strict_eval=strict_eval)
     else:
         try:
-            settings = memory.settings_of(_parsed(document), strict_eval=strict_eval)
+            # Judged on these CUDA cards, whatever machine asks (``device``).
+            settings = memory.settings_of(
+                _parsed(document), strict_eval=strict_eval, device="cuda"
+            )
         except memory.Unavailable as why:
             return [
                 (
@@ -765,15 +793,24 @@ def _cuda_fits(
     return [(row, whole.get(row["id"], False)) for row in out]
 
 
+def _valid_vllm_share(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    share = float(value)
+    if not math.isfinite(share) or not (0.0 < share <= 1.0):
+        return None
+    return share
+
+
 def colocated_share(document: Mapping[str, Any] | None) -> tuple[float, str]:
     """The share of the training GPU a colocated vLLM engine takes, and whose default it is:
     ``0`` without one (no vLLM, or the GPU of its own ``server`` and ``async`` give it)."""
     training = (document or {}).get("training") or {}
     if not training.get("use_vllm") or training.get("vllm_mode") in ("server", "async"):
         return 0.0, ""
-    passed = ((document or {}).get("trainer_args") or {}).get("vllm_gpu_memory_utilization")
-    if not (isinstance(passed, int | float) and 0 < passed <= 1):  # TRL's config refuses others
-        passed = None
+    passed = _valid_vllm_share(
+        ((document or {}).get("trainer_args") or {}).get("vllm_gpu_memory_utilization")
+    )
     if training.get("engine") == "unsloth":
         return passed or UNSLOTH_VLLM_SHARE, (
             "the share Unsloth gives its vLLM engine (gpu_memory_utilization)"
@@ -790,9 +827,9 @@ def vllm_fits(machine: Machine, document: Mapping[str, Any], *, processes: int =
     times the card: colocated, the smallest of the first ``processes`` cards (each training
     process holds a copy); in ``server`` and ``async`` mode, the last visible card, where
     ``cli/launch.py`` starts the server. The share is TRL's colocated default
-    (:data:`TRL_VLLM_SHARE`), Unsloth's on the unsloth engine (:data:`UNSLOTH_VLLM_SHARE`), vLLM's
-    own on the server's card (:data:`SERVER_VLLM_SHARE`), or
-    ``trainer_args.vllm_gpu_memory_utilization`` where it sets the colocated one. Nothing fits
+    (:data:`TRL_VLLM_SHARE`), Unsloth's on the unsloth engine (:data:`UNSLOTH_VLLM_SHARE`),
+    Actuator's server default (:data:`SERVER_VLLM_SHARE`), or
+    ``trainer_args.vllm_gpu_memory_utilization`` when explicitly set. Nothing fits
     where the weights or a card's memory cannot be counted, nor a base held in bitsandbytes 4-bit
     (``memory.bitsandbytes_4bit``) where vLLM cannot take one (:func:`vllm_4bit_unavailable`)."""
     from actuator.recipes import memory
@@ -805,10 +842,28 @@ def vllm_fits(machine: Machine, document: Mapping[str, Any], *, processes: int =
         return "this machine reports no memory for the NVIDIA GPU vLLM would use (nvidia-smi)"
     card_gib = min(cards)
     if server:
-        share, whose = SERVER_VLLM_SHARE, "vLLM's own default share of the server's GPU"
+        passed = _valid_vllm_share(
+            ((document or {}).get("trainer_args") or {}).get("vllm_gpu_memory_utilization")
+        )
+        if passed is not None:
+            share, whose = (
+                passed,
+                "the share given to the vLLM server (trainer_args.vllm_gpu_memory_utilization)",
+            )
+        else:
+            share, whose = (
+                SERVER_VLLM_SHARE,
+                "Actuator's default share for the vLLM server GPU",
+            )
     else:
         share, whose = colocated_share({**document, "training": {**training, "use_vllm": True}})
     model = str(document.get("model", ""))
+    if training.get("experts_in_4bit") is True:
+        return (
+            "training.experts_in_4bit holds 3D MoE expert weights in 4-bit parametrized form, "
+            "which vLLM weight sync cannot accept; GRPO samples with the model being trained "
+            "instead (several times slower)"
+        )
     try:
         config = memory.read_config(model)
         quantization = document.get("quantization") or memory.stored_quantization(config)

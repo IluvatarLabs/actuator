@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 import { useApp } from "../context";
 import { addonTitle } from "../components/AddonSheet";
 import { formatBytes, stripPaths } from "../strings";

@@ -594,3 +594,102 @@ def test_fast_pipeline_splits_hub_dataset_honors_eval_block_and_produces_verdict
     assert clamped.transform.dataset == str(clamped_dir / "data" / "train.jsonl")
 
 
+def test_validate_document_refuses_too_few_distinct_examples_for_asked_check(
+    tmp_path: Path,
+) -> None:
+    """validate_document enforces the same too-few-distinct-examples refusal as actuator run."""
+    tiny = tmp_path / "tiny.jsonl"
+    tiny.write_text(
+        "".join(json.dumps({"prompt": f"q{i}", "completion": f"a{i}"}) + "\n" for i in range(12)),
+        encoding="utf-8",
+    )
+    recipe = parse_recipe(
+        {
+            "run": {"id": "val-tiny"},
+            "model": "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            "transform": {"kind": "sft", "dataset": str(tiny)},
+            "budget": {"steps": 1},
+            "lora": {},
+            "preserve": [{"probe": "heldout", "setpoint": "no-regression"}],
+            "report": "out/",
+        }
+    )
+    with pytest.raises(FlowError, match="at least 30 distinct"):
+        validate_document(recipe)
+
+    # Repeated copies of fewer than 30 distinct examples are also refused by validate_document.
+    repeated = tmp_path / "repeated.jsonl"
+    repeated.write_text(
+        "".join(
+            json.dumps({"prompt": f"q{i % 10}", "completion": f"a{i % 10}"}) + "\n"
+            for i in range(40)
+        ),
+        encoding="utf-8",
+    )
+    rep_recipe = parse_recipe(
+        {
+            "run": {"id": "val-rep"},
+            "model": "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            "transform": {"kind": "sft", "dataset": str(repeated)},
+            "budget": {"steps": 1},
+            "lora": {},
+            "preserve": [{"probe": "heldout", "setpoint": "no-regression"}],
+            "report": "out/",
+        }
+    )
+    with pytest.raises(FlowError, match="10 distinct"):
+        validate_document(rep_recipe)
+
+
+def test_heldout_floor_note_and_no_eval_row_count(tmp_path: Path) -> None:
+    """User-typed eval.heldout_fraction raised to the 5-row floor emits a plain-English note, and
+    eval_mode=none counts local examples without writing a split folder."""
+    from actuator.recipes import pipeline
+
+    data = tmp_path / "rows.jsonl"
+    data.write_text(
+        "".join(json.dumps({"prompt": f"q{i}", "completion": f"a{i}"}) + "\n" for i in range(100)),
+        encoding="utf-8",
+    )
+    floor_recipe = parse_recipe(
+        {
+            "run": {"id": "floor-note"},
+            "model": "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            "transform": {"kind": "sft", "dataset": str(data)},
+            "budget": {"steps": 1},
+            "lora": {},
+            "eval": {"mode": "fast", "heldout_fraction": 0.01},
+            "report": "out/",
+        }
+    )
+    held = pipeline.plan_held_out(floor_recipe)
+    assert held is not None
+    assert held.counts()["unseen"] == 5
+    assert held.advisory is not None
+    assert "0.01" in held.advisory and "5" in held.advisory
+    summary = pipeline.check_summary(floor_recipe, held)
+    assert any("below the 5" in line for line in summary)
+
+    no_eval_recipe = parse_recipe(
+        {
+            "run": {"id": "no-eval-count"},
+            "model": "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5",
+            "transform": {"kind": "sft", "dataset": str(data)},
+            "budget": {"steps": 1},
+            "lora": {},
+            "eval_mode": "none",
+            "preserve": [],
+            "report": "out/",
+        }
+    )
+    no_eval_held = pipeline.plan_held_out(no_eval_recipe)
+    assert no_eval_held is not None
+    assert no_eval_held.write is False
+    assert no_eval_held.counts()["rows"] == 100
+    assert no_eval_held.counts()["unseen"] == 0
+    out_dir = tmp_path / "no-eval-run"
+    written_recipe, _ = pipeline.write_held_out(no_eval_recipe, no_eval_held, out_dir)
+    assert written_recipe.transform.dataset == str(data)
+    assert not (out_dir / "data").exists()
+
+

@@ -1,9 +1,12 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 import { useState } from "react";
 import { useApp } from "../context";
 import { MOD } from "../desktop";
 import { examplesName } from "../draft";
-import { countsSentence, gettingModel, listText, projectRuns, readRun, runName, type Tone } from "../run";
-import { formatGib, lastPart, timeLeft } from "../strings";
+import { countsSentence, gettingModel, listText, PHASE_WORDS, projectRuns, readRun, runName, type Tone } from "../run";
+import { formatGib, lastPart, timeLeft, words } from "../strings";
 import type { DoctorReport, JobSummary, Place, ServerConnection, ThemePreference } from "../types";
 import { IconChat, IconCpu, IconCube, IconFile, IconGear, IconMoon, IconPlus, IconPuzzle, IconSearch, IconSidebar, IconSun } from "./Icons";
 import { Menu, useMenu } from "./Menu";
@@ -34,6 +37,17 @@ export function machineName(doctor: DoctorReport | null): string | null {
   if (doctor.device === "mps") return "Apple silicon";
   if (doctor.device === "cpu") return "No graphics card";
   return doctor.device ? doctor.device.toUpperCase() : null;
+}
+
+/** What a person is told, and keeps seeing, where training runs on the processor: the server
+ * found no graphics card it can train on (no NVIDIA card or driver, or every card hidden from
+ * it), so not on a Mac. `null` everywhere else. `short` is the line a training run's screen
+ * shows. */
+export function processorNote(doctor: DoctorReport | null, short = false): string | null {
+  if (doctor?.device !== "cpu") return null;
+  return short
+    ? "Training on the processor (no graphics card found), so this is slow."
+    : "Training here runs on the processor: Actuator found no graphics card it can train on. It works, but it is slow, and it is not recommended for more than the sample or the smallest model. For real training, use a computer with an NVIDIA graphics card or an Apple silicon Mac.";
 }
 
 /** The memory a run trains in: each graphics card's ("24 GiB each"), never the cards' added
@@ -312,11 +326,19 @@ export function Sidebar(props: SidebarProps) {
     const pct = p?.fraction != null ? Math.floor(p.fraction * 100) : null;
     const getting = reading.phase === "running" ? gettingModel(p) : null;
     const meter = p?.fraction ?? getting?.fraction ?? null;
+    const phase = p?.phase ?? null;
+    const phaseLabel = phase ? (PHASE_WORDS[phase] ?? words(phase)) : null;
+    const afterTrain = phase !== null && ["measure_trained", "save", "export"].includes(phase);
     const sub = reading.cancelling
       ? reading.headline
-      : [pct != null ? `${pct}%` : reading.phase === "queued" ? "Waiting to start" : getting ? getting.short : "Starting", timeLeft(p?.eta_seconds)]
-          .filter(Boolean)
-          .join(" · ");
+      : afterTrain && phaseLabel
+        ? phaseLabel
+        : [
+            pct != null ? `${pct}%` : reading.phase === "queued" ? "Waiting to start" : getting ? getting.short : phaseLabel || "Starting",
+            timeLeft(p?.eta_seconds),
+          ]
+            .filter(Boolean)
+            .join(" · ");
     return (
       <button type="button" className="sb-card" onClick={() => go({ to: "run", jobId: job.id, stage: "training" })}>
         <div className="sb-card-top">

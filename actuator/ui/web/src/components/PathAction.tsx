@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 import { useState } from "react";
 import { canReveal, REVEAL_LABEL, reveal } from "../desktop";
 import { errorText } from "../strings";

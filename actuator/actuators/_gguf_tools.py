@@ -72,7 +72,7 @@ _ASSETS: dict[tuple[str, str], tuple[str, str]] = {
         "9ac6fda2058d35677608a06f751a50122ddfa4ce0ddb7f084466b8e79b6d4a99",
     ),
 }
-"""The release's CPU build for each platform it publishes one for (``llama-quantize`` runs on the
+"""The release's CPU build for each platform Actuator pins one for (``llama-quantize`` runs on the
 CPU, so it is the one for every backend), and the archive's SHA-256 as GitHub publishes it for
 the release asset (the release page; the API's ``digest``)."""
 _RELEASE = f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_CPP}"
@@ -448,7 +448,7 @@ def _pinned(part: str) -> dict[str, tuple[str, int] | str] | None:
     """What the tools' folder ``part`` holds when it is the pinned copy: each path in it, to
     ``(hash, size)`` for a file or to where a symbolic link points (``bin``: :data:`_BINARIES`
     for this platform's archive; ``convert``: :data:`_CONVERTER`). ``None`` for ``bin`` where
-    llama.cpp publishes no build for this platform: whatever is there is the person's own,
+    Actuator pins no build for this platform: whatever is there is the person's own,
     never a download of Actuator's."""
     if part == "convert":
         return {path: (sha, size) for sha, size, path in _converter_files()}
@@ -498,7 +498,7 @@ def _mismatch(root: Path, part: str) -> str | None:
     """Why the folder ``root/part`` is not the pinned copy (:func:`_pinned`), in a few words, or
     ``None`` when it is: each pinned file there with its size and hash, each link pointing where
     it should, and nothing else. ``None`` too where nothing is pinned (``bin`` on a platform
-    llama.cpp publishes no build for)."""
+    Actuator pins no build for)."""
     pinned = _pinned(part)
     if pinned is None:
         return None
@@ -528,7 +528,7 @@ def _mismatch(root: Path, part: str) -> str | None:
 
 
 def download_size() -> int | None:
-    """The bytes installing the tools downloads (``0`` when they are here or llama.cpp publishes
+    """The bytes installing the tools downloads (``0`` when they are here or Actuator pins
     no build for this platform): the release asset's size as its download answers, and the
     converter's files' (:data:`_CONVERTER`); ``None`` where the asset's cannot be read."""
     found = _asset()
@@ -574,7 +574,7 @@ def _has_converter(root: Path) -> bool:
 
 def _has_program(root: Path, name: str) -> bool:
     """Whether ``root`` holds the release's program ``name`` in a checked copy of its programs
-    (:func:`_mismatch`; the person's own where llama.cpp publishes no build for this platform)."""
+    (:func:`_mismatch`; the person's own where Actuator pins no build for this platform)."""
     return (root / "bin" / f"{name}{_exe()}").is_file() and _mismatch(root, "bin") is None
 
 
@@ -811,8 +811,8 @@ def ensure_tools(
     since), is downloaded afresh at the pinned release, checked before it is put in place, and a
     failing copy is replaced, said in one sentence first (on standard error, so it shows however
     ``say`` reports progress). Returns ``None`` when nothing can be downloaded and no copy failed:
-    offline (:func:`offline`, ``asked`` as there), or for the programs a platform llama.cpp
-    publishes no build for; the caller then finds the tools missing. Raises ``OSError`` when a
+    offline (:func:`offline`, ``asked`` as there), or for the programs a platform Actuator
+    pins no build for; the caller then finds the tools missing. Raises ``OSError`` when a
     download or its check fails, or when a copy fails the check and cannot be replaced now, so
     that nothing of it is run."""
     current = locate_tools(

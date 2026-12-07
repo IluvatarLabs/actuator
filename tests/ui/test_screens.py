@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026 Iluvatar Labs
+
 """The screens against seeded real records.
 
 Runs are seeded with the product's own record writers (`actuator.eval.heldout.block`,
@@ -10,6 +13,7 @@ from __future__ import annotations
 
 import json
 import math
+import platform
 import shutil
 import sys
 import threading
@@ -153,6 +157,15 @@ def test_screens_show_each_record_truthfully(tmp_path, monkeypatch):
             expect(verdict.locator(".tick.is-better")).to_have_count(better)
             expect(verdict.locator(".tick.is-worse")).to_have_count(worse)
             expect(sidebar.locator(".sb-run", has_text="Run 1")).to_contain_text(f"{better}/{n}")
+            # Run 1 has no earlier run to compare against, and regressed Run 2 shows "Worse" (not 5/40).
+            expect(page.locator(".view-foot button", has_text="Compare with")).to_have_count(0)
+            expect(sidebar.locator(".sb-run", has_text="Run 2")).to_contain_text("Worse")
+            expect(sidebar.locator(".sb-run", has_text="Run 2")).not_to_contain_text(
+                f"{blocks['regressed']['better']}/{blocks['regressed']['n']}"
+            )
+            # Run 2 does offer comparing with earlier Run 1.
+            sidebar.locator(".sb-run", has_text="Run 2").first.click()
+            expect(page.locator(".view-foot button", has_text="Compare with Run 1")).to_be_visible()
 
             # The project's table reads the same counts for both runs.
             sidebar.locator(".sb-project", has_text="Support Replies").first.click()
@@ -187,9 +200,13 @@ def test_screens_show_each_record_truthfully(tmp_path, monkeypatch):
             expect(sidebar.locator(".sb-project", has_text="Tampered Record")).to_contain_text("Does not verify")
             expect(page.locator(".tone-good")).to_have_count(0)
 
-            # A failed run: no full bar, no "Ready", no way to chat or export.
+            # A failed run: no full bar, no "Ready", no way to chat or export, and console lines
+            # stay tucked inside a collapsed details disclosure rather than dumped open.
             open_run("Failed Run", "Run 1")
             expect(page.locator(".verdict-headline")).to_have_text("Failed")
+            details = page.locator(".verdict details", has_text="Last lines printed")
+            expect(details).to_have_count(1)
+            expect(details).not_to_have_attribute("open", "")
             for stage in ("Chat", "Export"):
                 expect(page.locator(".stage-tab", has_text=stage)).to_be_disabled()
             page.locator(".stage-tab", has_text="Training").click()
@@ -200,6 +217,28 @@ def test_screens_show_each_record_truthfully(tmp_path, monkeypatch):
             expect(page.locator(".verdict-headline")).to_have_text("Refused before it started")
             expect(page.locator(".refusal")).to_contain_text("needs about 31 GB")
             expect(page.locator(".refusal button", has_text="Use Low Memory")).to_be_visible()
+
+            # Setup Advanced filters Training engine choices by platform (no unsloth on macOS,
+            # no mlx on Linux).
+            sidebar.locator("button", has_text="New Training Run").first.click()
+            page.locator("button[role='tab'], button[role='radio']", has_text="Advanced").first.click()
+            engine_select = page.locator("select[aria-label='Training engine']")
+            expect(engine_select).to_be_visible()
+            option_values = engine_select.locator("option").evaluate_all(
+                "els => els.map(e => e.value)"
+            )
+            if sys.platform == "darwin":
+                assert "unsloth" not in option_values, option_values
+                if platform.machine().lower() in ("arm64", "aarch64"):
+                    assert "mlx" in option_values, option_values
+                else:
+                    assert "mlx" not in option_values, option_values
+            elif sys.platform.startswith("linux"):
+                assert "mlx" not in option_values, option_values
+
+            # Settings explains server-configured paths in plain English (never raw "Set by --root").
+            sidebar.locator("button", has_text="Settings").first.click()
+            expect(page.locator(".canvas")).not_to_contain_text("Set by --root")
 
             assert errors == [], errors
         finally:

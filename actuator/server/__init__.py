@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026 Iluvatar Labs
+
 """``actuator serve`` — the FastAPI + SSE Job API and local web studio backend.
 
 In-process fast endpoints (recipe preview, validation, doctor, explain, model catalog,

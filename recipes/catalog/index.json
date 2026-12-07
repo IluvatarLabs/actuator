@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "count": 31,
+  "count": 34,
   "categories": [
     "sft",
     "vision",
@@ -308,6 +308,28 @@
       "description": "Train open-ended writing, customer support, or domain reasoning with Actuator's first-class async LLM-as-a-judge rubric scorer and blind A/B Verdict."
     },
     {
+      "id": "rl/grpo-context-compaction",
+      "category": "rl",
+      "title": "Long-Horizon Context Compaction RL (Segment-Wise GRPO)",
+      "model": "Qwen/Qwen3.5-4B",
+      "method": "grpo",
+      "min_vram_gb": 24,
+      "hardware": "2x 24 GB+ CUDA GPUs",
+      "path": "recipes/catalog/rl/grpo-context-compaction.yaml",
+      "description": "Train models to actively archive, search, and collapse long streaming contexts under a strict token budget using Actuator's Segment-Wise GRPO and built-in context-compaction environment."
+    },
+    {
+      "id": "rl/grpo-long-context-rlvr",
+      "category": "rl",
+      "title": "Multi-Doc Long-Context RLVR GRPO (Dr.GRPO + DAPO + Adaptive KL)",
+      "model": "Qwen/Qwen3.5-4B",
+      "method": "grpo",
+      "min_vram_gb": 24,
+      "hardware": "2x 24 GB+ CUDA GPUs (1 trainer GPU + 1 vLLM rollout GPU)",
+      "path": "recipes/catalog/rl/grpo-long-context-rlvr.yaml",
+      "description": "Long-context RLVR combining deterministic verifier:multidoc scoring, Dr.GRPO + DAPO asymmetric clipping, Adaptive KL steering, async vLLM rollouts, and optional MoE/QSA toggles."
+    },
+    {
       "id": "distill/distill-on-policy-14b-to-4b",
       "category": "distill",
       "title": "On-Policy Logit Distillation (Qwen3-14B -> Qwen3-4B)",
@@ -328,6 +350,17 @@
       "hardware": "1x 24 GB CUDA GPU (RTX 3090, RTX 4090, 24 GB L4)",
       "path": "recipes/catalog/distill/distill-qlora-8b-to-3b.yaml",
       "description": "Memory-efficient off-policy distillation from an 8B teacher into a fast 3B QLoRA student on a single 24 GB GPU."
+    },
+    {
+      "id": "distill/qwen4-4m-qsa-indexer",
+      "category": "distill",
+      "title": "4M Context QSA Indexer Distillation (Qwen4-35B-A3B)",
+      "model": "Qwen/Qwen4-35B-A3B",
+      "method": "distill",
+      "min_vram_gb": 24,
+      "hardware": "1x 96 GB CUDA GPU or 2x 24 GB CUDA GPUs (RTX 3090 + 64 GB RAM)",
+      "path": "recipes/catalog/distill/qwen4-4m-qsa-indexer.yaml",
+      "description": "Frozen-backbone per-layer KL attention-mass distillation with native-1x teacher, YaRN-4x PoSE student, and background ReLU noise suppression to extend Qwen4-35B-A3B's sparse attention indexer to 4M tokens."
     },
     {
       "id": "transform/merge-slerp-qwen3-8b",

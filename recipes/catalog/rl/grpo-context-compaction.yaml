@@ -1,0 +1,68 @@
+# Multi-Turn Context-Compaction Async GRPO (Built-In Environment)
+# Trains bounded-context streaming memory and session-archive compaction
+# (<archive_store_last>, <archive_search>, <archive_get>, <collapse>) using
+# Actuator's built-in env:context-compaction environment and decoupled async GRPO.
+#
+# Run (2 GPUs: 1 vLLM rollout server + 1 trainer):
+#   actuator run recipes/catalog/rl/grpo-context-compaction.yaml --gpus 1
+#   (launch.py allocates --gpus N trainers + 1 dedicated vLLM GPU = 2 GPUs total for vllm_mode: async)
+
+run:
+  id: grpo-context-compaction
+  seed: 42
+
+model: Qwen/Qwen3.5-4B
+
+lora:
+  r: 16
+  alpha: 16
+  dropout: 0.0
+  targets: all-linear
+
+transform:
+  kind: grpo
+  environment: env:context-compaction
+
+budget:
+  steps: 200
+
+training:
+  engine: actuator
+  learning_rate: 1e-5
+  beta: 0.0
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.05
+  weight_decay: 0.01
+  max_length: 1536
+  enable_thinking: false
+  per_device_train_batch_size: 1
+  gradient_accumulation_steps: 8
+  optim: paged_adamw_8bit
+  gradient_checkpointing: true
+  use_liger_kernel: true
+  use_vllm: true
+  vllm_mode: async
+  expandable_segments: true
+  save_steps: 50
+  save_total_limit: 2
+
+trainer_args:
+  num_generations: 8
+  vllm_importance_sampling_correction: true
+  vllm_importance_sampling_mode: token_truncate
+  vllm_max_model_length: 12288
+
+eval:
+  mode: fast
+  generation_samples: 8
+  strict_gate: false
+
+control:
+  safety:
+    nan_guard: true
+    zclip: true
+
+export:
+  format: adapter
+
+report: runs/grpo-context-compaction/

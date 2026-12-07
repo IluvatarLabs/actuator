@@ -132,3 +132,33 @@ def test_apple_silicon_estimates_unmeasured_models_via_mlx(monkeypatch) -> None:
     assert rows["Qwen/Qwen3-4B"]["peak_gib"] is not None
     assert rows["meta-llama/Llama-3.1-8B-Instruct"]["fit"] in ("fits", "fits_low_memory", "too_big")
     assert rows["meta-llama/Llama-3.1-8B-Instruct"]["fit"] != "not_checked"
+
+
+def test_vllm_fits_server_share_matches_default_and_override(monkeypatch) -> None:
+    """In server/async mode, vllm_fits uses SERVER_VLLM_SHARE (0.80) by default and honors
+    trainer_args.vllm_gpu_memory_utilization overrides (ignoring invalid bool/NaN values)."""
+    from actuator.recipes import memory
+
+    assert hardware.SERVER_VLLM_SHARE == 0.80
+    monkeypatch.setattr(memory, "read_config", lambda _m: {"model_type": "qwen2"})
+    monkeypatch.setattr(memory, "stored_quantization", lambda _c: None)
+    monkeypatch.setattr(memory, "bitsandbytes_4bit", lambda _c, _q: False)
+    # 20 GiB weights on a 24 GiB GPU: 0.80 * 24 = 19.2 GiB (too big), 0.90 * 24 = 21.6 GiB (fits).
+    monkeypatch.setattr(memory, "weights", lambda _c, quantization=None: 20 * (1024**3))
+
+    machine = Machine("cuda", (24.0, 24.0), ("GPU-0", "GPU-1"), (24.0, 24.0))
+    base_doc = {
+        "model": "test/model-20g",
+        "training": {"use_vllm": True, "vllm_mode": "server"},
+        "trainer_args": {},
+    }
+    why_default = hardware.vllm_fits(machine, base_doc, processes=1)
+    assert why_default is not None and "0.8" in why_default
+
+    override_doc = {**base_doc, "trainer_args": {"vllm_gpu_memory_utilization": 0.90}}
+    assert hardware.vllm_fits(machine, override_doc, processes=1) is None
+
+    # Invalid bool override must be ignored (falls back to 0.80, not treated as 1.0).
+    bool_doc = {**base_doc, "trainer_args": {"vllm_gpu_memory_utilization": True}}
+    why_bool = hardware.vllm_fits(machine, bool_doc, processes=1)
+    assert why_bool is not None and "0.8" in why_bool

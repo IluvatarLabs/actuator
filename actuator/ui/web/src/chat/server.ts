@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 // The chat's calls to the Job API and the plain words for what it can refuse.
 //
 // Routes: GET /v0/chat, POST /v0/chat/stream, POST /v0/chat/compare/stream,

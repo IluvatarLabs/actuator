@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 //! Keeping the computer awake while a run trains.
 //!
 //! A helper process holds the system's keep-awake for as long as the server on a job folder has a

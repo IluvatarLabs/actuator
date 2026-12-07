@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026 Iluvatar Labs
+
 """The ways a finished run's model can be exported here (``GET /v0/jobs/{id}/export/options``):
 whether it may be (``ready``; ``held`` by its gate; ``unverified`` when its record does not
 verify; ``no_model``), the design's three ways out first (Add to Ollama, Save the File small and

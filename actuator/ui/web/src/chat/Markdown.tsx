@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 // A reply rendered as formatted text with markdown-to-jsx: React elements, no HTML string,
 // raw HTML shown as text, unsafe link targets dropped by the library. React keeps the
 // elements already drawn, so a streaming reply grows in place instead of being redrawn.

@@ -456,22 +456,30 @@ def plan(recipe: Any) -> dict[str, Any] | None:
             "content": found.content,
             "settings": play_settings(recipe),
         }
-    from actuator.adapters.trl.appliance import as_written, frames_as_chat, thinking_setting
+    from actuator.adapters.trl.appliance import (
+        _kept_as_written,
+        as_written,
+        frames_as_chat,
+        thinking_setting,
+    )
 
-    if recipe.trainer_settings.engine == "mlx" or (
-        shape == "prompt-completion" and frames_as_chat(recipe)
+    _text_shapes = ("prompt-completion", "preference", "unpaired-preference", "prompt-only")
+    kept = shape in _text_shapes and _kept_as_written(recipe)
+    if shape in _text_shapes and (
+        (recipe.trainer_settings.engine == "mlx" and not kept) or frames_as_chat(recipe)
     ):
         from actuator.data.rows import conversational
 
         rows = [conversational(row, shape) for row in rows]
-    elif shape == "prompt-completion":  # text kept as written, as training reads it
+    elif shape in _text_shapes and (kept or shape == "prompt-completion"):
+        # Text kept as written, matching how training reads it.
         rows = [
             {**row, "prompt": as_written(recipe, row["prompt"])}
             if isinstance(row.get("prompt"), str)
             else row
             for row in rows
         ]
-    thinking = thinking_setting(recipe)
+    thinking = None if kept else thinking_setting(recipe)
     if thinking is not None:
         rows = [
             {

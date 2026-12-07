@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 // The answer check in a run's record (the receipt's `heldout.generation_sanity`): the trained model
 // and the original each answer the first held-back questions, and each answer is checked for being
 // blank, repeating itself, being unreadable and not stopping. It looks at how an answer is written,

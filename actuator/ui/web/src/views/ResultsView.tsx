@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 import { useEffect, useMemo, useState } from "react";
 import { failedSentence, originalSaid, PROBLEM_WORDS, PROBLEMS, problemsSaid, readAnswerCheck, whyNotCounted, type AnswerCheck, type Problem } from "../answers";
 import { IconAlert, IconCheck, IconX } from "../components/Icons";
@@ -237,7 +240,12 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
   const training = (!unverified && receipt?.training ? receipt.training : null) as Record<string, unknown> | null;
   const source = typeof req.source_name === "string" ? req.source_name : typeof req.source_hub === "string" ? examplesName(req.source_hub) : null;
   const runs = job.project ? projectRuns(jobs, job.project) : [];
-  const earlier = runs.filter((r) => r.id !== job.id && readRun(r).phase === "ended");
+  const selfIndex = runs.findIndex((r) => r.id === job.id);
+  const comparable = (r: JobSummary) => {
+    const rr = readRun(r);
+    return rr.ended === "completed" || rr.ended === "stopped";
+  };
+  const earlier = selfIndex > 0 && comparable(job) ? runs.slice(0, selfIndex).filter(comparable) : [];
 
   const check = useMemo(() => readAnswerCheck(held), [held]);
   /** The run's answers failed their check: its counts are never called better here. */
@@ -317,7 +325,12 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
         [
           ["Steps", typeof (training.max_steps ?? training.steps) === "number" ? String(training.max_steps ?? training.steps) : null],
           ["Training took", typeof training.train_runtime_s === "number" ? formatDuration(training.train_runtime_s) : null],
-          ["Text it read", typeof training.tokens_seen === "number" ? plural(training.tokens_seen, "token") : null],
+          [
+            "Text it read",
+            typeof training.tokens_seen === "number" && training.tokens_seen > 0
+              ? `about ${plural(Math.max(1, Math.round(training.tokens_seen * 0.75)), "word")}`
+              : null,
+          ],
           ["Learning rate", typeof training.learning_rate === "number" ? showValue(training.learning_rate) : null],
           ["Training engine", typeof training.training_engine === "string" ? productName(training.training_engine) : null],
         ] as [string, string | null][]
@@ -451,13 +464,13 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
         )}
 
         {broke && logTail && logTail.length > 0 && (
-          <div className="verdict-prose">
-            <p>The last lines it printed:</p>
+          <details className="fold">
+            <summary>Last lines printed</summary>
             <pre className="log log-short">{logTail.join("\n")}</pre>
             <button type="button" className="link" onClick={() => go({ to: "run", jobId: job.id, stage: "training" })}>
               Everything It Printed
             </button>
-          </div>
+          </details>
         )}
 
         {!unverified && check && <AnswerTiles check={check} />}

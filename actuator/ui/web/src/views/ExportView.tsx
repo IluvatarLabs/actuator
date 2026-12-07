@@ -1,9 +1,12 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 import { useKindOptions } from "../components/KindOptions";
 import { listedValues, optionMap } from "../settings";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useApp, usePrimary } from "../context";
 import { PathAction } from "../components/PathAction";
-import { belongsTo, countsSentence, readRun, runName } from "../run";
+import { belongsTo, busyForRemoval, countsSentence, readRun, runName } from "../run";
 import { formatBytes, formatWhen, productName, stripPaths } from "../strings";
 import { Failure, type Where } from "../components/Refusal";
 import { ApiError } from "../api";
@@ -73,7 +76,6 @@ export function exportLabel(job: JobSummary, ways: ExportEntry[]): string {
 
 export function ExportView({ job, focus, onFocused }: ExportViewProps) {
   const { client, jobs, go, upsertJob, ask, everySetting, openRun, usable, removeRun } = useApp();
-  const anyActive = jobs.some((j) => j.status !== "finished");
   const reading = readRun(job);
   const [opts, setOpts] = useState<ExportOptions | null>(null);
   const [optsError, setOptsError] = useState<unknown>(null);
@@ -395,8 +397,8 @@ export function ExportView({ job, focus, onFocused }: ExportViewProps) {
                   <button
                     type="button"
                     className="btn btn-sm"
-                    disabled={anyActive}
-                    title={anyActive ? "Can be removed after what is running ends" : undefined}
+                    disabled={busyForRemoval(e, jobs)}
+                    title={busyForRemoval(e, jobs) ? "Can be removed once it finishes" : undefined}
                     onClick={() => removeRun(e, label)}
                   >
                     Remove…

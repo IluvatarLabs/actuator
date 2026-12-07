@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 // Runs the Tauri CLI. For `build`, Rust writes the build machine's home, checkout and Cargo
 // folders into the app as `~`, `/actuator` and `/cargo`, so a release holds no path or account
 // name from the machine that built it (rustc's --remap-path-prefix; Cargo's `trim-paths` is not

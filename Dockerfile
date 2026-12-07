@@ -28,7 +28,7 @@ RUN apt-get update \
 
 # What the installer reads of a checkout: the package, its pinned versions (uv.lock) and its
 # metadata.
-COPY pyproject.toml uv.lock LICENSE /opt/actuator-src/
+COPY pyproject.toml uv.lock LICENSE COPYING NOTICE THIRD-PARTY-NOTICES.md /opt/actuator-src/
 COPY actuator /opt/actuator-src/actuator
 COPY recipes/catalog /opt/actuator-src/recipes/catalog
 COPY scripts/install.sh /opt/actuator-src/scripts/install.sh

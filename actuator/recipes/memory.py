@@ -56,6 +56,7 @@ from actuator.recipes.schema import (
     ApplianceRecipe,
     hub_source,
     parse_recipe,
+    run_dtype,
     training_defaults,
 )
 
@@ -202,6 +203,8 @@ class Settings:
     strict_eval: bool = False
     """When True, ``Estimate.scoring`` reflects a full 16-bit merged reload (``--eval strict``);
     when False (default ``--eval fast``), evaluation runs in-process in loaded precision."""
+    experts_in_4bit: bool | None = None
+    """``training.experts_in_4bit``: explicit override for holding 3D MoE experts in 4-bit NF4."""
 
 
 @dataclass(frozen=True)
@@ -351,6 +354,10 @@ class _Shape:
     shared_experts: int = 0
     first_k_dense: int = 0
     sliding_window: int | None = None
+    double_wide_mlp: bool = False
+    global_head_dim: int = 0
+    per_layer_input_hidden: int = 0
+    per_layer_input_vocab: int = 0
 
     @property
     def is_moe(self) -> bool:
@@ -389,7 +396,7 @@ class _Shape:
     def active_intermediate(self) -> int:
         """Per-token active FFN intermediate width in a decoder layer (peak across layers)."""
         if not self.is_moe:
-            return self.intermediate
+            return self.intermediate * 2 if self.double_wide_mlp else self.intermediate
         moe_i = self.moe_intermediate or self.intermediate
         active_tok = max(self.experts_per_tok, 1)
         moe_active = active_tok * moe_i + self.shared_experts * moe_i
@@ -427,7 +434,13 @@ class _Shape:
     @property
     def parameters(self) -> int:
         embeddings = self.vocab * self.hidden * (1 if self.tied else 2)
-        return embeddings + self.linear + (2 * self.layers + 1) * self.hidden
+        per_layer_input = (
+            self.per_layer_input_vocab * self.per_layer_input_hidden * self.layers
+            + self.layers * 2 * self.hidden * self.per_layer_input_hidden
+            if self.per_layer_input_hidden > 0
+            else 0
+        )
+        return embeddings + per_layer_input + self.linear + (2 * self.layers + 1) * self.hidden
 
     def max_linear_numel(self) -> int:
         """Largest single linear weight matrix in a decoder layer (for 4-bit dequant workspace)."""
@@ -539,6 +552,14 @@ def _extract_shape(config: Mapping[str, Any]) -> _Shape | None:
     first_k_dense = first_k if isinstance(first_k, int) and first_k > 0 else 0
     kv_heads = _int_field(text, "num_key_value_heads", "num_kv_heads") or heads
     head_dim = _int_field(text, "head_dim") or max(hidden // heads, 1)
+    global_head_dim = _int_field(text, "global_head_dim") or 0
+    double_wide_mlp = bool(text.get("use_double_wide_mlp", False))
+    per_layer_input_hidden = _int_field(text, "hidden_size_per_layer_input") or 0
+    per_layer_input_vocab = (
+        _int_field(text, "vocab_size_per_layer_input") or vocab
+        if per_layer_input_hidden > 0
+        else 0
+    )
     sliding = text.get("sliding_window")
     sliding_window = sliding if isinstance(sliding, int) and sliding > 0 else None
     declared_dtype = (
@@ -573,6 +594,10 @@ def _extract_shape(config: Mapping[str, Any]) -> _Shape | None:
         shared_experts=shared_experts,
         first_k_dense=first_k_dense,
         sliding_window=sliding_window,
+        double_wide_mlp=double_wide_mlp,
+        global_head_dim=global_head_dim,
+        per_layer_input_hidden=per_layer_input_hidden,
+        per_layer_input_vocab=per_layer_input_vocab,
     )
 
 
@@ -695,16 +720,23 @@ def _base(
     *,
     sharded: bool = False,
     packed_mxfp4: bool = False,
+    experts_4bit: bool | None = None,
 ) -> int:
     """The base model's weights in bytes from generic :class:`_Shape`."""
+    experts_held = (experts_4bit is True) or (experts_4bit is None and quantization is not None)
     if quantization is None:
-        return shape.parameters * width
+        if not experts_held or shape.stored4 or sharded:
+            return shape.parameters * width
+        held = shape.expert_params
+        return int(held * NF4_BYTES + (shape.parameters - held) * width)
     if shape.mxfp4:
-        held = 0 if (shape.stored4 or sharded) else shape.expert_params
+        held = 0 if (shape.stored4 or sharded or not experts_held) else shape.expert_params
         per = MXFP4_BYTES if packed_mxfp4 else _per_4bit(quantization)
         return int(held * per + (shape.parameters - held) * width)
     per = _per_4bit(quantization)
-    held = shape.dense_linear + (0 if (shape.stored4 or sharded) else shape.expert_params)
+    held = shape.dense_linear + (
+        0 if (shape.stored4 or sharded or not experts_held) else shape.expert_params
+    )
     return int(held * per + (shape.parameters - held) * width)
 
 
@@ -721,11 +753,18 @@ def _counted(config: Mapping[str, Any]) -> _Count:
     raise Unavailable("the checkpoint's weights could not be counted from config or safetensors")
 
 
-def _held4(c: _Count, quantization: str | None, *, sharded: bool) -> int:
+def _held4(
+    c: _Count,
+    quantization: str | None,
+    *,
+    sharded: bool,
+    experts_4bit: bool | None = None,
+) -> int:
+    experts_held = (experts_4bit is True) or (experts_4bit is None and quantization is not None)
     if quantization is None:
-        return 0
+        return 0 if (c.stored4 or sharded or not experts_held) else c.experts
     linear = c.quantizable - c.experts if c.stored4 or not c.mxfp4 else 0
-    return linear + (0 if c.stored4 or sharded else c.experts)
+    return linear + (0 if (c.stored4 or sharded or not experts_held) else c.experts)
 
 
 def _saved(leaves: Sequence[tuple[str, int]], targets: Sequence[str]) -> int:
@@ -746,6 +785,13 @@ def _parted(leaves: Sequence[tuple[str, int]], targets: Sequence[str], layer: in
 
 def _layout_leaves(shape: _Shape, reward: bool) -> tuple[tuple[str, int], ...]:
     rows = [("model.embed_tokens", shape.vocab * shape.hidden), ("model.norm", shape.hidden)]
+    if shape.per_layer_input_hidden > 0:
+        rows.append(
+            (
+                "model.embed_tokens_per_layer",
+                shape.per_layer_input_vocab * shape.per_layer_input_hidden * shape.layers,
+            )
+        )
     for layer in range(shape.layers):
         for name, (a, b) in shape.attn_modules().items():
             rows.append((f"model.layers.{layer}.self_attn.{name}", a * b))
@@ -773,19 +819,26 @@ def weights(
     quantization: str | None = None,
     dtype: str | None = None,
     sharded: bool = False,
+    experts_in_4bit: bool | None = None,
 ) -> int:
     """Bytes of a model's weights as loaded in ``dtype`` (``None``: checkpoint's precision)
-    and optional 4-bit ``quantization``."""
+    and optional 4-bit ``quantization`` / ``experts_in_4bit``."""
     if _has_counted(config):
         c = _counted(config)
         width = _BYTES[dtype or c.dtype]
-        if quantization is None:
+        if quantization is None and experts_in_4bit is not True:
             return c.parameters * width
         per = _per_4bit(quantization)
-        held = _held4(c, quantization, sharded=sharded)
+        held = _held4(c, quantization, sharded=sharded, experts_4bit=experts_in_4bit)
         return int(held * per + (c.parameters - held) * width)
     shape = _shape(config)
-    return _base(shape, _BYTES[dtype or shape.dtype], quantization, sharded=sharded)
+    return _base(
+        shape,
+        _BYTES[dtype or shape.dtype],
+        quantization,
+        sharded=sharded,
+        experts_4bit=experts_in_4bit,
+    )
 
 
 def checkpoint_dtype(config: Mapping[str, Any]) -> str:
@@ -807,9 +860,10 @@ def _activation_terms(
     sequences = 2 if s.kind in _PAIRED else 1
     tokens = s.batch * sequences * s.length
     h = shape.hidden
-    q = shape.heads * shape.head_dim
+    q = shape.heads * max(shape.head_dim, shape.global_head_dim)
     active_i = shape.active_intermediate
-    layer = (2 * h + 10 * q + 2 * h + 8 * active_i + 12 * h) * width // 2
+    ple = shape.per_layer_input_hidden
+    layer = (2 * h + 10 * q + 2 * h + 8 * active_i + 12 * h + 4 * ple) * width // 2
     if s.lora and not quantized and width == 2 and s.engine != "mlx":
         # PEFT upcasts adapted linear inputs to float32 for float32 adapters.
         adapted_in = sum(a for a, _ in shape.attn_modules().values()) + (
@@ -840,7 +894,7 @@ def _activation_terms(
     if s.activation_offloading:
         alive, during = 0, working
     elif ckpt:
-        alive, during = shape.layers * tokens * h * width, working
+        alive, during = shape.layers * tokens * (h + ple) * width, working
     else:
         alive, during = shape.layers * layer * tokens, 0
     return alive + max(during, loss), during, loss
@@ -861,11 +915,13 @@ def estimate(config: Mapping[str, Any], s: Settings) -> Estimate:
     is_mlx = s.engine == "mlx"
     dtype = s.dtype or shape.dtype
     width = _BYTES[dtype]
+    experts_4bit = s.experts_in_4bit if s.lora else False
     base4 = (s.quantization or ("nf4" if shape.stored4 else None)) if s.lora else None
     quantized = base4 is not None
-    packed = shape.mxfp4 and base4 == "nf4" and s.engine == "actuator"
+    packed = shape.mxfp4 and base4 == "nf4" and s.engine == "actuator" and experts_4bit is not False
     linear4 = quantized and (shape.stored4 or not shape.mxfp4)
-    experts_unadapted = quantized and not shape.stored4 and (not packed or s.vllm)
+    experts_held4 = (experts_4bit is True) or (experts_4bit is None and quantized)
+    experts_unadapted = experts_held4 and not shape.stored4 and (not packed or s.vllm)
     adapters = (
         s.lora_r * shape.adapter_features(s, experts_held4=experts_unadapted) if s.lora else 0
     )
@@ -874,8 +930,12 @@ def estimate(config: Mapping[str, Any], s: Settings) -> Estimate:
         trained_width = 4 if s.lora else width
     else:
         trained_width = (2 if linear4 else 4) if s.lora else width
-    base = _base(shape, width, base4, sharded=False, packed_mxfp4=packed)
-    base_sharded = _base(shape, width, base4, sharded=True, packed_mxfp4=False)
+    base = _base(
+        shape, width, base4, sharded=False, packed_mxfp4=packed, experts_4bit=experts_4bit
+    )
+    base_sharded = _base(
+        shape, width, base4, sharded=True, packed_mxfp4=False, experts_4bit=experts_4bit
+    )
     reward = s.kind == "reward"
     leaves = _layout_leaves(shape, reward)
     saved = _saved(leaves, s.modules_to_save) if s.lora else 0
@@ -983,10 +1043,12 @@ def _counted_estimate(
     is_mlx = s.engine == "mlx"
     dtype = s.dtype or c.dtype
     width = _BYTES[dtype]
+    experts_4bit = s.experts_in_4bit if s.lora else False
     base4 = (s.quantization or ("nf4" if c.stored4 else None)) if s.lora else None
     linear4 = base4 is not None and (c.stored4 or not c.mxfp4)
-    packed = c.mxfp4 and base4 == "nf4" and s.engine == "actuator"
-    unadapted = base4 is not None and not c.stored4 and (not packed or s.vllm)
+    packed = c.mxfp4 and base4 == "nf4" and s.engine == "actuator" and experts_4bit is not False
+    experts_held4 = (experts_4bit is True) or (experts_4bit is None and base4 is not None)
+    unadapted = experts_held4 and not c.stored4 and (not packed or s.vllm)
     adapters = s.lora_r * _adapted(c, s, unadapted) if s.lora else 0
     trainable = adapters if s.lora else c.parameters
     if is_mlx:
@@ -994,8 +1056,8 @@ def _counted_estimate(
     else:
         trained_width = (2 if linear4 else 4) if s.lora else width
     per = _per_4bit(base4)
-    held = _held4(c, base4, sharded=False)
-    sharded = _held4(c, base4, sharded=True)
+    held = _held4(c, base4, sharded=False, experts_4bit=experts_4bit)
+    sharded = _held4(c, base4, sharded=True, experts_4bit=experts_4bit)
     base = int(held * (MXFP4_BYTES if packed else per) + (c.parameters - held) * width)
     reward = s.kind == "reward"
     leaves = [(name, n) for name, n in c.leaves if not (reward and name.endswith("lm_head"))]
@@ -1160,8 +1222,13 @@ def summary(document: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def settings_of(recipe: ApplianceRecipe, *, strict_eval: bool = False) -> Settings:
-    """The recipe's :class:`Settings`, covering CUDA, Apple Silicon MLX/MPS, and CPU."""
+def settings_of(
+    recipe: ApplianceRecipe, *, strict_eval: bool = False, device: str | None = None
+) -> Settings:
+    """The recipe's :class:`Settings`, covering CUDA, Apple Silicon MLX/MPS, and CPU. ``device``:
+    the device a recipe that declares none trains on, for its dtype (``schema.run_dtype``);
+    ``None``, this machine's, as the engine takes it (CUDA where ``hardware.detect`` finds an
+    NVIDIA GPU, else the processor)."""
     kind = recipe.transform.kind
     t = recipe.trainer_settings
     declared = any(
@@ -1181,7 +1248,14 @@ def settings_of(recipe: ApplianceRecipe, *, strict_eval: bool = False) -> Settin
     elif t.engine == "mlx":
         dtype = None
     else:
-        dtype = None if recipe.lora is not None else "float32"
+        # The engine's rule (schema.run_dtype) on the device the run takes undeclared: CUDA
+        # where this machine has an NVIDIA GPU, else the processor (appliance.appliance_device).
+        from actuator.recipes import hardware
+
+        here = device or ("cuda" if hardware.detect().kind == "cuda" else "cpu")
+        dtype = run_dtype(
+            None, t.device or here, fast_bfloat16=hardware.processor_bfloat16()
+        ) or (None if recipe.lora is not None else "float32")
     lora = recipe.lora is not None
     passed = dict(recipe.lora_args) if lora else {}
     teacher = 0
@@ -1220,6 +1294,7 @@ def settings_of(recipe: ApplianceRecipe, *, strict_eval: bool = False) -> Settin
         vllm=bool(t.use_vllm),
         device=t.device,
         strict_eval=strict_eval or recipe.eval_mode == "strict",
+        experts_in_4bit=t.experts_in_4bit,
     )
 
 
@@ -1240,7 +1315,7 @@ def train_default_settings(
     train = {k.split(".")[-1]: v for k, (v, _) in training_defaults("sft", lora=True).items()}
     return Settings(
         lora=True,
-        dtype=None,
+        dtype="float32" if device == "mps" and engine != "mlx" else None,
         batch=train["per_device_train_batch_size"],
         length=train["max_length"],
         lora_r=train["r"],
@@ -1667,7 +1742,7 @@ def _gib(n: int) -> str:
     return f"{n / GIB:.1f}"
 
 
-def describe(document: Mapping[str, Any]) -> str:
+def describe(document: Mapping[str, Any], *, gpus: int = 1) -> str:
     """What ``actuator train`` prints before anything is fetched or run: YAML comment lines."""
     try:
         s, main, options = _estimated(document)
@@ -1754,6 +1829,9 @@ def describe(document: Mapping[str, Any]) -> str:
             f"Strict evaluation loads {final} in {main.dtype} on the same device: "
             f"{gib(main.scoring)} GiB, the peak."
         )
+    fit_note = _hardware_fit_note(document, s, main, gpus=gpus)
+    if fit_note:
+        lines.append(fit_note)
     if options:
         lines.append("Peak with each toggle (its recipe key):")
     rows = []
@@ -1776,6 +1854,67 @@ def describe(document: Mapping[str, Any]) -> str:
             )
         )
     return _comment(lines, rows)
+
+
+def _hardware_fit_note(
+    document: Mapping[str, Any], s: Settings, main: Estimate, *, gpus: int = 1
+) -> str | None:
+    """Plain-English fit warning for :func:`describe` against the detected GPU(s) or Apple Silicon
+    unified-memory room when the plan exceeds what fits here; ``None`` when it fits or hardware
+    memory is not checked."""
+    from actuator.recipes import hardware
+
+    machine = hardware.detect()
+    if machine.kind == "cpu":
+        return None
+    if machine.kind == "mps":
+        if s.engine != "mlx" and s.device != "mps":
+            return None
+        card = hardware.mac_room()
+        if card is None:
+            return None
+        room = card
+        where = f"the {_gib(card)} GiB this Mac lets its graphics use"
+        processes = 1
+    else:
+        if s.device not in (None, "cuda") or not machine.gpu_memory_gib:
+            return None
+        training = document.get("training") or {}
+        serves_vllm = bool(training.get("use_vllm")) and training.get("vllm_mode") in (
+            "server",
+            "async",
+        )
+        requested = max(1, int(gpus))
+        processes = max(1, requested - 1) if serves_vllm and requested > 1 else requested
+        cards = list(machine.gpu_memory_gib)
+        if serves_vllm and len(cards) > 1:
+            cards = cards[:-1]
+        used_cards = cards[:processes] or list(machine.gpu_memory_gib)
+        card = int(min(used_cards) * GIB)
+        vllm, _ = hardware.colocated_share(document)
+        room = int(card * (1 - vllm))
+        where = (
+            f"each GPU's {_gib(card)} GiB across {processes} GPUs"
+            if processes > 1
+            else f"this GPU's {_gib(card)} GiB"
+        )
+    each = share(main, processes, card)
+    if each.floor > room:
+        return (
+            f"Warning: this plan needs at least {_gib(each.floor)} GiB, more than {where}, "
+            f"so the run will be refused before the download."
+        )
+    if each.need is not None and each.need > room:
+        remedy = (
+            "lower the per-device batch size or enable --low-memory"
+            if low_keys(s)
+            else "lower the per-device batch size"
+        )
+        return (
+            f"Warning: this plan needs about {_gib(each.need)} GiB, more than {where}; "
+            f"{remedy}."
+        )
+    return None
 
 
 def _label(row: Mapping[str, Any]) -> str:

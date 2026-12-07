@@ -173,6 +173,8 @@ THIRD_PARTY_SANCTIONS: dict[str, frozenset[str]] = {
             "triton",
             "fla",
             "harbor",
+            "safetensors",
+            "yaml",
         }
     ),
     "adapters/mlx": frozenset({"huggingface_hub"}),

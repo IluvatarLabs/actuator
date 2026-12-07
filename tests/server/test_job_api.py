@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026 Iluvatar Labs
+
 """Comprehensive tests for the FastAPI + SSE Job API, uploads, Compare Chat, add-ons, and resilient JobStore."""
 
 from __future__ import annotations
@@ -22,6 +25,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from actuator.audit.receipt import RECEIPT_SCHEMA
+from actuator.errors import ActuatorRefusal
 from actuator.recipes.pipeline import ADAPTER_DIR, EXPORT_ADAPTER_DIR, SCORED_EXPORT
 from actuator.server.addons import AddonManager
 from actuator.server.api import JobAPIServer, create_app
@@ -91,7 +95,7 @@ def serving(
             req = urllib.request.Request(f"{base}/v0/version", headers=AUTH)
             with urllib.request.urlopen(req, timeout=2):
                 break
-        except Exception:
+        except OSError:
             time.sleep(0.05)
     try:
         yield base
@@ -1028,6 +1032,7 @@ def test_chat_generator_exit_preserves_warm_model_and_sse_disconnect_aborts_gene
             return " ".join(f"t{int(x)}" for x in token_ids) + " "
 
     steps_run = 0
+    two_received = threading.Event()
 
     class _FakeModel:
         device = None
@@ -1043,7 +1048,12 @@ def test_chat_generator_exit_preserves_warm_model_and_sse_disconnect_aborts_gene
                 steps_run += 1
                 tok = torch.tensor([[10 + idx]])
                 streamer.put(tok)
-                time.sleep(0.01)
+                if idx == 1:
+                    # Wait deterministically until the consumer reads 2 chunks and sets cancel_ev;
+                    # if StoppingCriteria ignores cancel_ev, the remaining 48 steps still run.
+                    two_received.wait(timeout=2.0)
+                else:
+                    time.sleep(0.01)
                 if bool(stopping(input_ids, None).any()):
                     break
             streamer.end()
@@ -1062,6 +1072,7 @@ def test_chat_generator_exit_preserves_warm_model_and_sse_disconnect_aborts_gene
         received.append(chunk)
         if len(received) == 2:
             cancel_ev.set()
+            two_received.set()
     assert len(received) <= 3
     assert steps_run < 15, f"StoppingCriteria did not abort generation early (ran {steps_run} steps)"
 
@@ -1079,8 +1090,8 @@ def test_chat_generator_exit_preserves_warm_model_and_sse_disconnect_aborts_gene
 
         def stream_tokens(self, _messages, *, cancel_event: threading.Event | None = None, **_kw):
             try:
-                yield "first"
                 first_chunk_sent.set()
+                yield "first"
                 if cancel_event is not None and cancel_event.wait(timeout=5.0):
                     cancelled_in_session.set()
             finally:
@@ -1110,7 +1121,7 @@ def test_chat_generator_exit_preserves_warm_model_and_sse_disconnect_aborts_gene
         try:
             with urllib.request.urlopen(urllib.request.Request(f"{base}/v0/version", headers=AUTH), timeout=2):
                 break
-        except Exception:
+        except OSError:
             time.sleep(0.05)
     try:
         payload = json.dumps(
@@ -1478,19 +1489,28 @@ def test_removing_a_run_removes_what_was_made_from_it_and_nothing_else(tmp_path,
         def listed() -> set[str]:
             return {job["id"] for job in client.get("/v0/jobs", headers=AUTH).json()["jobs"]}
 
+        # Deleting a running job itself or a run with an active child/dependent is refused (409).
         store._jobs[ids["other"]].status = "running"
+        assert client.delete(f"/v0/jobs/{ids['other']}", headers=AUTH).status_code == 409
+        store._jobs[ids["judged"]].status = "running"
         assert client.delete(f"/v0/jobs/{ids['run']}", headers=AUTH).status_code == 409
+        store._jobs[ids["judged"]].status = "finished"
+        store._jobs[ids["resumed"]].status = "running"
+        assert client.delete(f"/v0/jobs/{ids['run']}", headers=AUTH).status_code == 409
+        store._jobs[ids["resumed"]].status = "finished"
         assert listed() == set(ids.values()) and all((root / i).is_dir() for i in ids.values())
-        store._jobs[ids["other"]].status = "finished"
 
+        # Deleting a finished run while an unrelated run is running succeeds (204).
         assert client.delete(f"/v0/jobs/{ids['run']}", headers=AUTH).status_code == 204
         assert listed() == set(ids.values()) - gone
         assert not any((root / i).exists() for i in gone)
         assert all((root / i / "job.json").is_file() for i in set(ids.values()) - gone)
+        assert store._jobs[ids["other"]].status == "running"
         assert not list(root.glob(".removing-*"))
         assert sorted(body["id"] for kind, body in published if kind == "job.removed") == sorted(gone)
         projects = client.get("/v0/projects", headers=AUTH).json()["projects"]
         assert {i for project in projects for i in project["job_ids"]} == listed()
+        store._jobs[ids["other"]].status = "finished"
 
         # One export alone, then a run whose report folder holds another run's report folder.
         assert client.delete(f"/v0/jobs/{ids['other_export']}", headers=AUTH).status_code == 204
@@ -1498,5 +1518,672 @@ def test_removing_a_run_removes_what_was_made_from_it_and_nothing_else(tmp_path,
         left = {"other", "again", "again_export", "resumed", "orphan", "inner", "inner_export"}
         assert listed() == {ids[name] for name in left}
         assert all((root / ids[name] / "job.json").is_file() for name in left)
+    finally:
+        store.close()
+
+
+def test_train_preview_nonblocking_on_stalled_and_refused_hub_and_shutdown_fast(
+    tmp_path, monkeypatch
+):
+    """POST /v0/train/preview must return within ~2s on a stalled Hub, fail fast on a refused
+    port (never a 23s retry loop), and never hold server shutdown open."""
+    from actuator.server import api as api_mod
+
+    monkeypatch.setenv("HF_HUB_OFFLINE", "0")
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hf-cache"))
+    monkeypatch.setattr(api_mod, "_HUB_TIMEOUTS_CONFIGURED", False)
+    monkeypatch.setattr(api_mod, "HUB_META_TIMEOUT", 1.5)
+    monkeypatch.setattr(api_mod, "PREVIEW_WAIT", 0.5)
+
+    # 1. Stalled TCP server: accepts socket and holds it open without responding.
+    release = threading.Event()
+    accepted = threading.Event()
+    stall_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    stall_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    stall_sock.bind(("127.0.0.1", 0))
+    stall_sock.listen(5)
+    stall_port = stall_sock.getsockname()[1]
+    held_conns: list[socket.socket] = []
+
+    def _stall_accept() -> None:
+        stall_sock.settimeout(0.2)
+        while not release.is_set():
+            try:
+                conn, _ = stall_sock.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            held_conns.append(conn)
+            accepted.set()
+        for conn in held_conns:
+            conn.close()
+        stall_sock.close()
+
+    stall_thread = threading.Thread(target=_stall_accept, daemon=True)
+    stall_thread.start()
+
+    store = JobStore(tmp_path / "jobs-stall")
+    server = JobAPIServer(("127.0.0.1", 0), store, token=TOKEN)
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+    host, port = server.server_address
+    base = f"http://{host}:{port}"
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(
+                urllib.request.Request(f"{base}/v0/version", headers=AUTH), timeout=2
+            ):
+                break
+        except OSError:
+            time.sleep(0.05)
+
+    try:
+        monkeypatch.setenv("HF_ENDPOINT", f"http://127.0.0.1:{stall_port}")
+        t0 = time.monotonic()
+        status, body = call(
+            base,
+            "/v0/train/preview",
+            {"source_hub": "example:tiny-sft", "model": "example-org/stalled-preview-model"},
+        )
+        elapsed = time.monotonic() - t0
+        assert status == 200
+        assert elapsed < 2.0, f"Stalled Hub preview blocked for {elapsed:.2f}s"
+        assert body["plan"] is None and body["refused"] is None
+        assert "actuator train" in (body["command"] or "")
+        assert accepted.wait(timeout=1.0)
+
+        # Server shutdown must not hang waiting on the still-stalled Hub daemon thread.
+        t_shut = time.monotonic()
+        server.shutdown()
+        srv_thread.join(timeout=3.0)
+        shut_elapsed = time.monotonic() - t_shut
+        assert not srv_thread.is_alive(), "Server thread hung during shutdown"
+        assert shut_elapsed < 2.5, f"Server shutdown took {shut_elapsed:.2f}s"
+    finally:
+        release.set()
+        stall_thread.join(timeout=2.0)
+        store.close()
+        server.server_close()
+
+    # 2. Refused localhost port: single bounded probe fails immediately (never 23s backoff).
+    closed_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    closed_sock.bind(("127.0.0.1", 0))
+    refused_port = closed_sock.getsockname()[1]
+    closed_sock.close()
+    monkeypatch.setenv("HF_ENDPOINT", f"http://127.0.0.1:{refused_port}")
+
+    store2 = JobStore(tmp_path / "jobs-refused")
+    try:
+        client = TestClient(create_app(store2, token=TOKEN, allow_test_hosts=True))
+        t0 = time.monotonic()
+        resp = client.post(
+            "/v0/train/preview",
+            json={"source_hub": "example:tiny-sft", "model": "example-org/refused-preview-model"},
+            headers=AUTH,
+        )
+        elapsed = time.monotonic() - t0
+        assert resp.status_code == 200
+        assert elapsed < 2.5, f"Refused Hub preview blocked for {elapsed:.2f}s"
+        data = resp.json()
+        assert data["refused"] is not None
+        assert data["refused"]["code"] == "hub_unreachable"
+    finally:
+        store2.close()
+
+
+def test_duplicate_late_stop_appends_note_only_once(tmp_path):
+    """Repeated Stop and Keep clicks after training ended write the note at most once."""
+    root = tmp_path / "jobs"
+    ident = _id("late-stop")
+    report = root / ident / "report"
+    report.mkdir(parents=True)
+    (report / "metrics.jsonl").write_text(
+        json.dumps({"step": 1, "max_steps": 1, "loss": 0.5}) + "\n",
+        encoding="utf-8",
+    )
+    (report / "phases.jsonl").write_text(
+        json.dumps({"phase": "train", "state": "done"})
+        + "\n"
+        + json.dumps({"phase": "measure_trained", "state": "started"})
+        + "\n",
+        encoding="utf-8",
+    )
+    job = Job(
+        ident,
+        "train",
+        str(report),
+        "data.jsonl",
+        [sys.executable, "-m", "actuator.cli", "train"],
+        EPOCH_TS,
+        status="running",
+        started_at=EPOCH_TS,
+    )
+    (root / ident / "job.json").write_text(json.dumps(job.summary()), encoding="utf-8")
+    (root / ident / "stdout.log").write_text("step 1\n", encoding="utf-8")
+
+    store = JobStore(root)
+    try:
+        store._jobs[ident].status = "running"
+        client = TestClient(create_app(store, token=TOKEN, allow_test_hosts=True))
+        for _ in range(3):
+            resp = client.post(f"/v0/jobs/{ident}/stop", headers=AUTH)
+            assert resp.status_code == 200
+            assert not resp.json().get("stop_requested")
+        log_text = (root / ident / "stdout.log").read_text(encoding="utf-8")
+        assert log_text.count("Stop and Keep came after training had ended") == 1
+    finally:
+        store.close()
+
+
+def test_project_rename_never_reuses_deleted_run_numbers(tmp_path):
+    """Renaming a project into a name whose earlier runs were deleted preserves the target's
+    high-water mark and bumps moved runs past deleted run numbers."""
+    root = tmp_path / "jobs"
+
+    def seed_run(name: str, project: str, run_number: int) -> str:
+        jid = _id(name)
+        report = root / jid / "report"
+        report.mkdir(parents=True)
+        made = Job(
+            jid,
+            "train",
+            str(report),
+            "data.jsonl",
+            [],
+            EPOCH_TS,
+            project=project,
+            status="finished",
+            exit_code=0,
+            started_at=EPOCH_TS,
+            finished_at=EPOCH_TS,
+            run_number=run_number,
+        )
+        (root / jid / "job.json").write_text(json.dumps(made.summary()), encoding="utf-8")
+        return jid
+
+    a1 = seed_run("a1", "Alpha", 1)
+    a2 = seed_run("a2", "Alpha", 2)
+    a3 = seed_run("a3", "Alpha", 3)
+    b1 = seed_run("b1", "Beta", 1)
+    b2 = seed_run("b2", "Beta", 2)
+
+    store = JobStore(root)
+    try:
+        client = TestClient(create_app(store, token=TOKEN, allow_test_hosts=True))
+        for jid in (a1, a2, a3):
+            assert client.delete(f"/v0/jobs/{jid}", headers=AUTH).status_code == 204
+
+        resp = client.post(
+            "/v0/projects/rename", json={"name": "Beta", "to": "Alpha"}, headers=AUTH
+        )
+        assert resp.status_code == 200
+        moved = {j["id"]: j["run_number"] for j in client.get("/v0/jobs", headers=AUTH).json()["jobs"]}
+        assert moved[b1] == 4
+        assert moved[b2] == 5
+    finally:
+        store.close()
+
+    # Reloading from disk preserves bumped numbers and high-water marks (Run 6 would be next).
+    store2 = JobStore(root)
+    try:
+        assert store2.get(b1)["run_number"] == 4
+        assert store2.get(b2)["run_number"] == 5
+        assert store2._numbers["Alpha"] == 5
+        assert store2._numbers["Beta"] == 2
+    finally:
+        store2.close()
+
+
+def test_symlinked_uploads_root_and_entry_return_400_without_touching_target(tmp_path):
+    """A symlinked .uploads folder or upload entry must return 400 (never 500) and never delete
+    the symlink target."""
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    precious = victim / "keep.txt"
+    precious.write_text("do not delete\n", encoding="utf-8")
+
+    # Case A: .uploads itself is a symlink
+    root_a = tmp_path / "jobs-a"
+    root_a.mkdir()
+    (root_a / ".uploads").symlink_to(victim)
+    store_a = JobStore(root_a)
+    try:
+        client = TestClient(create_app(store_a, token=TOKEN, allow_test_hosts=True))
+        assert client.get("/v0/uploads", headers=AUTH).status_code == 400
+        resp = client.post(
+            "/v0/uploads",
+            files={"file": ("rows.jsonl", b'{"prompt":"a","completion":"b"}\n')},
+            headers=AUTH,
+        )
+        assert resp.status_code == 400
+        assert precious.read_text(encoding="utf-8") == "do not delete\n"
+    finally:
+        store_a.close()
+
+    # Case B: .uploads/<id> is a symlink pointing to victim
+    root_b = tmp_path / "jobs-b"
+    uploads_b = root_b / ".uploads"
+    uploads_b.mkdir(parents=True)
+    link_id = str(uuid.uuid4())
+    (uploads_b / link_id).symlink_to(victim)
+    store_b = JobStore(root_b)
+    try:
+        client = TestClient(create_app(store_b, token=TOKEN, allow_test_hosts=True))
+        listed = client.get("/v0/uploads", headers=AUTH)
+        assert listed.status_code == 200
+        assert listed.json()["uploads"] == []
+        deleted = client.delete(f"/v0/uploads/{link_id}", headers=AUTH)
+        assert deleted.status_code == 400
+        assert (uploads_b / link_id).is_symlink()
+        assert precious.read_text(encoding="utf-8") == "do not delete\n"
+    finally:
+        store_b.close()
+
+
+@_QWEN3_4B
+def test_compare_chat_base_failure_keeps_finished_trained_reply(tmp_path):
+    """When sequential Compare Chat finishes the trained side and the base side fails, the stream
+    emits side_done for trained before error with side='base'."""
+    root = tmp_path / "jobs"
+    trained_dir = tmp_path / "merged"
+    trained_dir.mkdir()
+    (trained_dir / "config.json").write_text(json.dumps({"model_type": "qwen2"}), encoding="utf-8")
+    base_dir = tmp_path / "base"
+    base_dir.mkdir()
+    (base_dir / "config.json").write_text(json.dumps({"model_type": "qwen2"}), encoding="utf-8")
+
+    class _SeqSession:
+        def __init__(self, artifact: str) -> None:
+            self.artifact = artifact
+            self.is_adapter = False
+            self.base_model = None
+            self.closed = False
+
+        def stream_tokens(self, _messages, **_kw):
+            yield "trained "
+            yield "reply"
+
+        def close(self) -> None:
+            self.closed = True
+
+    def _loader(artifact: str, *, base_model: str | None = None):
+        if Path(artifact).resolve() == base_dir.resolve():
+            raise RuntimeError("base model failed to load")
+        return _SeqSession(artifact)
+
+    store = JobStore(root)
+    try:
+        mgr = ChatSessionManager(store.admission_lock, store.has_active_jobs, loader=_loader)
+        events = list(
+            mgr.stream_compare(
+                str(trained_dir),
+                [{"role": "user", "content": "Hello"}],
+                compare_model=str(base_dir),
+            )
+        )
+        side_done = [e for e in events if e["event"] == "side_done"]
+        errors = [e for e in events if e["event"] == "error"]
+        assert len(side_done) == 1
+        assert side_done[0]["data"]["side"] == "trained"
+        assert side_done[0]["data"]["content"] == "trained reply"
+        assert len(errors) == 1
+        assert errors[0]["data"]["side"] == "base"
+    finally:
+        store.close()
+
+
+def test_progress_clears_eta_and_reports_phase_after_training_ends(tmp_path):
+    """Once training finishes and final scoring starts, progress clears eta_seconds and reports
+    the active phase so the UI never sticks on 'under a minute left'."""
+    from actuator.server import summary
+
+    report = tmp_path / "report"
+    report.mkdir()
+    (report / "metrics.jsonl").write_text(
+        json.dumps({"step": 20, "max_steps": 20, "loss": 0.42, "eta_s": 12.0}) + "\n",
+        encoding="utf-8",
+    )
+    (report / "metrics.jsonl").write_text(
+        json.dumps({"step": 1, "max_steps": 1, "loss": 0.5}) + "\n",
+        encoding="utf-8",
+    )
+    (report / "phases.jsonl").write_text(
+        json.dumps({"phase": "train", "state": "started"}) + "\n",
+        encoding="utf-8",
+    )
+    mid = summary.progress(report)
+    assert mid is not None
+    assert mid["phase"] == "train"
+    assert mid["eta_seconds"] is None  # step == max_steps clears stale eta
+
+    (report / "metrics.jsonl").write_text(
+        json.dumps({"step": 10, "max_steps": 20, "loss": 0.65, "eta_s": 25.0}) + "\n",
+        encoding="utf-8",
+    )
+    during = summary.progress(report)
+    assert during is not None
+    assert during["phase"] == "train"
+    assert during["eta_seconds"] == 25.0
+
+    (report / "metrics.jsonl").write_text(
+        json.dumps({"step": 1, "max_steps": 1, "loss": 0.5}) + "\n",
+        encoding="utf-8",
+    )
+    (report / "phases.jsonl").write_text(
+        json.dumps({"phase": "train", "state": "done"})
+        + "\n"
+        + json.dumps({"phase": "measure_trained", "state": "started"})
+        + "\n",
+        encoding="utf-8",
+    )
+    scoring = summary.progress(report)
+    assert scoring is not None
+    assert scoring["phase"] == "measure_trained"
+    assert scoring["eta_seconds"] is None
+
+
+def test_delete_refuses_while_active_merge_recipe_tilde_dotdot_or_overrides_depend_on_run(
+    tmp_path, monkeypatch
+):
+    """DELETE /v0/jobs/{id} must refuse (409) when another active job references the run via
+    merge/recipe/generate YAML (or unreadable active YAML), ~/... or .. paths, or nested
+    overrides dicts; once those active jobs finish or use unrelated inputs, DELETE succeeds."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    root = tmp_path / "jobs"
+
+    def seed_job(
+        name: str,
+        kind: str,
+        *,
+        status: str = "finished",
+        source: str = "data.jsonl",
+        request: dict[str, Any] | None = None,
+        command: list[str] | None = None,
+    ) -> tuple[str, Path]:
+        jid = _id(name)
+        report = root / jid / "report"
+        (report / "export-adapter").mkdir(parents=True)
+        made = Job(
+            jid,
+            kind,
+            str(report),
+            source,
+            command or [],
+            EPOCH_TS,
+            status=status,
+            exit_code=0 if status == "finished" else None,
+            started_at=EPOCH_TS,
+            finished_at=EPOCH_TS if status == "finished" else None,
+            request={"kind": kind, **(request or {})},
+        )
+        (root / jid / "job.json").write_text(json.dumps(made.summary()), encoding="utf-8")
+        return jid, report / "export-adapter"
+
+    run_id, run_adapter = seed_job("dep-run", "train")
+    unrelated_id, _ = seed_job("dep-other", "train")
+
+    # 1. Active merge job whose saved source.yaml references the finished run's adapter.
+    merge_id = _id("dep-merge")
+    merge_yaml = root / merge_id / "source.yaml"
+    merge_yaml.parent.mkdir(parents=True)
+    merge_yaml.write_text(
+        f"merge_method: linear\nmodels:\n  - model: {run_adapter}\n    parameters:\n      weight: 0.5\n",
+        encoding="utf-8",
+    )
+    seed_job("dep-merge", "merge", source=str(merge_yaml))
+
+    # 2. Active recipe job whose source_path YAML references the finished run via relative "../".
+    recipe_yaml = root / "external-recipe.yaml"
+    recipe_yaml.write_text(
+        f"model: ./{run_id}/report/export-adapter\ndata:\n  train_path: data.jsonl\n",
+        encoding="utf-8",
+    )
+    recipe_id, _ = seed_job(
+        "dep-recipe", "recipe", source=str(recipe_yaml), request={"source_path": str(recipe_yaml)}
+    )
+
+    # 3. Active merge job with unparseable YAML (conservatively treated as dependent).
+    bad_yaml_id = _id("dep-bad-yaml")
+    bad_yaml = root / bad_yaml_id / "source.yaml"
+    bad_yaml.parent.mkdir(parents=True)
+    bad_yaml.write_text("models: [unclosed\n", encoding="utf-8")
+    seed_job("dep-bad-yaml", "merge", source=str(bad_yaml))
+
+    # 4. Active train job referencing the finished run via ~/... and .. path traversal.
+    tilde_adapter = f"~/jobs/{run_id}/report/export-adapter"
+    tilde_id, _ = seed_job("dep-tilde", "train", request={"model": tilde_adapter})
+    dotdot_adapter = f"{root}/sibling/../{run_id}/report/export-adapter"
+    dotdot_id, _ = seed_job("dep-dotdot", "train", request={"model": dotdot_adapter})
+
+    # 5. Active train job referencing the finished run inside nested request["overrides"] dict.
+    overrides_id, _ = seed_job(
+        "dep-overrides",
+        "train",
+        request={"overrides": {"model": str(run_adapter), "nested": {"extra": "ok"}}},
+    )
+
+    # 6. Active merge job with valid YAML referencing only an unrelated model.
+    clean_merge_id = _id("dep-clean-merge")
+    clean_yaml = root / clean_merge_id / "source.yaml"
+    clean_yaml.parent.mkdir(parents=True)
+    clean_yaml.write_text(
+        "merge_method: linear\nmodels:\n  - model: Qwen/Qwen3-4B\n    parameters:\n      weight: 1.0\n",
+        encoding="utf-8",
+    )
+    seed_job("dep-clean-merge", "merge", source=str(clean_yaml))
+
+    store = JobStore(root)
+    try:
+        client = TestClient(create_app(store, token=TOKEN, allow_test_hosts=True))
+        for active_id in (merge_id, recipe_id, bad_yaml_id, tilde_id, dotdot_id, overrides_id):
+            store._jobs[active_id].status = "running"
+            resp = client.delete(f"/v0/jobs/{run_id}", headers=AUTH)
+            assert resp.status_code == 409, f"expected 409 while {active_id} active, got {resp.status_code}"
+            store._jobs[active_id].status = "finished"
+
+        # Valid active merge referencing only an unrelated model does not block deleting run_id.
+        store._jobs[clean_merge_id].status = "running"
+        assert client.delete(f"/v0/jobs/{run_id}", headers=AUTH).status_code == 204
+        assert not (root / run_id).exists()
+        assert (root / unrelated_id).is_dir()
+        store._jobs[clean_merge_id].status = "finished"
+    finally:
+        store.close()
+
+
+def test_create_rechecks_referenced_run_under_admission_lock_against_concurrent_delete(
+    tmp_path, monkeypatch
+):
+    """If a finished run is deleted after JobStore.create validates it and before create acquires
+    admission_lock, create must refuse cleanly rather than admitting a job on deleted files."""
+    from actuator.server import jobs as jobs_mod
+
+    root = tmp_path / "jobs"
+    run_id = _id("toctou-run")
+    report = root / run_id / "report"
+    adapter = report / "export-adapter"
+    adapter.mkdir(parents=True)
+    (adapter / "adapter_config.json").write_text(
+        json.dumps({"base_model_name_or_path": "Qwen/Qwen3-0.6B"}), encoding="utf-8"
+    )
+    (report / "receipt.json").write_text(
+        json.dumps({"schema": "actuator.receipt/v1", "export": {"path": str(adapter)}}),
+        encoding="utf-8",
+    )
+    made = Job(
+        run_id,
+        "train",
+        str(report),
+        "data.jsonl",
+        [],
+        EPOCH_TS,
+        status="finished",
+        exit_code=0,
+        started_at=EPOCH_TS,
+        finished_at=EPOCH_TS,
+    )
+    (root / run_id / "job.json").write_text(json.dumps(made.summary()), encoding="utf-8")
+
+    store = JobStore(root)
+    try:
+        before_dirs = {p.name for p in root.iterdir() if p.is_dir()}
+        monkeypatch.setattr(jobs_mod, "refuse_unequipped", lambda *_a, **_k: store.remove(run_id))
+        monkeypatch.setattr(
+            store, "run_model", lambda jid: (
+                (adapter, False) if jid in store._jobs else (_ for _ in ()).throw(
+                    ActuatorRefusal(f"no job {jid}", code="no_model")
+                )
+            )
+        )
+        with pytest.raises(ActuatorRefusal, match=f"no job {run_id}"):
+            store.create({"kind": "export", "job": run_id, "format": "adapter"})
+        assert run_id not in store._jobs
+        # No new job admitted and no orphan directory left behind.
+        assert list(store._jobs) == []
+        after_dirs = {p.name for p in root.iterdir() if p.is_dir()}
+        assert after_dirs == before_dirs - {run_id}
+    finally:
+        store.close()
+
+
+def test_hub_token_and_cache_delete_clear_cached_model_meta_and_publish_models_changed(
+    tmp_path, monkeypatch
+):
+    """A cached gated_model refusal in POST /v0/train/preview must clear immediately on
+    POST /v0/hub/token (and DELETE /v0/hub/token and POST /v0/cache/delete), publishing
+    models.changed each time."""
+    from actuator.errors import refusal_record
+    from actuator.server import api as api_mod
+
+    monkeypatch.setenv("HF_HUB_OFFLINE", "0")
+    signed_in = [False]
+    meta_calls = [0]
+
+    def _fake_learn_meta(key: tuple[str, bool]) -> dict[str, Any]:
+        meta_calls[0] += 1
+        if not signed_in[0]:
+            exc = ActuatorRefusal(
+                f"{key[0]} is a gated model; sign in with a Hugging Face token.",
+                code="gated_model",
+            )
+            return {"ok": False, "retry": False, "refusal": refusal_record(exc)}
+        return {"ok": True, "retry": False, "refusal": None}
+
+    def _fake_login(token: Any) -> dict[str, Any]:
+        assert token == "hf_valid_token"
+        signed_in[0] = True
+        return {"saved": True, "name": "tester"}
+
+    def _fake_logout() -> None:
+        signed_in[0] = False
+
+    def _fake_preview_prepare(_body: dict[str, Any]) -> tuple[str, None]:
+        return "actuator train --data example:tiny-sft --model gated-org/secret-model", None
+
+    def _fake_preview_in_process(_body: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "recipe": "model: gated-org/secret-model\n",
+            "settings": [],
+            "split": None,
+            "command": "actuator train --data example:tiny-sft --model gated-org/secret-model",
+            "out": None,
+            "estimate": None,
+            "refused": None,
+            "plan": {
+                "engine": "trl",
+                "engine_installed": True,
+                "steps": 10,
+                "quant_4bit": None,
+                "notes": [],
+            },
+        }
+
+    class _FakeStrategy:
+        def execute(self) -> None:
+            pass
+
+    class _FakeCacheInfo:
+        repos = [
+            SimpleNamespace(
+                repo_type="model",
+                repo_id="gated-org/secret-model",
+                revisions=[SimpleNamespace(commit_hash="abc123")],
+            )
+        ]
+
+        def delete_revisions(self, *_revs: str) -> _FakeStrategy:
+            return _FakeStrategy()
+
+    monkeypatch.setattr(api_mod, "_learn_model_meta", _fake_learn_meta)
+    monkeypatch.setattr(api_mod, "_hub_login", _fake_login)
+    monkeypatch.setattr(api_mod, "_hub_logout", _fake_logout)
+    monkeypatch.setattr(api_mod, "_preview_prepare", _fake_preview_prepare)
+    monkeypatch.setattr(api_mod, "_train_preview_in_process", _fake_preview_in_process)
+    monkeypatch.setattr(
+        api_mod, "_hub", lambda: SimpleNamespace(scan_cache_dir=lambda: _FakeCacheInfo())
+    )
+    monkeypatch.setattr(api_mod, "_cache", lambda _root: {"cache": "", "size_bytes": 0, "models": [], "disks": {}})
+
+    store = JobStore(tmp_path / "jobs")
+    try:
+        published: list[str] = []
+        orig_publish = store.events.publish
+        monkeypatch.setattr(
+            store.events,
+            "publish",
+            lambda kind, body: (published.append(kind), orig_publish(kind, body)),
+        )
+        client = TestClient(create_app(store, token=TOKEN, allow_test_hosts=True))
+        req = {"source_hub": "example:tiny-sft", "model": "gated-org/secret-model"}
+
+        # 1. Signed out: gated_model refusal is learned and cached.
+        r1 = client.post("/v0/train/preview", json=req, headers=AUTH)
+        assert r1.status_code == 200
+        assert r1.json()["refused"]["code"] == "gated_model"
+        assert meta_calls[0] == 1
+
+        # Second call serves the cached refusal without re-probing.
+        r2 = client.post("/v0/train/preview", json=req, headers=AUTH)
+        assert r2.status_code == 200
+        assert r2.json()["refused"]["code"] == "gated_model"
+        assert meta_calls[0] == 1
+
+        # 2. POST /v0/hub/token clears model_meta + listed and publishes models.changed.
+        published.clear()
+        tok = client.post("/v0/hub/token", json={"token": "hf_valid_token"}, headers=AUTH)
+        assert tok.status_code == 200
+        assert "models.changed" in published
+
+        # Immediately re-probes Hub and succeeds (no stale gated_model refusal).
+        r3 = client.post("/v0/train/preview", json=req, headers=AUTH)
+        assert r3.status_code == 200
+        assert r3.json()["refused"] is None
+        assert r3.json()["plan"]["engine_installed"] is True
+        assert meta_calls[0] == 2
+
+        # 3. DELETE /v0/hub/token clears caches and publishes models.changed.
+        published.clear()
+        out = client.delete("/v0/hub/token", headers=AUTH)
+        assert out.status_code == 204
+        assert "models.changed" in published
+        r4 = client.post("/v0/train/preview", json=req, headers=AUTH)
+        assert r4.status_code == 200
+        assert r4.json()["refused"]["code"] == "gated_model"
+        assert meta_calls[0] == 3
+
+        # 4. POST /v0/cache/delete clears caches and publishes models.changed.
+        signed_in[0] = True
+        published.clear()
+        cdel = client.post(
+            "/v0/cache/delete", json={"id": "gated-org/secret-model"}, headers=AUTH
+        )
+        assert cdel.status_code == 200
+        assert "models.changed" in published
+        r5 = client.post("/v0/train/preview", json=req, headers=AUTH)
+        assert r5.status_code == 200
+        assert r5.json()["refused"] is None
+        assert meta_calls[0] == 4
     finally:
         store.close()

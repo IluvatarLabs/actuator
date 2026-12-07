@@ -80,3 +80,7 @@ npm run build:linux
 #   desktop/src-tauri/target/release/bundle/appimage/
 #   desktop/src-tauri/target/release/bundle/deb/
 ```
+
+## License
+
+The desktop app is licensed under AGPL-3.0 ([LICENSE](LICENSE)), as is Actuator Studio, the interface it shows. The app installs the Actuator Python package, whose core is Apache-2.0 and whose server and Studio are AGPL-3.0: see [NOTICE](../NOTICE) at the top of the repository.

@@ -51,6 +51,7 @@ __all__ = [
     "LORA_DEFAULTS_WHY",
     "MANAGED_ENV_PREFIXES",
     "MLX_HARD_UNSUPPORTED",
+    "OPEN_DBSA_PRESETS",
     "OWNED_ENGINE_ARGS",
     "OWNED_LORA_ARGS",
     "OWNED_MODEL_ARGS",
@@ -69,6 +70,7 @@ __all__ = [
     "LoRASettings",
     "MergeBack",
     "NamedRecipes",
+    "OpenDBSASection",
     "PreserveEntry",
     "PreserveSpec",
     "ProbeScores",
@@ -83,6 +85,7 @@ __all__ = [
     "normalize_control_dict",
     "parse_recipe",
     "recipe_config_dict",
+    "run_dtype",
     "steps_for_epochs",
     "trainer_args_problem",
     "training_defaults",
@@ -118,6 +121,7 @@ DENSE_UNSCALED_MODEL_TYPES = frozenset({"llama", "mistral", "qwen2", "qwen3", "q
 FAST_PATH_PARTS = (
     "fused_lora",
     "fast_attention",
+    "fast_qsa",
     "fused_nf4",
     "fused_norm",
     "fused_loss",
@@ -125,6 +129,15 @@ FAST_PATH_PARTS = (
     "lean_step",
 )
 """Boolean switches accepted in ``engine_args`` when ``training.engine == "actuator"``."""
+
+OPEN_DBSA_PRESETS: tuple[str, ...] = (
+    "balanced",
+    "equal8k_fast",
+    "recall_fine",
+    "cpu_offload_1m",
+    "consumer_24gb",
+)
+"""Named presets accepted by ``open_dbsa.preset`` (``consumer_24gb`` aliases ``balanced``)."""
 
 ENGINE_KINDS: dict[str, tuple[tuple[str, ...], str]] = {
     "unsloth": (
@@ -416,7 +429,7 @@ class TransformSection(_Strict):
     """Local file path (JSONL/JSON/CSV/Parquet/TXT) or Hugging Face Hub dataset id."""
 
     reward: str | None = Field(default=None, min_length=1)
-    """GRPO reward specification (``trl:...``, ``env:...``, ``judge:...``, ``rm:...``, pack name, or ``file.py:fn``)."""
+    """GRPO reward specification (``verifier:...``, ``trl:...``, ``env:...``, ``judge:...``, ``rm:...``, pack name, or ``file.py:fn``)."""
 
     judge_rubric: str | None = Field(default=None, min_length=1)
     """Optional rubric instructions passed to a ``judge:`` LLM-as-a-judge reward."""
@@ -633,6 +646,112 @@ class DistributedSection(_Strict):
     trainer_gpus: int | None = Field(default=None, ge=1)
 
 
+class OpenDBSASection(_Strict):
+    """Optional ``open_dbsa:`` long-context sparse-attention configuration.
+
+    Accepts a named preset (``balanced``, ``equal8k_fast``, ``recall_fine``,
+    ``cpu_offload_1m``, or alias ``consumer_24gb``) and/or any per-lever override
+    for :class:`actuator.adapters.trl.fastpath.sparse_attn.OpenDBSAConfig`.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid", frozen=True, allow_inf_nan=False, use_attribute_docstrings=True
+    )
+
+    enabled: bool = True
+    """Enable Open-DBSA sparse attention on discovered full-attention modules (default true)."""
+
+    preset: (
+        Literal["balanced", "equal8k_fast", "recall_fine", "cpu_offload_1m", "consumer_24gb"]
+        | None
+    ) = None
+    """Optional named preset (``balanced``, ``equal8k_fast``, ``recall_fine``, ``cpu_offload_1m``, or ``consumer_24gb``)."""
+
+    block_m: int | None = Field(default=None, ge=1)
+    """Query tile size for bulk Open-DBSA prefill."""
+
+    block_n: int | None = Field(default=None, ge=1)
+    """Fine KV block size for tail and decode routing."""
+
+    top_k_blocks: int | None = Field(default=None, ge=1)
+    """Remote fine blocks selected per KV head."""
+
+    bulk_block_n: int | None = Field(default=None, ge=1)
+    """Coarse KV block size for bulk sparse prefill."""
+
+    bulk_top_k: int | None = Field(default=None, ge=1)
+    """Remote coarse blocks selected per query block during bulk prefill."""
+
+    sink_blocks: int | None = Field(default=None, ge=0)
+    """Leading blocks (in units of ``block_n``) always retained as attention sinks."""
+
+    local_blocks: int | None = Field(default=None, ge=0)
+    """Trailing blocks (in units of ``block_n``) always retained as local window."""
+
+    tail_tokens: int | None = Field(default=None, ge=0)
+    """Final prompt query tokens routed with fine-block attention during prefill."""
+
+    cpu_offload: bool | None = None
+    """Store full KV tensors in pinned host RAM and gather only selected blocks onto GPU."""
+
+    gpu_index_max_len: int | None = Field(default=None, ge=0)
+    """Max sequence length keeping the int8 routing index on GPU before demoting to CPU."""
+
+    min_sparse_len: int | None = Field(default=None, ge=0)
+    """Sequence length threshold at or below which exact dense attention runs directly."""
+
+    skip_first_n_attn_layers: int | None = Field(default=None, ge=0)
+    """Number of leading discovered full-attention layers left as exact dense attention."""
+
+    top_p: float | None = Field(default=None, gt=0.0, le=1.0)
+    """Cumulative routing probability threshold in ``(0.0, 1.0]`` (``null`` uses fixed top-k)."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_shorthand(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return {"preset": value.strip().lower()}
+        return value
+
+    @field_validator("preset", mode="before")
+    @classmethod
+    def _normalize_preset(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
+
+    @field_validator(
+        "block_m",
+        "block_n",
+        "top_k_blocks",
+        "bulk_block_n",
+        "bulk_top_k",
+        "sink_blocks",
+        "local_blocks",
+        "tail_tokens",
+        "gpu_index_max_len",
+        "min_sparse_len",
+        "skip_first_n_attn_layers",
+        "top_p",
+        mode="before",
+    )
+    @classmethod
+    def _reject_bool_for_number(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            # Pydantic v2 only converts ValueError/AssertionError into ValidationError.
+            raise ValueError(f"expected a number, not boolean {value!r}")  # noqa: TRY004
+        return value
+
+    def overrides_dict(self) -> dict[str, Any]:
+        """Return explicit per-lever overrides declared in this block (excluding ``enabled``/``preset``)."""
+        return {
+            name: getattr(self, name)
+            for name in self.model_fields_set
+            if name not in ("enabled", "preset")
+            and (getattr(self, name) is not None or name == "top_p")
+        }
+
+
 class TrainingSettings(_Strict):
     """Trainer settings shared across methods. Omitted fields inherit sane method defaults."""
 
@@ -730,11 +849,50 @@ class TrainingSettings(_Strict):
     expandable_segments: bool | None = None
     """Enable PyTorch CUDA expandable allocator segments to reduce fragmentation."""
 
+    experts_in_4bit: bool | None = None
+    """Hold frozen stacked 3D MoE expert weights in 4-bit NF4 while keeping adapted linears in their declared dtype (CUDA)."""
+
+    moe_chunk_size: int | None = Field(default=None, ge=0)
+    """Optional sequence chunk size for sparse MoE MLP blocks to cap long-context backward VRAM (0 disables)."""
+
+    ple_cpu_offload: bool | None = None
+    """Keep frozen per-layer / n-gram embedding tables in host CPU RAM during CUDA training."""
+
     device: Literal["cpu", "mps", "cuda"] | None = None
     """Explicit training device, declared together with ``dtype``."""
 
     dtype: Literal["float32", "float16", "bfloat16"] | None = None
     """Explicit weight precision without autocast, declared together with ``device``."""
+
+    @field_validator("moe_chunk_size", mode="before")
+    @classmethod
+    def _reject_bool_moe_chunk_size(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            # Pydantic v2 only converts ValueError/AssertionError into ValidationError.
+            raise ValueError(  # noqa: TRY004
+                f"training.moe_chunk_size must be a non-negative integer, not {value!r}"
+            )
+        return value
+
+
+def run_dtype(declared: str | None, device: str, *, fast_bfloat16: bool) -> str | None:
+    """The precision a run's model loads, trains and is judged in, with no bf16 or fp16
+    autocast, where the run rather than the checkpoint sets it: ``training.dtype`` when
+    declared (on any device); else float32 where the run's device is the processor (``cpu``)
+    and PyTorch has no fast bfloat16 there (``fast_bfloat16``: ``hardware.processor_bfloat16``,
+    which every caller passes); else ``None``, which leaves it to the engine (float32 for full
+    weights, else the checkpoint's own). Measured on torch 2.13.0: one forward and backward
+    pass of a 1024-wide linear layer took 2,051 ms in bfloat16 against 235 ms in float32 on a
+    Ryzen 9 5900XT and 329 ms against 22 ms on an Apple M5 Pro (which has ARM's BF16
+    instructions), and a default LoRA run on the first logged no step in 14 minutes; on a Xeon
+    with Intel AMX the same run already worked in bfloat16 and trained no slower than in
+    float32 (``hardware.processor_bfloat16`` has the times), so it stays as it was. The one
+    rule: the engine reads it with the device it trains on
+    (``appliance.appliance_dtype``), the memory estimate with the device the machine gives
+    (``memory.settings_of``)."""
+    if declared is not None:
+        return declared
+    return "float32" if device == "cpu" and not fast_bfloat16 else None
 
 
 class LoRASettings(_Strict):
@@ -932,6 +1090,9 @@ class ApplianceRecipe(_Strict):
     eval: EvalSection | None = None
     export: ExportSection | None = None
     distributed: DistributedSection | None = None
+    open_dbsa: OpenDBSASection | None = None
+    """Optional Open-DBSA long-context sparse-attention block (preset name or config mapping)."""
+
     evaluation: RuntimeProfile | None = None
     probe_scores: ProbeScores | None = None
     named_recipes: NamedRecipes | None = None
@@ -1112,6 +1273,26 @@ class ApplianceRecipe(_Strict):
             raise ValueError(
                 f"training.expandable_segments is CUDA-only and cannot run on {settings.device!r}"
             )
+        if settings.experts_in_4bit is True:
+            if self.lora is None:
+                raise ValueError("training.experts_in_4bit: true requires a lora: adapter")
+            if settings.device not in (None, "cuda"):
+                raise ValueError(
+                    f"training.experts_in_4bit is CUDA-only and cannot run on {settings.device!r}"
+                )
+        if settings.ple_cpu_offload is True and settings.device not in (None, "cuda"):
+            raise ValueError(
+                f"training.ple_cpu_offload is CUDA-only and cannot run on {settings.device!r}"
+            )
+        if self.open_dbsa is not None and self.open_dbsa.enabled:
+            raise ValueError(
+                "open_dbsa is inference and no-grad evaluation only (its Triton kernel is "
+                "forward-only; enabling it on gradient-bearing training falls back to per-block "
+                "PyTorch gathers and OOMs on long sequences). Remove open_dbsa from training "
+                "recipes: use engine_args.fast_qsa: true for sparse long-context training, and "
+                'call actuator.enable_open_dbsa(model, actuator.OpenDBSAConfig.preset("balanced")) '
+                "for 24 GB long-context inference and evaluation."
+            )
         if settings.padding_free and settings.dtype == "float32" and settings.engine != "actuator":
             raise ValueError("training.padding_free with float32 requires training.engine: actuator")
         if (
@@ -1144,6 +1325,17 @@ class ApplianceRecipe(_Strict):
                 f"training.engine: {engine} trains LoRA adapters; add lora: {{}} or use "
                 "training.engine: actuator for full fine-tuning"
             )
+        if engine == "unsloth":
+            unsloth_unsupported = [
+                f"training.{k}"
+                for k in ("experts_in_4bit", "ple_cpu_offload")
+                if getattr(settings, k, None) is True
+            ]
+            if unsloth_unsupported:
+                raise ValueError(
+                    f"training.engine: unsloth cannot run with {', '.join(unsloth_unsupported)}; "
+                    "use training.engine: actuator or trl"
+                )
         if engine == "mlx":
             hard = [
                 f"training.{k}"
@@ -1181,7 +1373,11 @@ class ApplianceRecipe(_Strict):
                     f"from {FAST_PATH_PARTS}"
                 )
         owned_model = dict(OWNED_MODEL_ARGS)
-        if engine == "actuator" and self.engine_args.get("fast_attention", True):
+        if self.open_dbsa is not None and self.open_dbsa.enabled:
+            owned_model["attn_implementation"] = (
+                "open_dbsa (disable open_dbsa to pass attn_implementation)"
+            )
+        elif engine == "actuator" and self.engine_args.get("fast_attention", True):
             owned_model["attn_implementation"] = (
                 "engine_args.fast_attention (set fast_attention: false to pass attn_implementation)"
             )
@@ -1205,6 +1401,18 @@ class ApplianceRecipe(_Strict):
             for key in values
             if key in owned
         ]
+        if "vllm_gpu_memory_utilization" in self.trainer_args:
+            gpu_util = self.trainer_args["vllm_gpu_memory_utilization"]
+            if gpu_util is not None and (
+                isinstance(gpu_util, bool)
+                or not isinstance(gpu_util, (int, float))
+                or not math.isfinite(gpu_util)
+                or not (0.0 < float(gpu_util) <= 1.0)
+            ):
+                raise ValueError(
+                    "trainer_args.vllm_gpu_memory_utilization must be a finite number in (0, 1], "
+                    f"got {gpu_util!r}"
+                )
         if problems:
             raise ValueError("; ".join(problems))
 

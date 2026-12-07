@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { abortEverything, ActuatorClient, ApiError, loadConnection, saveConnection } from "./api";
 import { AddonSheet } from "./components/AddonSheet";
@@ -561,7 +564,7 @@ export function App() {
       live = false;
       clearTimeout(t);
     };
-  }, [client, request, usable, options, catalog]);
+  }, [client, request, usable, options, catalog, modelsChanged]);
 
   const startTraining = useCallback(async () => {
     if (!request.body || request.missing) return;

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 //! The local `actuator serve` the window talks to.
 //!
 //! - **Coming back.** A server holds its job folder's lock (`.serve.lock`,

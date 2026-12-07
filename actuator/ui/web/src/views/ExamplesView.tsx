@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 import { useEffect, useMemo, useRef, useState } from "react";
 import { KindOptionRows, useKindOptions } from "../components/KindOptions";
 import { Failure } from "../components/Refusal";

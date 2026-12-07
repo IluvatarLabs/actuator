@@ -25,11 +25,12 @@ changes it:
 * loss on a chat row's **last** message only (``tuner/datasets.py:67-77``), where TRL's
   assistant-only loss covers every assistant turn; the same on one-answer conversations;
 * every row but plain text framed by the model's chat template (``tuner/datasets.py:58-129``),
-  where the TRL engine frames a text prompt and completion so on SFT and distillation alone
-  (``appliance.frames_as_chat``) and trains other text prompts and answers as text; so a model
-  with no template is refused here (:func:`mlx_unavailable`): its prompt and completion rows
-  train on the TRL engine, and its conversation rows on none. The gate scores this engine's
-  held-out rows framed as it trains them (``eval.heldout.plan``);
+  unless most prompts already hold that template's chat markup (``appliance._kept_as_written``),
+  where SFT writes raw ``text`` rows (``TextDataset``) so the markup is not wrapped a second time
+  and DPO/ORPO/GRPO are refused in favour of the TRL engine; a model with no template is refused
+  here (:func:`mlx_unavailable`): its text-prompt rows train on the TRL engine, and its
+  conversation rows on none. The gate scores this engine's held-out rows framed as it trains
+  them (``eval.heldout.plan``);
 * no gradient clipping (``tuner/trainer.py:247-261``; transformers clips at 1.0);
 * whole batches only: each epoch leaves out its ``rows % batch`` longest rows
   (``tuner/trainer.py:112-139``).
@@ -114,6 +115,9 @@ MLX_IGNORED_KEYS: dict[str, str] = {
     "report_to": "external logger integrations are ignored by mlx-lm (metrics.jsonl is still written)",
     "enable_thinking": "template thinking toggle is left to the model's chat template on mlx-lm",
     "chat_template": "custom chat template cloning is left to the tokenizer on mlx-lm",
+    "experts_in_4bit": "CUDA bitsandbytes MoE expert quantization; ignored on Apple Silicon MLX",
+    "moe_chunk_size": "CUDA MoE MLP sequence chunking; ignored on Apple Silicon MLX",
+    "ple_cpu_offload": "CUDA host-offload setting; Apple Silicon uses unified memory",
 }
 """Recipe ``training:`` keys safely ignored on MLX with a transparent note in the receipt."""
 
@@ -469,9 +473,16 @@ def mlx_unavailable(recipe: ApplianceRecipe | None = None) -> str | None:
                     )
     if train.shape == "text":
         return None
-    from actuator.adapters.trl.appliance import has_chat_template
+    from actuator.adapters.trl.appliance import _kept_as_written, has_chat_template
 
     if has_chat_template(recipe):
+        if kind in LORA_KINDS and _kept_as_written(recipe):
+            return (
+                f"The prompts in your examples are already written with {recipe.model}'s chat "
+                f"markup, and the Mac engine's {kind.upper()} trainer (mlx-lm-lora) always wraps "
+                f"prompts in the chat template a second time. Train them as written with "
+                f"training.engine: trl."
+            )
         return None
     # The TRL engine keeps prompt and completion rows as text on such a model; conversation
     # rows have no text form on any engine (appliance._refuse_untemplated_conversations).
@@ -522,10 +533,8 @@ def parts_refusal(model: str) -> ActuatorRefusal | None:
     model alone, under its own weight names, so the result could be neither scored nor exported
     (the post-fuse name check, :func:`_foreign_layout`, is the backstop for any other layout). No
     other engine is chosen for such a model by itself, and none is offered as a remedy: the
-    general engine trains it on a Mac, but its memory estimate there fell short of a measured peak
-    (32.2 GiB against 22.7 GiB for ``google/gemma-4-E2B-it``), so a Mac would be told it fits and
-    then fail after a long download; the message names it, with that shortfall, for someone who
-    chooses it."""
+    general engine loads the model in 32-bit float on a Mac and needs substantially more memory
+    than the Mac engine; the message names it for someone who chooses it."""
     found: list[tuple[str, str]] = []
 
     def walk(node: Any, path: str) -> None:
@@ -548,9 +557,8 @@ def parts_refusal(model: str) -> ActuatorRefusal | None:
         f"config.json), and the Mac engine (training.engine: mlx) trains the language model "
         f"alone, so the trained model could not be scored or exported. Choose a text model, "
         f"train this one on a computer with an NVIDIA GPU, or train it on this Mac with "
-        f"--engine trl (training.engine: trl), which needs much more memory than the estimate "
-        f"shown for it on a Mac (32 GiB measured against an estimate of 23 GiB for "
-        f"google/gemma-4-E2B-it). The model was not downloaded.",
+        f"--engine trl (training.engine: trl), which loads the model in 32-bit float on this Mac "
+        f"and needs substantially more memory than the Mac engine. The model was not downloaded.",
         code="model_parts_unsupported",
         facts={"model": model, "parts": parts},
         remedies=({"choose": "model"},),
@@ -612,19 +620,33 @@ def train_to_artifact(
     model = pinned_snapshot(recipe.model, MLX_WEIGHTS)  # mlx-lm takes no revision
     trainer = "mlx-lm" if kind == "sft" else "mlx-lm-lora"
 
+    kept_as_written = False
+    as_written_fn = None
+    if kind == "sft" and train.shape == "prompt-completion":
+        from actuator.adapters.trl.appliance import (
+            _kept_as_written,
+            _say_templated,
+            as_written,
+        )
+
+        _say_templated(recipe)
+        if _kept_as_written(recipe):
+            kept_as_written = True
+            as_written_fn = lambda prompt: as_written(recipe, prompt)  # noqa: E731
+
     artifact = Path(out_dir) / SCORED_EXPORT
     try:
         with tempfile.TemporaryDirectory(prefix=f"actuator-{recipe.run.id}-mlx-") as scratch:
             work = Path(scratch)
             data = work / "data"
             data.mkdir()
-            _write_rows(data / "train.jsonl", train, kind)
+            _write_rows(data / "train.jsonl", train, kind, as_written=as_written_fn)
             # mlx-lm stops on a validation set smaller than one batch
             # (tuner/trainer.py:118-122) and trains without one when valid.jsonl is absent
             # (tuner/datasets.py:327-330); mlx-lm-lora reads the same files
             # (trainer/datasets.py:724-738) and validates only a non-empty set.
             if dev is not None and len(dev.rows) >= batch:
-                _write_rows(data / "valid.jsonl", dev, kind)
+                _write_rows(data / "valid.jsonl", dev, kind, as_written=as_written_fn)
             base, quantization = model, None
             if recipe.quantization == "affine4":
                 # QLoRA: the adapter trains on mlx-lm's own 4-bit copy of the base (LoRA wraps
@@ -696,8 +718,9 @@ def train_to_artifact(
                 # completion-only default on prompt-completion rows), a conversation's reply
                 # unless training.assistant_only_loss is false, and every token of plain text,
                 # which has no prompt (mlx-lm refuses to mask one, tuner/datasets.py:197-199).
-                mask_prompt = train.shape == "prompt-completion" or (
-                    train.shape == "messages" and settings.assistant_only_loss is not False
+                mask_prompt = (not kept_as_written) and (
+                    train.shape == "prompt-completion"
+                    or (train.shape == "messages" and settings.assistant_only_loss is not False)
                 )
                 config.update(
                     fine_tune_type="lora",
@@ -882,24 +905,38 @@ def _schedule(recipe: ApplianceRecipe) -> tuple[dict[str, Any] | None, int]:
     return schedule, warmup
 
 
-def _write_rows(path: Path, read: Validated, kind: str) -> None:
+def _write_rows(
+    path: Path,
+    read: Validated,
+    kind: str,
+    *,
+    as_written: Any = None,
+) -> None:
     """JSON Lines in the trainer's formats: mlx-lm's for SFT (``chat``, ``completions``,
     ``text``; LORA.md:193-289), mlx-lm-lora's for DPO, ORPO and GRPO (:func:`_lora_row`).
 
     An SFT row is first put in TRL's conversational form (``actuator.data.rows.conversational``),
     the form mlx-lm trains every prompt and completion in (``tuner/datasets.py:87-131``), on the
-    chat template :func:`mlx_unavailable` made sure of for every shape but text. The data step's rows already
-    use mlx-lm's field names. One mapping: a conversational prompt-completion row (``prompt``
-    and ``completion`` lists of turns) is one chat, its completion last, since mlx-lm frames a
-    ``prompt`` as one user turn's text; with ``mask_prompt`` mlx-lm then masks all but that last
-    message (``tuner/datasets.py:67-77``), the tokens it would mask on the row as a completion
-    (``:109-129``)."""
+    chat template :func:`mlx_unavailable` made sure of for every shape but text — except when
+    ``as_written`` is given (the prompts already hold the model's chat markup), where each
+    prompt-completion row is written as raw ``text`` (``TextDataset``) so mlx-lm encodes it as
+    written without wrapping it in the chat template a second time. One mapping: a conversational
+    prompt-completion row (``prompt`` and ``completion`` lists of turns) is one chat, its
+    completion last, since mlx-lm frames a ``prompt`` as one user turn's text; with
+    ``mask_prompt`` mlx-lm then masks all but that last message (``tuner/datasets.py:67-77``),
+    the tokens it would mask on the row as a completion (``:109-129``)."""
     from actuator.data.rows import conversational
 
     with path.open("w", encoding="utf-8") as stream:
         for row in read.rows:
             if kind != "sft":
                 row = _lora_row(row, read.shape)  # every row fits: mlx_unavailable asked
+            elif (
+                as_written is not None
+                and isinstance(row.get("prompt"), str)
+                and isinstance(row.get("completion"), str)
+            ):
+                row = {"text": as_written(row["prompt"]) + row["completion"]}
             else:
                 row = conversational(row, read.shape)
                 if isinstance(row.get("prompt"), list) and isinstance(row.get("completion"), list):

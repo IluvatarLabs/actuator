@@ -7,7 +7,7 @@ GGUF converter imports), ``eval`` (lm-eval, for ``--eval lm-eval:<task>``) and `
 for ``actuator search``) on every computer; ``mlx`` (mlx-lm, the Mac engine) on an Apple Silicon
 Mac; ``cuda`` (Liger, the Hub's FlashAttention kernels, bitsandbytes, flash-linear-attention,
 torchao) where the run sees an NVIDIA GPU; and llama.cpp's GGUF converter and ``llama-quantize``
-at the installer's pinned release, for ``actuator export --gguf`` and Ollama, installed by the one
+at Actuator's pinned release, for ``actuator export --gguf`` and Ollama, installed by the one
 rule an export that finds none fetches them by (``actuators/_gguf_tools``). The installer's
 other two are left out: ``app`` serves the screens, so it is installed wherever this is asked,
 and ``vllm`` only speeds up GRPO's generation, which TRL does without it.
@@ -201,16 +201,16 @@ def tools_installed() -> bool:
 
 
 def tools_published() -> bool:
-    """Whether llama.cpp publishes its tools for this platform, so the engine add-on installs
-    them here (``_gguf_tools.tools_published``)."""
+    """Whether Actuator pins llama.cpp's prebuilt tools for this platform, so the engine add-on
+    installs them here (``_gguf_tools.tools_published``)."""
     from actuator.actuators._gguf_tools import tools_published as published
 
     return published()
 
 
 def tools_missing() -> bool:
-    """Whether llama.cpp publishes its tools for this platform and they are not installed: what
-    the engine add-on would install for ``actuator export --gguf``."""
+    """Whether Actuator pins llama.cpp's prebuilt tools for this platform and they are not
+    installed: what the engine add-on would install for ``actuator export --gguf``."""
     return tools_published() and not tools_installed()
 
 
@@ -226,7 +226,7 @@ def install_tools(say: Callable[[str], None]) -> None:
     none makes (``_gguf_tools.ensure_tools``: the release's CPU build of ``llama-quantize``,
     checked against the sha256 its release publishes, and the converter's parts of the pinned
     commit, each file checked against its git hash). Raises :class:`OSError` with the reason on
-    any failure, offline mode included; a platform llama.cpp publishes no build for is said and
+    any failure, offline mode included; a platform Actuator pins no build for is said and
     skipped."""
     from actuator.actuators._gguf_tools import ensure_tools
 

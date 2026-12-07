@@ -55,8 +55,6 @@ from actuator.errors import (
     relay_refusal,
     write_refusal,
 )
-from actuator.server import cli as serve_cli
-
 
 def _load_optional_cli(module_name: str, command: str, help_text: str) -> Any:
     """Import a subpackage CLI module, degrading gracefully if a sibling lane is unmerged."""
@@ -96,6 +94,16 @@ def _search_cli() -> Any:
         "search",
         "search training hyperparameters with Optuna and report the best candidate",
     )
+
+
+# `actuator serve` and `actuator ui` live in actuator/server, which with Actuator Studio is under
+# the AGPL (NOTICE). The rest of the command line is Apache-2.0 and runs in a copy without that
+# folder, where the two commands say they are unavailable.
+serve_cli = _load_optional_cli(
+    "actuator.server.cli",
+    "serve",
+    "serve the Actuator Studio web app and FastAPI + SSE Job API",
+)
 
 __all__ = [
     "COMMANDS",
@@ -472,8 +480,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="REWARD",
         help=(
-            "reward for GRPO prompts: trl:accuracy_reward, format-invariants, judge:<model>, "
-            "or FILE.py:FUNCTION (comma-separated, optional =WEIGHT)"
+            "reward for GRPO prompts: verifier:multidoc, trl:accuracy_reward, format-invariants, "
+            "judge:<model>, or FILE.py:FUNCTION (comma-separated, optional =WEIGHT)"
         ),
     )
     train.add_argument(
@@ -1856,8 +1864,10 @@ def _train(args: Any, preview: dict[str, Any] | None = None) -> int:
                 print(f"# The run directory is {out} (no --out was given; --out DIR chooses one).\n")
             if one_card:
                 print(f"# {one_card}\n")
+            for line in _processor_note(recipe):
+                print(f"# {line}\n")
             try:
-                print(memory.describe(document), end="")
+                print(memory.describe(document, gpus=args.gpus), end="")
             except Exception as exc:  # noqa: BLE001
                 reason = " ".join(str(exc).split())
                 print(f"# memory estimate unavailable: {type(exc).__name__}: {reason}\n")
@@ -1877,7 +1887,17 @@ def _train(args: Any, preview: dict[str, Any] | None = None) -> int:
         print(text, end="")
         print(f"\n  wrote {path}")
     else:
-        plan = _plan(recipe, out, " and ".join(args.data), args.gpus, [cli for cli, _ in notices])
+        from actuator.recipes import pipeline as _pipeline
+
+        held = _pipeline.plan_held_out(recipe, read_hub=False) if eval_mode == "none" else None
+        plan = _plan(
+            recipe,
+            out,
+            " and ".join(args.data),
+            args.gpus,
+            [cli for cli, _ in notices],
+            held=held,
+        )
         for line in [*plan, *labelled("Recipe", [f"{path} (every setting, with the reason for it)"])]:
             print(line)
         if one_card:
@@ -2018,8 +2038,10 @@ def _train_dry_run(
                 print(f"# Suggested output directory: {out} (--out DIR chooses another).\n")
             if one_card:
                 print(f"# {one_card}\n")
+            for line in _processor_note(recipe):
+                print(f"# {line}\n")
             try:
-                print(memory_mod.describe(runnable_doc), end="")
+                print(memory_mod.describe(runnable_doc, gpus=args.gpus), end="")
             except Exception as exc:  # noqa: BLE001
                 reason = " ".join(str(exc).split())
                 print(f"# memory estimate unavailable: {type(exc).__name__}: {reason}\n")
@@ -2560,6 +2582,10 @@ def _cmd_run(args: Any) -> int:
                 gpus = getattr(args, "gpus", None) or 1
                 for line in _plan(recipe, run_dir, None, gpus, held=args.held_out):
                     print(line, flush=True)
+            elif not by_train:
+                # --verbose prints no plan; a run that trains on the processor still says so, once.
+                for line in _processor_note(recipe):
+                    print(line, flush=True)
 
         args.plan_run = plan_run
     with launch.stops_on_sigterm():
@@ -2727,7 +2753,11 @@ def _cmd_run_dry_run(
         # them (a check asked for and impossible is refused now); a Hub dataset is read when
         # the run starts.
         held = pipeline.plan_held_out(recipe, read_hub=False)
-        said = [*pipeline.check_summary(recipe, held), *pipeline.outside_calls(recipe, held)]
+        said = [
+            *pipeline.check_summary(recipe, held),
+            *pipeline.outside_calls(recipe, held),
+            *_processor_note(recipe),
+        ]
     except ModuleNotFoundError:
         _namespace_recipe_from_dict(raw, source=str(recipe_path))
 
@@ -2736,6 +2766,25 @@ def _cmd_run_dry_run(
         print(f"# {line}")
     print("# Dry run (read-only): nothing was written to disk.")
     return EXIT_OK
+
+
+PROCESSOR_NOTE = (
+    "Training runs on the processor: Actuator found no graphics card it can train on. It works "
+    "but is slow, and it is not recommended for more than the built-in sample or the smallest "
+    "model; for real training, use a computer with an NVIDIA graphics card or an Apple silicon Mac."
+)
+
+
+def _processor_note(recipe: Any) -> list[str]:
+    """:data:`PROCESSOR_NOTE` where the run trains on the processor because this computer has no
+    graphics card it can train on (``hardware.detect`` gives ``cpu``: no NVIDIA driver, or every
+    card hidden by ``CUDA_VISIBLE_DEVICES``), by :func:`_plan`'s own rule for where it trains;
+    else nothing (a graphics card, or this Mac through mlx or ``training.device: mps``)."""
+    from actuator.recipes import hardware
+
+    settings = getattr(recipe, "trainer_settings", None)
+    mac = getattr(settings, "engine", None) == "mlx" or getattr(settings, "device", None) == "mps"
+    return [PROCESSOR_NOTE] if not mac and hardware.detect().kind == "cpu" else []
 
 
 def _plan(
@@ -2788,6 +2837,7 @@ def _plan(
         where = "this Mac"
     elif getattr(settings, "device", None) == "cpu" or hardware.detect().kind != "cuda":
         where = "this computer's processor (CPU)"
+        notes += _processor_note(recipe)
     else:
         from actuator.cli import launch
 

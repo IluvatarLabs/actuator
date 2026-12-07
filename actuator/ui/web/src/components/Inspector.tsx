@@ -1,8 +1,11 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useApp } from "../context";
 import { examplesName, keyFlag, SAMPLE_SPEC } from "../draft";
 import { readRun, runName } from "../run";
-import { groupOptions, groupTitle, isSetting, optionHelp, optionLabel, optionMap, showValue } from "../settings";
+import { groupOptions, groupTitle, isSetting, optionForMachine, optionHelp, optionLabel, optionMap, showValue } from "../settings";
 import { errorText, formatGib, words } from "../strings";
 import type { JobSummary, SetupDraft, TrainOption, TrainPreviewResponse, ValidateResponse } from "../types";
 import { Failure, RecipeCheck, type Where } from "./Refusal";
@@ -127,7 +130,7 @@ function PlanText({ title, text, empty }: { title: string; text: string | null; 
 
 /** Every setting, grouped, with its default, the plan's reason, Reset, and memory cost. */
 function DraftSettings({ draft, setDraft, preview, focus, onFocused }: InspectorProps & { draft: SetupDraft }) {
-  const { options, everySetting } = useApp();
+  const { options, doctor, catalog, everySetting } = useApp();
   const [query, setQuery] = useState("");
 
   const planned = useMemo(() => {
@@ -189,6 +192,7 @@ function DraftSettings({ draft, setDraft, preview, focus, onFocused }: Inspector
           <div className="setting-list">
             {opts.map((o) => {
               const value = draft.values[o.name];
+              const shownOpt = optionForMachine(o, doctor, catalog, value);
               const plan = planned.get(o.flag);
               const cost = costs.get(o.flag);
               return (
@@ -203,7 +207,7 @@ function DraftSettings({ draft, setDraft, preview, focus, onFocused }: Inspector
                       </button>
                     )}
                   </div>
-                  <SettingControl id={`insp-${o.name}`} opt={o} value={value} onChange={(v) => set(o.name, v)} label={optionLabel(o)} />
+                  <SettingControl id={`insp-${o.name}`} opt={shownOpt} value={value} onChange={(v) => set(o.name, v)} label={optionLabel(o)} />
                   <div className="setting-notes">
                     {everySetting && <code>{o.flag}</code>}
                     {o.default != null && o.type !== "switch" && <span>Default {showValue(o.default)}</span>}

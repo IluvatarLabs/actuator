@@ -18,8 +18,8 @@ Reproduction of a run's scores from its exported artifact holds when ``--device`
 ``--dtype`` are the run's scoring numerics: the ``device`` and ``dtype`` its
 ``reference-*.json`` records (the evaluation profile's when one is declared, else the
 training device and the dtype the untouched model loaded in: the declared
-``training.dtype`` or ``sft.dtype``, float32 on MPS when none is, else the checkpoint's
-own), which the receipt's ship-gate evidence records as
+``training.dtype`` or ``sft.dtype``, float32 on MPS and on a CPU slow in bfloat16 when none is,
+else the checkpoint's own), which the receipt's ship-gate evidence records as
 ``numerics``, with the profile's ``--max-new-tokens`` and chat-template
 setting and its batch size (prompts are generated in left-padded batches: ``--batch-size``
 at the receipt's ``numerics.batch_size``, the batch the run's measurements used: its
