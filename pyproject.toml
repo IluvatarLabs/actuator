@@ -42,9 +42,9 @@ app = [
 ]
 # Core PyTorch + Transformers + TRL training and chat stack.
 trl = [
-  "torch>=2.13,<2.15",
-  "transformers[serving]>=5.15,<5.16",
-  "trl[vlm]>=1.14,<1.15",
+  "torch>=2.13,<2.16",
+  "transformers[serving]>=5.15,<5.27",
+  "trl[vlm]>=1.14,<1.20",
   "datasets>=4.7,<6",
   "accelerate>=1.15,<2",
   "peft>=0.18.0",
@@ -79,7 +79,7 @@ vllm = [
 ]
 # Docker container RL task sets (`actuator train harbor:<dataset>`).
 harbor = [
-  "trl[harbor]>=1.14,<1.15; platform_system == 'Linux' and python_version >= '3.12'",
+  "trl[harbor]>=1.14,<1.20; platform_system == 'Linux' and python_version >= '3.12'",
 ]
 # Core trainer + native Apple Silicon training & evaluation (`--engine mlx`).
 mlx = [
