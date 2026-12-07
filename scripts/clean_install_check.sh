@@ -5,8 +5,8 @@
 # scripts/install.sh, at the versions the repository's uv.lock records, and run its GGUF
 # export with no --converter and the import of the engine extra it adds; record every
 # command's argv, exit code, expected exit code and seconds in <tmp>/clean-install.json.
-# Exits nonzero if any step's exit code is not the one expected. .github/workflows/ci.yml
-# runs it on Linux and macOS.
+# Exits nonzero if any step's exit code is not the one expected. Run it by hand before a
+# release, on Linux and on a Mac.
 #
 #   bash scripts/clean_install_check.sh [--python <interpreter>] [--keep]
 #
