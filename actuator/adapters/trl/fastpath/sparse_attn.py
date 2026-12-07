@@ -250,7 +250,7 @@ def _validate_top_p(top_p: float | None) -> float | None:
     if top_p is None:
         return None
     if isinstance(top_p, bool) or not isinstance(top_p, (int, float)):
-        raise ValueError(f"top_p must be None or a float in (0.0, 1.0], got {top_p!r}")
+        raise ValueError(f"top_p must be None or a float in (0.0, 1.0], got {top_p!r}")  # noqa: TRY004
     val = float(top_p)
     if not math.isfinite(val) or not (0.0 < val <= 1.0):
         raise ValueError(f"top_p must be in (0.0, 1.0], got {top_p!r}")
@@ -2412,11 +2412,15 @@ def _make_structural_forward(
         past_key_values: Any = None,
         past_key_value: Any = None,
         cache_position: torch.Tensor | None = None,
+        cache: Any = None,
         **kwargs: Any,
     ) -> Any:
         import torch
 
         del kwargs
+        # transformers 5.24 renamed the attention forward's ``past_key_values`` to ``cache``.
+        if cache is None:
+            cache = past_key_values if past_key_values is not None else past_key_value
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, head_dim)
         gate: torch.Tensor | None = None
@@ -2456,7 +2460,6 @@ def _make_structural_forward(
             cos, sin = position_embeddings
             q, k = _apply_rotary_pos_emb(q, k, cos, sin)
 
-        cache = past_key_values if past_key_values is not None else past_key_value
         is_final_chunk = bool(getattr(model, _FINAL_CHUNK_ATTR, True))
         cfg = state.config
 
@@ -2919,12 +2922,13 @@ def _make_passthrough_forward(
     slot_key: int,
     state: _OpenDBSAModelState,
 ) -> Any:
-    """Wrap an HF attention ``forward`` to record active ``past_key_values`` identity per call."""
+    """Wrap an HF attention ``forward`` to record the active cache's identity per call (named
+    ``cache`` from transformers 5.24, ``past_key_values`` or ``past_key_value`` before)."""
     cache_pos_idx: int | None = None
     try:
         params = list(inspect.signature(orig_fn).parameters.values())
         for idx, param in enumerate(params):
-            if param.name in ("past_key_values", "past_key_value") and param.kind in (
+            if param.name in ("cache", "past_key_values", "past_key_value") and param.kind in (
                 inspect.Parameter.POSITIONAL_ONLY,
                 inspect.Parameter.POSITIONAL_OR_KEYWORD,
             ):
@@ -2934,7 +2938,9 @@ def _make_passthrough_forward(
         cache_pos_idx = None
 
     def _wrapped(*args: Any, **kwargs: Any) -> Any:
-        cache_obj = kwargs.get("past_key_values")
+        cache_obj = kwargs.get("cache")
+        if cache_obj is None:
+            cache_obj = kwargs.get("past_key_values")
         if cache_obj is None:
             cache_obj = kwargs.get("past_key_value")
         if cache_obj is None and cache_pos_idx is not None and len(args) > cache_pos_idx:

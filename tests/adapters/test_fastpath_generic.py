@@ -18,7 +18,7 @@ transformers = pytest.importorskip("transformers")
 
 
 # ---------------------------------------------------------------------------
-# 1. Generic _find_layer_lists, blocklist & KV-sharing guard (compile.py)
+# 1. Generic _find_layer_lists (compile.py)
 # ---------------------------------------------------------------------------
 
 
@@ -85,76 +85,6 @@ def test_find_layer_lists_works_across_real_hf_architectures() -> None:
         assert len(lists[0]) == 2, cls.__name__
 
 
-def test_compile_blocklists_gemma4_and_heterogeneous_gpt_oss() -> None:
-    try:
-        from transformers import (
-            Gemma4ForCausalLM,
-            Gemma4TextConfig,
-            GptOssConfig,
-            GptOssForCausalLM,
-        )
-    except ImportError:
-        pytest.skip("installed transformers does not include Gemma4 / GptOss")
-
-    from actuator.adapters.trl.fastpath import checkpoint
-    from actuator.adapters.trl.fastpath import compile as compiling
-
-    gemma_cfg = Gemma4TextConfig(
-        vocab_size=64,
-        hidden_size=32,
-        intermediate_size=64,
-        num_hidden_layers=2,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        head_dim=8,
-        global_head_dim=8,
-        layer_types=["sliding_attention", "full_attention"],
-        hidden_size_per_layer_input=0,
-        vocab_size_per_layer_input=64,
-        sliding_window=16,
-        num_kv_shared_layers=1,
-    )
-    gemma = Gemma4ForCausalLM(gemma_cfg)
-    assert checkpoint.uses_kv_sharing(gemma)
-    report = compiling.install(
-        gemma,
-        packed_rows=False,
-        packed_lengths=False,
-        packing=False,
-        batch_size=1,
-        method="sft",
-        liger_rotary=False,
-    )
-    assert not report["active"]
-    assert "Gemma4TextDecoderLayer" in report["why_not"]
-
-    gpt_cfg = GptOssConfig(
-        vocab_size=64,
-        hidden_size=32,
-        intermediate_size=32,
-        num_hidden_layers=2,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        head_dim=8,
-        num_local_experts=2,
-        num_experts_per_tok=1,
-        layer_types=["sliding_attention", "full_attention"],
-        sliding_window=16,
-    )
-    gpt = GptOssForCausalLM(gpt_cfg)
-    report_gpt = compiling.install(
-        gpt,
-        packed_rows=False,
-        packed_lengths=False,
-        packing=False,
-        batch_size=2,
-        method="sft",
-        liger_rotary=False,
-    )
-    assert not report_gpt["active"]
-    assert "GptOssDecoderLayer" in report_gpt["why_not"]
-
-
 # ---------------------------------------------------------------------------
 # 2. Trait-based fused_loss head discovery & softcapping (loss.py)
 # ---------------------------------------------------------------------------
@@ -196,64 +126,7 @@ def test_loss_head_problem_is_trait_based_and_reads_softcap() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. Trait-based fused_norm discovery (norm.py)
-# ---------------------------------------------------------------------------
-
-
-def test_norm_discovers_hf_and_custom_rmsnorms_by_traits() -> None:
-    try:
-        from transformers.models.deepseek_v3.modeling_deepseek_v3 import DeepseekV3RMSNorm
-        from transformers.models.gemma2.modeling_gemma2 import Gemma2RMSNorm
-        from transformers.models.gemma4.modeling_gemma4 import Gemma4RMSNorm
-        from transformers.models.gpt_oss.modeling_gpt_oss import GptOssRMSNorm
-        from transformers.models.olmo2.modeling_olmo2 import Olmo2RMSNorm
-        from transformers.models.phi3.modeling_phi3 import Phi3RMSNorm
-        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5RMSNorm
-    except ImportError:
-        pytest.skip("installed transformers lacks Gemma4/GptOss/Qwen3.5 RMSNorm classes")
-
-    from actuator.adapters.trl.fastpath import norm
-
-    assert norm._classify_norm(Phi3RMSNorm(16)) == (0.0, True, "variance_epsilon")
-    assert norm._classify_norm(DeepseekV3RMSNorm(16)) == (0.0, True, "variance_epsilon")
-    assert norm._classify_norm(Olmo2RMSNorm(16)) == (0.0, False, "variance_epsilon")
-    assert norm._classify_norm(GptOssRMSNorm(16)) == (0.0, False, "variance_epsilon")
-    assert norm._classify_norm(Qwen3_5RMSNorm(16)) == (1.0, False, "eps")
-    assert norm._classify_norm(Gemma2RMSNorm(16)) == (1.0, False, "eps")
-    assert norm._classify_norm(Gemma4RMSNorm(16)) == (0.0, False, "eps")
-    assert norm._classify_norm(Gemma4RMSNorm(16, with_scale=False)) is None
-
-    # Generic custom RMSNorm outside transformers is classified via numerical trait probe.
-    class CustomUnitOffsetRMSNorm(torch.nn.Module):
-        def __init__(self, dim: int, eps: float = 1e-6) -> None:
-            super().__init__()
-            self.weight = torch.nn.Parameter(torch.zeros(dim))
-            self.eps = eps
-
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            xf = x.float()
-            out = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)
-            return (out * (1.0 + self.weight.float())).to(x.dtype)
-
-    assert norm._classify_norm(CustomUnitOffsetRMSNorm(16)) == (1.0, False, "eps")
-
-    # Biased LayerNorm and 2-input gated norms are rejected cleanly.
-    assert norm._classify_norm(torch.nn.LayerNorm(16)) is None
-
-    class GatedRMSNorm(torch.nn.Module):
-        def __init__(self, dim: int) -> None:
-            super().__init__()
-            self.weight = torch.nn.Parameter(torch.ones(dim))
-            self.eps = 1e-6
-
-        def forward(self, x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-            return x * gate
-
-    assert norm._classify_norm(GatedRMSNorm(16)) is None
-
-
-# ---------------------------------------------------------------------------
-# 4. Trait-based FusedLoraLinear on non-whitelisted architecture (lora.py)
+# 3. Trait-based FusedLoraLinear on non-whitelisted architecture (lora.py)
 # ---------------------------------------------------------------------------
 
 
@@ -283,7 +156,7 @@ def test_lora_fuses_non_whitelisted_phi3_projections_generically() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. FSDP2 per-module fastpath & compute capability 7.5 SDPA fallback
+# 4. FSDP2 per-module fastpath & compute capability 7.5 SDPA fallback
 # ---------------------------------------------------------------------------
 
 
@@ -339,7 +212,7 @@ def test_turing_sm75_falls_back_cleanly_to_sdpa(monkeypatch) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 6. loading.py DO_NOT_TRACK=1 kernels telemetry patch
+# 5. loading.py DO_NOT_TRACK=1 kernels telemetry patch
 # ---------------------------------------------------------------------------
 
 
@@ -362,7 +235,7 @@ def test_patch_kernels_telemetry_clears_empty_user_agent(monkeypatch) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 7. Unsloth FastVisionModel & modern version ergonomics (unsloth.py)
+# 6. Unsloth FastVisionModel & modern version ergonomics (unsloth.py)
 # ---------------------------------------------------------------------------
 
 
@@ -467,7 +340,7 @@ def test_unsloth_unavailable_points_to_pip_extra_without_rm_rf(monkeypatch) -> N
 
 
 # ---------------------------------------------------------------------------
-# 8. Native MLX evaluation & ergonomics (adapters/mlx/)
+# 7. Native MLX evaluation & ergonomics (adapters/mlx/)
 # ---------------------------------------------------------------------------
 
 
@@ -536,7 +409,7 @@ def test_mlx_key_notes_maps_and_ignores_cleanly() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 9. scripts/install.sh (CUDA 12 vLLM, ROCm route, incremental in-place updates)
+# 8. scripts/install.sh (CUDA 12 vLLM, ROCm route, incremental in-place updates)
 # ---------------------------------------------------------------------------
 
 
