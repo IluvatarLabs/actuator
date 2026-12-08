@@ -52,7 +52,7 @@ uv pip install --python "$HOME/Library/Application Support/ai.iluvatarlabs.actua
 The build scripts keep the building machine's folder and account names out of the app. The release workflow builds nothing unless `desktop/src-tauri/tauri.conf.json`, `desktop/src-tauri/Cargo.toml` (and its lock), `desktop/package.json` and `pyproject.toml` name one version and a pushed tag is `v` + that version, since the app installs its Python side from that tag:
 
 ```bash
-python3 desktop/scripts/check_versions.py --tag v0.2.3
+python3 desktop/scripts/check_versions.py --tag v0.2.4
 ```
 
 ### macOS (`arm64` `.dmg`)

@@ -169,7 +169,7 @@ Browse the documentation at **[iluvatarlabs.com/actuator/docs/quickstart](https:
 | [Python SDK & Automation](docs/python-sdk.md) | `actuator.train()`, `actuator.run()`, FastAPI SSE API, exit codes, and `actuator agent-docs` |
 | [Catastrophic Forgetting Study](docs/forgetting-study.md) | 2-seed `Qwen2.5-7B-Instruct` `ifeval` preservation study (Adaptive KL vs. plain baselines) |
 | [Full Navigation Hub](docs/usage.md) | Complete CLI verb index and links to every reference page |
-| [Changelog](CHANGELOG.md) | Release history (`v0.2.0` through `v0.2.3`) and verified benchmarks |
+| [Changelog](CHANGELOG.md) | Release history (`v0.2.0` through `v0.2.4`) and verified benchmarks |
 
 ---
 

@@ -64,7 +64,7 @@ Setup's **Basic** view shows the few settings most runs need, **Advanced** shows
 
 When a run ends, the **Verdict** stage says whether your model is better than the model it started from, on examples held back from training: how many came out better, the same and worse. Both models also answer a few of those questions, and each answer is checked for being blank, repeating itself, being unreadable or not stopping. If your model's answers fail that check, the headline says which and on how many, and the result is not counted as better. Where no answers were checked (examples with no questions), the Verdict says the result rests on fit alone.
 
-- **Held-Back Examples** lists them, with both answers for the first few. Filter them by Better, Same or Worse.
+- **Held-Back Examples** lists them, one row each, with both answers for the first few. Open a row to read the expected answer and the two replies side by side; **Raw** shows the exact text. Filter them by Better, Same or Worse.
 - **Ask Both in Chat** asks the original and your model the same question.
 - **The numbers behind it** shows the average change, which direction is better, and how likely the result is to be chance.
 

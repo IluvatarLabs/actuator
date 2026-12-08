@@ -4,6 +4,28 @@ All notable changes to Actuator (`actuator-train` on PyPI; `import actuator`; `a
 
 ---
 
+## v0.2.4
+
+Actuator `0.2.4` switches to open-source licensing (Apache-2.0 core + AGPL-3.0 Studio/Desktop), fixes default training on CPU-only machines, supports `torch 2.15` and `transformers 5.26` at full speed, polishes the Desktop App, adds long-context client and MoE memory levers, and prepares PyPI-clean packaging.
+
+### Licence & Packaging
+- **Open-source dual licence:** Core CLI, Python SDK, training engines, and recipes are now under **Apache-2.0** (`LICENSE`); Actuator Studio (`actuator/server/`, `actuator/ui/web/`, `actuator/ui/static/`, `desktop/`, `tests/server/`) is under **AGPL-3.0-only** (`COPYING`), declared in `NOTICE` and `pyproject.toml` (`Apache-2.0 AND AGPL-3.0-only`). Earlier releases used PolyForm Noncommercial 1.0.0.
+- **Newer PyTorch & Transformers at full speed:** Supports `torch>=2.13,<2.16` and `transformers>=5.15,<5.27` (keeping `trl>=1.14,<1.15`). Hugging Face Hub kernels stay off unless explicitly requested (`model_args: {use_kernels: true}` or `--model-args '{"use_kernels": true}'`), preserving compiled-layer and fused-norm speed on `transformers 5.26`; a Hub kernel that cannot load is reported once and falls back cleanly.
+- **PyPI-clean metadata & consolidated docs:** Removed direct-URL optional extras (`grammar`, `heretic`) from `pyproject.toml`, consolidated release notes into `CHANGELOG.md`, and trimmed unused catalog, server, and CLI paths.
+
+### Desktop App & Studio UX
+- **Full-height Inspector & narrow-window Setup:** In wide windows the Inspector runs full-height beside the top bar (draggable by its header in the desktop app) and fits all four run tabs; in narrow windows it floats below the top bar without covering **Start Training**. Setup fits down to `900 px` wide without clipping selects, grouping unsupported models under a clear heading.
+- **Redesigned Held-Back Examples & Verdict details:** Held-back examples render as compact collapsible rows with Better/Same/Worse marks, side-by-side formatted replies, a **Raw** toggle, **Expand All**, **Show full reply**, folded reasoning, and 20-item pages (also applied to Compare Runs). Verdict details use readable label-value lists, the full report has a **Copy** button, and resumed runs name their starting model.
+- **Reliability & plain wording:** Removing a finished run no longer blocks while another run in the project trains; Compare with Original preserves the trained reply if the original fails; the Training Engine picker shows only engines this machine can run; Run Preview fetches Hub metadata asynchronously without blocking; renamed projects preserve retired run numbers; failed runs fold console output under **Last lines printed**; post-training scoring shows active phases (`download`, `measure_original`, `train`, `measure_trained`, `save`, `export`). Removed unused `GET /v0/models/memory` and deprecated server endpoints.
+
+### CPU Runs, Training, Evaluation & RL
+- **Default CPU runs work in `float32` + standing warning:** On machines without a usable GPU (except Intel AMX processors with fast `bfloat16`), recipes without an explicit `training.dtype` load, train, and evaluate in `float32` while keeping merged exports in the checkpoint's dtype. Studio (`Setup`, `This Computer`, running jobs) and CLI (`train`, `run`, `validate`, `--dry-run`) display a persistent note explaining that CPU training is slow and recommending an NVIDIA GPU or Apple Silicon Mac; on Macs, recipes naming no device explain how to enable `device: mps` or `engine: mlx`.
+- **Chat framing, MLX, dry-run & memory honesty:** DPO, KTO, ORPO, GRPO, and reward runs now frame text prompts through the chat template; MLX no longer double-wraps chat-formatted prompts (refusing DPO/ORPO/GRPO on pre-wrapped prompts with a pointer to the general engine); held-back shares below 5 note the 5-row floor; `actuator train --dry-run` refuses models that cannot fit and warns on batch-only overflow; `--no-eval` shows local example counts in the run plan's `Data:` line; `actuator run --dry-run` enforces offline hardware/lever refusals before download; reasoning scans bound at 200,000 rows; memory estimates cover per-layer embeddings, double-width MLPs, and Mac MPS `float32`.
+- **Long-context client, MoE & async GRPO:** Added `actuator.LongContextClient` (with opt-in `server_context_tokens` evidence-checked whole-document fallback when passed via `ask(document, question=...)` or `context_text=`, and explicit subprocess trust boundaries for `hybrid`/`native_repl` modes), MoE memory levers (`training.experts_in_4bit`, `training.moe_chunk_size`), and explicit async GRPO `trainer_args.loss_type` validation (`icepop` default plus `ipo`, `ppo`, `cispo`, `dapo`, `dr_grpo`; unknown names refused before download).
+- **Hardened `env:python-exec`:** Added fail-closed opt-in Docker isolation (`ACTUATOR_PYTHON_EXEC_DOCKER=1`, `ACTUATOR_PYTHON_EXEC_DOCKER_IMAGE`, default `python:3.12-slim`), 1 MiB pre-decode result bounds, and per-test timeouts.
+
+---
+
 ## v0.2.3
 
 Actuator `0.2.3` ships the repaired cross-platform Desktop App alongside training, evaluation, and security improvements across the CLI, SDK, and Studio server.

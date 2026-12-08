@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "actuator-train"
-version = "0.2.3"
+version = "0.2.4"
 description = "Fine-tune a language model on your own data, on your own machine, and find out whether it got better."
 # The core is Apache-2.0. Actuator Studio and the server behind it (actuator/ui/static,
 # actuator/server), which this package also carries, are AGPL-3.0-only: NOTICE lists the folders.
