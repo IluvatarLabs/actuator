@@ -16,12 +16,12 @@ interface ChartProps {
   title: string;
   series: ChartSeries[];
   height?: number;
-  /** Offer Raw / Smooth / Heavy (0.2.1's loss chart): the line drawn as a running average over the
-   * steps, with the measured line faint behind it; the values read out stay the measured ones. */
+  /** Offer Raw / Smooth / Heavy smoothing: draws a running average over steps with the raw
+   * measured curve faint behind it; tooltip readouts stay the raw measured values. */
   smoothable?: boolean;
 }
 
-/** 0.2.1's smoothing weights: the share of the running average kept at each step. */
+/** Exponential smoothing weights: share of the running average kept at each step. */
 const SMOOTHING: [number, string][] = [
   [0, "Raw"],
   [0.6, "Smooth"],
@@ -97,7 +97,7 @@ export function Chart({ title, series, height = 180, smoothable = false }: Chart
   }, [drawn]);
 
   const latest = drawn.map((s) => ({ s, p: s.points[s.points.length - 1] }));
-  // Offered once there is something to smooth, as 0.2.1 did (six points).
+  // Offered once there are at least six points to smooth.
   const canSmooth = smoothable && drawn.some((s) => s.points.length >= 6);
   const smoothing = canSmooth ? weight : 0;
   const plotW = Math.max(10, width - PAD.left - PAD.right);

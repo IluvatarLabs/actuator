@@ -1,12 +1,11 @@
 """The memory a training run needs, estimated generically from a model's ``config.json``
 before any weight is fetched.
 
-One function computes it, :func:`estimate`, and one figure says what each GPU holds,
-:func:`share` (one process and DDP: the whole training term; FSDP2: the shards plus what every
-rank holds whole), which every reader uses: ``actuator train`` prints :func:`describe` of its
-recipe, the web app's model list renders :func:`model_list`, ``recipes/hardware.py`` picks the
-default model with it, and ``cli/launch.py`` chooses DDP or FSDP2 with it
-(:func:`read_config`, :func:`settings_of`).
+One function computes it, :func:`estimate`, and one figure says what each GPU holds, :func:`share`
+(one process and DDP: the whole training term; FSDP2: the shards plus what every rank holds whole),
+which every reader uses: ``actuator train`` prints :func:`describe` of its recipe,
+``recipes/hardware.py`` picks the default model with it, and ``cli/launch.py`` chooses DDP or FSDP2
+with it (:func:`read_config`, :func:`settings_of`).
 
 Every term — weights, gradients, optimizer states, and activations — is derived generically
 from standard Hugging Face ``config.json`` fields (reading ``text_config`` / ``decoder`` for
@@ -50,7 +49,6 @@ from typing import Any
 
 from actuator.errors import ActuatorRefusal, as_refusal
 from actuator.recipes import named
-from actuator.recipes.hardware import detect
 from actuator.recipes.schema import (
     TOGGLE_KINDS,
     ApplianceRecipe,
@@ -77,7 +75,6 @@ __all__ = [
     "least_batch",
     "low_keys",
     "low_memory",
-    "model_list",
     "outside",
     "read_config",
     "refittable",
@@ -1223,7 +1220,11 @@ def summary(document: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def settings_of(
-    recipe: ApplianceRecipe, *, strict_eval: bool = False, device: str | None = None
+    recipe: ApplianceRecipe,
+    *,
+    strict_eval: bool = False,
+    device: str | None = None,
+    read_hub: bool = True,
 ) -> Settings:
     """The recipe's :class:`Settings`, covering CUDA, Apple Silicon MLX/MPS, and CPU. ``device``:
     the device a recipe that declares none trains on, for its dtype (``schema.run_dtype``);
@@ -1231,9 +1232,7 @@ def settings_of(
     NVIDIA GPU, else the processor)."""
     kind = recipe.transform.kind
     t = recipe.trainer_settings
-    declared = any(
-        getattr(block, "max_length", None) is not None for block in (recipe.training, recipe.sft)
-    )
+    declared = getattr(recipe.training, "max_length", None) is not None
     if t.padding_free and not t.packing and not (t.engine == "actuator" and declared):
         raise Unavailable(
             f"training.padding_free without training.packing, and with no training.max_length "
@@ -1260,14 +1259,19 @@ def settings_of(
     passed = dict(recipe.lora_args) if lora else {}
     teacher = 0
     if kind == "distill" and recipe.transform.teacher_model is not None:
-        teacher = weights(read_config(recipe.transform.teacher_model))
+        teacher_cfg = (
+            read_config(recipe.transform.teacher_model)
+            if read_hub
+            else read_config(recipe.transform.teacher_model, read_hub=False)
+        )
+        teacher = weights(teacher_cfg)
     scorers = 0
     if kind == "grpo":
         for item in (recipe.transform.reward or "").split(","):
             head, equals, _weight = item.rpartition("=")
             entry = (head if equals else item).strip()
             if entry.startswith("rm:") and entry.removeprefix("rm:").strip():
-                scorers += _reward_model(entry.removeprefix("rm:").strip())
+                scorers += _reward_model(entry.removeprefix("rm:").strip(), read_hub=read_hub)
     reference = (t.engine == "mlx" and kind in ("dpo", "grpo")) or (
         not lora and (kind in ("dpo", "kto") or (kind == "grpo" and bool(t.beta)))
     )
@@ -1298,8 +1302,8 @@ def settings_of(
     )
 
 
-def _reward_model(model: str) -> int:
-    config = read_config(model)
+def _reward_model(model: str, *, read_hub: bool = True) -> int:
+    config = read_config(model) if read_hub else read_config(model, read_hub=False)
     if _has_counted(config):
         return weights(config)
     shape = replace(_shape(config), tied=True)
@@ -1349,10 +1353,11 @@ def basis(s: Settings) -> str:
     return f"{_METHOD_WORDS[s.kind]} with {method}{where} at batch {s.batch} x {s.length} {what}{pairs}"
 
 
-def read_config(model: str) -> dict[str, Any]:
+def read_config(model: str, *, read_hub: bool = True) -> dict[str, Any]:
     """Read ``model``'s ``config.json``; attach exact safetensors header counts when the
-    checkpoint is multimodal, stored in MXFP4, or lacks standard config shape fields."""
-    config = _config_json(model)
+    checkpoint is multimodal, stored in MXFP4, or lacks standard config shape fields.
+    With ``read_hub=False`` (dry runs), reads only local folders and the local Hugging Face cache."""
+    config = _config_json(model, read_hub=read_hub)
     shape = _extract_shape(config)
     needs_count = (
         shape is None
@@ -1366,7 +1371,7 @@ def read_config(model: str) -> dict[str, Any]:
     if not needs_count:
         return config
     try:
-        counted: _Count | Unavailable = _count(model, config)
+        counted: _Count | Unavailable = _count(model, config, read_hub=read_hub)
     except Unavailable as why:
         if shape is not None:
             return config
@@ -1381,7 +1386,7 @@ def _offline() -> bool:
     return flag or bool(constants.HF_HUB_OFFLINE)
 
 
-def _config_json(model: str) -> dict[str, Any]:
+def _config_json(model: str, *, read_hub: bool = True) -> dict[str, Any]:
     local = Path(model).expanduser()
     if local.is_dir():
         return _load(local / "config.json")
@@ -1398,6 +1403,10 @@ def _config_json(model: str) -> dict[str, Any]:
         raise as_refusal(exc) or ActuatorRefusal(str(exc)) from None
     if isinstance(cached, str):
         return _load(Path(cached))
+    if not read_hub:
+        raise _Offline(
+            f"{repo}'s config.json is not in the Hugging Face cache (dry run skips Hub downloads)"
+        )
     if _offline():
         raise _Offline(
             f"offline (HF_HUB_OFFLINE), and {repo}'s config.json is not in the Hugging Face cache"
@@ -1459,7 +1468,7 @@ def _adapted(c: _Count, s: Settings, experts_held: bool) -> int:
     return total
 
 
-def _count(model: str, config: Mapping[str, Any]) -> _Count:
+def _count(model: str, config: Mapping[str, Any], *, read_hub: bool = True) -> _Count:
     _check_stored_quantization(config)
     quantization = config.get("quantization_config")
     method = quantization.get("quant_method") if isinstance(quantization, Mapping) else None
@@ -1479,7 +1488,7 @@ def _count(model: str, config: Mapping[str, Any]) -> _Count:
         if missing:
             raise Unavailable(f"transformers reads no {', '.join(missing)} from the config")
     vocab = fields["vocab_size"]
-    tensors = _tensors(model)
+    tensors = _tensors(model, read_hub=read_hub)
     names = {name for name, _dtype, _shape in tensors}
     packed = {name.partition(_BNB_STATE)[0] for name in names if _BNB_STATE in name}
     parameters = quantizable = experts = 0
@@ -1605,7 +1614,7 @@ def _read_by_transformers(config: str, keys: tuple[str, ...]) -> dict[str, Any] 
 
 
 @functools.cache
-def _tensors(model: str) -> tuple[tuple[str, str, tuple[int, ...]], ...]:
+def _tensors(model: str, read_hub: bool = True) -> tuple[tuple[str, str, tuple[int, ...]], ...]:
     try:
         from huggingface_hub import get_local_safetensors_metadata, get_safetensors_metadata
         from huggingface_hub.errors import (
@@ -1619,6 +1628,10 @@ def _tensors(model: str) -> tuple[tuple[str, str, tuple[int, ...]], ...]:
     local = Path(model).expanduser()
     repo, revision = (str(local), None) if local.is_dir() else hub_source(model)
     folder = local if local.is_dir() else _cached_snapshot(repo, revision, _WEIGHT_FILES[:1])
+    if folder is None and not read_hub:
+        raise _Offline(
+            f"{repo}'s weights are not in the Hugging Face cache to count (dry run skips Hub downloads)"
+        )
     if folder is None and _offline():
         raise _Offline(
             f"offline (HF_HUB_OFFLINE), and {repo}'s weights are not in the Hugging Face cache to count"
@@ -1953,36 +1966,3 @@ def _comment(paragraphs: Sequence[str], rows: Sequence[str] = ()) -> str:
         )
     ]
     return "\n".join([*lines, *(f"# {row}" for row in rows)]) + "\n\n"
-
-
-def model_list(models: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """For the web app's model list: each listed model's estimated peak for LoRA SFT defaults,
-    supporting both CUDA GPUs and Apple Silicon MLX."""
-    kind = detect().kind
-    base_settings = (
-        train_default_settings(engine="mlx", device="mps")
-        if kind == "mps"
-        else train_default_settings()
-    )
-    out: list[dict[str, Any]] = []
-    for entry in models:
-        try:
-            config = read_config(f"{entry['id']}@{entry['revision']}")
-            s = as_loaded(config, base_settings)
-            main = estimate(config, s)
-        except _Offline:
-            out.append(
-                {
-                    "id": entry["id"],
-                    "absent": (
-                        "No memory estimate yet: this model's details are not on this computer "
-                        "and it is offline."
-                    ),
-                }
-            )
-            continue
-        except Unavailable as why:
-            out.append({"id": entry["id"], "absent": f"No memory estimate: {why}."})
-            continue
-        out.append({"id": entry["id"], "gib": round(main.peak / GIB, 1), "basis": _of(s, main)})
-    return out

@@ -36,11 +36,9 @@ def masked_tokens(
     row: dict[str, Any], shape: str, tokenizer: Any, method: str | None = None
 ) -> dict[str, Any]:
     """``row``, of the data step's ``shape``, with ``tokens``: the token sequence the trainer
-    builds from it and whether its loss trains on each token, as the trl, actuator and unsloth
-    engines tokenize it: TRL 1.14.2's SFT (``tokenize_fn`` and its labels,
-    ``sft_trainer.py:1544-1663``), whose template and masks Unsloth's own tokenizing takes too
-    (unsloth_zoo 2026.10.8). The row is read in its own form, as TRL reads it
-    (``sft_trainer.py:1552-1615``): turns through the chat template, its ``tools`` and
+    builds from it and whether its loss trains on each token, matching TRL's SFT tokenization
+    and label masking across the trl, actuator, and unsloth engines. The row is read in its own
+    form, as TRL reads it: turns through the chat template, its ``tools`` and
     ``chat_template_kwargs`` passed as TRL passes them (a JSON string read), and text as text.
     As the appliance trains SFT and distillation where the model has a chat template, a prompt
     and completion given as text are one user and one assistant turn

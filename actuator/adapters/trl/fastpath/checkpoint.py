@@ -1,32 +1,19 @@
-"""The gradient checkpoint of the compiled decoder layers: each layer's training forward runs without
-keeping anything for the backward, its input waits in pinned host memory, and the backward runs
-the layer again with its MLP's down product left out. It is Unsloth's offloaded checkpoint, which
-Unsloth runs with its compiled decoder blocks (unsloth_zoo 2026.11.8
-``gradient_checkpointing.py``: ``UnslothCheckpointFunction`` ``:1921-2200``, ``unsloth_checkpoint``
-``:2807-2887``, the patch ``:2890-2911``, the replay marker ``:808-893``; unsloth 2026.11.9
-``models/_block_compile.py:2045-2066``, ``:2218-2229``, ``kernels/fast_lora.py:539-568``,
-``:675-691``), written again.
+"""Offloaded activation checkpointing for compiled decoder layers: each layer's training forward
+runs without retaining activations for backward, offloads its hidden-state input to pinned host
+memory on a side stream, and replays the layer during backward (optionally omitting the MLP down
+projection when unused).
 
-**What it replaces.** transformers checkpoints a decoder layer by calling, in the layer's
-``__call__``, the function ``gradient_checkpointing_enable`` built from ``checkpoint``, the name
-``transformers.modeling_utils`` imports from torch (transformers 5.15.1 ``modeling_layers.py:113``,
-``modeling_utils.py:3204``, ``:3239-3242``). :func:`install` puts :func:`checkpoint` under that name,
-as Unsloth does; the trainer builds every layer's function from it when training starts
-(``trainer.py:1400-1401``), and so does TRL each time it turns checkpointing back on (around a DPO
-reference pass, ``trl/models/utils.py:388-405``, ``dpo_trainer.py:1395``). :func:`checkpoint` runs
-:class:`OffloadedCheckpoint` for a layer :func:`register` was given; any other call goes to the
-function it replaced, with its arguments as they came, and so does a call that asks for what this
-checkpoint does not do (a ``context_fn``, ``determinism_check`` or ``debug``, which only torch's
-non-reentrant checkpoint takes), and a call none of whose inputs requires a gradient: the
-reentrant form gives the layer's parameters no gradient then (torch 2.13.0
-``torch/utils/checkpoint.py:89-93``), while torch's non-reentrant one does.
+**What it replaces.** transformers checkpoints a decoder layer by calling ``checkpoint`` imported
+from ``transformers.modeling_utils`` (via the layer's ``__call__`` in transformers 5.15, or the
+layer's wrapped ``forward`` in transformers 5.23+). :func:`install` replaces that hook with
+:func:`checkpoint` so every registered layer runs through :class:`OffloadedCheckpoint`;
+unregistered layers, calls with non-reentrant-only options (``context_fn``, ``determinism_check``,
+``debug``), and calls whose inputs require no gradients pass through to PyTorch's original
+checkpoint function.
 
-**The forward.** :class:`OffloadedCheckpoint` is torch's reentrant checkpoint
-(``torch/utils/checkpoint.py:234-337``, ``CheckpointFunction``): it records the autocast state and
-the random number generators' states, keeps its inputs, and runs the layer with gradients off, so
-the layer keeps nothing for the backward. As Unsloth's does,
-it keeps the layer's first input, the hidden states, in pinned host memory instead of on the GPU
-(``gradient_checkpointing.py:2001-2142``): a copy on a stream of its own, which waits for the stream that made the input and which the
+**The forward.** :class:`OffloadedCheckpoint` follows PyTorch's reentrant checkpoint pattern: it
+records autocast and RNG states, stashes the hidden-state input in pinned host memory on an
+offload stream synchronized with the compute stream, and executes the layer under ``no_grad``.
 layer's stream waits for once the layer has run, so the input's memory is not reused before the
 copy has read it. The last decoder layer's input is not copied out: its backward comes first and
 would read it back at once (Unsloth skips the last checkpoint's input the same way,
@@ -165,7 +152,11 @@ def forwarding() -> bool:
 
 def checkpoint(function: Any, *args: Any, **kwargs: Any) -> Any:
     """transformers' checkpoint of one layer call (the module documentation): ``function`` is the
-    layer's ``__call__`` with its keyword arguments bound, ``args`` its positional ones."""
+    layer's ``__call__`` with its keyword arguments bound, or, from transformers 5.23, where the
+    checkpoint wraps the layer's ``forward``, a compiled layer's region bound to the layer
+    (``compile._Regions.forward_for``), ``args`` its positional ones. Either way the layer is the
+    bound function's ``__self__``; transformers 5.23's own call, ``partial(forward, self)``, has
+    none, and goes to the function this one replaced, as for a layer not registered here."""
     layer = getattr(getattr(function, "func", None), "__self__", None)
     if layer is None or layer not in _LAYERS or _TORCH_ONLY & set(kwargs):
         return _REPLACED[0](function, *args, **kwargs)

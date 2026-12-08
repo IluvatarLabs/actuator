@@ -40,10 +40,6 @@ training:
   save_steps: 50
   save_total_limit: 2
 
-distributed:
-  strategy: fsdp2
-  gpus: 4
-
 eval:
   mode: fast
   heldout_fraction: 0.05

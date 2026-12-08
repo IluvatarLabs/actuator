@@ -23,10 +23,7 @@ from typing import Any
 
 from actuator.errors import ActuatorRefusal, install_command
 
-__all__ = ["DENSITY", "METHODS", "OPTIONS", "merge", "merge_onto"]
-
-METHODS = ("linear", "slerp", "ties", "dare_ties")
-"""``transform.merge_back.method``: the four TRL's ``MergeConfig`` offers (``:56-62``)."""
+__all__ = ["DENSITY", "OPTIONS", "merge", "merge_onto"]
 
 DENSITY = [1.0, 0.7, 0.1]
 """The share of the trained model's change that ``ties`` and ``dare_ties`` keep, a gradient

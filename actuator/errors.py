@@ -1,95 +1,21 @@
-"""The two words the CLI needs: refusal, or defect; and :func:`plain_error`, the plain
-sentence for a library failure the user can fix.
+"""Structured exception markers (:class:`ActuatorRefusal` vs :class:`ActuatorDefect`),
+plain-English library failure messages (:func:`plain_error`), and machine-readable refusal
+records (:func:`refusal_record`, :func:`write_refusal`).
 
-**Stdlib only.** That is load-bearing: ``actuator/cli/_main.py``, the stock measurement
-process and the mlx engine's child processes import this eagerly without breaching the
-torch-free wall.
+**Stdlib only.** ``actuator/cli/_main.py``, the measurement process, and MLX child processes
+import this module without pulling in PyTorch or any trainer dependency.
 
----
+**Refusal vs defect.** The CLI maps :class:`ActuatorRefusal` to exit code 2 (actionable user
+or environment error) and any unmarked exception or :class:`ActuatorDefect` to exit code 3
+(internal defect with traceback). Refusal membership is declared explicitly at raise sites
+rather than guessed from builtin exception types.
 
-**Why a marker class instead of a tuple of builtins.** The CLI has to answer one
-question — *did Actuator refuse, or did Actuator break?* — because the answer is
-the exit code, and CI reads the exit code. Inferring the answer from the
-exception's **builtin base**:
-
-    _USER_ERRORS = (ValueError, KeyError, FileNotFoundError, FlowError)
-
-is not a classification but a guess, and it is wrong in **both** directions at
-once:
-
-* Under that tuple, an internal ``KeyError`` (a bug in ``build_receipt``, say)
-  is printed as a refusal and returns **2** — a defect wearing a refusal's exit
-  code. ``actuator/cli/__init__.py`` says the opposite must happen, because a
-  defect rendered as a polite refusal is indistinguishable from a rule working,
-  which is the confusion this whole repo exists to remove.
-* ``PreflightError`` is a ``RuntimeError``, so the tuple does **not** catch it —
-  and a preflight refusal is the most operator-actionable event this tool
-  produces.
-
-Most refusal classes happen to derive from ``ValueError``, which is what makes
-the guess look like it works. The property that actually matters —
-*can the operator act on this?* — is orthogonal to what the raise site happened to
-subclass, so it gets its own axis. **Membership is declared at the raise site and
-never inferred.**
-
-Both markers derive from ``Exception`` only. Most marked classes also carry a
-builtin base beside the marker (``class CompileError(ActuatorRefusal,
-ValueError)``), so an ``except ValueError`` catches them and pydantic absorbs
-validator raises.
-
----
-
-**THE RULE, for exceptions that cannot carry a marker: mark at the boundary wrap.**
-
-``actuator/core`` may not import this module. ``tests/test_import_purity.py``
-forbids core from importing any other actuator package — *"the dependency arrow
-points inward"* — and this is another package however stdlib it is. So
-``SetpointResolutionError``, ``SetpointAlreadyResolvedError``, ``WiringError``,
-``BudgetMismatchError`` and ``AmbiguousRollbackKeyError`` are **structurally
-unmarkable**, and an unmarked exception is a defect by the paragraph above. Left
-alone, every one of them becomes a crash the operator cannot act on.
-
-``loader.py`` catches these five (``_CORE_REFUSALS``) and re-raises them as
-``RecipeError`` — a marked refusal — at the contract boundary. That is the
-pattern, and it is the **stated rule** rather than one site's local choice:
-
-    a raise site that cannot carry a marker must be wrapped into one at the
-    boundary that owns the operation it fails — and the wrap is part of the
-    feature, not cleanup.
-
-**"The boundary that owns the operation", not "the first boundary that can".**
-``loader.py`` wraps core exceptions at *assembly*: stage construction, where the
-setpoint and rollback families fire, and graph wiring, where ``WiringError`` does.
-It does **not** wrap the same classes raised during ``advance()``, and must not:
-the wrap carries a message, and attaching *"the declared graph is not
-assemblable"* to a runtime failure would be a false statement about what went
-wrong. A crash with an honest traceback beats a refusal with a wrong reason. So a
-runtime core raise is still a defect by the rule above, and that is the correct
-verdict rather than an omission — the operator cannot act on it either.
-
-Two refusals the marker decides:
-
-* ``PreflightError`` is a ``RuntimeError``, so a CLI that infers refusals from
-  builtin bases makes **a genuine preflight refusal exit 1 with a traceback**.
-* ``SeamError``/``SeamVersionError`` are raised from ``check_seams()``, which
-  ``TRLHost.__init__`` calls on the ``actuator run`` path. Unmarked, they take the
-  crash branch: *"INTERNAL ERROR … this run's verdict is UNKNOWN"* at exit 3, over
-  the most operator-actionable message in the repo — a pinned trainer version the
-  operator can change. The adapter tier **can** import this module, so they carry
-  the marker at the class and need no boundary wrap.
-
----
-
-**The refusal's record, for a program that acts on it.** A sentence names the fix for a
-person; a program (the web app, a script) cannot press a button by parsing English. So a
-refusal also carries one stable code per cause, the facts its sentence names, and the
-remedies it offers, from closed sets (:data:`CODES`, :data:`REMEDIES`): Unsloth Studio
-returns an ``error_code`` with each failure, and Microsoft's error-message guidance is one
-code per cause. :func:`refusal_record` is that record as JSON, and the CLI writes it to the
-file the environment variable :data:`REFUSAL_FILE` names (:func:`write_refusal`), the
-output-file-in-the-environment convention (GitHub Actions' ``GITHUB_OUTPUT``), so the
-terminal text stays exactly as it is. The code of a library failure comes from the mapping
-that writes its sentence (:func:`plain_error`), one place, so the two never disagree.
+**Structured refusal records.** Each refusal may carry a stable ``code`` from :data:`CODES`,
+structured ``facts``, and machine-actionable ``remedies`` (``{"recipe": NAME}``,
+``{"set": {KEY: VALUE}}``, ``{"choose": "model" | "data" | "reward"}``, ``{"command": "..."}``,
+or ``{"addon": NAME}`` for ``POST /v0/addons/NAME/install``). :func:`write_refusal` writes this
+JSON record to :data:`REFUSAL_FILE` when set so the Studio UI and scripts can act on refusals
+without parsing terminal prose.
 """
 
 from __future__ import annotations
@@ -108,7 +34,6 @@ __all__ = [
     "OUTPUT_LAYER",
     "PACKAGE_SOURCE",
     "REFUSAL_FILE",
-    "REMEDIES",
     "REPOSITORY",
     "ActuatorDefect",
     "ActuatorRefusal",
@@ -167,12 +92,6 @@ compare, a picture that cannot be read, no original model recorded to compare wi
 switch the template lacks, a conversation that fills the model's context; a job request holding a
 setting its kind does not take; ``refused`` for any other."""
 
-REMEDIES = ("recipe", "set", "choose", "command", "addon")
-"""The closed set of remedies, each a one-key object: ``{"recipe": NAME}`` (a named recipe to
-apply), ``{"set": {KEY: VALUE}}`` (recipe keys to set), ``{"choose": "model" | "data" |
-"reward"}`` (pick another), ``{"command": "..."}`` (a command to run), ``{"addon": NAME}`` (the
-add-on of ``actuator serve`` to install, ``POST /v0/addons/NAME/install``)."""
-
 REPOSITORY = "https://github.com/IluvatarLabs/actuator"
 """Actuator's public source; its installer (``scripts/install.sh``) installs from a clone."""
 
@@ -222,9 +141,9 @@ class ActuatorRefusal(Exception):
     is written, and belongs to :class:`ActuatorDefect`.
 
     ``code`` (one of :data:`CODES`; ``None`` is ``refused``), ``facts`` (what the message
-    names, as JSON values) and ``remedies`` (from :data:`REMEDIES`) are declared at the raise
-    site, as membership is, and read by :func:`refusal_record`; the message is unchanged by
-    them.
+    names, as JSON values) and ``remedies`` (the module's remedy objects) are declared at the
+    raise site, as membership is, and read by :func:`refusal_record`; the message is unchanged
+    by them.
     """
 
     def __init__(
@@ -677,7 +596,7 @@ def _diagnosis(
     one mapping behind :func:`plain_error`'s sentence and :func:`refusal_record`'s code.
     ``facts`` are what the sentence names that the exception carries (the device, the
     repository, the variable, the file); ``remedies`` the actions the sentence names that
-    :data:`REMEDIES` can express."""
+    a remedy object (the module docstring's closed set) can express."""
     chain = _causes(exc)
     cuda = _loaded("torch", "OutOfMemoryError")  # CUDA's; torch 2.13 cuda/__init__.py:484
     if any(isinstance(e, cuda) for e in chain):

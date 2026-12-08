@@ -26,8 +26,8 @@ export function installLabel(addon: AddonInfo): string {
 }
 
 /**
- * Installs an add-on with its live output (after Pinokio's install confirm): the machine it
- * is for and the download's size before, the log one click away during, Try Again after a failure.
+ * Installs an add-on with its live output: shows the target machine and download size beforehand,
+ * keeps the log one click away during installation, and offers Try Again on failure.
  */
 export function AddonSheet({ addon, onClose, onReady, onRemote }: AddonSheetProps) {
   const { client, refreshAddons, everySetting } = useApp();

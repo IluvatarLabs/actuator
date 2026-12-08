@@ -23,16 +23,11 @@ Repository = "https://github.com/IluvatarLabs/actuator"
 Issues = "https://github.com/IluvatarLabs/actuator/issues"
 
 [project.optional-dependencies]
-# Development & test tooling (includes httpx for FastAPI TestClient, python-multipart for its
-# upload tests, and hatchling for wheel checks).
+# Development & test tooling (httpx for FastAPI's TestClient; the server's tests also need [app]).
 dev = [
   "pytest>=8",
   "ruff>=0.4",
-  "hatchling>=1.24",
   "httpx>=0.27",
-  "python-multipart>=0.0.12",
-  "playwright>=1.45,<2",
-  "optuna>=5.0,<6",
 ]
 # FastAPI + SSE local server and Web UI (`actuator ui`, `actuator serve`).
 app = [
@@ -67,10 +62,9 @@ cuda = [
 unsloth = [
   "unsloth>=2026.11; platform_system == 'Linux' and platform_machine == 'x86_64'",
 ]
-# Agentic RL & rollout generation (vLLM, math-verify, and verifiers environments).
+# Agentic RL & rollout generation (vLLM and verifiers environments).
 rl = [
   "vllm>=0.15; platform_system == 'Linux'",
-  "math-verify>=0.5.2",
   "verifiers",
 ]
 # vLLM rollout server extra.
@@ -87,10 +81,6 @@ mlx = [
   "mlx-lm>=0.32.2,<0.33; platform_system == 'Darwin' and platform_machine == 'arm64'",
   "mlx-lm-lora>=5.10,<5.11; platform_system == 'Darwin' and platform_machine == 'arm64'",
   "huggingface-hub>=1.20",
-]
-# Grammar-constrained generation.
-grammar = [
-  "lm-format-enforcer @ https://github.com/noamgat/lm-format-enforcer/archive/817f944fcc8851917c40300a47f62d1defc3ffc3.zip",
 ]
 # Benchmark evaluation via EleutherAI lm-evaluation-harness (`--eval lm-eval:<task>`).
 eval = [
@@ -113,10 +103,6 @@ track = [
 merge = [
   "mergekit>=0.1.5,<0.2",
 ]
-# Refusal removal (`actuator abliterate` via heretic).
-heretic = [
-  "heretic-llm @ https://github.com/p-e-w/heretic/archive/0146b2760f42cf2c70d6c213b4aa5c916c5cb911.zip",
-]
 # Quantized vLLM serving export (`actuator export --vllm` via llm-compressor).
 vllm-export = [
   "llmcompressor>=0.14",
@@ -128,9 +114,6 @@ documents = [
 
 [project.scripts]
 actuator = "actuator.cli:main"
-
-[tool.hatch.metadata]
-allow-direct-references = true
 
 [tool.hatch.build.targets.sdist]
 # Keep the PyPI source distribution lean and self-contained (excludes desktop/ and web build trees).
@@ -154,16 +137,13 @@ packages = ["actuator"]
 exclude = ["actuator/ui/web"]
 
 [tool.hatch.build.targets.wheel.force-include]
-# Ships the 34-recipe production YAML catalog + index.json inside built wheels.
+# Ships the production YAML recipe catalog + index.json inside built wheels.
 "recipes/catalog" = "actuator/recipes/catalog_data"
 
 [tool.uv]
-# Isolated opt-in toolchains with conflicting upstream pins (`heretic-llm` pins
-# `optuna<5` while Actuator's search/dev extras use `optuna>=5`; `llmcompressor`
-# pins a different `compressed-tensors` release from `vllm`).
+# Isolated opt-in toolchain with conflicting upstream pins (`llmcompressor` pins a
+# different `compressed-tensors` release from `vllm`).
 conflicts = [
-  [{ extra = "heretic" }, { extra = "dev" }],
-  [{ extra = "heretic" }, { extra = "search" }],
   [{ extra = "vllm-export" }, { extra = "vllm" }],
   [{ extra = "vllm-export" }, { extra = "rl" }],
 ]

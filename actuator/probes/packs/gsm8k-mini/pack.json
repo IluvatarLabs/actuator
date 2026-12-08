@@ -2,7 +2,6 @@
   "name": "gsm8k-mini",
   "version": "1.0.0",
   "seed": 0,
-  "mask_policy": "shifted_attention",
   "rubric": {
     "kind": "final_number_exact_match",
     "params": {}

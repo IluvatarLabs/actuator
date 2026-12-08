@@ -21,7 +21,6 @@ export const isDesktop = platform !== null;
 export const isMac = platform ? platform === "macos" : /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
 export const MOD = isMac ? "⌘" : "Ctrl+";
 export const ALT = isMac ? "⌥" : "Alt+";
-export const SHIFT = isMac ? "⇧" : "Shift+";
 
 export type DesktopCommand =
   | "get_server_info"

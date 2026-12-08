@@ -3,7 +3,9 @@
 /* Actuator — the desktop app's one stylesheet.
  * One spacing scale (--s-*) and one type scale (--t-*). Text meets 4.5:1 in light and dark.
  * The window: a source-list sidebar, a 52 px toolbar with the run's tabs centred, the canvas,
- * and the Inspector at the trailing edge (the approved layout). In the macOS app the sidebar is
+ * and the Inspector at the trailing edge (the approved layout). The sidebar and the Inspector are
+ * full-height columns; the toolbar spans only the canvas between them, and in a window too narrow
+ * for both the Inspector floats over the canvas below the toolbar. In the macOS app the sidebar is
  * the system's material; in a browser it is an inset glass panel.
  */
 
@@ -27,7 +29,6 @@
   --t-2: 12px;
   --t-3: 13px;
   --t-4: 14px;
-  --t-5: 17px;
   --t-6: 20px;
   --t-7: 26px;
 
@@ -208,6 +209,9 @@ textarea {
   white-space: nowrap;
   min-width: 0;
 }
+.nowrap {
+  white-space: nowrap;
+}
 
 .mono {
   font-family: var(--font-mono);
@@ -267,14 +271,30 @@ textarea {
   min-width: 0;
 }
 
+/* The canvas column (toolbar, a start-up or warning strip, the body) and, when open, the
+   Inspector's full-height column beside it. */
 .main {
   flex: 1;
   min-width: 0;
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: auto auto minmax(0, 1fr);
   background: var(--window-bg);
-  container-type: inline-size;
-  container-name: main;
+  container: main / inline-size;
+}
+.main > * {
+  grid-column: 1;
+  grid-row: 2;
+}
+.main > .toolbar {
+  grid-row: 1;
+}
+.main > .body {
+  grid-row: 3;
+}
+.main > .inspector {
+  grid-column: 2;
+  grid-row: 1 / -1;
 }
 
 /* A browser shows the window on a frame, the sidebar as an inset glass panel. */
@@ -578,6 +598,7 @@ textarea {
   padding: 0 var(--s-4);
   user-select: none;
   -webkit-user-select: none;
+  container: toolbar / inline-size;
 }
 .app.is-sidebar-hidden .toolbar {
   padding-left: calc(var(--s-3) + var(--window-buttons-width, 0px));
@@ -710,8 +731,11 @@ textarea {
   text-align: center;
 }
 
-/* A narrow window: the sidebar already shows where you are, the Inspector button keeps its icon, the tabs tighten. */
-@container main (max-width: 760px) {
+/* A narrow toolbar (a narrow window, or the Inspector open beside it): the sidebar already shows
+   where you are, the Inspector button keeps its icon, the tabs tighten. The full row's longest
+   form (Show Sidebar, some of the crumb, the five tabs, the Inspector button with its count,
+   "Install the Training Engine") needs about 800 px. */
+@container toolbar (max-width: 804px) {
   .toolbar .crumb {
     display: none;
   }
@@ -750,10 +774,8 @@ textarea {
 /* ------------------------------------------------------------------ body, canvas, inspector */
 
 .body {
-  flex: 1;
   min-height: 0;
   display: flex;
-  position: relative;
 }
 
 .canvas {
@@ -773,19 +795,23 @@ textarea {
 
 .inspector {
   width: var(--inspector-w);
-  flex: none;
   display: flex;
   flex-direction: column;
   min-height: 0;
   border-left: 1px solid var(--border);
   background: var(--surface-subtle);
 }
+/* The toolbar's height and centre line, so the two read as one band (and drag the window alike). */
 .inspector-head {
+  height: var(--bar-h);
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: var(--s-3) var(--s-4) var(--s-2);
+  padding: 0 var(--s-4);
   font-size: var(--t-4);
+  user-select: none;
+  -webkit-user-select: none;
 }
 .inspector-tabs {
   padding: 0 var(--s-4) var(--s-3);
@@ -793,8 +819,11 @@ textarea {
 .inspector-tabs .seg {
   width: 100%;
 }
+/* Equal tabs that fit their control at the Inspector's width, four on a run's screen. */
 .inspector-tabs .seg button {
-  flex: 1;
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 0 var(--s-2);
 }
 .inspector-body {
   flex: 1;
@@ -1764,11 +1793,18 @@ tr.is-chosen td {
   background: var(--surface-subtle);
   padding: 0 var(--s-4);
 }
+/* Every fold opens with the example rows' chevron and its motion, not the browser's triangle. */
 .fold > summary {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
   padding: var(--s-3) 0;
   font-weight: 600;
   cursor: pointer;
-  list-style-position: inside;
+  list-style: none;
+}
+.fold > summary::-webkit-details-marker {
+  display: none;
 }
 .fold[open] > summary {
   border-bottom: 1px solid var(--border);
@@ -1871,9 +1907,6 @@ tr.is-chosen td {
   border: 1px solid var(--border);
   box-shadow: var(--shadow-pop);
 }
-.sheet.is-wide {
-  width: min(640px, calc(100vw - 48px));
-}
 .sheet-title {
   font-size: var(--t-4);
   font-weight: 650;
@@ -1890,13 +1923,6 @@ tr.is-chosen td {
   align-items: center;
   gap: var(--s-2);
   padding-top: var(--s-2);
-}
-.sheet-field {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  font-size: var(--t-2);
-  font-weight: 600;
 }
 .install-progress {
   display: flex;
@@ -2016,6 +2042,10 @@ tr.is-chosen td {
   margin-top: var(--s-6);
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
+  /* Rows sized from the cards' content as it is now: with the default `auto` rows, WebKit kept a
+     row's height from before the canvas narrowed (the Inspector opening), so a card whose text
+     now wraps further spilled its control out of its bottom. */
+  grid-auto-rows: minmax(min-content, auto);
   gap: var(--s-3);
 }
 .well {
@@ -2132,6 +2162,37 @@ tr.is-chosen td {
   grid-template-columns: minmax(0, 1fr) 296px;
   gap: var(--s-6);
   align-items: start;
+}
+/* The settings' labels are short ("Training length" is the longest): a label column no wider than
+   they need leaves the starting model's menu room for its whole name. */
+.setup-lower .g-row {
+  grid-template-columns: 112px minmax(0, 1fr) auto;
+}
+.setup-lower .g-meta {
+  text-wrap: pretty;
+}
+/* The starting model's line under its menu runs under Browse too, so it stays on one line. */
+.setup-lower .g-row.is-model {
+  row-gap: 3px;
+}
+.g-row.is-model > .g-field {
+  display: contents;
+}
+.g-row.is-model > .g-label {
+  grid-row: 1;
+}
+.g-row.is-model > .g-field > :first-child {
+  grid-column: 2;
+  grid-row: 1;
+}
+.g-row.is-model > .g-field > .g-meta {
+  grid-column: 2 / -1;
+  grid-row: 2;
+  margin-top: 0;
+}
+.g-row.is-model > .g-actions {
+  grid-column: 3;
+  grid-row: 1;
 }
 
 .adv-grid {
@@ -2689,51 +2750,330 @@ line.chart-grid {
   margin-bottom: var(--s-3);
   flex-wrap: wrap;
 }
-.examples {
+.ex-tools {
+  display: flex;
+  align-items: center;
+  gap: var(--s-3);
+  flex-wrap: wrap;
+}
+.ex-raw-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--t-2);
+  font-weight: 500;
+  cursor: pointer;
+}
+
+/* Held-back examples: one short row each, opened in place. Body text in --ink, never dimmed. */
+.ex-list {
+  container: examples / inline-size;
+  border: 1px solid var(--border-strong);
   border-radius: var(--radius-xl);
-  border: 1px solid var(--border);
-  background: var(--surface-subtle);
+  background: var(--surface);
   overflow: hidden;
 }
-.examples-head {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: var(--s-6);
-  padding: var(--s-2) var(--s-5);
-  border-bottom: 1px solid var(--border);
+.ex-list > ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.ex-row + .ex-row {
+  border-top: 1px solid var(--border);
+}
+.ex-line {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  padding-right: var(--s-3);
+}
+.ex-line:hover {
+  background: var(--surface-hover);
+}
+.ex-line.is-plain:hover {
+  background: none;
+}
+.ex-line.is-plain .ex-head {
+  cursor: default;
+}
+.ex-caret-space {
+  flex: none;
+  width: 13px;
+}
+.ex-head {
+  flex: 1;
+  min-width: 0;
+  min-height: 46px;
+  display: flex;
+  align-items: center;
+  gap: var(--s-3);
+  padding: 10px var(--s-2) 10px var(--s-4);
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.ex-head:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+  border-radius: var(--radius-lg);
+}
+.ex-caret {
+  flex: none;
+  color: var(--ink-muted);
+  transition: transform 140ms ease;
+}
+.ex-row.is-open .ex-caret {
+  transform: rotate(90deg);
+}
+.ex-marks {
+  /* Up to about half the row, then the marks wrap (many compared runs), never pushed out of it. */
+  flex: 0 1 auto;
+  min-width: 78px;
+  max-width: 55%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-1) var(--s-3);
+}
+.ex-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--t-2);
+}
+.ex-who {
+  color: var(--ink-muted);
+  font-weight: 500;
+}
+.ex-mark-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 21px;
+  padding: 0 8px 0 6px;
+  border-radius: 999px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: var(--surface-active);
+  color: var(--ink);
+}
+.ex-mark.is-good .ex-mark-pill {
+  background: var(--good-soft);
+  color: var(--good);
+}
+.ex-mark.is-bad .ex-mark-pill {
+  background: var(--bad-soft);
+  color: var(--bad);
+}
+.ex-mark.is-warn .ex-mark-pill {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.ex-mark .is-down {
+  transform: rotate(180deg);
+}
+.ex-q {
+  flex: 1;
+  min-width: 0;
+  font-size: var(--t-4);
+  font-weight: 500;
+  line-height: 1.4;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.ex-has {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--t-2);
+  color: var(--ink-muted);
+}
+.ex-action {
+  flex: none;
+}
+.btn-quiet {
+  border-color: transparent;
+  background: transparent;
+  color: var(--accent-text);
+}
+.ex-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-4);
+  padding: var(--s-1) var(--s-5) var(--s-5) 41px;
+}
+.ex-label {
+  margin-bottom: 6px;
   font-size: var(--t-2);
   font-weight: 600;
   color: var(--ink-muted);
 }
-.example {
-  padding: var(--s-4) var(--s-5);
-  border-top: 1px solid var(--border);
+.ex-body .cv-md {
+  font-size: var(--t-4);
+  line-height: 1.6;
 }
-.example:nth-child(2) {
-  border-top: none;
-}
-.example-q {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--s-3);
-  margin-bottom: var(--s-2);
-  font-weight: 600;
-}
-.example-cols {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: var(--s-6);
-  line-height: 1.5;
+.ex-raw {
+  font-family: var(--font-mono);
+  font-size: var(--t-2);
+  line-height: 1.65;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.example-expected {
-  line-height: 1.5;
+.ex-question {
+  font-size: var(--t-4);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
-.examples-empty {
+.ex-none {
+  margin: 0;
+  font-style: italic;
+  color: var(--ink-muted);
+}
+.ex-replies {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--s-3);
+  align-items: start;
+}
+.ex-reply {
+  min-width: 0;
+  padding: var(--s-3) var(--s-4) var(--s-4);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+}
+.ex-reply.is-yours {
+  border-color: var(--accent-border);
+  background: color-mix(in srgb, var(--accent-soft) 40%, transparent);
+}
+.ex-reply.is-yours > .ex-label {
+  color: var(--accent-text);
+}
+.ex-reply .cv-thought {
+  margin-bottom: var(--s-2);
+}
+@container examples (max-width: 640px) {
+  .ex-replies {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .ex-has {
+    display: none;
+  }
+}
+.ex-empty {
+  margin: 0;
   padding: var(--s-4) var(--s-5);
   color: var(--ink-muted);
+}
+.ex-pager {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  padding: var(--s-2) var(--s-3) var(--s-2) var(--s-5);
+  border-top: 1px solid var(--border);
+  font-size: var(--t-2);
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+.ex-pager > span {
+  margin-right: auto;
+}
+
+/* Long text cut to a few screens' worth, faded at the cut, with a control that shows all of it. */
+.capped-box.is-cut {
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 56px), transparent);
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 56px), transparent);
+}
+.capped-toggle {
+  margin-top: var(--s-2);
+  height: 26px;
+  padding: 0 var(--s-3);
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--surface-input);
+  color: var(--ink);
+  font-size: var(--t-2);
+  font-weight: 600;
+  cursor: pointer;
+}
+.capped-toggle:hover {
+  background: var(--surface-hover);
+}
+
+/* The Verdict's folds: labels in their own column, values left-aligned beside them. */
+.folds .fold {
+  background: var(--surface);
+  border-color: var(--border-strong);
+}
+.fold-caret {
+  flex: none;
+  color: var(--ink-muted);
+  transition: transform 140ms ease;
+}
+.fold[open] > summary .fold-caret {
+  transform: rotate(90deg);
+}
+.facts {
+  margin: 0;
+  font-size: var(--t-3);
+}
+.facts-row {
+  display: grid;
+  grid-template-columns: 180px minmax(0, 1fr);
+  gap: var(--s-4);
+  padding: 7px 0;
+  border-top: 1px solid var(--border);
+}
+.facts-row:first-child {
+  border-top: none;
+  padding-top: 0;
+}
+.facts-row dt {
+  color: var(--ink-muted);
+}
+.facts-row dd {
+  margin: 0;
+  min-width: 0;
+  color: var(--ink);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.facts-prose {
+  margin: var(--s-1) 0 0;
+  max-width: 72ch;
+  line-height: 1.55;
+}
+@container canvas (max-width: 600px) {
+  .facts-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
+}
+.report-head {
+  display: flex;
+  justify-content: flex-end;
+  margin-bottom: var(--s-2);
+}
+.report-text {
+  margin: 0;
+  padding: var(--s-3) var(--s-4);
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: var(--t-2);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 /* ------------------------------------------------------------------ export, project */
@@ -2817,12 +3157,24 @@ line.chart-grid {
   }
 }
 
+/* The three setup cards side by side only while each is wide enough for its menu's words
+   ("Chosen from your examples (default)"); narrower, the last card takes the full width under
+   the other two, so no card's head wraps and no menu cuts its words. */
+@container canvas (max-width: 939px) {
+  .wells {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .wells > :last-child {
+    grid-column: 1 / -1;
+  }
+}
+
 @container canvas (max-width: 700px) {
-  /* As the approved layout at 900 wide: the three cards side by side, Run Preview beside the
-     settings and in view; the settings take the narrower column (below). */
+  /* As the approved layout at 900 wide: Run Preview beside the settings and in view; the
+     settings take the narrower column (below). */
   .setup-lower {
-    grid-template-columns: minmax(0, 1fr) 264px;
-    gap: var(--s-4);
+    grid-template-columns: minmax(0, 1fr) 260px;
+    gap: var(--s-3);
   }
   .adv-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2833,11 +3185,6 @@ line.chart-grid {
   .g-row > .g-actions,
   .g-row > .btn {
     grid-column: 2;
-  }
-  .examples-head,
-  .example-cols {
-    grid-template-columns: minmax(0, 1fr);
-    gap: var(--s-2);
   }
   .view-head {
     flex-direction: column;
@@ -2858,15 +3205,42 @@ line.chart-grid {
     padding-left: var(--s-6);
     padding-right: var(--s-6);
   }
-  /* The Inspector floats over the canvas rather than squeezing it. */
-  .inspector {
-    position: absolute;
-    top: 0;
-    right: 0;
-    bottom: 0;
+}
+
+/* Too little room for the canvas column beside the Inspector: the toolbar's longest row (five tabs,
+   the Inspector button with its count, "Install the Training Engine") is about 580 px with the
+   sidebar shown. With it hidden, the toolbar also holds Show Sidebar and, in the macOS app, a
+   leading 96 px (12 + the window buttons' 84), so it needs about 710: `.main` of 1049 px or less
+   (a macOS window of about 1050), against 969 with the sidebar shown (about 1236). The Inspector
+   floats over the canvas rather than squeezing it, below the toolbar (and any strip under it) so
+   every toolbar control stays in reach. The toolbar takes an edge for it to sit on, and its
+   shadow falls toward the canvas only. */
+@container main (max-width: 1049px) {
+  .app.is-sidebar-hidden .main > .inspector {
+    grid-column: 1;
+    grid-row: 3;
+    justify-self: end;
     z-index: 20;
     box-shadow: var(--shadow-pop);
+    clip-path: inset(0 0 0 -64px);
     background: var(--window-bg);
+  }
+  .app.is-sidebar-hidden.is-inspector-open .toolbar {
+    box-shadow: inset 0 -1px 0 var(--border);
+  }
+}
+@container main (max-width: 969px) {
+  .main > .inspector {
+    grid-column: 1;
+    grid-row: 3;
+    justify-self: end;
+    z-index: 20;
+    box-shadow: var(--shadow-pop);
+    clip-path: inset(0 0 0 -64px);
+    background: var(--window-bg);
+  }
+  .app.is-inspector-open .toolbar {
+    box-shadow: inset 0 -1px 0 var(--border);
   }
 }
 
@@ -2887,28 +3261,52 @@ line.chart-grid {
   }
 }
 
-/* The settings beside Run Preview, in a narrow column: each label above its control. */
+/* The settings beside Run Preview, in a column too narrow for label, menu and Browse on one line
+   (the starting model's longest name needs about 290 px of menu): each label above its control,
+   with the row's buttons at the label's right, so the control keeps the column's whole width. */
 .setup-lower > :first-child {
   container: settings / inline-size;
 }
-@container settings (max-width: 440px) {
-  .g-row {
-    grid-template-columns: minmax(0, 1fr);
+@container settings (max-width: 560px) {
+  .setup-lower .g-row {
+    grid-template-columns: minmax(0, 1fr) auto;
     gap: var(--s-1) var(--s-3);
     min-height: 0;
+    padding-left: var(--s-3);
+    padding-right: var(--s-3);
   }
   .g-label {
     text-align: left;
   }
+  .setup-lower .g-row > :nth-child(2),
+  .setup-lower .g-row.is-model > .g-field > :first-child {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
+  .setup-lower .g-row.is-model > .g-field > .g-meta {
+    grid-column: 1 / -1;
+    grid-row: 3;
+  }
+  .setup-lower .g-row.is-model > .g-actions {
+    grid-column: 2;
+  }
   .g-row > .g-actions,
   .g-row > .btn {
-    grid-column: 1;
-    justify-self: start;
+    grid-column: 2;
+    grid-row: 1;
+    justify-self: end;
   }
   .adv-grid {
-    grid-template-columns: minmax(0, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    padding-left: var(--s-3);
+    padding-right: var(--s-3);
   }
   .section-head {
     flex-wrap: wrap;
+  }
+}
+@container settings (max-width: 440px) {
+  .adv-grid {
+    grid-template-columns: minmax(0, 1fr);
   }
 }

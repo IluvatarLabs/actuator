@@ -325,8 +325,10 @@ def render_validation(
     recipe_or_compiled: Any,
     bindings: Sequence[Any] = (),
     report: Any = None,
+    notes: Sequence[str] = (),
 ) -> list[str]:
-    """The ``actuator validate`` screen — clean, deterministic, zero GPU required."""
+    """The ``actuator validate`` screen — clean, deterministic, zero GPU required. ``notes`` are
+    said as warnings after the report's own (the standing processor note)."""
     recipe = getattr(recipe_or_compiled, "recipe", recipe_or_compiled)
     transform = getattr(recipe, "transform", None)
     settings = getattr(recipe, "trainer_settings", None)
@@ -390,6 +392,7 @@ def render_validation(
             out.append(row(f"  {cid}", f"mode={mode}"))
 
     warnings = list(getattr(report, "warnings", ()) or ()) if report is not None else []
+    warnings += notes
     errors = list(getattr(report, "errors", ()) or ()) if report is not None else []
     ok = getattr(report, "ok", True) if report is not None else not errors
     out.append(heading("  STATUS"))

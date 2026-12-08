@@ -9,24 +9,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from actuator.adapters.trl._seams import (
-    PINNED_MINORS,
-    SeamError,
-    SeamReport,
-    SeamVersionError,
-    check_seams,
-    installed_versions,
-)
-
 __all__ = [
-    "PINNED_MINORS",
     "ActuatorDistillTrainer",
     "DistillationTier",
-    "SeamError",
-    "SeamReport",
-    "SeamVersionError",
-    "check_seams",
-    "installed_versions",
     "masked_kl",
 ]
 

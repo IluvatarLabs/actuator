@@ -4,7 +4,6 @@
 import type {
   AddonInfo,
   CacheReport,
-  ChatMessage,
   DataPreviewResponse,
   DoctorReport,
   ExplainResponse,
@@ -422,29 +421,5 @@ export class ActuatorClient {
     } finally {
       link.release();
     }
-  }
-
-  streamChat(
-    params: {
-      artifact?: string;
-      job_id?: string;
-      messages: ChatMessage[];
-      compare?: boolean;
-      original_messages?: ChatMessage[];
-      compare_model?: string;
-      temperature?: number;
-      max_tokens?: number;
-      thinking?: boolean | null;
-    },
-    onEvent: (ev: SseEvent) => void,
-    signal?: AbortSignal,
-  ) {
-    const endpoint = params.compare ? "/v0/chat/compare/stream" : "/v0/chat/stream";
-    return this.consumeSse(endpoint, {
-      method: "POST",
-      body: params as unknown as Record<string, unknown>,
-      onEvent,
-      signal,
-    });
   }
 }

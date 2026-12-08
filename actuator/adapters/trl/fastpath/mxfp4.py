@@ -22,47 +22,25 @@ e2m1 values (``:29-46``), multiplies by ``2 ** (scale - 127)`` (``torch.ldexp``)
 forward multiplies by: ``y = x @ W[e]`` with ``W[e] = P[e]^T``. So the forward of either projection
 is ``x @ P[e]^T`` and its input's gradient ``dY @ P[e]``.
 
-The reference is Unsloth 2026.11.9 with unsloth_zoo 2026.11.8, which keeps a gpt-oss checkpoint's
-experts packed as stored (``temporary_patches/mxfp4.py:76-99``, ``:585-593``) and multiplies by them
-with this method (``mxfp4_gemm.py:17-24``):
+Design of the packed MXFP4 grouped-GEMM path:
 
-- The kernel (:func:`_kernel`) takes the rows sorted by expert and the count of rows per expert
-  (torch's ``grouped_mm`` takes their running sum, ``offs``). Each program finds its expert and its
-  tile of rows from the counts inside the kernel, with no transfer to the host: the experts' tiles
-  are numbered one after another, and the grid has room for every expert's last partial tile
-  (``mxfp4_gemm.py:216-235``, grid ``:571``). An expert with no rows has no tile.
-- The decode inside the main loop (``_decode_mxfp4_tile``, ``:50-64``; inline PTX ``fma.rn.bf16x2``
-  on sm_80+ CUDA, ``:67-121``; hardware convert ``cvt.rn.bf16x2.e2m1x2.scaled::n2::ue8m0`` on
-  sm_120+ for the forward product, ``:124-173``, ``:275-328``, ``:470-532``). On NVIDIA GPUs of
-  compute capability 8.0 or newer, :func:`_decode_mode` probes the PTX decodes bit for bit against
-  the plain Triton decode over all 65,536 ``(byte, scale)`` pairs once per device and selects the
-  fastest exact decode (hardware convert for ``x @ P^T`` on sm_120+, inline PTX FMA for ``dY @ P``
-  and on sm_80 to sm_110; plain Triton everywhere else). The plain Triton decode builds each code's
-  value as a normal bfloat16 number (the exponent field moved up by 126, the code for 0.5 written
-  as 0.5) and multiplies it by ``2 ** (scale - 127)`` in two exact power-of-two factors, the second
-  only for the scales 0 and 255. Every decode computes the exact values transformers' decode
-  writes, and the product differs from transformers' only in the order of the float32 sums inside
-  it; :func:`prove` checks the products, not the tiles.
-- The tile sizes: the reference's table for GPUs other than sm_100, by rows per expert
-  (``_pick_config``, ``:400-406``; taken there on every GPU but sm_100).
-- The autograd function: forward ``x @ P[e]^T``, backward ``dY @ P[e]`` for the input only
-  (``Mxfp4GroupedMM``, ``:675-688``). The packed stacks are held on the function's context, not
-  saved as tensors (the reference saves them, ``:680``), so a checkpoint that offloads saved tensors
-  never copies a stack. Where no gradient is needed the kernel is called directly (``:691-694``).
-- The block (:func:`_forward`, the forward :func:`install` gives each such experts module):
-  transformers 5.15.1's default experts implementation (``integrations/moe.py:377-478``;
-  ``modeling_utils.py:1965-1966`` makes ``grouped_mm`` the default), operation for operation, with
-  the kernel in place of ``grouped_mm`` over the unpacked weights: the same sort and counts, the
-  input cast to bfloat16 (transformers' decode yields bfloat16 weights and ``grouped_mm`` casts the
-  input to them, ``moe.py:332``), the bias added in place to the product's bfloat16 output
-  (``moe.py:370-372``), the module's own gate (gpt-oss's, on the interleaved columns,
-  ``models/gpt_oss/modeling_gpt_oss.py:82-88``), the routing weights, the restored order and the
-  sum over each token's experts. The reference does the same
-  (``temporary_patches/moe_utils.py:5459-5825``). transformers' expert-parallel sentinel rows
-  (``moe.py:405-421``) are not handled: without expert parallelism every routed id is an expert.
+- The kernel (:func:`_kernel`) takes the rows sorted by expert and the count of rows per expert.
+  Each program locates its expert and row tile from the counts on device with no host sync; the
+  grid covers every expert's last partial tile, and experts with zero rows launch no tile.
+- The inner-loop decode selects the fastest bit-exact decode per device on first use
+  (:func:`_decode_mode`, verified over all 65,536 ``(byte, scale)`` pairs against the plain
+  Triton decode): hardware ``cvt.rn.bf16x2.e2m1x2.scaled::n2::ue8m0`` for ``x @ P^T`` on sm_120+,
+  inline PTX ``fma.rn.bf16x2`` for ``dY @ P`` and sm_80..sm_110, and plain Triton elsewhere.
+- Tile sizes are selected by rows per expert (:func:`_pick_config`).
+- The autograd function (:class:`_GroupedMM`) computes forward ``x @ P[e]^T`` and input backward
+  ``dY @ P[e]``. Packed weight stacks are stored on the context rather than saved tensors so
+  activation checkpoint offloading never copies them; no-grad calls invoke the kernel directly.
+- The module forward (:func:`_forward`) mirrors transformers' grouped-MM MoE implementation
+  (sort/counts, bf16 input cast, bias add, gated activation, routing weights, scatter-sum),
+  replacing dense ``grouped_mm`` over unpacked weights with the packed kernel.
 - The adapter on the experts (PEFT's ``target_parameters`` on ``gate_up_proj`` and ``down_proj``):
-  PEFT folds its delta into the weight it reads (``tuners/lora/layer.py:2572-2601``), which a packed
-  stack cannot take. Its wrapper hands the experts module the adapter's factors instead
+  PEFT's parameter wrapper attaches low-rank factors instead of mutating packed storage, and
+  :func:`_forward` applies them alongside the packed kernel.
   (``methods._packed_param_wrapper``), as ``<parameter>_lora = (lhs, rhs, scaling)``, PEFT's own
   ``get_delta_factors`` (``layer.py:2525-2542``): the update is ``scaling * lhs @ rhs``, ``lhs``
   ``(E, in, r)`` and ``rhs`` ``(E, r, out)``, for a stack stored ``(E, in, out)`` as gpt-oss's

@@ -46,36 +46,71 @@ trap cleanup EXIT
 VENV="$TMP/venv"
 WORK="$TMP/work"
 STEPS="$TMP/steps.jsonl"
-mkdir -p "$TMP/dist" "$TMP/logs" "$WORK/recipes/examples" "$WORK/recipes/searches" \
-  "$WORK/examples/data"
+mkdir -p "$TMP/dist" "$TMP/logs" "$WORK"
 : >"$STEPS"
 
-# The journey's inputs, not its code: the recipe names its dataset relative to
-# the working directory (actuator/recipes/flows.py, local_dataset_path), as does
-# `train --data`, so the files keep their repository-relative paths. WORK holds no
-# `actuator` package, so every import resolves to the venv's site-packages.
-cp "$REPO/recipes/examples/guard-sft.yaml" "$WORK/recipes/examples/"
-cp "$REPO/recipes/searches/search-guard-sft.yaml" "$WORK/recipes/searches/"
-cp "$REPO/examples/data/tiny-sft.jsonl" "$REPO/examples/data/tiny-dpo.jsonl" \
-  "$WORK/examples/data/"
+# The journey's inputs, not its code: WORK holds no `actuator` package, so every import
+# resolves to the venv's site-packages. Inline smoke recipes and preference rows keep the
+# check self-contained without shipping dummy-model fixtures in the repository.
 # The README's test model (a 2.4M-parameter fixture; see HF_HUB_OFFLINE below).
 MODEL=trl-internal-testing/tiny-Qwen2ForCausalLM-2.5@4b10ebee6e13a2669155516652960f50984399fd
-# The fixture's every training step costs seconds on a hosted runner's two cores (its 151,936-token
-# vocabulary over the sample's chat-framed answers), so each journey trains 4 steps: the recipe's
-# 20 and its search's 5, 20 and 60 become 4 and 2, 4 and 8 in the copies here, and each `train`
-# step passes --steps 4. Each still trains, is judged and exports; the repository's files and every
-# default a person gets are unchanged.
 TRAIN_STEPS=4
-for edit in "recipes/examples/guard-sft.yaml|  steps: 20|  steps: $TRAIN_STEPS" \
-  "recipes/searches/search-guard-sft.yaml|  budget.steps: {choices: [5, 20, 60]}|  budget.steps: {choices: [2, $TRAIN_STEPS, 8]}"; do
-  "$PY" -I -c 'import pathlib, sys
-path, old, new = sys.argv[1].split("|")
-file = pathlib.Path(sys.argv[2]) / path
-text = file.read_text(encoding="utf-8")
-if text.count(old + "\n") != 1:
-    sys.exit(f"{path}: expected one line {old!r} to shorten for the fixture")
-file.write_text(text.replace(old + "\n", new + "\n"), encoding="utf-8")' "$edit" "$WORK"
-done
+cat >"$WORK/smoke-sft.yaml" <<EOF
+run:
+  id: smoke-sft
+  seed: 0
+
+model: $MODEL
+
+transform:
+  kind: sft
+  dataset: example:tiny-sft
+  backend: trl
+
+budget:
+  steps: $TRAIN_STEPS
+
+preserve:
+  - probe: format-invariants
+    setpoint: no-regression
+
+control:
+  safety:
+    interlock: true
+
+compute: local
+report: out/smoke-sft/
+EOF
+cat >"$WORK/smoke-search.yaml" <<EOF
+version: 1
+base: smoke-sft.yaml
+
+space:
+  budget.steps: {choices: [2, $TRAIN_STEPS, 8]}
+
+objective:
+  probe: format-invariants
+
+budget:
+  trials: 3
+  finalists: 1
+  reseeds: 2
+
+splits:
+  seed: 0
+  dev_fraction: 0.5
+EOF
+"$PY" -I -c 'import json, pathlib, sys
+rows = [
+    {
+        "prompt": f"Summarize status code {i} in one sentence.",
+        "chosen": f"Status code {i} indicates that step {i} completed normally.",
+        "rejected": "unknown",
+    }
+    for i in range(1, 37)
+]
+pathlib.Path(sys.argv[1]).write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+' "$WORK/pref.jsonl"
 
 # Offline by default (the model is read from the HF cache); a cold cache, as on a CI
 # runner, passes HF_HUB_OFFLINE=0 so the pinned revision is downloaded once.
@@ -173,7 +208,7 @@ step "$PY" -m venv "$VENV"
 [ "$FAILED" -eq 0 ] || finish
 # One build path, the repository's declared backend (hatchling) through pip's
 # isolated PEP 517 build -- what `pip install .` does on a machine with no
-# checkout venv. tests/test_packaging.py drives the same backend in-process.
+# checkout venv.
 step "$VENV/bin/python" -m pip wheel "$REPO" --no-deps -w "$TMP/dist"
 [ "$FAILED" -eq 0 ] || finish
 WHEEL="$(ls "$TMP"/dist/actuator_train-*.whl)"
@@ -185,8 +220,8 @@ step "$VENV/bin/actuator" --help
 step "$VENV/bin/actuator" recipes list
 step "$VENV/bin/actuator" agent-docs
 step "$VENV/bin/python" -c 'import pathlib, sys, tomllib, actuator; want = tomllib.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))["project"]["version"]; assert actuator.__version__ == want, (actuator.__version__, want); from actuator.control import ControlConfig; print("ok", want)' "$REPO/pyproject.toml"
-step "$VENV/bin/actuator" validate recipes/examples/guard-sft.yaml
-step "$VENV/bin/actuator" run recipes/examples/guard-sft.yaml --out "$TMP/run"
+step "$VENV/bin/actuator" validate smoke-sft.yaml
+step "$VENV/bin/actuator" run smoke-sft.yaml --out "$TMP/run"
 step "$VENV/bin/actuator" train --model "$MODEL" --data example:tiny-sft --fast --steps "$TRAIN_STEPS" \
   --export merged --out "$TMP/train"
 # The consumed artifact: the SFT journey's export answers one turn
@@ -210,7 +245,7 @@ METHOD='import json, sys
 method = json.load(open(sys.argv[1]))["training"]["method"]
 print(method)
 sys.exit(method != sys.argv[2])'
-step "$VENV/bin/actuator" train --model "$MODEL" --data examples/data/tiny-dpo.jsonl \
+step "$VENV/bin/actuator" train --model "$MODEL" --data pref.jsonl \
   --goal preference --steps "$TRAIN_STEPS" --out "$TMP/train-preference"
 step "$VENV/bin/actuator" explain "$TMP/train-preference"
 step "$VENV/bin/python" -I -c "$METHOD" "$TMP/train-preference/receipt.json" dpo
@@ -218,10 +253,10 @@ step "$VENV/bin/actuator" train --model "$MODEL" --data example:tiny-sft --goal 
   --teacher "$MODEL" --steps "$TRAIN_STEPS" --out "$TMP/train-distill"
 step "$VENV/bin/actuator" explain "$TMP/train-distill"
 step "$VENV/bin/python" -I -c "$METHOD" "$TMP/train-distill/receipt.json" distill
-# recipes/searches/search-guard-sft.yaml on the fixture answers not_qualified
+# smoke-search.yaml on the fixture answers not_qualified
 # (exit 2). A refusal at load and a failed
 # search also exit 2, so the next step checks the status search.json records.
-step --exit 2 "$VENV/bin/actuator" search recipes/searches/search-guard-sft.yaml \
+step --exit 2 "$VENV/bin/actuator" search smoke-search.yaml \
   --out "$TMP/search"
 step "$VENV/bin/python" -I -c 'import json, sys
 status = json.load(open(sys.argv[1]))["status"]
@@ -253,7 +288,7 @@ if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] \
   UNSLOTH=--with-unsloth
 fi
 step uv export --frozen --project "$REPO" --no-hashes --no-emit-project \
-  --all-extras --no-extra heretic --no-extra vllm-export --quiet \
+  --all-extras --no-extra vllm-export --quiet \
   -o "$TMP/constraints.txt"
 step sh "$REPO/scripts/install.sh" --source "$WHEEL" --constraints "$TMP/constraints.txt" \
   --dir "$INSTALLED" ${UNSLOTH:+"$UNSLOTH"}

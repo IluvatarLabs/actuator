@@ -10,7 +10,6 @@ Stdlib-only so ``actuator.probes`` stays importable with zero ML dependencies.
 
 from __future__ import annotations
 
-import json
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
@@ -227,11 +226,3 @@ class RolloutEnvironment(ABC):
     def trl_environment_factory(self) -> Callable[[], Any] | None:
         """Optional TRL ``GRPOTrainer(environment_factory=...)`` class/factory for tools."""
         return None
-
-
-def safe_json_loads(text: str) -> tuple[bool, Any]:
-    """Parse JSON safely, returning ``(ok, value)``."""
-    try:
-        return True, json.loads(text)
-    except (ValueError, TypeError):
-        return False, None

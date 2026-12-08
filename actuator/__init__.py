@@ -36,26 +36,19 @@ __all__ = [
     "ExportResult",
     "LongContextClient",
     "LongContextConfig",
-    "OpenDBSAConfig",
     "RunResult",
     "Verdict",
     "__version__",
     "abliterate",
     "attach_control",
-    "disable_open_dbsa",
-    "enable_open_dbsa",
     "eval",
     "evaluate",
     "export",
     "merge",
-    "multidoc_reward_fn",
     "patch_chunked_moe_mlp",
-    "patch_qwen4_qsa_fastpath",
     "run",
-    "score_multidoc_response",
     "train",
     "unpatch_chunked_moe_mlp",
-    "unpatch_qwen4_qsa_fastpath",
 ]
 
 
@@ -879,22 +872,10 @@ def __getattr__(name: str) -> Any:
         from actuator.adapters.inference import long_context
 
         return getattr(long_context, name)
-    if name in ("OpenDBSAConfig", "enable_open_dbsa", "disable_open_dbsa"):
-        from actuator.adapters.trl.fastpath import sparse_attn
-
-        return getattr(sparse_attn, name)
-    if name in ("patch_qwen4_qsa_fastpath", "unpatch_qwen4_qsa_fastpath"):
-        from actuator.adapters.trl.fastpath import qwen4_qsa
-
-        return getattr(qwen4_qsa, name)
     if name in ("patch_chunked_moe_mlp", "unpatch_chunked_moe_mlp"):
         from actuator.adapters.trl.fastpath import moe
 
         return getattr(moe, name)
-    if name in ("score_multidoc_response", "multidoc_reward_fn"):
-        from actuator.probes.verifiers import multidoc
-
-        return getattr(multidoc, name)
     if name == "eval":
         return evaluate
     if name == "__version__":

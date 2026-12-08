@@ -1,8 +1,8 @@
 # Examples
 
-Runnable Python scripts and small sample datasets for Actuator's Python SDK, ML-native closed-loop training control, and custom RL environments.
+Runnable Python scripts, `mergekit` configurations, and built-in sample data for Actuator's Python SDK, ML-native closed-loop training control, custom RL environments, and model merging.
 
-For full end-to-end guides, see the [Quickstart](../docs/quickstart.md), [Recipes & YAML Guide](../docs/recipes.md), [Reinforcement Learning Guide](../docs/rl.md), and [Python SDK Guide](../docs/python-sdk.md).
+For full end-to-end guides, see the [Quickstart](../docs/quickstart.md), [Recipes & YAML Guide](../docs/recipes.md), [Reinforcement Learning Guide](../docs/rl.md), [Export & Transform Guide](../docs/export.md), and [Python SDK Guide](../docs/python-sdk.md).
 
 ---
 
@@ -10,26 +10,33 @@ For full end-to-end guides, see the [Quickstart](../docs/quickstart.md), [Recipe
 
 | Script | What it shows | Quick run |
 | --- | --- | --- |
-| [`quickstart_sdk.py`](quickstart_sdk.py) | `actuator.train()`, catalog browsing via `list_catalog()`, reading `run.verdict`, programmatic `run.chat()`, and `run.export()`. Defaults to a read-only `--dry-run`; pass `--run` to train. | `python examples/quickstart_sdk.py` |
 | [`attach_control_trl.py`](attach_control_trl.py) | Attaching `ControlConfig` (`SafetyGuard`, `PreservationAnchor`, `AdaptiveKLController`) to any Hugging Face / TRL trainer with `attach_control()`. Runs a zero-GPU local walkthrough when invoked directly. (Early stopping is the trainer's own callback: `actuator train --early-stop`.) | `python examples/attach_control_trl.py` |
 | [`custom_rl_env.py`](custom_rl_env.py) | Subclassing `RolloutEnvironment`, registering a custom `env:` environment, and exporting a standalone GRPO reward callable (`examples/custom_rl_env.py:json_answer_reward`). | `python examples/custom_rl_env.py` |
 
 ---
 
-## Sample Datasets (`examples/data/`)
+## Merge Configurations (`examples/merge/`)
 
-Small local JSONL fixtures used by quickstarts, dry-runs, and tests:
+These two files are `mergekit` configurations read unchanged by `actuator merge`, which merges the models they name and judges the result against each parent model. Export any LoRA run as full merged weights first (`actuator export RUN --merged --out RUN/merged`), then run `actuator merge FILE --out DIR [--data my-eval.jsonl]`.
 
-| File | Format | Intended method |
+| File | Method | Highlights |
 | --- | --- | --- |
-| `examples/data/tiny-sft.jsonl` | Prompt / completion JSONL | SFT and distillation smoke runs |
-| `examples/data/tiny-dpo.jsonl` | `prompt` / `chosen` / `rejected` pairs | DPO and ORPO preference smoke runs |
-| `examples/data/tiny-grpo.jsonl` | Prompts with check metadata | GRPO / RL smoke runs |
-| `examples/data/squad-json-train.jsonl` | Structured JSON extraction SFT rows (see `examples/data/squad-json-provenance.json` and `THIRD-PARTY-NOTICES.md`) | Structured-output fine-tuning |
+| [`merge-slerp-qwen3-8b.yaml`](merge/merge-slerp-qwen3-8b.yaml) | SLERP (`mergekit`) | Layer-wise attention/MLP interpolation + parent Verdict |
+| [`merge-ties-llama3.1-8b.yaml`](merge/merge-ties-llama3.1-8b.yaml) | TIES (`mergekit`) | Sign-consensus multi-model merge + parent Verdict |
+
+---
+
+## Built-In Sample Data (`example:tiny-sft`)
+
+Use the built-in `example:tiny-sft` sample (128 distinct short question-and-answer rows bundled inside the wheel) for zero-setup SFT and distillation smoke runs:
+
+```bash
+actuator train example:tiny-sft --model Qwen/Qwen3-4B --out runs/tiny-sft
+```
 
 ---
 
 ## Production Recipes & Notebooks
 
-- **31 ready-to-run YAML files** (training recipes for SFT, Vision, DPO/KTO/ORPO, GRPO/Agentic RL and Distillation, and two merge configurations; removing refusals and exporting are commands that take no file): run `actuator recipes list` or browse [recipes/catalog/](../recipes/catalog/README.md).
-- **12 free 1-click Colab notebooks**: browse [notebooks/](../notebooks/README.md).
+- **29 ready-to-run training YAML recipes** (SFT, Vision, DPO/KTO/ORPO, GRPO/Agentic RL, and Distillation — every file runnable with `actuator run`): run `actuator recipes list` or browse [recipes/catalog/](../recipes/catalog/README.md).
+- **11 free 1-click Colab notebooks**: browse [notebooks/](../notebooks/README.md).

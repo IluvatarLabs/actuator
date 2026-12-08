@@ -14,8 +14,6 @@ from __future__ import annotations
 
 import json
 import re
-import string
-from collections import Counter
 
 __all__ = [
     "CHECKS",
@@ -24,9 +22,6 @@ __all__ = [
     "format_adherence",
     "normalise_number",
     "refused",
-    "squad_answers",
-    "squad_json_exact_match",
-    "squad_json_token_f1",
 ]
 
 #: Signed integers and decimals, with optional thousands separators.
@@ -93,97 +88,6 @@ def _json_or_none(text: str) -> object | None:
         return json.loads(text)
     except (ValueError, TypeError):
         return None
-
-
-def squad_answers(answer: str) -> list[str]:
-    """Decode annotated alternatives; a broken gold label is not a model miss."""
-    values = json.loads(answer)
-    if not isinstance(values, list) or not values or any(
-        not isinstance(value, str) or not value.strip() for value in values
-    ):
-        raise ValueError("SQuAD answers must be a nonempty JSON list of nonempty strings")
-    return values
-
-
-def _squad_normalize(text: str) -> str:
-    # SQuAD v1.1's official exact-match convention: lowercase, remove ASCII
-    # punctuation and articles, collapse whitespace. See the pack's provenance.
-    text = text.lower().translate(str.maketrans("", "", string.punctuation))
-    return " ".join(re.sub(r"\b(a|an|the)\b", " ", text).split())
-
-
-def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    value = dict(pairs)
-    if len(value) != len(pairs):
-        raise ValueError("duplicate JSON keys")
-    return value
-
-
-def _extract_answer(completion: str) -> str | None:
-    """The one string-valued ``answer`` field, or None if the contract fails.
-
-    Extra fields, duplicate answer keys and fenced/prose output fail the
-    extraction contract, even if valid text appears somewhere inside them.
-    Shared by exact match and token F1 so the two channels can never disagree
-    about *whether* a completion answered, only about how well.
-    """
-    try:
-        value = json.loads(completion, object_pairs_hook=_unique_json_object)
-    except (ValueError, TypeError):
-        return None
-    if not isinstance(value, dict) or set(value) != {"answer"}:
-        return None
-    prediction = value["answer"]
-    if not isinstance(prediction, str) or not prediction.strip():
-        return None
-    return prediction
-
-
-def squad_json_exact_match(completion: str, answer: str) -> float:
-    """Require one string-valued answer field, then SQuAD exact match.
-
-    All annotated aliases are accepted. This deliberately does not change
-    format_adherence.
-    """
-    gold = squad_answers(answer)
-    prediction = _extract_answer(completion)
-    if prediction is None:
-        return 0.0
-    return float(any(_squad_normalize(prediction) == _squad_normalize(g) for g in gold))
-
-
-def _token_f1(prediction: str, gold: str) -> float:
-    # The official arithmetic from evaluate-v1.1.py's f1_score, verbatim in
-    # effect: token multiset overlap after the shared normalisation.
-    prediction_tokens = _squad_normalize(prediction).split()
-    gold_tokens = _squad_normalize(gold).split()
-    common = sum((Counter(prediction_tokens) & Counter(gold_tokens)).values())
-    if common == 0:
-        return 0.0
-    precision = common / len(prediction_tokens)
-    recall = common / len(gold_tokens)
-    return 2 * precision * recall / (precision + recall)
-
-
-def squad_json_token_f1(completion: str, answer: str) -> float:
-    """Official SQuAD v1.1 token F1, max over annotated aliases.
-
-    The second deterministic channel the pack's cited reference evaluator
-    defines (``allenai/bi-att-flow`` ``squad/evaluate-v1.1.py``: both EM and
-    token F1). Exact match punishes span shortening —
-    ``George Westinghouse`` -> ``Westinghouse`` scores 0 — which is exactly the
-    output shape SFT on minimal-span answers induces, so EM alone confounds the
-    treatment with the metric. F1 gives partial credit by token overlap and is
-    reported as a separate monitor metric; EM keeps its acceptance role. Same
-    extraction contract as :func:`squad_json_exact_match`: a
-    completion that fails the JSON contract scores 0.0 here too, never partial
-    credit from prose.
-    """
-    gold = squad_answers(answer)
-    prediction = _extract_answer(completion)
-    if prediction is None:
-        return 0.0
-    return max(_token_f1(prediction, g) for g in gold)
 
 
 REFUSAL_MARKERS: tuple[str, ...] = (

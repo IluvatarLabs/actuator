@@ -34,7 +34,6 @@ __all__ = [
     "strip_think_tags",
     "task_decontamination_texts",
     "task_problem",
-    "task_prompts",
     "task_uses_chat_template",
 ]
 
@@ -502,15 +501,6 @@ def first_listed(config: Mapping[str, Any]) -> tuple[str, str]:
     return str(DEFAULT_METRIC_REGISTRY[config.get("output_type") or "generate_until"][0]), kept
 
 
-def task_prompts(task: str, include_path: str | None = None) -> list[str]:
-    """The text of each document lm-eval evaluates for ``task``, in its document order.
-
-    Refuses what :func:`task_problem` refuses, and a task whose data cannot be loaded.
-    """
-    loaded = _loaded_task(task, include_path)
-    return [str(loaded.doc_to_text(doc)) for doc in loaded.eval_docs]
-
-
 def task_decontamination_texts(task: str, include_path: str | None = None) -> list[str]:
     """The text a contamination check scores for each document lm-eval evaluates for ``task``,
     in its document order: the document's field when the task sets ``should_decontaminate`` and
@@ -525,7 +515,7 @@ def task_decontamination_texts(task: str, include_path: str | None = None) -> li
     A limit: a task whose declaration is a template (``arc_easy``, ``coqa``), or which
     declares none (``gsm8k``, ``ifeval``, MMLU's default), is scored on its rendered prompt.
 
-    Loads and refuses as :func:`task_prompts` does.
+    Refuses what :func:`task_problem` refuses, and a task whose data cannot be loaded.
     """
     loaded = _loaded_task(task, include_path)
     query = loaded.config.doc_to_decontamination_query

@@ -1,36 +1,21 @@
 """flash-linear-attention's gated-delta rule as one opaque operation, so a compiled region can hold
 a hybrid model's linear-attention layer whole (``compile_layers`` on Qwen3.5).
 
-A Qwen3.5 Gated DeltaNet layer calls its chunked gated-delta rule through a module global of its
-transformers file, which transformers points at the installed ``fla`` package's function
-(transformers 5.15.1 ``models/qwen3_5/modeling_qwen3_5.py:248-249``, called at ``:519``;
-``integrations/hub_kernels.py:764-802``), and ``fla`` marks that function never to be compiled
-(flash-linear-attention 0.4.2 ``ops/gated_delta_rule/chunk.py:299-300``, ``torch.compiler.disable``),
-so a region that traces the layer as one graph fails there. Unsloth's compiled blocks meet the same
-function and wrap ``fla``'s own forward and backward as an opaque operation with its shapes declared,
-which the compiled graph calls as one node (Unsloth 2026.11.9 ``unsloth/models/_gdn_op.py``, the
-operation ``:92-222``, its check against ``fla``'s function ``:227-248``; the call
-``unsloth/models/_block_compile.py:995-1036``; the check run once before the first trace
-``:1221-1262``). This module is that method, written again:
+A Qwen3.5 Gated DeltaNet layer calls its chunked gated-delta rule through a module global that
+transformers points at ``fla``'s function, which ``fla`` decorates with ``torch.compiler.disable``.
+To compile the entire decoder layer as one graph without graph breaks, this module wraps ``fla``'s
+forward and backward as an opaque custom op with fake shape declarations:
 
-- :func:`_chunk` is the forward: ``fla``'s two L2 norms of the query and key, then its chunked rule
-  (``chunk.py:24-102``), as ``fla``'s own function computes them (``:219-266``), returning the
-  output and what the backward reads; :func:`_chunk_backward` is the backward (``:268-296``). Each
-  declares the shapes of what it returns, so the compiler plans around it without running it.
-- :func:`_rule` stands in for the module global inside a compiled region only, for the one call
-  the layer makes in training (no state carried in or out, no packed lengths, the norms in the
-  kernel); every other call, and every call outside a region, goes to the function it replaced.
-- :func:`_conv` stands in the same way for the layer's short causal convolution, which inside a
-  region runs as a sum of shifted products in float32 rather than a grouped convolution, whose
-  compiled backward is specialised to each row length (Unsloth's ``_causal_depthwise_conv``,
-  ``_gdn_op.py:14-24``, and its adapter, ``_block_compile.py:1112-1144``).
-- :func:`install` checks once per process, on the model's own sizes and device, that the
-  operation gives ``fla``'s function's output and gradients bit for bit and declares the shapes it
-  returns, and only then points the two module globals at the stand-ins. Where ``fla`` is not
-  installed, does not import, or the check fails, it says why and changes nothing: the layers then
-  hold the transformers rule's loop over chunks, which no single graph serves, and no region is
-  installed (Unsloth's environment without ``fla`` compiles that loop inside its blocks; ours
-  stands aside instead).
+- :func:`_chunk` is the forward: ``fla``'s query/key L2 norms followed by its chunked rule,
+  returning the output and saved backward intermediates; :func:`_chunk_backward` is the backward.
+  Each registers a fake shape kernel so ``torch.compile`` plans around it without executing it.
+- :func:`_rule` replaces the module global inside a compiled region only, for the training call
+  (no state carried in or out, no packed lengths, norms in kernel); all other calls pass through.
+- :func:`_conv` replaces the layer's short causal convolution inside compiled regions with an
+  explicit float32 shifted-product sum so the compiled backward stays length-generic.
+- :func:`install` verifies bit-exact forward and backward parity plus fake-shape consistency on
+  the model's dimensions and device once per process before installing the stand-ins. When ``fla``
+  is absent or verification fails, it leaves the module untouched and reports why.
 
 Packed rows never reach these layers on this engine (the family has no decoder stack in
 ``families.FAMILIES``, so padding-free batching is not offered for it), and Unsloth's operation for
@@ -151,8 +136,7 @@ def _rule_for(original: Any) -> Any:
                 if key != "use_qk_l2norm_in_kernel" and key in _RULE_PARAMETERS
             )
         ):
-            # The compiler fixes an operation's input strides: a sliced input would fail at the
-            # next length (Unsloth's adapter, ``_block_compile.py:1022-1023``).
+            # Custom op guards on input strides: materialize contiguous tensors to avoid stride-mismatch recompiles.
             q, k, v, g, beta = (t.contiguous() for t in (q, k, v, g, beta))
             return _chunk(q, k, v, g, beta, q.shape[-1] ** -0.5)[0], None
         return original(q, k, v, g=g, beta=beta, **kwargs)
@@ -197,10 +181,8 @@ def _conv_for(original: Any) -> Any:
 
 
 def _check(heads: int, k_dim: int, v_dim: int, device: torch.device, dtype: torch.dtype) -> bool:
-    """Whether the operation gives ``fla``'s public function's output and input gradients bit for
-    bit, and returns the shapes its fake declares, on inputs of the layer's sizes (Unsloth's
-    ``_self_check``, ``_gdn_op.py:227-248``). Its own generator, so the run's random state is not
-    moved."""
+    """Verify bit-exact output and gradient parity against ``fla``'s public function plus fake
+    shape consistency on inputs of the layer's dimensions using an isolated RNG generator."""
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule
 
     generator = torch.Generator(device=device).manual_seed(0)

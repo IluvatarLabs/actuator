@@ -45,7 +45,6 @@ distillation, merging, and refusal removal with paired before/after Verdict.
 - `actuator explain RUN [--plain|--md|--json]` — Deterministic Verdict and receipt rendering.
 - `actuator validate RECIPE.yaml` — Validate recipe without loading models or GPU.
 - `actuator search SPEC.yaml --out DIR` — Hyperparameter search with Optuna.
-- `actuator watch RUN` — Follow live audit log events.
 - `actuator agent-docs [--json]` — Print this reference.
 
 ## Exit Codes
@@ -83,12 +82,12 @@ distillation, merging, and refusal removal with paired before/after Verdict.
 `--goal` takes `auto`, `sft`, `preference`, `distill` or `reward`, and has no `grpo` choice.
 
 - Built-in zero-config environments (`env:`):
-  `env:math-verify`, `env:python-exec`, `env:json-schema`, `env:tool-call`, `env:sql-exec`, `env:format-follow`, `env:context-compaction`.
+  `env:math-verify`, `env:python-exec`, `env:json-schema`, `env:tool-call`, `env:sql-exec`, `env:format-follow`.
 - External environments:
   - `vf:<name>`: Prime Intellect `verifiers`-compatible single/multi-turn environments.
   - `harbor:<dataset>`: Docker-sandboxed Harbor coding-agent task sets (`HARBOR_INSTALL`).
 - Rewards (`--reward`, composable via `name1=0.7,name2=0.3`):
-  - `verifier:multidoc` (stdlib deterministic multi-doc RLVR verifier: `exact`, `numeric`, `set_diff`, `choice`, `policy`, `unanswerable`)
+  - `env:<name>` (built-in deterministic RL environment verifiers)
   - `trl:accuracy_reward` (`math-verify`), `format-invariants`
   - `judge:<model>` (async OpenAI-compatible LLM-as-a-judge; reads `OPENAI_BASE_URL` / `OPENAI_API_KEY`)
   - `FILE.py:FUNCTION` (custom Python reward callable)
@@ -122,9 +121,8 @@ control: null                      # optional: {safety, preserve, adaptive_kl}
 trainer_args: {}                   # direct HF/TRL Trainer kwargs escape hatch
 lora_args: {}                      # direct PEFT LoraConfig kwargs escape hatch
 model_args: {}                     # direct from_pretrained kwargs escape hatch
-engine_args: {}                    # direct fastpath toggles (fused_lora, fast_attention, fast_qsa, fused_norm, fused_loss, compile_layers)
+engine_args: {}                    # direct fastpath toggles (fused_lora, fast_attention, fused_norm, fused_loss, compile_layers)
 # Long-context MoE toggles on training: experts_in_4bit, moe_chunk_size, ple_cpu_offload
-# Long-context inference/eval sparse attention (SDK only): actuator.enable_open_dbsa(model, OpenDBSAConfig.preset("balanced"))
 report: runs/my-run/
 ```
 
@@ -198,7 +196,6 @@ def agent_docs_data() -> dict[str, Any]:
             "agent-docs",
             "validate",
             "search",
-            "watch",
         ],
         "exit_codes": {"0": "success", "2": "refused_or_blocked", "3": "internal_error", "4": "indeterminate"},
         "eval_modes": ["fast", "strict", "none", "judge:<model>"],
@@ -219,11 +216,10 @@ def agent_docs_data() -> dict[str, Any]:
                 "env:tool-call",
                 "env:sql-exec",
                 "env:format-follow",
-                "env:context-compaction",
             ],
             "external_prefixes": ["vf:", "harbor:"],
             "rewards": [
-                "verifier:multidoc",
+                "env:<name>",
                 "trl:accuracy_reward",
                 "format-invariants",
                 "judge:<model>",
@@ -242,15 +238,8 @@ def agent_docs_data() -> dict[str, Any]:
             "actuator.attach_control",
             "actuator.LongContextClient",
             "actuator.LongContextConfig",
-            "actuator.OpenDBSAConfig",
-            "actuator.enable_open_dbsa",
-            "actuator.disable_open_dbsa",
-            "actuator.patch_qwen4_qsa_fastpath",
-            "actuator.unpatch_qwen4_qsa_fastpath",
             "actuator.patch_chunked_moe_mlp",
             "actuator.unpatch_chunked_moe_mlp",
-            "actuator.score_multidoc_response",
-            "actuator.multidoc_reward_fn",
         ],
     }
 

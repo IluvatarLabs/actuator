@@ -284,7 +284,6 @@ class _LoadedModel:
     base_model: str | None
     model: Any
     tokenizer: Any
-    adapter_enabled: bool = True
     last_usage: dict[str, Any] | None = None
     """The usage of the last reply :meth:`stream_tokens` finished (:data:`USAGE_KEYS`)."""
 
@@ -896,50 +895,6 @@ class ChatSessionManager:
             else:
                 done["usage"] = {"base": usage["base"]}
             yield {"event": "done", "data": done}
-
-    def reply(
-        self,
-        artifact: str,
-        messages: list[dict[str, Any]],
-        *,
-        compare: bool = False,
-        original_messages: list[dict[str, Any]] | None = None,
-        compare_model: str | None = None,
-        temperature: float | None = None,
-        max_tokens: int | None = None,
-        thinking: bool | None = None,
-        only: str | None = None,
-    ) -> dict[str, Any]:
-        """Synchronous JSON turn (compatible with POST /v0/chat)."""
-        stream = (
-            self.stream_compare(
-                artifact,
-                messages,
-                original_messages=original_messages,
-                compare_model=compare_model,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                thinking=thinking,
-                only=only,
-            )
-            if compare
-            else self.stream_reply(
-                artifact,
-                messages,
-                temperature=temperature,
-                max_tokens=max_tokens,
-                thinking=thinking,
-            )
-        )
-        result: dict[str, Any] | None = None
-        for event in stream:
-            if event["event"] == "error":
-                raise ActuatorRefusal(event["data"]["reason"], code=event["data"]["code"])
-            if event["event"] == "done":
-                result = event["data"]
-        if result is None:
-            raise ActuatorRefusal("Chat finished without producing a reply.")
-        return result
 
     def free_for_job(self) -> str | None:
         with self._lock:

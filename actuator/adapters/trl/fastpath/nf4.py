@@ -56,15 +56,12 @@ What would be unsafe is made impossible:
   weight unless the current stream is the default stream of the buffer's device and no capture is
   running.
 - A ``torch.compile`` region: ``torch.compiler.is_compiling()`` is tested first, so a traced graph
-  never holds the buffer. For a switched layer it holds the same kernel as a Triton operation that
-  writes a new tensor (:func:`_traced`, ``actuator::decode_nf4``), which the compiler schedules
-  with the graph around it, one launch a decode, as Unsloth's compiled blocks hold its decode
-  (Unsloth 2026.11.9 ``unsloth/kernels/nf4.py:288-375``, called while compiling at ``:398-405``);
-  for any other layer, bitsandbytes' own decode, whose operators carry fake kernels
-  (bitsandbytes 0.50.2 ``_ops.py:162-212``, ``:298-330``), three launches. The compiler re-emits a
-  Triton kernel it holds with floating-point fusion on, so the kernel's products are
-  ``libdevice.mul_rn``, which is never contracted into a multiply-add, and the decode keeps
-  bitsandbytes' two roundings of the scale inside a graph too (Unsloth's ``_mul``, ``:28-40``).
+  never holds the buffer. For a switched layer it registers the kernel as a Triton custom op that
+  writes a new tensor (:func:`_traced`, ``actuator::decode_nf4``), keeping each decode a single
+  launch inside the compiled graph; for any other layer, bitsandbytes' own decode runs (three
+  launches). Because ``torch.compile`` enables FP contraction inside emitted Triton kernels, the
+  kernel uses ``libdevice.mul_rn`` so products are never fused into FMA and preserve bitsandbytes'
+  two-rounding scale semantics inside compiled graphs.
 
 No check on a tensor can see the remaining misuse: code that keeps the returned tensor across a
 second call and reads it afterwards reads the second weight.

@@ -14,7 +14,7 @@ Primary commands (10 verbs):
     actuator doctor                      inspect GPUs, VRAM, installed extras, and model fit
 
 More commands: ``abliterate``, ``data``, ``serve``, ``stop``, ``resume``, ``explain``,
-``agent-docs``, ``validate``, ``search``, ``watch``.
+``agent-docs``, ``validate``, ``search``.
 
 **Quiet by default; ``--verbose`` prints every detail.**
 **Errors are validation errors (exit 2), never tracebacks; internal defects exit 3.**

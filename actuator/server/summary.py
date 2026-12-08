@@ -6,7 +6,7 @@ ended, the run's outcome and counts from its verified record, a running job's pr
 finished export's file.
 
 A record is verified as ``actuator explain`` verifies it (a run's: ``audit.receipt.verify_receipt``,
-the receipt's own digest, its evidence's digests and the audit chain; a search's:
+the receipt's own digest and its evidence's digests; a search's:
 ``search.document.read_search``, its own digest and its evidence's), once per state of the files
 it reads: the result is kept with the size, time and inode of each of them, and read again only
 when one changed, so a listing stays fast. A record that does not verify yields the outcome
@@ -31,7 +31,7 @@ METRICS = "metrics.jsonl"
 PHASES = "phases.jsonl"
 """The phases a run starts and ends (``recipes/pipeline._phase``), every engine's."""
 _TAIL = 64 * 1024
-_RECORDS = ("receipt.json", "search.json", "qualification.json")
+_RECORDS = ("receipt.json", "search.json")
 
 _lock = threading.Lock()
 _checked: dict[str, tuple[tuple[Any, ...], tuple[str, ...], dict[str, Any] | None]] = {}
@@ -47,11 +47,8 @@ def _stat(path: Path) -> tuple[Any, ...]:
 
 
 def _signature(report: Path, evidence: tuple[str, ...]) -> tuple[Any, ...]:
-    from actuator.audit.log import audit_log_parts
-
     files = [report / "receipt.json", report / "receipt.json.sha256"]
     files += [report / "search.json", report / "search.json.sha256"]
-    files += list(audit_log_parts(report / "audit.jsonl"))
     files += [report / relative for relative in evidence]
     return tuple(_stat(path) for path in files)
 

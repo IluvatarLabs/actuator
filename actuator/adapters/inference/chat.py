@@ -10,44 +10,29 @@ load in Actuator asks. A model loaded for images (:func:`chat_images`) answers t
 transformers' image-text-to-text pipeline instead, over its processor, which renders a
 message's picture (:func:`image_part`) and its text with the processor's chat template.
 
-``ChatServer`` keeps one model warm for a caller that answers turn after turn (the web app):
-one ``transformers serve`` child per artifact, transformers' own OpenAI-compatible server.
-Neither is a serving engine of Actuator's own. Both answer as the model was trained, by
-default: with its own generation config (its sampling, and its longest reply, never shorter
-than ``transformers serve``'s own floor, :data:`MAX_NEW_TOKENS_FLOOR`), and with the thinking
-setting its run trained with (:func:`thinking_of`), else its chat template's own default. Where
-the model's context has an end (``inference.transformers.context``), neither asks for a reply
-longer than the conversation leaves of it (:func:`_left`); every other model is asked as
-``transformers serve`` asks it, with no length measured first. Three settings override those: a
-temperature (0 decodes greedily, as the appliance's evaluation does), a longest reply and
-thinking on or off, which :func:`require_settings` checks for ``actuator chat`` and for
-``ChatServer.reply`` alike. torch and transformers are imported inside the
-functions, so importing this module loads no ML stack.
+Replies answer as the model was trained by default: with its own generation config (its
+sampling, and its longest reply, never shorter than :data:`MAX_NEW_TOKENS_FLOOR`), and with
+the thinking setting its run trained with (:func:`thinking_of`), else its chat template's own
+default. Where the model's context has an end (``inference.transformers.context``), replies
+are capped to what the conversation leaves of it (:func:`_left`). Three settings override
+those: temperature (0 decodes greedily, as evaluation does), max tokens, and thinking on or
+off, checked by :func:`require_settings`. ``torch`` and ``transformers`` are imported inside
+the functions, so importing this module loads no ML stack.
 """
 
 from __future__ import annotations
 
 import copy
-import json
-import os
-import socket
-import subprocess
-import sys
-import tempfile
 import threading
-import time
-import urllib.error
-import urllib.request
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from actuator.errors import ActuatorRefusal, install_command
+from actuator.errors import ActuatorRefusal
 
 __all__ = [
     "MAX_NEW_TOKENS_FLOOR",
     "THINKING",
-    "ChatServer",
     "chat_images",
     "chosen_thinking",
     "image_part",
@@ -60,23 +45,13 @@ __all__ = [
 
 MAX_NEW_TOKENS_FLOOR = 1024
 """The longest reply, in tokens, when the model's own generation config gives a shorter one or
-none and the caller asks for no other (``--max-tokens``): ``transformers serve``'s own floor,
-which it applies to a copy of the model's generation config for every turn (transformers 5.15.1
-``cli/serving/utils.py:1150-1152``), so both doors stop a reply at one length; a reply with less
-than that left of the model's context stops where the context ends (:func:`_left`)."""
+none and the caller asks for no other (``--max-tokens``); a reply with less than that left of
+the model's context stops where the context ends (:func:`_left`)."""
 
 THINKING = "enable_thinking"
 """The chat template variable that turns a reasoning model's thinking on or off: the one
 ``training.enable_thinking`` gives the template in training (TRL's ``chat_template_kwargs``)
 and the verdict gives it when both models answer."""
-
-START_TIMEOUT = 600
-"""Seconds a ``ChatServer`` child has to load the model and answer its health route: vLLM's own
-wait for an engine to come up (``VLLM_ENGINE_READY_TIMEOUT_S``, 600 by default; vLLM 0.30.0
-``envs.py:798-800``)."""
-
-# The child listens on loopback only; a proxy from the environment must not carry those requests.
-_LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def mps_available() -> bool:
@@ -103,10 +78,8 @@ def require_settings(temperature: Any = None, max_tokens: Any = None, thinking: 
     """Refuse a reply's settings before any model is asked with them: a temperature that is not
     a number of 0 or more, a longest reply that is not a whole number of tokens, 1 or more, and a
     thinking setting that is neither on nor off. Each may be left out (``None``): the model's
-    own. The one check of both doors: ``actuator chat`` makes it before it loads a model, and
-    :meth:`ChatServer.reply` before it asks its model server. The words name ``actuator chat``'s
-    flags; the Job API's ``temperature``, ``max_tokens`` and ``thinking`` are the same three
-    settings."""
+    own. Checked before any model loads. The words name ``actuator chat``'s flags; the Job API's
+    ``temperature``, ``max_tokens`` and ``thinking`` are the same three settings."""
     if temperature is not None and (
         isinstance(temperature, bool) or not isinstance(temperature, int | float) or temperature < 0
     ):
@@ -293,8 +266,7 @@ def chosen_thinking(
     the template has no such switch (``offered`` false). A given ``thinking`` is refused there,
     since there is nothing for it to turn on or off: a template renders as if a variable it does
     not read were absent, so the reply would come back as if it had not been asked, without a
-    word. Both doors ask it: ``actuator chat``, before any model loads, and
-    :meth:`ChatServer.reply`."""
+    word."""
     if thinking is not None and not offered:
         raise ActuatorRefusal(
             f"--{'' if thinking else 'no-'}thinking: {model}'s chat template has no thinking "
@@ -442,11 +414,9 @@ def load_chat(
     ``clone_chat_template``: the template, its tokens and end token, the embeddings resized). So
     ``actuator chat --compare`` talks to the original in the format its verdict scored it in.
 
-    Generated as ``transformers serve`` generates a turn for :class:`ChatServer`
-    (``cli/serving/utils.py:1149-1157``, ``chat_completion.py:347-348``): with the model's own
-    generation config, copied, its longest reply raised to :data:`MAX_NEW_TOKENS_FLOOR` when it
-    gives a shorter one or none; ``max_tokens`` sets the longest reply; where the model's context
-    has an end, either is cut to what the conversation, rendered as the pipeline renders it, leaves
+    Generated with the model's own generation config, copied, its longest reply raised to
+    :data:`MAX_NEW_TOKENS_FLOOR` when it gives a shorter one or none; ``max_tokens`` sets the
+    longest reply; where the model's context has an end, either is cut to what the conversation, rendered as the pipeline renders it, leaves
     of it, and one that fills it is refused (:func:`_left`); ``temperature`` 0 decodes
     greedily, and above it the reply is sampled at that temperature (transformers'
     ``do_sample``). That config is handed to every turn, so the pipeline's own generation
@@ -648,222 +618,3 @@ def load_chat_adapter_compare(
         adapter_active=False,
     )
     return answer, compare
-
-
-class ChatServer:
-    """One warm ``transformers serve`` child for the model at ``artifact_dir``.
-
-    The constructor reads the model folder (its tokenizer or processor, its configuration and
-    generation config, its run's thinking setting) and starts nothing; :meth:`start` starts the
-    child on a free loopback port and returns once its health route answers, so a caller that
-    starts it under a lock others wait on reads the folder, which can hang (a lost network
-    mount), outside it. ``transformers serve MODEL`` loads the model before it listens, so the
-    model is loaded once, in :meth:`start` (a child still loading after :data:`START_TIMEOUT` is
-    stopped).
-    ``reply(messages)`` returns what ``actuator chat --json`` prints,
-    ``{"message": {"role": "assistant", "content": ...}}``, and refuses a turn the child fails
-    with the child's own reason. ``close()`` stops the child.
-    """
-
-    def __init__(self, artifact_dir: str | Path) -> None:
-        model = Path(artifact_dir).resolve()
-        _require_tokenizer(model)
-        if "@" in model.name:
-            raise ActuatorRefusal(
-                f"{model} cannot be opened for chat: the model server reads what follows an @ in "
-                f"a model's name as a version on the Hugging Face Hub. Rename the folder without "
-                f"the @, then chat again."
-            )
-        from transformers import GenerationConfig, logging
-        from transformers.utils import is_serve_available
-
-        from actuator.adapters.inference.transformers import model_config
-
-        if not is_serve_available():
-            raise ActuatorRefusal(
-                "chat needs the packages transformers serve runs on (fastapi, uvicorn, openai), "
-                f"which the [trl] extra installs: {install_command('trl')}"
-            )
-        logging.set_verbosity_error()
-        encoder = _encoder(model)  # what the model server renders with
-        if encoder.chat_template is None:
-            raise _no_chat_template(model)
-        self._model = model
-        # What a turn is measured with before the model server is asked (_prompt), where the
-        # model's context has an end.
-        self._encoder, self._config = encoder, model_config(str(model))[0]
-        # (offered, trained), as thinking_of reads them, for each turn's chosen_thinking.
-        self._thinking = (_reads_thinking(encoder), _trained_thinking(model))
-        # The generation config the model server's model holds, read as transformers' own load
-        # reads it (generation/utils.py:420-442): generation_config.json, else the generation
-        # settings of config.json. reply sends it where a temperature must turn sampling on.
-        try:
-            self._generation = GenerationConfig.from_pretrained(str(model))
-        except OSError:
-            self._generation = GenerationConfig.from_pretrained(
-                str(model), config_file_name="config.json", _from_model_config=True
-            )
-
-    def start(self) -> None:
-        """Start the model server for the folder the constructor read, and return once it
-        answers its health route; refused, with its reason, when it stops or is still loading
-        after :data:`START_TIMEOUT`."""
-        model = self._model
-        with socket.socket() as probe:  # a port the system says is free; the child binds it
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
-        self.url = f"http://127.0.0.1:{port}"
-        # The child's log (uvicorn prints a line per request) goes to a file, not a pipe that
-        # would fill and stall it; its last line is the reason when it fails to start.
-        self._log = tempfile.TemporaryFile()  # noqa: SIM115 - the child's until close()
-        # transformers serve reads what follows an @ in its model argument as a Hub revision
-        # (serving/model_manager.py process_model_name, then split("@", 1)), and a cloud drive's
-        # folder holds one (GoogleDrive-<email>), so the child runs in the model's parent folder
-        # and is given the model folder's own name, which the check above keeps free of @.
-        self._child = subprocess.Popen(
-            [sys.executable, "-m", "transformers.cli.transformers", "serve", model.name,
-             "--host", "127.0.0.1", "--port", str(port)],
-            cwd=model.parent, stdout=self._log, stderr=subprocess.STDOUT,
-            # The transformers CLI otherwise asks PyPI for a newer release once a day.
-            env={**os.environ, "HF_HUB_DISABLE_UPDATE_CHECK": "1"},
-        )
-        deadline = time.monotonic() + START_TIMEOUT
-        while True:
-            if self._child.poll() is not None:
-                reason = self._last_line() or f"exit {self._child.returncode}"
-                self.close()
-                raise ActuatorRefusal(
-                    f"{model} could not be loaded for chat; the model server stopped: {reason}"
-                )
-            if time.monotonic() > deadline:
-                ends = self._last_line()
-                self.close()
-                raise ActuatorRefusal(
-                    f"{model} was still loading for chat after {START_TIMEOUT} seconds, so its "
-                    f"model server was stopped{f' (its log ends: {ends})' if ends else ''}. "
-                    f"Chat again to retry."
-                )
-            try:
-                with _LOCAL.open(f"{self.url}/health", timeout=5):
-                    break
-            except OSError:  # not listening yet (refused), or not healthy yet (an HTTP error)
-                time.sleep(0.5)
-
-    def reply(
-        self,
-        messages: list[dict[str, str]],
-        *,
-        temperature: float | None = None,
-        max_tokens: int | None = None,
-        thinking: bool | None = None,
-    ) -> dict[str, dict[str, str]]:
-        """The model's next turn after ``messages``, with the settings ``load_chat`` takes. ``None``
-        is the model's own: a setting left out is not sent, and transformers serve then uses the
-        model's generation config, its longest reply raised to its floor
-        (``cli/serving/utils.py:1149-1152``), as ``load_chat`` does; ``temperature`` 0 turns
-        sampling off (``:1154-1157``); ``max_tokens`` sets the longest reply
-        (``chat_completion.py:347-348``). Where the model's context has an end, at which
-        transformers serve does not look, and the conversation leaves less than that reply of it,
-        what is left is sent as ``max_tokens``; a conversation that fills it is refused
-        (:func:`_left`). A temperature above 0 samples at it, as ``load_chat`` does: transformers
-        serve sets only the temperature (``:1154-1157``), which a model's
-        config that does not sample leaves unused (greedy unless ``do_sample`` is true,
-        ``generation/configuration_utils.py:550-561``), so for such a model the turn also sends
-        the request's ``generation_config``, which serve takes in place of the model's config
-        (``utils.py:1147-1148``): the model's own config with ``do_sample`` on, and serve's floor,
-        which it puts only on the model's config, when no longest reply is given.
-        Thinking is :func:`chosen_thinking`'s, on this model's template and its run's setting,
-        sent as the template's :data:`THINKING` in the request's ``chat_template_kwargs``, which
-        transformers serve gives the template (``chat_completion.py:134-148``). Settings
-        :func:`require_settings` or :func:`chosen_thinking` refuses are refused before the model
-        server is asked; a turn the model server fails is refused with the server's own reason."""
-        require_settings(temperature, max_tokens, thinking)
-        body: dict[str, Any] = {"messages": messages}
-        if temperature is not None:
-            body["temperature"] = temperature
-        if max_tokens is not None:
-            body["max_tokens"] = max_tokens
-        if temperature is not None and temperature > 0 and self._generation.do_sample is not True:
-            sampling = copy.deepcopy(self._generation)
-            sampling.do_sample = True
-            _set_longest(sampling, max_tokens)
-            body["generation_config"] = sampling.to_json_string(ignore_metadata=True)
-        chosen = chosen_thinking(self._model, thinking, *self._thinking)
-        if chosen is not None:
-            body["chat_template_kwargs"] = {THINKING: chosen}
-        prompt = self._prompt(messages, body.get("chat_template_kwargs", {}))
-        if prompt is not None:
-            own = copy.deepcopy(self._generation)
-            _set_longest(own, max_tokens)
-            left = _left(self._model, self._config, prompt, own.max_new_tokens)
-            if left < own.max_new_tokens:
-                body["max_tokens"] = left
-        request = urllib.request.Request(
-            f"{self.url}/v1/chat/completions", data=json.dumps(body).encode(),
-            headers={"Content-Type": "application/json"},
-        )
-        try:
-            with _LOCAL.open(request) as response:
-                completion = json.load(response)
-        except OSError as exc:  # an error answer (HTTPError), or no answer (URLError)
-            raise ActuatorRefusal(
-                f"the model did not reply: {self._failure(exc)}. Send the message again to "
-                f"start the model afresh."
-            ) from exc
-        content = completion["choices"][0]["message"]["content"]
-        return {"message": {"role": "assistant", "content": content}}
-
-    def _prompt(self, messages: list[dict[str, str]], template: dict[str, Any]) -> int | None:
-        """How many tokens the model server renders ``messages`` to: its own reading of them
-        (``cli/serving/utils.py:1176-1248``; for a text model, or for one with a processor) through
-        the same template (``chat_completion.py:139-148``). ``None`` where the model's context has
-        no end, with nothing rendered, and where they do not render: the model server renders them
-        the same way, and its reason is the one a turn is refused with."""
-        from actuator.adapters.inference.transformers import context
-
-        if context(self._config) == float("inf"):
-            return None
-        from transformers import PreTrainedTokenizerBase
-        from transformers.cli.serving.utils import BaseHandler, Modality
-
-        text = isinstance(self._encoder, PreTrainedTokenizerBase)
-        try:
-            turns = BaseHandler.get_processor_inputs_from_messages(
-                messages, Modality.LLM if text else Modality.VLM
-            )
-            rendered = self._encoder.apply_chat_template(
-                turns, add_generation_prompt=True, tokenize=True, return_dict=True,
-                return_tensors="pt", **template,
-            )
-        except Exception:  # noqa: BLE001 - the model server's to refuse, above
-            return None
-        return int(rendered["input_ids"].shape[-1])
-
-    def _failure(self, exc: OSError) -> str:
-        """The model server's own reason for a failed turn: FastAPI's ``detail`` for a request
-        it refused, else the last line of its log."""
-        if isinstance(exc, urllib.error.HTTPError):
-            try:
-                return str(json.load(exc)["detail"])
-            except (ValueError, KeyError, TypeError):
-                # A generation that raises (out of memory, say) is answered with a bare 500
-                # before its exception is logged (starlette 1.9.0 middleware/errors.py:180-186,
-                # then uvicorn 0.54.0 protocols/http/httptools_impl.py:426), so wait for the log.
-                time.sleep(0.5)
-        return self._last_line() or str(exc)
-
-    def _last_line(self) -> str:
-        self._log.seek(0)
-        lines = self._log.read().decode(errors="replace").strip().splitlines()
-        return lines[-1] if lines else ""
-
-    def close(self) -> None:
-        """Stop the child: terminate, wait, kill if it does not exit."""
-        if self._child.poll() is None:
-            self._child.terminate()
-            try:
-                self._child.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                self._child.kill()
-                self._child.wait()
-        self._log.close()

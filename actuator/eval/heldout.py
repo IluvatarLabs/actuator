@@ -524,10 +524,8 @@ def plan(recipe: Any) -> dict[str, Any] | None:
 def pass_at_k(groups: Sequence[Sequence[float]]) -> dict[str, float]:
     """``{"pass@k": ...}``: the share of prompts with at least one correct answer among k,
     by the unbiased estimator ``1 - C(n-c, k) / C(n, k)`` (Chen et al. 2021) for n answers
-    of which c are correct, averaged over the prompts, for k the powers of two up to n:
-    prime-rl's rule, which reports it only when every reward is 0 or 1
-    (``orchestrator/utils.py`` ``compute_pass_metrics``, ``orchestrator/metrics.py``
-    ``pass_at_k``, f1a81b4). Empty for any other rewards, or one answer per prompt."""
+    of which c are correct, averaged over the prompts, for k the powers of two up to n.
+    Reported only when every reward is binary (0 or 1); empty otherwise or for n < 2."""
     if not groups or len(groups[0]) < 2 or any(r not in (0.0, 1.0) for g in groups for r in g):
         return {}
     n, out, k = len(groups[0]), {}, 1

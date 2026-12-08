@@ -113,8 +113,6 @@ export interface ModelCatalogEntry {
   parameters: number;
   size_label?: string;
   tasks?: string[];
-  min_vram_gib?: number;
-  recommended_mac_gb?: number;
   peak_memory_gib?: number;
   gated?: boolean;
   note?: string;
@@ -155,6 +153,8 @@ export interface AddonInfo {
   installed: boolean;
   version: string | null;
   status: "installed" | "installing" | "failed" | "not_installed";
+  available?: boolean;
+  unavailable_reason?: string | null;
   packages: string[];
   install_id: string | null;
   error: string | null;
@@ -299,11 +299,6 @@ export interface CatalogRecipe {
   path?: string;
 }
 
-export interface MetricRow {
-  step?: number;
-  [key: string]: unknown;
-}
-
 export interface PhaseRow {
   phase: string;
   state: string;
@@ -319,7 +314,6 @@ export interface HeldOutcome {
 
 export interface JobDocuments {
   receipt: Record<string, unknown> | null;
-  qualification: Record<string, unknown> | null;
   search: Record<string, unknown> | null;
   /** A search's tries; null while it runs. */
   tries?: SearchTry[] | null;
@@ -420,21 +414,6 @@ export interface CacheReport {
     downloads: { path: string; free_bytes: number; total_bytes: number };
     jobs: { path: string; free_bytes: number; total_bytes: number };
   };
-}
-
-export interface ChatMessage {
-  role: "system" | "user" | "assistant";
-  content: string;
-}
-
-export interface CompareTurn {
-  id: string;
-  prompt: string;
-  base: string;
-  trained: string;
-  streaming?: boolean;
-  instantToggle?: boolean;
-  error?: string;
 }
 
 export interface QaPair {

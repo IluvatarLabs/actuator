@@ -22,8 +22,8 @@ function seconds(job: JobSummary): number {
   return (Date.parse(job.finished_at) - Date.parse(job.started_at)) / 1000;
 }
 
-/** Labels for New Run's kinds, in the settled design's words. */
-export const NEW_RUN_KINDS: [RunKind, string][] = [
+/** Labels for New Run's kinds. */
+const NEW_RUN_KINDS: [RunKind, string][] = [
   ["search", "Search"],
   ["eval", "Judge on Another Test"],
   ["merge", "Merge Models"],
@@ -31,7 +31,7 @@ export const NEW_RUN_KINDS: [RunKind, string][] = [
   ["recipe", "Run a Recipe File"],
 ];
 
-/** A project: its best run in one line, and every run in a sortable table (after H2O's experiments list). */
+/** Project overview: best run summary and a sortable table of all runs. */
 export function ProjectView({ project }: { project: string }) {
   const { jobs, projects, go, openRun, trainAgain, removeRun, startDraft, everySetting, say } = useApp();
   const summary = projects.find((p) => p.name === project) ?? null;

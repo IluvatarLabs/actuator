@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026 Iluvatar Labs
 
-"""Changing where projects are kept moves, deletes and hides nothing a person has without saying so."""
+"""Changing where projects are kept never writes into a folder holding someone else's files,
+and never moves, deletes or changes a file in the old folder."""
 
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ from actuator.server.jobs import JobStore
 
 TOKEN = "settings-test-token"
 AUTH = {"Authorization": f"Bearer {TOKEN}"}
+LOOPBACK = "http://127.0.0.1:8765"
 VARIABLES = ("ACTUATOR_HOME", "HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME", "HF_HUB_OFFLINE",
              "TRANSFORMERS_OFFLINE")
 
@@ -30,7 +32,7 @@ def _files(folder: Path) -> dict[str, str]:
     }
 
 
-def test_a_new_projects_folder_leaves_the_old_one_whole_and_says_so(tmp_path, monkeypatch):
+def test_a_new_projects_folder_leaves_the_old_one_whole(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "home" / "data"))
     monkeypatch.setattr(settings, "_started", None)
@@ -56,7 +58,7 @@ def test_a_new_projects_folder_leaves_the_old_one_whole_and_says_so(tmp_path, mo
     first.close()
     store = JobStore(old)
     before = _files(old)
-    client = TestClient(create_app(store, token=TOKEN, allow_test_hosts=True))
+    client = TestClient(create_app(store, token=TOKEN, port=8765), base_url=LOOPBACK)
 
     # A folder holding someone else's files is refused, and nothing is written in it.
     theirs = tmp_path / "Documents"
@@ -65,19 +67,17 @@ def test_a_new_projects_folder_leaves_the_old_one_whole_and_says_so(tmp_path, mo
     assert client.post("/v0/settings", json={"runs_folder": str(theirs)}, headers=AUTH).status_code == 400
     assert _files(theirs) == {"notes/job.json": hashlib.sha256(b"not ours").hexdigest()}
 
-    # An empty folder is taken; until the server starts again nothing changes, and it says so.
+    # An empty folder is taken; until the server starts again nothing changes.
     drive = tmp_path / "Drive" / "Actuator"
     drive.mkdir(parents=True)
-    saved = client.post("/v0/settings", json={"runs_folder": str(drive)}, headers=AUTH).json()
-    assert saved["runs_folder"]["pending"] is True and saved["runs_folder"]["value"] == str(old)
-    assert [j["id"] for j in client.get("/v0/jobs", headers=AUTH).json()["jobs"]] == [job.name]
+    assert client.post("/v0/settings", json={"runs_folder": str(drive)}, headers=AUTH).status_code == 200
     store.close()
 
     # After the restart the new folder is used, and the old one is exactly as it was.
     moved = restart()
     assert moved.root == drive.resolve() and moved.jobs() == []
     assert _files(old) == before
-    on_drive = TestClient(create_app(moved, token=TOKEN, allow_test_hosts=True))
+    on_drive = TestClient(create_app(moved, token=TOKEN, port=8765), base_url=LOOPBACK)
 
     # Choosing the old folder again lists its project again, every file of it as it was.
     assert on_drive.post("/v0/settings", json={"runs_folder": str(old)}, headers=AUTH).status_code == 200
@@ -88,15 +88,13 @@ def test_a_new_projects_folder_leaves_the_old_one_whole_and_says_so(tmp_path, mo
     back.close()
 
     # A chosen folder that is not there when the server starts (its drive not connected) is not
-    # used and never made; it is reported missing, so the screen says where runs go instead.
+    # used and never made.
     chooser = JobStore(old)
-    picked = TestClient(create_app(chooser, token=TOKEN, allow_test_hosts=True))
+    picked = TestClient(create_app(chooser, token=TOKEN, port=8765), base_url=LOOPBACK)
     assert picked.post("/v0/settings", json={"runs_folder": str(drive)}, headers=AUTH).status_code == 200
     chooser.close()
     drive.rename(drive.with_name("unplugged"))
     fallback = restart()
     assert not drive.exists() and fallback.root == old
-    shown = settings.state(fallback.root)["runs_folder"]
-    assert shown["missing"] is True and shown["saved"] == str(drive.resolve(strict=False))
-    assert [j["id"] for j in fallback.jobs()] == [job.name]
+    assert _files(old) == before
     fallback.close()

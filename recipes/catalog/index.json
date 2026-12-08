@@ -1,13 +1,12 @@
 {
   "schema_version": 1,
-  "count": 34,
+  "count": 29,
   "categories": [
     "sft",
     "vision",
     "preference",
     "rl",
-    "distill",
-    "transform"
+    "distill"
   ],
   "recipes": [
     {
@@ -239,7 +238,7 @@
       "min_vram_gb": 16,
       "hardware": "1x 16-24 GB CUDA GPU (RTX 4080, RTX 3090, 24 GB L4)",
       "path": "recipes/catalog/preference/dpo-kl-preserved.yaml",
-      "description": "Multi-epoch DPO protected by Actuator's ML-native KL preservation anchor, multiplicative adaptive beta steering, and 50-item general-capability canary."
+      "description": "Multi-epoch DPO protected by Actuator's ML-native KL preservation anchor, multiplicative adaptive beta steering, and 48-item general-capability canary."
     },
     {
       "id": "rl/grpo-qwen3-4b-math-1gpu",
@@ -308,28 +307,6 @@
       "description": "Train open-ended writing, customer support, or domain reasoning with Actuator's first-class async LLM-as-a-judge rubric scorer and blind A/B Verdict."
     },
     {
-      "id": "rl/grpo-context-compaction",
-      "category": "rl",
-      "title": "Long-Horizon Context Compaction RL (Segment-Wise GRPO)",
-      "model": "Qwen/Qwen3.5-4B",
-      "method": "grpo",
-      "min_vram_gb": 24,
-      "hardware": "2x 24 GB+ CUDA GPUs",
-      "path": "recipes/catalog/rl/grpo-context-compaction.yaml",
-      "description": "Train models to actively archive, search, and collapse long streaming contexts under a strict token budget using Actuator's Segment-Wise GRPO and built-in context-compaction environment."
-    },
-    {
-      "id": "rl/grpo-long-context-rlvr",
-      "category": "rl",
-      "title": "Multi-Doc Long-Context RLVR GRPO (Dr.GRPO + DAPO + Adaptive KL)",
-      "model": "Qwen/Qwen3.5-4B",
-      "method": "grpo",
-      "min_vram_gb": 24,
-      "hardware": "2x 24 GB+ CUDA GPUs (1 trainer GPU + 1 vLLM rollout GPU)",
-      "path": "recipes/catalog/rl/grpo-long-context-rlvr.yaml",
-      "description": "Long-context RLVR combining deterministic verifier:multidoc scoring, Dr.GRPO + DAPO asymmetric clipping, Adaptive KL steering, async vLLM rollouts, and optional MoE/QSA toggles."
-    },
-    {
       "id": "distill/distill-on-policy-14b-to-4b",
       "category": "distill",
       "title": "On-Policy Logit Distillation (Qwen3-14B -> Qwen3-4B)",
@@ -350,39 +327,6 @@
       "hardware": "1x 24 GB CUDA GPU (RTX 3090, RTX 4090, 24 GB L4)",
       "path": "recipes/catalog/distill/distill-qlora-8b-to-3b.yaml",
       "description": "Memory-efficient off-policy distillation from an 8B teacher into a fast 3B QLoRA student on a single 24 GB GPU."
-    },
-    {
-      "id": "distill/qwen4-4m-qsa-indexer",
-      "category": "distill",
-      "title": "4M Context QSA Indexer Distillation (Qwen4-35B-A3B)",
-      "model": "Qwen/Qwen4-35B-A3B",
-      "method": "distill",
-      "min_vram_gb": 24,
-      "hardware": "1x 96 GB CUDA GPU or 2x 24 GB CUDA GPUs (RTX 3090 + 64 GB RAM)",
-      "path": "recipes/catalog/distill/qwen4-4m-qsa-indexer.yaml",
-      "description": "Frozen-backbone per-layer KL attention-mass distillation with native-1x teacher, YaRN-4x PoSE student, and background ReLU noise suppression to extend Qwen4-35B-A3B's sparse attention indexer to 4M tokens."
-    },
-    {
-      "id": "transform/merge-slerp-qwen3-8b",
-      "category": "transform",
-      "title": "SLERP Model Merge with Automatic Verdict (Qwen3-8B)",
-      "model": "Qwen/Qwen3-8B",
-      "method": "merge",
-      "min_vram_gb": 16,
-      "hardware": "CPU or 1x 16-24 GB CUDA GPU",
-      "path": "recipes/catalog/transform/merge-slerp-qwen3-8b.yaml",
-      "description": "Merge two fine-tuned Qwen3-8B checkpoints with spherical linear interpolation (SLERP) via mergekit and judge the result against both parents."
-    },
-    {
-      "id": "transform/merge-ties-llama3.1-8b",
-      "category": "transform",
-      "title": "TIES Multi-Model Merge with Verdict (Llama-3.1-8B)",
-      "model": "meta-llama/Llama-3.1-8B-Instruct",
-      "method": "merge",
-      "min_vram_gb": 16,
-      "hardware": "CPU or 1x 16-24 GB CUDA GPU",
-      "path": "recipes/catalog/transform/merge-ties-llama3.1-8b.yaml",
-      "description": "Combine multiple task-specific Llama-3.1-8B fine-tunes using TIES sign-consensus merging and verify quality with Actuator's Verdict."
     }
   ]
 }

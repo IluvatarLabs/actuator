@@ -455,17 +455,11 @@ class _LeanSFT(_LeanStep):
             and self.label_smoother is None
             and self.compute_loss_func is None
         ):
-            # A mixture of experts' router loss, weighted as Unsloth weights it (unsloth_zoo
-            # 2026.11.8 fused_losses/aux_loss.py:17-19, :45-66): the model's forward (transformers
-            # 5.15.1 modeling_gpt_oss.py:663-672; TRL's chunked one, sft_trainer.py:342-367) adds
-            # coef x aux, a mean over this micro-batch, in full to a loss whose cross-entropy is
-            # divided by the step's token count, and transformers divides neither by the
-            # accumulation (trainer.py:1952-1954), so a step of G micro-batches carried the router
-            # loss G times. Each micro-batch's now carries its share of the step's scored tokens,
-            # counted by transformers' own rule for num_items_in_batch (trainer.py:2170-2178:
-            # shift_labels, else labels[..., 1:] where the loss shifts them, not -100), and scaled
-            # as transformers scaled the loss across processes (:2040-2050). One micro-batch on one
-            # process: a share of 1, nothing changes.
+            # Weight MoE router aux loss by this micro-batch's share of scored tokens across the
+            # gradient accumulation step: model forward adds coef * aux (a per-micro-batch mean)
+            # to a cross-entropy loss already normalized by num_items_in_batch, so without
+            # weighting a step of G micro-batches would over-weight the router loss by Gx.
+            # With one micro-batch on one process the weight is 1 (unchanged).
             import torch
 
             counted = inputs.get("shift_labels")

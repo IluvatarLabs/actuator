@@ -186,7 +186,7 @@ def pinned_snapshot(
     from huggingface_hub import HfApi, is_offline_mode, snapshot_download
     from huggingface_hub.utils import filter_repo_objects
 
-    from actuator.recipes.flows import FlowError
+    from actuator.recipes.pipeline import FlowError
 
     source, revision = hub_source(model)
     local = Path(source).expanduser()
@@ -637,7 +637,7 @@ def names_embeddings(model: Any, recipe: ApplianceRecipe) -> bool:
     return any(check_target_module_exists(config, name) for name in names)
 
 
-def _template_tokens(recipe: ApplianceRecipe) -> tuple[list[str], int]:
+def _template_tokens(recipe: ApplianceRecipe, *, read_hub: bool = True) -> tuple[list[str], int]:
     """What cloning ``training.chat_template`` does to the vocabulary, read from the two tokenizers
     alone, before the model loads: the tokens it brings that the run's tokenizer lacks, by TRL's
     own test (``clone_chat_template``, ``chat_template_utils.py:98-100``), and the rows it gives
@@ -649,13 +649,14 @@ def _template_tokens(recipe: ApplianceRecipe) -> tuple[list[str], int]:
 
     from actuator.adapters.trl.appliance import _tokenizer, template_source
 
-    source = template_source(recipe)
+    source = template_source(recipe) if read_hub else template_source(recipe, read_hub=False)
     if source is None:
         return [], 0
-    vocabulary = _tokenizer(recipe, images=False).vocab
+    local_only = {"local_files_only": True} if not read_hub else {}
+    vocabulary = _tokenizer(recipe, images=False, read_hub=read_hub).vocab
     new = [
         token.content
-        for token in AutoTokenizer.from_pretrained(source).added_tokens_decoder.values()
+        for token in AutoTokenizer.from_pretrained(source, **local_only).added_tokens_decoder.values()
         if token.content not in vocabulary
     ]
     rows = len(vocabulary) + len(new)
@@ -672,7 +673,9 @@ def _layer_names(model: Any) -> list[str]:
     return [names[id(layer)].rpartition(".")[2] for layer in layers if layer is not None]
 
 
-def template_tokens_problem(recipe: ApplianceRecipe, model: Any = None) -> str | None:
+def template_tokens_problem(
+    recipe: ApplianceRecipe, model: Any = None, *, read_hub: bool = True
+) -> str | None:
     """Why this LoRA run cannot learn the tokens its chat template brings, or ``None``: without
     LoRA or ``training.chat_template``, where the template brings no new token
     (:func:`_template_tokens`), and where the recipe's own adapter decides what trains
@@ -692,7 +695,12 @@ def template_tokens_problem(recipe: ApplianceRecipe, model: Any = None) -> str |
         return None  # the loaded model's to say
     if model is not None and names_embeddings(model, recipe):
         return None
-    new, _ = _template_tokens(recipe)
+    try:
+        new, _ = _template_tokens(recipe, read_hub=read_hub)
+    except OSError:
+        if not read_hub:
+            return None
+        raise
     if not new:
         return None
     if model is not None:
@@ -723,7 +731,7 @@ def refuse_new_tokens(recipe: ApplianceRecipe, model: Any) -> None:
     (``appliance._load_model``, ``unsloth.load``): the one refusal that needs its module names."""
     problem = template_tokens_problem(recipe, model)
     if problem:
-        from actuator.recipes.flows import FlowError
+        from actuator.recipes.pipeline import FlowError
 
         raise FlowError(f"{problem} Nothing was trained.")
 
@@ -914,19 +922,15 @@ def peft_config_for(recipe: ApplianceRecipe, model: Any = None) -> Any:
 
 
 def _packed_param_wrapper() -> None:
-    """PEFT's adapter of a parameter (``ParamWrapper``) made to take an expert stack kept in MXFP4
-    as stored (``loading.packed_mxfp4``), as Unsloth makes it take its own (unsloth_zoo 2026.11.8
-    ``temporary_patches/mxfp4.py:122-190``, ``moe_utils.py:4386-4520``); a wrapper of any other
-    parameter runs PEFT's own methods. Installed once, before the adapter is applied.
+    """Adapt PEFT's ``ParamWrapper`` to operate on packed MXFP4 expert stacks
+    (``loading.packed_mxfp4``); wrappers of any other parameter run PEFT's own methods. Installed
+    once, before the adapter is applied.
 
-    - ``get_param``: the stack's logical ``(experts, in, out)`` shape and its unpacked dtype, so
-      PEFT sizes the adapter as on the unpacked weight.
-    - ``forward``: PEFT folds the adapter into the weight it reads by a parametrization
-      (``tuners/lora/layer.py`` ``_activate_lora``), which a packed stack cannot hold. Instead the
-      wrapper hands the experts module the adapter's factors for the call, as
-      ``<parameter>_lora = (lhs, rhs, scaling)`` with the update ``scaling * lhs @ rhs``
-      (PEFT's own ``get_delta_factors``), ``None`` where the adapter is off or merged, and the
-      engine's multiply over the packed stack applies them (Unsloth's separated expert LoRA).
+    - ``get_param``: reports the stack's logical ``(experts, in, out)`` shape and unpacked dtype,
+      so PEFT sizes the adapter as on the unpacked weight.
+    - ``forward``: avoids mutating packed storage by attaching ``<parameter>_lora = (lhs, rhs,
+      scaling)`` via PEFT's ``get_delta_factors`` (or ``None`` when disabled/merged), applied
+      inside the packed expert matmul kernel.
     - ``merge`` and ``unmerge``: the merged weight is the stack unpacked plus the update, a
       16-bit parameter in its place, and unmerging puts the packed stack back."""
     import torch
@@ -1013,7 +1017,7 @@ def _lora_config(recipe: ApplianceRecipe) -> Any:
     try:
         from peft import LoraConfig
     except ImportError:
-        from actuator.recipes.flows import FlowError
+        from actuator.recipes.pipeline import FlowError
 
         raise FlowError(
             "lora: training an adapter needs PEFT, which is not installed; it comes with "
@@ -1170,7 +1174,7 @@ def merge_onto_base(spec: Mapping[str, Any]) -> Any:
 
     from actuator.adapters.loading import dequantized, holds_processor, loaders, unquantized
     from actuator.adapters.trl.measure import _spread
-    from actuator.recipes.flows import FlowError
+    from actuator.recipes.pipeline import FlowError
 
     merge = spec["merge"]
     saved, trained = Path(merge["adapter"]), merge["trained"]
@@ -1406,7 +1410,7 @@ def merged_export(spec: Mapping[str, Any]) -> dict[str, Any]:
     exits, before the final measurement starts."""
     from actuator.actuators.export import export_backend_native
     from actuator.adapters.trl.measure import _placement
-    from actuator.recipes.flows import save_model_and_tokenizer
+    from actuator.recipes.pipeline import save_model_and_tokenizer
 
     model, tokenizer = merge_onto_base(spec)
     exported = export_backend_native(
@@ -1426,7 +1430,7 @@ def _merged(model: Any) -> Any:
     ``refused.txt``; in the merge's process, :func:`merged_export`, as its ``refused``, which the
     launching process prints), never left to end as an internal error. Nothing is exported: the
     merge comes before the final measurement."""
-    from actuator.recipes.flows import FlowError
+    from actuator.recipes.pipeline import FlowError
 
     try:
         return model.merge_and_unload(safe_merge=True)
@@ -1631,9 +1635,20 @@ def build_method_trainer(
         if settings.vllm_mode == "async":
             # Decoupled async agentic RL orchestrator + off-policy clipped IS / IcePop / IPO trainer.
             from actuator.adapters.trl.async_grpo import AsyncAgenticGRPOTrainer as trainer_class
+            from actuator.recipes.schema import ASYNC_DEFAULT_LOSS, _TRL_GRPO_LOSSES
 
             if rollout_env is not None:
                 extra["rollout_environment"] = rollout_env
+            # The loss the recipe names, else the async trainer's own (IcePop), as _vllm_arguments
+            # takes a key from trainer_args or Actuator's value: TRL's GRPOConfig cannot tell a
+            # loss_type left out from its default, dapo. A name the trainer does not run was
+            # refused with the recipe (schema.async_loss_problem). Keep GRPOConfig on a lowercase
+            # TRL loss (omitting async-only names icepop/ipo/ppo so GRPOConfig uses its default dapo)
+            # so TRL's super()._compute_loss does not crash during evaluation.
+            named_loss = str(arguments.pop("loss_type", ASYNC_DEFAULT_LOSS)).strip().lower()
+            extra["async_loss_type"] = named_loss
+            if named_loss in _TRL_GRPO_LOSSES:
+                arguments["loss_type"] = named_loss
         elif settings.engine == "actuator":
             # Single-GPU colocated fast path (async_grpo.ActuatorGRPOTrainer).
             from actuator.adapters.trl.async_grpo import ActuatorGRPOTrainer as trainer_class
@@ -1723,7 +1738,7 @@ def pairs_within(
     whose every pair would be left out is refused."""
     from trl.data_utils import maybe_apply_chat_template, maybe_extract_prompt
 
-    from actuator.recipes.flows import FlowError
+    from actuator.recipes.pipeline import FlowError
 
     spare = 2 + (tokenizer.bos_token_id is not None)
 
@@ -1866,7 +1881,7 @@ def vllm_unavailable(recipe: ApplianceRecipe | None = None) -> str | None:
     return None
 
 
-def vllm_weights_unavailable(recipe: ApplianceRecipe) -> str | None:
+def vllm_weights_unavailable(recipe: ApplianceRecipe, *, read_hub: bool = True) -> str | None:
     """Why vLLM cannot be given the weights this run trains, before anything is spent, or ``None``
     (and ``None`` without vLLM, and on the unsloth engine, which builds vLLM itself
     (``unsloth.load``) and whose weight sync was not read here).
@@ -1900,7 +1915,7 @@ def vllm_weights_unavailable(recipe: ApplianceRecipe) -> str | None:
     settings = recipe.trainer_settings
     if not settings.use_vllm or settings.engine == "unsloth":
         return None
-    four_bit = _four_bit_problem(recipe)
+    four_bit = _four_bit_problem(recipe, read_hub=read_hub)
     if four_bit is not None:
         cause, other = four_bit
     elif recipe.lora is not None and recipe.lora_args.get("trainable_token_indices"):
@@ -1912,10 +1927,16 @@ def vllm_weights_unavailable(recipe: ApplianceRecipe) -> str | None:
     elif settings.chat_template is not None:
         from transformers import AutoConfig
 
-        _, rows = _template_tokens(recipe)
-        source, revision = hub_source(recipe.model)
-        shared = {k: v for k, v in recipe.model_args.items() if k == "trust_remote_code"}
-        config = AutoConfig.from_pretrained(source, revision=revision, **shared)
+        local_only = {"local_files_only": True} if not read_hub else {}
+        try:
+            _, rows = _template_tokens(recipe, read_hub=read_hub)
+            source, revision = hub_source(recipe.model)
+            shared = {k: v for k, v in recipe.model_args.items() if k == "trust_remote_code"}
+            config = AutoConfig.from_pretrained(source, revision=revision, **local_only, **shared)
+        except OSError:
+            if not read_hub:
+                return None
+            raise
         size = config.get_text_config().vocab_size
         if rows == size:
             return None
@@ -1932,7 +1953,9 @@ def vllm_weights_unavailable(recipe: ApplianceRecipe) -> str | None:
     )
 
 
-def _four_bit_problem(recipe: ApplianceRecipe) -> tuple[str, str] | None:
+def _four_bit_problem(
+    recipe: ApplianceRecipe, *, read_hub: bool = True
+) -> tuple[str, str] | None:
     """The cause and the other remedy of :func:`vllm_weights_unavailable`'s refusal of a base held
     in bitsandbytes 4-bit, or ``None`` where the base is not, or where colocated vLLM has
     bitsandbytes. A checkpoint stored in MXFP4 is not: under ``quantization: nf4`` its own config
@@ -1951,12 +1974,12 @@ def _four_bit_problem(recipe: ApplianceRecipe) -> tuple[str, str] | None:
             "set training.experts_in_4bit: false (--no-experts-in-4bit)",
         )
     declared = recipe.quantization == "nf4"
-    stored = _stored_4bit(recipe)
+    stored = _stored_4bit(recipe) if read_hub else _stored_4bit(recipe, read_hub=False)
     if not declared and not stored:
         return None
     if not stored:
         try:
-            if _dequantized(recipe):  # stored in MXFP4
+            if _dequantized(recipe) if read_hub else _dequantized(recipe, read_hub=False):  # stored in MXFP4
                 return None
         except (OSError, ValueError):
             pass  # the configuration cannot be read here, which the model's load then names

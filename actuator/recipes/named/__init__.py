@@ -1,16 +1,14 @@
 """Named recipes: compositions of recipe keys ``actuator train`` applies to any model.
 
-A named recipe is a partial recipe in the recipe grammar plus one ``about:`` line: one YAML
-file in this directory, listed from the files (as ``recipes/templates`` lists its templates),
-never from a hand list. It sets only the composable keys, :data:`KEYS`: the run's length
-(steps or epochs), the base model's quantization, every ``lora:`` and ``training:`` key, the
-measurements' ``evaluation.batch_size`` and ``evaluation.samples``, the system prompt the data
-step writes into the rows, and the four passthroughs to the libraries' own settings
-(``trainer_args``, ``lora_args``, ``model_args``, ``engine_args``, each one mapping). Their types,
-defaults and descriptions are the schema's own fields, and every surface is derived from them
-here: ``actuator train``'s flags (:func:`add_flags`), the Job API's checks
-(:func:`override_argv`), the web form's fields (:func:`listing`, served at ``GET /v0/recipes``)
-and the docs' table (:func:`markdown_table`).
+A named recipe is a partial recipe in the recipe grammar plus one ``about:`` line: one YAML file in
+this directory, listed from the files, never from a hand list. It sets only the composable keys,
+:data:`KEYS`: the run's length (steps or epochs), the base model's quantization, every ``lora:`` and
+``training:`` key, the measurements' ``evaluation.batch_size`` and ``evaluation.samples``, the
+system prompt the data step writes into the rows, and the four passthroughs to the libraries' own
+settings (``trainer_args``, ``lora_args``, ``model_args``, ``engine_args``, each one mapping). Their
+types, defaults and descriptions are the schema's own fields, and every surface is derived from them
+here: ``actuator train``'s flags (:func:`add_flags`), the Job API's checks (:func:`override_argv`)
+and the web form's fields (:func:`listing`, served at ``GET /v0/recipes``).
 """
 
 from __future__ import annotations
@@ -37,7 +35,7 @@ from actuator.recipes.schema import (
 
 __all__ = [
     "DEFAULT", "EPOCHS", "KEYS", "LENGTHS", "PASSTHROUGHS", "STEPS", "about", "add_flags",
-    "as_yaml", "available", "compose", "describe", "flag", "listing", "markdown_table", "modes",
+    "as_yaml", "available", "compose", "describe", "flag", "listing", "modes",
     "override_argv", "read", "summary", "typed",
 ]
 
@@ -243,24 +241,6 @@ def listing() -> dict[str, Any]:
     }
 
 
-def markdown_table() -> str:
-    """The docs' table of named recipes and keys (``docs/usage.md``, "Train in one command")."""
-    names = available()
-    lines = ["| Named recipe | What it is for |", "| --- | --- |"]
-    lines += [f"| `{n}`{' (default)' if n == DEFAULT else ''} | {_cell(about(n))} |" for n in names]
-    lines += ["", "| Recipe key | Flag | " + " | ".join(f"`{n}`" for n in names) + " | What it is |",
-              "| --- | --- | " + "--- | " * len(names) + "--- |"]
-    for key, adapter in KEYS.items():
-        flags = f"`{flag(key)}`" + (f", `--no-{flag(key)[2:]}`" if _boolean(adapter.json_schema()) else "")
-        values = [f"`{as_yaml(read(n)[key])}`" if key in read(n) else "" for n in names]
-        lines.append(f"| `{key}` | {flags} | " + " | ".join(values) + f" | {_cell(describe(key))} |")
-    return "\n".join(lines) + "\n"
-
-
-def _cell(text: str) -> str:
-    return text.replace("|", "\\|")
-
-
 def as_yaml(value: Any) -> str:
     """A value as the recipe's YAML spells it: ``true``, ``null``, ``nf4``."""
     return value if isinstance(value, str) else json.dumps(value)
@@ -292,7 +272,7 @@ def _value(key: str, text: str) -> Any:
 
 def _plain(value: Any) -> Any:
     """A validated value as the recipe's YAML holds it: a tuple (``lora.targets``,
-    ``training.report_to``) as a list and a nested schema model (``open_dbsa``) as a mapping,
+    ``training.report_to``) as a list and any nested schema model as a mapping,
     which ``yaml.safe_dump`` writes."""
     if isinstance(value, BaseModel):
         return value.model_dump(exclude_unset=True)

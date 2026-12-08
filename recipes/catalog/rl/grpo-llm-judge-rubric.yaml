@@ -21,10 +21,12 @@ lora:
 transform:
   kind: grpo
   dataset: HuggingFaceH4/no_robots
-  reward: judge:openai/gpt-4o-mini
-  judge_rubric: >
-    Score from 0.0 to 1.0 on accuracy, helpfulness, clarity, and adherence to every
-    constraint in the user prompt. Penalize hallucinated facts or filler prose.
+  # The judge's grading rubric rides on the reward spec (?rubric=...; no commas, which
+  # separate rewards). ?rubric_file=path/to/rubric.txt reads a longer one from a file.
+  reward: >-
+    judge:openai/gpt-4o-mini?rubric=Score from 0.0 to 1.0 on accuracy and helpfulness
+    and clarity and adherence to every constraint in the user prompt. Penalize
+    hallucinated facts or filler prose.
 
 budget:
   steps: 200

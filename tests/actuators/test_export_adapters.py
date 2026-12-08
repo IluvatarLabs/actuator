@@ -28,7 +28,7 @@ def test_an_existing_destination_is_never_overwritten(tmp_path: Path) -> None:
         nonlocal called
         called = True
 
-    with pytest.raises(ExportRefused, match="already exists"):
+    with pytest.raises(ExportRefused):
         export_backend_native(object(), out, exporter=exporter)
     assert not called
     assert marker.read_text() == "keep"

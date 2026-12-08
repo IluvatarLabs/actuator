@@ -54,7 +54,6 @@ trainer_args:
 
 eval:
   mode: fast
-  generation_samples: 8
   strict_gate: false
 
 control:

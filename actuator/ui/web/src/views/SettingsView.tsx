@@ -23,7 +23,7 @@ function setByWords(setBy: string): string {
   return "Set in the environment where Actuator was started, so it can't be changed here.";
 }
 
-/** Hugging Face, Offline, Storage folders, Show Every Setting, About (after LM Studio's and Ollama's settings). */
+/** Settings screen: Hugging Face, Offline mode, Storage folders, Show Every Setting, and About. */
 export function SettingsView({ everySetting, onEverySetting, remote }: SettingsViewProps) {
   // `usable`: asked again once an add-on can be used (the engine brings Hugging Face's library).
   const { client, doctor, refreshDoctor, settings, refreshSettings, jobs, projects, usable } = useApp();
@@ -301,9 +301,8 @@ interface FolderRowProps {
   onError: (message: string) => void;
 }
 
-/** A storage folder: typed or chosen with the system's picker, applied only after the sentence
- * on what happens to what the folder in use holds (after Ollama's Model location and LM Studio's
- * Models Directory). */
+/** A storage folder: typed or chosen with the system picker, applied only after explaining what
+ * happens to the contents of the current folder. */
 function FolderRow({ name, label, title, setting, free, consequence, remote, everySetting, onSaved, onError }: FolderRowProps) {
   const { client } = useApp();
   const chosen = setting ? (setting.set_by ? setting.value : (setting.saved ?? setting.value)) : "";

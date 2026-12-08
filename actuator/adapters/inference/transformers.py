@@ -233,11 +233,19 @@ def _generation_setup(tokenizer: Any, profile: RuntimeProfile, packs: Mapping[st
         raise ValueError("grammar names a pack not present in this workload")
     if not profile.grammar_schemas:
         return {}, lambda name: {}
-    from lmformatenforcer import JsonSchemaParser
-    from lmformatenforcer.integrations.transformers import (
-        build_token_enforcer_tokenizer_data,
-        build_transformers_prefix_allowed_tokens_fn,
-    )
+    try:
+        from lmformatenforcer import JsonSchemaParser
+        from lmformatenforcer.integrations.transformers import (
+            build_token_enforcer_tokenizer_data,
+            build_transformers_prefix_allowed_tokens_fn,
+        )
+    except ImportError as exc:
+        from actuator.errors import ActuatorRefusal
+
+        raise ActuatorRefusal(
+            "Grammar-constrained generation requires lm-format-enforcer, which is not installed "
+            "here. Install it with: pip install lm-format-enforcer"
+        ) from exc
 
     # Validate schemas before serving any scored requests.
     for schema in profile.grammar_schemas.values():

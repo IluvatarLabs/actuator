@@ -161,7 +161,6 @@ pub struct ServerInfo {
     pub token: String,
     pub port: u16,
     pub ready: bool,
-    pub bootstrapped: bool,
     pub error: Option<String>,
 }
 
@@ -170,9 +169,6 @@ pub struct ServerInfo {
 pub struct Bootstrap {
     pub stage: String,
     pub message: String,
-    /// Always `null` today: no step of the install or the start measures how far it has got, and
-    /// a made-up fraction would be a figure that is not real.
-    pub fraction: Option<f64>,
     pub error: Option<String>,
     pub log_tail: Option<String>,
 }
@@ -270,7 +266,6 @@ impl BackendManager {
             token: String::new(),
             port: 0,
             ready: false,
-            bootstrapped: false,
             error: inner.bootstrap.as_ref().and_then(|b| b.error.clone()),
         })
     }
@@ -418,7 +413,6 @@ impl BackendManager {
         let payload = Bootstrap {
             stage,
             message: self.redact(&message),
-            fraction: None,
             error: error.map(|e| self.redact(&e)),
             log_tail: tail.map(|t| self.redact(&t)),
         };
@@ -751,7 +745,6 @@ fn info_of(record: &Record) -> ServerInfo {
         token: record.token.clone(),
         port: record.port,
         ready: true,
-        bootstrapped: true,
         error: None,
     }
 }
@@ -1213,7 +1206,6 @@ mod tests {
     fn new_backend_starts_not_ready() {
         let info = BackendManager::new(PathBuf::from("unused")).info();
         assert!(!info.ready);
-        assert!(!info.bootstrapped);
         assert_eq!(info.port, 0);
         assert!(info.error.is_none());
     }

@@ -59,7 +59,7 @@ jobs:
           catalog_yamls = [
               n for n in names if n.startswith("actuator/recipes/catalog_data/") and n.endswith(".yaml")
           ]
-          assert len(catalog_yamls) >= 30, f"expected 30+ catalog YAMLs, found {len(catalog_yamls)}"
+          assert len(catalog_yamls) >= 29, f"expected 29+ catalog YAMLs, found {len(catalog_yamls)}"
 
           assert "actuator/ui/static/index.html" in names, "missing actuator/ui/static/index.html"
           static_assets = [n for n in names if n.startswith("actuator/ui/static/assets/")]

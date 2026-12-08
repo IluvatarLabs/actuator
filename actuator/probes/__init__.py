@@ -1,11 +1,10 @@
 """``actuator.probes`` — deterministic probe packs, RL environments, and LLM judges.
 
-Shipped probe packs live under ``packs/`` and are declared in
-:mod:`actuator.probes.manifest`. Optional third-party probe pack distributions
+Shipped probe packs live under ``packs/``. Optional third-party probe pack distributions
 may also advertise directories via the ``actuator.probes`` entry-point group.
 
-``PACK_NAMES``, :func:`pack_dir`, :func:`load_pack`, and :func:`load_pack_from`
-provide stdlib-only pack loading with SHA-256 prompt integrity verification.
+``PACK_NAMES``, :func:`pack_dir`, :func:`load_pack`, and :func:`read_pack` provide stdlib-only
+pack loading with SHA-256 prompt integrity verification.
 """
 
 from __future__ import annotations
@@ -22,7 +21,6 @@ from actuator.probes.envs import (
     load_environment,
 )
 from actuator.probes.judge import JudgeConfig, LLMJudge, judge_reward
-from actuator.probes.manifest import PACKS_ROOT, SHIPPED_PACKS
 from actuator.probes.pack import (
     PackScore,
     Probe,
@@ -32,14 +30,27 @@ from actuator.probes.pack import (
     read_pack,
     sha256_of,
 )
-from actuator.probes.verifiers import (
-    BUILTIN_VERIFIER_NAMES,
-    extract_committed_answer,
-    list_verifiers,
-    load_verifier,
-    multidoc_reward_fn,
-    score_multidoc_response,
-)
+try:
+    from actuator.probes.verifiers import (
+        BUILTIN_VERIFIER_NAMES as BUILTIN_VERIFIER_NAMES,
+    )
+    from actuator.probes.verifiers import (
+        extract_committed_answer as extract_committed_answer,
+    )
+    from actuator.probes.verifiers import (
+        load_verifier as load_verifier,
+    )
+    from actuator.probes.verifiers import (
+        multidoc_reward_fn as multidoc_reward_fn,
+    )
+    from actuator.probes.verifiers import (
+        score_multidoc_response as score_multidoc_response,
+    )
+
+    _HAS_VERIFIERS = True
+except ImportError:
+    BUILTIN_VERIFIER_NAMES = ()
+    _HAS_VERIFIERS = False
 
 __all__ = [
     "BUILTIN_ENV_NAMES",
@@ -56,20 +67,32 @@ __all__ = [
     "RolloutEnvironment",
     "Rubric",
     "UnknownProbePack",
-    "extract_committed_answer",
     "judge_reward",
     "list_environments",
-    "list_verifiers",
     "load_environment",
     "load_pack",
-    "load_pack_from",
-    "load_verifier",
-    "multidoc_reward_fn",
     "pack_dir",
     "read_pack",
-    "score_multidoc_response",
     "sha256_of",
 ]
+if _HAS_VERIFIERS:
+    __all__.extend(
+        (
+            "extract_committed_answer",
+            "load_verifier",
+            "multidoc_reward_fn",
+            "score_multidoc_response",
+        )
+    )
+    __all__.sort()
+
+
+PACKS_ROOT = Path(__file__).resolve().parent / "packs"
+SHIPPED_PACKS: tuple[str, ...] = (
+    "format-invariants",
+    "gsm8k-mini",
+    "refusals",
+)
 
 
 def _discover_probe_packs() -> dict[str, Path]:
@@ -123,8 +146,3 @@ def pack_dir(name: str) -> Path:
 def load_pack(name: str) -> ProbePack:
     """Load a registered pack by name, verifying its committed SHA-256 digest."""
     return read_pack(pack_dir(name))
-
-
-def load_pack_from(directory: str | Path) -> ProbePack:
-    """Load a probe pack from any directory."""
-    return read_pack(Path(directory))

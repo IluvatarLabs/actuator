@@ -1,6 +1,6 @@
 # Qwen3-8B DPO with ML-Native KL Preservation Anchor & Adaptive Beta
 # Prevents catastrophic forgetting on multi-epoch preference runs using live-batch
-# KL anchoring (via disable_adapter()) and a 50-item general-capability canary.
+# KL anchoring (via disable_adapter()) and a 48-item general-capability canary.
 #
 # Run:
 #   actuator run recipes/catalog/preference/dpo-kl-preserved.yaml

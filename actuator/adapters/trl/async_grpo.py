@@ -26,9 +26,6 @@ This module provides two complementary GRPO trainers:
      owns the orchestrator and shards ready batches across ranks on the main thread), applies
      off-policy clipped importance-sampling / IPO / IcePop / CISPO losses cleanly
      (:func:`compute_off_policy_loss`), and triggers coordinated/non-blocking weight sync to vLLM.
-
-:data:`PrefetchGRPOTrainer` is kept as an alias to :class:`AsyncAgenticGRPOTrainer` so callers
-referencing that name continue working seamlessly.
 """
 
 from __future__ import annotations
@@ -76,7 +73,6 @@ __all__ = [
     "OffPolicyLossConfig",
     "OrchestratorMetrics",
     "PolicyVersionTracker",
-    "PrefetchGRPOTrainer",
     "RolloutBatch",
     "Trajectory",
     "TurnSegment",
@@ -84,7 +80,6 @@ __all__ = [
     "compute_group_advantages",
     "compute_off_policy_loss",
     "min_fresh_version",
-    "stitch_trajectory",
 ]
 
 # ---------------------------------------------------------------------------
@@ -488,17 +483,6 @@ def _stitch_trajectory_with_roles(
     return completion_ids, completion_logprobs, loss_mask, token_roles
 
 
-def stitch_trajectory(segments: Sequence[TurnSegment]) -> tuple[list[int], list[float], list[int]]:
-    """Stitch multi-turn token segments directly at the token ID level (zero re-tokenization drift).
-
-    Assistant and compaction segments keep exact generated ``token_ids`` and sampler ``logprobs``
-    with ``loss_mask = 1``. Environment/tool observation segments append their tokenized IDs with
-    ``logprob = 0.0`` and ``loss_mask = 0`` so gradients never flow through environment outputs.
-    """
-    completion_ids, completion_logprobs, loss_mask, _ = _stitch_trajectory_with_roles(segments)
-    return completion_ids, completion_logprobs, loss_mask
-
-
 def _episode_buckets(group: Sequence[Trajectory]) -> list[tuple[str, list[int]]]:
     """Group trajectory indices by ``episode_id`` (empty IDs stay 1:1 per trajectory)."""
     buckets: dict[str, list[int]] = {}
@@ -704,7 +688,7 @@ def assign_segment_token_weights(
 
 @dataclass
 class AdvRangeGate:
-    """Dynamic advantage-range admission gate (modeled on ``prime-rl``'s ``AdvRangeGate``).
+    """Dynamic advantage-range admission gate for async GRPO rollout groups.
 
     Rejects rollout groups whose trainable advantages all fall inside
     ``[reject_min, reject_max]`` (default ``[0.0, 0.0]`` — zero-variance groups where every
@@ -1226,9 +1210,9 @@ class AsyncOrchestratorConfig:
     max_segment_tokens: int | None = None
     max_turn_tokens: int | None = None
     max_segments_per_episode: int = 12
-    segment_credit_mode: Literal["uniform", "episode_token_norm", "foldact_split"] = (
-        "episode_token_norm"
-    )
+    # "uniform": every trainable token counts once (0.2.3's loss, which had no token weights);
+    # the other two are opt-in (assign_segment_token_weights).
+    segment_credit_mode: Literal["uniform", "episode_token_norm", "foldact_split"] = "uniform"
     compaction_token_weight: float = 0.5
     foldact_compaction_alpha: float = 0.35
 
@@ -2404,10 +2388,15 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
       token-level trajectory stitching, and bounded staleness.
     - Across multi-GPU DDP / FSDP2 ranks, rank 0 shards each admitted :class:`RolloutBatch`
       evenly across ranks via ``broadcast_object_list`` on the main thread.
-    - Computes off-policy IcePop / IPO / PPO / CISPO loss (or TRL's IS loss when configured)
-      directly against the sampler's exact per-token logprobs, masking tool/environment tokens.
+    - Computes off-policy IcePop / IPO / PPO / CISPO / DAPO / Dr. GRPO loss (or TRL's IS loss
+      when ``async_config`` names it) directly against the sampler's exact per-token logprobs,
+      masking tool/environment tokens.
     - Coordinates periodic weight synchronization to vLLM and bumps the policy version so
       stale queued rollouts are swept immediately.
+
+    Without ``async_config``, the loss is ``async_loss_type`` where given (a recipe run passes
+    the ``trainer_args.loss_type`` it names, else IcePop, ``methods.build_method_trainer``), else
+    ``args.loss_type``; one the trainer does not run is refused (``schema.async_loss_problem``).
     """
 
     def __init__(
@@ -2417,8 +2406,10 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
         rollout_environment: RolloutEnvironment | None = None,
         inference_client: AsyncVLLMInferenceClient | None = None,
         on_weight_sync: Callable[[int], None] | None = None,
+        async_loss_type: str | None = None,
         **kwargs: Any,
     ) -> None:
+        self._async_loss_type = async_loss_type
         self._rollout_environment = rollout_environment
         self._injected_client = inference_client
         self._on_weight_sync = on_weight_sync
@@ -2431,6 +2422,16 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
 
         cfg = async_config or self._default_async_config()
         self.async_config = cfg
+        # TRL's GRPOTrainer._compute_loss (called during eval() and when loss_type == "trl")
+        # accepts only lowercase TRL loss names; normalize case/whitespace and map async-only
+        # losses (icepop/ipo/ppo) to TRL's default ("dapo") so evaluation never crashes.
+        from actuator.recipes.schema import _TRL_GRPO_LOSSES
+
+        trl_loss = str(getattr(self, "loss_type", "dapo")).strip().lower()
+        if trl_loss in _TRL_GRPO_LOSSES:
+            self.loss_type = trl_loss
+        elif cfg.off_policy_loss.loss_type != "trl":
+            self.loss_type = "dapo"
         self._version_tracker = PolicyVersionTracker(0)
         self._orchestrator: AsyncRolloutOrchestrator | None = None
         self._last_synced_step: int = -1
@@ -2443,6 +2444,8 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
             self.add_callback(_WeightSyncJoinCallback(self))
 
     def _default_async_config(self) -> AsyncOrchestratorConfig:
+        from actuator.recipes.schema import ASYNC_DEFAULT_LOSS, async_loss_problem
+
         base_url = getattr(self.args, "vllm_server_base_url", None)
         if not base_url:
             host = getattr(self.args, "vllm_server_host", "127.0.0.1")
@@ -2455,7 +2458,7 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
         )
         group_size = max(2, int(self.num_generations))
         groups_per_batch = max(1, total_batch // group_size)
-        env = self._rollout_environment
+        env = getattr(self, "_rollout_environment", None)
         env_max_turns = getattr(env, "max_turns", None)
         max_turns = max(1, int(env_max_turns)) if env_max_turns is not None else 6
         chat_kwargs = getattr(self.args, "chat_template_kwargs", None)
@@ -2486,7 +2489,13 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
             env_max_segments = getattr(env_cfg, "max_segments", None)
             if env_max_segments is not None:
                 max_segments_per_episode = max(1, int(env_max_segments))
-        raw_loss_type = str(getattr(self.args, "loss_type", "") or "").strip().lower()
+        named = getattr(self, "_async_loss_type", None)
+        if named is None:
+            named = getattr(self.args, "loss_type", ASYNC_DEFAULT_LOSS)
+        unrun = async_loss_problem(named, key="loss_type")
+        if unrun is not None:
+            raise ActuatorRefusal(unrun)
+        raw_loss_type = str(named).strip().lower()
         raw_eps = getattr(self.args, "epsilon", None)
         eps_low = float(raw_eps) if raw_eps is not None else 0.2
         raw_eps_high = getattr(self.args, "epsilon_high", None)
@@ -2510,15 +2519,7 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
                 beta=float(self.beta),
                 max_completion_length=int(self.max_completion_length),
             )
-        elif raw_loss_type in ("dapo", "grpo", "bnpo"):
-            off_policy_cfg = OffPolicyLossConfig(
-                loss_type="dapo",
-                ratio_low=max(1e-6, 1.0 - eps_low),
-                ratio_high=1.0 + eps_high,
-                max_importance_ratio=max_is_ratio,
-                beta=float(self.beta),
-            )
-        elif raw_loss_type in ("ppo", "cispo"):
+        elif raw_loss_type in ("dapo", "ppo", "cispo"):
             off_policy_cfg = OffPolicyLossConfig(
                 loss_type=raw_loss_type,  # type: ignore[arg-type]
                 ratio_low=max(1e-6, 1.0 - eps_low),
@@ -2526,15 +2527,9 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
                 max_importance_ratio=max_is_ratio,
                 beta=float(self.beta),
             )
-        elif raw_loss_type in ("icepop", "ipo", "trl"):
+        else:  # icepop or ipo (async_loss_problem refused every other name)
             off_policy_cfg = OffPolicyLossConfig(
                 loss_type=raw_loss_type,  # type: ignore[arg-type]
-                max_importance_ratio=max_is_ratio,
-                beta=float(self.beta),
-            )
-        else:
-            off_policy_cfg = OffPolicyLossConfig(
-                loss_type="icepop",
                 max_importance_ratio=max_is_ratio,
                 beta=float(self.beta),
             )
@@ -2555,10 +2550,14 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
             max_turn_tokens=max_turn_tokens,
             max_segments_per_episode=max_segments_per_episode,
             off_policy_loss=off_policy_cfg,
+            # Every trainable token counts once, as at 0.2.3, which had no token weights; an
+            # environment that resets the context (env:context-compaction, whose episodes span
+            # several segments) keeps the per-episode weighting it was built and run with.
+            segment_credit_mode="episode_token_norm" if uses_compaction else "uniform",
         )
 
     def _build_orchestrator(self) -> AsyncRolloutOrchestrator:
-        env = self._rollout_environment
+        env = getattr(self, "_rollout_environment", None)
         if env is None and self._custom_env_factory is not None:
             from actuator.adapters.trl.environments import CallableEnvironmentAdapter
 
@@ -3112,7 +3111,3 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
             self._sync_executor = None
         if self._orchestrator is not None:
             self._orchestrator.stop()
-
-
-# Keep PrefetchGRPOTrainer exported as a clean alias so existing callers / readback checks work.
-PrefetchGRPOTrainer = AsyncAgenticGRPOTrainer

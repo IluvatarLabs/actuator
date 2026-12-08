@@ -32,7 +32,13 @@ from pathlib import Path
 
 from actuator.errors import ActuatorRefusal, installer_command
 
-__all__ = ["abliterate", "program", "settings"]
+__all__ = ["INSTALL_SPEC", "abliterate", "program", "settings"]
+
+INSTALL_SPEC = (
+    "heretic-llm @ https://github.com/p-e-w/heretic/archive/"
+    "0146b2760f42cf2c70d6c213b4aa5c916c5cb911.zip"
+)
+"""Pinned headless-capable heretic commit installed into its own isolated environment."""
 
 
 def program() -> Path:

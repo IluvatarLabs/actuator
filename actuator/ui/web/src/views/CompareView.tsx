@@ -3,6 +3,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Chart, measurementName, measurements } from "../components/Chart";
+import { ExampleList, type ExampleItem, type Mark } from "../components/Examples";
 import { useApp } from "../context";
 import { countsSentence, fitWord, projectRuns, readRun, runName } from "../run";
 import { examplesName } from "../draft";
@@ -95,14 +96,30 @@ export function CompareView({ project, ids, onChangeIds }: CompareViewProps) {
     return keys.filter((k) => new Set(flats.map((f) => f.get(k) ?? "")).size > 1).map((k) => ({ key: k, values: flats.map((f) => f.get(k)) }));
   }, [chosen]);
 
-  const exampleDiffs = useMemo(() => {
+  const exampleDiffs = useMemo((): ExampleItem[] | null => {
     const per = chosen.map((j) => loaded[j.id]?.outcomes ?? null);
     if (per.some((o) => o === null)) return null;
     const prompts = Array.from(new Set(per.flatMap((o) => o!.map((x) => x.prompt))));
     return prompts
-      .map((prompt) => ({ prompt, outcomes: per.map((o) => o!.find((x) => x.prompt === prompt)?.outcome ?? null) }))
-      .filter((row) => new Set(row.outcomes).size > 1);
-  }, [chosen, loaded]);
+      .map((prompt) => ({ prompt, found: per.map((o) => o!.find((x) => x.prompt === prompt) ?? null) }))
+      .filter((row) => new Set(row.found.map((f) => f?.outcome ?? null)).size > 1)
+      .map((row) => ({
+        key: row.prompt, // the example itself: prompts here are distinct
+        prompt: row.prompt,
+        expected: row.found.find((f) => f?.expected)?.expected ?? null,
+        marks: row.found.flatMap((f, i): Mark[] => {
+          if (!f) return [];
+          // A run whose answers failed their check is never called better here either.
+          const outcome = readRun(chosen[i]).outcome;
+          const tone = outcome === "generation_warning" ? "neutral" : f.outcome === "better" ? "good" : f.outcome === "worse" ? "bad" : "neutral";
+          return [{ kind: f.outcome, word: fitWord(f.outcome, outcome), tone, who: runName(chosen[i]) }];
+        }),
+      }));
+  }, [chosen, loaded, jobs]);
+  const unverifiedRuns = chosen.filter((j) => loaded[j.id]?.unverified);
+  const leftOut = unverifiedRuns.length > 0 && (
+    <p className="muted">{unverifiedRuns.map((j) => runName(j)).join(", ")}: record does not verify, so its examples are left out.</p>
+  );
 
   const listed = optionMap(options);
   const toggle = (id: string) => onChangeIds(ids.includes(id) ? ids.filter((x) => x !== id) : [...ids, id]);
@@ -221,53 +238,23 @@ export function CompareView({ project, ids, onChangeIds }: CompareViewProps) {
             </section>
           )}
 
-          <section className="panel">
-            <div className="panel-head">
-              <h2>Examples That Came Out Differently</h2>
-            </div>
-            {chosen.some((j) => loaded[j.id]?.unverified) && (
-              <p className="muted">
-                {chosen
-                  .filter((j) => loaded[j.id]?.unverified)
-                  .map((j) => runName(j))
-                  .join(", ")}
-                : record does not verify, so its examples are left out.
-              </p>
-            )}
-            {exampleDiffs === null ? (
-              <p className="muted">
-                {chosen.every((j) => loaded[j.id]) ? "Not every run's record lists each held-back example's outcome." : "Reading the records…"}
-              </p>
-            ) : exampleDiffs.length === 0 ? (
-              <p className="muted">Every held-back example came out the same way in each run.</p>
-            ) : (
-              <div className="table-wrap">
-                <table className="table">
-                  <thead>
-                    <tr>
-                      <th>Example</th>
-                      {chosen.map((j) => (
-                        <th key={j.id}>{runName(j)}</th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {exampleDiffs.map((row) => (
-                      <tr key={row.prompt}>
-                        <td className="cell-text">{row.prompt}</td>
-                        {row.outcomes.map((o, i) => {
-                          // A run whose answers failed their check is never called better here either.
-                          const outcome = readRun(chosen[i]).outcome;
-                          const tone = outcome === "generation_warning" ? "neutral" : o === "better" ? "good" : o === "worse" ? "bad" : "neutral";
-                          return <td key={i}>{o ? <span className={`badge badge-${tone}`}>{fitWord(o, outcome)}</span> : ""}</td>;
-                        })}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+          {exampleDiffs && exampleDiffs.length > 0 ? (
+            <ExampleList title="Examples That Came Out Differently" remember={`compare:${chosen.map((j) => j.id).sort().join(",")}`} items={exampleDiffs} note={leftOut} />
+          ) : (
+            <section className="panel">
+              <div className="panel-head">
+                <h2>Examples That Came Out Differently</h2>
               </div>
-            )}
-          </section>
+              {leftOut}
+              <p className="muted">
+                {exampleDiffs
+                  ? "Every held-back example came out the same way in each run."
+                  : chosen.every((j) => loaded[j.id])
+                    ? "Not every run's record lists each held-back example's outcome."
+                    : "Reading the records…"}
+              </p>
+            </section>
+          )}
         </>
       )}
     </div>

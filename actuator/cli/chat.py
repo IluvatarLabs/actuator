@@ -1,6 +1,6 @@
 """``actuator chat``: talk to a trained model, one reply per turn; with ``--compare``, the same
-message goes to a second model and both replies are shown, the original model by default
-(Unsloth Studio's compare view, in the terminal).
+message goes to a second model and both replies are shown side-by-side (the original model by
+default).
 
 In the registration shape ``COMMAND``/``HELP``/``add_arguments``/``run``, which
 ``actuator/cli/_main.py`` registers. A loop over ``adapters/inference/chat.load_chat``
@@ -16,8 +16,7 @@ b11669 ``docs/multimodal/gemma3.md:50``); the adapter decides which models can s
 
 A reply is generated as the model was trained unless a flag says otherwise: with its own
 generation config (``--temperature``, ``--max-tokens``) and the thinking setting its run trained
-with, else its chat template's own (``--thinking``, ``--no-thinking``), as Unsloth Studio's chat
-pre-sets a model's own settings and offers a Thinking toggle (unsloth.ai/docs/new/studio/chat).
+with, else its chat template's own (``--thinking``, ``--no-thinking``).
 Under ``--compare`` the replies are greedy unless ``--temperature`` is given, so the two differ
 only by the model, and both models are given the one thinking setting, as the verdict judges
 both in the framing the run trained in.

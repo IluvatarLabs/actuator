@@ -38,7 +38,7 @@ __all__ = [
 
 FINAL_CLAIM = "the ship-gate verdict"
 """The receipt claim whose evidence bundle carries the final model's per-item
-scores (``actuator.recipes.flows._evidence``)."""
+scores (``actuator.recipes.pipeline._evidence``)."""
 
 
 def split_items(n_items: int, seed: int, dev_fraction: float) -> tuple[list[int], list[int]]:

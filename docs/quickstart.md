@@ -186,7 +186,7 @@ On a Mac, an interrupted run keeps no checkpoint yet, so train it again.
 
 ## Next Steps
 
-- Browse 31 production YAML configs in the [Recipes & YAML Guide](recipes.md).
+- Browse 29 production YAML configs in the [Recipes & YAML Guide](recipes.md).
 - Train reasoning and tool-using agents in the [Reinforcement Learning Guide](rl.md).
 - Ship to Ollama, LM Studio, vLLM, or Hugging Face in the [Export & Transform Guide](export.md).
 - Prefer point-and-click? Read the [Desktop App & Web UI Guide](desktop.md).

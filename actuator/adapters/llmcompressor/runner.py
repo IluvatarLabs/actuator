@@ -3,22 +3,18 @@
 llm-compressor 0.14.0.1 needs ``compressed-tensors==0.19.0``, which does not resolve beside the
 ``[vllm]`` extra's compressed-tensors 0.17.0, so the installer makes it an environment of its own
 beside the GGUF toolchain (``--with-llmcompressor``) and :mod:`actuator.actuators.quantize` runs
-this file, by its path, with that environment's Python: Unsloth's route for the same export
-(2026.10.8: a program of its own, launched by file path in a subprocess). Only
-:func:`main` imports llm-compressor, and only there.
+this file by path in a subprocess with that environment's Python. Only :func:`main` imports
+llm-compressor, and only there.
 
-What it runs is llm-compressor's documented one-shot recipe (``entrypoints/README.md``):
+What it runs is llm-compressor's one-shot recipe:
 ``QuantizationModifier(targets="Linear", scheme=SCHEME, ignore=["lm_head"])`` and ``oneshot``,
 which writes the compressed-tensors checkpoint vLLM serves, with the tokenizer, into
-``output_dir`` (``entrypoints/utils.py:99-127``). A scheme whose activation scales are static
-needs calibration rows (llm-compressor decides which: ``requires_calibration_data``,
-``modifiers/quantization/quantization/mixin.py:298-323``); they are the run's own training rows,
-rendered by the caller, tokenized here without a second set of special tokens (a doubled
-beginning-of-text token would skew the activation scales) and cut at 2048 tokens, as Unsloth's
-runner for the same export does, then handed to llm-compressor's own loader for a
-local JSON dataset (``oneshot(dataset="json", dataset_path=DIR, splits="train")``,
-``transformers/data/base.py`` ``load_dataset``, ``data_helpers.py:40-108``), which keeps rows that
-already hold ``input_ids`` as they are. Every other scheme runs without data.
+``output_dir``. A scheme whose activation scales are static needs calibration rows (detected via
+``requires_calibration_data``): they are the run's own training rows, rendered by the caller,
+tokenized here without a second set of special tokens (a doubled beginning-of-text token would
+skew the activation scales) and truncated to ``MAX_LENGTH`` tokens, then handed to
+llm-compressor's local JSON dataset loader, which keeps rows that already hold ``input_ids`` as
+they are. Every other scheme runs without data.
 """
 
 from __future__ import annotations
@@ -35,7 +31,7 @@ REFUSED = 2
 """The exit code for a request the user can fix, its reason on stderr: the CLI's refusal code."""
 
 MAX_LENGTH = 2048
-"""Each calibration row's length bound in tokens (Unsloth's ``--max-seq-length`` default)."""
+"""Maximum token length for each calibration row."""
 
 
 def command(

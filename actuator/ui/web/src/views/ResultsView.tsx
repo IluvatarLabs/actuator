@@ -3,7 +3,9 @@
 
 import { useEffect, useMemo, useState } from "react";
 import { failedSentence, originalSaid, PROBLEM_WORDS, PROBLEMS, problemsSaid, readAnswerCheck, whyNotCounted, type AnswerCheck, type Problem } from "../answers";
-import { IconAlert, IconCheck, IconX } from "../components/Icons";
+import { CopyButton } from "../chat/Markdown";
+import { Capped, ExampleList, type ExampleItem } from "../components/Examples";
+import { IconAlert, IconCheck, IconChevronRight, IconX } from "../components/Icons";
 import { Refusal, useRunRemedies, useTryAgain } from "../components/Refusal";
 import { examplesName } from "../draft";
 import { useApp, usePrimary } from "../context";
@@ -146,11 +148,6 @@ function AnswerTiles({ check }: { check: AnswerCheck }) {
   );
 }
 
-/** An answer that is there and holds no text. */
-function blank(answer: string | undefined): boolean {
-  return typeof answer === "string" && !answer.trim();
-}
-
 function capital(text: string): string {
   return text ? text[0].toUpperCase() + text.slice(1) : text;
 }
@@ -224,9 +221,10 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
   usePrimary(reading.hasModel ? "Open in Chat" : null, () => go({ to: "run", jobId: job.id, stage: "chat" }));
 
   const req = (job.request || {}) as Record<string, unknown>;
-  const original = typeof req.model === "string" ? modelShort(req.model) : "the original";
   const name = runName(job);
   const receipt = docs?.receipt ?? null;
+  const originalName = startingModel(job, jobs, receipt);
+  const original = originalName ?? "the original";
   // A search's result is its own record: what it found, in the core's sentences (`plain`).
   const search = job.kind === "search" ? docs?.search ?? null : null;
   const found = Array.isArray(search?.plain) ? (search!.plain as string[]) : null;
@@ -261,21 +259,34 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
       return i;
     };
     const problem = (i: number): Problem | null => (i === -1 ? null : check?.perAnswer[i] ?? null);
-    if (outcomes) {
-      return outcomes.map((o) => {
-        const i = shown(o.prompt);
-        return { ...o, answers: i === -1 ? null : shownExamples[i], problem: problem(i) };
-      });
-    }
-    return shownExamples.map((e, i) => ({ prompt: e.prompt, expected: e.reference ?? null, outcome: null as HeldOutcome["outcome"] | null, answers: e, problem: problem(i) }));
-  }, [outcomes, shownExamples, check]);
+    const rows: { prompt: string; expected: string | null; outcome: HeldOutcome["outcome"] | null; answers: Shown | null; problem: Problem | null }[] = outcomes
+      ? outcomes.map((o) => {
+          const i = shown(o.prompt);
+          const answers = i === -1 ? null : shownExamples[i];
+          return { prompt: o.prompt, expected: o.expected ?? answers?.reference ?? null, outcome: o.outcome, answers, problem: problem(i) };
+        })
+      : shownExamples.map((e, i) => ({ prompt: e.prompt, expected: e.reference ?? null, outcome: null, answers: e, problem: problem(i) }));
+    return rows.map((r, i): ExampleItem & { outcome: HeldOutcome["outcome"] | null } => ({
+      key: String(i),
+      prompt: r.prompt,
+      expected: r.expected,
+      outcome: r.outcome,
+      replies: r.answers ? { original: r.answers.original, trained: r.answers.trained } : null,
+      // An answer with a problem is tagged with it, never with how the example scored.
+      marks: r.problem
+        ? [{ kind: "problem", word: PROBLEM_WORDS[r.problem].tag, tone: "warn" }]
+        : r.outcome
+          ? [{ kind: r.outcome, word: fitWord(r.outcome, reading.outcome), tone: answersBad ? "neutral" : r.outcome === "better" ? "good" : r.outcome === "worse" ? "bad" : "neutral" }]
+          : [],
+    }));
+  }, [outcomes, shownExamples, check, reading.outcome, answersBad]);
   const filtered = filter === "all" || !outcomes ? items : items.filter((i) => i.outcome === filter);
 
   const remedies = useRunRemedies(job);
   const again = useTryAgain(job);
 
   const sub = [
-    typeof req.model === "string" ? original : null,
+    originalName,
     source,
     job.finished_at
       ? reading.stop
@@ -465,7 +476,10 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
 
         {broke && logTail && logTail.length > 0 && (
           <details className="fold">
-            <summary>Last lines printed</summary>
+            <summary>
+              <IconChevronRight size={13} className="fold-caret" />
+              Last lines printed
+            </summary>
             <pre className="log log-short">{logTail.join("\n")}</pre>
             <button type="button" className="link" onClick={() => go({ to: "run", jobId: job.id, stage: "training" })}>
               Everything It Printed
@@ -478,10 +492,19 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
       </section>
 
       {!unverified && items.length > 0 && (
-        <section className="evidence">
-          <div className="evidence-bar">
-            <h2>Held-Back Examples</h2>
-            {outcomes && (
+        <ExampleList
+          title="Held-Back Examples"
+          remember={`verdict:${job.id}`}
+          items={filtered}
+          heads={{ original: originalName ? `The original · ${originalName}` : "The original", trained: `Your model · ${name}` }}
+          action={reading.hasModel ? (it) => (
+            <button type="button" className="btn btn-sm btn-quiet" onClick={() => onAskBoth(it.prompt)}>
+              Ask Both in Chat
+            </button>
+          ) : undefined}
+          empty={filter !== "all" ? `No example came out ${fitWord(filter, reading.outcome).toLowerCase()}.` : null}
+          filter={
+            outcomes && (
               <div className="seg" role="radiogroup" aria-label="Show">
                 {(["all", "better", "same", "worse"] as const).map((f) => {
                   const n = f === "all" ? items.length : items.filter((i) => i.outcome === f).length;
@@ -492,81 +515,45 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
                   );
                 })}
               </div>
-            )}
-          </div>
-          <div className="examples">
-            <div className="examples-head">
-              <span>The original · {original}</span>
-              <span>Your model · {name}</span>
-            </div>
-            {filtered.map((it, idx) => (
-              <div key={`${idx}-${it.prompt}`} className="example">
-                <div className="example-q">
-                  <span>
-                    {/* An answer with a problem is tagged with it, never with how the example scored. */}
-                    {it.problem ? (
-                      <span className="badge badge-warn">{PROBLEM_WORDS[it.problem].tag}</span>
-                    ) : (
-                      it.outcome && (
-                        <span className={`badge badge-${answersBad ? "neutral" : it.outcome === "better" ? "good" : it.outcome === "worse" ? "bad" : "neutral"}`}>{fitWord(it.outcome, reading.outcome)}</span>
-                      )
-                    )}
-                    {it.prompt}
-                  </span>
-                  {reading.hasModel && (
-                    <button type="button" className="btn btn-sm" onClick={() => onAskBoth(it.prompt)}>
-                      Ask Both in Chat
-                    </button>
-                  )}
-                </div>
-                {it.answers?.original !== undefined || it.answers?.trained !== undefined ? (
-                  <div className="example-cols">
-                    <div className="muted">{blank(it.answers?.original) ? <em>Blank: it wrote nothing</em> : it.answers?.original}</div>
-                    <div>{blank(it.answers?.trained) ? <em className="muted">Blank: it wrote nothing</em> : it.answers?.trained}</div>
-                  </div>
-                ) : it.expected ? (
-                  <div className="example-expected">
-                    <span className="muted">Expected:</span> {it.expected}
-                  </div>
-                ) : null}
-              </div>
-            ))}
-            {filtered.length === 0 && filter !== "all" && <p className="examples-empty">No example came out {fitWord(filter, reading.outcome).toLowerCase()}.</p>}
-          </div>
-        </section>
+            )
+          }
+        />
       )}
 
       {!unverified && reading.phase === "ended" && (
         <div className="folds">
           {(held || gate) && (
             <details className="fold">
-              <summary>The numbers behind it</summary>
-              <dl className="kv">
+              <summary>
+                <IconChevronRight size={13} className="fold-caret" />
+                The numbers behind it
+              </summary>
+              <dl className="facts">
                 {gate && typeof gate.status === "string" && (
-                  <div className="kv-row">
+                  <div className="facts-row">
                     <dt>Export check</dt>
                     <dd>
                       <span className={gate.blocks_export ? "tone-bad" : undefined}>
                         {gate.blocks_export ? GATE_WORDS.blocked : GATE_WORDS[gate.status] ?? words(gate.status)}
                       </span>
-                      {gatePlain && <div className="muted">{stripPaths(gatePlain)}</div>}
+                      {gatePlain && <p className="facts-prose">{stripPaths(gatePlain)}</p>}
                     </dd>
                   </div>
                 )}
                 {counts && (
-                  <div className="kv-row">
+                  <div className="facts-row">
                     <dt>Counted</dt>
                     <dd>{countsSentence(counts, reading.outcome)}</dd>
                   </div>
                 )}
                 {metric && (
-                  <div className="kv-row">
+                  <div className="facts-row">
                     <dt>Measured by</dt>
                     <dd>{metricWords ? `${metricWords.name} (${metricWords.lowerBetter ? "lower is better" : "higher is better"})` : words(metric)}</dd>
                   </div>
                 )}
                 {typeof held?.mean_original === "number" && typeof held?.mean_trained === "number" && (
-                  <div className="kv-row">
+                  <div className="facts-row">
                     <dt>Average</dt>
                     <dd>
                       {formatNumber(held.mean_original)} for the original, {formatNumber(held.mean_trained)} for yours
@@ -574,7 +561,7 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
                   </div>
                 )}
                 {typeof held?.mean_raw_delta === "number" && typeof held?.mean_delta === "number" && (
-                  <div className="kv-row">
+                  <div className="facts-row">
                     <dt>Average change</dt>
                     <dd>
                       {/* mean_raw_delta: yours minus the original, in the measure's units; mean_delta: the same change, positive when better. */}
@@ -584,7 +571,7 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
                   </div>
                 )}
                 {tails && tails.worse !== null && (
-                  <div className="kv-row">
+                  <div className="facts-row">
                     <dt>Worse by chance</dt>
                     <dd>
                       p = {formatNumber(tails.worse)}: {tails.worseWords}
@@ -592,7 +579,7 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
                   </div>
                 )}
                 {tails && tails.better !== null && (
-                  <div className="kv-row">
+                  <div className="facts-row">
                     <dt>Better by chance</dt>
                     <dd>
                       p = {formatNumber(tails.better)}: {tails.betterWords}
@@ -600,7 +587,7 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
                   </div>
                 )}
                 {range && (
-                  <div className="kv-row">
+                  <div className="facts-row">
                     <dt>Likely range of the change</dt>
                     <dd>
                       {rangeWords(range[0], range[1])}
@@ -609,7 +596,7 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
                   </div>
                 )}
                 {broken > 0 && (
-                  <div className="kv-row">
+                  <div className="facts-row">
                     <dt>Scores that broke</dt>
                     <dd>{plural(broken, "of its scores was not a number", "of its scores were not numbers")}, which counts as worse</dd>
                   </div>
@@ -619,7 +606,7 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
                   Object.entries(held)
                     .filter(([k, v]) => !["examples", "outcomes", "generation_sanity"].includes(k) && (typeof v !== "object" || v === null))
                     .map(([k, v]) => (
-                      <div key={k} className="kv-row">
+                      <div key={k} className="facts-row">
                         <dt className="mono">{k}</dt>
                         <dd className="mono">{showValue(v)}</dd>
                       </div>
@@ -629,10 +616,13 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
           )}
           {training && (trainingRows.length > 0 || everySetting) && (
             <details className="fold">
-              <summary>How training went</summary>
-              <dl className="kv">
+              <summary>
+                <IconChevronRight size={13} className="fold-caret" />
+                How training went
+              </summary>
+              <dl className="facts">
                 {trainingRows.map(([label, value]) => (
-                  <div key={label} className="kv-row">
+                  <div key={label} className="facts-row">
                     <dt>{label}</dt>
                     <dd>{value}</dd>
                   </div>
@@ -641,7 +631,7 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
                   Object.entries(training)
                     .filter(([, v]) => v !== null)
                     .map(([k, v]) => (
-                      <div key={k} className="kv-row">
+                      <div key={k} className="facts-row">
                         <dt className="mono">{k}</dt>
                         <dd className="mono">{showValue(v)}</dd>
                       </div>
@@ -685,8 +675,24 @@ function WholeReport({ jobId }: { jobId: string }) {
   }, [client, jobId, open, lines]);
   return (
     <details className="fold" onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}>
-      <summary>The whole report</summary>
-      {error ? <p className="muted">{error}</p> : lines ? <pre className="log">{lines.join("\n")}</pre> : <p className="muted">Reading…</p>}
+      <summary>
+        <IconChevronRight size={13} className="fold-caret" />
+        The whole report
+      </summary>
+      {error ? (
+        <p className="muted">{error}</p>
+      ) : lines ? (
+        <div>
+          <div className="report-head">
+            <CopyButton text={lines.join("\n")} className="btn btn-sm" />
+          </div>
+          <Capped lines={24} more="Show full report">
+            <pre className="report-text">{lines.join("\n")}</pre>
+          </Capped>
+        </div>
+      ) : (
+        <p className="muted">Reading…</p>
+      )}
     </details>
   );
 }
@@ -700,4 +706,21 @@ function problemWords(p: string): string {
   if (m[2] === "missing") return `${file} is missing.`;
   if (m[3] !== undefined) return `${file} cannot be read (${stripPaths(m[3])}).`;
   return `${file} has changed since the verdict was written.`;
+}
+
+/** The model a run started from, by name: its request's, else its record's (`run.model`: for a
+ * judging, the model it was judged against), else, for a resumed run, the run it carried on. */
+function startingModel(job: JobSummary, jobs: JobSummary[], receipt: Record<string, unknown> | null): string | null {
+  const run = receipt?.run as Record<string, unknown> | undefined;
+  if (typeof job.request?.model === "string") return modelShort(job.request.model);
+  if (typeof run?.model === "string" && run.model) return modelShort(run.model);
+  const seen = new Set<string>([job.id]);
+  for (let j: JobSummary | undefined = job; j && j.kind === "resume"; ) {
+    const from: unknown = j.request?.job;
+    j = typeof from === "string" && !seen.has(from) ? jobs.find((x) => x.id === from) : undefined;
+    if (!j) break;
+    seen.add(j.id);
+    if (typeof j.request?.model === "string") return modelShort(j.request.model);
+  }
+  return null;
 }

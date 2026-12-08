@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 Iluvatar Labs
 
-// The one composer docked at the foot (Unsloth's composer and "+" menu, Ollama's single
-// field): a message, a picture when the model takes one, Compare, Thinking, Send or Stop.
+// Docked message composer with optional attachment menu, Compare toggle, Thinking toggle, and Send/Stop.
 
 import { useLayoutEffect, useRef, type ReactNode } from "react";
 import { IconArrowUp, IconPlus, IconStop, IconX } from "../components/Icons";

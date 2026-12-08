@@ -16,8 +16,9 @@ unless the recipe switches it off (``engine_args: {fused_lora: false}``):
   (into a reused buffer outside a compiled region, into a new tensor inside one); and a
   mixture-of-experts block whose expert stacks a checkpoint stored in MXFP4 keeps packed
   (:func:`packs_experts`) computed by a grouped product that decodes them inside its main loop;
-- ``fused_norm`` (:mod:`.norm`): the engine's own RMSNorm in training mode, for the families it
-  is built for (``norm.MODEL_TYPES``), in place of Liger's (:func:`install`) or transformers' own;
+- ``fused_norm`` (:mod:`.norm`): the engine's own RMSNorm in training mode, on every RMSNorm
+  module it finds by its traits (``norm.install``), in place of Liger's (:func:`install`) or
+  transformers' own;
 - ``fused_loss`` (:mod:`.loss`): the engine's own loss for SFT, the output head and the
   cross-entropy computed chunk by chunk with the hidden states' gradient in the forward, and the
   same kernel's per-token log-probabilities for DPO;
@@ -45,28 +46,34 @@ package imports on a machine with no CUDA, triton or bitsandbytes.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from actuator.errors import ActuatorDefect
 
+_HERE = Path(__file__).resolve().parent
+
 __all__ = [
-    "OpenDBSAConfig",
     "attention_implementation",
     "attention_model_problem",
-    "chunked_qsa_indexer_forward",
-    "disable_open_dbsa",
-    "enable_open_dbsa",
     "install",
     "lean_step_arguments",
-    "open_dbsa_config_from_recipe",
     "packs_experts",
     "patch_chunked_moe_mlp",
-    "patch_qwen4_qsa_fastpath",
-    "qsa_sparse_attention",
     "unpatch_chunked_moe_mlp",
-    "unpatch_qwen4_qsa_fastpath",
 ]
+if (_HERE / "sparse_attn.py").is_file():
+    __all__.extend(("OpenDBSAConfig", "disable_open_dbsa", "enable_open_dbsa"))
+if (_HERE / "qwen4_qsa.py").is_file():
+    __all__.extend(
+        (
+            "chunked_qsa_indexer_forward",
+            "patch_qwen4_qsa_fastpath",
+            "qsa_sparse_attention",
+            "unpatch_qwen4_qsa_fastpath",
+        )
+    )
+__all__.sort()
 
 _ORDER = (
     "fused_lora",
@@ -117,71 +124,41 @@ def _needs_preservation_logits(recipe: Any) -> bool:
     return ctrl.preserve.kl_coef > 0.0 or ctrl.adaptive_kl is not None
 
 
-def _has_open_dbsa(recipe: Any) -> bool:
-    """Whether ``recipe`` enables Open-DBSA sparse attention."""
-    section = getattr(recipe, "open_dbsa", None)
-    if section is None:
+def _hub_kernels_active(model: Any) -> bool:
+    """Whether ``model`` (unwrapping PEFT) currently has transformers Hub kernels active."""
+    if model is None:
         return False
-    if isinstance(section, Mapping):
-        return bool(section.get("enabled", True))
-    return bool(getattr(section, "enabled", True))
+    get_base = getattr(model, "get_base_model", None)
+    base = get_base() if callable(get_base) else model
+    return bool(getattr(base, "use_kernels", False) or getattr(model, "use_kernels", False))
 
 
-def open_dbsa_config_from_recipe(recipe: Any) -> Any:
-    """Resolve ``recipe.open_dbsa`` into an :class:`OpenDBSAConfig`, or ``None`` if inactive."""
-    if not _has_open_dbsa(recipe):
-        return None
-    from actuator.adapters.trl.fastpath.sparse_attn import OpenDBSAConfig
-
-    section = getattr(recipe, "open_dbsa", None)
-    if isinstance(section, Mapping):
-        preset = section.get("preset")
-        overrides = {
-            k: v
-            for k, v in section.items()
-            if k not in ("enabled", "preset") and (v is not None or k == "top_p")
-        }
-    else:
-        preset = getattr(section, "preset", None)
-        overrides = (
-            section.overrides_dict()
-            if hasattr(section, "overrides_dict")
-            else {
-                k: v
-                for k, v in vars(section).items()
-                if k not in ("enabled", "preset")
-                and not k.startswith("_")
-                and (v is not None or k == "top_p")
-            }
-        )
-    if preset is not None:
-        return OpenDBSAConfig.preset(str(preset), **overrides)
-    return OpenDBSAConfig(**overrides)
-
-
-def _why_not(recipe: Any, part: str) -> str | None:
+def _why_not(recipe: Any, part: str, *, model: Any = None) -> str | None:
     """Why ``part`` is not installed for ``recipe`` in this process, or ``None``.
 
     - Switched off in ``engine_args``;
     - ``fused_loss`` disabled when preservation KL anchor computes logits;
-    - ``fast_attention`` and ``compile_layers`` stand aside when ``open_dbsa`` is active;
     - Under FSDP1 / DeepSpeed: all parts stand aside;
     - Under FSDP2: per-module parts (:data:`FSDP2_ACTIVE_PARTS`) stay active, disabling only
       whole-layer / shard-conflicting parts (``compile_layers``, ``fused_nf4``);
     - For ``fast_attention``: checks CUDA availability (allowing Turing / compute capability 7.5
       to fall back cleanly to PyTorch ``sdpa``) and trait-based config eligibility;
-    - For ``fused_norm``: checks CUDA + Triton availability (module traits decide per-norm)."""
+    - For ``fused_norm``: stands aside where Hugging Face Hub kernels are active on the loaded
+      model (:func:`_hub_kernels_active`; or requested in ``model_args`` when called without a
+      model), since transformers then puts the Hub's norm kernel on every RMSNorm (marked
+      ``use_kernel_forward_from_hub``) at each switch between training and evaluation (5.26.0
+      ``modeling_utils.py:4839-4854``, ``:5092-5099``; ``kernels`` ``_replace_forward``), over
+      this part's forward, so the receipt would name a norm that did not run. No other part
+      replaces the forward of a module transformers 5.26.0 marks for Hub kernels (norms, gated
+      and zero-centred norms, rotary embeddings, activations, Mamba and convolution scans,
+      Qwen3.5's gated delta net, MoE routers, and models' own layers outside text decoders).
+      Otherwise checks CUDA + Triton availability (module traits decide per-norm)."""
     from actuator.adapters.trl.appliance import launch_engine
 
     if not recipe.engine_args.get(part, True):
         return f"switched off (engine_args.{part}: false)"
     if part == "fused_loss" and _needs_preservation_logits(recipe):
         return "disabled while preservation KL anchor computes logits"
-    if _has_open_dbsa(recipe):
-        if part == "fast_attention":
-            return "replaced by open_dbsa sparse attention"
-        if part == "compile_layers":
-            return "disabled while open_dbsa sparse attention is active"
     if part == "compile_layers" and getattr(
         getattr(recipe, "trainer_settings", None), "moe_chunk_size", 0
     ):
@@ -214,6 +191,19 @@ def _why_not(recipe: Any, part: str) -> str | None:
     if part == "fused_norm":
         from actuator.adapters.trl.fastpath import norm
 
+        if model is not None:
+            hub_kernels = _hub_kernels_active(model)
+        else:
+            use_k = recipe.model_args.get("use_kernels")
+            hub_kernels = bool(use_k) or (
+                use_k is None and recipe.model_args.get("kernel_config") is not None
+            )
+        if hub_kernels:
+            return (
+                "Hub kernels are active on the loaded model; their norm kernel is used, which "
+                "transformers puts on every norm each time the model switches between training "
+                "and evaluation"
+            )
         why_not = norm.unavailable()
         if why_not is not None:
             return why_not
@@ -221,7 +211,7 @@ def _why_not(recipe: Any, part: str) -> str | None:
 
 
 def attention_model_problem(
-    model: str, *, include_sink: bool = False, **shared: Any
+    model: str, *, include_sink: bool = False, read_hub: bool = True, **shared: Any
 ) -> str | None:
     """Trait-based check of whether ``model``'s attention takes Actuator's attention function,
     in one clause, or ``None``."""
@@ -232,9 +222,12 @@ def attention_model_problem(
     from actuator.recipes.schema import hub_source
 
     source, revision = hub_source(model)
+    local_only = {"local_files_only": True} if not read_hub else {}
     try:
-        config = AutoConfig.from_pretrained(source, revision=revision, **shared)
+        config = AutoConfig.from_pretrained(source, revision=revision, **local_only, **shared)
     except (OSError, ValueError) as exc:
+        if not read_hub and isinstance(exc, OSError):
+            return None
         from actuator.errors import ActuatorRefusal, _diagnosis
 
         found = _diagnosis(exc, f"the model {model}")
@@ -273,11 +266,10 @@ def packs_experts(recipe: Any) -> bool:
     """Whether this run's model may load with its MXFP4 expert stacks kept packed: ``fused_nf4``
     is installed for ``recipe`` in this process (:func:`_why_not`), and Triton and a CUDA device
     are here for the grouped product (:mod:`.mxfp4`). The load asks it for a LoRA run in 4 bits of
-    a checkpoint stored in MXFP4 on this engine (``appliance._load_model``), as Unsloth keeps such
-    a checkpoint's experts packed (unsloth_zoo 2026.11.8 ``temporary_patches/mxfp4.py:76-99``);
-    where it is false the load unpacks them as before. Once loaded packed, :mod:`.mxfp4`'s
-    ``install`` gives every packed experts module a forward that computes it: the grouped
-    product where its proof passes, the stack unpacked per call otherwise."""
+    a checkpoint stored in MXFP4 on this engine (``appliance._load_model``); where it is false the
+    load unpacks them as before. Once loaded packed, :mod:`.mxfp4`'s ``install`` gives every packed
+    experts module a forward that computes it: the grouped product where its proof passes, the stack
+    unpacked per call otherwise."""
     import importlib.util
 
     if _why_not(recipe, "fused_nf4") is not None or importlib.util.find_spec("triton") is None:
@@ -324,25 +316,19 @@ def _liger_rotary(trainer: Any) -> bool:
 
 
 def _preference(trainer: Any) -> bool:
-    """Whether :func:`install` takes Liger's rotary kernel off on ``trainer`` where the compiled
-    regions then install, so the regions can compile each layer whole: on an SFT trainer (TRL's
-    ``SFTTrainer`` or a subclass of it, distillation's among them) and on a DPO trainer (TRL's
-    ``DPOTrainer`` or a subclass of it), as Unsloth compiles each decoder block with its own
-    rotary embedding inside, packed rows included (``unsloth/models/_block_compile.py:2153-2215``).
-    Unsloth installs its blocks on the model when the adapter is added (``unsloth/models/llama.py``
-    ``:3748-3762``, called at ``:5849``), whatever trainer then trains it, and a block runs
-    compiled on any training call without a cache (``_block_compile.py:2162-2170``): on the 7B
-    LoRA DPO row its first step took 13.5 s, against 2.4 s for the next. The regions run under the
-    engine's checkpoint, whose replay leaves the MLP's down product out (:mod:`.checkpoint`), as
-    Unsloth's does on DPO too. Where this is false the rotary kernel stays and the regions stand
-    aside, as on every other method whose arguments switch Liger on; GRPO keeps it."""
+    """Whether :func:`install` disables Liger's rotary kernel on ``trainer`` when ``compile_layers``
+    installs, so each compiled decoder region includes the model's own rotary embedding (including
+    packed rows). Active on SFT/distillation and DPO trainers; the regions run under the engine's
+    activation checkpointing, whose replay omits the MLP down projection (:mod:`.checkpoint`).
+    Where this is false, Liger's rotary kernel stays and ``compile_layers`` stands aside (e.g.
+    GRPO)."""
     from trl import DPOTrainer, SFTTrainer
 
     return isinstance(trainer, (SFTTrainer, DPOTrainer))
 
 
 def _install_part(
-    part: str, trainer: Any, recipe: Any, reports: dict[str, dict[str, Any]]
+    part: str, trainer: Any, reports: dict[str, dict[str, Any]]
 ) -> dict[str, Any]:
     """One part's own ``install`` on the trainer's model (the PEFT model once TRL has applied the
     adapter, or the base model of a full-weight run), or on the trainer for ``lean_step`` and
@@ -352,10 +338,7 @@ def _install_part(
     (TRL 1.14.2's ``DataCollatorForLanguageModeling`` with ``padding_free``, the one TRL collator
     that has the flag, ``trl/trainer/sft_trainer.py:472``, ``:496-516``), whether such rows reach
     the layers with the examples' lengths (``fast_attention``'s report in ``reports``: active, with
-    no ``varlen_why_not``), whether the arguments pack several examples into a row (SFT's
-    ``packing``; an argument other methods' configurations do not have), the per-device batch and
-    the method, and whether Liger's rotary
-    embedding will be in every decoder layer
+    no ``varlen_why_not``), and whether Liger's rotary embedding will be in every decoder layer
     (:func:`_liger_rotary`; never on a trainer of :func:`_preference`, whose rotary kernel
     :func:`install` takes off wherever the regions install). ``reports`` holds the reports of the
     parts installed before this one."""
@@ -383,7 +366,14 @@ def _install_part(
 
         return attention.install(model, trainer.args)
     if part == "fast_qsa":
-        from actuator.adapters.trl.fastpath import qwen4_qsa
+        try:
+            from actuator.adapters.trl.fastpath import qwen4_qsa
+        except ImportError:
+            return {
+                "active": False,
+                "modules": 0,
+                "why_not": "fast_qsa module is not present in this installation",
+            }
 
         return qwen4_qsa.patch_qwen4_qsa_fastpath(model)
     if part == "fused_norm":
@@ -404,9 +394,6 @@ def _install_part(
             model,
             packed_rows=bool(getattr(trainer.data_collator, "padding_free", False)),
             packed_lengths=attending["active"] and attending.get("varlen_why_not") is None,
-            packing=bool(getattr(trainer.args, "packing", False)),
-            batch_size=trainer.args.per_device_train_batch_size,
-            method=recipe.transform.kind,
             liger_rotary=_liger_rotary(trainer) and not _preference(trainer),
         )
     if part == "fused_loss":
@@ -493,7 +480,7 @@ def install(trainer: Any, recipe: Any) -> dict[str, dict[str, Any]]:
         )
     reports: dict[str, dict[str, Any]] = {}
     for part in _ORDER:
-        why_not = _why_not(recipe, part)
+        why_not = _why_not(recipe, part, model=trainer.model)
         if why_not is not None:
             reports[part] = {"active": False, "modules": 0, "why_not": why_not}
             continue
@@ -509,7 +496,7 @@ def install(trainer: Any, recipe: Any) -> dict[str, dict[str, Any]]:
             from actuator.adapters.trl.fastpath import nf4
 
             trainer.actuator_nf4_counts = dict(nf4.counts())
-        reports[part] = _checked(part, _install_part(part, trainer, recipe, reports))
+        reports[part] = _checked(part, _install_part(part, trainer, reports))
     off = {}
     if reports["fused_lora"].get("mlp", 0) > 0:
         from actuator.adapters.trl.fastpath import lora
@@ -538,7 +525,10 @@ def install(trainer: Any, recipe: Any) -> dict[str, dict[str, Any]]:
 def __getattr__(name: str) -> Any:
     """Lazy exports for opt-in sparse attention utilities without eager ML imports."""
     if name in ("OpenDBSAConfig", "enable_open_dbsa", "disable_open_dbsa"):
-        from actuator.adapters.trl.fastpath import sparse_attn
+        try:
+            from actuator.adapters.trl.fastpath import sparse_attn
+        except ImportError as exc:
+            raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from exc
 
         return getattr(sparse_attn, name)
     if name in (
@@ -547,7 +537,10 @@ def __getattr__(name: str) -> Any:
         "qsa_sparse_attention",
         "unpatch_qwen4_qsa_fastpath",
     ):
-        from actuator.adapters.trl.fastpath import qwen4_qsa
+        try:
+            from actuator.adapters.trl.fastpath import qwen4_qsa
+        except ImportError as exc:
+            raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from exc
 
         return getattr(qwen4_qsa, name)
     if name in ("patch_chunked_moe_mlp", "unpatch_chunked_moe_mlp"):

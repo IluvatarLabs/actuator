@@ -70,7 +70,7 @@ export function Inspector(props: InspectorProps) {
   if (props.chat) {
     return (
       <aside className="inspector" aria-label="Inspector">
-        <div className="inspector-head">
+        <div className="inspector-head" data-tauri-drag-region="deep">
           <strong>Inspector</strong>
           <button type="button" className="link" onClick={props.onClose}>
             Done
@@ -83,7 +83,7 @@ export function Inspector(props: InspectorProps) {
 
   return (
     <aside className="inspector" aria-label="Inspector">
-      <div className="inspector-head">
+      <div className="inspector-head" data-tauri-drag-region="deep">
         <strong>Inspector</strong>
         <button type="button" className="link" onClick={props.onClose}>
           Done

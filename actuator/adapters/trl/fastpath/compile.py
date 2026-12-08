@@ -17,10 +17,19 @@ projections, the rotary embedding, the attention function the model was loaded w
 projection), the MLP and the residual additions, together with whatever the fast path put in
 place of a submodule's forward before that call (the fused LoRA functions; the engine's own
 RMSNorm, which inside a region runs its transformers class's forward). Outside every region: the
-gradient checkpoint, which transformers wraps around the layer's ``__call__`` (transformers
-5.15.1 ``modeling_layers.py:79-114``), so a region runs inside the checkpoint, and which for the
-layers given a region is the engine's (``fastpath.checkpoint``, below); the module hooks of
-``nn.Module._call_impl``; the embedding, the final norm, the output head and the loss.
+gradient checkpoint, so a region runs inside the checkpoint, and which for the layers given a
+region is the engine's (``fastpath.checkpoint``, below); the module hooks of
+``nn.Module._call_impl``; the embedding, the final norm, the output head and the loss. Up to
+transformers 5.20 the checkpoint wraps the layer's ``__call__`` (5.15.1
+``modeling_layers.py:79-114``), outside the forward a region compiles. From 5.23 it wraps the
+layer class's ``forward`` itself (Unsloth 2026.12.4 ``unsloth/models/_block_compile.py:3425-3432``;
+5.20.1 wraps ``__call__``, 5.26.0 ``forward``, ``modeling_layers.py:83-126``), so a region compiled
+from that ``forward`` traced torch's checkpoint, which Dynamo refuses ("HOP: Unsafe side
+effect"), and no layer compiled. There, as Unsloth does (``_block_compile.py:3451-3478``,
+``:3508-3513``, ``:4064``), the region compiles the ``forward`` transformers wrapped
+(:func:`_unwrapped_forward`), and the forward set on each layer does what transformers' wrapper
+does, outside the region: in training, with gradients on and checkpointing enabled, it clears the
+cache arguments the wrapper clears and hands the region to the layer's checkpoint function.
 
 **When no region is installed.** Some settings of a run leave no training call that a region could
 compile. The package's ``install`` reads them off the trainer before training, and the part then
@@ -31,19 +40,7 @@ says which setting it was.
   each batch's examples into one row (TRL 1.14.2's ``DataCollatorForLanguageModeling`` with
   ``padding_free``, ``trl/trainer/sft_trainer.py:496-516``, which SFT's padding-free batching and
   its bfd packing switch on, ``:1182``, ``:1244-1248``) on a run whose packed rows do not take
-  the variable-length attention route (``fast_attention``'s ``varlen_why_not``), or the
-  per-device batch is 1 on a method whose training forward holds one row per example
-  (:data:`ONE_ROW_PER_EXAMPLE`) and whose examples are not packed, so that each row holds one
-  example, padding-free or not: one example has no boundaries to hand the layers, and the stack
-  sends it the causal route with no packed lengths (``attention._packed_lengths``). TRL tells the
-  same case apart the same way (``per_device_train_batch_size == 1 and not args.packing``, its
-  warning that such a batch takes nothing from padding-free training, ``sft_trainer.py:1206``).
-  Such a batch runs uncompiled (below). The per-device batch is
-  the one the trainer's arguments hold: the dataloader's batch is that times the GPUs one process
-  drives, which ``nn.DataParallel`` splits back into per-device batches (transformers 5.15.1
-  ``training_args.py:1774-1779``, ``trainer.py:609``, ``:896``, ``:2459-2465``); under a launch
-  each process forwards its own; gradient accumulation runs more forwards, not wider ones; and
-  ``auto_find_batch_size`` only ever lowers it (accelerate 1.14.0 ``utils/memory.py:157-186``).
+  the variable-length attention route (``fast_attention``'s ``varlen_why_not``).
 - *Liger's rotary embedding is in every layer*: Liger's kernels, with their rotary kernel (the
   patch for each family with a decoder layer in ``families.FAMILIES`` applies it unless told not
   to, liger-kernel 0.8.4 ``transformers/monkey_patch.py:259``, ``:726``, ``:1753``, ``:1820``),
@@ -70,19 +67,15 @@ masks from the same seed. Without dropout a graph has no random operation and th
 nothing.
 
 **When a call is not compiled.** A layer call runs uncompiled, and is counted by reason, when the
-layer is not training (evaluation), when it is given a KV cache (generation), or when its batch is
-one row that carries no packed lengths. TRL's padding-free collator flattens every batch into one
-row whose position ids restart at each example (TRL 1.14.2 ``trl/trainer/sft_trainer.py:486-517``);
+layer is not training (evaluation) or when it is given a KV cache (generation). TRL's padding-free
+collator flattens every batch into one row whose position ids restart at each example (TRL 1.14.2
+``trl/trainer/sft_trainer.py:486-517``);
 on the variable-length attention route the decoder stack's hook hands every layer the examples'
 cumulative lengths and the longest length (``attention.PACKED_ROWS_KWARG``), and such a call is
 compiled: every size of the call that is the row's length is marked as one that changes from batch
 to batch before the region is entered, and the lengths come marked the same way, so one graph
-serves every batch's layout. It is the method of Unsloth's compiled decoder blocks for packed rows
-(``unsloth/models/_block_compile.py:928-967``, ``:2174-2215``;
-``unsloth/utils/attention_dispatch.py:1583-1643``, Unsloth 2026.11.9). A one-row batch without the
-lengths only goes without the region (a last batch of one example, or packed rows on
-transformers' block-diagonal mask). Under a launch that shards the model the fast path installs
-nothing (the package's ``install``).
+serves every batch's packed layout. Under a launch that shards
+the model the fast path installs nothing (the package's ``install``).
 
 **What the counts say.** Every layer call adds one to exactly one count before it runs anything:
 an uncompiled reason, ``calls_after_stop``, or ``compiled_calls``. A compiled call is counted as it
@@ -98,16 +91,13 @@ install equal ``compiled_calls`` plus the uncompiled calls plus ``calls_after_st
 the backward, and ``down_skipped`` those of them that left out the MLP's down product (below);
 each is counted once its call has run.
 
-**How recompilation is bounded.** Before every training call of more than one position, as
-Unsloth's compiled blocks do before theirs (Unsloth 2026.11.9 ``unsloth/models/_block_compile.py:2209-2216``):
-every size of the call that is the row's length is marked as one that changes from call to call,
-and so is the batch dimension where the batch holds two rows or more (``_mark_seq_dynamic``,
-``_mark_batch_dynamic``, ``:928-953``), so the first graph is already the symbolic one and a new
-length or an uneven last batch reuses it; and an attention mask that is absent where the layer has
-been given one before is put back as the mask that changes nothing, all ones or the causal
-triangle in the layout the layer saw (``_normalise_mask``, ``_mask_layout``, ``_materialise_mask``,
-``:1549-1646``), so a batch without padding reuses the graph a padded one compiled rather than
-compiling one without a mask. ``dynamic=None`` would otherwise compile the first call with static
+**How recompilation is bounded.** Before every training call of more than one position:
+every size of the call that is the row's length is marked dynamic, and so is the batch dimension
+where the batch holds two rows or more (:func:`_mark_length`, :func:`_mark_batch`), so the first
+graph is already symbolic and a new length or uneven last batch reuses it; and an attention mask
+that is absent where the layer has seen one before is materialized as a no-op mask (all ones or
+causal triangle in the recorded layout via :func:`_normalise_mask`), so unpadded batches reuse
+the padded graph instead of triggering a recompile. ``dynamic=None`` would otherwise compile the first call with static
 shapes and recompile at the first change of a length (torch 2.13.0 ``torch/__init__.py:2649-2655``,
 ``torch/_dynamo/config.py:181-187``).
 ``recompile_limit`` caps the region's graphs at :data:`RECOMPILE_LIMIT`
@@ -124,18 +114,14 @@ first backward (``force_non_lazy_backward_lowering``, read when the graph is com
 ``torch/_functorch/aot_autograd.py:1194``; torch already does so for a graph that saves symbolic
 sizes, ``torch/_functorch/_aot_autograd/graph_compile.py:2354-2370``).
 
-**The checkpoint around a region.** Where transformers checkpoints the layers given a region, the
-engine's checkpoint runs them (``fastpath.checkpoint``, Unsloth's offloaded reentrant checkpoint,
-which Unsloth runs around its compiled blocks): the forward runs the region with gradients off, a
-graph that keeps nothing, and the backward runs the region again with gradients on, a graph whose
-output nothing reads. So, as Unsloth's compiled replay does (Unsloth 2026.11.9
-``unsloth/models/_block_compile.py:2045-2066``, ``:2218-2229``), a replay of a layer of a family
-whose layer reads the MLP's output only in ``residual + mlp(x)`` (:data:`MLP_OUTPUT_UNREAD`),
-whose MLP the fused LoRA function computes with SiLU, is compiled with the MLP's down product and
-the activation product feeding it left out (``lora.skip_down``), under a guard on that switch;
-the MLP's backward recomputes the product from what it saved. A forward hook on the layer or its
-MLP, which could read an output, keeps the down product in (:func:`_skips_down`), and so does
-every other family's layer, whose replay runs the whole layer.
+**The checkpoint around a region.** Where transformers checkpoints the layers given a region,
+:mod:`~actuator.adapters.trl.fastpath.checkpoint` runs them with host-offloaded reentrant
+checkpointing: forward runs the region with gradients off (retaining nothing), and backward
+replays the region with gradients on. During replay of a layer family whose layer only reads the
+MLP output in ``residual + mlp(x)`` (:data:`MLP_OUTPUT_UNREAD`) and whose MLP runs fused SiLU
+LoRA, the MLP's down projection and feeding activation product are skipped (``lora.skip_down``)
+under a guard on that switch; the MLP backward recomputes them from saved inputs. A forward hook
+on the layer or MLP keeps the down projection in (:func:`_skips_down`).
 
 Keeping the graphs already compiled keeps a checkpointed layer exact. Non-reentrant checkpointing
 (the engine's checkpoint hands it a call that asks for it) recomputes the layer in the backward and
@@ -161,19 +147,18 @@ epilogue fusion and shape padding on, CUDA graphs and max-autotune off
 
 from __future__ import annotations
 
+import functools
 import importlib
+import inspect
 import os
+from types import MethodType
 from typing import Any
 
 from actuator.adapters.trl.fastpath import checkpoint, lora
-from actuator.adapters.trl.fastpath.families import ASIDE, FAMILIES, family
+from actuator.adapters.trl.fastpath.families import ASIDE, family
 from actuator.errors import ActuatorDefect
 
 __all__ = ["_BLOCKLIST", "_find_layer_lists", "install"]
-
-DECODER_LAYERS = frozenset(key for key, row in FAMILIES.items() if row.layer is not None)
-"""Known families with uniform decoder layers (retained for compatibility; :func:`install` now
-discovers decoder layers generically via :func:`_find_layer_lists`)."""
 
 _TOWER_SEGMENTS = (
     "vision",
@@ -233,12 +218,38 @@ RECOMPILE_LIMIT = 16
 ONE_ROW_PER_EXAMPLE = frozenset({"sft", "distill", "grpo"})
 
 
+_CACHE_KWARGS = ("past_key_values", "cache", "layer_past")
+"""KV-cache keyword arguments accepted by decoder layers across transformers versions
+(``past_key_values``, ``cache`` in 5.26+, and ``layer_past`` in older layers) that the
+checkpoint wrapper clears during gradient-checkpointed training."""
+
+
 def _gc_layer_class() -> type | None:
     try:
         from transformers.modeling_layers import GradientCheckpointingLayer
     except Exception:  # noqa: BLE001 - optional transformers base class
         return None
     return GradientCheckpointingLayer
+
+
+def _unwrapped_forward(forward: Any) -> tuple[Any, tuple[bool, tuple[str, ...]] | None]:
+    """``(the forward a region compiles, what transformers' checkpoint wrapper does)`` for a layer
+    class's ``forward``.
+
+    Where ``forward`` is transformers' checkpoint wrapper (5.23 and later, the module docstring),
+    known as Unsloth knows it, by its function's name and the ``__wrapped__`` that
+    ``functools.wraps`` leaves (``_block_compile.py:3425-3432``), the region compiles the function
+    it wraps, and the second item is what the wrapper checks and clears, read off its code as
+    Unsloth reads it (``_checkpoint_contract``, ``:3440-3448``): whether it checkpoints only with
+    gradients on (5.24 and later; 5.23 also checkpoints a training layer without them), and which
+    cache arguments it clears. Otherwise ``(forward, None)``: the checkpoint, if any, wraps the
+    layer's ``__call__``, outside the region."""
+    code = getattr(forward, "__code__", None)
+    wrapped = getattr(forward, "__wrapped__", None)
+    if code is None or code.co_name != "forward_with_checkpointing" or not callable(wrapped):
+        return forward, None
+    cleared = tuple(name for name in _CACHE_KWARGS if name in code.co_consts)
+    return wrapped, ("is_grad_enabled" in code.co_names, cleared or _CACHE_KWARGS)
 
 
 def _in_tower(name: str) -> bool:
@@ -328,8 +339,10 @@ def _supports_skip_down(key: str | None, group: list[Any]) -> bool:
     try:
         from transformers.models.llama.modeling_llama import LlamaDecoderLayer
 
-        ref = LlamaDecoderLayer.forward.__code__
-        code = getattr(type(group[0]).forward, "__code__", None)
+        # Each forward's own code, under transformers' checkpoint wrapper (5.23 and later) and
+        # any other decorator, whose code is one function's for every class it wraps.
+        ref = inspect.unwrap(LlamaDecoderLayer.forward).__code__
+        code = getattr(inspect.unwrap(type(group[0]).forward), "__code__", None)
         if code is not None and code.co_code == ref.co_code and code.co_names == ref.co_names:
             return True
     except Exception:  # noqa: BLE001
@@ -342,9 +355,6 @@ def install(
     *,
     packed_rows: bool,
     packed_lengths: bool,
-    packing: bool,
-    batch_size: int,
-    method: str,
     liger_rotary: bool,
 ) -> dict[str, Any]:
     """Give every eligible decoder layer of ``model`` a compiled region for its training forward.
@@ -464,9 +474,10 @@ def install(
     for cls, group in by_class.items():
         limit = RECOMPILE_LIMIT * len({_kind(layer) for layer in group})
         total_limit = max(total_limit, limit)
+        forward, checkpoint_outside = _unwrapped_forward(cls.forward)
         try:
             compiled = torch.compile(
-                cls.forward,
+                forward,
                 backend=compile_graph,
                 fullgraph=True,
                 recompile_limit=limit,
@@ -474,7 +485,9 @@ def install(
         except RuntimeError as exc:
             return _inactive(f"torch.compile cannot run here: {_one_line(exc)}")
         regions = _Regions(
-            eager=cls.forward,
+            eager=forward,
+            checkpoint_outside=checkpoint_outside,
+            grad_enabled=torch.is_grad_enabled,
             compiled=compiled,
             limit=limit,
             running=running,
@@ -513,6 +526,8 @@ class _Regions:
         self,
         *,
         eager: Any,
+        checkpoint_outside: tuple[bool, tuple[str, ...]] | None,
+        grad_enabled: Any,
         compiled: Any,
         limit: int,
         running: dict[str, Any],
@@ -523,6 +538,8 @@ class _Regions:
         mark_dynamic: Any,
     ) -> None:
         self.eager = eager
+        self.checkpoint_outside = checkpoint_outside
+        self.grad_enabled = grad_enabled
         self.compiled = compiled
         self.limit = limit
         self.running = running
@@ -533,12 +550,48 @@ class _Regions:
         self.mark_dynamic = mark_dynamic
 
     def forward_for(self, layer: Any) -> Any:
-        """The ``forward`` set on ``layer``: :meth:`call` with the layer."""
+        """The ``forward`` set on ``layer``: :meth:`call` with the layer. Where the region compiles
+        the forward transformers' checkpoint wrapper wraps (``checkpoint_outside``, from
+        :func:`_unwrapped_forward`), it first does what that wrapper does, as Unsloth's copy of it
+        does (``_checkpointing``, ``_block_compile.py:3451-3478``): in training with checkpointing
+        enabled (and, where the wrapper asks for it, gradients on), it clears ``use_cache`` and,
+        unless the layer may keep its cache under checkpointing, the cache arguments the wrapper
+        clears, and hands the region to the layer's checkpoint function, keyword arguments bound
+        as transformers binds them. The region is handed bound to the layer, the form transformers
+        5.15.1 hands ``__call__`` in (``modeling_layers.py:113``), by which the engine's
+        checkpoint knows a layer it runs (``fastpath.checkpoint.checkpoint``). The forward set on
+        a layer is the one its ``__call__`` runs, so it is always the outermost wrapper, which is
+        the one transformers' wrapper checkpoints in."""
 
         def forward(*args: Any, **kwargs: Any) -> Any:
             return self.call(layer, args, kwargs)
 
-        return forward
+        if self.checkpoint_outside is None:
+            return forward
+        needs_grad, cleared = self.checkpoint_outside
+        grad_enabled = self.grad_enabled
+
+        def region(bound: Any, *args: Any, **kwargs: Any) -> Any:
+            return self.call(bound, args, kwargs)
+
+        run = MethodType(region, layer)
+
+        def checkpointed(*args: Any, **kwargs: Any) -> Any:
+            if (
+                layer.gradient_checkpointing
+                and layer.training
+                and (not needs_grad or grad_enabled())
+            ):
+                if kwargs.get("use_cache"):
+                    kwargs["use_cache"] = False
+                if not getattr(layer, "_can_checkpoint_with_cache", False):
+                    for name in cleared:
+                        if kwargs.get(name) is not None:
+                            kwargs[name] = None
+                return layer._gradient_checkpointing_func(functools.partial(run, **kwargs), *args)
+            return self.call(layer, args, kwargs)
+
+        return checkpointed
 
     def call(self, layer: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         """One layer call: uncompiled where the module docstring says so; under the
@@ -552,7 +605,7 @@ class _Regions:
         if not layer.training:
             uncompiled["not_training"] += 1
             return self.eager(layer, *args, **kwargs)
-        if kwargs.get("past_key_values") is not None:
+        if any(kwargs.get(name) is not None for name in _CACHE_KWARGS):
             uncompiled["kv_cache"] += 1
             return self.eager(layer, *args, **kwargs)
         hidden_states = args[0] if args else kwargs["hidden_states"]
@@ -609,9 +662,8 @@ class _Regions:
 
 
 def _kind(layer: Any) -> tuple:
-    """What tells one kind of decoder layer from another for its graphs: its token mixer's class,
-    attention type, window and head width (Unsloth's ``_layer_kind``,
-    ``_block_compile.py:1892-1906``)."""
+    """Signature distinguishing decoder layer kinds for graph sharing: token mixer class,
+    attention type, sliding window, and head dimension."""
     mixer = (
         getattr(layer, "self_attn", None)
         or getattr(layer, "linear_attn", None)
@@ -630,9 +682,8 @@ def _kind(layer: Any) -> tuple:
 
 def _skips_down(layer: Any) -> bool:
     """Whether a replay of ``layer``, a layer of a family of :data:`MLP_OUTPUT_UNREAD`, may leave out
-    its MLP's down product: its MLP runs the fused LoRA MLP with SiLU (the fused SwiGLU) and no
-    forward hook could read an output (Unsloth's ``block_skip_down_eligible``,
-    ``unsloth/kernels/fast_lora.py:551-568``)."""
+    its MLP's down product: its MLP runs the fused LoRA MLP with SiLU (fused SwiGLU) and no
+    forward hook could read the output."""
     import torch
 
     mlp = getattr(layer, "mlp", None)
@@ -648,9 +699,8 @@ def _skips_down(layer: Any) -> bool:
 
 def _mark_length(length: int, value: Any, mark_dynamic: Any) -> None:
     """Mark every dimension of size ``length`` of every tensor in ``value`` (tensors, tuples,
-    lists and dicts of them) as one whose size changes from call to call, but the last dimension
-    of a three-dimensional floating-point tensor, a width even where it equals the row's length
-    (Unsloth's ``_mark_seq_dynamic``, ``unsloth/models/_block_compile.py:928-940``)."""
+    lists and dicts of them) as dynamic, excluding the last dimension of a 3D floating-point
+    tensor (hidden width, even when it happens to equal sequence length)."""
     import torch
 
     if isinstance(value, (tuple, list)):
@@ -667,9 +717,8 @@ def _mark_length(length: int, value: Any, mark_dynamic: Any) -> None:
 
 
 def _mark_batch(batch: int, value: Any, mark_dynamic: Any) -> None:
-    """Mark the first dimension of every tensor of two or more dimensions in ``value`` whose first
-    size is ``batch`` as one that changes from call to call (Unsloth's ``_mark_batch_dynamic``,
-    ``_block_compile.py:942-953``)."""
+    """Mark the batch dimension (dim 0) of every >=2D tensor in ``value`` whose dim 0 equals
+    ``batch`` as dynamic."""
     import torch
 
     if isinstance(value, (tuple, list)):
@@ -690,9 +739,8 @@ _MATERIALISED_KEEP_BYTES = 1 << 28
 
 
 def _normalise_mask(layer: Any, hidden_states: Any, kwargs: dict[str, Any]) -> dict[str, Any]:
-    """``kwargs`` with an absent attention mask put back where ``layer`` was given one before: the
-    mask that changes nothing, in the layout last seen (Unsloth's ``_normalise_mask``,
-    ``_block_compile.py:1625-1646``). A mask that is there records its layout on the layer."""
+    """Restore an absent attention mask as a no-op mask matching the layout ``layer`` last saw so
+    unpadded batches reuse the compiled graph; when a real mask is present, record its layout."""
     if _MASK not in kwargs or hidden_states.dim() != 3:
         return kwargs
     mask = kwargs[_MASK]
@@ -719,10 +767,8 @@ def _normalise_mask(layer: Any, hidden_states: Any, kwargs: dict[str, Any]) -> d
 
 
 def _mask_layout(mask: Any, length: int) -> tuple | None:
-    """The layout of an integer or boolean mask over ``length`` positions that a mask of ones or
-    the causal triangle can stand in for: its rank, dtype, heads, broadcast dimensions and whether
-    it is a view of a smaller stored mask; ``None`` for any other (Unsloth's ``_mask_layout``,
-    ``_block_compile.py:1559-1596``)."""
+    """Extract the canonical layout of an integer/boolean mask over ``length`` positions (rank,
+    dtype, heads, broadcast dims, view flag), or ``None`` if unsupported."""
     import torch
 
     if not isinstance(mask, torch.Tensor) or mask.requires_grad or mask.is_floating_point():
@@ -759,9 +805,8 @@ def _mask_layout(mask: Any, length: int) -> tuple | None:
 def _materialise_mask(
     layout: tuple, causal: bool | None, batch: int, length: int, device: Any
 ) -> Any:
-    """The mask that changes nothing in ``layout``: the causal triangle for a causal layer's
-    four-dimensional mask, ones otherwise; the last one made is kept for the next call of the same
-    shape (Unsloth's ``_materialise_mask``, ``_block_compile.py:1598-1623``)."""
+    """Materialize a cached no-op mask for ``layout`` (causal triangle for 4D causal masks,
+    all ones otherwise) so repeated calls of the same shape reuse one tensor."""
     import torch
 
     dim, dtype, heads, broadcast, view = layout

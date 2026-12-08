@@ -54,7 +54,7 @@ from actuator.errors import ActuatorRefusal, install_command
 from actuator.eval.heldout import MIN_HELDOUT_ROWS, held_back, recommend_split
 from actuator.eval.spec import HELDOUT, is_pack, judge_target
 from actuator.recipes import hardware, named
-from actuator.recipes.flows import local_dataset_path, looks_like_local_dataset_path
+from actuator.recipes.pipeline import local_dataset_path, looks_like_local_dataset_path
 from actuator.recipes.schema import (
     ASYNC_IMPORTANCE_SAMPLING_MODE,
     DENSE_UNSCALED_MODEL_TYPES,
@@ -64,6 +64,7 @@ from actuator.recipes.schema import (
     MLX_HARD_UNSUPPORTED,
     TOGGLE_KINDS,
     TrainingSettings,
+    async_loss_problem,
     hub_source,
     parse_recipe,
     steps_for_epochs,
@@ -922,7 +923,7 @@ def compile_train(
                 "records it"
                 if engine == "mlx"
                 else "training.assistant_only_loss: undeclared: trains on the assistant's turns "
-                "only wherever TRL can, as Axolotl and Unsloth do; the receipt records it"
+                "only wherever TRL supports it; the receipt records it"
             )
         if rows is not None and rows.shape in (
             "prompt-completion",
@@ -1561,17 +1562,20 @@ def _fit_two_gpus(
     modes were measured at), by ``gpus`` times the accumulation: the per-device batch, and with it
     the memory per GPU, stays, and so do the steps a pass and the learning rate's meaning.
     Not on the unsloth engine (it generates inside its training process), beside a container task
-    set or with ``trainer_args.vllm_importance_sampling_correction`` off (the schema refuses
-    both), under ``--fsdp-offload``, beside a typed ``--gradient-accumulation-steps`` (kept as
-    typed, it is the two processes' rows), nor where one process cannot train what the two would
-    (:func:`_one_process`). There TRL's default (colocate on both) stays, and a comment says
-    why. It reads the document as :func:`_fit_memory` does, before the batch is fitted; vLLM's
-    copy of the model, which :func:`_fit_vllm` found fits the colocated share of a training GPU,
-    fits the server's larger share of the second."""
+    set, with ``trainer_args.vllm_importance_sampling_correction`` off or a ``trainer_args.loss_type``
+    async does not run (the schema refuses all three), under ``--fsdp-offload``, beside a typed
+    ``--gradient-accumulation-steps`` (kept as typed, it is the two processes' rows), nor where one
+    process cannot train what the two would (:func:`_one_process`). There TRL's default (colocate on
+    both) stays, and a comment says why. It reads the document as :func:`_fit_memory` does, before
+    the batch is fitted; vLLM's copy of the model, which :func:`_fit_vllm` found fits the colocated
+    share of a training GPU, fits the server's larger share of the second."""
     training = document.get("training", {})
     if kind != "grpo" or gpus != 2 or not training.get("use_vllm") or "training.vllm_mode" in typed:
         return
-    correction = (document.get("trainer_args") or {}).get("vllm_importance_sampling_correction")
+    trainer_args = document.get("trainer_args") or {}
+    correction = trainer_args.get("vllm_importance_sampling_correction")
+    loss_type = trainer_args.get("loss_type")
+    loss_problem = async_loss_problem(loss_type) if "loss_type" in trainer_args else None
     steps_key = "training.gradient_accumulation_steps"
     accumulation = int(training.get("gradient_accumulation_steps") or 1) * gpus
     env_spec = document["transform"].get("environment")
@@ -1582,6 +1586,8 @@ def _fit_two_gpus(
         if isinstance(env_spec, str) and env_spec.startswith(HARBOR)
         else "trainer_args.vllm_importance_sampling_correction is off, which async needs"
         if correction is not None and not correction
+        else f"trainer_args.loss_type is {loss_type!r}, which async does not run"
+        if loss_problem is not None
         else "--fsdp-offload shares the model between the GPUs"
         if offload
         else f"--gradient-accumulation-steps {typed[steps_key]} sets the rows per optimizer step "
@@ -1694,9 +1700,9 @@ def _fit_memory(
     where the method and the engine take it and it runs here (``available``), the batch refitted
     from the default with them, written only where that fits and the measurements' 16-bit load
     fits what their placement may fill (``hardware.placement_memory``, on the GPUs the run trains
-    on; the launch's own bound, ``cli/launch._refuse_whole_loads``): the method Unsloth Studio
-    documents for a choice the user has left open, QLoRA where LoRA does not fit the GPU, applied
-    after the batch, so a run that fits in 16 bits keeps them. Never on a checkpoint stored in
+    on; the launch's own bound, ``cli/launch._refuse_whole_loads``): automatically falling back
+    to 4-bit QLoRA where 16-bit LoRA does not fit the GPU, applied after the batch so a run that
+    fits in 16 bits keeps full precision. Never on a checkpoint stored in
     4 bits (``memory.stored_quantization``), whose own config already holds its base in 4 bits,
     nor under full fine-tuning, where a 4-bit base cannot train. Otherwise nothing new is written
     and the launch names the remedies (``cli/launch._check_fit``). A value the user typed (the

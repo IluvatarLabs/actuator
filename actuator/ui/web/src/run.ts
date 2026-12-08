@@ -45,7 +45,7 @@ export interface RunReading {
 }
 
 /** Every outcome the server returns (`heldout_outcome` and `unverified`), in plain words. */
-export const OUTCOMES: Record<string, { headline: string; word: string; tone: Tone }> = {
+const OUTCOMES: Record<string, { headline: string; word: string; tone: Tone }> = {
   better: { headline: "Better at your examples", word: "Better", tone: "good" },
   same: { headline: "About the same as the original", word: "Same", tone: "neutral" },
   worse: { headline: "Worse than the original", word: "Worse", tone: "bad" },
@@ -282,7 +282,7 @@ function inside(path: string, folder: string): boolean {
  * starts (which names the model by its path), the one whose `report` folder holds the model it
  * took (`source`), the innermost where folders nest. null for any other kind, or where it was
  * made from nothing listed. */
-export function madeFromJob(job: JobSummary, jobs: JobSummary[]): JobSummary | null {
+function madeFromJob(job: JobSummary, jobs: JobSummary[]): JobSummary | null {
   if (!MADE_KINDS.has(job.kind)) return null;
   const named = (job.request || {}).job;
   const byId = typeof named === "string" ? jobs.find((j) => j.id === named && j.id !== job.id) : undefined;
@@ -429,7 +429,7 @@ export function runName(job: JobSummary): string {
 }
 
 /** "31/40" for lists: better of all scored. */
-export function countsShort(counts: Counts): string {
+function countsShort(counts: Counts): string {
   return `${counts.better}/${counts.n}`;
 }
 

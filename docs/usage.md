@@ -9,15 +9,17 @@ Actuator's documentation is organized into crisp, task-focused guides. Pick the 
 | Guide | Covers |
 | --- | --- |
 | **[Quickstart](quickstart.md)** | Install (`pip` / `uv` / script), data formats, first run, reading the Verdict, chat, and resume |
-| **[Recipes & YAML Catalog](recipes.md)** | 31 production YAML recipes, presets, engines (`actuator` \| `unsloth` \| `trl` \| `mlx`), FSDP2, and ML-native control |
+| **[Recipes & YAML Catalog](recipes.md)** | 29 production YAML recipes, presets, engines (`actuator` \| `unsloth` \| `trl` \| `mlx`), FSDP2, and ML-native control |
 | **[Reinforcement Learning & Agents](rl.md)** | 1-GPU GRPO, multi-GPU Async RL, built-in environments, `vf:` verifiers, Harbor containers, and LLM-as-a-judge |
 | **[Export, Quantize & Transform](export.md)** | Auto-judged GGUF/Ollama, vLLM FP8/W4A16, MLX, `torchao`, `merge`, `abliterate`, and Hugging Face Hub push |
 | **[Desktop App & Web UI](desktop.md)** | Cross-platform Tauri 2 Desktop App (Windows/macOS/Linux), Compare Chat, PDF-to-model, and remote GPU attach |
 | **[Python SDK & Automation](python-sdk.md)** | `actuator.train()`, FastAPI + SSE Job API, CI `--strict-gate` exit codes, and `actuator agent-docs` |
 
 Also browse:
-- **[12 Free 1-Click Colab Notebooks](../notebooks/README.md)** — run on a free 15 GB Colab GPU or Kaggle GPU
-- **[31 Production YAML Recipes](../recipes/catalog/README.md)** — ready-to-run configs from 3B to 70B FSDP2
+- **[11 Free 1-Click Colab Notebooks](../notebooks/README.md)** — run on a free 15 GB Colab GPU or Kaggle GPU
+- **[29 Production YAML Recipes](../recipes/catalog/README.md)** — ready-to-run training configs from 3B to 70B FSDP2
+- **[Catastrophic Forgetting Study](forgetting-study.md)** — 2-seed `Qwen2.5-7B-Instruct` `ifeval` preservation study
+- **[Changelog](../CHANGELOG.md)** — release history (`v0.2.0` through `v0.2.3`) and verified benchmarks
 - **[OpenAPI Job Contract](api/job-api-v0.yaml)** — HTTP + SSE schema for custom integrations
 
 ---
@@ -36,7 +38,7 @@ Also browse:
 | `actuator eval MODEL --eval SPEC` | Score any saved checkpoint or judge it `--against ORIGINAL` |
 | `actuator push MODEL --repo ID` | Upload a trained model + model card to Hugging Face Hub (private by default) |
 | `actuator merge CONFIG.yml --out DIR` | Merge models via `mergekit` and judge against every parent model |
-| `actuator recipes [list \| fetch ID]` | Browse presets and fetch any of the 31 catalog YAML recipes |
+| `actuator recipes [list \| fetch ID]` | Browse presets and fetch any of the 29 catalog YAML recipes |
 | `actuator doctor` | Inspect GPUs, VRAM, installed extras, and model fit on this machine |
 
 ### Secondary & Utility Commands

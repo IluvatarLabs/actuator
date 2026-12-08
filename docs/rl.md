@@ -62,7 +62,6 @@ Start training agents immediately without writing environment glue:
 | `env:tool-call` | Multi-turn calculator, search, and KV-store function calling |
 | `env:sql-exec` | In-memory SQLite query generation verified against real query results |
 | `env:format-follow` | Verifiable structural and instruction-following constraints (IFEval-style) |
-| `env:context-compaction` | Multi-turn streaming memory and session-archive compaction under a strict token budget |
 
 Run any built-in environment directly:
 
@@ -132,7 +131,7 @@ Container timeouts and transient failures are isolated per episode so a single b
 
 Actuator supports four composable reward sources (combine multiple with `name1=0.7,name2=0.3`):
 
-1. **Built-in / TRL verifiers:** `verifier:multidoc` (stdlib deterministic multi-doc verifier across `exact`, `numeric`, `set_diff`, `choice`, `policy`, and `unanswerable` modes), `trl:accuracy_reward` (`math-verify`), `format-invariants`.
+1. **Built-in / TRL verifiers:** `trl:accuracy_reward` (`math-verify`), `format-invariants`.
 2. **Environment rewards:** Automatic when using `env:*`, `vf:*`, or `harbor:*`.
 3. **First-class LLM-as-a-Judge (`judge:`):** Works with any OpenAI-compatible endpoint — local vLLM, local Ollama, or a cloud API key (`OPENAI_BASE_URL` / `OPENAI_API_KEY`) — with async retries, structured rubric parsing, and token/cost accounting:
 
@@ -184,62 +183,3 @@ control:
 (Zero-advantage row dropping is built directly into `ActuatorGRPOTrainer`, and `AdvRangeGate` dynamic oversampling is built into `AsyncAgenticGRPOTrainer` — no separate `control:` block is needed for them.)
 
 For full RL examples, see [recipes/catalog/rl/](../recipes/catalog/README.md#reinforcement-learning--agentic-training-rl) and Notebooks [07](../notebooks/07-grpo-reasoning-gsm8k.ipynb) and [08](../notebooks/08-grpo-tool-calling.ipynb).
-
----
-
-## 8. Multi-Turn Context-Compaction RL (`grpo-context-compaction`)
-
-Train models to archive, search, and compact long streaming conversations under a bounded context window using the built-in `env:context-compaction` environment and [recipes/catalog/rl/grpo-context-compaction.yaml](../recipes/catalog/rl/grpo-context-compaction.yaml):
-
-```bash
-# Allocates 1 trainer GPU + 1 dedicated vLLM rollout GPU (2 GPUs total for vllm_mode: async)
-actuator run recipes/catalog/rl/grpo-context-compaction.yaml --gpus 1
-```
-
-Key toggles you can customize in a fetched copy (`actuator recipes fetch rl/grpo-context-compaction --out my-compaction.yaml`):
-
-- `trainer_args.vllm_gpu_memory_utilization`: Fraction of vLLM GPU memory reserved for model weights and KV cache (finite value in `(0, 1]`, for example `0.8` or `0.85`).
-- `training.use_liger_kernel`: Toggle Liger Triton kernels on or off (`true` by default in the catalog recipe; set `false` for stock PyTorch layers).
-- `engine_args.fast_qsa`: Enabled by default (`true`) on `training.engine: actuator` for QSA sparse-attention models; set `false` to opt out cleanly.
-
----
-
-## 9. Multi-Document Long-Context RLVR (`grpo-long-context-rlvr`)
-
-Train models on long-context multi-document reasoning with deterministic Python verification, unbiased Dr.GRPO advantages, asymmetric DAPO clipping (`0.2 / 0.28`), Adaptive KL steering, and MoE memory optimizations via [recipes/catalog/rl/grpo-long-context-rlvr.yaml](../recipes/catalog/rl/grpo-long-context-rlvr.yaml):
-
-```bash
-# Fetch and customize for your dataset
-actuator recipes fetch rl/grpo-long-context-rlvr --out my-rlvr.yaml
-
-# Run (allocates 1 trainer GPU + 1 dedicated vLLM rollout GPU for vllm_mode: async)
-actuator run my-rlvr.yaml --gpus 1
-```
-
-### Deterministic Multi-Doc Verifier (`verifier:multidoc`)
-
-`verifier:multidoc` is a zero-dependency stdlib reward function (`actuator.probes.verifiers.multidoc`) that strips `<think>...</think>` scratchpad traces, extracts the single committed final answer (`<answer>...</answer>` or final committed line), rejects hedging/shotgunning, and grades deterministically across six modes:
-
-| `scoring_mode` | What It Verifies |
-| --- | --- |
-| `exact` (alias `entity_aliases`) | Normalized entity/date/number exact match against `gold_answer` and `answer_aliases` |
-| `numeric` | Scale-aware numeric equivalence (`thousand`/`million`/`billion`/`trillion`, `%`, `pp`, `bps`, currency, LaTeX, accounting negatives, number words) with optional strict unit and `decimal_places` enforcement |
-| `set_diff` (alias `list`) | Exact set equality plus `ordered_asc`, `ordered_desc`, `ordered_exact`, or `unordered` ordering with honorific/article normalization |
-| `choice` (alias `mcqa_letter`) | Single-option `A`/`B`/`C`/`D` selection with optional option-text consistency verification |
-| `policy` | Binary `YES`/`NO` polarity, exact calendar date, and optional governing section/clause citation |
-| `unanswerable` | Abstention (`INSUFFICIENT_INFO` or explicit abstention phrase) without hedged numeric or distractor guesses |
-
-### Full Long-Context RL Toggle Reference
-
-Every lever in `rl/grpo-long-context-rlvr` can be tuned independently in YAML or via CLI overrides:
-
-- `engine_args.fast_qsa`: Chunked QSA indexer + indexed sparse attention (`true` by default on `engine: actuator`; `false` reverts to stock attention).
-- `training.experts_in_4bit`: Hold frozen stacked 3D MoE expert weights in 4-bit NF4 while keeping adapted linear layers in full BF16 (`true` / `false` / `null`; requires `training.use_vllm: false`).
-- `training.moe_chunk_size`: Sequence chunk size for sparse MoE MLP blocks (set e.g. `16384` on sparse MoE models; `0` disables).
-- `training.ple_cpu_offload`: Keep large frozen per-layer / n-gram embedding tables in host CPU RAM (`false` default; set `true` on architectures declaring `ple_layer_ids`).
-- `trainer_args.num_generations`: RL group size per prompt (for example `4` or `8`).
-- `trainer_args.vllm_max_model_length`: Maximum prompt + completion context length served by vLLM (for example `16384`–`65536`).
-- `trainer_args.loss_type`: Loss objective (`dr_grpo` for unbiased zero-std-division Dr.GRPO advantages, or `dapo` / `grpo` / `bnpo` / `cispo`).
-- `trainer_args.epsilon` & `trainer_args.epsilon_high`: Asymmetric DAPO clip bounds (`0.2` / `0.28`), honored natively in both colocated and `vllm_mode: async` GRPO.
-- `control.adaptive_kl`: Target KL divergence (`target`), multiplicative `factor`, and `[min, max]` `bounds` — steers live `trainer.beta` from logged `kl` / `async/kl` metrics.
-- Post-training 24 GB long-context inference & evaluation: call `actuator.enable_open_dbsa(model, actuator.OpenDBSAConfig.preset("balanced"))` (Open-DBSA is inference/no-grad evaluation only).

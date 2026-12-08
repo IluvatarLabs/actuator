@@ -128,7 +128,7 @@ def measure_model(
     lm-eval task as a ``PackScore`` dict), ``heldout`` (``metric``, ``n``, ``mean``,
     ``unscored``) and ``numerics``. ``device`` (``None``: CUDA, else Apple's GPU, else the
     CPU) and ``dtype`` (``None``: the checkpoint's own, float32 on Apple's GPU)."""
-    from actuator.recipes.flows import _scored, run_measurement
+    from actuator.recipes.pipeline import _scored, run_measurement
 
     resolved_model = _resolve_model_dir(model)
     packs, scorers = _scorers(evals, data)
@@ -175,7 +175,7 @@ def judge_model(
     from actuator.audit.shipgate import ship_gate
     from actuator.eval import heldout
     from actuator.eval.spec import HELDOUT, REFUSALS
-    from actuator.recipes.flows import (
+    from actuator.recipes.pipeline import (
         FINAL_MEASUREMENTS,
         StageRecord,
         _refusals_block,

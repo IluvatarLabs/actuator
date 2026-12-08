@@ -34,21 +34,17 @@ format that method trains wins; otherwise the first in this order:
    turn with no role is refused (``from``/``value`` turns are ShareGPT's: map that column to
    ``conversations``); then ShareGPT ``conversations`` of ``from``/``value``, with ``system`` and
    ``tools`` when present: TRL's own key rename (``maybe_convert_to_chatml``) plus the role values
-   a chat template does not know, as Axolotl v0.21.0 (``prompt_strategies/chat_template.py:72-80``)
-   and LLaMA-Factory read them (``data/parser.py:57-64``, ``converter.py:134-217`` at ``c683e59``):
+   a chat template does not know (ShareGPT / ChatML role normalization):
    ``human`` → ``user``, ``gpt`` → ``assistant``, ``observation`` → ``tool``, a ``function_call``
    turn (``{"name", "arguments"}`` as JSON) → an assistant turn's ``tool_calls``; a leading
    ``system`` turn, else the ``system`` column, is the system turn; ``tools`` becomes TRL's
-   ``tools`` column of JSON schemas: TRL 1.14.2's documented tool-calling form
-   (``docs/source/dataset_formats.md:123-213``);
+   ``tools`` column of JSON schemas;
 4. Dolly: ``instruction``, ``context``, ``response``: the instruction, then its passage after a
-   blank line, and the response, the order Databricks' own trainer formats it in
-   (``databrickslabs/dolly`` ``training/trainer.py:96-112`` at ``e2d664d``);
+   blank line, and the response;
 5. Alpaca: ``instruction`` and ``output``, with ``input``, ``system`` and ``history`` when present:
    one user turn, the instruction then the input after a blank line (the Alpaca template's order),
    and one assistant turn, after its ``system`` turn and the earlier turns its ``history`` holds as
-   ``[question, answer]`` pairs (LLaMA-Factory ``data/README.md`` and ``data/converter.py:85-131``;
-   Axolotl v0.21.0 ``prompt_tokenizers.py:167-172``);
+   ``[question, answer]`` pairs;
 6. prompt-completion: ``prompt`` and ``completion``;
 7. prompt-only: ``prompt``;
 8. text: ``text``, last, as TRL reads it.
@@ -247,8 +243,8 @@ another form's as its field (TRL's SFT takes any row with ``prompt`` as prompt-c
 ``input_ids`` marks the set tokenised and skips tokenising (``sft_trainer.py:1482``), ``labels``
 is kept as the loss's labels (``:1642``; collator ``:480``), ``completion_mask`` and
 ``assistant_masks`` mask them (``:1644-1646``), ``seq_lengths`` sets the collator's positions
-(``:479``); ``attention_mask`` is kept by the Unsloth engine's preparation, which also takes
-``labels`` and ``input_ids`` as a tokenised set (unsloth_zoo 2026.10.8); ``image`` and
+(``:479``); ``attention_mask`` is kept by pre-tokenized dataset preparation alongside
+``labels`` and ``input_ids``; ``image`` and
 ``images`` choose the vision path (``sft_trainer.py:1054``,
 ``dpo_trainer.py:727``, ``kto_trainer.py:770``, ``grpo_trainer.py:2462-2465``);
 ``chat_template_kwargs`` goes into every chat-template call (``sft_trainer.py:1550``,
@@ -301,7 +297,7 @@ SPLIT_SCHEMA = "actuator.data-split/v1"
 ``actuator train``) and read by :func:`split_parts`."""
 
 SUFFIXES = (".jsonl", ".json", ".csv", ".parquet", ".txt")
-"""The files the data step reads; `recipes/flows.py` (a path-shaped `--data`) and the Job
+"""The files the data step reads; `recipes/pipeline.py` (a path-shaped `--data`) and the Job
 API's pasted-file names (`server/jobs.py`) read this list rather than their own."""
 
 _IMAGE_COLUMNS = ("image", "images")
@@ -428,7 +424,7 @@ def validate(
     ``content``), and its images' :attr:`Validated.digests` are the names the split gave the
     files it holds. A part that holds no rows (the unseen part of a run that holds nothing
     back) is no dataset, and is refused as one; a reader of a split's parts skips it
-    (``heldout._unseen``, ``appliance._run_rows``). Nothing the part names is read again: the
+    (``heldout._unseen``, ``appliance._iter_run_rows``). Nothing the part names is read again: the
     split holds its images, and a task set's folder is read where it is played.
     A task set's part is named by the task set it splits, the record's ``source.path``
     (:func:`_task_set`), not by its file, so a split of it names that task set again."""
@@ -1472,7 +1468,7 @@ def _task_set(spec: str, kind: str | None, columns: Mapping[str, str] | None) ->
     list's order. Listing reads folders: no container starts and neither Docker nor the
     ``harbor`` package is needed (``_env.py:101-105``); TRL comes with the trl extra and its
     ``trl.experimental.harbor`` imports no torch, imported here."""
-    from actuator.recipes.flows import looks_like_local_dataset_path
+    from actuator.recipes.pipeline import looks_like_local_dataset_path
     from actuator.recipes.schema import HARBOR, hub_source
 
     task_set = spec[len(HARBOR) :]
@@ -1608,7 +1604,7 @@ def preview(
     the trainer reads and whether the loss trains on each, for ``method``
     (``actuator.adapters.trl.preview.masked_tokens``), and a preference row ``rejected_tokens``
     for its rejected answer."""
-    from actuator.recipes.flows import local_dataset_path
+    from actuator.recipes.pipeline import local_dataset_path
 
     keys = _image_sources(columns)
     local = local_dataset_path(str(source))
@@ -2502,11 +2498,11 @@ def contamination(dataset: str, prompts: Sequence[str]) -> dict[str, Any]:
     search run (``actuator.search.selection.contamination`` is this function).
 
     ``dataset`` is a ``transform.dataset`` value, resolved by the product's one path rule
-    (``actuator.recipes.flows.local_dataset_path``); a local file is read as the data step reads
+    (``actuator.recipes.pipeline.local_dataset_path``); a local file is read as the data step reads
     it (:func:`validate`) and recorded by its resolved path; a Hub id is recorded
     ``not_checked``. A file that cannot be read is ``not_checked`` with the reason: the record
     reports on the data, never on a run."""
-    from actuator.recipes.flows import local_dataset_path
+    from actuator.recipes.pipeline import local_dataset_path
 
     record: dict[str, Any] = {"dataset": dataset}
     try:

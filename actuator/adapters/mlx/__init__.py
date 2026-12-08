@@ -2,8 +2,8 @@
 mlx-lm-lora's preference and GRPO trainers, as child processes.
 
 On Apple Silicon a recipe trains with MLX (Apple's machine-learning library) rather than
-PyTorch on MPS: SFT with mlx-lm, the route Unsloth's own Mac path takes, and DPO, ORPO and GRPO
-with mlx-lm-lora, the trainers built on mlx-lm. Nothing here trains, adapts
+PyTorch on MPS: SFT with mlx-lm, and DPO, ORPO and GRPO with mlx-lm-lora, the trainers built
+on mlx-lm. Nothing here trains, adapts
 or fuses: :func:`train_to_artifact` writes the data step's split where the trainer reads it,
 writes one config file holding every value, runs ``python -m mlx_lm lora`` (SFT) or mlx-lm-lora's
 ``mlx_lm_lora.train`` (the others) and then ``python -m mlx_lm fuse --dequantize``, and returns a
@@ -82,7 +82,6 @@ __all__ = [
     "MLX_CANNOT",
     "MLX_HARD_UNSUPPORTED",
     "MLX_IGNORED_KEYS",
-    "MLX_MAPPED_KEYS",
     "evaluate_heldout",
     "evaluate_pair",
     "grpo_rewards",
@@ -95,15 +94,6 @@ __all__ = [
     "parts_refusal",
     "train_to_artifact",
 ]
-
-MLX_MAPPED_KEYS: dict[str, str] = {
-    "save_steps": "mapped to mlx-lm save_every (save_steps * gradient_accumulation_steps)",
-    "resume_from_checkpoint": "mapped to mlx-lm resume_adapter_file",
-    "optim": "mapped to mlx.optimizers (adamw/sgd/adafactor; 8-bit CUDA optimizers map to native adamw)",
-    "device": "runs natively on Apple Silicon Metal (mps/mlx)",
-    "dtype": "mlx-lm trains in the checkpoint's native precision (or affine4 under quantization)",
-}
-"""Recipe ``training:`` keys that the MLX engine maps natively instead of refusing."""
 
 MLX_IGNORED_KEYS: dict[str, str] = {
     "use_liger_kernel": "CUDA-only Triton kernels; ignored on Apple Silicon MLX",
@@ -362,7 +352,9 @@ def mlx_missing(recipe: ApplianceRecipe | None = None) -> ActuatorRefusal | None
     return None
 
 
-def mlx_unavailable(recipe: ApplianceRecipe | None = None) -> str | None:
+def mlx_unavailable(
+    recipe: ApplianceRecipe | None = None, *, read_hub: bool = True
+) -> str | None:
     """Why the Mac engine cannot train here, in plain words, or ``None``: the engine's own
     check, which ``actuator train`` asks of the document it is about to write before it
     chooses this engine (on any refusal here it writes the TRL engine with this reason, and the
@@ -411,10 +403,10 @@ def mlx_unavailable(recipe: ApplianceRecipe | None = None) -> str | None:
             "The Mac engine (training.engine: mlx) trains DPO, ORPO and GRPO with mlx-lm-lora, "
             f"which is not installed. Install it with: {install_command('mlx')}"
         )
-    refused = parts_refusal(recipe.model)
+    refused = parts_refusal(recipe.model, read_hub=read_hub)
     if refused is not None:
         raise refused
-    experts = _experts(recipe.model)
+    experts = _experts(recipe.model, read_hub=read_hub)
     if experts is not None:
         return (
             f"The Mac engine (training.engine: mlx) cannot train {recipe.model}: it is a "
@@ -475,8 +467,16 @@ def mlx_unavailable(recipe: ApplianceRecipe | None = None) -> str | None:
         return None
     from actuator.adapters.trl.appliance import _kept_as_written, has_chat_template
 
-    if has_chat_template(recipe):
-        if kind in LORA_KINDS and _kept_as_written(recipe):
+    try:
+        templated = has_chat_template(recipe, read_hub=read_hub)
+    except OSError:
+        if not read_hub:
+            return None
+        raise
+    if templated:
+        if kind in LORA_KINDS and (
+            _kept_as_written(recipe) if read_hub else _kept_as_written(recipe, read_hub=False)
+        ):
             return (
                 f"The prompts in your examples are already written with {recipe.model}'s chat "
                 f"markup, and the Mac engine's {kind.upper()} trainer (mlx-lm-lora) always wraps "
@@ -499,9 +499,10 @@ def mlx_unavailable(recipe: ApplianceRecipe | None = None) -> str | None:
     )
 
 
-def _config(model: str) -> dict[str, Any]:
+def _config(model: str, *, read_hub: bool = True) -> dict[str, Any] | None:
     """The model's ``config.json``, read directly (local path, the Hugging Face cache, else the
-    Hub, as ``recipes/memory.read_config`` reads it) without importing PyTorch or TRL."""
+    Hub, as ``recipes/memory.read_config`` reads it) without importing PyTorch or TRL.
+    With ``read_hub=False``, returns ``None`` when a Hub model's config is not already cached."""
     from actuator.recipes.schema import hub_source
 
     source, revision = hub_source(model)
@@ -512,10 +513,12 @@ def _config(model: str) -> dict[str, Any]:
         from huggingface_hub import hf_hub_download, try_to_load_from_cache
 
         cached = try_to_load_from_cache(source, "config.json", revision=revision)
-        path = Path(
-            cached if isinstance(cached, str)
-            else hf_hub_download(source, "config.json", revision=revision)
-        )
+        if isinstance(cached, str):
+            path = Path(cached)
+        elif not read_hub:
+            return None
+        else:
+            path = Path(hf_hub_download(source, "config.json", revision=revision))
     return json.loads(path.read_text(encoding="utf-8"))
 
 
@@ -526,7 +529,7 @@ or sound and text: ``google/gemma-4-E2B-it`` declares both, ``Qwen/Qwen3.5-4B`` 
 :func:`parts_refusal`'s facts."""
 
 
-def parts_refusal(model: str) -> ActuatorRefusal | None:
+def parts_refusal(model: str, *, read_hub: bool = True) -> ActuatorRefusal | None:
     """The refusal (``model_parts_unsupported``, facts ``{"model", "parts"}``) of a model whose
     ``config.json`` declares a vision or audio part (:data:`_PARTS`, at any depth; read by
     :func:`_config`, nothing else fetched), else ``None``. mlx-lm trains and saves the language
@@ -535,6 +538,9 @@ def parts_refusal(model: str) -> ActuatorRefusal | None:
     other engine is chosen for such a model by itself, and none is offered as a remedy: the
     general engine loads the model in 32-bit float on a Mac and needs substantially more memory
     than the Mac engine; the message names it for someone who chooses it."""
+    config = _config(model, read_hub=read_hub)
+    if config is None:
+        return None
     found: list[tuple[str, str]] = []
 
     def walk(node: Any, path: str) -> None:
@@ -547,7 +553,7 @@ def parts_refusal(model: str) -> ActuatorRefusal | None:
             for value in node:
                 walk(value, path)
 
-    walk(_config(model), "")
+    walk(config, "")
     if not found:
         return None
     parts = [part for part in _PARTS.values() if any(part == seen for _key, seen in found)]
@@ -565,10 +571,12 @@ def parts_refusal(model: str) -> ActuatorRefusal | None:
     )
 
 
-def _experts(model: str) -> str | None:
+def _experts(model: str, *, read_hub: bool = True) -> str | None:
     """``key: count`` for the first expert count the model's ``config.json`` declares
     (:func:`_config`), or ``None``."""
-    config = _config(model)
+    config = _config(model, read_hub=read_hub)
+    if config is None:
+        return None
     for block in (config, config.get("text_config") or {}):
         for key in _EXPERT_KEYS:
             if isinstance(block.get(key), int) and block[key] > 0:
@@ -577,7 +585,7 @@ def _experts(model: str) -> str | None:
 
 
 def train_to_artifact(
-    recipe: ApplianceRecipe, out_dir: Path, *, verbose: bool = False
+    recipe: ApplianceRecipe, out_dir: Path
 ) -> tuple[Path, dict[str, Any]]:
     """Train ``recipe`` with mlx-lm (SFT) or mlx-lm-lora (DPO, ORPO, GRPO), fuse the adapter,
     and return ``(artifact_dir, readback)``.
@@ -597,7 +605,7 @@ def train_to_artifact(
     """
     from actuator.adapters.trl.methods import pinned_snapshot
     from actuator.data.rows import split_parts, validate
-    from actuator.recipes.flows import SCORED_EXPORT
+    from actuator.recipes.pipeline import SCORED_EXPORT
     from actuator.recipes.schema import GRPO_NUM_GENERATIONS, training_defaults
 
     reason = mlx_unavailable(recipe)
@@ -607,7 +615,7 @@ def train_to_artifact(
     if parts is None:  # pragma: no cover - refused before spending, by the document's check
         raise ActuatorDefect(
             f"the mlx engine was started on {recipe.transform.dataset}, which is not a data-step "
-            f"split; flows.refuse_before_spending refuses that before anything is spent"
+            f"split; pipeline.refuse_before_spending refuses that before anything is spent"
         )
     kind, settings = recipe.transform.kind, recipe.trainer_settings
     batch, accumulate = _batches(recipe)

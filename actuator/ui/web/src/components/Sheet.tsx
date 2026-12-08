@@ -8,11 +8,10 @@ interface SheetProps {
   children: ReactNode;
   actions: ReactNode;
   onClose: () => void;
-  wide?: boolean;
 }
 
 /** A sheet over the window (Apple's modal sheet): Escape closes, focus returns where it was. */
-export function Sheet({ title, children, actions, onClose, wide }: SheetProps) {
+export function Sheet({ title, children, actions, onClose }: SheetProps) {
   const ref = useRef<HTMLDivElement | null>(null);
   const close = useRef(onClose);
   close.current = onClose;
@@ -37,7 +36,7 @@ export function Sheet({ title, children, actions, onClose, wide }: SheetProps) {
 
   return (
     <div className="sheet-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div ref={ref} className={`sheet ${wide ? "is-wide" : ""}`} role="dialog" aria-modal="true" aria-label={title}>
+      <div ref={ref} className="sheet" role="dialog" aria-modal="true" aria-label={title}>
         <h2 className="sheet-title">{title}</h2>
         <div className="sheet-body">{children}</div>
         <div className="sheet-actions">{actions}</div>

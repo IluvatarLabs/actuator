@@ -124,7 +124,7 @@ def read_back(trainer: Any, method: str) -> dict[str, Any]:
     ``load_best_model_at_end`` (``training.select_best``), and where the method's config has
     them ``assistant_only_loss`` as the appliance resolved it (SFT) and ``use_vllm`` and
     ``vllm_mode`` (GRPO; Unsloth sets both on its engine when vLLM shares the weights), the mode
-    read as ``async`` where the trainer is ``async_grpo.PrefetchGRPOTrainer``, whose config TRL
+    read as ``async`` where the trainer is ``async_grpo.AsyncAgenticGRPOTrainer``, whose config TRL
     knows as ``server``.
     ``per_device_train_batch_size`` is the batch the run trained with (:func:`per_device_batch`);
     where transformers' batch search lowered it, ``batch_search_lowered_from`` is the batch
@@ -133,9 +133,8 @@ def read_back(trainer: Any, method: str) -> dict[str, Any]:
     ``expandable_segments`` is the CUDA allocator's setting in force, as PyTorch itself
     records it (``appliance.expandable_segments_on``). On the unsloth engine
     ``max_seq_length`` is the bound Unsloth truncates each row's tokens to (prompt and
-    completion together on GRPO), the model's own attribute (unsloth 2026.10.8): the recipe's
-    ``max_length``, or Unsloth's default where TRL
-    sets none.
+    completion together on GRPO), read off the model's attribute: the recipe's
+    ``max_length``, or Unsloth's default where TRL sets none.
 
     Further settings, each read off the object that applies it or, where none holds it, off
     what ``appliance.build_trainer`` stamped: ``report_to`` (the trackers the arguments
@@ -191,9 +190,9 @@ def read_back(trainer: Any, method: str) -> dict[str, Any]:
     if training.get("use_vllm") and training.get("vllm_mode") == "server":
         # TRL's config says server for the asynchronous mode too (methods._vllm_arguments): the
         # trainer that generated the next batch while the current one trained names it.
-        from actuator.adapters.trl.async_grpo import PrefetchGRPOTrainer
+        from actuator.adapters.trl.async_grpo import AsyncAgenticGRPOTrainer
 
-        if isinstance(trainer, PrefetchGRPOTrainer):
+        if isinstance(trainer, AsyncAgenticGRPOTrainer):
             training["vllm_mode"] = "async"
     training.update(getattr(trainer, "actuator_pairs", {}))  # ORPO's (methods.pairs_within)
     history = trainer.state.log_history
@@ -230,13 +229,22 @@ def read_back(trainer: Any, method: str) -> dict[str, Any]:
     # The trainer's per-build scratch directory (the appliance's TemporaryDirectory) differs
     # between two builds of one recipe, so it is not part of the identity.
     resolved.pop("output_dir")
+    # Async GRPO keeps TRL's GRPOConfig on a TRL-known loss (defaulting async-only losses
+    # icepop/ipo/ppo to TRL's default dapo so eval() does not crash); record the actual
+    # off-policy loss that trained so training.trainer_args.loss_type and trainer_args_sha256
+    # reflect what ran.
+    async_cfg = getattr(trainer, "async_config", None)
+    off_policy = getattr(async_cfg, "off_policy_loss", None)
+    if off_policy is not None:
+        if getattr(off_policy, "loss_type", "trl") != "trl":
+            resolved["loss_type"] = off_policy.loss_type
+        elif isinstance(getattr(trainer, "loss_type", None), str):
+            resolved["loss_type"] = trainer.loss_type
     optimizer = getattr(trainer.optimizer, "optimizer", trainer.optimizer)  # accelerate's wrapper
     cls = type(optimizer)
     # Liger's kernels the fast path applied itself on the actuator engine (SFT), else None.
     liger = getattr(trainer, "actuator_liger_kernel_config", None)
     raw_attn = model.config._attn_implementation
-    if isinstance(raw_attn, str) and raw_attn.startswith("actuator_open_dbsa_"):
-        raw_attn = "open_dbsa"
     training.update(
         training_engine=engine,
         versions=_versions(engine),
@@ -274,9 +282,6 @@ def read_back(trainer: Any, method: str) -> dict[str, Any]:
     if engine == "actuator":
         training["fast_path"] = _fast_path(trainer)
         training["logging_nan_inf_filter"] = args.logging_nan_inf_filter
-    open_dbsa = getattr(trainer, "actuator_open_dbsa", None)
-    if open_dbsa is not None:
-        training["open_dbsa"] = dict(open_dbsa)
     moe_chunk = getattr(trainer, "actuator_moe_chunk", None)
     if moe_chunk is not None:
         training["moe_chunk"] = dict(moe_chunk)
@@ -348,6 +353,20 @@ def _fast_path(trainer: Any) -> dict[str, dict[str, Any]]:
 
         now = nf4.counts()
         reports["fused_nf4"]["calls"] = {key: now[key] - start.get(key, 0) for key in now}
+    fused_norm = reports.get("fused_norm")
+    if (
+        fused_norm is not None
+        and not fused_norm.get("active")
+        and isinstance(fused_norm.get("why_not"), str)
+        and fused_norm["why_not"].startswith("Hub kernels are active")
+    ):
+        from actuator.adapters.trl.fastpath import _hub_kernels_active
+
+        if not _hub_kernels_active(getattr(trainer, "model", None)):
+            fused_norm["why_not"] = (
+                "Hub kernels were active at install, so fused_norm stood aside, but Hub kernels "
+                "later failed to load and fell back to transformers' own norm"
+            )
     return reports
 
 
@@ -422,11 +441,8 @@ def _versions(engine: str) -> dict[str, str]:
 def _quantization(model: Any) -> dict[str, Any] | None:
     """The loaded model's 4-bit settings, read off its config in the one form both loaders give:
     the dict. transformers keeps a ``BitsAndBytesConfig``, whose own ``to_dict`` is the form the
-    Hub saves (transformers 5.15.1 ``utils/quantization_config.py:572-583``). Unsloth's
-    ``FastLanguageModel.from_pretrained`` replaces it with that dict, its own or the caller's
-    config's ``to_dict()`` (unsloth 2026.10.8, through ``PretrainedConfig.update``'s plain
-    ``setattr``, ``configuration_utils.py:1160-1168``).
-    ``None`` for a model loaded unquantized, which has no ``quantization_config``.
+    Hub saves. Unsloth's ``FastLanguageModel.from_pretrained`` stores that dict directly on the
+    model config. ``None`` for a model loaded unquantized, which has no ``quantization_config``.
 
     On a model with expert parameters (a mixture of experts, ``appliance.experts_held``, counted
     on the loaded model), also ``expert_parameters``, how many it has, and

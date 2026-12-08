@@ -57,9 +57,10 @@ export function latestSpeed(turns: Turn[], side: "mine" | "original"): string {
   return "";
 }
 
-function Thought({ text, live, duration }: { text: string; live: boolean; duration: number | null }) {
+/** A reply's thought, closed until asked for. Also the held-back examples' "Reasoning" (`name`). */
+export function Thought({ text, live, duration, name = "Thought" }: { text: string; live: boolean; duration: number | null; name?: string }) {
   const [open, setOpen] = useState(false);
-  const label = live ? "Thinking…" : duration !== null ? `Thought for ${duration.toFixed(1)} seconds` : "Thought";
+  const label = live ? "Thinking…" : duration !== null ? `Thought for ${duration.toFixed(1)} seconds` : name;
   return (
     <div className="cv-thought">
       <button type="button" className="cv-thought-toggle" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
@@ -165,8 +166,8 @@ export const ReplyView = memo(function ReplyView({
   );
 });
 
-/** A scroll area that stays at the newest line while the person is there, and otherwise
- * leaves them where they are with a way back (Jan's "Scroll to bottom"). */
+/** A scroll area that follows new output while at the bottom, and otherwise keeps the user's
+ * scroll position with a "Scroll to bottom" button. */
 export function ScrollPane({
   className,
   follow,

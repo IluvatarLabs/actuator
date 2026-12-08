@@ -115,7 +115,7 @@ export function ExamplesView({ project }: { project: string }) {
         ref={docRef}
         type="file"
         hidden
-        accept=".pdf,.docx,.pptx,.xlsx,.md,.txt"
+        accept=".pdf,.docx,.md,.markdown,.txt"
         onChange={(e) => {
           const f = e.target.files?.[0];
           if (!f) return;

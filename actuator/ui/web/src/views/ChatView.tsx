@@ -37,8 +37,6 @@ interface ChatViewProps {
   runNumber: number | null;
   finishedRuns?: JobSummary[];
   onSelectJob?: (job: JobSummary) => void;
-  /** Not read: the starters are this run's own held-back questions, read from its record. */
-  starterPrompts?: string[];
   prefillPrompt: string | null;
   onConsumePrefill: () => void;
   /** Opens the training engine's install; without it, a missing engine is told in the

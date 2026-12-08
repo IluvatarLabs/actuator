@@ -141,7 +141,7 @@ function shortened(text: string, most: number): string {
   return `${(space > most / 2 ? cut.slice(0, space) : cut).trimEnd()}…`;
 }
 
-/** The latest step's sampled answers with what each scored, as the run trains (0.2.1's live samples). */
+/** The latest step's sampled answers with what each scored, as the run trains. */
 function LatestTries({ tries }: { tries: Record<string, unknown>[] }) {
   const latest = tries.reduce((top, t) => (typeof t.step === "number" && t.step > top ? t.step : top), -1);
   const shown = tries.filter((t) => t.step === latest).slice(-TRIES_SHOWN);

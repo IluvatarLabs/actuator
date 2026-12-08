@@ -104,14 +104,14 @@ pip install "actuator-train[merge] @ git+https://github.com/IluvatarLabs/actuato
 # The recipe's second model is a trained run exported whole; edit its model paths to your own
 actuator export runs/qwen3-8b-lora --merged --out runs/qwen3-8b-lora/merged
 
-actuator merge recipes/catalog/transform/merge-slerp-qwen3-8b.yaml \
+actuator merge examples/merge/merge-slerp-qwen3-8b.yaml \
   --out runs/my-slerp-merge \
   --data my-eval.jsonl
 
 actuator explain runs/my-slerp-merge/against-1 --plain
 ```
 
-Ready-to-edit SLERP and TIES configs ship in [recipes/catalog/transform/](../recipes/catalog/README.md#merge-transform).
+Ready-to-edit SLERP and TIES configs ship in [examples/merge/](../examples/README.md#merge-configurations-examplesmerge).
 
 ---
 

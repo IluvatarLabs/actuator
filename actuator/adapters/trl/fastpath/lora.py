@@ -16,15 +16,11 @@ the model's family (the text decoder's model type, ``families.family``):
   projections take it; a projection a layer does not have (a Gemma 4 layer that shares another's
   keys and values) is counted as not fused.
 
-**Which classes.** A family in ``families.FAMILIES`` names its MLP and attention classes there. A
-family outside it is taken by transformers' naming convention, the loaded class's module and its
-name without the task suffix (``Qwen3_5ForCausalLM``: ``Qwen3_5MLP``, ``Qwen3_5Attention``), as
-Axolotl attaches its LoRA kernels to any model type (:func:`_class_prefix`); where the convention
-names no class the model holds, nothing is fused and the report says so. A class's name proves
-nothing of its arithmetic, so every module is proved by its own checks before it is fused: an MLP
-whose class's forward is the standard gated MLP's code (:func:`_standard_forward`), whose
-activation is one the kernel computes, whose projections are LoRA layers without a base bias; a
-projection that is a PEFT LoRA layer of the plain map. A family whose MLP is not that gated MLP
+**Which modules.** Every module is found by its structure, never by its class's name, since a
+class's name proves nothing of its arithmetic; every module is proved by its own checks before it is
+fused: an MLP whose class's forward is the standard gated MLP's code (:func:`_standard_forward`),
+whose activation is one the kernel computes, whose projections are LoRA layers without a base bias;
+a projection that is a PEFT LoRA layer of the plain map. A family whose MLP is not that gated MLP
 (gpt-oss, a mixture of experts) has its projections fused and each decoder layer's MLP counted as
 not fused, with the clause ``families.ASIDE`` holds.
 
@@ -44,12 +40,10 @@ into its output by ``addmm_`` with ``alpha = s``, so the adapter's own N x out o
 as a tensor.
 
 The MLP's gate and up projections read the same rows, so without dropout they share their
-low-rank products, as Unsloth's LoRA MLP does (Unsloth at commit ``ff50be5``, version 2026.11.7,
-which every Unsloth line cited in this module is: ``unsloth/kernels/fast_lora.py:569-571``,
-``:723-733``): ``x A^T`` for both adapters is one product with their ``A`` matrices stacked, and in
-the backward so are both ``dA``, the low-rank part of ``dx`` and the ``x A^T`` both ``dB`` read
-(:func:`_shared_backward`). Inside a compiled region the forward computes the two apart, as
-Unsloth's does. With dropout their masks differ, and each has its own products.
+low-rank products: ``x A^T`` for both adapters is one product with their ``A`` matrices stacked,
+and in backward so are both ``dA``, the low-rank part of ``dx``, and the ``x A^T`` both ``dB``
+read (:func:`_shared_backward`). Inside a compiled region the forward computes the two apart.
+With dropout their masks differ, and each has its own products.
 
 The MLP, with ``e = gate(x)``, ``u = up(x)``, ``f = act(e)`` computed in float32 and rounded to the
 activation dtype before the product (as transformers' ``act_fn(gate) * up`` rounds it: torch's
@@ -185,14 +179,6 @@ _LIGER_MLP = {"silu": "swiglu", "gelu_tanh": "geglu"}
 """Each activation the fused MLP computes, and the switch of Liger's MLP kernel for it (Liger's
 patches take ``swiglu`` for a SiLU MLP and ``geglu`` for a GELU one, liger-kernel 0.8.4
 ``transformers/monkey_patch.py:1757``, ``:1402``)."""
-_TASK_SUFFIXES = (
-    "ForCausalLM",
-    "ForConditionalGeneration",
-    "LMHeadModel",
-    "ForSequenceClassification",
-)
-"""The task suffixes of a loaded model class's name (:func:`_class_prefix`): the causal and
-image-text classes the training methods load, and the one-score head a reward model loads."""
 _CODE_FIELDS = (
     "co_code",
     "co_names",
@@ -227,9 +213,8 @@ _SKIP_DOWN = False
 """Set around a compiled decoder layer's replay in the engine's checkpoint (:func:`skip_down`,
 ``fastpath.compile``): the fused MLP inside the region leaves out the down product and the
 activation product feeding it, whose output the replay never reads (``fastpath.checkpoint``). A
-module global the compiled MLP reads, so the compiler guards on it and compiles the replay apart,
-as Unsloth's ``_BLOCK_SKIP_DOWN`` (Unsloth 2026.11.9 ``unsloth/kernels/fast_lora.py:539-549``,
-``:675-691``)."""
+module global read by the compiled MLP so ``torch.compile`` guards on it and compiles the replay
+separately."""
 
 _REASONS = ("no_gradient", "dtype", "other")
 """Why a call runs the forward ``install`` replaced, as :func:`counts` names it."""
@@ -437,18 +422,6 @@ def _projection_problem(projection: Any) -> tuple[str | None, str | None]:
     if type(projection.lora_dropout[name]) not in _DROPOUTS:
         return "a dropout of another kind", None
     return None, name
-
-
-def _class_prefix(name: str) -> str:
-    """The family prefix of a loaded model class's name (``Qwen3_5ForCausalLM``: ``Qwen3_5``), by
-    transformers' naming convention: the name without its task suffix, as Axolotl derives each
-    model type's classes (its ``utils/callbacks/models.py:8-23``, used at
-    ``monkeypatch/lora_kernels.py:240-243``). A name with none of the suffixes is kept whole, and
-    then names no class the model holds."""
-    for suffix in _TASK_SUFFIXES:
-        if name.endswith(suffix):
-            return name.removesuffix(suffix)
-    return name
 
 
 def _standard_forward(mlp: Any) -> bool:
@@ -867,8 +840,7 @@ class FusedLoraMLPBody(torch.autograd.Function):
         rows = x.reshape(-1, x.shape[-1])
         xa_gate = xa_up = None
         if keep_gate is None and keep_up is None and not torch.compiler.is_compiling():
-            # Gate and up read the same rows: one product serves both adapters (in eager mode, as
-            # Unsloth's, ``unsloth/kernels/fast_lora.py:569-571``).
+            # Gate and up read the same rows: fuse x @ A^T into one GEMM in eager mode.
             xa_gate, xa_up = torch.mm(rows, _stacked((a_gate, a_up), dtype).t()).split(
                 (a_gate.shape[0], a_up.shape[0]), 1
             )
@@ -877,8 +849,7 @@ class FusedLoraMLPBody(torch.autograd.Function):
         u = _lora(rows, _weight(w_up, q_up, dtype), None, a_up, b_up.to(dtype),
                   s_up, _rows(keep_up), d_up, xa_up)
         if split is None and _SKIP_DOWN:
-            # A replay's output, which nothing reads (:data:`_SKIP_DOWN`); out of place, as
-            # Unsloth's (``fast_lora.py:682-691``).
+            # Checkpoint replay whose output is unread (:data:`_SKIP_DOWN`): return an empty buffer.
             out = rows.new_empty(rows.shape)
         else:
             h = _act_mul(e, u, act)
@@ -994,10 +965,8 @@ def _lora(
 
 
 def _stacked(adapters: tuple[torch.Tensor, ...], dtype: torch.dtype) -> torch.Tensor:
-    """The ``A`` matrices of projections that read the same rows, one under another, in
-    ``dtype``: a ``(sum r) x in`` matrix, so one product ``x A^T`` serves them all (Unsloth's
-    ``_shared_XA``, ``unsloth/kernels/fast_lora.py:378-383``, which casts each matrix and then
-    joins them; joined first, they are cast by one launch)."""
+    """Stack ``A`` matrices of projections sharing an input into one ``(sum r) x in`` matrix in
+    ``dtype`` (concatenating before casting so one cast kernel runs) for a single ``x A^T`` GEMM."""
     return torch.cat(adapters).to(dtype)
 
 
@@ -1012,19 +981,17 @@ def _shared_backward(
     need_x: bool,
     out: torch.Tensor | None,
 ) -> tuple[list[torch.Tensor | None], list[torch.Tensor | None], torch.Tensor | None]:
-    """The adapter gradients of projections that read the same rows ``x`` without dropout, and
-    the low-rank part of their input gradient, by products the projections share (Unsloth's
-    ``_shared_lora_backward``, ``unsloth/kernels/fast_lora.py:386-431``).
+    """Compute adapter gradients and the low-rank input gradient for projections sharing input
+    ``rows`` (without dropout) via fused stacked GEMMs.
 
     With each projection's output gradient ``G_i``, its ``A_i``, ``B_i`` and scale ``s_i``, the
     blocks ``P_i = s_i G_i B_i`` side by side in one N x (sum r) matrix ``P``, and ``A`` the
     stacked ``A_i`` (:func:`_stacked`): ``dA = P^T x`` for every projection at once, the low-rank
     part of ``dx`` is ``P A`` (written into ``out`` where given, after every read of ``x``), and
-    ``dB_i = s_i G_i^T (x A_i^T)`` from one product ``x A^T``. Each scale is in its own block of
-    ``P``, so the scales may differ (Unsloth's takes this path only where they are equal,
-    ``:723``). Returns the
-    ``dA_i``, the ``dB_i`` (``None`` where not needed) and the low-rank part of ``dx`` (``None``
-    where not needed), in the activation dtype."""
+    ``dB_i = s_i G_i^T (x A_i^T)`` from one product ``x A^T``. Each scale is folded into its own
+    block of ``P``, so per-projection scales may differ. Returns ``dA_i``, ``dB_i`` (``None``
+    where not needed), and the low-rank part of ``dx`` (``None`` where not needed), in the
+    activation dtype."""
     dtype = rows.dtype
     ranks = [a.shape[0] for a in adapters]
     stacked = _stacked(adapters, dtype)
@@ -1070,9 +1037,7 @@ def _add_low_rank(
 
 
 def _scaled_mm(m1: torch.Tensor, m2: torch.Tensor, scale: float) -> torch.Tensor:
-    """``s m1 m2`` by one launch: the scale is the product's ``alpha`` and ``beta = 0`` reads
-    nothing of the fresh output (Unsloth's ``_lora_AB_grads``,
-    ``unsloth/kernels/fast_lora.py:363-376``)."""
+    """Compute ``scale * (m1 @ m2)`` in one launch via ``addmm_(beta=0, alpha=scale)``."""
     return m1.new_empty((m1.shape[0], m2.shape[1])).addmm_(m1, m2, beta=0, alpha=scale)
 
 

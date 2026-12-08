@@ -8,7 +8,10 @@ endpoints) and supports three execution modes:
 - ``hybrid``: externalized read-only ``CONTEXT`` loop (automatic default when the estimated input
   exceeds ``native_context_tokens``) with match-centered ``<archive_search query="..."/>`` lookups,
   an isolated subprocess read-only Python REPL, and a mandatory first-turn inspection guard that
-  rejects unverified ``<final>`` answers emitted before inspecting ``CONTEXT``.
+  rejects unverified ``<final>`` answers emitted before inspecting ``CONTEXT``. When ``hybrid``
+  ends in an abstention and ``server_context_tokens`` says the server can hold the whole prompt,
+  one native pass is asked for the answer plus a word-for-word quote; its answer replaces the
+  abstention only if every quote is found in the document and contains the answer.
 - ``native_repl``: sends the full document and question natively on the first turn while making
   the isolated read-only Python REPL (with ``CONTEXT`` pre-loaded) strictly optional for
   arithmetic, date differences, counts, sorting, or table verification.
@@ -29,6 +32,7 @@ import math
 import os
 import re
 import signal
+import string
 import subprocess
 import sys
 import tempfile
@@ -38,7 +42,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
@@ -86,16 +90,26 @@ _ANY_SEARCH_TAG_RE = re.compile(
     re.IGNORECASE,
 )
 _SELF_CLOSING_TOOL_RE = re.compile(
-    rf"<(?:tool_call|python)\b{_TAG_ATTRS_PAT}/>",
+    rf"<(?:tool_call|python|function_calls|function_results|invoke)\b{_TAG_ATTRS_PAT}/>",
     re.IGNORECASE,
 )
+# The ``<function_calls>`` wrapper around ``<invoke>`` calls, and a ``<function_results>`` block (in
+# that format only the caller writes results, so one in a reply is made up), are removed whole, as a
+# ``<tool_call>`` is.
+_FUNCTION_WRAPPER_BLOCK_RE = re.compile(
+    r"<(?P<wrap>function_calls|function_results)\b[^>]*>.*?</(?P=wrap)>",
+    re.DOTALL | re.IGNORECASE,
+)
 _FUNC_NAME_PAT = r'(?:\s*=\s*(?:"([^"]+)"|\'([^\']+)\'|([^\s/>]+))|\s+name\s*=\s*(?:"([^"]+)"|\'([^\']+)\'))'
+# ``<invoke name="...">`` is the same call shape as ``<function name="...">`` (models trained on the
+# ``<function_calls><invoke>`` format emit it unprompted), so both parse as one tool call. The closing
+# tag is a backreference to the opening one, so code that holds the other tag is not cut short.
 _FUNC_BODY_RE = re.compile(
-    rf"<function{_FUNC_NAME_PAT}({_TAG_ATTRS_PAT})>(.*?)</function>",
+    rf"<(?P<tag>function|invoke){_FUNC_NAME_PAT}(?P<attrs>{_TAG_ATTRS_PAT})>(?P<body>.*?)</(?P=tag)>",
     re.DOTALL | re.IGNORECASE,
 )
 _FUNC_SELF_RE = re.compile(
-    rf"<function{_FUNC_NAME_PAT}({_TAG_ATTRS_PAT})/>",
+    rf"<(?P<tag>function|invoke){_FUNC_NAME_PAT}(?P<attrs>{_TAG_ATTRS_PAT})/>",
     re.DOTALL | re.IGNORECASE,
 )
 _PARAM_RE = re.compile(
@@ -108,14 +122,19 @@ _PARAM_UNCLOSED_RE = re.compile(
 )
 _ATTR_KV_RE = re.compile(r"""([A-Za-z_][A-Za-z0-9_-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 _RAW_TOOL_MARKUP_RE = re.compile(
-    r"</?tool_call\b|</?python\b|<archive_search\b|<function\s*(?:=|\bname\s*=)|</function>|```(?:python|py)[ \t]*\r?\n",
+    r"</?tool_call\b|</?python\b|<archive_search\b|<function\s*(?:=|\bname\s*=)|</function>"
+    r"|</?function_calls\b|</?function_results\b|</?invoke\b|```(?:python|py)[ \t]*\r?\n",
     re.IGNORECASE,
 )
 _UNCLOSED_TOOL_MARKUP_RE = re.compile(
-    r"<tool_call\b|<python\b|<archive_search\b|<function\s*(?:=|\bname\s*=)|```(?:python|py)[ \t]*\r?\n",
+    r"<tool_call\b|<python\b|<archive_search\b|<function\s*(?:=|\bname\s*=)|<function_calls\b"
+    r"|<function_results\b|<invoke\b|```(?:python|py)[ \t]*\r?\n",
     re.IGNORECASE,
 )
-_STRAY_CLOSING_TOOL_RE = re.compile(r"</(?:tool_call|python|function|archive_search)>", re.IGNORECASE)
+_STRAY_CLOSING_TOOL_RE = re.compile(
+    r"</(?:tool_call|python|function|function_calls|function_results|invoke|archive_search)>",
+    re.IGNORECASE,
+)
 _PYTHON_TOOL_NAMES = frozenset(
     {"python", "py", "python_repl", "repl", "run_python", "execute_python"}
 )
@@ -242,6 +261,10 @@ class LongContextConfig:
     max_retries: int = 3
     mode: Literal["auto", "direct", "hybrid", "native_repl"] = "auto"
     max_tool_calls_per_turn: int = 16
+    # The server's real maximum context in tokens (prompt plus reply, e.g. vLLM --max-model-len).
+    # ``native_context_tokens`` is where native reading is trusted; this is what the server accepts.
+    # None means unknown: a hybrid abstention is then never retried natively.
+    server_context_tokens: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.base_url, str) or not self.base_url.strip():
@@ -284,6 +307,10 @@ class LongContextConfig:
             or self.max_tool_calls_per_turn < 1
         ):
             raise ValueError("max_tool_calls_per_turn must be >= 1")
+        if self.server_context_tokens is not None and (
+            isinstance(self.server_context_tokens, bool) or self.server_context_tokens < 1
+        ):
+            raise ValueError("server_context_tokens must be >= 1 or None")
 
     @classmethod
     def preset_names(cls) -> tuple[str, ...]:
@@ -341,6 +368,9 @@ class LongContextResult:
     estimated_input_tokens: int
     tool_calls: int = 0
     python_calls: int = 0
+    # None: no native pass was made. Otherwise "accepted" (the answer came from it),
+    # "rejected: <why>" (the hybrid abstention was kept) or "failed: <error>" (likewise).
+    native_fallback: str | None = None
 
     @property
     def answer(self) -> str:
@@ -752,12 +782,6 @@ def _compile_pattern_with_mode(pattern: str) -> tuple[re.Pattern[str], bool]:
     if compiled.search("") is not None:
         return re.compile(re.escape(pattern), re.IGNORECASE), True
     return compiled, False
-
-
-def _compile_pattern(pattern: str) -> re.Pattern[str]:
-    """Compile a case-insensitive regex, falling back to literal on ReDoS risk, error, or empty match."""
-    compiled, _ = _compile_pattern_with_mode(pattern)
-    return compiled
 
 
 def _validate_sandbox_ast(code: str) -> ast.Module:
@@ -2113,6 +2137,12 @@ def _first_group(match: re.Match[str], *indices: int) -> str:
     return ""
 
 
+def _func_call_parts(match: re.Match[str]) -> tuple[str, str, str]:
+    """Return the name, attribute text and body of a ``_FUNC_BODY_RE`` or ``_FUNC_SELF_RE`` match."""
+    groups = match.groupdict()
+    return _first_group(match, 2, 3, 4, 5, 6), groups["attrs"] or "", groups.get("body") or ""
+
+
 def _clean_extracted_code(raw: str) -> str:
     """Normalize extracted Python code without breaking internal indentation."""
     trimmed = raw.strip("\r\n")
@@ -2242,12 +2272,7 @@ def _parse_tool_call_body(
 
     for m in _FUNC_BODY_RE.finditer(body):
         used_spans.append(m.span())
-        parsed = _parse_xml_function_call(
-            _first_group(m, 1, 2, 3, 4, 5),
-            m.group(6) or "",
-            m.group(7) or "",
-            allow_search=allow_search,
-        )
+        parsed = _parse_xml_function_call(*_func_call_parts(m), allow_search=allow_search)
         if parsed is not None:
             found.append((m.start(), parsed[0], parsed[1]))
 
@@ -2255,12 +2280,7 @@ def _parse_tool_call_body(
         if _overlaps(*m.span()):
             continue
         used_spans.append(m.span())
-        parsed = _parse_xml_function_call(
-            _first_group(m, 1, 2, 3, 4, 5),
-            m.group(6) or "",
-            "",
-            allow_search=allow_search,
-        )
+        parsed = _parse_xml_function_call(*_func_call_parts(m), allow_search=allow_search)
         if parsed is not None:
             found.append((m.start(), parsed[0], parsed[1]))
 
@@ -2334,22 +2354,8 @@ def _extract_tool_calls(
             cleaned = _clean_extracted_code(raw_code)
             if cleaned:
                 results.append(("python", cleaned))
-        elif block_kind == "func_body":
-            parsed = _parse_xml_function_call(
-                _first_group(match, 1, 2, 3, 4, 5),
-                match.group(6) or "",
-                match.group(7) or "",
-                allow_search=allow_search,
-            )
-            if parsed is not None:
-                results.append(parsed)
-        elif block_kind == "func_self":
-            parsed = _parse_xml_function_call(
-                _first_group(match, 1, 2, 3, 4, 5),
-                match.group(6) or "",
-                "",
-                allow_search=allow_search,
-            )
+        elif block_kind in ("func_body", "func_self"):
+            parsed = _parse_xml_function_call(*_func_call_parts(match), allow_search=allow_search)
             if parsed is not None:
                 results.append(parsed)
         elif block_kind == "search":
@@ -2376,6 +2382,7 @@ def _extract_final_tag(text: str) -> str | None:
 def _strip_raw_tool_markup(text: str) -> str:
     """Remove tool-call and code-block markup so raw calls never leak as a final answer."""
     cleaned = _TOOL_CALL_BLOCK_RE.sub("", text)
+    cleaned = _FUNCTION_WRAPPER_BLOCK_RE.sub("", cleaned)
     cleaned = _STRICT_PY_BLOCK_RE.sub("", cleaned)
     cleaned = _FUNC_BODY_RE.sub("", cleaned)
     cleaned = _FUNC_SELF_RE.sub("", cleaned)
@@ -2394,6 +2401,80 @@ def _extract_synthesis_answer(reply: str) -> str:
     if final_val is not None:
         return _strip_raw_tool_markup(final_val)
     return _strip_raw_tool_markup(reply)
+
+
+# A hybrid answer is an abstention when it holds a published decline phrase: "unanswerable"
+# (Self-Route, arXiv 2407.16833 section 4.2, which sends only the queries a model declares
+# unanswerable to a full-context read), CRAG's missing answers "I don't know", "I'm sorry I can't
+# find" and the empty response (arXiv 2406.04744 section 4.1), and "not found", the decline word of
+# the long-context needle probes whose scorers count it as an abstention by substring.
+_DECLINE_PHRASES = (
+    "unanswerable",
+    "not found",
+    "i don't know",
+    "i don\u2019t know",
+    "i'm sorry i can't find",
+    "i\u2019m sorry i can\u2019t find",
+)
+_QUOTE_RE = re.compile(r"<quote>(.*?)</quote>", re.DOTALL | re.IGNORECASE)
+_ARTICLES_RE = re.compile(r"\b(a|an|the)\b", re.UNICODE)
+_PUNCTUATION_TABLE = str.maketrans("", "", string.punctuation)
+
+
+def _squad_normalize(text: str) -> str:
+    """The SQuAD v2.0 evaluation script's ``normalize_answer``.
+
+    Lower-case, drop ASCII punctuation, drop the articles a/an/the, collapse whitespace.
+    """
+    return " ".join(_ARTICLES_RE.sub(" ", text.lower().translate(_PUNCTUATION_TABLE)).split())
+
+
+_NORMALIZED_DECLINES = tuple(_squad_normalize(p) for p in _DECLINE_PHRASES)
+
+
+def _contains_tokens(haystack: str, needle: str) -> bool:
+    """Whole-token containment of normalized text, as DPR's has-answer test (arXiv 2004.04906)."""
+    return f" {needle} " in f" {haystack} "
+
+
+def _is_abstention(answer: str) -> bool:
+    """Return True when a final answer is empty or holds a published decline phrase.
+
+    Emptiness is judged on the text itself: SQuAD's normalization is for comparison only, and it
+    reduces real answers such as "A", "(A)" or "+" to nothing.
+    """
+    if not answer.strip():
+        return True
+    normalized = _squad_normalize(answer)
+    return any(_contains_tokens(normalized, p) for p in _NORMALIZED_DECLINES)
+
+
+def _check_native_answer(reply: str, document: str) -> tuple[str | None, str]:
+    """Return ``(answer, "accepted")`` only when the reply's quoted evidence is in ``document``.
+
+    Copies GopherCite's evidence (arXiv 2203.11147: a verbatim quote from the source; checked after
+    generation, since constrained sampling is not available over an OpenAI-compatible API) and DPR's
+    test that supporting text contains the answer (arXiv 2004.04906), on SQuAD-normalized text.
+    The quote holding the answer must say more than the answer, so it carries the relation and not
+    only the name: a wrong whole-document answer usually names another person the document holds.
+    Otherwise return ``(None, reason)``.
+    """
+    final_val = _extract_final_tag(reply)
+    if final_val is None:
+        return None, "no <final> answer"
+    answer = _strip_raw_tool_markup(final_val)
+    if _is_abstention(answer):
+        return None, "the native pass abstained"
+    quotes = [q for q in map(_squad_normalize, _QUOTE_RE.findall(reply)) if q]
+    if not quotes:
+        return None, "no quoted evidence"
+    normalized_document = _squad_normalize(document)
+    if not all(_contains_tokens(normalized_document, q) for q in quotes):
+        return None, "a quote is not in the document"
+    key = _squad_normalize(answer)
+    if not any(_contains_tokens(q, key) and len(q.split()) > len(key.split()) for q in quotes):
+        return None, "the answer is not inside a longer quote"
+    return answer, "accepted"
 
 
 _FINAL_SYNTHESIS_PROMPT = (
@@ -2427,6 +2508,16 @@ _HYBRID_SYSTEM_PROMPT = (
     "when a lookup points to another section or identifier.\n"
     "- Verify the exact answer from tool output (do not confuse a lookup key with its associated "
     "value) and return only `<final>EXACT_ANSWER</final>` once confirmed."
+)
+
+# Appended after the question (not in the system prompt): at millions of tokens the instruction
+# must sit next to the question to be followed.
+_NATIVE_FALLBACK_PROMPT = (
+    "Answer the question above from the document alone; do not call tools or write code. "
+    "First copy, word for word, the sentence of the document that states the answer inside "
+    "<quote>...</quote> (one <quote> block per sentence if the answer needs several). Then give "
+    "the answer, in the form the question asks for, inside <final>...</final>. If the document "
+    "does not state the answer, write no quote and say so inside <final>...</final>."
 )
 
 
@@ -2592,7 +2683,32 @@ class LongContextClient:
         max_turns: int | None = None,
         context_text: str | None = None,
     ) -> LongContextResult:
-        """Complete ``prompt`` in ``auto``, ``direct``, ``hybrid``, or ``native_repl`` mode."""
+        """Complete ``prompt`` in ``auto``, ``direct``, ``hybrid``, or ``native_repl`` mode.
+
+        A hybrid abstention is retried natively only when ``context_text`` holds the document: a
+        bare ``prompt`` mixes the document with the question, and a quote copied from the question
+        is not evidence.
+        """
+        return self._complete(
+            prompt,
+            force_mode=force_mode,
+            system_prompt=system_prompt,
+            max_turns=max_turns,
+            context_text=context_text,
+            document=context_text,
+        )
+
+    def _complete(
+        self,
+        prompt: str,
+        *,
+        force_mode: Literal["auto", "direct", "hybrid", "native_repl"] | None,
+        system_prompt: str | None,
+        max_turns: int | None,
+        context_text: str | None,
+        document: str | None,
+    ) -> LongContextResult:
+        """``complete`` with ``document``: the text the native answer's quotes must come from."""
         if force_mode not in (None, "auto", "direct", "hybrid", "native_repl"):
             raise ValueError(
                 f"Unsupported force_mode {force_mode!r}; expected None, 'auto', 'direct', "
@@ -2630,13 +2746,52 @@ class LongContextClient:
                 max_turns=max_turns,
                 context_text=context_text,
             )
-        return self._solve_hybrid(
+        result = self._solve_hybrid(
             prompt,
             estimated,
             system_prompt=system_prompt,
             max_turns=max_turns,
             context_text=context_text,
         )
+        if (
+            self.config.server_context_tokens is None
+            or document is None
+            or not _is_abstention(result.content)
+        ):
+            return result
+        native_user = f"{context_text}\n\n{prompt}" if separate_context else prompt
+        messages: list[dict[str, Any]] = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": f"{native_user}\n\n{_NATIVE_FALLBACK_PROMPT}"})
+        needed = sum(self.estimate_tokens(m["content"]) for m in messages) + self.config.max_tokens
+        if needed > self.config.server_context_tokens:
+            return result
+        return self._native_fallback(result, messages, document)
+
+    def _native_fallback(
+        self,
+        hybrid: LongContextResult,
+        messages: list[dict[str, Any]],
+        document: str,
+    ) -> LongContextResult:
+        """Ask once with the whole document; keep the abstention unless the evidence checks out."""
+        try:
+            turn = self._chat_completion_turn(messages, max_tokens=self.config.max_tokens)
+        except RuntimeError as exc:
+            return replace(hybrid, native_fallback=f"failed: {exc}")
+        ptok = int(turn.usage.get("prompt_tokens") or 0)
+        ctok = int(turn.usage.get("completion_tokens") or 0)
+        counted = replace(
+            hybrid,
+            turns=hybrid.turns + 1,
+            prompt_tokens=hybrid.prompt_tokens + ptok,
+            completion_tokens=hybrid.completion_tokens + ctok,
+        )
+        answer, reason = _check_native_answer(turn.content, document)
+        if answer is None:
+            return replace(counted, native_fallback=f"rejected: {reason}")
+        return replace(counted, content=answer, native_fallback=reason)
 
     def ask(
         self,
@@ -2649,7 +2804,11 @@ class LongContextClient:
         max_turns: int | None = None,
         context_text: str | None = None,
     ) -> LongContextResult:
-        """Ask a question over ``prompt`` using ``auto``, ``direct``, ``hybrid``, or ``native_repl``."""
+        """Ask a question over ``prompt`` using ``auto``, ``direct``, ``hybrid``, or ``native_repl``.
+
+        With ``question``, ``prompt`` is the document (unless ``context_text`` is): the text a
+        native answer's quotes must come from.
+        """
         if mode not in (None, "auto", "direct", "hybrid", "native_repl"):
             raise ValueError(
                 f"Unsupported mode {mode!r}; expected None, 'auto', 'direct', 'hybrid', "
@@ -2665,12 +2824,17 @@ class LongContextClient:
             effective_mode = mode
 
         full_prompt = f"{prompt}\n\nQuestion:\n{question}" if question is not None else prompt
-        return self.complete(
+        if context_text is not None:
+            document: str | None = context_text
+        else:
+            document = prompt if question is not None else None
+        return self._complete(
             full_prompt,
             force_mode=effective_mode,
             system_prompt=system_prompt,
             max_turns=max_turns,
             context_text=context_text,
+            document=document,
         )
 
     def _run_final_synthesis_turn(
@@ -3149,6 +3313,17 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Threshold below which prompts run in single-pass direct mode (default: 1000000).",
     )
     parser.add_argument(
+        "--server-context-tokens",
+        type=int,
+        default=None,
+        help=(
+            "The server's real maximum context in tokens (e.g. vLLM --max-model-len). When set "
+            "and --question is given, a hybrid run that ends without an answer asks once with the "
+            "whole document and keeps that answer only if its quoted evidence is in the document "
+            "(default: unknown, off)."
+        ),
+    )
+    parser.add_argument(
         "--force-mode",
         choices=("direct", "hybrid", "native_repl"),
         default=None,
@@ -3194,9 +3369,6 @@ def main(argv: list[str] | None = None) -> int:
     else:
         text = Path(args.file).read_text(encoding="utf-8", errors="replace")
 
-    if args.question:
-        text = f"{text}\n\nQuestion:\n{args.question}"
-
     resolved_max_turns = (
         args.max_turns
         if args.max_turns is not None
@@ -3222,20 +3394,27 @@ def main(argv: list[str] | None = None) -> int:
         repl_timeout_sec=args.repl_timeout_sec,
         max_snippet_chars=args.max_snippet_chars,
         max_tool_calls_per_turn=args.max_tool_calls_per_turn,
+        server_context_tokens=args.server_context_tokens,
     )
-    result = LongContextClient(cfg).complete(
+    # ask() builds the same "Question:" prompt and keeps the document apart for the evidence check.
+    result = LongContextClient(cfg).ask(
         text,
-        force_mode=args.force_mode,
+        question=args.question or None,
+        mode=args.force_mode,
         max_turns=args.max_turns,
     )
     if args.as_json:
         print(json.dumps(asdict(result), indent=2))
     else:
         print(result.content)
+        fallback = (
+            "" if result.native_fallback is None else f" native_fallback={result.native_fallback!r}"
+        )
         print(
             f"[long_context mode={result.mode} turns={result.turns} "
             f"tool_calls={result.tool_calls} est_tokens={result.estimated_input_tokens} "
-            f"prompt_tokens={result.prompt_tokens} completion_tokens={result.completion_tokens}]",
+            f"prompt_tokens={result.prompt_tokens} completion_tokens={result.completion_tokens}"
+            f"{fallback}]",
             file=sys.stderr,
         )
     return 0

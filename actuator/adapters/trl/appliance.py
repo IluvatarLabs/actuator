@@ -1,13 +1,13 @@
 """The appliance's TRL backend: build the trainer, and generate probe completions.
 
 **Why this lives in ``adapters/`` and not in ``recipes/``.** The dependency tier
-``tests/test_import_purity.py`` enforces says ``recipes`` and ``cli`` may import pydantic,
+says ``recipes`` and ``cli`` may import pydantic,
 pyyaml and huggingface_hub and nothing else, because ``actuator validate`` and ``actuator explain``
 have to work on a machine with no trainer stack. A lazy, inside-a-function
-``import torch`` does not save that property -- the AST scan sees it, and more to
-the point a reader of ``recipes/`` would no longer be able to tell. So everything
+``import torch`` does not save that property: a reader of ``recipes/`` would no
+longer be able to tell. So everything
 that touches torch is here, behind the wall ``adapters/`` is, and
-``actuator.recipes.flows`` reaches it through one lazy import of *this* module.
+``actuator.recipes.pipeline`` reaches it through one lazy import of *this* module.
 
 Everything here is trainer assembly and single-process orchestration: stock TRL trainers
 own SFT, DPO, ORPO, KTO, GRPO, and reward models, :class:`ActuatorDistillTrainer` owns
@@ -58,7 +58,6 @@ __all__ = [
     "frames_as_chat",
     "gather_adapter",
     "gather_sharded",
-    "generate_all",
     "generate_with",
     "has_chat_template",
     "load_dataset_for",
@@ -139,7 +138,7 @@ def _replay_spec(recipe: ApplianceRecipe | None) -> tuple[str, float, int] | Non
 
 def _load_replay_source(replay_spec: str) -> Any:
     """Load a replay dataset as rows (local file) or HF Dataset (Hub id)."""
-    from actuator.recipes.flows import local_dataset_path
+    from actuator.recipes.pipeline import local_dataset_path
 
     path = local_dataset_path(replay_spec)
     if path is not None:
@@ -343,7 +342,7 @@ def load_dataset_for(recipe: ApplianceRecipe) -> Any:
     """``transform.dataset`` as a Hub id or a path to a local file.
 
     Which of the two it is, is decided by
-    :func:`actuator.recipes.flows.local_dataset_path`: a path-shaped spec that
+    :func:`actuator.recipes.pipeline.local_dataset_path`: a path-shaped spec that
     does not exist is refused there and never reaches the Hub lookup below. A Hub dataset is
     the data step's one Hub loader's (``actuator.data.rows.load_hub``: Arrow on disk as
     ``datasets`` keeps it, at the configuration, split and revision of the one documented data
@@ -360,7 +359,7 @@ def load_dataset_for(recipe: ApplianceRecipe) -> Any:
     with reaches their chat template (:func:`_thinking`). The image files rows name are read as
     images (:func:`_decoded`).
     """
-    from actuator.recipes.flows import local_dataset_path
+    from actuator.recipes.pipeline import local_dataset_path
 
     path = local_dataset_path(recipe.transform.dataset)
     if path is not None:
@@ -413,8 +412,8 @@ def _dataset(rows: list[Any], *, recipe: ApplianceRecipe | None = None) -> Any:
     ``load_from_disk``. The folder is written beside its final name and renamed into place, so
     processes that prepare the same rows at once (a launch's ranks, parallel trials) each read
     one complete copy. A second run on the same rows reuses the saved rows. The tokenized data
-    may be made again on the unsloth engine, whose tokenizing ``map`` is Unsloth's own and can get a
-    new cache name in a new process (unsloth_zoo 2026.10.8);
+    may be made again on the unsloth engine, whose tokenizing ``map`` can produce a
+    different cache fingerprint in a new process;
     on TRL's engine, reuse across processes is unverified."""
     from datasets import Dataset, config, load_from_disk
 
@@ -576,7 +575,7 @@ inputs whose prose repeats template delimiters without triggering reasoning."""
 _TEMPLATES: dict[tuple[Any, ...], Any] = {}
 
 
-def _template(recipe: ApplianceRecipe) -> Any:
+def _template(recipe: ApplianceRecipe, *, read_hub: bool = True) -> Any:
     """The chat template the run lays its rows out with (:func:`has_chat_template`'s tokenizer:
     ``training.chat_template``'s where set, else the model's or ``tokenizer:``'s), read once per
     run: the asks below are made several times in one process (training's rows, the development
@@ -590,7 +589,13 @@ def _template(recipe: ApplianceRecipe) -> Any:
         recipe.transform.dataset,
     )
     if key not in _TEMPLATES:
-        _TEMPLATES[key] = _tokenizer(recipe, images=_images(recipe)).chat_template
+        images = _images(recipe) if read_hub else _images(recipe, read_hub=False)
+        tok = (
+            _tokenizer(recipe, images=images)
+            if read_hub
+            else _tokenizer(recipe, images=images, read_hub=False)
+        )
+        _TEMPLATES[key] = tok.chat_template
     return _TEMPLATES[key]
 
 
@@ -615,7 +620,7 @@ def _text_prompt_shape(row: Mapping[str, Any]) -> str | None:
     return None
 
 
-def frames_as_chat(recipe: ApplianceRecipe) -> bool:
+def frames_as_chat(recipe: ApplianceRecipe, *, read_hub: bool = True) -> bool:
     """Whether this run trains, and judges, text prompts (and their text answers: prompt-completion,
     preference, unpaired preference, or prompt-only rows) as chat turns
     (``actuator.data.rows.conversational``) laid out by the model's chat template on the TRL
@@ -635,7 +640,10 @@ def frames_as_chat(recipe: ApplianceRecipe) -> bool:
     (:func:`_say_templated`)."""
     if recipe.trainer_settings.engine == "mlx" or recipe.transform.kind not in _FRAMED_KINDS:
         return False
-    return _template(recipe) is not None and not _kept_as_written(recipe)
+    tpl = _template(recipe) if read_hub else _template(recipe, read_hub=False)
+    if tpl is None:
+        return False
+    return not (_kept_as_written(recipe) if read_hub else _kept_as_written(recipe, read_hub=False))
 
 
 _SAID: set[tuple[Any, ...]] = set()
@@ -715,7 +723,7 @@ def _rows_key(recipe: ApplianceRecipe) -> tuple[Any, ...]:
     engine, and the dataset with each file it is read from (its path, change time and size), so
     they are made once per run, and again only if a file changes."""
     from actuator.data.rows import split_parts
-    from actuator.recipes.flows import local_dataset_path
+    from actuator.recipes.pipeline import local_dataset_path
 
     settings = recipe.trainer_settings
     dataset = recipe.transform.dataset
@@ -732,20 +740,22 @@ def _rows_key(recipe: ApplianceRecipe) -> tuple[Any, ...]:
     )
 
 
-def _iter_run_rows(recipe: ApplianceRecipe) -> Iterator[Any] | None:
+def _iter_run_rows(recipe: ApplianceRecipe, *, read_hub: bool = True) -> Iterator[Any] | None:
     """Stream the run's own rows lazily, as the trainer is given them, without loading all rows
     into memory: every non-empty part of the data step's split beside ``transform.dataset``
     (training, development and unseen), a local file streamed by its format
     (``iter_rows_as_trained``), or a Hub dataset's text columns alone (no image decoded); ``None``
-    where the run names no dataset."""
+    where the run names no dataset (or a Hub dataset when ``read_hub=False``)."""
     dataset = recipe.transform.dataset
     if not dataset:
         return None
     from actuator.data.rows import iter_rows_as_trained, split_parts
-    from actuator.recipes.flows import local_dataset_path
+    from actuator.recipes.pipeline import local_dataset_path
 
     path = local_dataset_path(dataset)
     if path is None:
+        if not read_hub:
+            return None
         from actuator.data.rows import load_hub
 
         hub = _normalize_hub_dataset(recipe, load_hub(dataset))
@@ -766,16 +776,10 @@ def _iter_run_rows(recipe: ApplianceRecipe) -> Iterator[Any] | None:
     return _stream_parts()
 
 
-def _run_rows(recipe: ApplianceRecipe) -> list[Any] | None:
-    """Materialize :func:`_iter_run_rows` as a list where callers require a sequence."""
-    stream = _iter_run_rows(recipe)
-    return None if stream is None else list(stream)
-
-
 _TEMPLATED: dict[tuple[Any, ...], tuple[int, int, str, str]] = {}
 
 
-def _templated(recipe: ApplianceRecipe) -> tuple[int, int, str, str]:
+def _templated(recipe: ApplianceRecipe, *, read_hub: bool = True) -> tuple[int, int, str, str]:
     """``(rows, of how many, one marker, beginning)``: how many of the run's text-prompt rows
     (:func:`_iter_run_rows`) were written with the model's chat template (:func:`written_with`:
     the prompt starts with what the template writes before a user's words, or ends with its
@@ -789,8 +793,10 @@ def _templated(recipe: ApplianceRecipe) -> tuple[int, int, str, str]:
         return 0, 0, "", ""
     key = _rows_key(recipe)
     if key not in _TEMPLATED:
-        stream = _iter_run_rows(recipe)
+        stream = _iter_run_rows(recipe, read_hub=read_hub)
         if stream is None:
+            if not read_hub:
+                return (0, 0, "", "")
             _TEMPLATED[key] = (0, 0, "", "")
             return _TEMPLATED[key]
         tokenizer = None
@@ -802,11 +808,20 @@ def _templated(recipe: ApplianceRecipe) -> tuple[int, int, str, str]:
             if not isinstance(row, Mapping) or _text_prompt_shape(row) is None:
                 continue
             if tokenizer is None:
-                tpl = _template(recipe)
-                if tpl is None:
-                    _TEMPLATED[key] = (0, 0, "", "")
-                    return _TEMPLATED[key]
-                tokenizer = _tokenizer(recipe, images=False)
+                try:
+                    tpl = _template(recipe) if read_hub else _template(recipe, read_hub=False)
+                    if tpl is None:
+                        _TEMPLATED[key] = (0, 0, "", "")
+                        return _TEMPLATED[key]
+                    tokenizer = (
+                        _tokenizer(recipe, images=False)
+                        if read_hub
+                        else _tokenizer(recipe, images=False, read_hub=False)
+                    )
+                except OSError:
+                    if not read_hub:
+                        return (0, 0, "", "")
+                    raise
                 frame = template_frame(tokenizer, tpl)
             total += 1
             marker = written_with(row["prompt"], frame)
@@ -879,13 +894,13 @@ def beginning_of_text(tokenizer: Any) -> str:
     return text.bos_token if text.bos_token and ids and ids[0] == text.bos_token_id else ""
 
 
-def _kept_as_written(recipe: ApplianceRecipe) -> bool:
+def _kept_as_written(recipe: ApplianceRecipe, *, read_hub: bool = True) -> bool:
     """Whether the run's text prompts and answers train and are judged as written: most of
     their prompts were written with the template's markup (:func:`_templated`). One file trains
     one way, so the rest are kept as written too; where most were not, every row is put in the
     chat template (:func:`frames_as_chat`), and a few such prompts do not turn a whole file of
     ordinary questions into raw text."""
-    held, total, _, _ = _templated(recipe)
+    held, total, _, _ = _templated(recipe) if read_hub else _templated(recipe, read_hub=False)
     return 2 * held > total
 
 
@@ -1237,7 +1252,8 @@ def _read_file(recipe: ApplianceRecipe, path: Path) -> tuple[list[Any], bool]:
     it wrote, or JSON Lines, a JSON array, CSV, Parquet or plain text, each row in the form the
     run's method trains), never as JSON Lines by assumption: what the trainer is given
     (:func:`load_dataset_for`) and every decision made before it trains reads (:func:`_images`,
-    :func:`_run_rows`, :func:`_refuse_untemplated_conversations`), read once for all of them."""
+    :func:`_iter_run_rows`, :func:`_refuse_untemplated_conversations`), read once for all of
+    them."""
     from actuator.data.rows import rows_as_trained
 
     return rows_as_trained(path, recipe.transform.kind)
@@ -1311,18 +1327,16 @@ def launched_processes(recipe: ApplianceRecipe) -> tuple[int, int]:
     ``ddp_timeout`` (``trainer_args.ddp_timeout``, else transformers' default), it joins the
     process group the trainer then uses and sets this process's device, so a model placed on
     ``cuda`` before the trainer exists lands on this rank's card. The state is one shared
-    object that takes its arguments only when first made (accelerate 1.14.0
-    ``state.py:177-179``), so the trainer's own ``ddp_timeout`` would be ignored if this one
-    were not the run's; Axolotl creates it first with the configured timeout for the same
-    reason (Axolotl v0.21.0 ``utils/distributed.py:70-81``). A launcher accelerate does not
-    recognise leaves it one process; one whose state it cannot complete (no ``MASTER_ADDR``, a
-    peer that never joins within the timeout) is refused by name."""
+    object that takes its arguments only when first constructed, so the trainer's own
+    ``ddp_timeout`` would be ignored if ``PartialState`` were initialized without it first.
+    A launcher accelerate does not recognise leaves it one process; one whose state it cannot
+    complete (no ``MASTER_ADDR``, a peer that never joins within the timeout) is refused by name."""
     from datetime import timedelta
 
     from accelerate import PartialState
     from transformers import TrainingArguments
 
-    from actuator.recipes.flows import FlowError
+    from actuator.recipes.pipeline import FlowError
 
     try:
         state = PartialState(
@@ -1396,7 +1410,7 @@ def launch_read_back(trainer: Any) -> dict[str, Any]:
     return out
 
 
-def liger_unavailable(model: str, **shared: Any) -> str | None:
+def liger_unavailable(model: str, *, read_hub: bool = True, **shared: Any) -> str | None:
     """Why Liger cannot run for ``model`` here, or ``None``: torch sees no CUDA device,
     liger-kernel is not importable (TRL's own check, floor 0.8.2, ``trl/import_utils.py:24``;
     transformers' floor of 0.3.0 would pass an install TRL's DPO and GRPO then refuse), or
@@ -1419,9 +1433,14 @@ def liger_unavailable(model: str, **shared: Any) -> str | None:
     from liger_kernel.transformers.monkey_patch import MODEL_TYPE_TO_APPLY_LIGER_FN
 
     source, revision = hub_source(model)
+    local_only = {"local_files_only": True} if not read_hub else {}
     try:
-        model_type = AutoConfig.from_pretrained(source, revision=revision, **shared).model_type
+        model_type = AutoConfig.from_pretrained(
+            source, revision=revision, **local_only, **shared
+        ).model_type
     except OSError as exc:
+        if not read_hub:
+            return None
         return f"the model's config cannot be read here ({exc})"
     if model_type not in MODEL_TYPE_TO_APPLY_LIGER_FN:
         return (
@@ -1433,7 +1452,7 @@ def liger_unavailable(model: str, **shared: Any) -> str | None:
 
 
 def padding_free_unavailable(
-    *, model: str, engine: str | None = None, **shared: Any
+    *, model: str, engine: str | None = None, read_hub: bool = True, **shared: Any
 ) -> str | None:
     """Why ``training.padding_free`` cannot run here, or ``None``: torch sees no CUDA device,
     or transformers' Hub-kernel loader cannot load :data:`PADDING_FREE_ATTENTION` (kernels
@@ -1469,7 +1488,11 @@ def padding_free_unavailable(
                 f"padding-free batching on the actuator engine is offered only where Actuator's "
                 f"attention function can run, and it cannot run here: {why_not.rstrip('.')}."
             )
-        problem = attention_model_problem(model, **shared)
+        problem = (
+            attention_model_problem(model, **shared)
+            if read_hub
+            else attention_model_problem(model, read_hub=False, **shared)
+        )
         if problem is not None:
             return (
                 f"padding-free batching on the actuator engine is offered only for a model "
@@ -1483,6 +1506,8 @@ def padding_free_unavailable(
 
     if not torch.cuda.is_available():
         return "torch sees no CUDA device here"
+    if not read_hub:
+        return None
     try:
         load_and_register_attn_kernel(PADDING_FREE_ATTENTION)
     except (ImportError, ValueError) as exc:
@@ -1532,24 +1557,27 @@ def cuda_levers_unavailable(
     return liger_unavailable(model, **shared) if liger else None
 
 
-def refuse_unavailable(recipe: ApplianceRecipe) -> None:
+def refuse_unavailable(recipe: ApplianceRecipe, *, read_hub: bool = True) -> None:
     """What this machine or the declared artifacts cannot honour, refused before anything
     is spent (exit 2): a declared device the machine lacks, no C compiler for Triton on CUDA
-    (``errors._NO_COMPILER``; a launcher it built before needs none), rows with images where they cannot
-    train (:func:`_refuse_image_rows`), a base model transformers cannot read or that is already
-    quantized (:func:`_refuse_quantized_base`), conversation rows on a model with no chat
-    template (:func:`_refuse_untemplated_conversations`), a container task set that cannot be
-    played here or is not the one its split was made from (``environments.task_set_unavailable``),
-    a model that cannot play the run's tools or whose tool calls TRL cannot read
+    (``errors._NO_COMPILER``; a launcher it built before needs none), an engine, a toggle or a
+    ``trainer_args`` key that cannot run here or as written (:func:`_refuse_unavailable_levers`),
+    rows with images where they cannot train (:func:`_refuse_image_rows`), a base model
+    transformers cannot read or that is already quantized (:func:`_refuse_quantized_base`),
+    conversation rows on a model with no chat template (:func:`_refuse_untemplated_conversations`),
+    ``training.assistant_only_loss: true`` where TRL cannot mask the assistant's turns
+    (:func:`_refuse_assistant_only_loss`), a container task set that cannot be played here or is
+    not the one its split was made from (``environments.task_set_unavailable``), a model that
+    cannot play the run's tools or whose tool calls TRL cannot read
     (``environments.tools_unavailable``), a chat template whose new tokens LoRA does not train
     (``methods.template_tokens_problem``), weights vLLM cannot be given
-    (``methods.vllm_weights_unavailable``), an engine, a toggle or a
-    ``trainer_args`` key that cannot run here or as written (:func:`_refuse_unavailable_levers`),
-    a reward model transformers cannot read or has no classifier for (left to its load where the Hub
-    cannot be reached), a teacher it cannot read (one it has no class for is refused as it loads),
-    and a distillation teacher whose vocabulary is not the student's (token-level KL compares
-    coordinates, so a different tokenizer or ``vocab_size`` would compare unrelated tokens).
-    Tokenizers, processors, configs and rows, no weights.
+    (``methods.vllm_weights_unavailable``), a reward model transformers cannot read or has no
+    classifier for (left to its load where the Hub cannot be reached), a teacher it cannot read
+    (one it has no class for is refused as it loads), and a distillation teacher whose vocabulary
+    is not the student's (token-level KL compares coordinates, so a different tokenizer or
+    ``vocab_size`` would compare unrelated tokens). Tokenizers, processors, configs and rows, no
+    weights. With ``read_hub=False`` (dry runs), never downloads Hub datasets, uncached Hub
+    configs/tokenizers, or Hub attention kernels, and never writes Arrow caches to disk.
 
     First, the CUDA allocator setting ``training.expandable_segments``
     (:func:`_set_expandable_segments`), before the levers' checks load bitsandbytes and
@@ -1573,17 +1601,16 @@ def refuse_unavailable(recipe: ApplianceRecipe) -> None:
     from actuator.adapters.trl.environments import task_set_unavailable, tools_unavailable
     from actuator.adapters.trl.methods import template_tokens_problem, vllm_weights_unavailable
     from actuator.probes.reward import _entries
-    from actuator.recipes.flows import FlowError
+    from actuator.recipes.pipeline import FlowError
     from actuator.recipes.schema import hub_source
 
-    if recipe.trainer_settings.expandable_segments is not None:
+    if read_hub and recipe.trainer_settings.expandable_segments is not None:
         _set_expandable_segments(recipe.trainer_settings.expandable_segments)
     launched_processes(recipe)
     present = {"cpu": True, "mps": torch.backends.mps.is_available(),
                "cuda": torch.cuda.is_available()}
-    lane = "sft" if recipe.sft is not None else "training"
     for key, device in (
-        (f"{lane}.device", recipe.trainer_settings.device),
+        ("training.device", recipe.trainer_settings.device),
         ("evaluation.device", getattr(recipe.evaluation, "device", None)),
     ):
         if device is not None and not present[device]:
@@ -1597,13 +1624,18 @@ def refuse_unavailable(recipe: ApplianceRecipe) -> None:
         from triton.backends.nvidia.driver import CudaUtils
 
         CudaUtils()  # raises in Triton's own words, unless the launcher is in its cache
-    _refuse_image_rows(recipe)
-    _refuse_quantized_base(recipe)
+    # Hardware, engine, passthrough, and lever checks run before any dataset or Hub read so
+    # an unrunnable recipe on this machine is refused immediately without downloading datasets.
+    _refuse_unavailable_levers(recipe, read_hub=read_hub)
+    _refuse_image_rows(recipe, read_hub=read_hub)
+    _refuse_quantized_base(recipe, read_hub=read_hub)
     for entry, _ in _entries(recipe.transform.reward) if recipe.transform.reward else ():
         if entry.startswith("rm:"):  # a reward model, a LoRA adapter's too, as its load reads it
             source, revision = hub_source(entry.removeprefix("rm:").strip())
             try:
-                config = model_config(source, revision=revision)[0]
+                config = model_config(
+                    source, revision=revision, local_files_only=not read_hub
+                )[0]
             except OSError as exc:  # as _refuse_quantized_base tells them apart
                 if isinstance(exc.__cause__ or exc.__context__, ValueError):
                     raise
@@ -1611,28 +1643,35 @@ def refuse_unavailable(recipe: ApplianceRecipe) -> None:
             cls = loaders("reward", config)[0]
             if type(config) not in cls._model_mapping:  # its name (RewardModel) is in no auto_map
                 cls.from_pretrained(source, config=config)
-    _refuse_untemplated_conversations(recipe)
+    _refuse_untemplated_conversations(recipe, read_hub=read_hub)
+    _refuse_assistant_only_loss(recipe, read_hub=read_hub)
     problem = (
         task_set_unavailable(recipe)
-        or tools_unavailable(recipe)
-        or template_tokens_problem(recipe)
-        or vllm_weights_unavailable(recipe)
+        or tools_unavailable(recipe, read_hub=read_hub)
+        or template_tokens_problem(recipe, read_hub=read_hub)
+        or vllm_weights_unavailable(recipe, read_hub=read_hub)
     )
     if problem:
         raise FlowError(f"{problem} Nothing was run.")
-    _refuse_unavailable_levers(recipe)
     teacher = recipe.transform.teacher_model
     if recipe.transform.kind != "distill" or teacher is None:
         return
     def vocabulary(
         key: str, tokenizer_id: str, model_id: str, **shared: Any
-    ) -> tuple[dict[str, int], int]:
+    ) -> tuple[dict[str, int], int] | None:
         (tok, tok_rev), (cfg, cfg_rev) = hub_source(tokenizer_id), hub_source(model_id)
         tokenizers = loaders("distill", None)[1]  # text: rows with images are not distilled
+        local_only = {"local_files_only": True} if not read_hub else {}
         try:  # a typo, or a model not cached while offline: the library's reason, by name
-            config = AutoConfig.from_pretrained(cfg, revision=cfg_rev, **shared).get_text_config()
-            vocab = tokenizers.from_pretrained(tok, revision=tok_rev, **shared).get_vocab()
+            config = AutoConfig.from_pretrained(
+                cfg, revision=cfg_rev, **local_only, **shared
+            ).get_text_config()
+            vocab = tokenizers.from_pretrained(
+                tok, revision=tok_rev, **local_only, **shared
+            ).get_vocab()
         except OSError as exc:
+            if not read_hub:
+                return None
             reason = " ".join(str(exc).split())
             raise FlowError(f"{key}: {model_id!r} cannot be read here ({reason}). Nothing was "
                             f"run.") from None
@@ -1642,7 +1681,8 @@ def refuse_unavailable(recipe: ApplianceRecipe) -> None:
     # teacher's do not, since model_args describe the trained model.
     shared = {k: v for k, v in recipe.model_args.items() if k == "trust_remote_code"}
     student = vocabulary("model", recipe.tokenizer or recipe.model, recipe.model, **shared)
-    if student != vocabulary("transform.teacher_model", teacher, teacher):
+    taught = vocabulary("transform.teacher_model", teacher, teacher)
+    if student is not None and taught is not None and student != taught:
         raise FlowError(
             f"transform.teacher_model: {teacher!r} has a different tokenizer vocabulary or "
             f"vocab_size from the student {recipe.model!r}. Distillation here is token-level "
@@ -1650,13 +1690,24 @@ def refuse_unavailable(recipe: ApplianceRecipe) -> None:
         )
 
 
-def _refuse_image_rows(recipe: ApplianceRecipe) -> None:
+def _refuse_image_rows(recipe: ApplianceRecipe, *, read_hub: bool = True) -> None:
     """Refuse image-carrying rows before spending compute when an unsupported setting is declared."""
-    if not _images(recipe):
+    if not _images(recipe, read_hub=read_hub):
         return
-    from actuator.recipes.flows import FlowError
+    from actuator.recipes.pipeline import FlowError
 
-    _classes(recipe, images=True)  # loaders' refusals: not SFT, or no image-text class
+    try:
+        _classes(recipe, images=True, read_hub=read_hub)  # loaders' refusals: not SFT, or no image-text class
+    except OSError:
+        if read_hub:
+            raise
+        if recipe.transform.kind != "sft":
+            raise FlowError(
+                f"transform.kind: {recipe.transform.kind}: rows with images train by SFT only "
+                f"(transform.kind: sft), through TRL's vision path, and {recipe.model} was asked "
+                f"to train on them by {recipe.transform.kind}. Train them with transform.kind: "
+                f"sft, or train {recipe.transform.kind} on rows without images. Nothing was run."
+            ) from None
     settings = recipe.trainer_settings
     if settings.chat_template is not None:
         raise FlowError(
@@ -1688,7 +1739,7 @@ def _refuse_image_rows(recipe: ApplianceRecipe) -> None:
         )
 
 
-def _refuse_quantized_base(recipe: ApplianceRecipe) -> None:
+def _refuse_quantized_base(recipe: ApplianceRecipe, *, read_hub: bool = True) -> None:
     """A base model whose checkpoint is already quantized (its ``config.json`` carries a
     ``quantization_config``, as a Hub FP8 or GPTQ repository's does), refused before anything is
     spent, whether or not ``quantization:`` is declared, but for the two stored forms Actuator
@@ -1736,7 +1787,7 @@ def _refuse_quantized_base(recipe: ApplianceRecipe) -> None:
 
     from actuator.adapters.loading import MXFP4, loaders, stored_in_4bit
     from actuator.eval.spec import lm_eval_task
-    from actuator.recipes.flows import FlowError
+    from actuator.recipes.pipeline import FlowError
     from actuator.recipes.schema import hub_source
 
     source, revision = hub_source(recipe.model)
@@ -1747,6 +1798,8 @@ def _refuse_quantized_base(recipe: ApplianceRecipe) -> None:
                 source, revision=revision, local_files_only=True, **shared
             )
         except OSError:
+            if not read_hub:
+                return
             config = AutoConfig.from_pretrained(source, revision=revision, **shared)
     except OSError as exc:  # unreadable here (the network): the load says
         if isinstance(exc.__cause__ or exc.__context__, ValueError):  # no such folder, or no JSON
@@ -1754,7 +1807,7 @@ def _refuse_quantized_base(recipe: ApplianceRecipe) -> None:
         return
     cls = loaders(recipe.transform.kind, config)[0]
     if not (type(config) in cls._model_mapping or cls.__name__ in getattr(config, "auto_map", {})
-            or _images(recipe)):  # image rows, read last: their class was asked for above
+            or _images(recipe, read_hub=read_hub)):  # image rows, read last: their class was asked for above
         cls.from_pretrained(source, config=config)  # it has no class for it: raises, loading nothing
     quantized = getattr(config, "quantization_config", None)
     if not quantized:
@@ -1847,7 +1900,7 @@ def _refuse_quantized_base(recipe: ApplianceRecipe) -> None:
     )
 
 
-def _refuse_untemplated_conversations(recipe: ApplianceRecipe) -> None:
+def _refuse_untemplated_conversations(recipe: ApplianceRecipe, *, read_hub: bool = True) -> None:
     """Conversation rows on a model whose tokenizer has no chat template
     (:func:`has_chat_template`), refused before anything is spent: their turns have no text
     form, and transformers raises without a template (``tokenization_utils_base.py:3270-3275``),
@@ -1867,10 +1920,12 @@ def _refuse_untemplated_conversations(recipe: ApplianceRecipe) -> None:
         return
     from trl.data_utils import is_conversational, is_conversational_from_value
 
-    from actuator.recipes.flows import FlowError, local_dataset_path
+    from actuator.recipes.pipeline import FlowError, local_dataset_path
 
     path = local_dataset_path(recipe.transform.dataset)
     if path is None:
+        if not read_hub:
+            return
         from actuator.data.rows import load_hub
 
         hub = load_hub(recipe.transform.dataset)
@@ -1885,7 +1940,7 @@ def _refuse_untemplated_conversations(recipe: ApplianceRecipe) -> None:
     ):
         return
     try:
-        if has_chat_template(recipe):
+        if has_chat_template(recipe, read_hub=read_hub):
             return
     except (OSError, ValueError):
         return
@@ -1900,7 +1955,43 @@ def _refuse_untemplated_conversations(recipe: ApplianceRecipe) -> None:
     )
 
 
-def _refuse_unavailable_levers(recipe: ApplianceRecipe) -> None:
+def _refuse_assistant_only_loss(recipe: ApplianceRecipe, *, read_hub: bool = True) -> None:
+    """Refuse ``training.assistant_only_loss: true`` where TRL cannot mask the assistant's turns.
+    Runs after :func:`_refuse_image_rows` (beside image rows the vision refusal applies first).
+    With ``read_hub=False`` (dry runs), never downloads Hub datasets or tokenizers and checks a
+    local dataset in memory without writing an Arrow cache."""
+    if not recipe.trainer_settings.assistant_only_loss:
+        return
+    if read_hub:
+        tokenizer = _tokenizer(recipe, images=False)
+        dataset = load_dataset_for(recipe)  # the rows as the trainer gets them
+        _assistant_only_loss(recipe, tokenizer, dataset, refusal="Nothing was run.")
+        return
+    if not recipe.transform.dataset:
+        return
+    from actuator.recipes.pipeline import local_dataset_path
+
+    path = local_dataset_path(recipe.transform.dataset)
+    if path is None or not path.is_file():
+        return
+    rows = _read_file(recipe, path)[0]
+    if not rows:
+        return
+    try:
+        tokenizer = _tokenizer(recipe, images=False, read_hub=False)
+    except OSError:
+        return
+    first = rows[0]
+    if isinstance(first, Mapping):
+        shape = _text_prompt_shape(first)
+        if shape is not None and frames_as_chat(recipe, read_hub=False):
+            from actuator.data.rows import conversational
+
+            first = conversational(dict(first), shape)
+    _assistant_only_loss(recipe, tokenizer, [first], refusal="Nothing was run.")
+
+
+def _refuse_unavailable_levers(recipe: ApplianceRecipe, *, read_hub: bool = True) -> None:
     """The memory and speed toggles, each refused by name with
     its component's own reason where it cannot run: a run that does not train on CUDA, or a
     component that is not installed, or (Liger) a model type its table does not patch, or
@@ -1930,13 +2021,17 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe) -> None:
     ``training.optim``. What the document alone refuses (an engine's methods, ``select_best``
     on a method that keeps its last step) is the schema's."""
     from actuator.adapters.trl.methods import lora_args_problem
-    from actuator.recipes.flows import FlowError
+    from actuator.recipes.pipeline import FlowError
 
     settings = recipe.trainer_settings
     if settings.engine == "unsloth":
         from actuator.adapters.trl.unsloth import INSTALL, unsloth_unavailable
 
-        why_not = unsloth_unavailable(recipe)
+        why_not = (
+            unsloth_unavailable(recipe)
+            if read_hub
+            else unsloth_unavailable(recipe, read_hub=False)
+        )
         if why_not:
             from actuator import engine
 
@@ -1984,11 +2079,6 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe) -> None:
     for problem in (lora_args_problem(recipe), passthrough_problem(recipe), _qat_problem(recipe)):
         if problem:
             raise FlowError(f"{problem.rstrip('.')}. Nothing was run.")
-    if settings.assistant_only_loss:
-        # Text rows: beside rows with images the setting was refused (_refuse_image_rows).
-        tokenizer = _tokenizer(recipe, images=False)
-        dataset = load_dataset_for(recipe)  # the rows as the trainer gets them
-        _assistant_only_loss(recipe, tokenizer, dataset, refusal="Nothing was run.")
     if settings.activation_offloading:
         from importlib.metadata import version
 
@@ -2043,7 +2133,9 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe) -> None:
             raise FlowError(f"{label}: {exc} {extra} Nothing was run.") from None
     # The model's config reads take model_args' trust_remote_code, as _tokenizer's load does.
     shared = {k: v for k, v in recipe.model_args.items() if k == "trust_remote_code"}
-    if settings.use_liger_kernel or (settings.padding_free and settings.engine == "actuator"):
+    if read_hub and (
+        settings.use_liger_kernel or (settings.padding_free and settings.engine == "actuator")
+    ):
         # Surface gated/private/missing/offline Hub access failures cleanly through plain_error
         # instead of wrapping them under training.use_liger_kernel or training.padding_free.
         from transformers import AutoConfig
@@ -2057,14 +2149,16 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe) -> None:
             if plain_error(exc) is not None:
                 raise
     if settings.use_liger_kernel:
-        why_not = liger_unavailable(recipe.model, **shared)
+        why_not = liger_unavailable(recipe.model, read_hub=read_hub, **shared)
         if why_not:
             raise FlowError(
                 f"training.use_liger_kernel: {why_not}. Switch it off, or run where it can. "
                 f"Nothing was run."
             )
     if settings.padding_free and settings.engine != "unsloth":  # Unsloth brings its attention
-        why_not = padding_free_unavailable(engine=settings.engine, model=recipe.model, **shared)
+        why_not = padding_free_unavailable(
+            engine=settings.engine, model=recipe.model, read_hub=read_hub, **shared
+        )
         if why_not:
             raise FlowError(f"training.padding_free: {why_not} Nothing was run.")
     if settings.optim is not None:
@@ -2160,11 +2254,7 @@ def _owned_loading(recipe: ApplianceRecipe) -> dict[str, str]:
         "quantization_config": "quantization:",
         "device_map": "Actuator, which places the model on the device it trains on",
     }
-    if recipe.open_dbsa is not None and recipe.open_dbsa.enabled:
-        owned["attn_implementation"] = (
-            "open_dbsa (disable open_dbsa to choose another attention implementation)"
-        )
-    elif recipe.trainer_settings.engine == "actuator":
+    if recipe.trainer_settings.engine == "actuator":
         if recipe.engine_args.get("fast_attention", True):
             owned["attn_implementation"] = (
                 "engine_args.fast_attention (Actuator's attention where it applies; set it to "
@@ -2193,24 +2283,22 @@ QAT_SCHEMES = (
     "mxfp8",
     "cactus",
 )
-"""``training.qat_scheme``: Unsloth's names, the one vocabulary on the actuator, trl and unsloth
-engines (the mlx engine refuses the setting), every scheme unsloth 2026.10.8's QAT builds
-(``phone-deployment`` is its name for ``int8-int4``)."""
+"""``training.qat_scheme`` names supported across the actuator, trl and unsloth engines
+(the mlx engine refuses the setting); ``phone-deployment`` aliases ``int8-int4``."""
 
 _QAT_ON_TRL = {"int4": 128, "int8": None, "fp8-int4": 128, "fp8-fp8": None}
-"""The schemes the TRL engine builds itself, each with the group size its linear layers'
-``in_features`` must divide (``None``: every linear layer), as Unsloth builds each (one torchao
-base config on the linear layers). The rest quantize
+"""The schemes the TRL/actuator engines build directly via torchao, each with the group size its
+linear layers' ``in_features`` must divide (``None``: every linear layer). The rest quantize
 embeddings or untie them (``int8-int4``, ``cactus``) or need Blackwell's tensor cores
 (``nvfp4``, ``mxfp8``), and train on the unsloth engine."""
 
 
 def _qat_problem(recipe: ApplianceRecipe) -> str | None:
-    """Why ``training.qat_scheme`` cannot run, or ``None``: a name outside Unsloth's vocabulary
+    """Why ``training.qat_scheme`` cannot run, or ``None``: an unknown scheme name
     (:data:`QAT_SCHEMES`); a 4-bit base (QAT simulates the target quantization on full-precision
     weights, and bitsandbytes' 4-bit layers hold none, while torchao would take them for linear
-    layers); a scheme the TRL engine does not build (:data:`_QAT_ON_TRL`); torchao not
-    installed (unsloth_zoo requires it, so the unsloth engine has it)."""
+    layers); a scheme the TRL engine does not build (:data:`_QAT_ON_TRL`); or torchao not
+    installed."""
     scheme = recipe.trainer_settings.qat_scheme
     if scheme is None:
         return None
@@ -2370,9 +2458,8 @@ def _set_expandable_segments(on: bool) -> None:
     the variable PyTorch 2.13 reads first (:data:`_ALLOCATOR_VARIABLES`) and the one vLLM
     0.30's sleep-mode pool inspects (``vllm/device_allocator/cumem.py:376-382``), merged with
     the settings in force (the first of those variables that is set), so each other setting
-    holds. A process inherits it: the unsloth engine's, which Unsloth's import moves into
-    ``PYTORCH_ALLOC_CONF`` (unsloth_zoo 2026.10.8), and the launched
-    and measurement processes.
+    holds. Child processes inherit it, including the unsloth engine's (which forwards it into
+    ``PYTORCH_ALLOC_CONF``) and the launched and measurement processes.
 
     PyTorch fixes its settings when CUDA starts: its lazy initialisation builds each device's
     allocator (``aten/src/ATen/cuda/detail/CUDAHooks.cpp:86-90``,
@@ -2482,7 +2569,7 @@ def merged_dtype(recipe: ApplianceRecipe) -> Any:
     return dtype if isinstance(dtype, torch.dtype) else None
 
 
-def _dequantized(recipe: ApplianceRecipe) -> dict[str, Any]:
+def _dequantized(recipe: ApplianceRecipe, *, read_hub: bool = True) -> dict[str, Any]:
     """``loading.dequantized`` for the run's model: the option that loads a checkpoint stored in
     MXFP4 unpacked to full precision, empty for any other, its configuration read at the pinned
     revision (with ``model_args``' ``trust_remote_code``, as the model's load takes it). Passed
@@ -2498,10 +2585,11 @@ def _dequantized(recipe: ApplianceRecipe) -> dict[str, Any]:
 
     source, revision = hub_source(recipe.model)
     shared = {k: v for k, v in recipe.model_args.items() if k == "trust_remote_code"}
-    return dequantized(AutoConfig.from_pretrained(source, revision=revision, **shared))
+    local_only = {"local_files_only": True} if not read_hub else {}
+    return dequantized(AutoConfig.from_pretrained(source, revision=revision, **local_only, **shared))
 
 
-def _stored_4bit(recipe: ApplianceRecipe) -> bool:
+def _stored_4bit(recipe: ApplianceRecipe, *, read_hub: bool = True) -> bool:
     """``loading.stored_in_4bit`` for the run's model, its configuration read at the pinned
     revision as :func:`_dequantized` reads it: its base trains held in 4 bits whether or not
     ``quantization:`` is declared. ``False`` where the configuration cannot be read here (the
@@ -2513,8 +2601,11 @@ def _stored_4bit(recipe: ApplianceRecipe) -> bool:
 
     source, revision = hub_source(recipe.model)
     shared = {k: v for k, v in recipe.model_args.items() if k == "trust_remote_code"}
+    local_only = {"local_files_only": True} if not read_hub else {}
     try:
-        return stored_in_4bit(AutoConfig.from_pretrained(source, revision=revision, **shared))
+        return stored_in_4bit(
+            AutoConfig.from_pretrained(source, revision=revision, **local_only, **shared)
+        )
     except (OSError, ValueError):
         return False
 
@@ -2625,7 +2716,6 @@ def experts_held(model: Any) -> tuple[int, int]:
 
 def build_trainer(
     recipe: ApplianceRecipe,
-    compiled: Any = None,
     *,
     steps: int | None = None,
     run_dir: Path | None = None,
@@ -2727,7 +2817,7 @@ def build_trainer(
 
             problem = embedding_layers_problem(recipe, trainer)
             if problem:
-                from actuator.recipes.flows import FlowError
+                from actuator.recipes.pipeline import FlowError
 
                 raise FlowError(f"{problem} Nothing was trained.")
         # `disable_tqdm=True` swaps the progress bar for PrinterCallback, which prints
@@ -2771,16 +2861,6 @@ def build_trainer(
             from actuator.adapters.trl.fastpath import install
 
             install(trainer, recipe)
-        if getattr(recipe, "open_dbsa", None) is not None and recipe.open_dbsa.enabled:
-            from actuator.recipes.flows import FlowError
-
-            raise FlowError(
-                "open_dbsa is inference and no-grad evaluation only (its Triton kernel is "
-                "forward-only and falls back to per-block PyTorch gathers under autograd). "
-                "Use engine_args.fast_qsa: true for sparse training, and call "
-                'actuator.enable_open_dbsa(model, actuator.OpenDBSAConfig.preset("balanced")) '
-                "for 24 GB long-context inference and evaluation. Nothing was trained."
-            )
     except Exception as exc:
         workdir.cleanup()
         # PEFT failing to apply the run's own adapter: TRL's trainers do it with get_peft_model, and
@@ -2790,7 +2870,7 @@ def build_trainer(
         own = any(frame.f_code is get_peft_model.__code__ for frame, _ in frames)
         if not own or plain_error(exc) is not None:
             raise
-        from actuator.recipes.flows import FlowError
+        from actuator.recipes.pipeline import FlowError
 
         raise FlowError(
             f"PEFT cannot put this run's LoRA on {recipe.model}. The layers are named in lora.targets "
@@ -2971,6 +3051,8 @@ def _load_model(recipe: ApplianceRecipe, tokenizer: Any, *, images: bool) -> Any
     )
     if settings.device is not None and not held_4bit and not is_fsdp_enabled():
         model.to(settings.device)
+        if getattr(model, "use_kernels", False) and hasattr(model, "set_use_kernels"):
+            model.set_use_kernels(True)
     template = template_source(recipe)
     if template is not None:
         from trl import clone_chat_template
@@ -3003,7 +3085,7 @@ def _output_dir(recipe: ApplianceRecipe, run_dir: Path | None, scratch: str) -> 
     return folder or scratch
 
 
-def _tokenizer(recipe: ApplianceRecipe, *, images: bool) -> Any:
+def _tokenizer(recipe: ApplianceRecipe, *, images: bool, read_hub: bool = True) -> Any:
     """The run's tokenizer (``tokenizer:``, else the model's, at its pinned revision), its pad
     token the end-of-sequence token where the checkpoint names none; with ``images``
     (:func:`_images`) the processor that encodes the model's images and text, in its place
@@ -3022,16 +3104,17 @@ def _tokenizer(recipe: ApplianceRecipe, *, images: bool) -> Any:
 
     source, revision = hub_source(recipe.tokenizer or recipe.model)
     shared = {k: v for k, v in recipe.model_args.items() if k == "trust_remote_code"}
-    _, encoder = _classes(recipe, images=images)
-    tokenizer = encoder.from_pretrained(source, revision=revision, **shared)
+    local_only = {"local_files_only": True} if not read_hub else {}
+    _, encoder = _classes(recipe, images=images, read_hub=read_hub)
+    tokenizer = encoder.from_pretrained(source, revision=revision, **local_only, **shared)
     text = tokenizer.tokenizer if images else tokenizer
     if text.pad_token is None:
         text.pad_token = text.eos_token
-    template = template_source(recipe)
+    template = template_source(recipe) if read_hub else template_source(recipe, read_hub=False)
     if template is not None:
-        cloned = loaders(None, None)[1].from_pretrained(template).chat_template
+        cloned = loaders(None, None)[1].from_pretrained(template, **local_only).chat_template
         if cloned is None:
-            from actuator.recipes.flows import FlowError
+            from actuator.recipes.pipeline import FlowError
 
             raise FlowError(
                 f"training.chat_template: {recipe.trainer_settings.chat_template} has no chat "
@@ -3055,7 +3138,9 @@ def synced_to_vllm(recipe: ApplianceRecipe) -> bool:
     return samples and bool(settings.use_vllm) and settings.engine != "unsloth"
 
 
-def _classes(recipe: ApplianceRecipe, *, images: bool) -> tuple[type, type]:
+def _classes(
+    recipe: ApplianceRecipe, *, images: bool, read_hub: bool = True
+) -> tuple[type, type]:
     """``loading.loaders`` for the run's model and method: the model's configuration is read at
     its pinned revision (with ``model_args``' ``trust_remote_code``, as the model's load takes
     it) only where ``images`` asks for the image-text class or the model is synced to vLLM
@@ -3072,7 +3157,8 @@ def _classes(recipe: ApplianceRecipe, *, images: bool) -> tuple[type, type]:
 
         source, revision = hub_source(recipe.model)
         shared = {k: v for k, v in recipe.model_args.items() if k == "trust_remote_code"}
-        config = AutoConfig.from_pretrained(source, revision=revision, **shared)
+        local_only = {"local_files_only": True} if not read_hub else {}
+        config = AutoConfig.from_pretrained(source, revision=revision, **local_only, **shared)
     return loaders(recipe.transform.kind, config, images=images, declared=declared)
 
 
@@ -3080,19 +3166,22 @@ _IMAGE_COLUMNS = frozenset({"image", "images"})
 """The columns that make TRL take a dataset for a vision one (``sft_trainer.py:1052-1053``)."""
 
 
-def _images(recipe: ApplianceRecipe) -> bool:
+def _images(recipe: ApplianceRecipe, *, read_hub: bool = True) -> bool:
     """Whether the run's rows carry images, which loads the model as an image-text model with its
     processor (``loading.loaders``): for a data-step split, read from its ``split.json`` without
     loading the rows; for an unsplit local file, streamed lazily for JSONL/CSV/JSON/text (or via
     :func:`_read_file` for Parquet, where embedded image tables are refused); for a Hub dataset,
-    TRL's own test of an ``image`` or ``images`` column (``sft_trainer.py:1052-1053``)."""
+    TRL's own test of an ``image`` or ``images`` column (``sft_trainer.py:1052-1053``), skipped
+    when ``read_hub=False`` so dry runs never download Hub datasets."""
     if not recipe.transform.dataset:
         return False
     from actuator.data.rows import iter_rows_as_trained, split_parts
-    from actuator.recipes.flows import local_dataset_path
+    from actuator.recipes.pipeline import local_dataset_path
 
     path = local_dataset_path(recipe.transform.dataset)
     if path is None:
+        if not read_hub:
+            return False
         from actuator.data.rows import load_hub
 
         return bool(_IMAGE_COLUMNS & set(load_hub(recipe.transform.dataset).column_names))
@@ -3125,7 +3214,7 @@ def _decoded(dataset: Any) -> Any:
     return dataset
 
 
-def template_source(recipe: ApplianceRecipe) -> str | None:
+def template_source(recipe: ApplianceRecipe, *, read_hub: bool = True) -> str | None:
     """``training.chat_template`` as the path or Hub id TRL's ``clone_chat_template`` loads
     (it takes no revision, ``chat_template_utils.py:91-92``): a pinned ``owner/repo@revision``
     becomes that revision's tokenizer files in the Hub cache (``huggingface_hub``'s
@@ -3148,18 +3237,21 @@ def template_source(recipe: ApplianceRecipe) -> str | None:
         source,
         revision=revision,
         allow_patterns=list(LOADER_FILES),
-        local_files_only=is_offline_mode(),
+        local_files_only=is_offline_mode() or not read_hub,
     )
 
 
-def has_chat_template(recipe: ApplianceRecipe) -> bool:
+def has_chat_template(recipe: ApplianceRecipe, *, read_hub: bool = True) -> bool:
     """Whether the run's tokenizer (:func:`_tokenizer`, at its pinned revision) has a chat
     template: ``chat_template is not None``, the test mlx-lm makes on the same transformers
     tokenizer (mlx-lm 0.32.2 ``tokenizer_utils.py:373-376``, ``:718-720``), so every engine
     decides alike; with ``training.chat_template``, the template it
     clones; on rows with images, the processor's, which lays out the run's rows. Asked by the
     TRL engine's and the mlx engine's checks before anything is spent."""
-    return _tokenizer(recipe, images=_images(recipe)).chat_template is not None
+    return (
+        _tokenizer(recipe, images=_images(recipe, read_hub=read_hub), read_hub=read_hub).chat_template
+        is not None
+    )
 
 
 def _saving(recipe: ApplianceRecipe) -> dict[str, Any]:
@@ -3206,11 +3298,9 @@ def _saving(recipe: ApplianceRecipe) -> dict[str, Any]:
 
 _STOCK = ("optim", "weight_decay", "warmup_steps", "lr_scheduler_type", "logging_steps")
 """Arguments every appliance trainer passes explicitly at TRL's own default when the recipe
-declares none, because importing Unsloth replaces TRL's config classes with ones whose
-defaults differ (``adamw_8bit``, weight decay 0.001, a 10% warmup, logging every step, in
-unsloth 2026.10.8): the engine changes the speed, never the
-recipe. ``logging_steps`` is TRL's 10 (``base_config.py:54-60``), the cadence live progress
-reads."""
+declares none, because the unsloth engine overrides TRL's config defaults (``adamw_8bit``,
+weight decay 0.001, 10% warmup, logging every step): the engine changes the speed, never the
+recipe. ``logging_steps`` is TRL's 10, the cadence live progress reads."""
 
 
 def _trl_defaults() -> dict[str, Any]:
@@ -3233,16 +3323,11 @@ def trainer_arguments(recipe: ApplianceRecipe, output_dir: str, budget: int) -> 
     run shape: logging at TRL's own cadence, so callbacks' ``on_log`` sees the run while it
     trains (the progress bar off and its printer removed in :func:`build_trainer`: the
     receipt is the console output), saving as :func:`_saving` says, seeded, on
-    :func:`appliance_device` (MPS has no pinned memory). On CUDA each batch goes to the card
-    without blocking, as Unsloth's does (2026.11.7 ``models/_utils.py:416-435``, since
-    2026.10.9): transformers hands ``accelerator_config``'s ``non_blocking`` to accelerate
-    (``trainer.py:806-812``), whose prepared loader copies each batch with it
-    (1.15.0 ``data_loader.py:596``), from the pinned memory transformers' default keeps on there.
-    It is set inside a recipe's own ``trainer_args.accelerator_config`` (a mapping, or a JSON
-    file read as transformers reads one, ``training_args.py:1594-1606``), never in place of it,
-    and whatever that holds, an explicit ``false`` included, as Unsloth sets it (``:428-435``).
+    :func:`appliance_device` (MPS has no pinned memory). On CUDA each batch is copied to the GPU
+    with ``non_blocking=True`` via ``accelerator_config``, merged inside any recipe-supplied
+    ``trainer_args.accelerator_config`` without clobbering an explicit ``false``.
     ``max_length`` is the caller's: GRPO's config names the completion bound differently. On
-    the declared precision lane (``training.dtype``, or ``sft:``) and on a processor that takes
+    the declared precision lane (``training.dtype``) and on a processor that takes
     float32 (:func:`appliance_dtype`) no autocast, TRL's bf16 default off, so the loaded
     arithmetic is the one trained in, for every method.
 
@@ -3264,11 +3349,9 @@ def trainer_arguments(recipe: ApplianceRecipe, output_dir: str, budget: int) -> 
     the config where the method's config has ``chat_template_kwargs`` (GRPO, on-policy
     distillation; the others read it per row, :func:`_thinking`). A LoRA adapter trained by
     several processes is wrapped in DDP with ``find_unused_parameters`` off: transformers turns
-    it on for any model that is not a ``PreTrainedModel``, a PEFT model included
-    (``trainer.py:720-729``), while every adapter weight takes part in each step, so the search
-    finds nothing and costs a pass over the graph (PyTorch warns of it on every rank); Axolotl
-    sets it off under DDP (v0.21.0 ``core/builders/causal.py:265-271``) and Unsloth 2026.10.8
-    for a LoRA model. ``trainer_args`` are merged last; compile refuses a key
+    it on for any model that is not a ``PreTrainedModel``, a PEFT model included, while every
+    adapter weight takes part in each step, so the search finds nothing and costs an extra pass
+    over the graph. ``trainer_args`` are merged last; compile refuses a key
     Actuator sets here or in a method's builder (``recipes.schema.OWNED_TRAINER_ARGS``, the
     one list of them), so none replaces one of these; ``accelerator_config`` is the recipe's own,
     with ``non_blocking`` set inside it on CUDA (above); ``ddp_find_unused_parameters`` and
@@ -3381,7 +3464,7 @@ def _assistant_only_loss(
                 "assistant's turns with"
             )
     if declared and why_not:
-        from actuator.recipes.flows import FlowError
+        from actuator.recipes.pipeline import FlowError
 
         raise FlowError(
             f"training.assistant_only_loss: true, but {why_not}. Set it to false to train on "
@@ -3568,34 +3651,6 @@ def run_profile(model: Any, seed: int = 0) -> RuntimeProfile:
     )
 
 
-def generate_all(
-    model_id: str, packs: Mapping[str, ProbePack], *, seed: int, device: str,
-    dtype: str | None, profile: RuntimeProfile | None = None, tokenizer_id: str | None = None,
-) -> tuple[dict[str, list[str]], tuple[str, str]]:
-    """One model load, every pack, scored by :func:`generate_with`.
-
-    The model is loaded in ``dtype`` (``None``: the checkpoint's own) on ``device`` and
-    scored under ``profile`` or its :func:`run_profile`. Returns the completions and the
-    device and dtype read off the model that produced them."""
-    import torch
-    from transformers import set_seed
-
-    from actuator.adapters.loading import loaders
-    from actuator.recipes.schema import hub_source
-
-    set_seed(seed)
-    models, tokenizers = loaders(None, None)  # probe packs are text
-    tokenizer_source, tokenizer_revision = hub_source(tokenizer_id or model_id)
-    tokenizer = tokenizers.from_pretrained(tokenizer_source, revision=tokenizer_revision)
-    options = {"dtype": getattr(torch, dtype)} if dtype else {}
-    model_source, model_revision = hub_source(model_id)
-    model = models.from_pretrained(model_source, revision=model_revision, **options)
-    model.to(device)
-    reading = run_profile(model, seed)
-    return generate_with(model, tokenizer, packs, profile=profile or reading), (
-        reading.device, reading.dtype)
-
-
 def saved_dir(trainer: Any) -> Path:
     """The folder :func:`gather_sharded` and :func:`gather_adapter` save the trained model into:
     the trainer's scratch directory (``actuator_scratch``, which :func:`build_trainer` sets),
@@ -3629,17 +3684,11 @@ def discard_scratch(trainer: Any) -> None:
     from actuator.adapters.trl.progress import ROWS
 
     model = getattr(trainer, "model", None)
-    if model is not None:
-        if getattr(trainer, "actuator_open_dbsa", None) is not None:
-            from actuator.adapters.trl.fastpath import disable_open_dbsa
+    if model is not None and getattr(trainer, "actuator_moe_chunk", None) is not None:
+        from actuator.adapters.trl.fastpath import unpatch_chunked_moe_mlp
 
-            with contextlib.suppress(Exception):
-                disable_open_dbsa(model)
-        if getattr(trainer, "actuator_moe_chunk", None) is not None:
-            from actuator.adapters.trl.fastpath import unpatch_chunked_moe_mlp
-
-            with contextlib.suppress(Exception):
-                unpatch_chunked_moe_mlp(model)
+        with contextlib.suppress(Exception):
+            unpatch_chunked_moe_mlp(model)
     try:
         trainer.actuator_scratch_finalizer()
     finally:
@@ -3680,11 +3729,8 @@ def gather_adapter(trainer: Any, *, writer: bool) -> None:
     ``modules_to_save`` (a reward model's score head, a layer trained whole) and trainable tokens,
     all trainable: every key PEFT's save takes, since it adds no embedding layer of its own
     (``save_embedding_layers`` is ``False``, set on the model by :func:`build_trainer`). Written by
-    PEFT's own ``save_pretrained`` with that state dict, the call transformers' FSDP save ends in
-    (``trainer.py:3852-3876``), so the adapter holds what it held under the whole gather. This is
-    the method of Axolotl's ``save_fsdp2_lora_adapter`` (``train.py:332-341``,
-    ``integrations/expert_parallel/shard.py:700-760`` at 0ffa4cc, which gathers the ``lora_``
-    parameters alone) and prime-rl's adapter-only save, through torch's option."""
+    PEFT's own ``save_pretrained`` with that state dict, matching transformers' FSDP save layout
+    while avoiding a full-model gather of frozen base weights."""
     from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict
 
     model = trainer.model  # sharded in place by FSDP2; transformers' FSDP save passes the same

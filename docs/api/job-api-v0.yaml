@@ -842,39 +842,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
-  /v0/jobs/{job_id}/events:
-    get:
-      tags:
-      - Jobs
-      summary: Get Job Events
-      operationId: get_job_events_v0_jobs__job_id__events_get
-      parameters:
-      - name: job_id
-        in: path
-        required: true
-        schema:
-          type: string
-          title: Job Id
-      - name: after
-        in: query
-        required: false
-        schema:
-          anyOf:
-          - type: string
-          - type: 'null'
-          title: After
-      responses:
-        '200':
-          description: Successful Response
-          content:
-            application/json:
-              schema: {}
-        '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
   /v0/jobs/{job_id}/metrics:
     get:
       tags:
@@ -908,79 +875,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
-  /v0/jobs/{job_id}/phases:
-    get:
-      tags:
-      - Jobs
-      summary: Get Job Phases
-      operationId: get_job_phases_v0_jobs__job_id__phases_get
-      parameters:
-      - name: job_id
-        in: path
-        required: true
-        schema:
-          type: string
-          title: Job Id
-      - name: after
-        in: query
-        required: false
-        schema:
-          anyOf:
-          - type: string
-          - type: 'null'
-          title: After
-      responses:
-        '200':
-          description: Successful Response
-          content:
-            application/json:
-              schema: {}
-        '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
-  /v0/jobs/{job_id}/completions:
-    get:
-      tags:
-      - Jobs
-      summary: Get Job Completions
-      operationId: get_job_completions_v0_jobs__job_id__completions_get
-      parameters:
-      - name: job_id
-        in: path
-        required: true
-        schema:
-          type: string
-          title: Job Id
-      - name: after
-        in: query
-        required: false
-        schema:
-          anyOf:
-          - type: string
-          - type: 'null'
-          title: After
-      responses:
-        '200':
-          description: Successful Response
-          content:
-            application/json:
-              schema: {}
-        '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
   /v0/jobs/{job_id}/documents:
     get:
       tags:
       - Jobs
       summary: Get Job Documents
-      description: 'The job''s records: ``{"receipt", "gate_plain", "qualification",
-        "search", "tries",
+      description: 'The job''s records: ``{"receipt", "gate_plain", "search", "tries",
 
         "refusal", "recipe"}``. ``gate_plain`` is the run''s check in plain words,
         for a person
@@ -1369,18 +1269,6 @@ paths:
           content:
             application/json:
               schema: {}
-  /v0/export/types:
-    get:
-      tags:
-      - Export
-      summary: Get Export Types
-      operationId: get_export_types_v0_export_types_get
-      responses:
-        '200':
-          description: Successful Response
-          content:
-            application/json:
-              schema: {}
   /v0/hub/models:
     get:
       tags:
@@ -1429,40 +1317,6 @@ paths:
           type: string
           default: ''
           title: Search
-      responses:
-        '200':
-          description: Successful Response
-          content:
-            application/json:
-              schema: {}
-        '422':
-          description: Validation Error
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/HTTPValidationError'
-  /v0/hub/datasets/parts:
-    get:
-      tags:
-      - Hub
-      summary: Get Hub Dataset Parts
-      operationId: get_hub_dataset_parts_v0_hub_datasets_parts_get
-      parameters:
-      - name: id
-        in: query
-        required: false
-        schema:
-          type: string
-          default: ''
-          title: Id
-      - name: revision
-        in: query
-        required: false
-        schema:
-          anyOf:
-          - type: string
-          - type: 'null'
-          title: Revision
       responses:
         '200':
           description: Successful Response
@@ -1613,24 +1467,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
-    post:
-      tags:
-      - Chat
-      summary: Post Chat
-      description: 'One whole chat turn, as ``/v0/chat/stream`` (or ``/v0/chat/compare/stream``
-        with
-
-        ``compare``) would end it: its ``done`` event''s data. A refusal or failure
-        answers 400 with the
-
-        same codes as the streams'' ``error`` events.'
-      operationId: post_chat_v0_chat_post
-      responses:
-        '200':
-          description: Successful Response
-          content:
-            application/json:
-              schema: {}
   /v0/chat/unload:
     post:
       tags:
@@ -1746,7 +1582,8 @@ paths:
       description: 'Every add-on: ``{"addons": [{"name", "title", "description", "category",
         "installed",
 
-        "version", "status", "bundled_desktop", "packages", "install_id", "error"}]}``,
+        "version", "status", "available", "unavailable_reason", "packages", "install_id",
+        "error"}]}``,
         the training
 
         engine first (``name`` ``engine``), whose entry adds ``for`` (the machine

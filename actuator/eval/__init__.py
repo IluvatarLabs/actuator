@@ -25,16 +25,6 @@ from actuator.eval.judge_llm import (
     evaluate_pairwise,
     parse_judge_spec,
 )
-from actuator.eval.protocol import (
-    ArmResources,
-    EvidenceProtocolError,
-    EvidenceRunProtocol,
-    EvidenceVerdict,
-    FixedBudgetArmResources,
-    KillCriterion,
-    SaturationCriterion,
-    assert_matched_arms,
-)
 from actuator.eval.sanity import (
     GenerationSanity,
     check_generation_sanity,
@@ -50,26 +40,18 @@ from actuator.eval.stats import (
 
 __all__ = [
     "CANARY_PROMPTS",
-    "ArmResources",
     "CanaryComparison",
     "CanaryPrompt",
     "CanaryScore",
     "EvalConfig",
     "EvalRefusal",
     "EvalReport",
-    "EvidenceProtocolError",
-    "EvidenceRunProtocol",
-    "EvidenceVerdict",
-    "FixedBudgetArmResources",
     "GenerationSanity",
     "HeldoutScore",
     "JudgeConfig",
-    "KillCriterion",
     "PairwiseJudgeItem",
     "PairwiseJudgeVerdict",
-    "SaturationCriterion",
     "SplitRecommendation",
-    "assert_matched_arms",
     "check_generation_sanity",
     "compare_canary",
     "continuous_paired_test",

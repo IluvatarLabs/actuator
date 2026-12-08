@@ -34,8 +34,8 @@ no value keeps this process busy. So whatever the code does inside the child (re
 runner through the call stack or the garbage collector, printing, writing over its result file
 or descriptors, patching modules or builtins, leaving threads or exit hooks, returning an object
 equal to everything, exiting early) earns its answer at most what producing those values
-honestly would. Programming judges and Prime Intellect's ``i3_code`` verifier grade the same way:
-the program's output is compared outside the program. Literals written inside ``EXPR`` itself
+honestly would: the program's output is always compared in the parent process outside the
+untrusted child. Literals written inside ``EXPR`` itself
 (arguments such as the ``2`` in ``round(f(x), 2)``) are visible to the child; the side holding
 ``VALUE`` is not. That holds for each answer as it is scored, not for files the code changes
 (below).

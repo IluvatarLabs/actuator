@@ -37,13 +37,18 @@ export function AddonsView() {
                     .filter(Boolean)
                     .join(" · ")}
                 </div>
+                {a.available === false && a.unavailable_reason && <div className="muted">{stripPaths(a.unavailable_reason)}</div>}
                 {a.status === "failed" && a.error && <div className="tone-bad">{stripPaths(a.error)}</div>}
                 {everySetting && a.packages.length > 0 && <code className="flag">{a.packages.join(" ")}</code>}
               </div>
               <span className={a.installed ? "tone-good" : a.status === "failed" ? "tone-bad" : "muted"}>
-                {a.ready && !a.installed && a.status === "not_installed" ? "Partly installed" : (STATUS_WORDS[a.status] ?? a.status)}
+                {a.available === false
+                  ? "Not available"
+                  : a.ready && !a.installed && a.status === "not_installed"
+                    ? "Partly installed"
+                    : (STATUS_WORDS[a.status] ?? a.status)}
               </span>
-              {!a.installed && (
+              {!a.installed && a.available !== false && (
                 <button type="button" className="btn btn-sm" onClick={() => requestAddon(a.name)} aria-label={`Install ${addonTitle(a)}`}>
                   {a.status === "installing" ? "Show Progress" : a.status === "failed" ? "Try Again…" : "Install…"}
                 </button>

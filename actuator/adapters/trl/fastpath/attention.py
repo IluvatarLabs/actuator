@@ -10,8 +10,9 @@ arguments (``models/qwen2/modeling_qwen2.py:216-230``, ``models/llama/modeling_l
 (``masking_utils.sdpa_mask``) beside it in ``AttentionMaskInterface``, because a name with no mask
 builder gets no mask at all, the padding mask included (``masking_utils.py:819-820``). transformers
 runs none of its support checks for such a name (``modeling_utils.py:1946-1963`` runs them for the
-SDPA, FlashAttention and flex attention names only), so the function is loaded only for the
-families in :data:`MODEL_TYPES`, each an SDPA model under transformers' default.
+SDPA, FlashAttention and flex attention names only), so the function is loaded only for a model
+:func:`config_problem` passes (``fastpath.attention_model_problem``), an SDPA model under
+transformers' default.
 
 **Which families, and why the others are not.** A family is covered only where every one of its
 layers that mixes positions is an attention layer whose arithmetic the routes below compute, so
@@ -35,11 +36,9 @@ Which computation a batch gets is decided once per forward, before any layer run
    and passes both, with the function that enters the kernel, to every
    attention call under :data:`PACKED_ROWS_KWARG`; each layer runs the kernel over them with a
    causal window, so no token attends to another example or to a later token. The longest length
-   travels as the size of an empty tensor, and both tensors' lengths are marked as sizes that
-   change from batch to batch, as Unsloth carries a packed row into its compiled decoder blocks
-   (``unsloth/utils/attention_dispatch.py:1583-1643``, Unsloth 2026.11.9): a decoder layer
-   compiled as one region (``compile_layers``) then reads both as symbolic sizes, and one graph
-   serves every batch's layout instead of one compiled per longest length. The hook also hands
+   travels as the size of an empty tensor, and both tensors' lengths are marked as symbolic sizes
+   that vary from batch to batch so a compiled decoder layer (``compile_layers``) reuses one
+   graph across every batch's packed layout instead of recompiling per max length. The hook also hands
    transformers an attention mask of ones, so transformers neither looks for the packing again nor
    builds its block-diagonal mask from the position ids (``masking_utils.py:851-859``,
    ``:973-975``): the lengths carry the segmentation instead.
@@ -120,11 +119,10 @@ from collections.abc import Mapping
 from functools import partial
 from typing import Any
 
-from actuator.adapters.trl.fastpath.families import ASIDE, FAMILIES, family
+from actuator.adapters.trl.fastpath.families import ASIDE, family
 from actuator.errors import ActuatorDefect
 
 __all__ = [
-    "MODEL_TYPES",
     "NAME",
     "PACKED_ROWS_KWARG",
     "SINK_MODEL_TYPES",
@@ -169,34 +167,15 @@ transformers hands ``mixed_precision`` to accelerate (transformers 5.15.1
 opens ``torch.autocast`` in float16 for ``fp16`` and in bfloat16 for ``bf16`` around the model's
 forward."""
 
-MODEL_TYPES: frozenset[str] = frozenset(
-    key for key, row in FAMILIES.items() if row.stack is not None
-)
-"""The families (``families.family``) the function is built and checked for: those with a decoder
-stack in ``families.FAMILIES``, the class whose forward was read. It uses the attention mask only
-to build the layers' mask and passes the position ids and its other keyword arguments to every
-attention call (transformers 5.15.1 ``modeling_llama.py:367-411``, ``modeling_mistral.py:340-385``,
-``modeling_qwen2.py:342-396``, ``modeling_qwen3.py:367-421``), and a checkpointed decoder layer
-keeps those keyword arguments for its recomputation (``modeling_layers.py:79-114``). Each declares
-SDPA attention (``_supports_sdpa = True``: ``modeling_llama.py:335``, ``modeling_mistral.py:251``,
-``modeling_qwen2.py:309``, ``modeling_qwen3.py:334``), so a call the function leaves to
-transformers' SDPA function computes what the model computes under transformers' default.
-transformers runs none of its support checks for a registered name (``modeling_utils.py:1946-1963``),
-so a model of another family loaded with this function would silently lose whatever its attention
-passes that SDPA does not take. The actuator engine reads this set before it loads a model and
-loads the function for these families only; :func:`install` refuses a model of another family
-loaded with it."""
-
 _MASKED_INSTEAD = "; packed rows run transformers' SDPA attention with its block-diagonal mask"
 """What a reason in ``varlen_why_not`` from :func:`_kernel_problem` or :func:`_entry` ends with."""
 
 SINK_MODEL_TYPES: frozenset[str] = frozenset({"gpt_oss"})
 """Families whose attention adds a learned sink per head and alternates full causal and sliding
-window layers (gpt-oss, transformers 5.15.1 ``models/gpt_oss/modeling_gpt_oss.py:249-336``). These
-keep transformers' own load-time ``attn_implementation`` (never :data:`NAME`) and are not offered
-padding-free batching, while :func:`install` accelerates their training attention with compiled
-``flex_attention`` and exact sink scaling (``sigmoid(lse - sink)``), as Unsloth does
-(``unsloth_zoo/flex_attention/attention_sink.py:165-260``, ``unsloth/models/gpt_oss.py:3458-3830``)."""
+window layers (gpt-oss). These keep transformers' own load-time ``attn_implementation`` (never
+:data:`NAME`) and are not offered padding-free batching, while :func:`install` accelerates their
+training attention with compiled ``flex_attention`` and exact sink scaling
+(``sigmoid(lse - sink)``)."""
 
 _COUNTS = {"varlen": 0, "causal": 0, "masked": 0}
 _HOOKED: weakref.WeakSet = weakref.WeakSet()
@@ -322,14 +301,14 @@ def install(model: Any, args: Any) -> dict[str, Any]:
     operator (they then keep transformers' block-diagonal mask); ``None`` where they take it.
 
     The model's family is its text decoder's model type (``families.family``), and every field of
-    its configuration read about the decoder is read from ``get_text_config()``. A model of a
-    family outside :data:`MODEL_TYPES` reports ``active: false``, with its family's clause where
-    the table holds one (``families.ASIDE``): it was loaded with transformers' own attention and
-    keeps it. A model of these families that the routes do not cover (a sliding window, a decoder
-    stack of another class) reports ``active: false``, and every one of its attention calls runs
-    transformers' SDPA attention, uncounted. Raises :class:`ActuatorDefect` for a model of these
-    families not loaded with :data:`NAME`, or one of another family loaded with it: the actuator
-    engine loads neither. Installing twice adds no second hook."""
+    its configuration read about the decoder is read from ``get_text_config()``. A model
+    :func:`config_problem` refuses reports ``active: false``, with its family's clause where the
+    table holds one (``families.ASIDE``): it was loaded with transformers' own attention and
+    keeps it. A model it passes that the routes do not cover (a sliding window, a decoder stack of
+    another class) reports ``active: false``, and every one of its attention calls runs
+    transformers' SDPA attention, uncounted. Raises :class:`ActuatorDefect` for a model it passes
+    not loaded with :data:`NAME`, or one it refuses loaded with it: the actuator engine loads
+    neither. Installing twice adds no second hook."""
     language_model = model.get_base_model() if hasattr(model, "get_base_model") else model
     config = language_model.config
     key = family(config)
@@ -730,14 +709,19 @@ def _attend(
 def _count_call(layer: Any, args: tuple, kwargs: dict[str, Any]) -> None:
     """Each decoder layer's forward pre-hook: count a call that carries packed lengths
     (:data:`PACKED_ROWS_KWARG`) as ``varlen``, and any other as ``causal`` or ``masked`` by the
-    attention mask the stack passes the layer by keyword (the stack
-    forwards :data:`MODEL_TYPES` cites), which the layer and its attention module hand the attention
-    function unchanged (transformers 5.15.1 ``modeling_llama.py:308-316``, ``:268-276``;
-    ``modeling_mistral.py:224-232``, ``:164-172``; ``modeling_qwen2.py:282-290``, ``:220-230``;
-    ``modeling_qwen3.py:307-315``, ``:266-274``). torch runs a module's forward pre-hooks before its
+    attention mask the stack passes the layer by keyword (the stack forwards of transformers
+    5.15.1 ``modeling_llama.py:367-411``, ``modeling_mistral.py:340-385``,
+    ``modeling_qwen2.py:342-396``, ``modeling_qwen3.py:367-421``), which the layer and its
+    attention module hand the attention function unchanged (transformers 5.15.1
+    ``modeling_llama.py:308-316``, ``:268-276``; ``modeling_mistral.py:224-232``, ``:164-172``;
+    ``modeling_qwen2.py:282-290``, ``:220-230``; ``modeling_qwen3.py:307-315``, ``:266-274``).
+    torch runs a module's forward pre-hooks before its
     forward (torch 2.13.0 ``nn/modules/module.py:1805-1832``), so this runs on the host before any
-    compiled region the layer's forward enters, and again for a checkpointed layer's
-    recomputation, which calls the layer through the same path (``modeling_layers.py:113``). On
+    compiled region the layer's forward enters, and, up to transformers 5.20, again for a
+    checkpointed layer's recomputation, which calls the layer through the same path
+    (``modeling_layers.py:113``). From 5.23 the checkpoint wraps the layer's forward, inside
+    ``__call__`` and its hooks (5.26.0 ``modeling_layers.py:85-86``), so a recomputation is not
+    counted and a checkpointed run counts half the calls for the same attention work. On
     the attention module the hook would run inside the region, where the count would be traced
     and become a guard that fails on every call."""
     if PACKED_ROWS_KWARG in kwargs:

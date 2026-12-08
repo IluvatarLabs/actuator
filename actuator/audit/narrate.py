@@ -1,54 +1,21 @@
-"""The Narrator: ``actuator explain``'s brief, compiled rather than generated.
+"""The Narrator: deterministic compilation of ``receipt.json`` into :class:`RunBrief`,
+Markdown, and plain-English sentences for ``actuator explain``.
 
-This module is a *compiler*: a receipt plus an append-only decision log go in, one
-structured :class:`RunBrief` comes out, and the brief is complete enough that a reader —
-a person, a model, or a diff — can narrate the run from it **alone** (*"λ rose because
-probe drift crossed its band at step 3.2k; the controller backed off after…"*), with no
-second read of the run directory. There is no API call, no model dependency, and no
-sentence composed by anything that could be wrong: `actuator explain --json` is a pure
-function of the bytes on disk, so the same run produces the same brief forever.
+Every verdict in the brief is **read**, never re-adjudicated: per-property outcomes
+and the ship-gate come off ``receipt.json`` exactly as ``actuator run`` recorded them,
+and ``verify_receipt`` re-checks the recorded evidence digests on read.
 
-**It re-adjudicates nothing.** Acceptance rules live in the declared configuration,
-*never written by what they judge* — the lesson of arXiv 2607.02134, where an agent's two
-out-of-threshold targets "passed" because the agent wrote its own rules. So every verdict in the
-brief is **read**, not computed: the per-setpoint outcome and the ship-gate come
-off ``receipt.json`` exactly as ``actuator run`` adjudicated them. What the
-Narrator adds is the thing no verdict contains — the provenance behind it.
-
-**Why the JSONL and not just the receipt.** The receipt's ``interventions`` block
-is derived from the contract receipt's ``breaches`` list, which is *verbs*. Three
-things a narration needs are only in the decision rows:
-
-* **writes**, with the full ``requested -> slewed -> clamped -> applied`` chain.
-  The λ trajectory the example narration above describes is here and nowhere
-  else; the receipt carries two integer counts of it.
-* **inputs at decision time**, with ``as_of_step`` and staleness — *what the
-  controller saw*, which is half of what makes a DecisionRecord a receipt
-  (``contract/records.py``).
-* **the timeline**: mode changes, guardrail transitions, phase boundaries,
-  rollback forks.
-
-**The outcome join is the one subtle thing this module does.** An outcome is not
-part of the decision row: ``AuditLog.patch_outcome`` appends a *separate* row
-referencing ``seq``, because the log is append-only and an outcome that lands
-after the after-event may not rewrite the line that predicted it. A brief built
-from decision rows alone reports ``confirmed: null`` for every intervention that
-was in fact confirmed by the host. So rows are joined on ``seq``/``ref_seq`` here,
-once, and :attr:`BriefIntervention.outcome` is the joined result.
-
-**Stdlib, in ``actuator/audit``, and both are load-bearing.** A brief must be
-compilable on a machine with no trainer stack, for the same reason a receipt must
-be renderable there — that is the whole utility of ``explain``.
+**Stdlib only.** A brief must be compilable on a machine with no trainer stack so
+``actuator explain`` works anywhere a receipt can be opened.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from actuator.audit.log import AuditChainVerification, audit_log_parts, read_audit_log
 from actuator.audit.receipt import (
     EVIDENCE_NOT_VERIFIED,
     NO_CONTROL,
@@ -69,14 +36,9 @@ from actuator.eval.stats import (
 __all__ = [
     "BRIEF_SCHEMA",
     "PLAIN_UNVERIFIED",
-    "BriefEvent",
-    "BriefIntervention",
-    "BriefKnob",
-    "BriefPhase",
     "BriefProperty",
     "BriefRun",
     "BriefStage",
-    "BriefSuppression",
     "NarrationError",
     "RunBrief",
     "chance",
@@ -91,11 +53,9 @@ __all__ = [
     "points",
     "render_brief_md",
     "render_receipt_plain",
-    "withheld_by",
 ]
 
 BRIEF_SCHEMA = "actuator.brief/v1"
-AUDIT_FILENAME = "audit.jsonl"
 
 
 class NarrationError(ActuatorRefusal, ValueError):
@@ -224,190 +184,18 @@ class BriefProperty:
 
 
 @dataclass(frozen=True)
-class BriefKnob:
-    """One actuated scalar: its envelope, its writers, and where it actually went."""
-
-    knob: str
-    envelope: tuple[float | None, float | None]
-    default: float | None
-    final: float | None
-    writers: tuple[str, ...]
-    applied_writes: int
-    shadow_writes: int
-    trajectory: tuple[tuple[int, float], ...]
-    """``(step, applied value)`` for every write that reached the plant.
-
-    The one thing the receipt cannot show and a narration always needs. On a
-    shadowed loop this is empty **while** ``shadow_writes`` is not, which is
-    exactly the distinction that makes "λ rose because…" a true sentence or a
-    false one."""
-
-    def as_dict(self) -> dict[str, Any]:
-        return {
-            "knob": self.knob,
-            "envelope": list(self.envelope),
-            "default": self.default,
-            "final": self.final,
-            "writers": list(self.writers),
-            "applied_writes": self.applied_writes,
-            "shadow_writes": self.shadow_writes,
-            "trajectory": [[s, v] for s, v in self.trajectory],
-        }
-
-
-@dataclass(frozen=True)
-class BriefIntervention:
-    """One thing a controller did, or was stopped from doing, with its provenance.
-
-    ``inputs -> decision -> outcome``, which is the shape of a DecisionRecord and
-    the shape a narration has to reproduce to be checkable.
-    """
-
-    seq: int
-    step: int
-    controller: str
-    mode: str
-    channel: str
-    """``knob:<name>`` | ``verb:<name>`` | ``effect:<kind>`` — the three actuation
-    channels the contract has."""
-
-    detail: str
-    inputs: tuple[Mapping[str, Any], ...]
-    """What the controller saw, each with ``as_of_step`` and ``staleness``."""
-
-    provenance: Mapping[str, Any]
-    """``requested -> slewed -> clamped -> applied`` for a write; the verb spec for
-    a verb. **A suppressed write's ``applied`` is the knob's unchanged value, not
-    the request** — as the audit log records it — so this map is what separates a
-    loop that acted from a loop that was recorded."""
-
-    honoured: bool
-    suppressed_by: str | None
-    cause: str
-    outcome: Mapping[str, Any]
-    """The joined ``outcome`` row: ``applied_at_step``, ``confirmed``,
-    ``after_events``, ``ok``, ``error``. Empty when the log carries no patch for
-    this decision — which is itself information, and is not silently rendered as
-    success."""
-
-    counterfactual: str | None
-    """``open_loop`` on a shadowed feedback controller (the shadow ladder):
-    the plant never experienced this decision, so downstream analysis must not read
-    it as *"what would have happened"*."""
-
-    def as_dict(self) -> dict[str, Any]:
-        return {
-            "seq": self.seq,
-            "step": self.step,
-            "controller": self.controller,
-            "mode": self.mode,
-            "channel": self.channel,
-            "detail": self.detail,
-            "inputs": [dict(i) for i in self.inputs],
-            "provenance": dict(self.provenance),
-            "honoured": self.honoured,
-            "suppressed_by": self.suppressed_by,
-            "cause": self.cause,
-            "outcome": dict(self.outcome),
-            "counterfactual": self.counterfactual,
-        }
-
-
-@dataclass(frozen=True)
-class BriefSuppression:
-    """Every decision withheld for one cause, by one controller.
-
-    Suppressions are first-class — patience, cooldown and deadband are
-    subscription fields enforced uniformly, and suppressions are recorded — because
-    a control system that says nothing about what it decided **not** to do reads as
-    an inert one.
-    """
-
-    controller: str
-    cause: str
-    count: int
-    first_step: int
-    last_step: int
-
-    def as_dict(self) -> dict[str, Any]:
-        return {
-            "controller": self.controller,
-            "cause": self.cause,
-            "count": self.count,
-            "first_step": self.first_step,
-            "last_step": self.last_step,
-        }
-
-
-@dataclass(frozen=True)
-class BriefEvent:
-    """One non-decision row of the log: preflight, run start/end, mode change,
-    guardrail transition, phase boundary, rollback, branch fork."""
-
-    seq: int
-    step: int
-    kind: str
-    summary: str
-    payload: Mapping[str, Any]
-
-    def as_dict(self) -> dict[str, Any]:
-        return {
-            "seq": self.seq,
-            "step": self.step,
-            "kind": self.kind,
-            "summary": self.summary,
-            "payload": dict(self.payload),
-        }
-
-
-@dataclass(frozen=True)
-class BriefPhase:
-    """One phase of the run, from the contract's own ``phase.change`` notes."""
-
-    name: str
-    first_step: int
-    last_step: int | None
-    """``None`` for the phase in force when the log ends — a phase whose end is
-    inferred would be a boundary nobody recorded."""
-
-    def as_dict(self) -> dict[str, Any]:
-        return {"name": self.name, "first_step": self.first_step, "last_step": self.last_step}
-
-
-@dataclass(frozen=True)
 class RunBrief:
-    """Everything a narrator needs, and nothing it has to re-derive."""
+    """Structured summary compiled deterministically from ``receipt.json``."""
 
     schema: str
     run: BriefRun
     stages: tuple[BriefStage, ...]
     properties: tuple[BriefProperty, ...]
-    knobs: tuple[BriefKnob, ...]
-    interventions: tuple[BriefIntervention, ...]
-    suppressions: tuple[BriefSuppression, ...]
-    timeline: tuple[BriefEvent, ...]
-    phases: tuple[BriefPhase, ...]
     gate: Mapping[str, Any]
-    gains: Mapping[str, Any]
-    calibration: Mapping[str, Any]
-    sensors: tuple[Mapping[str, Any], ...]
-    counts: Mapping[str, int]
 
     evidence: tuple[str, ...]
-    """Integrity mismatches the one verifier (``receipt.verify_receipt``) finds
-    outside the audit chain: the receipt's own digest and every evidence digest,
-    re-derived. Empty is the good
-    case, and it is stated rather than implied: a brief compiled from a run whose
-    artifacts have since been edited is still a useful record, but it must not go
-    on claiming they are intact."""
-
-    audit_chain: Mapping[str, Any]
-    """Recomputed per-record chain status for ``audit.jsonl``.
-
-    Kept separate from artifact evidence: the receipt's whole-file digest proves
-    that one artifact still has the bytes recorded at receipt time; this proves
-    the causal append order inside the record itself.
-    """
+    """Integrity mismatches reported by ``receipt.verify_receipt``: the receipt's own
+    digest and every evidence digest, re-derived. Empty when everything verifies."""
 
     training: Mapping[str, Any] | None = None
     """What the trainer ran with, read back after it ran (``method`` is the
@@ -420,9 +208,7 @@ class RunBrief:
     recipe declared no ``heldout`` check or the receipt has no ``heldout`` key."""
 
     notes: tuple[str, ...] = field(default_factory=tuple)
-    """What this brief could NOT see, in the operator's terms. A missing audit log
-    is a fact about the brief, not a reason to render an empty INTERVENTIONS block
-    that reads as "nothing happened"."""
+    """Additional notes about the compiled brief."""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -430,18 +216,8 @@ class RunBrief:
             "run": self.run.as_dict(),
             "stages": [s.as_dict() for s in self.stages],
             "properties": [p.as_dict() for p in self.properties],
-            "knobs": [k.as_dict() for k in self.knobs],
-            "interventions": [i.as_dict() for i in self.interventions],
-            "suppressions": [s.as_dict() for s in self.suppressions],
-            "timeline": [e.as_dict() for e in self.timeline],
-            "phases": [p.as_dict() for p in self.phases],
             "gate": dict(self.gate),
-            "gains": dict(self.gains),
-            "calibration": dict(self.calibration),
-            "sensors": [dict(s) for s in self.sensors],
-            "counts": dict(self.counts),
             "evidence": list(self.evidence),
-            "audit_chain": dict(self.audit_chain),
             "training": dict(self.training) if self.training is not None else None,
             "heldout": dict(self.heldout) if self.heldout is not None else None,
             "notes": list(self.notes),
@@ -465,43 +241,6 @@ def compile_brief(run_dir: str | Path) -> RunBrief:
             f"key names."
         )
     document = read_receipt(root)
-    read = _read_log(root / AUDIT_FILENAME)
-    notes: list[str] = []
-    omitted = document.get("control") in ("omitted", "ml_native")
-    if read is None and omitted:
-        # No log was meant to exist: the run had no control system.
-        rows = []
-        chain = AuditChainVerification("empty", 0, 0)
-    elif read is None:
-        notes.append(
-            f"{AUDIT_FILENAME} is not in this run directory, so INTERVENTIONS, "
-            f"SUPPRESSIONS and the TIMELINE are empty because they could not be "
-            f"read -- not because the run made no decisions. The receipt's own "
-            f"counts are still shown."
-        )
-        rows = []
-        chain = AuditChainVerification("empty", 0, 0)
-    else:
-        rows, chain = read
-        if chain.status == "unchained":
-            notes.append(
-                f"{AUDIT_FILENAME} carries no per-record chain. Its rows are "
-                "readable, but record-to-record integrity cannot be verified."
-            )
-        elif chain.status == "partial":
-            notes.append(
-                f"{AUDIT_FILENAME} has a verified chained suffix "
-                f"({chain.chained_rows} of {chain.total_rows} parseable rows), but "
-                "the earlier segment is not present or carries no chain."
-            )
-
-    decisions = [r for r in rows if r.get("type") == "decision"]
-    outcomes = [
-        r for r in rows if r.get("type") == "outcome" and "ref_seq" in r
-    ]
-    note_rows = [r for r in rows if r.get("type") == "note"]
-
-    interventions = _interventions(decisions, outcomes)
     contract = dict(document.get("contract") or {})
     return RunBrief(
         schema=BRIEF_SCHEMA,
@@ -516,15 +255,7 @@ def compile_brief(run_dir: str | Path) -> RunBrief:
             for s in document.get("flow", ())
         ),
         properties=_properties(document),
-        knobs=_knobs(document, interventions),
-        interventions=interventions,
-        suppressions=_suppressions(decisions),
-        timeline=tuple(_events(note_rows)),
-        phases=_phases(note_rows),
         gate=dict(document.get("ship_gate") or {}),
-        gains=dict(document.get("gains") or {}),
-        calibration=dict(document.get("calibration") or {}),
-        sensors=tuple(dict(s) for s in document.get("sensors", ())),
         training=document.get("training"),
         heldout=(
             None
@@ -537,46 +268,8 @@ def compile_brief(run_dir: str | Path) -> RunBrief:
                 ),
             }
         ),
-        notes=tuple(notes),
-        counts={
-            "decisions": len(decisions),
-            "interventions": len(interventions),
-            "applied": sum(1 for i in interventions if i.honoured),
-            "withheld": sum(1 for i in interventions if not i.honoured),
-            "notes": len(note_rows),
-            "outcome_patches": len(outcomes),
-        },
-        evidence=_evidence(document, root, chain),
-        audit_chain=chain.as_dict(),
+        evidence=tuple(verify_receipt(root, document)[1]),
     )
-
-
-def _read_log(
-    path: Path,
-) -> tuple[list[dict[str, Any]], AuditChainVerification] | None:
-    """Every row of the append-only log, or ``None`` when there is no log.
-
-    A malformed line is **skipped and counted**, never fatal: the log is appended
-    to by a live process, so a run killed mid-write leaves a truncated last line,
-    and refusing to explain a crashed run is refusing to explain the run most
-    worth explaining.
-    """
-    if not audit_log_parts(path):
-        return None
-    result = read_audit_log(path)
-    rows = list(result.rows)
-    if result.malformed_lines:
-        rows.append(
-            {
-                "type": "note",
-                "kind": "audit.malformed",
-                "seq": -1,
-                "step": -1,
-                "count": len(result.malformed_lines),
-                "lines": list(result.malformed_lines),
-            }
-        )
-    return rows, result.chain
 
 
 def _run(document: Mapping[str, Any], contract: Mapping[str, Any]) -> BriefRun:
@@ -638,228 +331,6 @@ def _properties(document: Mapping[str, Any]) -> tuple[BriefProperty, ...]:
     return tuple(out)
 
 
-def _knobs(
-    document: Mapping[str, Any], interventions: Sequence[BriefIntervention]
-) -> tuple[BriefKnob, ...]:
-    traded = dict(document.get("traded") or {})
-    out: list[BriefKnob] = []
-    for row in traded.get("knobs", ()):
-        name = str(row.get("knob", ""))
-        envelope = tuple(row.get("envelope") or (None, None))
-        trajectory = tuple(
-            (i.step, float(i.provenance["applied"]))
-            for i in interventions
-            if i.channel == f"knob:{name}" and i.honoured and "applied" in i.provenance
-        )
-        out.append(
-            BriefKnob(
-                knob=name,
-                envelope=(envelope[0], envelope[1]),
-                default=row.get("default"),
-                final=row.get("final"),
-                writers=tuple(str(w) for w in row.get("writers", ())),
-                applied_writes=int(row.get("applied_writes") or 0),
-                shadow_writes=int(row.get("shadow_writes") or 0),
-                trajectory=trajectory,
-            )
-        )
-    return tuple(out)
-
-
-def withheld_by(write: Mapping[str, Any], decision: Mapping[str, Any]) -> str | None:
-    """Why a staged write did not reach the plant, or ``None`` if it did: its own
-    ``suppressed_by`` (slew, deadband, mode), else its decision's. A suppressed
-    write's ``applied`` is the knob's unchanged value, so this, never a row count, is
-    what separates a loop that acted from one that was recorded."""
-    return write.get("suppressed_by") or decision.get("suppressed_by")
-
-
-def _interventions(
-    decisions: Sequence[Mapping[str, Any]], outcomes: Sequence[Mapping[str, Any]]
-) -> tuple[BriefIntervention, ...]:
-    """One row per actuation attempt, joined to its outcome patch.
-
-    A decision that staged **nothing** is not an intervention — it is a tick, and
-    ``counts["decisions"]`` is where it is accounted for. Rendering every tick as
-    an intervention would bury the ones that acted.
-    """
-    generic_outcomes: dict[int, Mapping[str, Any]] = {}
-    verb_outcomes: dict[tuple[int, int], Mapping[str, Any]] = {}
-    for raw in outcomes:
-        ref_seq = int(raw["ref_seq"])
-        if raw.get("verb_index") is None:
-            generic_outcomes[ref_seq] = raw
-        else:
-            verb_outcomes[(ref_seq, int(raw["verb_index"]))] = raw
-
-    def clean(raw: Mapping[str, Any] | None) -> dict[str, Any]:
-        result = dict(raw or {})
-        result.pop("type", None)
-        return result
-
-    out: list[BriefIntervention] = []
-    for row in decisions:
-        seq = int(row.get("seq", -1))
-        generic_outcome = clean(generic_outcomes.get(seq))
-        decision = dict(row.get("decision") or {})
-        common = {
-            "seq": seq,
-            "step": int(row.get("step_decided", -1)),
-            "controller": str((row.get("controller") or {}).get("id", "")),
-            "mode": str(row.get("mode", "")),
-            "inputs": tuple(dict(i) for i in row.get("inputs", ())),
-            "cause": str(row.get("cause", "")),
-            "counterfactual": row.get("counterfactual"),
-        }
-        for write in decision.get("writes", ()):
-            write = dict(write)
-            suppressed = withheld_by(write, row)
-            out.append(
-                BriefIntervention(
-                    channel=f"knob:{write.get('knob', '')}",
-                    detail=(
-                        f"{write.get('current')} -> {write.get('applied')} "
-                        f"(requested {write.get('requested')})"
-                    ),
-                    provenance=write,
-                    honoured=suppressed is None,
-                    suppressed_by=suppressed,
-                    outcome=generic_outcome,
-                    **common,
-                )
-            )
-        for verb_index, verb in enumerate(decision.get("verbs", ())):
-            verb = dict(verb)
-            # An outcome row with ``verb_index`` names the exact verb; one with only
-            # ``ref_seq`` covers the whole decision and is the fallback.
-            verb_outcome = clean(
-                verb_outcomes.get((seq, verb_index)) or generic_outcomes.get(seq)
-            )
-            honoured = verb_outcome.get("ok") is True
-            suppressed = None
-            if not honoured:
-                suppressed = row.get("suppressed_by") or (
-                    "host confirmation failed"
-                    if verb_outcome.get("ok") is False
-                    else "confirmation missing"
-                )
-            out.append(
-                BriefIntervention(
-                    channel=f"verb:{verb.get('kind') or verb.get('name') or ''}",
-                    detail=str(verb.get("reason") or verb.get("cause") or ""),
-                    provenance=verb,
-                    honoured=honoured,
-                    suppressed_by=suppressed,
-                    outcome=verb_outcome,
-                    **common,
-                )
-            )
-        for effect in decision.get("effects", ()):
-            effect = dict(effect)
-            out.append(
-                BriefIntervention(
-                    channel=f"effect:{effect.get('kind', '')}",
-                    detail=str(effect.get("detail") or effect.get("reason") or ""),
-                    provenance=effect,
-                    honoured=bool(effect.get("applied", True)),
-                    suppressed_by=row.get("suppressed_by"),
-                    outcome=generic_outcome,
-                    **common,
-                )
-            )
-    return tuple(out)
-
-
-def _suppressions(decisions: Sequence[Mapping[str, Any]]) -> tuple[BriefSuppression, ...]:
-    """Aggregated by ``(controller, cause)`` — every withheld decision, not only
-    the ones that staged a write."""
-    seen: dict[tuple[str, str], list[int]] = {}
-    for row in decisions:
-        cause = row.get("suppressed_by")
-        if not cause:
-            continue
-        key = (str((row.get("controller") or {}).get("id", "")), str(cause))
-        seen.setdefault(key, []).append(int(row.get("step_decided", -1)))
-    return tuple(
-        BriefSuppression(
-            controller=controller,
-            cause=cause,
-            count=len(steps),
-            first_step=min(steps),
-            last_step=max(steps),
-        )
-        for (controller, cause), steps in sorted(seen.items())
-    )
-
-
-_EVENT_SUMMARIES: dict[str, str] = {
-    "preflight": "preflight verdict",
-    "run.start": "the run began",
-    "run.end": "the run ended",
-    "mode.change": "a controller's mode was changed",
-    "phase.change": "a phase boundary was crossed",
-    "rollback": "the plant was restored from a checkpoint",
-    "branch.fork": "audit history forked (a tree, never a rewrite)",
-    "resume.fork": "a resume landed behind the log's high-water mark and forked",
-    "audit.malformed": "line(s) of the log could not be parsed and were skipped",
-}
-"""Human phrasing per note kind, for the kinds the contract emits by name.
-
-Not a closed set: an unrecognised kind is rendered with its own name, because a
-graph event the host writes verbatim as a note (``host.py``'s ``apply_package``) is
-exactly the sort of thing a narration should show rather than drop."""
-
-
-def _events(notes: Sequence[Mapping[str, Any]]) -> Iterable[BriefEvent]:
-    for row in notes:
-        kind = str(row.get("kind", ""))
-        payload = {
-            k: v
-            for k, v in row.items()
-            if k not in ("type", "kind", "seq", "step", "ts", "run_id", "branch_id")
-        }
-        yield BriefEvent(
-            seq=int(row.get("seq", -1)),
-            step=int(row.get("step", -1)),
-            kind=kind,
-            summary=_EVENT_SUMMARIES.get(kind, kind.replace(".", " ")),
-            payload=payload,
-        )
-
-
-def _phases(notes: Sequence[Mapping[str, Any]]) -> tuple[BriefPhase, ...]:
-    """The phase timeline, from ``phase.change`` notes and nothing else.
-
-    ``_maybe_phase_change`` emits a note only on a *transition* and only once a
-    first phase has been seen, so the first phase's name is recoverable from the
-    first note's ``from`` field and its start step is not recorded anywhere. It is
-    reported as starting at step 0, which is the only step it can have started at:
-    the phase machine is in force from the first control point. The final phase's
-    end is left ``None`` rather than being filled with the last step seen — an
-    inferred boundary is a boundary nobody recorded.
-    """
-    changes = [r for r in notes if r.get("kind") == "phase.change"]
-    if not changes:
-        return ()
-    out: list[BriefPhase] = []
-    first = changes[0]
-    out.append(BriefPhase(name=str(first.get("from", "")), first_step=0, last_step=int(first.get("step", -1))))
-    for index, row in enumerate(changes):
-        start = int(row.get("step", -1))
-        end = int(changes[index + 1].get("step", -1)) if index + 1 < len(changes) else None
-        out.append(BriefPhase(name=str(row.get("to", "")), first_step=start, last_step=end))
-    return tuple(out)
-
-
-def _evidence(
-    document: Mapping[str, Any], root: Path, chain: AuditChainVerification
-) -> tuple[str, ...]:
-    """``verify_receipt``'s problems less the audit chain's own, which the brief
-    reports separately under ``audit_chain`` (the same log, read the same way)."""
-    chained = set(chain.problems)
-    return tuple(p for p in verify_receipt(root, document)[1] if p not in chained)
-
-
 # ---------------------------------------------------------------------------
 # rendering
 # ---------------------------------------------------------------------------
@@ -877,10 +348,9 @@ def render_brief_md(brief: RunBrief) -> list[str]:
         f"# Receipt, explained — `{run.id}`",
         "",
         (
-            f"*Compiled from `{RECEIPT_FILENAME}`"
-            + ("" if run.control == "omitted" else f" and `{AUDIT_FILENAME}`")
-            + " by `actuator explain --md`. Deterministic: no model produced any "
-            "sentence below, and every number is read from the run's own record.*"
+            f"*Compiled from `{RECEIPT_FILENAME}` by `actuator explain --md`. "
+            "Deterministic: no model produced any sentence below, and every number is "
+            "read from the run's own record.*"
         ),
         "",
         "| | |",
@@ -982,158 +452,14 @@ def render_brief_md(brief: RunBrief) -> list[str]:
         out.append(f"* `{check.get('probe')}` — {check.get('verdict')}: {check.get('reason')}")
     out += ["", f"> {gate.get('reason', '')}", ""]
 
-    out += ["## Actuated scalars", ""]
-    if not brief.knobs:
-        out += ["*No knob was declared.*", ""]
-    for knob in brief.knobs:
-        lo, hi = knob.envelope
-        out += [
-            f"### `{knob.knob}`",
-            "",
-            f"* envelope `[{lo}, {hi}]`, default `{knob.default}`, final `{knob.final}`",
-            f"* writer(s): {', '.join(knob.writers) or 'none'}",
-            f"* writes: **{knob.applied_writes} applied**, {knob.shadow_writes} shadow",
-        ]
-        if knob.trajectory:
-            path = ", ".join(f"{step}:{value:.6g}" for step, value in knob.trajectory)
-            out.append(f"* trajectory (step:value): {path}")
-        else:
-            out.append(
-                "* trajectory: **empty — nothing this controller decided reached the "
-                "plant.** Any sentence of the form \"the knob moved because…\" would "
-                "be false of this run."
-            )
-        out += [""]
-
-    out += ["## Gains in force", ""]
-    if not brief.gains:
-        out += ["*No controller declared gains.*", ""]
-    for cid, g in sorted(dict(brief.gains).items()):
-        out.append(
-            f"* `{cid}` — law `{g.get('law')}`, k_p `{g.get('k_p')}`, k_i `{g.get('k_i')}` "
-            f"← {g.get('source')}"
-        )
-    out += [""]
-
-    out += ["## Sensors", ""]
-    for sensor in brief.sensors:
-        variant = f"/{sensor.get('variant')}" if sensor.get("variant") else ""
-        out.append(
-            f"* `{sensor.get('registry')}{variant}` → wire `{sensor.get('wire')}` "
-            f"← {sensor.get('origin')}"
-        )
-    out += [""]
-
-    out += ["## Calibration (SETPOINT_CAL)", ""]
-    for key, value in sorted(dict(brief.calibration).items()):
-        out.append(f"* **{key}**: `{_cell(str(value))}`")
-    out += [""]
-
-    if brief.phases:
-        out += ["## Phases", "", "| phase | first step | last step |", "|---|---:|---:|"]
-        for phase in brief.phases:
-            out.append(f"| {phase.name} | {phase.first_step} | {phase.last_step} |")
-        out += [""]
-
-    out += ["## Timeline", "", "| seq | step | event | detail |", "|---:|---:|---|---|"]
-    for event in brief.timeline:
-        out.append(
-            f"| {event.seq} | {event.step} | {event.kind} — {event.summary} | "
-            f"{_cell(_compact(event.payload))} |"
-        )
-    out += [""]
-
-    counts = dict(brief.counts)
-    out += [
-        "## Interventions",
-        "",
-        (
-            f"{counts.get('decisions', 0)} decision record(s); "
-            f"{counts.get('interventions', 0)} actuation attempt(s), of which "
-            f"**{counts.get('applied', 0)} reached the plant** and "
-            f"{counts.get('withheld', 0)} were withheld. "
-            f"{counts.get('outcome_patches', 0)} outcome patch(es) were joined onto them."
-        ),
-        "",
-        "| seq | step | controller | mode | channel | inputs → decision | state | outcome |",
-        "|---:|---:|---|---|---|---|---|---|",
-    ]
-    for i in brief.interventions:
-        inputs = "; ".join(
-            f"{x.get('name')}={x.get('value')}@{x.get('as_of_step')}"
-            + (f" (stale {x.get('staleness')})" if x.get("staleness") else "")
-            for x in i.inputs
-        )
-        state = "applied" if i.honoured else f"withheld ({i.suppressed_by})"
-        out.append(
-            f"| {i.seq} | {i.step} | {i.controller} | {i.mode}"
-            f"{' (open_loop)' if i.counterfactual else ''} | `{i.channel}` | "
-            f"{_cell(inputs)} → {_cell(i.detail)} | {state} | "
-            f"{_cell(_outcome_cell(i.outcome))} |"
-        )
-    if not brief.interventions:
-        out.append("| | | | | | *no controller staged a write, a verb or an effect* | | |")
-    out += [""]
-
-    out += ["## Suppressions", ""]
-    if not brief.suppressions:
-        out += ["*No decision was withheld.*", ""]
-    for s in brief.suppressions:
-        out.append(
-            f"* `{s.controller}` — **{s.count}** decision(s) withheld by `{s.cause}` "
-            f"(steps {s.first_step}–{s.last_step})"
-        )
-    out += [""]
-
     out += ["## Evidence integrity", ""]
     if brief.evidence:
         out += [f"**MISMATCH.** {EVIDENCE_NOT_VERIFIED}:", ""]
         out += [f"* {problem}" for problem in brief.evidence]
     else:
         out += ["Every artifact this receipt points at re-derives the digest it recorded."]
-    chain = dict(brief.audit_chain)
-    if chain.get("problems"):
-        out += ["", "**AUDIT CHAIN MISMATCH.** Record-to-record integrity failed:", ""]
-        out += [f"* {problem}" for problem in chain["problems"]]
-    elif chain.get("status") == "verified":
-        out += [
-            "",
-            f"Audit chain verified for all {chain.get('chained_rows', 0)} parseable rows.",
-        ]
-    elif chain.get("status") == "partial":
-        out += [
-            "",
-            (
-                f"Audit chain verified for {chain.get('chained_rows', 0)} of "
-                f"{chain.get('rows', 0)} parseable rows; the record is partial."
-            ),
-        ]
-    elif chain.get("status") == "unchained":
-        out += ["", "Audit chain: the record carries no per-record chain; no chain claim is made."]
     out += [""]
     return out
-
-
-def _outcome_cell(outcome: Mapping[str, Any]) -> str:
-    """The outcome column, keeping three states three states.
-
-    ``confirmed: false`` is the host explicitly recording a FAILED confirmation —
-    negative evidence — and rendering it like a missing patch would convert an
-    answer into an absence. ``ok: false``/``error`` is failure evidence the JSON
-    brief carries and the human rendering must not drop.
-    """
-    if not outcome:
-        return "no outcome patch in this log"
-    failure = ""
-    if outcome.get("ok") is False or outcome.get("error"):
-        failure = f" — FAILED: {outcome.get('error') or 'ok=false'}"
-    confirmed = outcome.get("confirmed")
-    if confirmed is None and not failure:
-        return "patched, confirmation not recorded"
-    label = {True: "confirmed", False: "NOT confirmed", None: "unconfirmed"}[
-        True if confirmed is True else False if confirmed is False else None
-    ]
-    return f"{label}{failure}"
 
 
 def _cell(text: str) -> str:
@@ -1144,10 +470,6 @@ def _cell(text: str) -> str:
 
 def _yn(value: bool) -> str:
     return "yes" if value else "no"
-
-
-def _compact(payload: Mapping[str, Any]) -> str:
-    return ", ".join(f"{k}={v}" for k, v in sorted(payload.items()))
 
 
 # ---------------------------------------------------------------------------
@@ -1322,7 +644,7 @@ def plain_gate(document: Mapping[str, Any]) -> str:
     """The gate's verdict (``ship_gate``) as one plain sentence: whether the trained model
     did worse than the original on the checks that decide it, and so whether it can be
     exported. A blocked run whose receipt names the weights it kept (``export.kept``, their
-    identity, which ``flows.export_stage`` records and ``actuator export --export-anyway`` checks
+    identity, which ``pipeline.export_stage`` records and ``actuator export --export-anyway`` checks
     the bytes against) says they are kept and can be exported anyway, as the app's Export It
     Anyway offers them (``app.js`` ``heldBack``); "was not exported", of the run, stays true
     after they are. Any other blocked receipt kept nothing that can be exported (one with no

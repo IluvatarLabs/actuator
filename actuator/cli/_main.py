@@ -3,14 +3,13 @@
 Organizes ``actuator --help`` into 10 primary verbs up front (``ui``, ``train``, ``run``,
 ``chat``, ``export``, ``eval``, ``push``, ``merge``, ``recipes``, ``doctor``) and a clean
 ``More commands`` group for secondary utilities (``abliterate``, ``data``, ``serve``,
-``stop``, ``resume``, ``explain``, ``agent-docs``, ``validate``, ``search``, ``watch``).
+``stop``, ``resume``, ``explain``, ``agent-docs``, ``validate``, ``search``).
 """
 
 from __future__ import annotations
 
 import argparse
 import contextlib
-import difflib
 import gc
 import importlib.util
 import inspect
@@ -28,7 +27,6 @@ import tempfile
 import time
 import traceback
 from collections.abc import Mapping, Sequence
-from importlib import resources
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -139,15 +137,6 @@ DEFAULT_EVAL_MODE = "fast"
 DEFAULT_EXPORT_MODE = "adapter"
 _EXAMPLE_PREFIX = "example:"
 _RECIPE_FILENAME = "recipe.yaml"
-_DEFAULT_GOALS = ("auto", "sft", "dpo", "orpo", "kto", "grpo", "distill", "reward")
-_DEFAULT_PRESETS = ("fast", "balanced", "best", "low-memory")
-_DEFAULT_PRESET_MODES = ("fast", "balanced", "best")
-_DEFAULT_PRESET_ABOUT = {
-    "fast": "quick 20-step sanity check",
-    "balanced": "default coherent training recipe",
-    "best": "multi-epoch training with best-checkpoint selection",
-    "low-memory": "4-bit NF4 QLoRA + paged 8-bit AdamW for smaller GPUs",
-}
 
 _FILES = f"{', '.join(rows.SUFFIXES[:-1])} or {rows.SUFFIXES[-1]}"
 
@@ -181,32 +170,12 @@ MORE_COMMANDS: tuple[tuple[str, str], ...] = (
     (agent_docs_cli.COMMAND, agent_docs_cli.HELP),
     ("validate", "validate a YAML recipe without loading models or using a GPU"),
     ("search", "search training hyperparameters with Optuna and report the best candidate"),
-    ("watch", "follow a run's live event log"),
 )
 """Secondary and utility commands shown under ``More commands`` in ``actuator --help``."""
 
 COMMANDS: tuple[tuple[str, str], ...] = (*PRIMARY_COMMANDS, *MORE_COMMANDS)
 _PRIMARY_NAMES = frozenset(name for name, _ in PRIMARY_COMMANDS)
 _MORE_NAMES = frozenset(name for name, _ in MORE_COMMANDS)
-
-
-def _load_named() -> Any:
-    """Import ``actuator.recipes.named`` lazily (graceful fallback if unavailable)."""
-    try:
-        from actuator.recipes import named
-
-        return named
-    except (ImportError, ModuleNotFoundError):
-        return None
-
-
-def _load_train_constants() -> tuple[tuple[str, ...], str]:
-    try:
-        from actuator.recipes.train import EXAMPLE, GOALS
-
-        return tuple(GOALS), str(EXAMPLE)
-    except (ImportError, ModuleNotFoundError):
-        return _DEFAULT_GOALS, _EXAMPLE_PREFIX
 
 
 class _GroupedHelpFormatter(argparse.HelpFormatter):
@@ -333,36 +302,14 @@ def _add_v2_execution_flags(parser: argparse.ArgumentParser, *, is_train: bool) 
     )
 
 
-def _add_fallback_train_flags(parser: argparse.ArgumentParser) -> None:
-    """Register core training override flags when ``recipes.named`` is unavailable."""
-    group = parser.add_argument_group("training overrides")
-    existing = {opt for action in parser._actions for opt in action.option_strings}
-    specs: tuple[tuple[str, dict[str, Any]], ...] = (
-        ("--engine", {"dest": "training.engine", "default": argparse.SUPPRESS, "choices": ("actuator", "unsloth", "trl", "mlx")}),
-        ("--steps", {"dest": "budget.steps", "type": int, "default": argparse.SUPPRESS}),
-        ("--epochs", {"dest": "budget.epochs", "type": float, "default": argparse.SUPPRESS}),
-        ("--quant", {"dest": "quantization", "default": argparse.SUPPRESS}),
-        ("--learning-rate", {"dest": "training.learning_rate", "type": float, "default": argparse.SUPPRESS}),
-        ("--max-length", {"dest": "training.max_length", "type": int, "default": argparse.SUPPRESS}),
-        ("--per-device-train-batch-size", {"dest": "training.per_device_train_batch_size", "type": int, "default": argparse.SUPPRESS}),
-        ("--gradient-accumulation-steps", {"dest": "training.gradient_accumulation_steps", "type": int, "default": argparse.SUPPRESS}),
-        ("--lora-r", {"dest": "lora.r", "type": int, "default": argparse.SUPPRESS}),
-        ("--lora-alpha", {"dest": "lora.alpha", "type": int, "default": argparse.SUPPRESS}),
-        ("--lora-dropout", {"dest": "lora.dropout", "type": float, "default": argparse.SUPPRESS}),
-        ("--save-steps", {"dest": "training.save_steps", "type": int, "default": argparse.SUPPRESS}),
-        ("--system-prompt", {"dest": "transform.system_prompt", "default": argparse.SUPPRESS}),
-    )
-    for flag_name, kwargs in specs:
-        if flag_name not in existing:
-            group.add_argument(flag_name, **kwargs)
-
-
 def build_parser() -> argparse.ArgumentParser:
-    goals, _ = _load_train_constants()
-    named_mod = _load_named()
-    presets = named_mod.available() if named_mod is not None else _DEFAULT_PRESETS
-    preset_modes = named_mod.modes() if named_mod is not None else _DEFAULT_PRESET_MODES
-    default_preset = named_mod.DEFAULT if named_mod is not None else "balanced"
+    from actuator.recipes import named as named_mod
+    from actuator.recipes.train import GOALS
+
+    goals = tuple(GOALS)
+    presets = named_mod.available()
+    preset_modes = named_mod.modes()
+    default_preset = named_mod.DEFAULT
 
     parser = _Parser(
         prog="actuator",
@@ -461,7 +408,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     lengths = train.add_mutually_exclusive_group()
     for name in presets:
-        about_text = named_mod.about(name) if named_mod is not None else _DEFAULT_PRESET_ABOUT.get(name, name)
+        about_text = named_mod.about(name)
         (lengths if name in preset_modes else train).add_argument(
             f"--{name}",
             dest="recipes",
@@ -480,7 +427,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="REWARD",
         help=(
-            "reward for GRPO prompts: verifier:multidoc, trl:accuracy_reward, format-invariants, "
+            "reward for GRPO prompts: env:math-verify, trl:accuracy_reward, format-invariants, "
             "judge:<model>, or FILE.py:FUNCTION (comma-separated, optional =WEIGHT)"
         ),
     )
@@ -501,10 +448,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="with --dry-run: print structured JSON preview (recipe, settings, estimate, refusal)",
     )
     _add_v2_execution_flags(train, is_train=True)
-    if named_mod is not None:
-        named_mod.add_flags(train)
-    else:
-        _add_fallback_train_flags(train)
+    named_mod.add_flags(train)
 
     run = sub.add_parser("run", help=help_of["run"], allow_abbrev=False)
     run.add_argument("recipe", help="path to a recipe YAML (or catalog recipe id)")
@@ -514,11 +458,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-cache",
         action="store_true",
         help="re-measure the reference even if a cached baseline matches",
-    )
-    run.add_argument(
-        "--live",
-        action="store_true",
-        help="follow the run live in this terminal, then print its Verdict",
     )
     run.add_argument(
         "--new-run-id",
@@ -544,7 +483,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--category",
         default=None,
         metavar="CAT",
-        help="filter by category (sft, vision, preference, rl, distill, transform)",
+        help="filter by category (sft, vision, preference, rl, distill)",
     )
     recipes_list.add_argument("--json", dest="as_json", action="store_true", help="emit JSON")
     recipes_fetch = recipes_sub.add_parser("fetch", help="print or copy a catalog YAML recipe")
@@ -597,9 +536,6 @@ def build_parser() -> argparse.ArgumentParser:
     search_cli = _search_cli()
     search = sub.add_parser("search", help=help_of["search"])
     search_cli.add_arguments(search)
-
-    watch = sub.add_parser("watch", help=help_of["watch"])
-    watch.add_argument("report", help="a run's report directory")
 
     # Shared GPU / FSDP / verbosity flags
     for p in (train, run):
@@ -928,7 +864,6 @@ def _command(argv: list[str] | None) -> int:
         agent_docs_cli.COMMAND: agent_docs_cli.run,
         "validate": _cmd_validate,
         "search": lambda a: _search_cli().run(a),
-        "watch": _cmd_watch,
     }
     try:
         try:
@@ -966,7 +901,7 @@ def _command(argv: list[str] | None) -> int:
             )
             return EXIT_CRASH
         return code
-    except KeyboardInterrupt as exc:
+    except KeyboardInterrupt:
         if args.command not in _STOPPED_BY_CTRL_C:
             raise
         if getattr(args, "dry_run", False):
@@ -977,7 +912,7 @@ def _command(argv: list[str] | None) -> int:
                 break
             except KeyboardInterrupt:
                 continue
-        if not isinstance(exc, _RunStopped) and not launch.inside_launch():
+        if not launch.inside_launch():
             for line in _stopped(args):
                 print(line)
         return _end_by_ctrl_c()
@@ -994,42 +929,19 @@ _QUIET = ("train", "run", "resume", "export", chat_cli.COMMAND)
 _STOPPED_BY_CTRL_C = ("train", "run", "resume")
 
 
-class _RunStopped(KeyboardInterrupt):
-    """Ctrl-C in ``run --live``, whose child already printed its status."""
-
-
 def _stopped(args: Any) -> list[str]:
     """What Ctrl-C left of a run and how to resume it."""
     import yaml
 
     from actuator.cli import launch
-
-    try:
-        from actuator.recipes.pipeline import (
-            ADAPTER_DIR,
-            PHASES_FILE,
-            PROGRESS_FILE,
-            RUN_ARTIFACTS,
-            SCORED_EXPORT,
-            TRAINED_FILE,
-        )
-    except ImportError:
-        try:
-            from actuator.recipes.flows import (
-                ADAPTER_DIR,
-                PHASES_FILE,
-                PROGRESS_FILE,
-                RUN_ARTIFACTS,
-                SCORED_EXPORT,
-                TRAINED_FILE,
-            )
-        except ImportError:
-            ADAPTER_DIR = "adapter"
-            PHASES_FILE = "phases.jsonl"
-            PROGRESS_FILE = "metrics.jsonl"
-            RUN_ARTIFACTS = ("receipt.json", "audit.jsonl", "metrics.jsonl", "trained.json")
-            SCORED_EXPORT = "export-native.scoring"
-            TRAINED_FILE = "trained.json"
+    from actuator.recipes.pipeline import (
+        ADAPTER_DIR,
+        PHASES_FILE,
+        PROGRESS_FILE,
+        RUN_ARTIFACTS,
+        SCORED_EXPORT,
+        TRAINED_FILE,
+    )
 
     folder = getattr(args, "claimed", None)
     if folder is None or not folder.is_dir() or not any(folder.iterdir()):
@@ -1134,98 +1046,25 @@ def _end_by_ctrl_c() -> int:
 
 
 # ---------------------------------------------------------------------------
-# Catalog discovery (uses actuator.recipes.catalog when present, else reads index.json)
+# Catalog discovery
 # ---------------------------------------------------------------------------
 
 
-def _catalog_root() -> Path | None:
-    """Locate ``recipes/catalog`` either in packaged wheel data or in the repository tree."""
-    try:
-        packaged = Path(str(resources.files("actuator.recipes") / "catalog_data"))
-        if (packaged / "index.json").is_file():
-            return packaged
-    except Exception:
-        pass
-    repo_catalog = Path(__file__).resolve().parents[2] / "recipes" / "catalog"
-    if (repo_catalog / "index.json").is_file():
-        return repo_catalog
-    cwd_catalog = Path.cwd() / "recipes" / "catalog"
-    if (cwd_catalog / "index.json").is_file():
-        return cwd_catalog
-    return None
-
-
 def _list_catalog_entries(category: str | None = None) -> tuple[list[dict[str, Any]], list[str]]:
-    """Return ``(entries, categories)`` from ``actuator.recipes.catalog`` or ``index.json``."""
-    try:
-        from actuator.recipes.catalog import list_catalog
+    """Return ``(entries, categories)`` from ``actuator.recipes.catalog``."""
+    from actuator.recipes.catalog import list_catalog
 
-        entries = list(list_catalog(category=category))
-        cats = sorted({str(e.get("category", "")) for e in entries if e.get("category")})
-        return entries, cats
-    except (ImportError, ModuleNotFoundError):
-        pass
-
-    root = _catalog_root()
-    if root is None:
-        raise ActuatorRefusal(
-            "The production recipe catalog (recipes/catalog/index.json) was not found in this installation."
-        )
-    data = json.loads((root / "index.json").read_text(encoding="utf-8"))
-    categories = list(data.get("categories") or ())
-    recipes_list = list(data.get("recipes") or ())
-    if category is not None:
-        wanted = category.strip().lower()
-        if categories and wanted not in categories:
-            raise ActuatorRefusal(
-                f"Unknown catalog category {category!r}. Available categories: {', '.join(categories)}."
-            )
-        recipes_list = [r for r in recipes_list if str(r.get("category", "")).lower() == wanted]
-    return recipes_list, categories
+    entries = list(list_catalog(category=category))
+    cats = sorted({str(e.get("category", "")) for e in entries if e.get("category")})
+    return entries, cats
 
 
 def _fetch_catalog_text(recipe_id: str) -> tuple[str, str]:
     """Return ``(canonical_id, yaml_text)`` for ``recipe_id``."""
-    try:
-        from actuator.recipes.catalog import fetch_catalog
+    from actuator.recipes.catalog import fetch_catalog
 
-        content = fetch_catalog(recipe_id, dest=None)
-        if isinstance(content, Path):
-            return recipe_id, content.read_text(encoding="utf-8")
-        if isinstance(content, str):
-            return recipe_id, content
-    except (ImportError, ModuleNotFoundError):
-        pass
-
-    entries, _ = _list_catalog_entries(None)
-    cleaned = recipe_id.strip().removesuffix(".yaml")
-    match = next((e for e in entries if e.get("id") == cleaned), None)
-    if match is None:
-        stem_matches = [e for e in entries if str(e.get("id", "")).rsplit("/", 1)[-1] == cleaned]
-        if len(stem_matches) == 1:
-            match = stem_matches[0]
-        elif len(stem_matches) > 1:
-            ids = ", ".join(str(e["id"]) for e in stem_matches)
-            raise ActuatorRefusal(
-                f"Catalog id {recipe_id!r} is ambiguous; pick one of: {ids}."
-            )
-    if match is None:
-        all_ids = [str(e.get("id", "")) for e in entries]
-        close = difflib.get_close_matches(cleaned, all_ids, n=3, cutoff=0.4)
-        hint = f" Did you mean: {', '.join(close)}?" if close else ""
-        raise ActuatorRefusal(
-            f"Unknown catalog recipe {recipe_id!r}.{hint} Run `actuator recipes list` to see all recipes."
-        )
-
-    root = _catalog_root()
-    assert root is not None
-    rel = str(match.get("path", "")).removeprefix("recipes/catalog/")
-    yaml_path = root / rel
-    if not yaml_path.is_file():
-        yaml_path = root / f"{match['id']}.yaml"
-    if not yaml_path.is_file():
-        raise ActuatorRefusal(f"Catalog recipe file for {match['id']!r} is missing at {yaml_path}.")
-    return str(match["id"]), yaml_path.read_text(encoding="utf-8")
+    path = fetch_catalog(recipe_id, dest=None)
+    return recipe_id, path.read_text(encoding="utf-8")
 
 
 def _cmd_recipes(args: Any) -> int:
@@ -1270,25 +1109,20 @@ def _cmd_recipes(args: Any) -> int:
         return EXIT_OK
 
     # Default `actuator recipes` (no subcommand): show named presets + catalog hint
-    named_mod = _load_named()
-    if named_mod is not None:
-        names = named_mod.available()
-        print(
-            f"  named presets: actuator train --recipe NAME (or --NAME); "
-            f"{named_mod.DEFAULT} is the default"
+    from actuator.recipes import named as named_mod
+
+    names = named_mod.available()
+    print(
+        f"  named presets: actuator train --recipe NAME (or --NAME); "
+        f"{named_mod.DEFAULT} is the default"
+    )
+    width = max(map(len, names))
+    for name in names:
+        keys = " ".join(
+            f"{key}={named_mod.as_yaml(value)}" for key, value in named_mod.read(name).items()
         )
-        width = max(map(len, names))
-        for name in names:
-            keys = " ".join(
-                f"{key}={named_mod.as_yaml(value)}" for key, value in named_mod.read(name).items()
-            )
-            print(f"    {name:<{width}}  {named_mod.about(name)}  [{keys}]")
-    else:
-        width = max(map(len, _DEFAULT_PRESETS))
-        print("  named presets: actuator train --recipe NAME (or --NAME); balanced is the default")
-        for name in _DEFAULT_PRESETS:
-            print(f"    {name:<{width}}  {_DEFAULT_PRESET_ABOUT[name]}")
-    print("  production catalog: actuator recipes list [--category sft|vision|preference|rl|distill|transform]")
+        print(f"    {name:<{width}}  {named_mod.about(name)}  [{keys}]")
+    print("  production catalog: actuator recipes list [--category sft|vision|preference|rl|distill]")
     print("  fetch a recipe:     actuator recipes fetch <id> [--out recipe.yaml]")
     return EXIT_OK
 
@@ -1395,86 +1229,20 @@ def _cmd_validate(args: Any) -> int:
     if "merge_method" in parsed:
         return _validate_mergekit(parsed, recipe_path)
 
-    recipe: Any = None
-    report: Any = None
-    try:
-        from actuator.recipes.schema import load_recipe
+    from actuator.recipes.pipeline import validate_document
+    from actuator.recipes.schema import load_recipe
 
-        recipe = load_recipe(recipe_path)
-        try:
-            from actuator.recipes.pipeline import validate_document
+    recipe = load_recipe(recipe_path)
+    _, report = validate_document(recipe)
 
-            _, report = validate_document(recipe)
-        except ImportError:
-            try:
-                from actuator.recipes.flows import validate_document
-
-                _, report = validate_document(recipe)
-            except ImportError:
-                report = None
-    except ModuleNotFoundError:
-        recipe = _namespace_recipe_from_dict(parsed, source=str(recipe_path))
-
-    for line in render_validation(recipe, report=report):
+    ok = getattr(report, "ok", True) if report is not None else True
+    notes = _processor_note(recipe) if ok else []  # no note under a failed check
+    for line in render_validation(recipe, report=report, notes=notes):
         print(line)
     if getattr(args, "verbose", False):
         print("\n  PARSED RECIPE")
         print(yaml.safe_dump(parsed, sort_keys=False))
-    ok = getattr(report, "ok", True) if report is not None else True
     return EXIT_OK if ok else EXIT_REFUSED
-
-
-def _namespace_recipe_from_dict(raw: Mapping[str, Any], *, source: str) -> Any:
-    """Minimal validated structural view of a recipe YAML when schema module is unavailable."""
-    model = raw.get("model")
-    if not isinstance(model, str) or not model.strip():
-        raise ActuatorRefusal(f"{source}: missing required string key 'model'.")
-    transform_raw = raw.get("transform")
-    if not isinstance(transform_raw, Mapping):
-        raise ActuatorRefusal(f"{source}: missing required mapping key 'transform'.")
-    kind = str(transform_raw.get("kind", "sft"))
-    dataset = transform_raw.get("dataset")
-    environment = transform_raw.get("environment")
-    if not dataset and not environment:
-        raise ActuatorRefusal(f"{source}: transform must set 'dataset' or 'environment'.")
-    budget_raw = dict(raw.get("budget") or {})
-    training_raw = dict(raw.get("training") or {})
-    eval_raw = dict(raw.get("eval") or {}) if isinstance(raw.get("eval"), Mapping) else {}
-    export_raw = dict(raw.get("export") or {}) if isinstance(raw.get("export"), Mapping) else {}
-    run_raw = dict(raw.get("run") or {})
-    return argparse.Namespace(
-        source=source,
-        model=model,
-        quantization=raw.get("quantization"),
-        lora=raw.get("lora"),
-        transform=argparse.Namespace(
-            kind=kind,
-            dataset=dataset,
-            environment=environment,
-            backend=str(transform_raw.get("backend", "trl")),
-        ),
-        budget=argparse.Namespace(
-            steps=budget_raw.get("steps"),
-            epochs=budget_raw.get("epochs"),
-        ),
-        trainer_settings=argparse.Namespace(
-            engine=training_raw.get("engine", "actuator"),
-            device=training_raw.get("device"),
-            dtype=training_raw.get("dtype"),
-            select_best=bool(training_raw.get("select_best", False)),
-            use_vllm=bool(training_raw.get("use_vllm", False)),
-            vllm_mode=training_raw.get("vllm_mode", "colocate"),
-        ),
-        run=argparse.Namespace(id=run_raw.get("id", "run"), seed=run_raw.get("seed", 0)),
-        eval_mode=raw.get("eval_mode") or eval_raw.get("mode") or DEFAULT_EVAL_MODE,
-        strict_gate=bool(raw.get("strict_gate", eval_raw.get("strict_gate", False))),
-        export_mode=raw.get("export_mode") or export_raw.get("format") or DEFAULT_EXPORT_MODE,
-        canary=bool(raw.get("canary", eval_raw.get("canary", False))),
-        judge=raw.get("judge"),
-        control=raw.get("control"),
-        preserve=list(raw.get("preserve") or ()),
-        report=str(raw.get("report", "runs/run")),
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -1539,154 +1307,6 @@ def _inject_v2_document_fields(
     return doc
 
 
-def _infer_goal_from_local_file(data_spec: str) -> str:
-    """Best-effort local data shape detection for read-only dry-run fallback."""
-    if data_spec.startswith(("env:", "vf:", "harbor:")):
-        return "grpo"
-    path = Path(data_spec).expanduser()
-    if data_spec.startswith(_EXAMPLE_PREFIX):
-        name = data_spec.removeprefix(_EXAMPLE_PREFIX)
-        if "dpo" in name:
-            return "dpo"
-        if "kto" in name:
-            return "kto"
-        if "grpo" in name:
-            return "grpo"
-        return "sft"
-    if not path.is_file():
-        return "sft"
-    try:
-        first_row: dict[str, Any] | None = None
-        if path.suffix.lower() == ".jsonl":
-            for line in path.read_text(encoding="utf-8").splitlines():
-                if line.strip():
-                    obj = json.loads(line)
-                    if isinstance(obj, dict):
-                        first_row = obj
-                        break
-        elif path.suffix.lower() == ".json":
-            obj = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(obj, list) and obj and isinstance(obj[0], dict):
-                first_row = obj[0]
-        if first_row is not None:
-            keys = set(first_row)
-            if {"chosen", "rejected"} <= keys:
-                return "dpo"
-            if {"prompt", "completion", "label"} <= keys:
-                return "kto"
-            if "prompt" in keys and not ({"completion", "response", "messages", "output", "text"} & keys):
-                return "grpo"
-    except Exception:
-        pass
-    return "sft"
-
-
-def _dry_run_fallback(
-    args: Any,
-    *,
-    out: Path,
-    eval_mode: str,
-    strict_gate: bool,
-    export_mode: str,
-    canary: bool,
-    judge: str | None,
-    control: dict[str, Any] | None,
-    preview: dict[str, Any] | None,
-) -> int:
-    """Strictly read-only recipe synthesis used when ``actuator.recipes.train`` is unavailable."""
-    import yaml
-
-    data_source = args.data[0]
-    goal = args.goal if args.goal != "auto" else _infer_goal_from_local_file(data_source)
-    presets = list(args.recipes or ())
-    low_mem = "low-memory" in presets
-    full = bool(getattr(args, "full_finetuning", False))
-    model = args.model or "Qwen/Qwen3-4B"
-    engine = getattr(args, "training.engine", "actuator")
-
-    is_env = data_source.startswith(("env:", "vf:", "harbor:"))
-    transform: dict[str, Any] = {"kind": goal}
-    if is_env:
-        transform["environment"] = data_source
-    else:
-        transform["dataset"] = data_source
-    if getattr(args, "reward", None):
-        transform["reward"] = args.reward
-    if getattr(args, "teacher", None):
-        transform["teacher_model"] = args.teacher
-
-    budget: dict[str, Any] = {}
-    if hasattr(args, "budget.steps"):
-        budget["steps"] = getattr(args, "budget.steps")
-    elif hasattr(args, "budget.epochs"):
-        budget["epochs"] = getattr(args, "budget.epochs")
-    elif "fast" in presets:
-        budget["steps"] = 20
-    elif "best" in presets:
-        budget["epochs"] = 3
-    else:
-        budget["epochs"] = 1
-
-    default_lr = 1e-5 if goal in ("dpo", "kto", "orpo") else (5e-6 if goal == "grpo" else (2e-5 if full else 2e-4))
-    training: dict[str, Any] = {
-        "engine": engine,
-        "learning_rate": getattr(args, "training.learning_rate", default_lr),
-        "lr_scheduler_type": "cosine",
-        "weight_decay": 0.01,
-        "max_length": getattr(args, "training.max_length", 2048),
-        "per_device_train_batch_size": getattr(args, "training.per_device_train_batch_size", 2),
-        "gradient_accumulation_steps": getattr(args, "training.gradient_accumulation_steps", 4),
-        "save_steps": getattr(args, "training.save_steps", 100),
-        "save_total_limit": 2,
-    }
-    if low_mem:
-        training["optim"] = "paged_adamw_8bit"
-        training["gradient_checkpointing"] = True
-
-    doc: dict[str, Any] = {
-        "run": {"id": out.name, "seed": 42},
-        "model": model,
-    }
-    if low_mem and not full:
-        doc["quantization"] = getattr(args, "quantization", "nf4")
-    elif hasattr(args, "quantization") and not full:
-        doc["quantization"] = getattr(args, "quantization")
-    if not full:
-        doc["lora"] = {
-            "r": getattr(args, "lora.r", 16),
-            "alpha": getattr(args, "lora.alpha", 16),
-            "dropout": getattr(args, "lora.dropout", 0.0),
-            "targets": "all-linear",
-        }
-    doc["transform"] = transform
-    doc["budget"] = budget
-    doc["training"] = training
-    doc = _inject_v2_document_fields(
-        doc,
-        eval_mode=eval_mode,
-        strict_gate=strict_gate,
-        export_mode=export_mode,
-        canary=canary,
-        judge=judge,
-        control=control,
-    )
-    doc["report"] = str(out)
-    text = yaml.safe_dump(doc, sort_keys=False)
-    if preview is not None:
-        preview.update(
-            recipe=text,
-            settings=[],
-            split=None,
-            command=shlex.join(["actuator", "run", str(out / _RECIPE_FILENAME), "--out", str(out)]),
-            out=str(out),
-            estimate=None,
-        )
-        return EXIT_OK
-    print(text, end="")
-    print("# Dry run (read-only): nothing was written to disk. Save as recipe.yaml and run: actuator run recipe.yaml")
-    return EXIT_OK
-
-
 def _train(args: Any, preview: dict[str, Any] | None = None) -> int:
     """Compile and run ``actuator train`` (strictly read-only when ``--dry-run`` is set)."""
     from actuator.cli import launch
@@ -1736,44 +1356,21 @@ def _train(args: Any, preview: dict[str, Any] | None = None) -> int:
                 f"or pass --overwrite to replace it. Nothing was written."
             )
 
-    named_mod = _load_named()
-    typed_map = named_mod.typed(args) if named_mod is not None else {}
+    from actuator.recipes import memory, named as named_mod, pipeline as _pipe_mod
+    from actuator.recipes.schema import parse_recipe
+    from actuator.recipes.train import (
+        FULL_FINETUNING_WHY,
+        RECIPE_FILENAME,
+        compile_train,
+        render_recipe,
+        settings,
+    )
+
+    typed_map = named_mod.typed(args)
     resumed = typed_map.get("training.resume_from_checkpoint")
 
-    try:
-        from actuator.recipes import memory
-        from actuator.recipes.schema import parse_recipe
-        from actuator.recipes.train import (
-            FULL_FINETUNING_WHY,
-            RECIPE_FILENAME,
-            compile_train,
-            render_recipe,
-            settings,
-        )
-    except ModuleNotFoundError as exc:
-        if args.dry_run:
-            return _dry_run_fallback(
-                args,
-                out=out,
-                eval_mode=eval_mode,
-                strict_gate=strict_gate,
-                export_mode=export_mode,
-                canary=canary,
-                judge=judge,
-                control=control,
-                preview=preview,
-            )
-        raise ActuatorRefusal(
-            f"Unable to load Actuator's recipe engine ({exc}). Nothing was written."
-        ) from None
-
-    try:
-        from actuator.recipes import pipeline as _pipe_mod
-    except ImportError:
-        from actuator.recipes import flows as _pipe_mod
-
-    refuse_unresumable = getattr(_pipe_mod, "refuse_unresumable", None)
-    validate_document = getattr(_pipe_mod, "validate_document", None)
+    refuse_unresumable = _pipe_mod.refuse_unresumable
+    validate_document = _pipe_mod.validate_document
 
     try:
         if resumed is not None and refuse_unresumable is not None:
@@ -2164,14 +1761,7 @@ _CHECKPOINT = re.compile(r"^checkpoint-(\d+)$")
 
 
 def _last_checkpoint(folder: Path) -> Path | None:
-    try:
-        from actuator.recipes.pipeline import whole_checkpoint
-    except ImportError:
-        try:
-            from actuator.recipes.flows import whole_checkpoint
-        except ImportError:
-            def whole_checkpoint(path: Path) -> bool:
-                return (path / "trainer_state.json").is_file()
+    from actuator.recipes.pipeline import whole_checkpoint
 
     found = [
         (int(match.group(1)), child)
@@ -2319,17 +1909,21 @@ def _mps_available() -> bool | None:
     return mps_available()
 
 
-def _refuse_unavailable(recipe: Any, *, runs: bool = True) -> None:
+def _refuse_unavailable(recipe: Any, *, runs: bool = True, read_hub: bool = True) -> None:
     """This machine's refusals of ``recipe``. ``runs``: the engine must be installed (a run); a
     dry run only validates, and the base install, with no engine, still gives its plan (the
-    app's preview says whether the engine is installed, ``_preview_plan``)."""
-    named_mod = _load_named()
+    app's preview says whether the engine is installed, ``_preview_plan``). ``read_hub=False``:
+    skip uncached Hugging Face Hub downloads (datasets, configs, tokenizers, attention kernels)
+    and Arrow cache writes (used by ``actuator run --dry-run``)."""
+    from actuator.recipes import named as named_mod
     engine = getattr(getattr(recipe, "trainer_settings", None), "engine", None)
     try:
         if engine == "mlx":
             from actuator.adapters.mlx import mlx_missing, mlx_unavailable
 
-            problem = mlx_unavailable(recipe)
+            problem = (
+                mlx_unavailable(recipe) if read_hub else mlx_unavailable(recipe, read_hub=False)
+            )
             if problem is not None:
                 raise mlx_missing(recipe) or ActuatorRefusal(problem)
         if importlib.util.find_spec("torch") is None or importlib.util.find_spec("trl") is None:
@@ -2340,18 +1934,19 @@ def _refuse_unavailable(recipe: Any, *, runs: bool = True) -> None:
             raise refusal(engine)
         from actuator.adapters.trl.appliance import refuse_unavailable
 
-        refuse_unavailable(recipe)
+        if read_hub:
+            refuse_unavailable(recipe)
+        else:
+            refuse_unavailable(recipe, read_hub=False)
     except ActuatorRefusal as exc:
         text, record = str(exc), getattr(recipe, "named_recipes", None)
         names, typed = ((), {}) if record is None else (record.names, record.overrides)
-        sources: list[str] = []
-        if named_mod is not None:
-            sources += [
-                f"named recipe {name} (--{name})"
-                for name in names
-                if any(key in text for key in named_mod.read(name))
-            ]
-            sources += [named_mod.flag(key) for key in typed if key in text]
+        sources: list[str] = [
+            f"named recipe {name} (--{name})"
+            for name in names
+            if any(key in text for key in named_mod.read(name))
+        ]
+        sources += [named_mod.flag(key) for key in typed if key in text]
         verb = "sets" if len(sources) == 1 else "set"
         prefix = f"{' and '.join(sources)} {verb} what follows: " if sources else ""
         raise _written(exc, prefix) from None
@@ -2536,22 +2131,14 @@ def _cmd_run(args: Any) -> int:
             early_stop=early_stop,
         )
 
-    if getattr(args, "live", False):
-        from actuator.cli.live import run_live
-        from actuator.recipes.schema import load_recipe
-
-        report = Path(args.out or load_recipe(args.recipe).report) / (args.new_run_id or "")
-        code = run_live(args.argv, report)
-        if code == -signal.SIGINT:
-            raise _RunStopped
-        if code == EXIT_REFUSED:
-            relay_refusal()
-        return code if code >= 0 else EXIT_CRASH
-
     from actuator.cli import launch
     from actuator.recipes.schema import load_recipe
 
-    processes = None if launch.inside_launch() else (getattr(args, "gpus", None) or 1)
+    raw_gpus = getattr(args, "gpus", None)
+    gpus = 1 if raw_gpus is None else raw_gpus
+    if not launch.inside_launch() and gpus < 1:
+        launch.check_gpus(raw_gpus)
+    processes = None if launch.inside_launch() else gpus
     recipe = load_recipe(args.recipe, processes=processes)
     recipe = _apply_cli_overrides_to_recipe(
         recipe,
@@ -2579,7 +2166,6 @@ def _cmd_run(args: Any) -> int:
             anyway. The split is written into the run's folder as it starts."""
             args.held_out = pipeline.plan_held_out(recipe)
             if plain and not by_train:
-                gpus = getattr(args, "gpus", None) or 1
                 for line in _plan(recipe, run_dir, None, gpus, held=args.held_out):
                     print(line, flush=True)
             elif not by_train:
@@ -2743,23 +2329,41 @@ def _cmd_run_dry_run(
         raw["report"] = str(args.out)
 
     said: list[str] = []
-    try:
-        from actuator.recipes import pipeline
-        from actuator.recipes.schema import parse_recipe
+    from actuator.cli import launch
+    from actuator.recipes import pipeline
+    from actuator.recipes.schema import parse_recipe
 
-        recipe = parse_recipe(raw, source=str(recipe_path))
-        pipeline.validate_document(recipe, processes=getattr(args, "gpus", None) or 1)
-        # What the run will judge: the rows of a file here are read and cut as the run cuts
-        # them (a check asked for and impossible is refused now); a Hub dataset is read when
-        # the run starts.
-        held = pipeline.plan_held_out(recipe, read_hub=False)
-        said = [
-            *pipeline.check_summary(recipe, held),
-            *pipeline.outside_calls(recipe, held),
-            *_processor_note(recipe),
-        ]
-    except ModuleNotFoundError:
-        _namespace_recipe_from_dict(raw, source=str(recipe_path))
+    raw_gpus = getattr(args, "gpus", None)
+    gpus = 1 if raw_gpus is None else raw_gpus
+    offload = bool(getattr(args, "fsdp_offload", False))
+    if gpus < 1:
+        try:
+            launch.check_gpus(raw_gpus)
+        except ActuatorRefusal as exc:
+            raise _written(exc) from None
+    recipe = parse_recipe(raw, source=str(recipe_path), processes=gpus)
+    # Every refusal the run makes before its download, in the run's order
+    # (launch._run_single_process, launch._relaunch): this machine's launch and memory fit,
+    # the document, then the engine's own checks (trainer_args against the method's TRL
+    # config, the levers, the device), without downloading Hub datasets or kernels, as
+    # `actuator train --dry-run` makes them (_train_dry_run), its notes on stderr so that
+    # stdout is the YAML.
+    with contextlib.redirect_stdout(sys.stderr):
+        try:
+            launch.check(recipe, gpus, fsdp_offload=offload, read_hub=False)
+        except ActuatorRefusal as exc:
+            raise _written(exc) from None
+        pipeline.validate_document(recipe, processes=gpus)
+        _refuse_unavailable(recipe, runs=False, read_hub=False)
+    # What the run will judge: the rows of a file here are read and cut as the run cuts
+    # them (a check asked for and impossible is refused now); a Hub dataset is read when
+    # the run starts.
+    held = pipeline.plan_held_out(recipe, read_hub=False)
+    said = [
+        *pipeline.check_summary(recipe, held),
+        *pipeline.outside_calls(recipe, held),
+        *_processor_note(recipe),
+    ]
 
     print(yaml.safe_dump(raw, sort_keys=False), end="")
     for line in said:
@@ -2774,17 +2378,39 @@ PROCESSOR_NOTE = (
     "model; for real training, use a computer with an NVIDIA graphics card or an Apple silicon Mac."
 )
 
+MAC_PROCESSOR_NOTE = (
+    "On this Mac this recipe runs on the processor, not the Mac's graphics, because it names no "
+    "device. It works but is slow, and it is not recommended for more than the built-in sample or "
+    "the smallest model. To use the Mac's graphics, add `device: mps` and `dtype: float32` under "
+    "`training:`, or use the Mac's own engine (`engine: mlx`) where the recipe allows it; "
+    "`actuator train` chooses one of these by itself."
+)
+
 
 def _processor_note(recipe: Any) -> list[str]:
-    """:data:`PROCESSOR_NOTE` where the run trains on the processor because this computer has no
-    graphics card it can train on (``hardware.detect`` gives ``cpu``: no NVIDIA driver, or every
-    card hidden by ``CUDA_VISIBLE_DEVICES``), by :func:`_plan`'s own rule for where it trains;
-    else nothing (a graphics card, or this Mac through mlx or ``training.device: mps``)."""
+    """The standing note where the run trains on the processor, by :func:`_plan`'s own rule for
+    where it trains: :data:`PROCESSOR_NOTE` where this computer has no graphics card it can train
+    on (``hardware.detect`` gives ``cpu``: no NVIDIA driver, or every card hidden by
+    ``CUDA_VISIBLE_DEVICES``); :data:`MAC_PROCESSOR_NOTE` on an Apple Silicon Mac where the
+    recipe's engine is not mlx and it declares no ``training.device`` (the general engine then
+    trains on the processor: ``appliance.appliance_device`` takes MPS only when declared; a
+    recipe declaring ``device: cpu`` chose the processor and is told nothing); else nothing (a
+    graphics card, this Mac through mlx or ``training.device: mps``, or the unsloth engine,
+    which ``engine.unavailable`` refuses off an NVIDIA GPU before it trains). Stdlib and
+    ``hardware`` only, so the recipe check (``actuator validate``, ``POST /v0/validate``) says
+    it without torch."""
     from actuator.recipes import hardware
 
     settings = getattr(recipe, "trainer_settings", None)
-    mac = getattr(settings, "engine", None) == "mlx" or getattr(settings, "device", None) == "mps"
-    return [PROCESSOR_NOTE] if not mac and hardware.detect().kind == "cpu" else []
+    device = getattr(settings, "device", None)
+    if getattr(settings, "engine", None) in ("mlx", "unsloth") or device == "mps":
+        return []
+    kind = hardware.detect().kind
+    if kind == "cpu":
+        return [PROCESSOR_NOTE]
+    if kind == "mps" and device is None:
+        return [MAC_PROCESSOR_NOTE]
+    return []
 
 
 def _plan(
@@ -2853,19 +2479,13 @@ def _run(args: Any, recipe: Any) -> int:
 
     if not launch.inside_launch():
         return launch.relaunch(args, recipe)
-    from actuator.recipes.flows import run_recipe
+    from actuator.recipes.pipeline import run_recipe
 
     return run_recipe(args)
 
 
 def _discard_untrained(owned: dict[str, Any], run_dir: Path) -> None:
-    try:
-        from actuator.recipes.pipeline import RUN_ARTIFACTS
-    except ImportError:
-        try:
-            from actuator.recipes.flows import RUN_ARTIFACTS
-        except ImportError:
-            RUN_ARTIFACTS = ("receipt.json", "audit.jsonl", "metrics.jsonl", "trained.json")
+    from actuator.recipes.pipeline import RUN_ARTIFACTS
 
     if (
         not any((run_dir / name).exists() for name in RUN_ARTIFACTS)
@@ -2875,46 +2495,8 @@ def _discard_untrained(owned: dict[str, Any], run_dir: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# watch / stop / doctor / explain
+# stop / doctor / explain
 # ---------------------------------------------------------------------------
-
-
-def _cmd_watch(args: Any) -> int:
-    from actuator.audit.narrate import AUDIT_FILENAME
-    from actuator.cli.live import watch
-
-    try:
-        from actuator.recipes.pipeline import REFUSED_FILE
-    except ImportError:
-        try:
-            from actuator.recipes.flows import REFUSED_FILE
-        except ImportError:
-            REFUSED_FILE = "refused.txt"
-
-    report = Path(args.report)
-    if not report.is_dir():
-        raise ActuatorRefusal(
-            f"{report} is not a directory. `actuator watch` follows a run's report directory."
-        )
-    receipt, refused = report / "receipt.json", report / REFUSED_FILE
-    watch(
-        report / AUDIT_FILENAME,
-        out=sys.stdout,
-        tty=sys.stdout.isatty(),
-        done=lambda: receipt.is_file() or refused.is_file(),
-    )
-    if receipt.is_file():
-        return _cmd_explain(argparse.Namespace(run_dir=str(report), as_plain=True))
-    if refused.is_file():
-        print(f"The run was refused and ended with no receipt ({refused}):")
-        for line in render_refusal(ActuatorRefusal(refused.read_text(encoding="utf-8").strip())):
-            print(line)
-        return EXIT_REFUSED
-    print(
-        f"The gate is decided after training, when the receipt is written: "
-        f"actuator explain {report} --plain"
-    )
-    return EXIT_OK
 
 
 def _cmd_stop(args: Any) -> int:
@@ -3265,13 +2847,7 @@ def _cmd_explain(args: Any) -> int:
 
         subject = "the run"
         if not has_receipt:
-            try:
-                from actuator.recipes.pipeline import REFUSED_FILE
-            except ImportError:
-                try:
-                    from actuator.recipes.flows import REFUSED_FILE
-                except ImportError:
-                    REFUSED_FILE = "refused.txt"
+            from actuator.recipes.pipeline import REFUSED_FILE
 
             refused = run_dir / REFUSED_FILE
             if refused.is_file():
@@ -3282,9 +2858,9 @@ def _cmd_explain(args: Any) -> int:
         if as_json or as_md:
             brief = narrate.compile_brief(args.run_dir)
             document = read_receipt(args.run_dir)
-            problems = [*brief.evidence, *dict(brief.audit_chain).get("problems", ())]
+            problems = list(brief.evidence)
             payload, lines = brief.as_dict(), narrate.render_brief_md(brief)
-            where_json = "'evidence' and 'audit_chain' in the emitted document"
+            where_json = "'evidence' in the emitted document"
         else:
             document = read_receipt(args.run_dir)
             checked, problems = verify_receipt(args.run_dir, document)

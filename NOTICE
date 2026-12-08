@@ -10,7 +10,6 @@ Public License, version 3 only (the file COPYING; SPDX: AGPL-3.0-only):
   actuator/ui/static/   Actuator Studio, the web interface (built)
   desktop/              the Actuator desktop app
   tests/server/         tests of the server
-  tests/ui/             tests of the web interface
 
 Most source files in those parts also say so on their first lines; the list
 above is what decides. Everything else, including the command line, the Python

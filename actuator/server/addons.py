@@ -42,7 +42,7 @@ from actuator import engine
 from actuator.adapters import llmcompressor
 from actuator.doors import heretic
 from actuator.errors import ActuatorRefusal, installer_command
-from actuator.server.jobs import EventBus, ShutdownSignal, Stopping, _now
+from actuator.server.jobs import EventBus, ShutdownSignal, Stopping
 from actuator.server.learned import Learned
 
 
@@ -54,22 +54,36 @@ class AddonSpec:
     category: str
     modules: tuple[str, ...]
     packages: tuple[str, ...]
-    bundled_desktop: bool = False
+    linux_modules: tuple[str, ...] = ()
+    unavailable: Callable[[], str | None] | None = None
     program: Callable[[], Path] | None = None
     """A program in an environment of its own (``engine.program``), which the add-on makes
-    and fills with Actuator's extra named as the add-on, as ``scripts/install.sh`` does; it is
-    installed when the program is there."""
+    and fills from ``packages`` or Actuator's extra named as the add-on, as ``scripts/install.sh``
+    does; it is installed when the program is there."""
+
+
+def _linux_x86_64_only(title: str) -> Callable[[], str | None]:
+    """Return a platform guard restricting an add-on to x86_64 Linux."""
+
+    def _check() -> str | None:
+        if platform.system() == "Linux" and platform.machine().lower() in ("x86_64", "amd64"):
+            return None
+        return (
+            f"{title} trains on NVIDIA GPUs and installs on x86_64 Linux only "
+            f"(this computer is {platform.system()} {platform.machine()})."
+        )
+
+    return _check
 
 
 ADDON_CATALOG: tuple[AddonSpec, ...] = (
     AddonSpec(
         name="documents",
         title="Documents Reader",
-        description="Convert PDF, Word (.docx), PowerPoint (.pptx), and Excel (.xlsx) files into training examples.",
+        description="Convert PDF, Word (.docx), Markdown (.md, .markdown), and plain text (.txt) files into training examples.",
         category="Data",
         modules=("markitdown",),
         packages=("markitdown[docx,pdf]>=0.1.9,<0.2",),
-        bundled_desktop=True,
     ),
     AddonSpec(
         name="merge",
@@ -85,7 +99,7 @@ ADDON_CATALOG: tuple[AddonSpec, ...] = (
         description="Directional refusal removal (abliteration) for open models.",
         category="Transforms",
         modules=(),
-        packages=(),
+        packages=(heretic.INSTALL_SPEC,),
         # Its own environment: heretic holds Optuna below 5 and the engine's search needs 5.
         program=heretic.program,
     ),
@@ -102,18 +116,24 @@ ADDON_CATALOG: tuple[AddonSpec, ...] = (
     AddonSpec(
         name="unsloth",
         title="Unsloth Engine",
-        description="Optional alternative training engine for text and vision models.",
+        description="Optional alternative training engine for text and vision models (x86_64 Linux with NVIDIA GPU).",
         category="Engines",
         modules=("unsloth",),
-        packages=("unsloth>=2026.11",),
+        packages=("unsloth>=2026.11; platform_system == 'Linux' and platform_machine == 'x86_64'",),
+        unavailable=_linux_x86_64_only("Unsloth Engine"),
     ),
     AddonSpec(
         name="rl",
         title="Agentic RL & Verifiers",
-        description="Multi-turn RL environments, verifiers adapter, and vLLM rollout engine.",
+        description="Multi-turn RL environments, verifiers adapter, math verification, and vLLM rollout engine (vLLM on Linux).",
         category="Training",
-        modules=("verifiers",),
-        packages=("verifiers",),
+        modules=("verifiers", "math_verify"),
+        linux_modules=("vllm",),
+        packages=(
+            "vllm>=0.15; platform_system == 'Linux'",
+            "math-verify>=0.5.2",
+            "verifiers",
+        ),
     ),
     AddonSpec(
         name="track",
@@ -307,7 +327,8 @@ _NAME = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
 def _applies(requirement: str) -> bool | None:
     """Whether ``requirement``'s marker holds here (``True`` without one); ``None`` where it has
     one and ``packaging`` is not installed to read it."""
-    _, _, marker = requirement.partition(" ; ")
+    _, _, raw_marker = requirement.partition(";")
+    marker = raw_marker.strip()
     if not marker:
         return True
     try:
@@ -345,12 +366,20 @@ def _check_installed(spec: AddonSpec) -> tuple[bool, str | None]:
     """Return ``(installed, version_or_path)`` using fast metadata/spec checks."""
     if spec.program is not None:
         return spec.program().is_file(), None
+    required = spec.modules + (spec.linux_modules if platform.system() == "Linux" else ())
     found_versions: list[str] = []
-    for mod in spec.modules:
+    for mod in required:
         if importlib.util.find_spec(mod) is not None:
             ver = None
             for dist_name in (mod, mod.replace("_", "-"), *spec.packages):
-                pkg = dist_name.split("[")[0].split(">")[0].split("<")[0].split("=")[0].strip()
+                pkg = (
+                    dist_name.partition(";")[0]
+                    .split("[")[0]
+                    .split(">")[0]
+                    .split("<")[0]
+                    .split("=")[0]
+                    .strip()
+                )
                 if not pkg:
                     continue
                 try:
@@ -359,8 +388,8 @@ def _check_installed(spec: AddonSpec) -> tuple[bool, str | None]:
                 except importlib.metadata.PackageNotFoundError:
                     continue
             found_versions.append(ver or "installed")
-    if len(found_versions) == len(spec.modules):
-        return True, found_versions[0]
+    if len(found_versions) == len(required):
+        return True, found_versions[0] if found_versions else None
     return False, None
 
 
@@ -371,7 +400,7 @@ def _own_environment(spec: AddonSpec) -> list[list[str]]:
     and this environment's torch where it has one, so both run one build (``--torch-backend``
     as the engine's)."""
     assert spec.program is not None
-    packages = engine.requirements(extra=spec.name)
+    packages = list(spec.packages) if spec.packages else (engine.requirements(extra=spec.name) or [])
     if not packages:
         flag = f"--with-{'llmcompressor' if spec.name == 'vllm-export' else spec.name}"
         raise ActuatorRefusal(
@@ -405,8 +434,6 @@ class InstallRecord:
     install_id: str
     addon: str
     status: str = "installing"  # installing | installed | failed
-    started_at: str = field(default_factory=_now)
-    finished_at: str | None = None
     exit_code: int | None = None
     error: str | None = None
     lines: list[str] = field(default_factory=list)
@@ -476,7 +503,8 @@ class AddonManager:
             "ready": installed or engine.unavailable() is None,
             "version": None,
             "status": status,
-            "bundled_desktop": False,
+            "available": True,
+            "unavailable_reason": None,
             "packages": engine.requirements() or [],
             "install_id": record.install_id if record else None,
             "error": record.error if record and not installed else None,
@@ -497,6 +525,7 @@ class AddonManager:
             installed, version = _check_installed(spec)
             rec = records.get(spec.name)
             status = "installed" if installed else (rec.status if rec else "not_installed")
+            reason = spec.unavailable() if spec.unavailable is not None else None
             result.append(
                 {
                     "name": spec.name,
@@ -506,9 +535,10 @@ class AddonManager:
                     "installed": installed,
                     "version": version,
                     "status": status,
-                    "bundled_desktop": spec.bundled_desktop,
+                    "available": reason is None,
+                    "unavailable_reason": reason,
                     "packages": list(spec.packages)
-                    if spec.program is None
+                    if spec.packages or spec.program is None
                     else engine.requirements(extra=spec.name) or [],
                     "install_id": rec.install_id if rec else None,
                     "error": rec.error if rec and not installed else None,
@@ -530,7 +560,11 @@ class AddonManager:
             return [list(self._command_builder(spec))]
         if spec.program is not None:
             return _own_environment(spec)
-        packages = list(spec.packages)
+        packages = [
+            pkg.partition(";")[0].strip() if _applies(pkg) is True else pkg
+            for pkg in spec.packages
+            if _applies(pkg) is not False
+        ]
         backend: list[str] = []
         if spec is ENGINE:
             requirements = engine.requirements()
@@ -555,6 +589,10 @@ class AddonManager:
             raise ActuatorRefusal(
                 f"Unknown add-on {name!r}; available add-ons are {sorted(ADDONS_BY_NAME)}"
             )
+        if spec.unavailable is not None:
+            reason = spec.unavailable()
+            if reason is not None:
+                raise ActuatorRefusal(reason, code="addon_unavailable")
         if spec is ENGINE:
             installed, version = self._engine_installed(), None
         else:
@@ -623,7 +661,6 @@ class AddonManager:
                 record.error = str(exc) if isinstance(exc, (OSError, ActuatorRefusal)) else (
                     f"{type(exc).__name__}: {exc}"
                 )
-                record.finished_at = _now()
             self._emit(record, str(exc))
             self._finished(spec)
             self._events.publish(
@@ -635,7 +672,6 @@ class AddonManager:
         self._finished(spec)
         with self._lock:
             record.exit_code = code
-            record.finished_at = _now()
             if code == 0:
                 record.status = "installed"
                 record.error = None

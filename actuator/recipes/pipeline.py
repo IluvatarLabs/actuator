@@ -124,7 +124,6 @@ __all__ = [
     "reference_cache_dir",
     "reference_was_cached",
     "refuse_before_spending",
-    "refuse_sampling_request",
     "refuse_unavailable_engine",
     "unmade_check",
     "refuse_unresumable",
@@ -229,8 +228,6 @@ class ValidationReport:
     ok: bool = True
     warnings: tuple[str, ...] = ()
     errors: tuple[str, ...] = ()
-    findings: tuple[Any, ...] = ()
-    advisories: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -354,7 +351,7 @@ def _phase(
         stream.write(json.dumps(row) + "\n")
 
 
-def reference_cache_dir(run_dir: Path, report_root: Path) -> Path:
+def reference_cache_dir(report_root: Path) -> Path:
     """Shared directory holding content-addressed reference measurements."""
     return Path(report_root)
 
@@ -444,15 +441,6 @@ def refuse_unavailable_engine(recipe: ApplianceRecipe) -> None:
         reason = mlx_unavailable(recipe)
         if reason is not None:
             raise mlx_missing(recipe) or FlowError(f"{reason} Nothing was run.")
-
-
-def refuse_sampling_request(recipe: Any, qualify_every: int | None) -> None:
-    """Refuse unsupported mid-run calibration sampling flags if supplied."""
-    if qualify_every is not None:
-        raise FlowError(
-            "Mid-run sensor qualification sampling (--qualify-every) has been removed; "
-            "configure optional ML-native control under the recipe's control: section instead."
-        )
 
 
 # ---------------------------------------------------------------------------
@@ -2938,7 +2926,6 @@ def _record_launched_refusal(
 
 def _begin_stage(recipe: ApplianceRecipe, args: Any) -> Path | None:
     validate_document(recipe)
-    refuse_sampling_request(recipe, getattr(args, "qualify_every", None))
     if recipe.transform.backend == "trl" and _engine(recipe) != "mlx":
         from actuator.adapters.trl.appliance import refuse_unavailable
 
@@ -3281,7 +3268,7 @@ def _after_training(
 
     packs = {name: load_pack(name) for name in dict.fromkeys(recipe.probes) if is_pack(name)}
     scorers = _scorers(recipe, packs)
-    cache_dir = reference_cache_dir(run_dir, Path(getattr(args, "out", None) or recipe.report))
+    cache_dir = reference_cache_dir(Path(getattr(args, "out", None) or recipe.report))
     reference = baseline(recipe, packs, cache_dir, scorers=scorers, log=log)
 
     if staged_record is None:

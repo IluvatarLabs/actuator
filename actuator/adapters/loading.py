@@ -194,19 +194,152 @@ def _patch_kernels_telemetry() -> None:
     ku._get_hf_api = _get_hf_api
 
 
+_SAID_HUB_KERNELS: set[str] = set()
+"""The Hub kernel failures this process has reported (:func:`_say_hub_kernels_skipped`)."""
+
+
+def _hub_kernels_where_asked() -> None:
+    """Every model loads with Hugging Face Hub kernels off unless its load asks for them
+    (``use_kernels: true`` or a ``kernel_config``), treating omitted or ``None`` ``use_kernels``
+    (without ``kernel_config``) as ``False``, as transformers loaded every model up to 5.20.
+
+    transformers 5.15.1 to 5.20.1 read a ``from_pretrained`` without ``use_kernels`` as ``False``
+    (5.15.1 ``modeling_utils.py:4125``); 5.26.0 reads it as ``True`` wherever the ``kernels``
+    package is installed and ``USE_HUB_KERNELS`` does not say no (``modeling_utils.py:4224``,
+    ``:4415-4423``), and ``[cuda]`` installs ``kernels`` for padding-free batching. Kernelized
+    there, every RMSNorm takes Liger's Hub kernel (``integrations/hub_kernels.py:236-242``) before
+    Actuator's fast path is installed, so the fast path's own norm finds every norm's forward
+    already replaced and fuses none, and the run is that much slower; a kernel whose shared
+    library cannot be mapped ended the run (:func:`_run_without_failed_hub_kernels`). So the
+    default is put back where the load does not name it, the rule Axolotl adopted with its move to
+    transformers 5.25.1 ("from_pretrained kernelizes by default; keep hub kernels opt-in",
+    ``loaders/model.py``, commit ``08476b1e``, ``model_kwargs.setdefault("use_kernels", False)``)
+    and Unsloth Studio keeps (``USE_HUB_KERNELS=NO``,
+    ``studio/backend/utils/transformers_version.py:469-471``). The keyword rather than the
+    environment variable, which would also stop the kernels transformers' modeling code loads
+    itself (``lazy_load_kernel``, ``hub_kernels.py:456-463``). Kernels that come from an installed
+    package (flash-linear-attention's gated delta rule for a hybrid model, ``causal_conv1d``) are
+    picked by the modeling code without Hub kernels (``use_kernel_func_from_hub_with_fallback``,
+    ``hub_kernels.py:566-603``), and the padding-free FlashAttention kernel is loaded by name
+    (``load_and_register_attn_kernel``), neither of which this keyword gates. Every load in the
+    process goes through ``PreTrainedModel.from_pretrained``, the Auto classes' too, so the
+    default is set there, once."""
+    import functools
+
+    try:
+        from transformers import PreTrainedModel
+    except ImportError:
+        return
+    original = getattr(PreTrainedModel.__dict__.get("from_pretrained"), "__func__", None)
+    if original is None or getattr(original, "_actuator_patched", False):
+        return
+
+    @functools.wraps(original)
+    def from_pretrained(cls: Any, *args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("use_kernels") is None and kwargs.get("kernel_config") is None:
+            kwargs["use_kernels"] = False
+        return original(cls, *args, **kwargs)
+
+    from_pretrained._actuator_patched = True  # type: ignore[attr-defined]
+    PreTrainedModel.from_pretrained = classmethod(from_pretrained)  # type: ignore[assignment]
+
+
+def _run_without_failed_hub_kernels() -> None:
+    """A model whose prebuilt Hugging Face Hub kernel cannot load runs without Hub kernels, and
+    the run says so once, rather than ending.
+
+    A model loads with Hub kernels only where its load asks (:func:`_hub_kernels_where_asked`;
+    ``model_args.use_kernels: true``), and on transformers 5.26 each later ``model.train()`` or
+    ``model.eval()`` kernelizes such a model again for the new mode (``kernels_mode``,
+    ``modeling_utils.py:4839-4854``, ``:5092-5099``), which downloads and imports each layer's
+    kernel then. transformers asks the
+    ``kernels`` library to keep a layer's own code where its kernel cannot load
+    (``KernelizeFallback.ALL``, ``integrations/hub_kernels.py:541-544``), but kernels 0.19.1 (and
+    its main branch at commit ``d80ea99f``) keeps it only on ``FileNotFoundError``
+    (``_internals/layer/layer.py:689-700``): a kernel whose shared library cannot be mapped (a
+    Hugging Face cache on a drive mounted ``noexec``) raises ``ImportError`` out of
+    ``model.train()`` and the run ended as an internal error. So
+    ``PreTrainedModel.set_use_kernels``, the one call every one of those kernelizations goes
+    through (``from_pretrained``, the mode setter), is wrapped, as Axolotl wraps the same method
+    for its own kernelize repairs
+    (``monkeypatch/kernelize_fixes.py:44-65``): where turning kernels on fails, the model is put
+    back on transformers' own code for every layer with transformers' own reset
+    (``reset_kernels``, ``modeling_utils.py:3926-3949``, which also leaves ``use_kernels`` off, so
+    no later mode switch tries again), the failure is printed once as a note, and the run goes on
+    without Hub kernels. Any exception counts, as transformers counts any exception from
+    loading a Hub attention kernel as that kernel failing to load
+    (``integrations/hub_kernels.py:420-426``) and as this module treats flash-linear-attention's
+    import below. Nothing is wrapped where transformers has no ``reset_kernels`` (5.15.1 has
+    none, and loads Hub kernels only where asked, ``use_kernels`` defaulting to ``False``, as
+    5.17 and 5.20 do too): there a model uses them only where a recipe asks
+    (``model_args.use_kernels``), and a failure stays the error it was."""
+    import functools
+
+    try:
+        from transformers import PreTrainedModel
+    except ImportError:
+        return
+    original = getattr(PreTrainedModel, "set_use_kernels", None)
+    if (
+        original is None
+        or getattr(original, "_actuator_patched", False)
+        or not hasattr(PreTrainedModel, "reset_kernels")
+    ):
+        return
+
+    @functools.wraps(original)
+    def set_use_kernels(self: Any, use_kernels: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return original(self, use_kernels, *args, **kwargs)
+        except Exception as why:  # noqa: BLE001 - any failure of an optional kernel
+            if not use_kernels:
+                raise
+            self.reset_kernels()
+            _say_hub_kernels_skipped(why)
+            return None
+
+    set_use_kernels._actuator_patched = True  # type: ignore[attr-defined]
+    PreTrainedModel.set_use_kernels = set_use_kernels
+
+
+def _say_hub_kernels_skipped(why: BaseException) -> None:
+    """The one note a run prints, in the first process of a launch, when a Hub kernel could not
+    be loaded (:func:`_run_without_failed_hub_kernels`); each distinct failure once."""
+    import os
+
+    notes = " ".join(str(note) for note in getattr(why, "__notes__", ()))
+    error = f"{type(why).__name__}: {why}" + (f" ({notes})" if notes else "")
+    if error in _SAID_HUB_KERNELS or int(os.environ.get("RANK", "0")) != 0:
+        return
+    _SAID_HUB_KERNELS.add(error)
+    from actuator.cli._render import labelled
+
+    said = (
+        f"A prebuilt kernel from the Hugging Face Hub could not be loaded here, so the model "
+        f"runs without Hub kernels, on transformers' own code for every layer: {error}"
+    )
+    for line in labelled("Note", [said]):
+        print(line, flush=True)
+
+
 def _original_kernels() -> None:
     """Make optional kernels findable and fix ``DO_NOT_TRACK=1`` compatibility before
     transformers imports a model's file.
 
     1. Patches ``kernels.utils._get_hf_api`` when present so ``DO_NOT_TRACK=1`` never sends an
        illegal trailing-space User-Agent header.
-    2. Imports ``fla.ops.gated_delta_rule`` when ``flash-linear-attention`` is available on CUDA
+    2. Loads every model with Hub kernels off unless its load names ``use_kernels``
+       (:func:`_hub_kernels_where_asked`), and runs a model that asked for them without them, and
+       says so once, where one cannot load (:func:`_run_without_failed_hub_kernels`).
+    3. Imports ``fla.ops.gated_delta_rule`` when ``flash-linear-attention`` is available on CUDA
        so hybrid linear-attention models discover the fast kernels instead of the pure-PyTorch
        fallback."""
     import importlib
     import warnings
 
     _patch_kernels_telemetry()
+    _hub_kernels_where_asked()
+    _run_without_failed_hub_kernels()
 
     try:
         from transformers.utils import is_flash_linear_attention_available
@@ -226,10 +359,8 @@ def _original_kernels() -> None:
         )
         return
     # Generation's one-token step asks for recurrent_gated_delta_rule, which fla 0.4 names
-    # fused_recurrent_gated_delta_rule: the same arguments transformers passes (q, k, v, g, beta,
-    # initial_state, output_final_state, use_qk_l2norm_in_kernel, cu_seqlens) and the same return,
-    # (output, final state). Bound under the name looked up, as Unsloth binds it
-    # (unsloth_zoo temporary_patches/fla_vendor.py:778-812).
+    # fused_recurrent_gated_delta_rule with the same signature and return value (output, final_state).
+    # Alias it under the name transformers expects.
     if not hasattr(rule, "recurrent_gated_delta_rule") and hasattr(
         rule, "fused_recurrent_gated_delta_rule"
     ):
@@ -240,9 +371,8 @@ def dequantized(config: Any) -> dict[str, Any]:
     """The ``from_pretrained`` option that loads a checkpoint stored in MXFP4 unpacked to full
     precision, for the checkpoint whose configuration is ``config``; empty for any other.
 
-    transformers' own route, the one Axolotl's gpt-oss recipes take (``Mxfp4Config(dequantize=
-    True)``): passed beside a checkpoint whose ``quantization_config`` is MXFP4, it sets the
-    checkpoint's config to dequantize (transformers 5.15.1 ``quantizers/auto.py:260-266``), the
+    transformers' own route (``Mxfp4Config(dequantize=True)``): passed beside a checkpoint whose
+    ``quantization_config`` is MXFP4, it sets the checkpoint's config to dequantize, the
     experts' weights are unpacked as they load (``quantizers/quantizer_mxfp4.py:289-303``), and the
     loaded model's config no longer carries a quantization config (``quantizers/base.py:187-190``,
     ``:196-206``). The model still keeps the weight conversions of that load, which a save would
@@ -262,20 +392,14 @@ def dequantized(config: Any) -> dict[str, Any]:
     return {"quantization_config": Mxfp4Config(dequantize=True)}
 
 
-def packed_mxfp4_class() -> type:
-    """The parameter a checkpoint's MXFP4 expert stack is held in when :func:`packed_mxfp4` loads
-    it: Unsloth's ``Mxfp4ExpertParam`` (unsloth_zoo 2026.11.8 ``mxfp4_dequant.py:431-510``),
-    reimplemented. A frozen ``torch.nn.Parameter`` whose data are the checkpoint's own uint8
+def _build_packed_mxfp4() -> type:
+    """The parameter subclass holding a checkpoint's MXFP4 expert stack when :func:`packed_mxfp4`
+    loads it. A frozen ``torch.nn.Parameter`` whose data are the checkpoint's own uint8
     blocks, ``(experts, out, in / 32, 16)``, two values a byte, with their uint8 ``scales``
     ``(experts, out, in / 32)`` beside them; ``logical_shape`` is the ``(experts, in, out)`` the
-    model's experts read, and :meth:`dequantize` gives it, by transformers' own unpacking
-    (``integrations/mxfp4.py`` ``convert_moe_packed_tensors``, which returns that layout,
-    ``:257-313``). A device move keeps the type and moves the scales with it; nothing casts its
-    bytes. Made on first use, since this module does not import torch."""
-    return _build_packed_mxfp4()
-
-
-def _build_packed_mxfp4() -> type:
+    model's experts read, and :meth:`dequantize` unpacks via transformers'
+    ``convert_moe_packed_tensors``. A device move keeps the type and moves the scales with it;
+    nothing casts its bytes. Built lazily on first use, since this module does not import torch."""
     global _PACKED_MXFP4
     if _PACKED_MXFP4 is not None:
         return _PACKED_MXFP4
@@ -337,22 +461,13 @@ def is_packed_mxfp4(value: Any) -> bool:
 
 
 def packed_mxfp4() -> Any:
-    """For the load inside it, with :func:`dequantized`'s option, a checkpoint stored in MXFP4
-    keeps its experts packed as stored, each stack a :func:`packed_mxfp4_class` parameter, where
-    transformers would unpack them to 16 bits as they load: Unsloth's
-    ``keep_mxfp4_experts_packed`` (unsloth_zoo 2026.11.8 ``temporary_patches/mxfp4.py:76-100``,
-    ``:466-592``, its ``dequantize_convertops`` for transformers 5.1 to 5.22), which hands the
-    blocks and scales back as the parameter where transformers' MXFP4 dequantizing conversion
-    (``integrations/mxfp4.py:111-124``) would unpack them (``:527-529``). transformers 5.15.1
-    takes the parameter as it is: it compares a loaded tensor's shape with the module's only
-    without a quantizer (``core_model_loading.py:1352``), and the MXFP4 quantizer is there.
+    """Context manager keeping an MXFP4 checkpoint's expert tensors packed as stored during
+    ``from_pretrained`` (wrapping blocks and scales in :func:`_build_packed_mxfp4` instead of
+    dequantizing to 16-bit inside transformers' ``dequantize_convertops``).
 
-    transformers' allocator warmup, which would reserve each stack at its unpacked size, is
-    skipped for the model, as the expert pass skips it (``appliance._experts_in_4bit``; Unsloth
-    counts the packed stack at 17/32 of a byte a value instead, ``mxfp4.py:192-215``).
-
-    ``None`` where the pin's conversion is not the one this replaces (its parameters other than
-    ``(blocks, scales)``), so the caller loads as before. Both are put back when the load ends."""
+    Skips transformers' allocator warmup so the loader does not pre-reserve unpacked 16-bit
+    expert buffers. Returns ``None`` if transformers' conversion signature differs from
+    ``(blocks, scales)``, falling back to normal loading. Restores both hooks on exit."""
     import contextlib
     import inspect
 

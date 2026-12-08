@@ -59,7 +59,7 @@ verdict = actuator.evaluate(
 
 # Merge or remove refusals with automatic Verdict (merge needs the [merge] extra and the models
 # its YAML names; abliterate needs heretic's environment: sh scripts/install.sh --source . --with-heretic)
-merged = actuator.merge("recipes/catalog/transform/merge-slerp-qwen3-8b.yaml", out="runs/merged")
+merged = actuator.merge("examples/merge/merge-slerp-qwen3-8b.yaml", out="runs/merged")
 ablit = actuator.abliterate("Qwen/Qwen3-8B", out="runs/abliterated")
 ```
 
@@ -121,62 +121,14 @@ actuator agent-docs
 
 ---
 
-## 5. Long-Context Inference, Sparse Attention & QSA Fastpath
-
-Actuator includes zero-retraining sparse attention, an adaptive stdlib-only long-context client, and an exact memory-bounded QSA fastpath. Every utility offers named presets up front while exposing all underlying knobs for custom tuning.
-
-### 5.1 Open-DBSA Sparse Attention (`OpenDBSAConfig`, `enable_open_dbsa`, `disable_open_dbsa`)
-
-Attach block-sparse attention and optional CPU KV offloading to any Hugging Face dense or hybrid decoder model for **24 GB long-context inference and no-grad evaluation** without retraining (Open-DBSA's Triton FlashAttention kernel is forward-only and is not used for gradient-bearing training — use `engine_args.fast_qsa: true` for sparse long-context training):
-
-```python
-from transformers import AutoModelForCausalLM
-from actuator import OpenDBSAConfig, disable_open_dbsa, enable_open_dbsa
-
-model = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-7B-Instruct", torch_dtype="auto", device_map="auto")
-
-# Start from a named preset and override any underlying parameter
-cfg = OpenDBSAConfig.preset("balanced", min_sparse_len=4096)
-report = enable_open_dbsa(model, cfg)
-print(report["modules"], report["active"])
-
-# Restore the model's original attention hooks cleanly when finished
-disable_open_dbsa(model)
-```
-
-Available presets (`OpenDBSAConfig.preset_names()`):
-
-| Preset | Key Settings | Best For |
-| --- | --- | --- |
-| `balanced` (alias `consumer_24gb`) | `block_n=64`, `top_k_blocks=118`, `bulk_block_n=64`, `bulk_top_k=118`, `sink_blocks=2`, `local_blocks=8`, `skip_first_n_attn_layers=2`, `top_p=0.98` | Balanced 128K accuracy and memory fit on 24 GB GPUs |
-| `equal8k_fast` | `block_n=64`, `top_k_blocks=118`, `bulk_block_n=64`, `bulk_top_k=118`, `sink_blocks=2`, `local_blocks=8`, `skip_first_n_attn_layers=0`, `top_p=None` | Maximum attention speed with fixed top-k coarse-block routing |
-| `recall_fine` | `block_n=8`, `top_k_blocks=512`, `bulk_block_n=64`, `bulk_top_k=32`, `sink_blocks=16`, `local_blocks=64`, `skip_first_n_attn_layers=0`, `top_p=None` | Fine-block retrieval and needle recall |
-| `cpu_offload_1m` | Same routing as `balanced` plus `cpu_offload=True`, `gpu_index_max_len=262144` | 256K to 1M contexts with CPU-pinned KV storage |
-
-Full `OpenDBSAConfig` parameters (every field can be passed directly or overridden on `.preset(...)`):
-
-| Field | Default | Description |
-| --- | --- | --- |
-| `block_m` | `64` | Query tile size for bulk sparse prefill |
-| `block_n` | `8` | Fine KV block size for tail and decode routing |
-| `top_k_blocks` | `512` | Remote fine blocks selected per KV head |
-| `bulk_block_n` | `64` | Coarse KV block size for bulk prefill |
-| `bulk_top_k` | `32` | Remote coarse blocks selected per query block during bulk prefill |
-| `sink_blocks` | `16` | Leading blocks (in units of `block_n`) always retained as attention sinks |
-| `local_blocks` | `64` | Trailing blocks (in units of `block_n`) always retained as local window |
-| `tail_tokens` | `128` | Final prompt query tokens routed with fine-block attention during prefill |
-| `cpu_offload` | `False` | Store full KV tensors in pinned host RAM and gather only selected blocks to GPU |
-| `gpu_index_max_len` | `262144` | Max sequence length keeping the int8 routing index on GPU before demoting to CPU |
-| `min_sparse_len` | `4096` | Sequence length threshold at or below which exact dense attention runs directly |
-| `skip_first_n_attn_layers` | `0` | Leading full-attention layers left as exact dense attention |
-| `top_p` | `None` | Optional cumulative routing probability threshold in `(0.0, 1.0]` (`None` uses fixed top-k) |
-
-### 5.2 Adaptive Long-Context Router (`LongContextConfig`, `LongContextClient`)
+## 5. Adaptive Long-Context Router (`LongContextConfig`, `LongContextClient`)
 
 `LongContextClient` is a stdlib-only OpenAI-compatible client (works with vLLM, `llama-server`, Ollama, or hosted endpoints) supporting four execution modes (`mode="auto"`, `"direct"`, `"hybrid"`, and `"native_repl"`) and three named presets (`LongContextConfig.preset_names()`):
 
 - `mode="auto"` *(default on `LongContextConfig`)*: routes automatically to `direct` when the estimated prompt fits inside `native_context_tokens` and switches to `hybrid` when it exceeds `native_context_tokens`.
 - `mode="direct"`, `mode="native_repl"`, `mode="hybrid"`: explicitly force one execution strategy regardless of prompt length.
+
+**What the model's code can reach (`hybrid` and `native_repl`).** In `mode="hybrid"` and `mode="native_repl"`, and in `mode="auto"` whenever the input is estimated above `native_context_tokens` (where it switches to `hybrid`), the client runs Python that the model wrote, in a separate Python process on your computer, under your user account. Before it runs, the code is checked for blocked attribute names and for changes to Python's built-ins; the process starts without your environment variables, in a temporary folder that holds only the document, with limits on CPU time, open files and the size of files it writes (on macOS and Linux; on memory too, on Linux), and it is killed after `repl_timeout_sec`. These checks run inside Python, and the process is not an operating-system sandbox such as a container: code that gets past them can do anything your account can, including reading, changing or deleting your files and using the network. The document you pass in can steer what the model writes, so an untrusted document can lead it to write harmful code. Use these modes only with models and documents you trust; `mode="direct"` runs no code.
 
 | Preset | Mode & Turn Limit | Description |
 | --- | --- | --- |
@@ -205,53 +157,15 @@ hybrid_client = LongContextClient(
 archive_result = hybrid_client.ask(very_long_archive, question="Find the final transfer reference code.")
 ```
 
-### 5.3 QSA Fastpath (`engine_args.fast_qsa` & `patch_qwen4_qsa_fastpath`)
-
-On models with QSA sparse-attention modules (such as Qwen4 architectures), `training.engine: actuator` enables `engine_args.fast_qsa: true` by default to replace quadratic indexer score materialization and dense 4D boolean masks with exact chunked indexing and indexed sparse attention. Non-QSA architectures report inactive cleanly with no overhead.
-
-Disable it in YAML whenever you want stock Hugging Face attention behavior:
-
-```yaml
-training:
-  engine: actuator
-engine_args:
-  fast_qsa: false
-```
-
-Or patch and restore any model directly from Python:
+**When `hybrid` finds nothing, read the whole document once.** Set `server_context_tokens` to your server's real maximum context (for vLLM, its `--max-model-len`). It is separate from `native_context_tokens`, which is where reading the whole document is trusted, not what the server accepts. When a `hybrid` run ends without an answer (an empty reply, or one holding "not found", "unanswerable", "I don't know" or "I'm sorry I can't find"), the whole prompt plus `max_tokens` fits in `server_context_tokens`, and the document is given apart from the question (`ask(document, question=...)`, or `context_text=`), the client asks once more with the whole document and asks the model to quote the sentence that states the answer. That answer is used only if every quote is in the document (never the question) word for word (ignoring case, punctuation and the words "a", "an" and "the") and the answer sits inside a quote that says more than the answer itself; otherwise the "not found" stands. `result.native_fallback` says what happened: `None` (no second pass), `"accepted"`, `"rejected: ..."` or `"failed: ..."`. Left unset (the default), nothing changes. The second pass reads the whole document, so give `timeout` room for that.
 
 ```python
-from actuator import patch_qwen4_qsa_fastpath, unpatch_qwen4_qsa_fastpath
-
-report = patch_qwen4_qsa_fastpath(model, q_chunk=1024)
-print(report)  # {"active": True, "modules": ..., "why_not": None, "q_chunk": 1024}
-unpatch_qwen4_qsa_fastpath(model)
-```
-
-For sparse MoE long-context training, you can also wrap sparse MoE MLP blocks with sequence chunking directly from Python (or via `training.moe_chunk_size` in YAML):
-
-```python
-from actuator import patch_chunked_moe_mlp, unpatch_chunked_moe_mlp
-
-moe_report = patch_chunked_moe_mlp(model, chunk_size=16384)
-unpatch_chunked_moe_mlp(model)
-```
-
-### 5.4 Deterministic Multi-Document Verifier (`score_multidoc_response`, `multidoc_reward_fn`)
-
-Grade multi-document answers deterministically (stdlib-only, zero ML imports) in Python or pass `reward="verifier:multidoc"` to GRPO recipes:
-
-```python
-from actuator import multidoc_reward_fn, score_multidoc_response
-
-res = score_multidoc_response(
-    "<think>Revenue rose from 10M to 12.5M (+25%).</think>\n<answer>$12.5 million</answer>",
-    {"scoring_mode": "numeric", "expected_value": 12_500_000, "expected_unit": "million", "require_unit": True},
-)
-print(res)  # {"reward": 1.0, "exact_match": True, "format_ok": True, "reason": "exact_numeric_match"}
-
-rewards = multidoc_reward_fn(
-    completions=["<answer>YES, by March 15, 1999 under Section 4.2</answer>"],
-    metadata=[{"scoring_mode": "policy", "expected_polarity": "YES", "expected_date": "1999-03-15", "expected_rule_code": "Section 4.2"}],
+# Trust whole-document reading up to 32K tokens; the server was started with --max-model-len 131072
+cfg = LongContextConfig(
+    base_url="http://127.0.0.1:8000",
+    model="Qwen/Qwen3-32B",
+    native_context_tokens=32_768,
+    server_context_tokens=131_072,
+    timeout=1800,
 )
 ```

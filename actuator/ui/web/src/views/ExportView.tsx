@@ -2,6 +2,7 @@
 // Copyright 2026 Iluvatar Labs
 
 import { useKindOptions } from "../components/KindOptions";
+import { IconChevronRight } from "../components/Icons";
 import { listedValues, optionMap } from "../settings";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useApp, usePrimary } from "../context";
@@ -288,7 +289,10 @@ export function ExportView({ job, focus, onFocused }: ExportViewProps) {
           {opts.more.length > 0 && (
             // Folded beside the usual ways out; open where they are the only ones.
             <details className="fold" open={opts.main.length === 0}>
-              <summary>More Formats</summary>
+              <summary>
+                <IconChevronRight size={13} className="fold-caret" />
+                More Formats
+              </summary>
               <div className="list">
                 {opts.more.map((e) => (
                   <div key={e.id} className="list-row">

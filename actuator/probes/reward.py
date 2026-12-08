@@ -34,13 +34,13 @@ The weights become ``GRPOConfig.reward_weights``; with none declared, TRL weighs
 reward 1.0 (``grpo_config.py:213-215``), and an entry without one among weighted entries
 takes that 1.0.
 
-Base tier: the stdlib and :mod:`actuator.probes` (``tests/test_import_purity.py`` grants
-``probes`` no third-party import). :func:`spec_problem` runs in ``compile``, before anything
+Base tier: the stdlib and :mod:`actuator.probes` (the import rule grants ``probes`` no
+third-party import). :func:`spec_problem` runs in ``compile``, before anything
 is spent, and reads a reward file without running it; a user's code runs only where
 :func:`reward_functions` builds the rewards. A ``trl:`` or ``rm:`` entry reaches TRL through one
 lazy import of the TRL adapter (:func:`actuator.adapters.trl.methods.trl_reward`,
 :func:`~actuator.adapters.trl.methods.model_reward`), the way
-``recipes.flows`` reaches the appliance. The graded-field check lives here, not in the
+``recipes.pipeline`` reaches the appliance. The graded-field check lives here, not in the
 adapter, because from there the pre-spend caller would pull torch and TRL into ``actuator
 validate``.
 
@@ -105,7 +105,11 @@ def spec_problem(spec: str) -> str | None:
     from actuator.probes import PACK_NAMES
     from actuator.probes.envs import BUILTIN_ENV_NAMES
     from actuator.probes.judge import parse_judge_spec
-    from actuator.probes.verifiers import BUILTIN_VERIFIER_NAMES
+
+    try:
+        from actuator.probes.verifiers import BUILTIN_VERIFIER_NAMES
+    except ImportError:
+        BUILTIN_VERIFIER_NAMES = ()
 
     try:
         entries = _entries(spec)
@@ -128,6 +132,12 @@ def spec_problem(spec: str) -> str | None:
             continue
         if entry.startswith("verifier:"):
             name = entry.removeprefix("verifier:").strip().lower()
+            if not BUILTIN_VERIFIER_NAMES:
+                return (
+                    f"transform.reward: unknown verifier {name!r}; no built-in verifiers are "
+                    f"installed here. Use an environment (env:<name>), TRL reward (trl:<name>), "
+                    f"LLM judge (judge:<model>), or reward file (path/to/file.py:function)."
+                )
             if name not in BUILTIN_VERIFIER_NAMES:
                 return (
                     f"transform.reward: unknown built-in verifier {name!r}. "
@@ -171,10 +181,13 @@ def spec_problem(spec: str) -> str | None:
                 return problem
             continue
         if entry not in PACK_NAMES:
+            verifier_hint = (
+                "a built-in verifier (verifier:<name>), " if BUILTIN_VERIFIER_NAMES else ""
+            )
             return (
                 f"transform.reward: {entry!r} is not an installed probe pack "
                 f"({', '.join(PACK_NAMES)}), a built-in environment (env:<name>), "
-                f"a built-in verifier (verifier:<name>), an LLM judge (judge:<model>), "
+                f"{verifier_hint}an LLM judge (judge:<model>), "
                 f"a TRL reward (trl:<name>), or a function in a reward file "
                 f"(path/to/file.py:function). Name one of those."
             )
@@ -185,9 +198,8 @@ def reward_problem(spec: str, rows: Iterable[Mapping[str, Any]]) -> str | None:
     """Why a reward in ``spec`` cannot grade these rows, or ``None``.
 
     A pack's graded field is the one ``Rubric.score_one`` reads off a probe: ``check`` for
-    ``format_adherence``, ``answer`` for the exact-match rubrics (a JSON list of aliases
-    for the SQuAD rubric, as text or as a list). A row without it, or a value the rubric
-    cannot grade (an unknown check, malformed aliases), is a problem; so is a row without the
+    ``format_adherence``, ``answer`` for the exact-match rubrics. A row without it, or a value
+    the rubric cannot grade (an unknown check), is a problem; so is a row without the
     ``solution`` that ``trl:accuracy_reward`` and ``trl:reasoning_accuracy_reward`` compare
     with (:data:`_NEEDS_MATH_VERIFY`); so is whatever a built-in environment's ``rows_problem``
     finds (``env:python-exec``: a row without tests, a test in a form it cannot check, a
@@ -223,7 +235,10 @@ def _verifier_problem(entry: str, rows: Iterable[Mapping[str, Any]]) -> str | No
     name = entry.removeprefix("verifier:").strip().lower()
     if name != "multidoc":
         return None
-    from actuator.probes.verifiers.multidoc import validate_multidoc_metadata
+    try:
+        from actuator.probes.verifiers.multidoc import validate_multidoc_metadata
+    except ImportError:
+        return f"transform.reward: built-in verifier {entry!r} is not installed here"
 
     for number, row in enumerate(rows, start=1):
         meta = row.get("metadata")
@@ -307,7 +322,7 @@ def reward_functions(
     model stays on the device) and by the held-out reward score, after whose call a reward
     model gives the device back (:func:`~actuator.adapters.trl.methods.model_reward`).
     """
-    from actuator.recipes.flows import FlowError
+    from actuator.recipes.pipeline import FlowError
 
     problem = reward_problem(spec, dataset)
     if problem is not None:
@@ -327,7 +342,12 @@ def reward_functions(
             funcs.append(load_environment(entry).reward_func())
             continue
         if entry.startswith("verifier:"):
-            from actuator.probes.verifiers import load_verifier
+            try:
+                from actuator.probes.verifiers import load_verifier
+            except ImportError as exc:
+                raise FlowError(
+                    f"transform.reward: built-in verifier {entry!r} is not installed here."
+                ) from exc
 
             funcs.append(load_verifier(entry))
             continue

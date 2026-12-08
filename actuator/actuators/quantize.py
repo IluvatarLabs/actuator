@@ -5,21 +5,17 @@ run it, and published through :mod:`actuator.actuators.export`'s seam (staged, c
 renamed into place, never over an existing file):
 
 * **GGUF** (:func:`gguf`): llama.cpp's converter writes one 16-bit file, then ``llama-quantize``
-  writes each asked type from it, Axolotl's two phases (``utils/gguf.py:149-197``, 0.21.0). With
-  ``calibration`` texts, ``llama-imatrix`` first builds an importance matrix from them and every
-  type is quantized with it (``tools/imatrix/README.md``, llama.cpp b11669). Before converting,
-  the checks Axolotl's ``preflight`` makes (``utils/gguf.py:89-139``): the tokenizer against the
-  model's vocabulary, a missing chat template (a warning), and the disk. A run's quantized types
-  are judged against that 16-bit file before it is deleted, and a run's system prompt goes into
-  each Ollama ``Modelfile``.
+  writes each requested type from it. With ``calibration`` texts, ``llama-imatrix`` first builds
+  an importance matrix from them and every type is quantized with it. Preflight checks the
+  tokenizer against the model's vocabulary, warns on a missing chat template, and verifies disk
+  space. A run's quantized types are judged against that 16-bit file before it is deleted, and a
+  run's system prompt goes into each Ollama ``Modelfile``.
 * **torchao** (:func:`torchao`): transformers' ``TorchAoConfig`` quantizes at load and
-  ``save_pretrained`` writes the safetensors checkpoint transformers and vLLM reload
-  (transformers 5.15.1 ``docs/source/en/quantization/torchao.md``, "Serialization"); Unsloth's
-  ``save_pretrained_torchao`` is the same route. The schemes are
-  ``training.qat_scheme``'s, each built as Unsloth builds it (:data:`TORCHAO_SCHEMES`).
+  ``save_pretrained`` writes the safetensors checkpoint transformers and vLLM reload. The schemes
+  are ``training.qat_scheme``'s (:data:`TORCHAO_SCHEMES`).
 * **vLLM's formats** (:func:`vllm`): llm-compressor in its own environment
   (:mod:`actuator.adapters.llmcompressor.runner`).
-* **MLX** (:func:`mlx`): ``mlx_lm convert`` as a child process (mlx-lm 0.32.2 ``convert.py``).
+* **MLX** (:func:`mlx`): ``mlx_lm convert`` as a child process.
 * **the LoRA adapter** (:func:`adapter`): a copy of the one a run keeps (``<run>/adapter``, or
   ``<run>/export-adapter``, the adapter kept alone as the run's model).
 
@@ -97,7 +93,6 @@ __all__ = [
     "refuse_without_ollama",
     "run_adapter",
     "run_export",
-    "run_of",
     "system_prompt",
     "torchao",
     "torchao_ready",
@@ -170,12 +165,9 @@ TORCHAO_SCHEMES: dict[str, str] = {
     ),
     "cactus": "8-bit weights in groups of 32, Cactus's layout (IntxWeightOnlyConfig)",
 }
-"""``--torchao``'s schemes this install writes, by ``training.qat_scheme``'s names: Unsloth's,
-one vocabulary for training and export (the full list is ``adapters/trl/appliance.py``'s
-``QAT_SCHEMES``, which the parser cannot import: its package imports TRL). Each is the torchao
-config Unsloth 2026.10.8 builds for the name, the one its ``save_pretrained_torchao``
-quantizes the saved model with. Each writes tensors transformers
-5.15.1 saves and loads (torchao 0.18.0 ``prototype/safetensors/safetensors_utils.py:30-60``)."""
+"""``--torchao``'s schemes this install writes, using the ``training.qat_scheme`` vocabulary
+(``adapters/trl/appliance.py``'s ``QAT_SCHEMES``). Each writes tensors that transformers
+saves and loads via safetensors."""
 
 TORCHAO_UNSUPPORTED: dict[str, str] = {
     "fp8-int4": (
@@ -183,28 +175,20 @@ TORCHAO_UNSUPPORTED: dict[str, str] = {
         "torchao (0.18) cannot save its 4-bit weights into a checkpoint"
     ),
     "int8-int4": (
-        "it is Unsloth's scheme for phones (ExecuTorch), which also quantizes the embeddings and "
-        "separates the output layer from them; Unsloth does that to the model it trained, and "
-        "this export quantizes the saved model as transformers loads it"
+        "it is a mobile (ExecuTorch) scheme that also quantizes embeddings and unties the output "
+        "layer, whereas this export quantizes the saved model as transformers loads it"
     ),
     "phone-deployment": (
-        "it is int8-int4, Unsloth's scheme for phones (ExecuTorch), which also quantizes the "
-        "embeddings and separates the output layer from them; Unsloth does that to the model it "
-        "trained, and this export quantizes the saved model as transformers loads it"
+        "it is an alias for int8-int4 (ExecuTorch), which also quantizes embeddings and unties "
+        "the output layer, whereas this export quantizes the saved model as transformers loads it"
     ),
 }
-"""The rest of ``training.qat_scheme``'s names, each with why ``--torchao`` refuses it here.
-fp8-int4 stores its weights as torchao's ``Int4PreshuffledTensor``, which needs mslk (torchao
-0.18.0 ``quantize_/workflows/int4/int4_preshuffled_tensor.py:25-30,138``) and which torchao's
-safetensors writer, the only writer transformers 5.15.1 has, refuses
-(``prototype/safetensors/safetensors_support.py:170,195``). Unsloth's int8-int4
-(``phone-deployment``, its alias) puts a second config on the embeddings and unties the
-output layer first, on the trained model and its merged checkpoint."""
+"""Schemes in ``training.qat_scheme`` that ``--torchao`` refuses here, with why: ``fp8-int4``
+requires mslk kernels and cannot be written to safetensors by torchao 0.18, and ``int8-int4``
+(``phone-deployment``) applies a separate embedding config and unties the output layer."""
 
 CALIBRATION_ROWS = 512
-"""At most this many training rows calibrate an importance matrix or an llm-compressor scheme:
-llm-compressor's own default sample count (``oneshot(num_calibration_samples=512)``,
-``entrypoints/oneshot.py``, 0.14.0.1), which Unsloth's runner keeps."""
+"""Maximum training rows used to calibrate an importance matrix or an llm-compressor scheme."""
 
 INSTALLER = (
     "Actuator downloads them the first time an export needs them, which "
@@ -410,7 +394,7 @@ def run_export(path: str | Path, *, export_anyway: bool = False) -> tuple[Path, 
     silently shedding its receipt.
     """
     from actuator.audit.receipt import read_receipt
-    from actuator.recipes.flows import SCORED_EXPORT
+    from actuator.recipes.pipeline import SCORED_EXPORT
 
     # Keep the spelling long enough to recognize ``RUN/export-native`` even when that directory
     # is replaced by a symlink; ``inspect_artifact`` resolves it before hashing the target bytes.
@@ -753,17 +737,6 @@ def adapter_load(adapter: str | Path) -> dict[str, Any] | None:
     return {**load, "adapter": str(adapter)}
 
 
-def run_of(model_dir: str | Path, *, export_anyway: bool = False) -> Path | None:
-    """The verified run associated with ``model_dir``, or ``None`` for an arbitrary model.
-
-    Both a run directory and its ``export-native`` resolve through :func:`run_export`; export's
-    public ARTIFACT argument accepts only the latter, while Hub push accepts both forms.
-    ``export_anyway``: as :func:`run_export` takes it.
-    """
-    associated = run_export(model_dir, export_anyway=export_anyway)
-    return associated[0] if associated is not None else None
-
-
 def training_rows(run_dir: str | Path) -> Path | None:
     """The file the run trained on (``run.dataset`` in its receipt: ``actuator train``'s split,
     ``<run>/data/train.jsonl``), or ``None`` when that is not a file on this computer (a Hub
@@ -991,10 +964,9 @@ def _converter(converter: str | None, *, tools: Path | None = None) -> tuple[lis
     needs, said with its refusals. ``tools``: where llama.cpp's tools are (``gguf``'s
     :func:`~actuator.actuators._gguf_tools.ensure_tools`), else :func:`_tools`."""
     if converter is None:
-        # Under this interpreter, as unsloth_zoo 2026.10.8 and Axolotl
-        # v0.21.0 (src/axolotl/utils/gguf.py:179-180) run it: a transformers 4.57 reader cannot
-        # read the list-valued extra_special_tokens transformers 5 writes. The script puts its
-        # own gguf-py first on sys.path (convert_hf_to_gguf.py:14-15); [trl] installs the rest.
+        # Run under this interpreter so the transformers version that wrote the tokenizer also
+        # reads it (older transformers cannot parse list-valued extra_special_tokens). The script
+        # prepends its own gguf-py on sys.path; [trl] installs the rest.
         root = tools if tools is not None else _tools()
         script = root / "convert" / "convert_hf_to_gguf.py"
         if not script.is_file():
@@ -1031,8 +1003,8 @@ def _converter(converter: str | None, *, tools: Path | None = None) -> tuple[lis
 
 def _tokenizer_size(model_dir: Path) -> int | None:
     """How many token ids ``tokenizer.json`` uses, added tokens included: its vocabulary's length,
-    or one past the highest added token's id when that is more (the vocabulary check of Axolotl's
-    GGUF preflight). ``None`` when the file cannot be read, which skips the check."""
+    or one past the highest added token's id when that is more. ``None`` when the file cannot be
+    read, which skips the check."""
     try:
         spec = json.loads((model_dir / "tokenizer.json").read_text(encoding="utf-8"))
         size = len(spec["model"]["vocab"])
@@ -1044,9 +1016,8 @@ def _tokenizer_size(model_dir: Path) -> int | None:
 
 
 def _has_chat_template(model_dir: Path) -> bool:
-    """Whether a chat template was saved with the model, in either place transformers keeps one:
-    ``chat_template.jinja`` (transformers 5) or ``tokenizer_config.json``'s ``chat_template`` (an
-    older save). The template check of Axolotl's GGUF preflight; an unreadable config is none."""
+    """Whether a chat template was saved with the model, in either ``chat_template.jinja`` or
+    ``tokenizer_config.json``'s ``chat_template``; an unreadable config is treated as absent."""
     if (model_dir / "chat_template.jinja").is_file():
         return True
     try:
@@ -1057,10 +1028,9 @@ def _has_chat_template(model_dir: Path) -> bool:
 
 
 def _gguf_share(kind: str) -> float:
-    """One output's size as a share of the 16-bit file's, rounded up, as Unsloth's GGUF save
-    estimates it at its upper bound: its own width for an
-    unquantized type, the nominal bits plus 1.5 for block scales for a quantized one, a whole copy
-    for a type whose name says neither."""
+    """Upper-bound estimate of one output's size as a share of the 16-bit file's: its own width
+    for an unquantized type, nominal bits plus 1.5 for block scales for a quantized one, or a full
+    copy for a type whose name specifies neither."""
     if kind in GGUF_UNQUANTIZED:
         return 2.0 if kind == "f32" else 1.0
     nominal = _NOMINAL_BITS.match(kind)
@@ -1068,7 +1038,7 @@ def _gguf_share(kind: str) -> float:
 
 
 def _preflight(model_dir: Path, out: Path, types: Sequence[str], direct: bool) -> None:
-    """Axolotl's GGUF preflight (``utils/gguf.py:89-139``), before minutes of conversion."""
+    """Preflight vocabulary, chat-template, and disk-space checks before GGUF conversion."""
     try:
         config = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -1088,9 +1058,8 @@ def _preflight(model_dir: Path, out: Path, types: Sequence[str], direct: bool) -
             f"your chats with a default one, which usually makes a fine-tuned model answer worse.",
             file=sys.stderr,
         )
-    # The 16-bit file (in the staging directory until every type is written) and each output,
-    # as Unsloth estimates the disk a GGUF save needs; the weights' size stands in for the
-    # 16-bit file's.
+    # Estimate disk headroom for the intermediate 16-bit GGUF file plus each requested output,
+    # using the saved weights' size as a proxy for the 16-bit GGUF size.
     weights = sum(
         path.stat().st_size
         for path in model_dir.iterdir()
@@ -1514,9 +1483,9 @@ def torchao(
 ) -> ExportArtifact:
     """``model_dir`` quantized in ``training.qat_scheme``'s ``scheme`` (:data:`TORCHAO_SCHEMES`)
     as a Hugging Face checkpoint at the new directory ``out``, which transformers reloads with
-    ``from_pretrained(out)`` and vLLM serves. ``as_trained``: ``scheme`` is the one the run
-    trained for, so the checkpoint is quantized as Unsloth saves a model trained with
-    ``qat_scheme``; else as Unsloth saves a model with a config it is given."""
+    ``from_pretrained(out)`` and vLLM serves. When ``as_trained`` is true, every linear layer
+    (including the output head) is quantized to match QAT; otherwise transformers keeps its default
+    ``modules_to_not_convert``."""
     torchao_ready(model_dir, scheme, as_trained=as_trained)
     from importlib.metadata import version
 
@@ -1538,12 +1507,9 @@ def torchao(
 
         from actuator.adapters.loading import loaders
 
-        # Unsloth 2026.10.8's config for each name. int4 alone is stored in torch's own
-        # tinygemm layout: torchao 0.18's default int4 layout needs the separate mslk package
-        # (quantize_/workflows/int4/int4_tensor.py:139-140), which no Actuator install carries.
-        # The 4-bit values are the ones QAT trained against: tinygemm's scale and zero point
-        # (quant_primitives.py:1333-1339, 0 to 15) are QAT's int4 fake quantization's
-        # (qat/fake_quantizer.py:178-183).
+        # Build the torchao quantization config for each named scheme. int4 uses torch's built-in
+        # tile_packed_to_4d (tinygemm) layout so no external mslk package is required, matching
+        # QAT's 0..15 int4 fake-quantization scale and zero point.
         config = {
             "int4": lambda: Int4WeightOnlyConfig(
                 group_size=128, int4_packing_format="tile_packed_to_4d"
@@ -1558,18 +1524,16 @@ def torchao(
                 weight_dtype=torch.int8, granularity=PerGroup(32)
             ),
         }[scheme]()
-        # The scheme the run trained for is saved as Unsloth saves a QAT model: every linear
-        # layer training quantized, the output layer too, since modules_to_not_convert names only
-        # what its filter left out, and torchao itself skips a layer whose width the group does
-        # not divide (quant_api.py:575-579). Another scheme is saved as Unsloth saves a given
-        # config, TorchAoConfig(config), where transformers keeps the output layer in 16 bits
-        # (quantizers/base.py:38-62, 240-241).
+        # For QAT-trained checkpoints (as_trained=True), convert every linear layer including the
+        # output head (torchao skips layers whose width is not divisible by the group size). For
+        # post-training quantization, leave modules_to_not_convert=None so transformers keeps the
+        # output head in 16 bits.
         quantization = TorchAoConfig(config, modules_to_not_convert=[] if as_trained else None)
         # The classes loaders gives a load that belongs to no run and is given no images: a
         # model that reads images was refused above (_refuse_images).
         model_class, tokenizer_class = loaders(None, AutoConfig.from_pretrained(source))
         print(f"  quantizing {source} with torchao ({scheme})", flush=True)
-        # bfloat16: Unsloth's rule, which loads a model for torchao in bfloat16 only.
+        # Load in bfloat16 for torchao quantization.
         model = model_class.from_pretrained(
             source,
             dtype=torch.bfloat16,

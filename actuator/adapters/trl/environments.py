@@ -75,7 +75,6 @@ __all__ = [
     "CallableEnvironmentAdapter",
     "HarborEnvironmentAdapter",
     "VerifiersEnvironmentAdapter",
-    "environment_unavailable",
     "load_harbor_environment",
     "load_verifiers_environment",
     "play",
@@ -118,7 +117,7 @@ def trainer_kwargs(recipe: ApplianceRecipe, tokenizer: Any) -> dict[str, Any]:
     )
     from trl.chat_template_utils import supports_tool_calling
 
-    from actuator.recipes.flows import FlowError
+    from actuator.recipes.pipeline import FlowError
 
     key = "transform.tools" if tools_spec is not None else "transform.environment"
     if not supports_tool_calling(tokenizer):
@@ -162,7 +161,7 @@ def _file(entry: str, key: str) -> tuple[Path, str]:
     refused in a plain sentence where the file cannot supply the function, read without running
     it (``reward._file_problem``)."""
     from actuator.probes.reward import _file_entry, _file_problem
-    from actuator.recipes.flows import FlowError
+    from actuator.recipes.pipeline import FlowError
 
     entry = entry.strip()
     found = _file_entry(entry)
@@ -328,24 +327,12 @@ def _task_env() -> type:
     but that a task whose container cannot be started, or which cannot be scored, fails its own
     answer and not the run.
 
-    TRL raises such a failure (``reset``, ``:71-76``; ``reward``, ``:86-97``; neither catches, nor
-    does GRPO's trainer around ``reset``, ``grpo_trainer.py:2451``, or the reward,
-    ``:1674-1728``), so one task ends the run. Harbor's own trial runner records it on that trial,
-    stops its environment and goes on with the others (0.25.0 ``trial/trial.py:601-631``,
-    ``:2039-2060``), and its job counts the trials that failed by the failure's class
-    (``models/job/result.py:152-157``); Prime Intellect's environments record it on that rollout
-    ("A bad rollout is data, not a crash", ``verifiers/v1/errors.py:16-18``;
-    ``v1/rollout.py:538-540``), and prime-rl trains on the rollouts that did not fail
-    (``orchestrator/algo/base.py:11-24``) and logs one warning for each that did
-    (``orchestrator/dispatcher.py:680-686``). Here the same, in TRL's own terms: the failed
-    answer's reward is NaN, which GRPO's trainer takes as an answer no reward function could
-    score, as it takes ``None`` (``grpo_trainer.py:1724``), left out of its group's baseline and
-    given no advantage (``:2821-2876``), so it trains nothing. NaN, not ``None``, because the
-    spec's reward is ``float(env.reward)`` (``_spec.py:53-62``). The task's container is stopped
-    at once, as Harbor's trial stops its environment; whatever a stop leaves is removed by the
-    launcher (``cli/launch.after_playing``). One warning, in the run's ``training.log``, names the
-    task, the failure and what to do (:func:`_failure`), which the environment keeps as
-    ``failed`` for the run's count (:func:`_training_spec`, :func:`unscored`) and :func:`play`.
+    TRL raises container failures directly from ``reset`` and ``reward``, so one failing task
+    would abort the whole run. Instead, this wrapper isolates container failures per rollout by
+    returning ``NaN`` (which GRPO treats as an unscored completion, excluded from group baseline
+    and advantage calculation), stops the failed container immediately, logs one warning in
+    ``training.log``, and records ``failed`` for run-level counts (:func:`_training_spec`,
+    :func:`unscored`) and :func:`play`.
 
     Only a failure raised through Harbor counts (:func:`_from_container`); anything else rises as
     it is. A tool's failure inside a running task is TRL's already: it is the tool call's result
@@ -403,10 +390,9 @@ def _training_spec() -> type:
     failed answer) counted for the receipt (:func:`unscored`), and checked once, on the first
     batch of answers the run plays: where not one of them could be scored, the run is refused
     there, naming the first failure and what to do, rather than training on nothing and finding
-    it at the end. Later batches whose answers all fail go on and are counted, since a registry
-    or a container can fail for a while; prime-rl goes on too, and warns once for each
-    batch-equivalent that gave nothing to train (``orchestrator/train_sink.py:337-347``). The
-    reward keeps TRL's name, so the metrics TRL logs by it are as before."""
+    it at the end. Later batches whose answers all fail continue and are counted, since a
+    registry or container can fail transiently. The reward keeps TRL's name, so the metrics TRL
+    logs by it are unchanged."""
     from trl.experimental.harbor import HarborSpec
 
     class TrainingTasks(HarborSpec):
@@ -418,12 +404,9 @@ def _training_spec() -> type:
 
 
 UNSCORED_SHARE = "frac_answers_unscored"
-"""The share of a batch's answers whose task failed, which the run's reward logs through TRL's own
-``log_metric`` (``grpo_trainer.py:1660-1671``, averaged over the processes at ``:2913-2921`` and
-over the steps of a logging window at ``:3373-3392``), so each progress row's ``extra`` carries the
-share of that window's answers not scored, which the run's progress line shows while it is not
-zero (``cli/live.ProgressView``): the mid-run warning prime-rl gives when it discards answers
-(``orchestrator/orchestrator.py:612-620``), through a channel the run already has."""
+"""The share of a batch's answers whose task failed, logged through TRL's ``log_metric`` so
+each progress row's ``extra`` carries the unscored fraction for ``cli/live.ProgressView`` to
+surface as a mid-run warning whenever non-zero."""
 
 
 def _counted(reward: Any) -> Any:
@@ -649,7 +632,7 @@ def _variables_unset(
     )
 
 
-def tools_unavailable(recipe: ApplianceRecipe) -> str | None:
+def tools_unavailable(recipe: ApplianceRecipe, *, read_hub: bool = True) -> str | None:
     """Why the model cannot play the run's tools, before the original is measured or any card is
     used, or ``None`` (and ``None`` for a run with no ``transform.tools`` and no
     ``transform.environment``, a container task set's included). TRL's own two checks of a run
@@ -691,7 +674,12 @@ def tools_unavailable(recipe: ApplianceRecipe) -> str | None:
         if cloned is None
         else f"the chat template cloned from {cloned} (training.chat_template)"
     )
-    tokenizer = _tokenizer(recipe, images=False)
+    try:
+        tokenizer = _tokenizer(recipe, images=False, read_hub=read_hub)
+    except OSError:
+        if not read_hub:
+            return None
+        raise
     if not supports_tool_calling(tokenizer):
         return (
             f"{key}: {judged} cannot show a tool call and its result, so the model could not use "
@@ -1648,13 +1636,6 @@ class VerifiersEnvironmentAdapter(RolloutEnvironment):
         reward.task_causes = adapter.task_causes  # type: ignore[attr-defined]
         return reward
 
-    def unscored_summary(self) -> dict[str, Any]:
-        return {
-            "answers": self.task_answers,
-            "answers_unscored": sum(self.task_causes.values()),
-            "unscored_causes": dict(sorted(self.task_causes.items())),
-        }
-
 
 class HarborEnvironmentAdapter(RolloutEnvironment):
     """Unified :class:`RolloutEnvironment` adapter over a resilient Harbor container task set."""
@@ -1913,31 +1894,3 @@ def resolve_environment(spec: str, **kwargs: Any) -> RolloutEnvironment:
     modules: dict[Any, Any] = {}
     factory = _function(raw, "transform.environment", modules)
     return CallableEnvironmentAdapter(factory, name=raw)
-
-
-def environment_unavailable(recipe: ApplianceRecipe) -> str | None:
-    """Unified pre-flight availability check for ``harbor:``, ``vf:``, and ``env:`` environments."""
-    if trains_on_tasks(recipe):
-        return task_set_unavailable(recipe)
-    env_spec = recipe.transform.environment
-    if not env_spec:
-        return None
-    if trains_on_builtin_env(recipe):
-        from actuator.probes.envs import BUILTIN_ENV_NAMES
-
-        name = env_spec.removeprefix(BUILTIN_ENV).strip().lower()
-        if name not in BUILTIN_ENV_NAMES:
-            return (
-                f"transform.environment: unknown built-in environment {name!r}. "
-                f"Available environments: {', '.join(f'env:{n}' for n in BUILTIN_ENV_NAMES)}."
-            )
-        return None
-    if trains_on_verifiers(recipe):
-        target = env_spec.removeprefix(VERIFIERS).strip()
-        if not target:
-            return (
-                "transform.environment: vf: is followed by no environment name. "
-                "Name a verifiers environment such as vf:gsm8k."
-            )
-        return None
-    return None

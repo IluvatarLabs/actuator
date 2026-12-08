@@ -41,7 +41,7 @@ pub fn keep_awake(args: &[std::ffi::OsString]) -> i32 {
 /// Where the macOS window buttons sit (logical px, Tauri's `traffic_light_position`): the close
 /// button's left edge, and the inset that centres the buttons on the toolbar's 52 px row,
 /// inside the floating sidebar's top band of the approved layout. Measured in the window on
-/// macOS 27: with these values the buttons are 14 px square, 23 px apart, their tops 19 px down
+/// macOS 26: with these values the buttons are 14 px square, 23 px apart, their tops 19 px down
 /// (centre 26 px), the zoom button's right edge 84 px from the window's left edge.
 #[cfg(target_os = "macos")]
 const WINDOW_BUTTONS_X: f64 = 24.0;
@@ -807,7 +807,7 @@ fn format_window_title(counts: ActiveJobCounts) -> String {
 /// The sentence a notification gives for a job that has ended, from the server's own `ended`.
 fn ended_sentence(job: &Job) -> String {
     let what = match job.kind.as_str() {
-        "train" | "recipe" | "resume" | "workflow" => "Training",
+        "train" | "recipe" | "resume" => "Training",
         "search" => "The search",
         "eval" => "Judging",
         "merge" => "The merge",

@@ -14,9 +14,7 @@ Public License 3.0 in `COPYING`.
   <https://github.com/openai/grade-school-math>).
 - Changes: 64 of the 1,319 test problems, chosen with `random.Random(0)`; each answer is the value
   after the problem's `####` marker with thousands separators removed, and the worked solutions are
-  left out. The row indices are in
-  `actuator/probes/packs/gsm8k-mini/pack.json`; `actuator/probes/_extract/gsm8k_mini.py` makes the
-  file.
+  left out. The row indices are in `actuator/probes/packs/gsm8k-mini/pack.json`.
 
 ```text
 MIT License
@@ -41,26 +39,6 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
-
-## SQuAD v1.1
-
-- Files: `actuator/probes/packs/squad-json-mini/prompts.jsonl` (64 questions from the dev split)
-  and `examples/data/squad-json-train.jsonl` (256 questions from the train split).
-- Source: the Stanford Question Answering Dataset v1.1 (Pranav Rajpurkar, Jian Zhang, Konstantin
-  Lopyrev and Percy Liang, "SQuAD: 100,000+ Questions for Machine Comprehension of Text", EMNLP
-  2016), `dataset/dev-v1.1.json` and `dataset/train-v1.1.json` of
-  <https://github.com/rajpurkar/SQuAD-explorer> at commit
-  `eee5fdbf62f8613a7812b03419e6b29617b74fd1`. Its passages are from Wikipedia articles.
-- Licence: Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0),
-  <https://creativecommons.org/licenses/by-sa/4.0/> (the dataset's page,
-  <https://rajpurkar.github.io/SQuAD-explorer/>, and its card,
-  <https://huggingface.co/datasets/rajpurkar/squad>). The two files adapt the dataset and are
-  distributed under the same licence. The material is provided as is, without warranties.
-- Changes: questions whose passage is at most 1,600 characters, chosen from each split with
-  `random.Random(0)`; each passage and question is wrapped in an instruction asking for the answer
-  as a JSON object. The pack keeps every annotated answer; each training row's completion is the
-  first one. `examples/data/squad-json-provenance.json` records the selected questions' ids and the
-  source files' hashes; `actuator/probes/_extract/squad_json_mini.py` makes the files.
 
 ## Libraries built into Actuator Studio's page
 

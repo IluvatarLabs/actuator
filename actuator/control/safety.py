@@ -459,7 +459,6 @@ class SafetyGuard:
         self.rollback_request: RollbackRequest | None = None
         self.last_step_result: SafetyStepResult | None = None
         self._accelerator: Any = None
-        self._clip_adopted: bool = False
 
     def __getattr__(self, name: str) -> Any:
         if name.startswith("on_"):
@@ -490,7 +489,6 @@ class SafetyGuard:
             self.hard_max_grad_norm = fixed
         if fixed > 0.0:
             args.max_grad_norm = 0.0
-            self._clip_adopted = True
         return self
 
     def _clip_model_gradients(self, model: Any, bound: float, accelerator: Any = None) -> None:

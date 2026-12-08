@@ -27,23 +27,18 @@ from actuator.eval.stats import (
     significant_improvement,
     significant_regression,
 )
-from actuator.probes.pack import PackScore
 
 __all__ = [
-    "CANARY_CATEGORIES",
     "CANARY_DIGEST",
     "CANARY_PROMPTS",
     "CanaryComparison",
     "CanaryPrompt",
     "CanaryScore",
-    "canary_prompts",
     "compare_canary",
     "grade_canary_item",
     "run_canary_in_process",
     "score_canary_completions",
 ]
-
-CANARY_CATEGORIES = ("format", "json", "math", "reasoning", "knowledge")
 
 
 @dataclass(frozen=True)
@@ -446,15 +441,6 @@ def _compute_digest(prompts: Sequence[CanaryPrompt]) -> str:
 CANARY_DIGEST = _compute_digest(CANARY_PROMPTS)
 
 
-def canary_prompts(limit: int | None = None) -> tuple[CanaryPrompt, ...]:
-    """Return the built-in canary prompts (optionally sliced to ``limit``)."""
-    if limit is None:
-        return CANARY_PROMPTS
-    if limit < 1:
-        raise ValueError(f"limit must be positive, got {limit}")
-    return CANARY_PROMPTS[:limit]
-
-
 _WORD_RE = re.compile(r"[A-Za-z0-9]+(?:'[A-Za-z0-9]+)?")
 _NUM_RE = re.compile(r"-?\d+(?:,\d{3})*(?:\.\d+)?")
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
@@ -697,17 +683,6 @@ class CanaryScore:
     @property
     def fraction(self) -> float:
         return self.hits / self.n if self.n else 0.0
-
-    def to_pack_score(self) -> PackScore:
-        """Convert to :class:`PackScore` for interoperability with :func:`ship_gate`."""
-        return PackScore(
-            pack="canary",
-            n=self.n,
-            scored=self.scored,
-            hits=self.hits,
-            per_probe=self.per_item,
-            digest=self.digest,
-        )
 
     def as_dict(self) -> dict[str, Any]:
         return {

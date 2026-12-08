@@ -24,10 +24,8 @@ else the checkpoint's own), which the receipt's ship-gate evidence records as
 setting and its batch size (prompts are generated in left-padded batches: ``--batch-size``
 at the receipt's ``numerics.batch_size``, the batch the run's measurements used: its
 ``evaluation.batch_size``, else ``actuator.eval.runtime.DEFAULT_BATCH_SIZE``, or 1 where its
-placement put part of the model in this computer's memory, ``adapters.trl.measure``)
-(``tests/eval/test_cli.py`` reproduces every ``format-invariants`` completion of a
-``guard-sft`` run's export, scored on the CPU in bfloat16). Numerics matter: bf16-trained
-weights scored in float32 can give other greedy completions.
+placement put part of the model in this computer's memory, ``adapters.trl.measure``).
+Numerics matter: bf16-trained weights scored in float32 can give other greedy completions.
 """
 
 from __future__ import annotations

@@ -185,7 +185,7 @@ function withoutPaths(text: string): string {
 /** A failure's code and reason: a refused request (`ApiError`), a stream's `error` event's
  * data, or anything else thrown. `network`: the server could not be reached at all (the client's
  * `network` failure; a stream cut off while it is read, which the browser reports as a `TypeError`). */
-export function failureOf(err: unknown): { code: string | null; reason: string; network: boolean } {
+function failureOf(err: unknown): { code: string | null; reason: string; network: boolean } {
   if (err instanceof ApiError) return { code: err.code, reason: err.message, network: err.code === "network" };
   if (err instanceof TypeError) return { code: null, reason: err.message, network: true };
   if (err && typeof err === "object") {

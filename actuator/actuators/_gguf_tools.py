@@ -54,9 +54,8 @@ __all__ = [
 LLAMA_CPP = "b11669"
 LLAMA_CPP_COMMIT = "620d2225cc436ab0b001e3200e590e3b286ef9ab"
 """llama.cpp's stable release v0.7.0 is its build b11669, commit 620d222. Its converter runs under
-Actuator's own Python, as Unsloth's and Axolotl's exports run it: llama.cpp's requirements pin
-transformers 4.57.6, which cannot read the tokenizer files the training stack's transformers 5
-writes, and ``[trl]`` installs everything the converter imports."""
+Actuator's own Python because llama.cpp's requirements pin transformers 4.57.6, which cannot read
+the tokenizer files transformers 5 writes, and ``[trl]`` installs everything the converter imports."""
 
 _ASSETS: dict[tuple[str, str], tuple[str, str]] = {
     ("Darwin", "arm64"): (

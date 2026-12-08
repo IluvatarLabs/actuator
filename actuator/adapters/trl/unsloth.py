@@ -62,7 +62,7 @@ _HOMES = {
 the reasons :func:`load` gives."""
 
 
-def unsloth_unavailable(recipe: Any = None) -> str | None:
+def unsloth_unavailable(recipe: Any = None, *, read_hub: bool = True) -> str | None:
     """Why the unsloth engine cannot run, in plain sentences with the next action, or
     ``None``: the engine's own check, which ``actuator doctor`` asks of this machine and the run
     asks of its recipe before anything is spent. ``actuator train`` never chooses this engine; it
@@ -139,7 +139,7 @@ def unsloth_unavailable(recipe: Any = None) -> str | None:
             f"segments off, and training.expandable_segments switches them on. Drop one of the "
             f"two."
         )
-    return _pad_problem(recipe)
+    return _pad_problem(recipe, read_hub=read_hub)
 
 
 def is_vision_run(recipe: Any, tokenizer: Any = None, *, images: bool = False) -> bool:
@@ -164,7 +164,7 @@ def is_vision_run(recipe: Any, tokenizer: Any = None, *, images: bool = False) -
     return False
 
 
-def _pad_problem(recipe: Any) -> str | None:
+def _pad_problem(recipe: Any, *, read_hub: bool = True) -> str | None:
     """Why Unsloth's loader would stop at the model's tokenizer, or ``None``.
 
     Skipped for multimodal vision runs (which use ``AutoProcessor`` via ``FastVisionModel``) and
@@ -196,9 +196,10 @@ def _pad_problem(recipe: Any) -> str | None:
     source, revision = hub_source(recipe.model)
     shared = {k: v for k, v in recipe.model_args.items() if k == "trust_remote_code"}
     tokenizers = loaders(recipe.transform.kind, None)[1]
+    local_only = {"local_files_only": True} if not read_hub else {}
     try:
-        tokenizer = tokenizers.from_pretrained(source, revision=revision, **shared)
-        config = AutoConfig.from_pretrained(source, revision=revision, **shared)
+        tokenizer = tokenizers.from_pretrained(source, revision=revision, **local_only, **shared)
+        config = AutoConfig.from_pretrained(source, revision=revision, **local_only, **shared)
     except (OSError, ValueError):
         return None
     try:

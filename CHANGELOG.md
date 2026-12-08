@@ -1,0 +1,80 @@
+# Changelog
+
+All notable changes to Actuator (`actuator-train` on PyPI; `import actuator`; `actuator` CLI) are documented here.
+
+---
+
+## v0.2.3
+
+Actuator `0.2.3` ships the repaired cross-platform Desktop App alongside training, evaluation, and security improvements across the CLI, SDK, and Studio server.
+
+### Desktop App & Installing
+- **Zero-prerequisite first launch:** Downloads a checksum-verified `uv` release when absent, installs its own managed Python 3.12, and sets up Actuator in its own data folder without touching any system Python.
+- **Single Training Engine add-on:** First launch installs only the app; training, judging, chat, and exports are installed once per computer as one **Training Engine** add-on from inside the app (replacing the separate `mlx`, `cuda`, and `trl` engine add-ons) and bundling `llama.cpp` tools on Linux and Apple Silicon Macs.
+- **In-place updates & recovery:** Updates keep your installed add-ons, projects, and settings; updating from `0.2.0` cleans up the renamed distribution; runs still training across a crash, Force Quit, or Dock quit are picked up cleanly on relaunch.
+- **Closing, tray & notifications:** Closing the window never stops a run (macOS hides to the Dock/menu bar; Windows and Linux prompt **Keep Running** or **Stop and Quit**). Restored the menu-bar/tray status item, Dock/taskbar progress indicator, sleep prevention, and completion notifications.
+- **Studio UX & honest figures:** Rebuilt Chat (model switcher, Markdown replies, Compare with Original, images, thinking toggle, Copy, Regenerate, speed), **Verdict** view backed strictly by verified run receipts, **Basic / Advanced / All** setup derived directly from CLI option definitions, stable run numbering, download progress in GiB, **Add to Ollama** name-collision protection, and **Try the Sample** wired to the built-in 128-row `example:tiny-sft`.
+- **Complete `[mlx]` extra:** `actuator-train[mlx]` includes the core runtime dependencies needed for tokenization, chat, `actuator data validate --model`, and export on Apple Silicon Macs.
+
+### Training, Evaluation, CLI & Job API
+- **Chat-template framing for Q&A rows:** `prompt`/`completion` rows now train and are evaluated as user/assistant chat turns through the model's chat template (matching `actuator chat` and exports), while base models without a chat template and already-formatted prompts continue to train as text.
+- **Thinking models & answer-only scoring:** Automatically disables thinking for evaluation and chat when the template supports it and your answers hold no reasoning (override with `training.enable_thinking: true`), and measures token-fit NLL strictly on answer tokens plus end-of-turn.
+- **Calibrated generation health check & unified held-out rule:** Consistent held-out sizing across CLI, YAML recipes, SDK, and Studio (10% of distinct examples, min 5, max 200; none below 30 distinct examples), with exact sign-test calibration so a single stray greedy loop does not falsely flag a healthy model.
+- **Mac engine & format fixes:** Enabled 4-bit (`affine4`) and `--low-memory` training on Apple Silicon Macs, included merge/scoring overhead in Mac memory estimates, routed or refused Mac-unsupported checks before downloading weights, and fixed `--no-eval` / `--dry-run` on CSV, JSON, and Parquet inputs.
+- **Hardened `env:python-exec`:** Runs model-written Python in a separate local process (with `RLIMIT_NPROC=0` on Linux/macOS) while keeping expected assertion values and comparisons strictly inside the parent training process, with bounded payloads and pre-download test validation. Local mode runs with your account permissions — use only with trusted models/data, or use Docker isolation / `harbor:` for untrusted code (see [docs/rl.md](docs/rl.md)).
+- **CLI & Job API (`actuator serve`):** `actuator run` accepts catalog IDs directly (`actuator run sft/qwen3-4b-qlora`), `actuator data generate --count` sets Q&A count per document, `actuator export --ollama` refuses existing Ollama names unless `--replace` is given, and every Job API request validates against the CLI parser (`GET /v0/jobs/options?kind=<kind>`). Removed unused `workflow` and `import-native-run` job kinds.
+
+---
+
+## v0.2.2
+
+Core Actuator release focused on the first-time-user CLI, Python SDK, catalog recipes, notebooks, and scientific verification.
+
+### Highlights
+- **Self-contained extras & adapter-first workflows:** `actuator-train[cuda]` pulls the complete training stack (`[trl]` plus Triton/NF4/Liger/torchao). `actuator chat --compare`, `actuator export`, `actuator eval`, and `actuator push` accept `runs/<run>` and `runs/<run>/export-adapter` directly with single-model LoRA toggling and automatic 16-bit merge for GGUF/merged exports.
+- **On-demand verified `llama.cpp` bootstrap:** First-time `actuator export ... --gguf` downloads and verifies pinned `llama.cpp` binaries (SHA-256) and converter scripts automatically, with file locking, atomic directory swaps, and offline mode support.
+- **Automatic Hub dataset normalization:** Normalizes popular Hugging Face datasets (`HuggingFaceH4/no_robots`, `HuggingFaceH4/ultrafeedback_binarized`, `mlabonne/orpo-dpo-mix-40k`, ShareGPT, Alpaca, Dolly, vision image+text) before tokenization.
+- **Honest verdicts & refusals:** Fixed greedy sanity narration counts, included model-load time in `explain --plain`, preserved structured gated-repo refusals (`code="gated_model"`), wired `--early-stop` to TRL's `EarlyStoppingCallback`, and cleaned up empty `--out` directories on pre-train failures.
+- **Scientific verification:**
+  - **7B gradient equality (`Qwen/Qwen2.5-7B-Instruct`, 392 LoRA tensors, 3 AdamW steps):** Verified Actuator's double-buffered `OffloadedCheckpoint` + `_DeviceStaging` rewrite is bit-for-bit identical (`0.0000e+00` diff, `cos = 1.000000000000`) under deterministic SDPA.
+  - **2-seed Catastrophic Forgetting Study (`Qwen/Qwen2.5-7B-Instruct`, 12 runs on RTX 3090 24 GB, 541-prompt `lm-eval:ifeval`):** Published full honest comparison showing Tight Adaptive KL beats uncontrolled `lr=2e-4` (`+72` hits, `p = 1.76e-8`), while plain lower LR (`5e-5`) strictly dominates on short 64-step SFT — see [docs/forgetting-study.md](docs/forgetting-study.md).
+
+> **Security correction (0.2.3):** The `0.2.2` notes overstated local isolation in `env:python-exec`. Local mode runs with your account permissions and can reach local files and the network; see `0.2.3` above and [docs/rl.md](docs/rl.md) for the exact boundaries and optional Docker isolation.
+
+---
+
+## v0.2.1
+
+Introduced the `actuator-train` PyPI package name, closed the DPO and `--eval fast` performance gaps with model-agnostic Triton and PEFT optimizations, and hardened Studio and the desktop shell.
+
+### Highlights
+- **PyPI package rename (`actuator-train`):** Renamed the Python distribution to `actuator-train` while keeping `import actuator` and the `actuator` CLI unchanged. Added `actuator --version` / `-V` and tightened the source distribution (`sdist`) to ~1 MB.
+- **DPO & `--eval fast` optimizations (model-agnostic):**
+  - Single-pass no-grad Triton token NLL (`fused_token_nll`) skipping full-vocab backward/entropy work on DPO reference passes and in-process evaluation.
+  - Zero-walk cached PEFT adapter toggling, deferred GPU scalar DPO metric flushes, 2-slot double-buffered CUDA activation staging, pre-computed right-padding hints for FlashAttention2 evaluation, and batched greedy sanity decoding with OOM backoff.
+- **Measured impact on NVIDIA RTX 3090 (24 GB, 64 steps, matched against Unsloth `2026.11.9`):**
+  - **`Qwen/Qwen2.5-7B-Instruct` DPO (196 layers, seed 0 / seed 1):**
+    - Unsloth `2026.11.9` (`--no-eval`): `571.0 / 548.2 s` wall, `5.888 / 5.693 s` step, `16,406 / 16,402 MiB` VRAM.
+    - Actuator `--no-eval`: **`516.5 / 515.4 s`** wall (`-9.5% / -6.0%`), **`5.872 / 5.672 s`** step (`-0.3% / -0.4%`), **`16,260 / 16,234 MiB`** VRAM (`-146 / -168 MiB`).
+    - Actuator `--eval fast` (51-pair Verdict + 5 greedy EOS checks): **`549.9 / 547.3 s`** wall (faster than bare `--no-eval` Unsloth on both seeds; eval time cut **-43.2%**, `62.3s → 35.4s`), **`5.656 / 5.495 s`** step, `16,582 / 16,640 MiB` VRAM.
+  - **`unsloth/Qwen3-4B-Base` QLoRA SFT (252 layers, seed 0):** `--eval fast` wall cut **-11.9%** (`202.2s → 178.2s`) and eval cut **-25.9%** (`53.0s → 39.2s`) with identical `187/200` improved Verdict.
+- **Studio & Desktop hardening:** Verified receipt signatures across all server endpoints, added XSS-safe Markdown chat rendering, persistent per-run chat threads, schema-valid settings payloads, and graceful SSE stream shutdown.
+
+---
+
+## v0.2.0
+
+Streamlined single-process post-training architecture across consumer GPUs, multi-GPU FSDP2 nodes, and Apple Silicon.
+
+### Highlights
+- **Single-process pipeline & opt-in rigor:** `--eval fast` loads the model once in target precision, scores original vs. trained weights via LoRA `disable_adapter()`, runs native training with rolling checkpoints (`save_total_limit: 2`), and saves adapters immediately — with `--eval strict`, `--eval judge:<model>`, `--canary`, `--strict-gate`, and `--no-eval` all opt-in.
+- **Model-agnostic engine & pluggable backends:** Trait-based discovery of decoder layers, norms, and Gemma-style logit softcapping; generic `config.json` memory estimation; multi-GPU DDP and FSDP2 with Triton fused LoRA/norm/loss kernels kept active; one-flag engine swapping (`--engine actuator | unsloth | trl | mlx`).
+- **Generation-aware Verdict:** Paired exact McNemar and Wilcoxon signed-rank tests with bootstrap 95% confidence intervals plus automatic greedy EOS and repetition-loop checks.
+- **RL, alignment & distillation:** SFT, Vision SFT, DPO/KTO/ORPO, single-GPU QLoRA GRPO, experimental multi-GPU async GRPO, six built-in starter RL environments (`env:math-verify`, `env:python-exec`, `env:json-schema`, `env:tool-call`, `env:sql-exec`, `env:format-follow`), `vf:` verifiers, `harbor:` Docker sandboxes, LLM-as-a-judge rewards, and on/off-policy distillation.
+- **Optional ML-native closed-loop control:** `SafetyGuard` (non-finite interlock, ZClip), `PreservationAnchor` (`--preserve-kl`, `--replay-mix`), and `AdaptiveKLController` (`--adaptive-kl`) with zero calibration passes.
+- **Actuator Studio, CLI, SDK & Distribution Kit:** FastAPI + SSE server (`actuator serve` / `actuator ui`), React/TypeScript Web UI, Tauri 2 Desktop App, 0-second Compare Chat, 10-verb CLI, Python SDK, Colab notebooks, and production YAML recipes.
+- **Verified RTX PRO 6000 (96 GB) baseline vs. Unsloth `2026.11.9` (64 steps, matched hyperparameters & layer counts):**
+  - `unsloth/Qwen3-4B-Base` QLoRA (3 seeds, 252 layers): **`129.8s (-27.1%)`** wall, **`0.608s (-12.1%)`** step, **`3,944 MiB (-8.4%)`** VRAM (`--no-eval`).
+  - `unsloth/Llama-3.1-8B` QLoRA (3 seeds, 224 layers): **`204.3s (-11.6%)`** wall, `0.703s` step (tie), **`7,146 MiB (-3.3%)`** VRAM (`--no-eval`).
+  - `unsloth/Qwen3-4B-Base` LoRA (3 seeds, 252 layers): **`0.514s (-16.9%)`** step (`--no-eval`); **`169.1s (-6.4%)`** wall even with `--eval fast`.
+  - `unsloth/gpt-oss-20b-BF16` LoRA (1 seed, 144 layers): **`511.7s (-4.0%)`** wall, **`1.090s (-30.5%)`** step (`--no-eval`); **`1.025s (-34.6%)`** step (`--eval fast`).

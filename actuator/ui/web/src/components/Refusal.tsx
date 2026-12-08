@@ -46,7 +46,7 @@ export function refusalTitle(record: RefusalRecord, where: Where): string {
 }
 
 /** The record's own sentence: `plain` where the server gives it, else `message`. */
-export function refusalSentence(record: RefusalRecord): string {
+function refusalSentence(record: RefusalRecord): string {
   return stripPaths((record.plain || record.message || record.reason || "").trim());
 }
 

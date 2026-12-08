@@ -13,7 +13,7 @@ interface ModelsViewProps {
   onUseModel: (id: string) => void;
 }
 
-/** The models to start from: size on disk, whether each fits, last used, Remove, Show in Finder (after LM Studio's My Models). */
+/** Available starting models: size on disk, hardware fit, last used, Remove, and Show in Finder. */
 export function ModelsView({ onUseModel }: ModelsViewProps) {
   const { client, catalog, doctor, jobs, ask, usable } = useApp();
   const [cache, setCache] = useState<CacheReport | null>(null);

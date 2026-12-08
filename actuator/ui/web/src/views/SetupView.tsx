@@ -2,7 +2,7 @@
 // Copyright 2026 Iluvatar Labs
 
 import { Failure, focusWhenShown, Refusal, refusalTitle } from "../components/Refusal";
-import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { usePrimary, useApp } from "../context";
 import { commandLine, type InspectorTab } from "../components/Inspector";
 import { IconCheck, IconChevronDown, IconCloudDown, IconEdit, IconFile, IconSliders, IconUpload, IconX } from "../components/Icons";
@@ -30,6 +30,7 @@ import type {
   DataPreviewResponse,
   JobSummary,
   LocalModelItem,
+  ModelCatalogEntry,
   RefusalRecord,
   RemedyItem,
   SetupDraft,
@@ -41,7 +42,7 @@ import type {
 const FIT_TONE: Record<string, string> = { fits: "is-good", fits_low_memory: "is-warn", too_big: "is-bad", not_checked: "" };
 
 const DATA_TYPES = ".jsonl,.json,.csv,.parquet,.txt";
-const DOC_TYPES = ".pdf,.docx,.pptx,.xlsx,.md,.txt";
+const DOC_TYPES = ".pdf,.docx,.md,.markdown,.txt";
 
 const DEPTH_WORDS: Record<string, string> = { fast: "Quick try", balanced: "Balanced", best: "Thorough" };
 /** Shortest to longest, as the words read; any other length the server lists follows. */
@@ -395,7 +396,7 @@ function DataWell({
       onDrop={(e) => {
         e.preventDefault(); // this well takes the drop; the window does not start a new project
         const file = e.dataTransfer.files?.[0];
-        if (file) void send(file, /\.(pdf|docx|pptx|xlsx|md)$/i.test(file.name));
+        if (file) void send(file, /\.(pdf|docx|md|markdown)$/i.test(file.name));
       }}
     >
       <div className="well-top">
@@ -1003,6 +1004,17 @@ function OptionRow({ opt, value, set, id }: { opt: TrainOption; value: unknown; 
   );
 }
 
+/** The catalog's models in its order, those this computer can train first (reason null), then one
+ * group per distinct reason the rest cannot (`needsMark`). */
+function modelGroups(models: ModelCatalogEntry[], device: string | null | undefined): [string | null, ModelCatalogEntry[]][] {
+  const groups = new Map<string | null, ModelCatalogEntry[]>([[null, []]]);
+  for (const m of models) {
+    const needs = needsMark(m, device);
+    groups.set(needs, [...(groups.get(needs) ?? []), m]);
+  }
+  return Array.from(groups.entries());
+}
+
 function ModelRow({ draft, set }: { draft: SetupDraft; set: (n: string, v: unknown) => void }) {
   const { catalog, doctor, go, everySetting, options } = useApp();
   const chosen = draftModel(draft, catalog);
@@ -1018,11 +1030,11 @@ function ModelRow({ draft, set }: { draft: SetupDraft; set: (n: string, v: unkno
   const finding = chosen === null && awaitsModel({}, options, catalog);
 
   return (
-    <div className="g-row">
+    <div className="g-row is-model">
       <label className="g-label" htmlFor="setup-model">
         Starting model
       </label>
-      <div>
+      <div className="g-field">
         {other || models.length === 0 ? (
           <input
             id="setup-model"
@@ -1049,23 +1061,37 @@ function ModelRow({ draft, set }: { draft: SetupDraft; set: (n: string, v: unkno
                 {finding ? "Finding the best model for this computer…" : "Choose a starting model"}
               </option>
             )}
-            {models.map((m) => {
-              const needs = needsMark(m, catalog?.device);
-              return (
+            {/* Models this computer cannot train go after the others, under a heading saying why, so the
+                list warns before one is picked and a chosen name stays short enough for the menu. */}
+            {modelGroups(models, catalog?.device).map(([needs, group]) => {
+              const options = group.map((m) => (
                 <option key={m.id} value={m.id}>
-                  {(m.name || modelShort(m.id)) + (m.size_label ? ` · ${m.size_label}` : "") + (m.id === recommended ? " (recommended here)" : "") + (needs ? ` · ${needs}` : "")}
+                  {(m.name || modelShort(m.id)) + (m.size_label ? ` · ${m.size_label}` : "") + (m.id === recommended ? " (recommended here)" : "")}
                 </option>
+              ));
+              return needs ? (
+                <optgroup key={needs} label={needs}>
+                  {options}
+                </optgroup>
+              ) : (
+                options
               );
             })}
             <option value="__other">Another Model…</option>
           </select>
         )}
         <div className="g-meta" title={chosen === recommended && catalog?.default?.reason ? catalog.default.reason : undefined}>
+          {/* Where the line is too long for its column it breaks between its parts, never inside one. */}
           {[chosen, fit ? FIT_WORDS[fit.fit] ?? words(fit.fit) : null, fit ? (fit.downloaded ? "Downloaded" : "Downloads when training starts") : null]
             .filter(Boolean)
-            .join(" · ")}
-          {entry?.gated && <span className="tone-warn"> · Needs access on Hugging Face</span>}
-          {mark && <span className="tone-warn"> · {mark}</span>}
+            .map((part, i, all) => (
+              <Fragment key={i}>
+                <span className="nowrap">{i < all.length - 1 ? `${part} ·` : part}</span>
+                {i < all.length - 1 && " "}
+              </Fragment>
+            ))}
+          {entry?.gated && <span className="tone-warn"> · <span className="nowrap">Needs access on Hugging Face</span></span>}
+          {mark && <span className="tone-warn"> · <span className="nowrap">{mark}</span></span>}
           {everySetting && <code className="flag">--model</code>}
         </div>
       </div>

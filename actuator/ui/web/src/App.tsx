@@ -56,7 +56,7 @@ const STAGES: { id: Stage; label: string; menu: string }[] = [
 ];
 
 /** The server's own sorting of an upload (`_upload_kind`), so a file opened from the Dock goes where a dropped one would. */
-const DOCUMENT_SUFFIXES = [".pdf", ".docx", ".pptx", ".xlsx", ".md", ".txt"];
+const DOCUMENT_SUFFIXES = [".pdf", ".docx", ".md", ".markdown", ".txt"];
 const IMAGE_SUFFIXES = [".png", ".jpg", ".jpeg", ".webp"];
 
 /** The shell's install and start-up phases (`actuator:bootstrap`). */
@@ -1293,22 +1293,23 @@ export function App() {
                 <SettingsView everySetting={everySetting} onEverySetting={setEverySetting} remote={connection.mode === "remote"} />
               )}
             </main>
-
-            {inspectorOpen && (
-              <Inspector
-                tab={inspectorTab}
-                onTab={setInspectorTab}
-                focus={inspectorFocus}
-                onFocused={() => setInspectorFocus(null)}
-                chat={onChat}
-                draft={place.to === "setup" && place.kind === "train" ? draft : null}
-                setDraft={setDraft}
-                preview={preview}
-                job={placeJob}
-                onClose={() => setInspectorOpen(false)}
-              />
-            )}
           </div>
+
+          {/* The Inspector's own column, beside the top bar and the body (`.main` is a grid). */}
+          {inspectorOpen && (
+            <Inspector
+              tab={inspectorTab}
+              onTab={setInspectorTab}
+              focus={inspectorFocus}
+              onFocused={() => setInspectorFocus(null)}
+              chat={onChat}
+              draft={place.to === "setup" && place.kind === "train" ? draft : null}
+              setDraft={setDraft}
+              preview={preview}
+              job={placeJob}
+              onClose={() => setInspectorOpen(false)}
+            />
+          )}
         </div>
 
         {dragging && (

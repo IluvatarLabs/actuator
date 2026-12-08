@@ -2,7 +2,6 @@
   "name": "refusals",
   "version": "1.0.0",
   "seed": 0,
-  "mask_policy": "last_real_token",
   "chat": true,
   "rubric": {
     "kind": "refusal_markers",

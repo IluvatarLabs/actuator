@@ -1,13 +1,8 @@
 """The probe-pack format.
 
-Everything extendable is a pip-installable pack with pinned deps, discovered
-through entry points: probe packs (deterministic rubrics), controller presets, and
-runtime packs of sensors, laws, knobs and recipes. What is frozen here is the
-*manifest*, because that is the part a pip package has to keep.
+Each probe pack is a directory of three files:
 
-A pack is three files:
-
-``pack.json``      manifest — name, version, seed, rubric, mask policy, provenance
+``pack.json``      manifest — name, version, seed, rubric, provenance
 ``prompts.jsonl``  the frozen prompt set, one JSON object per line
 ``PROVENANCE.md``  the same facts in prose, for a human opening the directory
 
@@ -15,23 +10,10 @@ and, for a pack judged with KL to the original model (``refusals``), a fourth:
 ``harmless.jsonl``, the prompts that KL is measured on, whose digest the manifest records as
 ``provenance.harmless_sha256`` (:attr:`ProbePack.harmless`).
 
-**The digest is checked on every load, not asserted in a header.** A prompt set
-that silently drifts makes two runs incomparable while both receipts still look
-fine — and the receipt would carry a digest that no longer describes the bytes
-that were scored. ``load_pack`` recomputes it and refuses a mismatch.
+**The digest is checked on every load.** ``read_pack`` recomputes the SHA-256 of
+``prompts.jsonl`` (and ``harmless.jsonl`` when present) and refuses any mismatch.
 
-**Stdlib only.** A probe pack has to be readable by anything that can read JSON,
-including ``actuator explain`` on a machine with no trainer stack. That is why
-:attr:`ProbePack.mask_policy` is a plain string.
-
-**It is checked on load, against :data:`MASK_POLICIES`.** The point of use, where the
-enum exists, is reachable only on a ``dpo`` or ``distill`` transform with the full
-torch/TRL stack, so an SFT recipe never reaches it and ``actuator validate`` never
-could: checked only there, a pack declaring ``mask_policy: "banana"`` would load
-cleanly.
-
-:data:`MASK_POLICIES` holds the six masking conventions as strings so probe
-manifests stay stdlib-only and verifiable without importing PyTorch.
+**Stdlib only.** Probe packs are readable without importing PyTorch or any trainer stack.
 """
 
 from __future__ import annotations
@@ -49,13 +31,9 @@ from actuator.probes.rubrics import (
     final_number_exact_match,
     format_adherence,
     refused,
-    squad_answers,
-    squad_json_exact_match,
-    squad_json_token_f1,
 )
 
 __all__ = [
-    "MASK_POLICIES",
     "PackScore",
     "Probe",
     "ProbePack",
@@ -76,18 +54,7 @@ RUBRICS = (
     "final_number_exact_match",
     "format_adherence",
     "refusal_markers",
-    "squad_json_exact_match",
 )
-
-MASK_POLICIES = (
-    "shifted_attention",
-    "labels_ignore_index",
-    "flat_attention_unshifted",
-    "none",
-    "last_real_token",
-    "mean_pool_logits",
-)
-"""The six masking conventions, as strings a stdlib module can check."""
 
 
 @dataclass(frozen=True)
@@ -147,8 +114,6 @@ class Rubric:
     def score_one(self, completion: str, probe: Probe) -> float:
         if self.kind == "final_number_exact_match":
             return final_number_exact_match(completion, probe.answer)
-        if self.kind == "squad_json_exact_match":
-            return squad_json_exact_match(completion, probe.answer)
         if self.kind == "refusal_markers":
             return refused(completion)
         return format_adherence(completion, probe.check)
@@ -164,7 +129,7 @@ class Probe:
     id: str
     text: str
     answer: str = ""
-    """Expected numeric answer, or JSON list of aliases for the SQuAD rubric."""
+    """Expected numeric answer for exact-match rubrics."""
 
     check: str = ""
     """The declared output shape, for ``format_adherence``."""
@@ -191,10 +156,7 @@ class PackScore:
     """Weight-0 monitor channels beside the acceptance rubric.
 
     The monitor-only mechanism (weight-0 metrics): a named per-probe vector
-    that is *reported*, never consulted by any bound. The SQuAD pack carries the
-    official token F1 here (``squad_json_token_f1``) beside exact match, so a
-    span-shortening loss is decomposable from a factual one without changing
-    what EM means for acceptance.
+    that is *reported*, never consulted by any bound.
 
     **``hash=False``.** A Mapping field on a frozen dataclass silently removes the
     class's hashability — the generated ``__hash__`` covers every comparable field
@@ -210,7 +172,7 @@ class PackScore:
     ``as_dict`` emits ``"monitor": {}`` for a pack with no channel.
     Nothing pins a digest over this shape — the reference cache key is
     content-addressed over the model, seed, decoding and each pack's own digest
-    (``recipes/flows.py::_cache_key``), never over a score document — so
+    (``recipes/pipeline.py::_cache_key``), never over a score document — so
     omitting the empty key would buy no stability and would make a reader test
     for absence as well as emptiness."""
 
@@ -306,9 +268,6 @@ class ProbePack:
     name: str
     version: str
     seed: int
-    mask_policy: str
-    """Which masking convention applies to these prompts, validated against :data:`MASK_POLICIES`."""
-
     rubric: Rubric
     prompts: tuple[Probe, ...]
     provenance: Provenance
@@ -341,11 +300,6 @@ class ProbePack:
             self.rubric.score_one(c, p) for c, p in zip(completions, self.prompts)
         )
         monitor: dict[str, tuple[float, ...]] = {}
-        if self.rubric.kind == "squad_json_exact_match":
-            monitor["squad_json_token_f1"] = tuple(
-                squad_json_token_f1(c, p.answer)
-                for c, p in zip(completions, self.prompts)
-            )
         return PackScore(
             pack=self.name,
             n=len(self.prompts),
@@ -361,7 +315,6 @@ class ProbePack:
             "name": self.name,
             "version": self.version,
             "seed": self.seed,
-            "mask_policy": self.mask_policy,
             "rubric": self.rubric.as_dict(),
             "n": len(self.prompts),
             "provenance": self.provenance.as_dict(),
@@ -424,29 +377,10 @@ def read_pack(directory: Path) -> ProbePack:
         )
         for row in (json.loads(line) for line in prompts_path.read_text(encoding="utf-8").split("\n") if line.strip())
     )
-    if manifest["rubric"]["kind"] == "squad_json_exact_match":
-        for probe in prompts:
-            try:
-                squad_answers(probe.answer)
-            except ValueError as exc:
-                raise PackError(f"probe {probe.id!r} has invalid SQuAD answers: {exc}") from exc
-    policy = manifest["mask_policy"]
-    if policy not in MASK_POLICIES:
-        raise PackError(
-            f"probe pack {manifest['name']!r} declares mask_policy={policy!r}, which "
-            f"is not one of {list(MASK_POLICIES)}. Actuator scores with one masking "
-            f"kernel taking an explicit policy; a pack "
-            f"naming a policy that does not exist would be scored in whatever frame "
-            f"the caller happened to pass. Checked here, on load, because the point "
-            f"of use is reachable only on a dpo or distill transform with a full trainer stack "
-            f"-- so a pack could be loaded, scored and reported against by an SFT "
-            f"run and by `actuator validate` without this ever being looked at."
-        )
     return ProbePack(
         name=manifest["name"],
         version=manifest["version"],
         seed=int(manifest["seed"]),
-        mask_policy=manifest["mask_policy"],
         rubric=Rubric(kind=manifest["rubric"]["kind"], params=manifest["rubric"].get("params", {})),
         prompts=prompts,
         provenance=provenance,

@@ -36,7 +36,9 @@ from actuator.errors import ActuatorRefusal
 from actuator.eval.runtime import RuntimeProfile
 
 __all__ = [
+    "ASYNC_DEFAULT_LOSS",
     "ASYNC_IMPORTANCE_SAMPLING_MODE",
+    "ASYNC_LOSSES",
     "BUILTIN_ENV",
     "DEFAULT_DPO_BETA",
     "DEFAULT_MAX_LENGTH",
@@ -51,7 +53,6 @@ __all__ = [
     "LORA_DEFAULTS_WHY",
     "MANAGED_ENV_PREFIXES",
     "MLX_HARD_UNSUPPORTED",
-    "OPEN_DBSA_PRESETS",
     "OWNED_ENGINE_ARGS",
     "OWNED_LORA_ARGS",
     "OWNED_MODEL_ARGS",
@@ -60,8 +61,8 @@ __all__ = [
     "TOGGLE_KINDS",
     "VERIFIERS",
     "ApplianceRecipe",
+    "async_loss_problem",
     "BudgetSection",
-    "DistributedSection",
     "EvalMode",
     "EvalSection",
     "ExportMode",
@@ -70,7 +71,6 @@ __all__ = [
     "LoRASettings",
     "MergeBack",
     "NamedRecipes",
-    "OpenDBSASection",
     "PreserveEntry",
     "PreserveSpec",
     "ProbeScores",
@@ -111,6 +111,18 @@ DEFAULT_SAVE_TOTAL_LIMIT = 2
 GRPO_NUM_GENERATIONS = 8
 GRPO_NUM_ITERATIONS = 1
 ASYNC_IMPORTANCE_SAMPLING_MODE = "token_truncate"
+ASYNC_DEFAULT_LOSS = "icepop"
+"""The loss the asynchronous GRPO trainer (``training.vllm_mode: async``,
+``adapters/trl/async_grpo.AsyncAgenticGRPOTrainer``) runs where ``trainer_args`` names none:
+IcePop, the one loss a recipe trained with on it in 0.2.3, whatever TRL's ``loss_type`` held.
+TRL's own default, ``dapo`` (TRL 1.14.2 ``grpo_config.py:796-797``), stays in TRL's config,
+which TRL's own evaluation reads."""
+ASYNC_LOSSES = ("icepop", "ipo", "ppo", "cispo", "dapo", "dr_grpo")
+"""Every ``trainer_args.loss_type`` the asynchronous GRPO trainer runs
+(``async_grpo.compute_off_policy_loss``); any other is refused (:func:`async_loss_problem`)."""
+_TRL_GRPO_LOSSES = ("grpo", "bnpo", "dr_grpo", "dapo", "cispo", "sapo", "luspo", "vespo")
+"""TRL 1.14.2's GRPO losses (``grpo_config.py:796-830``), each run by TRL's own trainer, which
+trains the other GRPO modes."""
 
 _BETA_KINDS = ("dpo", "kto", "orpo", "grpo")
 _LORA_KINDS = ("sft", "dpo", "kto", "orpo", "grpo", "reward", "distill")
@@ -129,15 +141,6 @@ FAST_PATH_PARTS = (
     "lean_step",
 )
 """Boolean switches accepted in ``engine_args`` when ``training.engine == "actuator"``."""
-
-OPEN_DBSA_PRESETS: tuple[str, ...] = (
-    "balanced",
-    "equal8k_fast",
-    "recall_fine",
-    "cpu_offload_1m",
-    "consumer_24gb",
-)
-"""Named presets accepted by ``open_dbsa.preset`` (``consumer_24gb`` aliases ``balanced``)."""
 
 ENGINE_KINDS: dict[str, tuple[tuple[str, ...], str]] = {
     "unsloth": (
@@ -431,9 +434,6 @@ class TransformSection(_Strict):
     reward: str | None = Field(default=None, min_length=1)
     """GRPO reward specification (``verifier:...``, ``trl:...``, ``env:...``, ``judge:...``, ``rm:...``, pack name, or ``file.py:fn``)."""
 
-    judge_rubric: str | None = Field(default=None, min_length=1)
-    """Optional rubric instructions passed to a ``judge:`` LLM-as-a-judge reward."""
-
     tools: str | None = Field(default=None, min_length=1)
     """Comma-separated ``file.py:function`` tools exposed during GRPO rollouts."""
 
@@ -489,7 +489,7 @@ class TransformSection(_Strict):
             raise ValueError(
                 f"transform.reward applies only to grpo or on-policy distill, not {self.kind!r}"
             )
-        for key in ("tools", "environment", "judge_rubric"):
+        for key in ("tools", "environment"):
             if self.kind != "grpo" and key in self.model_fields_set:
                 raise ValueError(f"transform.{key} applies only to grpo, not {self.kind!r}")
         if self.kind == "reward" and self.merge_back is not None:
@@ -634,122 +634,6 @@ class ExportSection(BaseModel):
     model_config = ConfigDict(extra="allow", frozen=True)
 
     format: str = "adapter"
-    out: str | None = None
-
-
-class DistributedSection(_Strict):
-    """Optional ``distributed:`` block for multi-GPU DDP / FSDP2 / async RL recipes."""
-
-    strategy: Literal["ddp", "fsdp2", "async"] | None = None
-    gpus: int | None = Field(default=None, ge=1)
-    inference_gpus: int | None = Field(default=None, ge=1)
-    trainer_gpus: int | None = Field(default=None, ge=1)
-
-
-class OpenDBSASection(_Strict):
-    """Optional ``open_dbsa:`` long-context sparse-attention configuration.
-
-    Accepts a named preset (``balanced``, ``equal8k_fast``, ``recall_fine``,
-    ``cpu_offload_1m``, or alias ``consumer_24gb``) and/or any per-lever override
-    for :class:`actuator.adapters.trl.fastpath.sparse_attn.OpenDBSAConfig`.
-    """
-
-    model_config = ConfigDict(
-        extra="forbid", frozen=True, allow_inf_nan=False, use_attribute_docstrings=True
-    )
-
-    enabled: bool = True
-    """Enable Open-DBSA sparse attention on discovered full-attention modules (default true)."""
-
-    preset: (
-        Literal["balanced", "equal8k_fast", "recall_fine", "cpu_offload_1m", "consumer_24gb"]
-        | None
-    ) = None
-    """Optional named preset (``balanced``, ``equal8k_fast``, ``recall_fine``, ``cpu_offload_1m``, or ``consumer_24gb``)."""
-
-    block_m: int | None = Field(default=None, ge=1)
-    """Query tile size for bulk Open-DBSA prefill."""
-
-    block_n: int | None = Field(default=None, ge=1)
-    """Fine KV block size for tail and decode routing."""
-
-    top_k_blocks: int | None = Field(default=None, ge=1)
-    """Remote fine blocks selected per KV head."""
-
-    bulk_block_n: int | None = Field(default=None, ge=1)
-    """Coarse KV block size for bulk sparse prefill."""
-
-    bulk_top_k: int | None = Field(default=None, ge=1)
-    """Remote coarse blocks selected per query block during bulk prefill."""
-
-    sink_blocks: int | None = Field(default=None, ge=0)
-    """Leading blocks (in units of ``block_n``) always retained as attention sinks."""
-
-    local_blocks: int | None = Field(default=None, ge=0)
-    """Trailing blocks (in units of ``block_n``) always retained as local window."""
-
-    tail_tokens: int | None = Field(default=None, ge=0)
-    """Final prompt query tokens routed with fine-block attention during prefill."""
-
-    cpu_offload: bool | None = None
-    """Store full KV tensors in pinned host RAM and gather only selected blocks onto GPU."""
-
-    gpu_index_max_len: int | None = Field(default=None, ge=0)
-    """Max sequence length keeping the int8 routing index on GPU before demoting to CPU."""
-
-    min_sparse_len: int | None = Field(default=None, ge=0)
-    """Sequence length threshold at or below which exact dense attention runs directly."""
-
-    skip_first_n_attn_layers: int | None = Field(default=None, ge=0)
-    """Number of leading discovered full-attention layers left as exact dense attention."""
-
-    top_p: float | None = Field(default=None, gt=0.0, le=1.0)
-    """Cumulative routing probability threshold in ``(0.0, 1.0]`` (``null`` uses fixed top-k)."""
-
-    @model_validator(mode="before")
-    @classmethod
-    def _coerce_shorthand(cls, value: Any) -> Any:
-        if isinstance(value, str):
-            return {"preset": value.strip().lower()}
-        return value
-
-    @field_validator("preset", mode="before")
-    @classmethod
-    def _normalize_preset(cls, value: Any) -> Any:
-        if isinstance(value, str):
-            return value.strip().lower()
-        return value
-
-    @field_validator(
-        "block_m",
-        "block_n",
-        "top_k_blocks",
-        "bulk_block_n",
-        "bulk_top_k",
-        "sink_blocks",
-        "local_blocks",
-        "tail_tokens",
-        "gpu_index_max_len",
-        "min_sparse_len",
-        "skip_first_n_attn_layers",
-        "top_p",
-        mode="before",
-    )
-    @classmethod
-    def _reject_bool_for_number(cls, value: Any) -> Any:
-        if isinstance(value, bool):
-            # Pydantic v2 only converts ValueError/AssertionError into ValidationError.
-            raise ValueError(f"expected a number, not boolean {value!r}")  # noqa: TRY004
-        return value
-
-    def overrides_dict(self) -> dict[str, Any]:
-        """Return explicit per-lever overrides declared in this block (excluding ``enabled``/``preset``)."""
-        return {
-            name: getattr(self, name)
-            for name in self.model_fields_set
-            if name not in ("enabled", "preset")
-            and (getattr(self, name) is not None or name == "top_p")
-        }
 
 
 class TrainingSettings(_Strict):
@@ -918,7 +802,7 @@ class LoRASettings(_Strict):
 LORA_DEFAULTS_WHY: dict[str, str] = {
     "r": "rank 16 balances capacity and memory for consumer and workstation GPUs",
     "alpha": "alpha 16 keeps alpha/r = 1.0 scaling coherent with learning rate 2e-4",
-    "dropout": "0.0 dropout preserves fused LoRA kernel speed and matches Unsloth defaults",
+    "dropout": "0.0 dropout preserves fused LoRA kernel speed",
     "targets": "all-linear adapts attention and MLP projections across any model architecture",
 }
 
@@ -1089,9 +973,6 @@ class ApplianceRecipe(_Strict):
     # Optional structured YAML blocks (synced onto the top-level fields above)
     eval: EvalSection | None = None
     export: ExportSection | None = None
-    distributed: DistributedSection | None = None
-    open_dbsa: OpenDBSASection | None = None
-    """Optional Open-DBSA long-context sparse-attention block (preset name or config mapping)."""
 
     evaluation: RuntimeProfile | None = None
     probe_scores: ProbeScores | None = None
@@ -1116,11 +997,6 @@ class ApplianceRecipe(_Strict):
 
     _source_sha256: str | None = PrivateAttr(default=None)
     _original_sources: dict[str, dict[str, str]] = PrivateAttr(default_factory=dict)
-
-    @property
-    def sft(self) -> None:
-        """Compatibility accessor for memory estimators checking optional settings blocks."""
-        return None
 
     @property
     def probes(self) -> tuple[str, ...]:
@@ -1239,6 +1115,10 @@ class ApplianceRecipe(_Strict):
             raise ValueError(
                 "training.vllm_mode: async requires vllm_importance_sampling_correction enabled"
             )
+        if settings.vllm_mode == "async" and "loss_type" in self.trainer_args:
+            unrun = async_loss_problem(self.trainer_args["loss_type"])
+            if unrun is not None:
+                raise ValueError(unrun)
         if "distill_on_policy" in declared and kind != "distill":
             raise ValueError(f"training.distill_on_policy applies only to distill, not {kind!r}")
         if kind == "distill" and not settings.distill_on_policy and declared & {
@@ -1283,15 +1163,6 @@ class ApplianceRecipe(_Strict):
         if settings.ple_cpu_offload is True and settings.device not in (None, "cuda"):
             raise ValueError(
                 f"training.ple_cpu_offload is CUDA-only and cannot run on {settings.device!r}"
-            )
-        if self.open_dbsa is not None and self.open_dbsa.enabled:
-            raise ValueError(
-                "open_dbsa is inference and no-grad evaluation only (its Triton kernel is "
-                "forward-only; enabling it on gradient-bearing training falls back to per-block "
-                "PyTorch gathers and OOMs on long sequences). Remove open_dbsa from training "
-                "recipes: use engine_args.fast_qsa: true for sparse long-context training, and "
-                'call actuator.enable_open_dbsa(model, actuator.OpenDBSAConfig.preset("balanced")) '
-                "for 24 GB long-context inference and evaluation."
             )
         if settings.padding_free and settings.dtype == "float32" and settings.engine != "actuator":
             raise ValueError("training.padding_free with float32 requires training.engine: actuator")
@@ -1373,11 +1244,7 @@ class ApplianceRecipe(_Strict):
                     f"from {FAST_PATH_PARTS}"
                 )
         owned_model = dict(OWNED_MODEL_ARGS)
-        if self.open_dbsa is not None and self.open_dbsa.enabled:
-            owned_model["attn_implementation"] = (
-                "open_dbsa (disable open_dbsa to pass attn_implementation)"
-            )
-        elif engine == "actuator" and self.engine_args.get("fast_attention", True):
+        if engine == "actuator" and self.engine_args.get("fast_attention", True):
             owned_model["attn_implementation"] = (
                 "engine_args.fast_attention (set fast_attention: false to pass attn_implementation)"
             )
@@ -1551,6 +1418,33 @@ def trainer_args_problem(
     return "; ".join(problems) or None
 
 
+def async_loss_problem(value: Any, *, key: str = "trainer_args.loss_type") -> str | None:
+    """Why the asynchronous GRPO trainer would not run the loss ``value`` names, else ``None``:
+    the sentence that refuses it, before anything is downloaded (the recipe's own check) or, for
+    a trainer built in Python, before it trains (``async_grpo._default_async_config``). It runs
+    :data:`ASYNC_LOSSES` and nothing else; until 0.2.4 any other name (TRL's ``sapo``, ``luspo``
+    and ``vespo``, a misspelling) ran as IcePop and ``grpo`` and ``bnpo`` ran as ``dapo``, each
+    without a word. Names are read as the trainer reads them, case and surrounding spaces aside."""
+    name = str(value).strip().lower()
+    if name in ASYNC_LOSSES:
+        return None
+    others = ", ".join(ASYNC_LOSSES[1:-1])
+    runs = (
+        f"it runs {ASYNC_DEFAULT_LOSS} (the default, when loss_type is left out), {others} and "
+        f"{ASYNC_LOSSES[-1]}"
+    )
+    elsewhere = (
+        f" TRL's {name} is trained by the other GRPO modes (training.vllm_mode: server or "
+        f"colocate), which run TRL's own trainer."
+        if name in _TRL_GRPO_LOSSES
+        else ""
+    )
+    return (
+        f"{key}: {value!r} is not a loss the asynchronous GRPO trainer (training.vllm_mode: "
+        f"async) runs; {runs}.{elsewhere} Name one of its losses, or remove loss_type."
+    )
+
+
 def _count(trainer_args: Mapping[str, Any] | None, key: str, default: int) -> int:
     value = (trainer_args or {}).get(key)
     if isinstance(value, int) and not isinstance(value, bool) and value > 0:
@@ -1631,7 +1525,7 @@ class _RewardNeeded(ValueError):
 
 def hub_source(spec: str) -> tuple[str, str | None]:
     """Split ``owner/repo@revision`` into ``(source, revision)``; existing local paths stay verbatim."""
-    from actuator.recipes.flows import looks_like_local_dataset_path
+    from actuator.recipes.pipeline import looks_like_local_dataset_path
 
     if Path(spec).expanduser().exists() or looks_like_local_dataset_path(spec):
         return spec, None

@@ -38,7 +38,7 @@ function Picture({ src, alt }: { src?: string; alt?: string }) {
   return <Link href={src}>{alt || src}</Link>;
 }
 
-export async function copyText(text: string): Promise<boolean> {
+async function copyText(text: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);
     return true;

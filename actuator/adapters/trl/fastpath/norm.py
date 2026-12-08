@@ -4,9 +4,9 @@ norms among them, in training mode, in place of their module's forward.
 
 **What it computes.** For a row ``x`` of width ``d``, a weight ``w`` and an epsilon ``eps`` (Zhang
 and Sennrich, "Root Mean Square Layer Normalization", arXiv:1910.07467), what transformers 5.15.1
-computes for the norm class of each family in :data:`MODEL_TYPES` (``families.FAMILIES``' ``norm``
-column). Every one computes ``r = 1 / sqrt(mean(x^2) + eps)`` and ``n = x r`` in float32; they
-differ in where they round and in what multiplies ``n``, in one of two ways.
+computes for the norm class of each family in ``families.FAMILIES``' ``norm`` column. Every
+one computes ``r = 1 / sqrt(mean(x^2) + eps)`` and ``n = x r`` in float32; they differ in where
+they round and in what multiplies ``n``, in one of two ways.
 
 *Rounded first* (Llama, Mistral, Qwen2, Qwen3: ``models/llama/modeling_llama.py:62-67``,
 ``models/mistral/modeling_mistral.py:191-196``, ``models/qwen2/modeling_qwen2.py:247-252``,
@@ -159,15 +159,9 @@ from typing import Any
 
 import torch
 
-from actuator.adapters.trl.fastpath.families import FAMILIES, family
+from actuator.adapters.trl.fastpath.families import family
 
-__all__ = ["MODEL_TYPES", "FusedRMSNorm", "install", "unavailable"]
-
-MODEL_TYPES: frozenset[str] = frozenset(
-    key for key, row in FAMILIES.items() if row.norm is not None
-)
-"""Known families (retained for compatibility; :func:`install` discovers RMSNorm layers
-generically by module traits across all architectures)."""
+__all__ = ["FusedRMSNorm", "install", "unavailable"]
 
 _PRE_NORM_SITES = frozenset({"norm", "input_layernorm", "post_attention_layernorm", "q_norm", "k_norm"})
 """Pre-norm module attribute names where in-place gradient reuse is safe for known pre-norm families."""

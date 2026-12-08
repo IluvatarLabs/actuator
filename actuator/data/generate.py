@@ -15,10 +15,9 @@ What a generation writes, by its arguments:
 
 - by default, every answer as a row;
 - ``documents``: question-and-answer rows the model writes from your documents (PDF, Word,
-  Markdown, text; ``data.documents.texts``), the way synthetic-data-kit, which Unsloth runs for
-  this, makes them (``utils/text.py`` ``split_into_chunks``: paragraphs packed into pieces of
-  4,000 characters, the last three sentences carried over; 25 pairs a document, shared between
-  its pieces; its ``qa_generation`` prompt asks for JSON);
+  Markdown, text; ``data.documents.texts``): paragraphs packed into chunks of 4,000 characters
+  with the last three sentences carried over, targeting 25 QA pairs per document shared across
+  its chunks, prompted as JSON;
 - ``best_of=N`` with ``reward``: N answers a prompt, graded by the reward grammar GRPO uses
   (``probes.reward``, called as TRL calls it, ``adapters.trl.measure.grade``), and the best one
   kept (best-of-N, as RAFT keeps it); with ``pairs``, the best as ``chosen`` and the worst as
@@ -269,8 +268,7 @@ def filter_prompts(
     ``<out>.partial`` and renamed when complete), and the record beside them
     (:func:`filter_record`), which is returned: ``kept`` of ``of``; ``all_alike``, the rows left
     out, of them ``always_solved`` (every reward 1) and ``never_solved`` (every reward 0), the
-    rest alike at another reward (prime-rl's ``solved_all`` and ``solved_none``,
-    ``orchestrator/metrics.py:245-256`` at ``01dc127``); and the settings."""
+    rest alike at another reward; and the settings."""
     from actuator.adapters.inference.transformers import GRPO_SAMPLING, chat_completer
     from actuator.data.rows import validate
     from actuator.eval.runtime import DEFAULT_BATCH_SIZE

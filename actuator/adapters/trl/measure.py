@@ -6,7 +6,7 @@ process (liger-kernel ``monkey_patch.py:1783-1799``), a padding-free run holds t
 FlashAttention kernel it trained with, and the ``unsloth`` engine's process imported Unsloth
 first, which patches transformers and TRL for every later import. So both
 ends of the gate are measured here, in a stock process, by one code path for every engine:
-the untouched model (``recipes/flows.baseline``) and the trained model's written bytes
+the untouched model (``recipes/pipeline.baseline``) and the trained model's written bytes
 (``flows._final_measurement``).
 
 ``SPEC_FILE`` holds one JSON object: ``model``, ``tokenizer`` (``null``: the model's own),
@@ -31,7 +31,7 @@ the model's weights sat, :func:`_placement`),
 ``task_reward``, ``null`` for a row with no answer token to score; ``completions`` and their
 ``completion_ids`` for ``reward``, ``samples`` per row, row by row; ``answers``, greedy answers to
 the first rows, each to the model's own length (``eval.heldout.ANSWER_FLOOR``) and no further
-than its context leaves after the prompt (:func:`greedy`); ``scorer``,
+than its context leaves after the prompt (:func:`_greedy_detailed`); ``scorer``,
 ``fused`` or ``unfused``, which summed a teacher-forced NLL, :func:`_heldout`),
 ``lm_eval`` (task -> ``items``, each document's 0/1 outcome or ``null``, and ``digest``) and
 ``kl`` (pack -> ``mean`` and ``prompts``); or ``refused`` with one plain sentence (exit 2): a
@@ -96,7 +96,7 @@ turns and the images encoded by the processor (:func:`_encode_images`, :func:`_i
 its container (``adapters.trl.environments.play``, TRL's own GRPO evaluation): one reward per
 task, in the plan's order, or a refusal naming the task that could not be played.
 
-:func:`encode`, :func:`completion_nll`, :func:`greedy`, :func:`score_in_process`,
+:func:`encode`, :func:`completion_nll`, :func:`_greedy_detailed`, :func:`score_in_process`,
 :func:`baseline_in_process`, and :func:`trained_in_process` are the held-out scorers.
 On CUDA, whenever trait checks (:func:`_fused_nll_parts`) verify that logits are the plain
 output-head projection and Liger is installed, the gate sums per-token NLL with Liger's fused
@@ -120,7 +120,6 @@ __all__ = [
     "encode",
     "generate_in_process",
     "grade",
-    "greedy",
     "main",
     "measure",
     "score_in_process",
@@ -206,7 +205,7 @@ def measure(spec: Mapping[str, Any]) -> dict[str, Any]:
     from actuator.probes import load_pack
     from actuator.recipes.schema import hub_source
 
-    # appliance.generate_all's load, done here so the held-out scorers use the same model.
+    # One load for every pack and the held-out scorers, so they all score the same model.
     set_seed(spec["seed"])
     device = spec["device"] or _device()
     dtype = spec["dtype"] or ("float32" if device == "mps" else None)  # the run's MPS rule
@@ -253,7 +252,7 @@ def measure(spec: Mapping[str, Any]) -> dict[str, Any]:
             kl["against"], device, dtype, loader=against_loader, model_args=model_args,
             unpack=against_unpack,
         )
-        base = {name: _first_token_logprobs(against, ids[name], tokenizer, device) for name in ids}
+        base = {name: _first_token_logprobs(against, ids[name], device) for name in ids}
         del against
         _release(device)
     # The written export's identity, when the run asks for it (`digest`,
@@ -314,7 +313,7 @@ def measure(spec: Mapping[str, Any]) -> dict[str, Any]:
     if kl:
         result["kl"] = {
             name: {
-                "mean": _kl(base[name], _first_token_logprobs(model, ids[name], tokenizer, device)),
+                "mean": _kl(base[name], _first_token_logprobs(model, ids[name], device)),
                 "prompts": len(ids[name]),
             }
             for name in ids
@@ -650,7 +649,7 @@ def _prompt_ids(tokenizer: Any, text: str, templated: bool) -> list[int]:
     return list(tokenizer(text, truncation=False)["input_ids"])
 
 
-def _first_token_logprobs(model: Any, ids: Sequence[list[int]], tokenizer: Any, device: str) -> Any:
+def _first_token_logprobs(model: Any, ids: Sequence[list[int]], device: str) -> Any:
     """Each prompt's next-token log-probabilities (the distribution of the answer's first
     token), float32 on the CPU, one prompt at a time so no padding enters: heretic's KL measure
     (``scorers/kl_divergence.py``, first-token distributions on harmless prompts)."""
@@ -734,7 +733,7 @@ def _heldout(
     ``chat_template_kwargs`` as TRL renders them (``sft_trainer.py:1550``). With ``processor``
     (the rows carry images) each pair is encoded by the processor (:func:`_encode_images`) and
     scored by the model's own logits (:func:`_image_nll`, ``unfused``), and the answers shown are
-    asked with the rows' images (:func:`greedy`)."""
+    asked with the rows' images (:func:`_greedy_detailed`)."""
     from actuator.eval.heldout import ANSWER_FLOOR, PAIRWISE, TASK_REWARD, question
 
     if plan["metric"] == TASK_REWARD:  # played, not scored: the plan holds all that play reads
@@ -1639,33 +1638,6 @@ def _greedy_detailed(
                     eos_stopped.append(False)
                 texts.append(tokenizer.decode(ids, skip_special_tokens=True))
     return texts, eos_stopped, settings
-
-
-def greedy(
-    model,
-    tokenizer,
-    rows,
-    *,
-    max_new_tokens: int,
-    batch_size: int,
-    device,
-    sampled: bool = False,
-    processor=None,
-) -> tuple[list[str], int, dict]:
-    """One greedy completion per row's prompt, left-padded batches; returns
-    ``(texts, clipped_count, settings)`` where ``clipped_count`` is the number
-    of completions that hit ``max_new_tokens`` without emitting EOS."""
-    texts, eos_stopped, settings = _greedy_detailed(
-        model,
-        tokenizer,
-        rows,
-        max_new_tokens=max_new_tokens,
-        batch_size=batch_size,
-        device=device,
-        sampled=sampled,
-        processor=processor,
-    )
-    return texts, sum(1 for stopped in eos_stopped if not stopped), settings
 
 
 # ---------------------------------------------------------------------------

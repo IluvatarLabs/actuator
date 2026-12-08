@@ -1,9 +1,8 @@
 """``actuator push``: a trained model to the Hugging Face Hub, private unless asked otherwise,
 with a model card written from its receipt.
 
-The Hub's own client does the work, as Unsloth's, Axolotl's and TRL's pushes do it:
-``HfApi.create_repo``, ``upload_folder`` for the model and ``upload_file`` for the card
-(huggingface_hub 1.32.0 ``hf_api.py:4650,5876,5689``). What is uploaded is the gated export, never
+The Hub's own client does the work: ``HfApi.create_repo``, ``upload_folder`` for the
+model, and ``upload_file`` for the card. What is uploaded is the gated export, never
 a run's working files: given a run directory, the model it kept (``quantize.kept_model``: its
 ``export-native``, or ``export-adapter``, the LoRA adapter kept alone); given that model, itself;
 given any other directory (another export, an adapter), that directory as it is, but for a run's
@@ -47,7 +46,7 @@ def _what(artifact_dir: Path, *, export_anyway: bool = False) -> tuple[Path, Pat
         run_adapter,
         run_export,
     )
-    from actuator.recipes.flows import SCORED_EXPORT
+    from actuator.recipes.pipeline import SCORED_EXPORT
 
     candidate = artifact_dir
     if (candidate / "receipt.json").is_file():

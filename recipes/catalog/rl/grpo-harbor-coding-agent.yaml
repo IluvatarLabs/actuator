@@ -45,17 +45,11 @@ training:
   save_steps: 25
   save_total_limit: 2
 
-distributed:
-  gpus: 2
-  inference_gpus: 1
-  trainer_gpus: 1
-
 trainer_args:
   num_generations: 4
 
 eval:
   mode: fast
-  generation_samples: 6
   strict_gate: false
 
 control:

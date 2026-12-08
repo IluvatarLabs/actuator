@@ -98,11 +98,9 @@ jobs:
             librsvg2-dev \
             patchelf
 
-      - name: Build Studio web frontend
+      - name: Install Studio web dependencies
         working-directory: actuator/ui/web
-        run: |
-          npm ci
-          npm run build
+        run: npm ci
 
       - name: Install Tauri CLI
         working-directory: desktop

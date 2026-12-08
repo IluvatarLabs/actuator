@@ -51,7 +51,6 @@ __all__ = [
     "SetpointOutcome",
     "build_judgement",
     "build_receipt",
-    "explain_run_dir",
     "heldout_outcome",
     "outcome_for",
     "read_receipt",
@@ -144,11 +143,10 @@ class SetpointOutcome:
     """Exact paired statistics for this property, or empty when it has none.
 
     This is the surface every ``actuator run`` prints, so the verdict reads both
-    per-item vectors rather than ``met = delta >= -tolerance`` alone, as
-    ``qualify_runtime`` does. The keys are the shared verdict vocabulary from
-    ``actuator.eval.stats.paired_verdict_statistics`` — ``n``, ``gains``,
-    ``losses``, ``discordant``, ``p_one_sided``, ``p_two_sided``, ``delta_ci``,
-    ``alpha`` — plus ``bound_items`` (the declared tolerance in items),
+    per-item vectors rather than ``met = delta >= -tolerance`` alone. The keys are the
+    shared verdict vocabulary from ``actuator.eval.stats.paired_verdict_statistics`` —
+    ``n``, ``gains``, ``losses``, ``discordant``, ``p_one_sided``, ``p_two_sided``,
+    ``delta_ci``, ``alpha`` — plus ``bound_items`` (the declared tolerance in items),
     ``minimal_detectable_items`` (what this instrument can distinguish from
     churn at the observed discordance) and ``confidence`` (``delta_ci``'s
     two-sided level, a range only: the claims are the exact test's).
@@ -265,7 +263,7 @@ def outcome_for(
         )
     ):
         met = None
-        reason = f"{reason}; {_under_resolved_reason(probe, tolerance, statistics)}"
+        reason = f"{reason}; {_under_resolved_reason(probe, statistics)}"
     if (
         met is False
         and statistics
@@ -356,7 +354,7 @@ def _paired_statistics(
 
 
 def _under_resolved_reason(
-    probe: str, tolerance: float, statistics: Mapping[str, Any]
+    probe: str, statistics: Mapping[str, Any]
 ) -> str:
     """Why a point-pass could not establish the property, in items."""
     detectable = statistics["minimal_detectable_items"]
@@ -1100,8 +1098,7 @@ def render_receipt(document: Mapping[str, Any], *, verbose: bool = False) -> lis
             out.append(
                 _row(
                     f"  {name}",
-                    f"v{meta.get('version')}  n={meta.get('n')}  "
-                    f"seed={meta.get('seed')}  mask_policy={meta.get('mask_policy')}",
+                    f"v{meta.get('version')}  n={meta.get('n')}  seed={meta.get('seed')}",
                 )
             )
             rubric = meta.get("rubric", {})
@@ -1415,12 +1412,6 @@ def _wrap(indent: str, text: str, width: int = WIDTH) -> list[str]:
     )
 
 
-def explain_run_dir(run_dir: str | Path, *, verbose: bool = False) -> list[str]:
-    """``actuator explain`` — render an existing receipt, and check its evidence."""
-    document = read_receipt(run_dir)
-    return render_receipt(document, verbose=verbose) + verify_receipt(run_dir, document)[0]
-
-
 def _evidence_bundles(document: Mapping[str, Any]) -> list[EvidenceBundle | str]:
     """The receipt's evidence as ``verify_receipt`` and ``render_receipt`` both
     read it, so ``explain``'s text and the Job API's ``integrity_problems`` rest on
@@ -1445,7 +1436,7 @@ def _evidence_bundles(document: Mapping[str, Any]) -> list[EvidenceBundle | str]
 def verify_receipt(
     run_dir: str | Path, document: Mapping[str, Any]
 ) -> tuple[list[str], list[str]]:
-    """Re-verify a receipt's own digest, its evidence digests and its run's audit chain.
+    """Re-verify a receipt's own digest and its evidence digests.
 
     Returns the lines ``explain`` prints for these checks and the problems those
     lines report as ``MISMATCH`` (empty when everything re-derives). The Job API
@@ -1453,8 +1444,6 @@ def verify_receipt(
     workflow and search readers use, so the document it serves and
     ``explain``'s exit code rest on the same checks.
     """
-    from actuator.audit.log import audit_log_parts, read_audit_log
-
     receipt = Path(run_dir)
     if not receipt.is_file():
         receipt = receipt / RECEIPT_FILENAME
@@ -1472,36 +1461,5 @@ def verify_receipt(
             f"  {EVIDENCE_NOT_VERIFIED}. "
             "Its numbers and verdict are not established by these files."
         )
-        lines.append("=" * WIDTH)
-    audit_path = root / "audit.jsonl"
-    if audit_log_parts(audit_path):
-        chain = read_audit_log(audit_path).chain
-        problems.extend(chain.problems)
-        lines.append("  AUDIT CHAIN")
-        if chain.problems:
-            for problem in chain.problems:
-                lines.append(_row("  MISMATCH", problem))
-            lines.append(
-                "  The record-to-record chain did not re-derive. The parseable "
-                "rows remain readable; their integrity is not established."
-            )
-        elif chain.status == "verified":
-            lines.append(
-                _row("  VERIFIED", f"all {chain.chained_rows} parseable rows")
-            )
-        elif chain.status == "partial":
-            lines.append(
-                _row(
-                    "  PARTIAL",
-                    f"{chain.chained_rows} of {chain.total_rows} parseable rows chained",
-                )
-            )
-        elif chain.status == "unchained":
-            lines.append(
-                _row(
-                    "  UNCHAINED",
-                    "this record carries no per-record chain; no chain claim is made",
-                )
-            )
         lines.append("=" * WIDTH)
     return lines, problems

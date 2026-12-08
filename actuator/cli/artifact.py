@@ -40,8 +40,8 @@ adapter is what ``--adapter`` copies, and each quantized GGUF file is judged aga
 file it was quantized from, on the run's unseen rows (``actuator.eval.quantized.judge_export``,
 into ``<out>/quantized.json``; ``--no-judge`` skips it).
 
-The installed converter runs under this install's own interpreter, as Unsloth's and Axolotl's
-exports run it, so the transformers that wrote the model's tokenizer is the one that reads it.
+The installed converter runs under this install's own interpreter so the transformers
+package that wrote the model's tokenizer is the one that reads it.
 A limit: llama.cpp tests its converter on transformers 4.57.6 (its
 ``requirements/requirements-convert_legacy_llama.txt``), not on this install's.
 """
@@ -105,7 +105,7 @@ def add_export_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="SCHEME",
         help=(
             "a checkpoint quantized by torchao, which transformers and vLLM load, in one of "
-            "training.qat_scheme's schemes (Unsloth's names); without SCHEME, a run trained "
+            "training.qat_scheme's schemes; without SCHEME, a run trained "
             "with one exports in it: "
             + "; ".join(f"{name}: {what}" for name, what in TORCHAO_SCHEMES.items())
             + f". Not written on this install: {', '.join(TORCHAO_UNSUPPORTED)}"
@@ -275,7 +275,7 @@ def _model_dir(path: str, flag: str) -> Path:
 def _blended(run: Path) -> bool:
     """Whether the run's gate judged a blend of its trained model and the original
     (``transform.merge_back``): its receipt's flow holds the ``merge back`` stage
-    (``recipes/flows.py`` ``after_training``), and ``_merge_back`` removed the adapter."""
+    (``recipes/pipeline.py`` ``after_training``), and ``_merge_back`` removed the adapter."""
     from actuator.audit.receipt import read_receipt
 
     return any(stage.get("name") == "merge back" for stage in read_receipt(run).get("flow", []))
@@ -340,13 +340,7 @@ def export(args: Any) -> int:
         if args.adapter:
             return _write(args, adapter, out, run, blocked=blocked, adapter=adapter)
         return _write(args, adapter, out, run, blocked=blocked, kept_as=adapter)
-    try:
-        from actuator.recipes.pipeline import SCORED_EXPORT
-    except ImportError:
-        try:
-            from actuator.recipes.flows import SCORED_EXPORT
-        except ImportError:
-            SCORED_EXPORT = "export-native.scoring"
+    from actuator.recipes.pipeline import SCORED_EXPORT
 
     candidate = model.expanduser().absolute()
     has_receipt = (candidate / "receipt.json").is_file() or (
@@ -406,8 +400,7 @@ def _write(
         )
     scheme = trained = None
     if args.torchao is not None:
-        # Without a scheme, the one the run trained for, as Unsloth's save_pretrained_torchao
-        # quantizes a model trained with qat_scheme when it is given no config.
+        # Without an explicit scheme, reuse the scheme the run trained with (training.qat_scheme).
         trained = quantize.qat_scheme(run) if run is not None else None
         scheme = args.torchao or trained
         if not scheme:

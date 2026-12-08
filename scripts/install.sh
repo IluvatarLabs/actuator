@@ -20,7 +20,7 @@
 #
 # The torch build is detected from this machine; on Linux UV_TORCH_BACKEND=cu130, cu128, cu126,
 # rocm6.3 (or rocm*), or cpu names one instead, for an install made where its GPUs are not
-# (Dockerfile), and any other value leaves the detection to choose. Re-running against an
+# (e.g., a container image build), and any other value leaves the detection to choose. Re-running against an
 # existing Actuator environment updates it in place (adding extras or upgrading Actuator)
 # without deleting the environment. On a Mac no build is passed to uv, which reads
 # UV_TORCH_BACKEND itself where it is set.
@@ -35,7 +35,7 @@ set -eu
 SOURCE=
 # The pinned uv release (github.com/astral-sh/uv/releases); its versioned
 # installer verifies the binary's sha256 where sha256sum is present.
-UV_VERSION=0.13.1
+UV_VERSION=0.13.5
 # Within pyproject.toml's requires-python (>=3.11); the version Actuator is tested with
 # (README.md), and the one scripts/clean_install_check.sh prefers.
 PYTHON=3.12
@@ -49,8 +49,7 @@ PYTHON=3.12
 # compressed-tensors==0.19.0, where vLLM 0.30.0 requires compressed-tensors==0.17.0 (its
 # accelerate>=1.15.0 does not conflict: [trl] pins 1.15). heretic runs from the commit that
 # added its headless mode (0146b27; unreleased on PyPI, whose heretic-llm 1.4.0
-# predates it), fetched as GitHub's archive of that commit, like [grammar]'s in pyproject.toml,
-# so no git is needed.
+# predates it), fetched as GitHub's archive of that commit, so no git is needed.
 LLMCOMPRESSOR=0.14.0.1
 HERETIC_COMMIT=0146b2760f42cf2c70d6c213b4aa5c916c5cb911
 DIR=actuator-env
@@ -135,7 +134,7 @@ main() {
   # (that can put datasets 4.8.5 on one platform and 5.0.1 on another). uv installs
   # a locked project through `uv sync`, which needs the project's source tree and has no
   # --torch-backend ("At present, --torch-backend is only available in the uv pip interface",
-  # uv 0.13.1 docs/guides/integration/pytorch.md); so the lock is exported, uv's documented
+  # uv 0.13.5 docs/guides/integration/pytorch.md); so the lock is exported, uv's documented
   # route to other installs (docs/concepts/projects/export.md), and given to `uv pip install` as
   # constraints, which pin every package it installs and install nothing on their own
   # (docs/pip/compile.md, "Adding constraints"). A checkout carries its uv.lock; a wheel or a URL
@@ -147,7 +146,7 @@ main() {
   elif [ -d "$SOURCE" ] && [ -f "$SOURCE/uv.lock" ]; then
     LOCK="the versions $SOURCE/uv.lock records"
   else
-    die "$SOURCE carries no uv.lock, so give the versions to install with --constraints FILE, a file exported from the uv.lock of the checkout it was built from (uv export --frozen --no-hashes --no-emit-project --all-extras --no-extra heretic --no-extra vllm-export -o FILE)"
+    die "$SOURCE carries no uv.lock, so give the versions to install with --constraints FILE, a file exported from the uv.lock of the checkout it was built from (uv export --frozen --no-hashes --no-emit-project --all-extras --no-extra vllm-export -o FILE)"
   fi
 
   # The backend, detected before any Python exists. torch 2.13's stable builds: CUDA 12.6 and
@@ -161,13 +160,13 @@ main() {
   # machine would install cleanly and train far slower without saying why.
   # A route can be named instead of detected, with uv's own variable for the torch build,
   # UV_TORCH_BACKEND (`uv pip install --torch-backend`; its `auto` means detect, as here): for an
-  # install made where its GPUs are not, a container image built without them (the Dockerfile).
+  # install made where its GPUs are not, such as a container image built without them.
   # Nothing is asked of a driver then, so the GPUs that run it must be ones that build covers.
-  # Only a value that is one of this installer's Linux routes names one. On Linux any other
-  # (uv's other builds, such as cu128) leaves the detection to choose, and the detected build is
-  # passed to uv as --torch-backend, which uv takes over its variable. On a Mac the installer
-  # passes uv no --torch-backend (the build is PyPI's default), so uv reads UV_TORCH_BACKEND
-  # itself where it is set.
+  # Only a value that is one of this installer's Linux routes (cu130, cu128, cu126, rocm / rocm*,
+  # or cpu) names one. On Linux any other value leaves the detection to choose, and the detected
+  # build is passed to uv as --torch-backend, which uv takes over its variable. On a Mac the
+  # installer passes uv no --torch-backend (the build is PyPI's default), so uv reads
+  # UV_TORCH_BACKEND itself where it is set.
   # On every platform, beside the extras each branch below adds: the trainer, lm-eval, which
   # `--eval lm-eval:<task>` needs (pyproject.toml [eval]), and Optuna, which `actuator search` needs
   # ([search]), so the flags the README shows work with no further step.
@@ -315,7 +314,7 @@ main() {
     rocm*) say lock "except CUDA-only packages (cuda-*, nvidia-*, triton): PyTorch's $TAG index provides the ROCm runtime and pytorch-triton-rocm" ;;
   esac
   # uv runs `install_name_tool -id` on each Python it downloads and only warns if that fails (uv
-  # 0.13.1 crates/uv-python-discovery/src/installation.rs:366-368,
+  # 0.13.5 crates/uv-python-discovery/src/installation.rs,
   # crates/uv-python-managed/src/macos_dylib.rs:8-32). On a Mac without the Command Line Tools,
   # /usr/bin/install_name_tool is Apple's stub, which opens the "install developer tools" dialog
   # instead (uv #14893, open). So when no developer directory holding the real tool is selected
@@ -425,7 +424,7 @@ main() {
     run cp "$CONSTRAINTS" "$DIR/constraints.txt"
   else
     run "$DIR/bin/uv" export --frozen --project "$SOURCE" --no-hashes --no-emit-project \
-      --all-extras --no-extra heretic --no-extra vllm-export --quiet -o "$DIR/constraints.txt"
+      --all-extras --no-extra vllm-export --quiet -o "$DIR/constraints.txt"
   fi
   case $TAG in
     cu12*)

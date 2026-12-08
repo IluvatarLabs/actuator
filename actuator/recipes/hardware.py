@@ -890,15 +890,12 @@ def vllm_fits(machine: Machine, document: Mapping[str, Any], *, processes: int =
 def vllm_4bit_unavailable(*, server: bool) -> str | None:
     """Why vLLM here cannot generate from a base held in bitsandbytes 4-bit, or ``None``.
 
-    Colocated (TRL's and Unsloth's engines alike), vLLM loads it with its own ``bitsandbytes``
-    quantization, which it moved out of its tree at 0.28 into the separate ``vllm-bnb-plugin``
-    package (Unsloth's note, ``unsloth_zoo/vllm_utils.py:513-514``; vLLM 0.30.0's registry has no
-    such method): Unsloth's own test, the installed version and the plugin
-    (``unsloth_zoo/vllm_utils.py:4654-4663``). Unread (no vLLM) is ``None``, for
-    ``methods.vllm_unavailable`` to name. In server mode and ``async`` the server holds the
-    checkpoint in full precision (``cli/launch._vllm_server``), and PEFT's merge leaves each 4-bit
-    weight in 4 bits (peft 0.21.2 ``tuners/lora/bnb.py:381-402``), which TRL's sync would stream
-    into it: Axolotl refuses that stream (``core/trainers/grpo/async_trainer.py:1102-1106``)."""
+    Colocated (TRL and Unsloth engines alike), vLLM loads it with its ``bitsandbytes``
+    quantization, which vLLM >= 0.28 moved out of core into the separate ``vllm-bnb-plugin``
+    package; this check verifies the installed vLLM version and whether that plugin is present.
+    Returns ``None`` when vLLM is not installed. In server mode and ``async`` the server holds
+    the checkpoint in full precision (``cli/launch._vllm_server``), while PEFT leaves merged
+    4-bit weights in 4 bits, which TRL's weight sync cannot stream into a full-precision server."""
     if server:
         return (
             "vLLM's server holds the model in full precision, while TRL's weight sync would send "

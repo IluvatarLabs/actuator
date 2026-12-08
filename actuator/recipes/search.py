@@ -7,8 +7,7 @@ is validated the way a recipe is (:mod:`actuator.recipes.schema`): pydantic,
 key the author typed.
 
 **Why it lives in ``actuator/recipes``.** pydantic and pyyaml enter the tree
-through the config packages only (``THIRD_PARTY_SANCTIONS`` in
-``tests/test_import_purity.py``), and a search spec is a config document alongside
+through the config packages only, and a search spec is a config document alongside
 ``schema.py``. :mod:`actuator.search` holds the driver,
 the selection rules and the result document, and stays stdlib at import.
 
@@ -38,7 +37,7 @@ written or run:
   objective (Optuna's ``Trial.report`` is single-objective only, and an lm-eval task is
   scored on the exported model, never at a training cadence).
 * The base recipe passes the sequence ``actuator validate`` runs
-  (:func:`actuator.recipes.flows.validate_document`), so a base ``actuator run``
+  (:func:`actuator.recipes.pipeline.validate_document`), so a base ``actuator run``
   would refuse is refused here rather than spent on. Sampled values are not
   checked here: the parser or ``actuator run`` refuses a bad one before any model
   loads, and the driver records that trial as refused.
@@ -70,7 +69,7 @@ from pydantic import (
 )
 
 from actuator.errors import ActuatorRefusal
-from actuator.recipes.flows import validate_document
+from actuator.recipes.pipeline import validate_document
 from actuator.recipes.schema import ApplianceRecipe, load_recipe
 
 __all__ = [

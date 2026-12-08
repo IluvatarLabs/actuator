@@ -50,7 +50,7 @@ Drop a file anywhere on the window, or use the **Choose…** menu on Setup:
 - **Paste a File's Text**: JSON Lines, CSV or plain text.
 - **From Hugging Face…**: a dataset by its name.
 - **From a Built-in Environment…**: tasks a checker scores, for learning by trying.
-- **Write Examples from Documents…**: PDF, Word, PowerPoint, Excel, Markdown or text. A model on this computer (from Ollama, or one already downloaded) writes questions and answers from them.
+- **Write Examples from Documents…**: PDF, Word, Markdown or text. A model on this computer (from Ollama, or one already downloaded) writes questions and answers from them.
 
 Each training run belongs to a project, named after its examples. The sidebar lists your projects; open one to see its runs and its examples.
 
