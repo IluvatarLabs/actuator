@@ -276,27 +276,65 @@ def _question_prompt(tokenizer, row):
 
 def _generate_mlx(model, tokenizer, rows, max_tokens, context=None):
     # Each reply and whether it ended on one of the model's end tokens ("stop") or ran to
-    # max_tokens ("length"): mlx-lm's own finish_reason (generate.py stream_generate). No reply
-    # runs past what the model's context leaves after its prompt (measure.greedy's rule).
+    # max_tokens ("length"): mlx-lm's own finish_reason. No reply runs past what the model's
+    # context leaves after its prompt (measure.greedy's rule). Multiple prompts decode together
+    # via mlx_lm's BatchGenerator (capped at batch 8 to bound KV memory) so Apple Silicon unified
+    # memory reads weights once per decode step instead of once per prompt.
     sampler = make_sampler(temp=0.0)
-    out, stopped = [], []
-    for row in rows:
+    out = [""] * len(rows)
+    stopped = [True] * len(rows)
+    active = []
+    bos = getattr(tokenizer, "bos_token", None)
+    for idx, row in enumerate(rows):
         prompt_text = _question_prompt(tokenizer, row)
         if not prompt_text:
-            out.append("")
-            stopped.append(True)
             continue
-        room = max_tokens
-        if context:
-            # The prompt's tokens as stream_generate encodes them (mlx-lm generate.py): the
-            # beginning-of-text token added only where the text does not start with it.
-            bos = getattr(tokenizer, "bos_token", None)
-            ids = tokenizer.encode(prompt_text, add_special_tokens=bos is None or not prompt_text.startswith(bos))
-            room = min(max_tokens, context - len(ids))
+        ids = tokenizer.encode(
+            prompt_text, add_special_tokens=bos is None or not prompt_text.startswith(bos)
+        )
+        room = min(max_tokens, context - len(ids)) if context else max_tokens
         if room <= 0:  # the prompt fills the context: an empty answer, as measure.greedy gives
-            out.append("")
-            stopped.append(False)
+            stopped[idx] = False
             continue
+        active.append((idx, prompt_text, ids, room))
+
+    if len(active) > 1:
+        try:
+            from mlx_lm.generate import BatchGenerator
+        except Exception:
+            BatchGenerator = None
+        if BatchGenerator is not None:
+            eos_ids = list(getattr(tokenizer, "eos_token_ids", None) or ())
+            if not eos_ids:
+                single_eos = getattr(tokenizer, "eos_token_id", None)
+                if isinstance(single_eos, int):
+                    eos_ids = [single_eos]
+            batch_cap = min(8, len(active))
+            gen = BatchGenerator(
+                model,
+                stop_tokens=[[t] for t in eos_ids],
+                sampler=sampler,
+                completion_batch_size=batch_cap,
+                prefill_batch_size=batch_cap,
+            )
+            try:
+                uids = gen.insert([item[2] for item in active], [item[3] for item in active])
+                tok_lists = {uid: [] for uid in uids}
+                reasons = {uid: None for uid in uids}
+                while responses := gen.next_generated():
+                    for resp in responses:
+                        if resp.finish_reason is not None:
+                            reasons[resp.uid] = resp.finish_reason
+                        if resp.finish_reason != "stop":
+                            tok_lists[resp.uid].append(resp.token)
+            finally:
+                gen.close()
+            for (idx, _pt, _ids, _room), uid in zip(active, uids):
+                out[idx] = tokenizer.decode(tok_lists[uid])
+                stopped[idx] = reasons[uid] == "stop"
+            return out, stopped
+
+    for idx, prompt_text, _ids, room in active:
         text, reason = "", None
         for response in mlx_lm.stream_generate(
             model,
@@ -307,8 +345,8 @@ def _generate_mlx(model, tokenizer, rows, max_tokens, context=None):
         ):
             text += response.text
             reason = response.finish_reason
-        out.append(text)
-        stopped.append(reason == "stop")
+        out[idx] = text
+        stopped[idx] = reason == "stop"
     return out, stopped
 
 
@@ -365,13 +403,15 @@ def main():
     pair_mode = bool(spec.get("pair_mode"))
     dtype_name = _detect_dtype(model_path)
     if pair_mode and adapter_path:
+        from mlx_lm.tuner.utils import load_adapters
+
         base_model, tokenizer = mlx_lm.load(model_path)
         baseline = _run_one(base_model, tokenizer, plan, dtype_name, model_path)
-        del base_model
         if hasattr(mx, "clear_cache"):
             mx.clear_cache()
-        trained_model, tokenizer = mlx_lm.load(model_path, adapter_path=adapter_path)
-        trained = _run_one(trained_model, tokenizer, plan, dtype_name, model_path)
+        load_adapters(base_model, adapter_path)
+        base_model.eval()
+        trained = _run_one(base_model, tokenizer, plan, dtype_name, model_path)
         result = {"baseline": baseline, "trained": trained}
     else:
         kwargs = {"adapter_path": adapter_path} if adapter_path else {}

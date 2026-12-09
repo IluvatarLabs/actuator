@@ -2,7 +2,7 @@
 # Runs on version tags (v*) to attach installers to the GitHub Release, or manually via
 # workflow_dispatch (defaulting to a dry-run build that only uploads workflow artifacts).
 # Nothing is built unless the app's version files agree and a pushed tag is v<that version>: the
-# app installs its Python side from that tag (desktop/scripts/check_versions.py).
+# app installs its Python packages at that version (desktop/scripts/check_versions.py).
 name: desktop
 
 on:

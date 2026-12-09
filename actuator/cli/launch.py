@@ -305,12 +305,9 @@ def report_dir(args: Any, recipe: Any) -> Path:
     return Path(args.out or recipe.report) / (getattr(args, "new_run_id", None) or "")
 
 
-def trains_to_end(run_dir: str | Path) -> bool:
-    """Whether the run in ``run_dir`` trains on the mlx engine, which never reads
-    :data:`STOP_FILE` (every other engine does, ``progress.StopFileCallback``), so it
-    trains to its end: its ``recipe.yaml``, which ``actuator train`` writes there and ``actuator
-    resume`` reads, names ``training.engine: mlx``. The web app offers no stop and keep for such
-    a run."""
+def _mlx_run_kind(run_dir: str | Path) -> str | None:
+    """Return ``transform.kind`` (lowercased, defaulting to ``"sft"`` when omitted) if
+    ``run_dir``'s recipe uses ``training.engine: mlx``, else ``None``."""
     import yaml
 
     try:
@@ -320,19 +317,38 @@ def trains_to_end(run_dir: str | Path) -> bool:
 
     written = Path(run_dir) / RECIPE_FILENAME
     if not written.is_file():
-        return False
+        return None
     document = yaml.safe_load(written.read_text(encoding="utf-8")) or {}
-    return (document.get("training") or {}).get("engine") == "mlx"
+    if not isinstance(document, dict):
+        return None
+    if (document.get("training") or {}).get("engine") != "mlx":
+        return None
+    transform = document.get("transform") or {}
+    if not isinstance(transform, dict):
+        return "sft"
+    return str(transform.get("kind") or "sft").strip().lower() or "sft"
+
+
+def trains_to_end(run_dir: str | Path) -> bool:
+    """Whether the run in ``run_dir`` trains a non-SFT method on the mlx engine (DPO, ORPO, GRPO),
+    which never reads :data:`STOP_FILE` (TRL/Actuator engines and MLX SFT runs do), so it trains
+    to its end: its ``recipe.yaml``, which ``actuator train`` writes there and ``actuator resume``
+    reads, names ``training.engine: mlx`` with a method other than ``sft``. The web app offers no
+    stop and keep for such a run."""
+    kind = _mlx_run_kind(run_dir)
+    if kind is None:
+        return False
+    return kind != "sft"
 
 
 def request_stop(run_dir: str | Path) -> Path:
     """Ask the run training in ``run_dir`` to stop and keep its model (``actuator stop``, and the
-    web app's Stop and keep): write :data:`STOP_FILE` there and return its path. The training
-    looks for it every second and stops at the end of the first step that ends once it has seen
-    it (``adapters/trl/progress.STOP_POLL_SECONDS``), saves the model and judges it as a finished
-    run is judged, so the run ends with a receipt. Refused when ``run_dir`` is not a directory,
-    when the run has already ended (its receipt is written, or the refusal that ended it,
-    ``pipeline.REFUSED_FILE``), or when it trains on the mlx engine (:func:`trains_to_end`):
+    web app's Stop and keep): write :data:`STOP_FILE` there and return its path. Training looks
+    for it and stops at the end of the current step, saves the model, and judges it as a finished
+    run is judged, so the run ends with a receipt. Supported on TRL/Actuator/Unsloth engines and
+    on Mac MLX SFT runs; refused when ``run_dir`` is not a directory, when the run has already
+    ended (its receipt is written, or the refusal that ended it, ``pipeline.REFUSED_FILE``), or
+    when it trains a non-SFT method (DPO/ORPO/GRPO) on the mlx engine (:func:`trains_to_end`):
     nothing would read the file."""
     from actuator.recipes.pipeline import REFUSED_FILE
 
@@ -354,11 +370,13 @@ def request_stop(run_dir: str | Path) -> Path:
             f"{then}. Nothing was stopped."
         )
     if trains_to_end(run):
+        kind = _mlx_run_kind(run) or ""
+        what = f"{kind.upper()} on this Mac's engine (mlx)" if kind else "this Mac's engine (mlx)"
         raise ActuatorRefusal(
-            f"The run in {run} trains on this Mac's engine (mlx), whose runs cannot be stopped "
-            f"and kept: it trains to its end and is then judged, and `actuator explain {run} "
-            f"--plain` says how it did once it ends. Ctrl-C in its window ends it without keeping "
-            f"a model. Nothing was stopped."
+            f"The run in {run} trains {what}, which cannot be stopped and kept (MLX Stop and Keep "
+            f"supports SFT runs only): it trains to its end and is then judged, and "
+            f"`actuator explain {run} --plain` says how it did once it ends. Ctrl-C in its window "
+            f"ends it without keeping a model. Nothing was stopped."
         )
     stop = run / STOP_FILE
     stop.touch()

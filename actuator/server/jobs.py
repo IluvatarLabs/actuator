@@ -711,6 +711,27 @@ class Job:
 
 SAMPLE_PROJECT = "Sample"
 """The project a run from a built-in example is filed under when none is named."""
+_EXPORT_FOLDERS = frozenset({"export-native", "export-adapter"})
+
+
+def _eval_project(req: dict[str, Any]) -> str | None:
+    """Derive a readable project name for an ``eval`` job from its test data, pack, or eval name
+    instead of falling through to the model's export folder name (``export-native``)."""
+    data = req.get("data")
+    if isinstance(data, str) and data.strip():
+        given = data.strip()
+        if given.startswith(train.EXAMPLE):
+            return SAMPLE_PROJECT
+        stem = Path(given.split("@")[0]).stem
+        if stem and stem != "source":
+            return stem[:PROJECT_LIMIT]
+    for key in ("pack", "eval"):
+        raw = req.get(key)
+        items = raw if isinstance(raw, list) else [raw] if isinstance(raw, str) else []
+        names = [str(item).strip() for item in items if isinstance(item, str) and item.strip()]
+        if names:
+            return ", ".join(names)[:PROJECT_LIMIT]
+    return None
 
 
 def _derive_project(job: Job) -> str:
@@ -720,6 +741,10 @@ def _derive_project(job: Job) -> str:
     req = job.request or {}
     if isinstance(req.get("project"), str) and req["project"].strip():
         return re.sub(r"\s+", " ", req["project"]).strip()[:PROJECT_LIMIT]
+    if job.kind == "eval":
+        tested = _eval_project(req)
+        if tested:
+            return tested
     name = req.get("source_name") or req.get("source_hub") or req.get("source_path")
     for given in (name, job.source):
         if not isinstance(given, str) or not given.strip():
@@ -727,7 +752,7 @@ def _derive_project(job: Job) -> str:
         if given.startswith(train.EXAMPLE):  # a built-in example, which carries no title
             return SAMPLE_PROJECT
         stem = Path(given.split("@")[0]).stem
-        if stem and stem != "source":
+        if stem and stem != "source" and not (job.kind == "eval" and stem in _EXPORT_FOLDERS):
             return stem[:PROJECT_LIMIT]
     return "Default Project"
 
@@ -1828,6 +1853,14 @@ class JobStore:
         kind = body.get("kind")
         if kind not in COMMANDS:
             raise ActuatorRefusal(f"unknown kind {kind!r}; a job is one of {sorted(COMMANDS)}")
+        if kind == "abliterate":
+            from actuator.server import settings
+
+            if not settings.abliteration_allowed():
+                raise ActuatorRefusal(
+                    settings.ABLITERATION_LOCKED_REASON,
+                    code="abliteration_locked",
+                )
         proj = project_name(body.get("project"))
         again_from = body.get("again_from")
         if again_from is not None and not isinstance(again_from, str):

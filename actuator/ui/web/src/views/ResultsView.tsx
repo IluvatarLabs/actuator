@@ -12,7 +12,7 @@ import { useApp, usePrimary } from "../context";
 import { countsSentence, fitWord, outcomeWords, projectRuns, readRun, runName, type Tone } from "../run";
 import { showValue } from "../settings";
 import { errorText, formatDuration, formatNumber, formatWhen, modelShort, plural, productName, stripPaths, took, words } from "../strings";
-import type { Ended, HeldOutcome, JobDocuments, JobSummary } from "../types";
+import type { CanaryResult, Ended, HeldOutcome, JobDocuments, JobSummary } from "../types";
 
 interface ResultsViewProps {
   job: JobSummary;
@@ -190,6 +190,75 @@ const FIT_ALONE: Record<string, string> = {
   margin: "how much more strongly it prefers the preferred answers in your held-back examples",
 };
 
+/** Honest note about the model precision judged in memory (e.g. 4-bit base + adapter vs 16-bit export). */
+function judgedPrecisionNote(
+  receipt: Record<string, unknown> | null,
+  held: Record<string, unknown> | null,
+): { precision: string | null; note: string | null } {
+  const rawPrecision = held?.judged_precision ?? receipt?.judged_precision;
+  const precision = typeof rawPrecision === "string" && rawPrecision.trim() ? rawPrecision.trim() : null;
+  const rawNote = held?.judged_model_note ?? receipt?.judged_model_note;
+  if (typeof rawNote === "string" && rawNote.trim()) {
+    return { precision, note: stripPaths(rawNote.trim()) };
+  }
+  if (precision) {
+    const low = precision.toLowerCase();
+    if (low.includes("4-bit") || low.includes("4bit") || low === "nf4" || low === "affine4") {
+      return {
+        precision,
+        note: "This check judged the 4-bit loaded model with its adapter in memory; a merged export writes 16-bit weights.",
+      };
+    }
+    return { precision, note: null };
+  }
+  return { precision: null, note: null };
+}
+
+/** Parse optional general-capability canary results from a verified receipt. */
+function readCanary(receipt: Record<string, unknown> | null): {
+  regressed: boolean;
+  hasWarning: boolean;
+  improved: boolean;
+  countsText: string | null;
+  detail: string | null;
+  categories: [string, number][];
+} | null {
+  const raw = receipt?.canary;
+  if (!raw || typeof raw !== "object") return null;
+  const c = raw as CanaryResult;
+  const orig = c.original && typeof c.original === "object" ? c.original : null;
+  const trained = c.trained && typeof c.trained === "object" ? c.trained : null;
+  const hasCounts =
+    typeof orig?.hits === "number" &&
+    typeof orig?.n === "number" &&
+    orig.n > 0 &&
+    typeof trained?.hits === "number" &&
+    typeof trained?.n === "number" &&
+    trained.n > 0;
+  const regressed = c.significant_regression === true || c.regressed === true;
+  const warning = typeof c.warning === "string" && c.warning.trim() ? stripPaths(c.warning.trim()) : null;
+  const summary = typeof c.summary === "string" && c.summary.trim() ? stripPaths(c.summary.trim()) : null;
+  const hasWarning = Boolean(warning);
+  const improved = c.improved === true && !regressed && !hasWarning;
+  if (!hasCounts && !warning && !summary) return null;
+  const pct = typeof c.delta === "number" ? ` (${c.delta >= 0 ? "+" : ""}${(c.delta * 100).toFixed(1)}%)` : "";
+  const countsText = hasCounts
+    ? `${trained!.hits} of ${trained!.n} passed (original: ${orig!.hits} of ${orig!.n})${pct}`
+    : null;
+  const categories =
+    c.by_category_delta && typeof c.by_category_delta === "object"
+      ? Object.entries(c.by_category_delta).filter(([, v]) => typeof v === "number")
+      : [];
+  return {
+    regressed,
+    hasWarning,
+    improved,
+    countsText,
+    detail: warning ?? summary,
+    categories,
+  };
+}
+
 export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
   const { client, jobs, go, trainAgain, everySetting } = useApp();
   const reading = readRun(job);
@@ -246,6 +315,8 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
   const earlier = selfIndex > 0 && comparable(job) ? runs.slice(0, selfIndex).filter(comparable) : [];
 
   const check = useMemo(() => readAnswerCheck(held), [held]);
+  const precision = useMemo(() => (unverified ? { precision: null, note: null } : judgedPrecisionNote(receipt, held)), [unverified, receipt, held]);
+  const canary = useMemo(() => (unverified ? null : readCanary(receipt)), [unverified, receipt]);
   /** The run's answers failed their check: its counts are never called better here. */
   const answersBad = reading.outcome === "generation_warning";
 
@@ -488,6 +559,25 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
         )}
 
         {!unverified && check && <AnswerTiles check={check} />}
+        {!unverified && precision.note && <p className="verdict-prose muted">{precision.note}</p>}
+        {!unverified && canary && (
+          <div
+            className={`banner ${canary.regressed ? "banner-bad" : canary.hasWarning ? "banner-warn" : canary.improved ? "banner-good" : "banner-note"}`}
+            role={canary.regressed || canary.hasWarning ? "alert" : "status"}
+          >
+            <strong>
+              {canary.regressed
+                ? "General Skills Canary — Forgetting detected"
+                : canary.hasWarning
+                  ? "General Skills Canary — Drop detected"
+                  : canary.improved
+                    ? "General Skills Canary — Improved"
+                    : "General Skills Canary"}
+            </strong>
+            {canary.countsText && <span> · {canary.countsText}</span>}
+            {canary.detail && <p>{canary.detail}</p>}
+          </div>
+        )}
         {docsError && <p className="muted">{docsError}</p>}
       </section>
 
@@ -599,6 +689,29 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
                   <div className="facts-row">
                     <dt>Scores that broke</dt>
                     <dd>{plural(broken, "of its scores was not a number", "of its scores were not numbers")}, which counts as worse</dd>
+                  </div>
+                )}
+                {precision.precision && (
+                  <div className="facts-row">
+                    <dt>Judged precision</dt>
+                    <dd>{precision.precision}</dd>
+                  </div>
+                )}
+                {canary && (canary.countsText || canary.detail) && (
+                  <div className="facts-row">
+                    <dt>General skills canary</dt>
+                    <dd>
+                      <span className={canary.regressed ? "tone-bad" : canary.hasWarning ? "tone-warn" : undefined}>
+                        {canary.countsText ?? canary.detail}
+                      </span>
+                      {canary.categories.length > 0 && (
+                        <p className="facts-prose">
+                          {canary.categories
+                            .map(([cat, d]) => `${words(cat)}: ${d >= 0 ? "+" : ""}${(d * 100).toFixed(1)}%`)
+                            .join(" · ")}
+                        </p>
+                      )}
+                    </dd>
                   </div>
                 )}
                 {everySetting &&

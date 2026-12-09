@@ -36,9 +36,10 @@ import sys
 import tarfile
 import tempfile
 import urllib.request
+import zipfile
 import zlib
 from collections.abc import Callable, Iterator
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 __all__ = [
     "LLAMA_CPP",
@@ -69,6 +70,14 @@ _ASSETS: dict[tuple[str, str], tuple[str, str]] = {
     ("Linux", "aarch64"): (
         f"llama-{LLAMA_CPP}-bin-ubuntu-arm64.tar.gz",
         "9ac6fda2058d35677608a06f751a50122ddfa4ce0ddb7f084466b8e79b6d4a99",
+    ),
+    ("Windows", "amd64"): (
+        f"llama-{LLAMA_CPP}-bin-win-cpu-x64.zip",
+        "37b3efcf962847ca869745fd4ccf7f5e7e8dacfeff9fa3523b4ca8cdc66d632b",
+    ),
+    ("Windows", "arm64"): (
+        f"llama-{LLAMA_CPP}-bin-win-cpu-arm64.zip",
+        "9cff39ffed17edcd03a7d876073f74d7b48cd43a1e5eafdd59ee094185ad871b",
     ),
 }
 """The release's CPU build for each platform Actuator pins one for (``llama-quantize`` runs on the
@@ -257,6 +266,99 @@ b319c96bfd668ea1825600415275beaffcf14e76edb303bce521a818b0b00aa5 72448 llama-ser
 c3c7032f269af64fc72fb3ddb067f1cc35606a4f82ae8f31e97edd201d74057d 74656 llama-tokenize
 f9b91171da1275a44155ccbb5dd04ae8ec95d3434fac639cf43581c18315fea2 74696 llama-tts
 """,
+    f"llama-{LLAMA_CPP}-bin-win-cpu-x64.zip": """\
+fdad1758a9e1f9d5a81e18879b3406772115edc92c24bfa36b70c654f325e8e4 19741 LICENSE-LLVM-OpenMP
+0a259689ea3c105a8122159eb97fb53733f2531fadd3e9739689961cdab27600 803840 ggml-base.dll
+98b3bd12a84e848f57686f6d5f0969654ec79cda0c7636498933ea1063d14aa6 1420288 ggml-cpu-alderlake.dll
+fef636daea23b26f935cf5983be9a29b79f0541cd148b9d64a32bc9ea0cec704 1598976 ggml-cpu-cannonlake.dll
+b32ee94fa0a366886cd03be48f80f1d8c1bbb338d71fc734a263753ec46aa8fd 1583616 ggml-cpu-cascadelake.dll
+e67357a558e71b834360b6f6d62abc6b9fe19930f6f7dd21ee0339e7b144306e 1593344 ggml-cpu-cooperlake.dll
+d33deb9bf3dd25427404f0f94a13c6b3da92b9b57b794199a9f354c3a327efb6 1425408 ggml-cpu-haswell.dll
+41abb00a64bbf099c137cdb3b9547c7eb90bcd9c1d7b83238cbf10a74f97addd 1590272 ggml-cpu-icelake.dll
+d674c12b3f40d657b0989801699560e68247dbe9509823651b055ac3816ba37c 1301504 ggml-cpu-ivybridge.dll
+bb5215c806397adf56e986f52aa0c75b04b3b5b33203a722f647254eae2b94b2 1294336 ggml-cpu-piledriver.dll
+55d5659b45afcbe7a1d7611ab1914d2888476fc3024933e4b82122cdc58d6fd5 1291264 ggml-cpu-sandybridge.dll
+83af3cacf3bf32b98626791358f950da4b45a22af85bde63afe537fe51e60848 1869824 ggml-cpu-sapphirerapids.dll
+20722299dc5e4703056ff95b7ef329c223390ab87469c822721c1e67e4cc2a24 1592320 ggml-cpu-skylakex.dll
+1c0fc615b6d97a79e58f33e8a7fb4e8de1834ad0f3f0e00e8943a4d416ddd242 916992 ggml-cpu-sse42.dll
+7c9df996db7fe98510571524e3e62dd267a4034350185014814418dbad3c25ea 909824 ggml-cpu-x64.dll
+83ae254f6204670e9011e11db84786122567bde2fab07354e7c4827c18589ee1 1600000 ggml-cpu-zen4.dll
+e852937ded50b18b1c22f67d2368dde42decd58ad7be8544cd771608aa6e2bda 117248 ggml-rpc-server.exe
+b52bd8eddb79ebd1dc0b832b34483bef23d44a34c6d5639301d92cb971f874a4 231424 ggml-rpc.dll
+2649a5d914934188cccbe2c58e4642d2d4408bcda0f7068d58390686bd7ea62f 78848 ggml.dll
+a12116ba72d1d6820407cf30be23da04ce79d6bb8a71a5ee71759c5a1faa6f1c 768000 libomp.dll
+86dd3cc19af625bd826f7919767883a7e78481e012fb141e5393677235518190 61952 llama-batched-bench-impl.dll
+0ef5c88a7acf32f4aee060980745909f268d77645091fcdfb16493ac36597a88 9216 llama-batched-bench.exe
+e4ff088cb9f50568366c281684b3ad4c69e9ddea3be6deb4a0a4fb63a6bf0650 404480 llama-bench-impl.dll
+24473241d5af8781563c2878a0b581b7888467d13ee602df9b68b398b371a911 9216 llama-bench.exe
+8a50d8db8599970726f824f50d5d0a4570d2ff602a39940e09362d23f2c7fca5 3319296 llama-cli-impl.dll
+4eaabb9f97a843540b2c78802b31777d0952eff13d536dbeed8e9a4b12ff4c30 9216 llama-cli.exe
+9adf40bc08e99005699d6397bcacb72c3aced68c9db01f13b5bd31c6abc7b2b5 8037376 llama-common.dll
+e10c6bba8275b289e3121aa3ab2820b8583d744109dfc5d546e7220328a4ee1d 140800 llama-completion-impl.dll
+a36efb43ffa55f3a861043d4bf63b28b99d40560542c07a0ea51ea2fe30eef6f 9216 llama-completion.exe
+a08d9a6fc98cd0a340bb80703e7a43a1bca4b362eb6f5bc3d235993b38b69d89 43008 llama-fit-params-impl.dll
+d38927b1072ab91f92ecb13a7e778934f8fff5b0db77da2fb87b189a68efca40 9216 llama-fit-params.exe
+39397a2f304ca9414de394303ca0751717afc484330b9a03f7d80091c298cbc3 27136 llama-gemma3-cli.exe
+259db5e609e1e079374eb93cdf24bd8bc9371a1b15bc1c953ddfdc5a933afcfa 60416 llama-gguf-split.exe
+e7521d4b6e0a48bf337e0b632fb51f76c3918c15c2bb8b0ed683c4e636a55de7 252416 llama-imatrix.exe
+91bdde129470b0201988336f682b84832b16bca4a85e78e69f8b4d6cc28224cf 27136 llama-llava-cli.exe
+39397a2f304ca9414de394303ca0751717afc484330b9a03f7d80091c298cbc3 27136 llama-minicpmv-cli.exe
+81634bc89b0d698712c9706cf1716239f827558111cf520b21f8b40b99e88293 92672 llama-mtmd-cli.exe
+b44ad219a3365b961fc1c10d23daa42be15b7ef94953222a9a2650942d36f4eb 55808 llama-mtmd-debug.exe
+4ade93257c26e936770f5ad9e65de400efb73dbe3abcba9244c9756378b4de07 197632 llama-perplexity-impl.dll
+de71c077b65743dbafffbfb66e87cd291bb89bf428ad6f31518336208c4750ea 9216 llama-perplexity.exe
+c792c25b55fada62323f50d9e68da797dc92e52b4f79601708fa203533586f86 137216 llama-quantize-impl.dll
+7ec08d1251763e1842d8bf5e195ea71e7c08ea4f2da3f5c3517d70ff152d1abf 9216 llama-quantize.exe
+39397a2f304ca9414de394303ca0751717afc484330b9a03f7d80091c298cbc3 27136 llama-qwen2vl-cli.exe
+f0267a77191b2d0f94b8965c5359d82832f65145ef4fddbc7111bd7919e4e0f6 46592 llama-results.exe
+24b1249ddd19e3ba3551804707dbe2f3c154c007542899ea8b16d69a94ab6597 9259520 llama-server-impl.dll
+6a4635aeb35656153d4bfeeddf761d24ed84aada9c9108d580737cbed465141b 9216 llama-server.exe
+962b97b132cb29e763a46c84f1943b2874ed7879037ac37fbe986400ac165ecf 58880 llama-tokenize.exe
+6d73d057bcc00fd3bd246e459bf2e31790e1a590a24493331c3301e799de81a8 41984 llama-tts.exe
+aacb073c9c0d30090dd3e56f49772545452ccc4fd311efbfdb7d1bba7bbb0bda 3541504 llama.dll
+6db3725ca76e195ef16129ae16d7d49f809523e77cb3a1fde290f86dcf545bca 104448 llama.exe
+bd4a9dac32ba8b14cf95da3361495380ac556b34f48434ebe477ffef23f40bd1 1847808 mtmd.dll
+""",
+    f"llama-{LLAMA_CPP}-bin-win-cpu-arm64.zip": """\
+fdad1758a9e1f9d5a81e18879b3406772115edc92c24bfa36b70c654f325e8e4 19741 LICENSE-LLVM-OpenMP
+777e44ccefe29d4b5557ce3edbf1553fcaae951cc89eb185c23ec04cf98dd6ab 667136 ggml-base.dll
+18100de892f38eaa39ae613e7e8df85c52f898cb54709ace337041dfafef557e 835072 ggml-cpu.dll
+e7cd1317a0426b66d966f69c61418c3cfa0135b8051aa4694ec153c3ff479f3e 108544 ggml-rpc-server.exe
+2e00aee56b785381202df0c10035b9a720a830d435fb921ade4275bfe03e6658 215040 ggml-rpc.dll
+b5938fa44928ba36bca0a2de8d8d1f46f1bebeea1b9f308c86267fd0485c9c97 69120 ggml.dll
+26caae17f29aaf2238f664375b663cd306d596bc9e36e780fa88356c51fe876a 764928 libomp.dll
+a24fe0236b673c0186586bf277d5eaeaee564869fe3ea5a9215802b86feb2f60 47104 llama-batched-bench-impl.dll
+df1cbfaa286a48661633908074f48e981579ee64c32171053a76ea31f98c7f9f 9728 llama-batched-bench.exe
+96a404989f36698b5b8ae77a1e17dec1b2f725338a166af61e7c8cf2f6fb52b0 339456 llama-bench-impl.dll
+7b4022c021c2c8addc583ce2e300372b974cb60a272fcafd9a75e3b03b4a21a3 9728 llama-bench.exe
+ae612b3946649d626e5c703dadef31e6816b2551c7fe9a964b9fa6ff2e9c5e32 3018752 llama-cli-impl.dll
+e7133a79830dc2aaf153e73c8b75539bebe18ca43f6b56303d510d1cf392268f 9728 llama-cli.exe
+a58b52deddce3e1d7a660ccf7dd4909e53f0388304046cbf44f642bcec6a6060 7113216 llama-common.dll
+b26237d000804e6ec8138b2f10b6b38eae1de99e7d9474760172db98531f5789 125440 llama-completion-impl.dll
+7184ce3e11fed8aeff84dbb9ef7263fa1312ae97b363981baa5ca0392530678c 9728 llama-completion.exe
+0bc89bbcb6ecee14d1b5c3e4171e9856a1b45be371aa6a961cb03726233ac262 33792 llama-fit-params-impl.dll
+996fec58a7979d7890dc9eaa39004811b251e3524af285613aa0b464ea31d90c 9728 llama-fit-params.exe
+74914d2fb0ae0a499fcddcec94eb1eea4c916a0be79878e03451d552bbcb7324 23552 llama-gemma3-cli.exe
+a7410c95a6704af804220eedef08f3db736f264edd74b5e5c97fbaf93c6edf0e 55296 llama-gguf-split.exe
+ef853dd2292ec2a14957d6c294020548db9648bba9ebbe78e27cef7c468c5401 197632 llama-imatrix.exe
+74914d2fb0ae0a499fcddcec94eb1eea4c916a0be79878e03451d552bbcb7324 23552 llama-llava-cli.exe
+74914d2fb0ae0a499fcddcec94eb1eea4c916a0be79878e03451d552bbcb7324 23552 llama-minicpmv-cli.exe
+94a985c5b753849538a23b522db656efa61cf5bcf5a410caaf8cbcd29599d785 75264 llama-mtmd-cli.exe
+5e2cb21d949b5224e1a1106a53da8ddc5585443b03e8b146402a409f4e9f09e5 43520 llama-mtmd-debug.exe
+5da0f21b2fdc6e263dbac18389b50566a4cb8caaec5f3e1646258a97d5a47dee 152576 llama-perplexity-impl.dll
+6df556d07bc4dba5aa35b886772b77bcb4e2118e69dc16cc29d27c70da16c939 9728 llama-perplexity.exe
+e43598c2ee1e9d3ae87d07657e150b100585047a195bbc8d25bb7ebb20fa3e03 125952 llama-quantize-impl.dll
+9508008c99675476090ff90056e951c506c9b235e9d51d7f2363aea9c83dadc9 9728 llama-quantize.exe
+74914d2fb0ae0a499fcddcec94eb1eea4c916a0be79878e03451d552bbcb7324 23552 llama-qwen2vl-cli.exe
+25358cb9df6567c21f7191f11618d41cd05eca8955197867f7ebe04ae771542f 37376 llama-results.exe
+a053fcf90530ad08f9d4c226373a7bdb860791eb06981f1e0f96cb3882ffc55e 8470528 llama-server-impl.dll
+08c6b99967ef88190b3aef2b7ba5899ad7a8cb95497a6b0688b240cd408bb2ad 9728 llama-server.exe
+99e35a6122eb2edb1600a36eee6ac51fbbd52bc2fe3dbc4024f3d7f9204b3320 50176 llama-tokenize.exe
+29eb04bf9326eb729b7d0966b9a3473e6d38963aa181f8d73b2e8331f9708e02 33280 llama-tts.exe
+5bfecdfd0eb8c6feb1e3a5ecb5997d7cdc6629938ecd2498d4c87c12de91ea22 3103744 llama.dll
+837e147d5fa18aeea5aeacb00ab4cce8ebb2697de4b792b33a43bc3e34322025 97280 llama.exe
+f2280b854fef22aa623967598da1195ae3e181c29774611b56ec27ef8f8608be 1532928 mtmd.dll
+""",
 }
 """What each archive of :data:`_ASSETS` unpacks to (its top folder stripped), one entry per line:
 a file as its SHA-256, its size in bytes and its path; a symbolic link as its path, ``->`` and
@@ -417,7 +519,17 @@ def offline(*, asked: bool = False) -> bool:
 
 
 def _asset() -> tuple[str, str] | None:
-    return _ASSETS.get((platform.system(), platform.machine()))
+    system = platform.system()
+    machine = platform.machine()
+    found = _ASSETS.get((system, machine))
+    if found is not None or system != "Windows":
+        return found
+    norm = machine.strip().lower()
+    if norm in ("amd64", "x86_64", "x64"):
+        return _ASSETS.get(("Windows", "amd64"))
+    if norm in ("arm64", "aarch64"):
+        return _ASSETS.get(("Windows", "arm64"))
+    return None
 
 
 def tools_published() -> bool:
@@ -426,12 +538,12 @@ def tools_published() -> bool:
 
 
 def unpublished() -> str:
-    """Why this computer gets no llama.cpp tools from Actuator, as one clause. llama.cpp
-    publishes more builds (Windows' among them) than :data:`_ASSETS` pins, and none is fetched
-    without its pinned list, so the reason is Actuator's, not llama.cpp's."""
+    """Why this computer gets no llama.cpp tools from Actuator, as one clause. Actuator pins
+    builds for Linux (x86_64/arm64), Apple Silicon Macs, and Windows (x64/arm64), and none is
+    fetched without its pinned list."""
     return (
-        "Actuator fetches llama.cpp's tools only on Linux (x86_64 or arm64) and Apple Silicon "
-        f"Macs, not yet on {platform.system()} {platform.machine()}"
+        "Actuator fetches llama.cpp's tools only on Linux (x86_64 or arm64), Apple Silicon Macs, "
+        f"and Windows (x64 or arm64), not yet on {platform.system()} {platform.machine()}"
     )
 
 
@@ -562,7 +674,7 @@ def _candidates() -> list[Path]:
 
 
 def _exe() -> str:
-    return ".exe" if os.name == "nt" else ""
+    return ".exe" if os.name == "nt" or platform.system() == "Windows" else ""
 
 
 def _has_converter(root: Path) -> bool:
@@ -740,7 +852,59 @@ def _validate_member(member: tarfile.TarInfo, dest_resolved: Path) -> None:
             )
 
 
+def _extract_zip(archive: Path, dest: Path) -> None:
+    """Extract a pinned ``.zip`` archive into ``dest`` with strict zip-slip checks.
+
+    Strips a single shared top-level folder when every entry sits inside one; flat archives
+    (such as llama.cpp's Windows CPU builds) unpack directly into ``dest``."""
+    dest.mkdir(parents=True, exist_ok=True)
+    dest_resolved = dest.resolve()
+    try:
+        with zipfile.ZipFile(archive, "r") as bundle:
+            entries: list[tuple[zipfile.ZipInfo, tuple[str, ...]]] = []
+            for info in bundle.infolist():
+                raw = info.filename.replace("\\", "/")
+                if not raw:
+                    continue
+                if raw.startswith("/") or PureWindowsPath(raw).drive:
+                    raise OSError(f"Refusing to extract unsafe archive path: {info.filename!r}")
+                posix_parts = PurePosixPath(raw).parts
+                if ".." in posix_parts:
+                    raise OSError(f"Refusing to extract unsafe archive path: {info.filename!r}")
+                mode = (info.external_attr >> 16) & 0o170000
+                if mode == 0o120000:
+                    raise OSError(f"Refusing to extract symlink from zip archive: {info.filename!r}")
+                if info.is_dir():
+                    continue
+                parts = tuple(p for p in posix_parts if p not in ("", "."))
+                if not parts:
+                    continue
+                entries.append((info, parts))
+            strip_top = (
+                bool(entries)
+                and all(len(parts) > 1 for _, parts in entries)
+                and len({parts[0] for _, parts in entries}) == 1
+            )
+            for info, parts in entries:
+                out_parts = parts[1:] if strip_top else parts
+                if not out_parts:
+                    continue
+                target = (dest_resolved / PurePosixPath(*out_parts)).resolve()
+                if not target.is_relative_to(dest_resolved):
+                    raise OSError(
+                        f"Refusing to extract archive path escaping destination: {info.filename!r}"
+                    )
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with bundle.open(info, "r") as src, target.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+    except (EOFError, zipfile.BadZipFile, zlib.error) as exc:
+        raise OSError(f"could not extract {archive.name}: {exc}") from exc
+
+
 def _extract_stripped(archive: Path, dest: Path) -> None:
+    if archive.suffix.lower() == ".zip":
+        _extract_zip(archive, dest)
+        return
     dest.mkdir(parents=True, exist_ok=True)
     try:
         with tarfile.open(archive, "r:gz") as bundle:

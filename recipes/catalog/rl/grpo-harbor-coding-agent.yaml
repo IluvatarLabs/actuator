@@ -1,6 +1,6 @@
 # Harbor Docker Container Coding-Agent RL (bf16 LoRA, Experimental)
 # Runs each coding task inside an isolated Docker container and rewards passing tests.
-# Requires Docker and the harbor extra: pip install "actuator-train[cuda,rl,harbor] @ git+https://github.com/IluvatarLabs/actuator.git"
+# Requires Docker and the harbor extra: pip install "actuator-train[cuda,rl,harbor]"
 # Note: vllm_mode: async requires full-precision base weights (bf16 LoRA, not 4-bit nf4).
 #
 # Run (vllm_mode: async allocates 1 trainer GPU via default --gpus 1 + 1 vLLM rollout GPU = 2 GPUs total;

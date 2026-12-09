@@ -41,6 +41,7 @@ __all__ = [
     "BriefStage",
     "NarrationError",
     "RunBrief",
+    "canary_regressed",
     "chance",
     "compile_brief",
     "heldout_outcome",
@@ -49,6 +50,7 @@ __all__ = [
     "plain_gate",
     "plain_gate_reason",
     "plain_heldout",
+    "plain_judged_note",
     "plain_results",
     "points",
     "render_brief_md",
@@ -210,6 +212,12 @@ class RunBrief:
     notes: tuple[str, ...] = field(default_factory=tuple)
     """Additional notes about the compiled brief."""
 
+    canary: Mapping[str, Any] | None = None
+    """Optional general-capability canary block (``receipt.json["canary"]``)."""
+
+    judged_model_note: str | None = None
+    """Optional precision honesty note when 4-bit weights were judged in memory."""
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "schema": self.schema,
@@ -220,6 +228,12 @@ class RunBrief:
             "evidence": list(self.evidence),
             "training": dict(self.training) if self.training is not None else None,
             "heldout": dict(self.heldout) if self.heldout is not None else None,
+            **({"canary": dict(self.canary)} if self.canary is not None else {}),
+            **(
+                {"judged_model_note": self.judged_model_note}
+                if self.judged_model_note is not None
+                else {}
+            ),
             "notes": list(self.notes),
         }
 
@@ -269,6 +283,8 @@ def compile_brief(run_dir: str | Path) -> RunBrief:
             }
         ),
         evidence=tuple(verify_receipt(root, document)[1]),
+        canary=dict(document["canary"]) if isinstance(document.get("canary"), Mapping) else None,
+        judged_model_note=plain_judged_note(document),
     )
 
 
@@ -437,7 +453,32 @@ def render_brief_md(brief: RunBrief) -> list[str]:
                 f"{_cell(example.get('original') or '')}; trained: "
                 f"{_cell(example.get('trained') or '')}"
             )
+        if brief.judged_model_note:
+            out.append(f"> **Judged precision:** {brief.judged_model_note}")
         out += [""]
+    elif brief.judged_model_note:
+        out += [f"> **Judged precision:** {brief.judged_model_note}", ""]
+
+    if brief.canary:
+        canary = brief.canary
+        orig = canary.get("original") or {}
+        trained = canary.get("trained") or {}
+        stats = canary.get("statistics") or {}
+        p_one = stats.get("p_one_sided")
+        p_text = f", p=`{float(p_one):.3g}`" if isinstance(p_one, (int, float)) else ""
+        out += ["## General capability canary", ""]
+        if canary.get("regressed") or canary.get("significant_regression"):
+            out += [
+                (
+                    f"> **WARNING (canary regressed):** "
+                    f"{orig.get('hits', 0)}/{orig.get('n', 0)} → "
+                    f"{trained.get('hits', 0)}/{trained.get('n', 0)} "
+                    f"({100.0 * float(canary.get('delta', 0.0)):+.1f}%{p_text})."
+                ),
+                "",
+            ]
+        if canary.get("summary"):
+            out += [str(canary["summary"]), ""]
 
     out += ["## Ship-gate", ""]
     gate = brief.gate
@@ -509,11 +550,83 @@ def _tested(better: int, worse: int, alpha: float) -> str:
     return "the data cannot tell this apart from no change"
 
 
+def canary_regressed(document: Mapping[str, Any]) -> bool:
+    """Whether the receipt records a significant general-capability canary regression."""
+    gate = document.get("ship_gate")
+    if isinstance(gate, Mapping) and gate.get("canary_regressed"):
+        return True
+    canary = document.get("canary")
+    if isinstance(canary, Mapping):
+        return bool(canary.get("significant_regression") or canary.get("regressed"))
+    return False
+
+
+def plain_judged_note(document: Mapping[str, Any]) -> str | None:
+    """Return the 4-bit judged-model precision note from ``document``, when present."""
+    top = document.get("judged_model_note")
+    if isinstance(top, str) and top.strip():
+        return top.strip()
+    heldout = document.get("heldout")
+    if isinstance(heldout, Mapping):
+        nested = heldout.get("judged_model_note")
+        if isinstance(nested, str) and nested.strip():
+            return nested.strip()
+    return None
+
+
+def _canary_score_clause(document: Mapping[str, Any]) -> str:
+    """Format ``base_passed -> trained_passed / total, p=...`` from ``document['canary']``."""
+    canary = document.get("canary")
+    if not isinstance(canary, Mapping):
+        return ""
+    orig = canary.get("original")
+    trained = canary.get("trained")
+    if not (isinstance(orig, Mapping) and isinstance(trained, Mapping)):
+        return ""
+    orig_hits, orig_n = orig.get("hits"), orig.get("n")
+    tr_hits, tr_n = trained.get("hits"), trained.get("n")
+    if not (
+        all(isinstance(v, int) and not isinstance(v, bool) for v in (orig_hits, orig_n, tr_hits, tr_n))
+        and tr_n
+    ):
+        return ""
+    stats = canary.get("statistics")
+    p_one = stats.get("p_one_sided") if isinstance(stats, Mapping) else None
+    p_text = f", p={float(p_one):.3g}" if isinstance(p_one, (int, float)) else ""
+    return f"{orig_hits} -> {tr_hits} / {tr_n}{p_text}"
+
+
+def _task_improved(document: Mapping[str, Any]) -> bool:
+    """Whether held-out examples (or a non-canary check) significantly improved."""
+    gate = document.get("ship_gate")
+    if isinstance(gate, Mapping):
+        for check in gate.get("checks") or ():
+            if isinstance(check, Mapping) and check.get("probe") != "canary" and check.get("improved"):
+                return True
+    heldout = document.get("heldout")
+    if isinstance(heldout, Mapping):
+        alpha = gate.get("alpha", ALPHA) if isinstance(gate, Mapping) else ALPHA
+        try:
+            return heldout_outcome(heldout, alpha=alpha) == "better"
+        except Exception:  # noqa: BLE001
+            return False
+    return False
+
+
 def plain_canary(document: Mapping[str, Any]) -> str | None:
     """One plain-English summary line for the optional general-capability canary, when present."""
     canary = document.get("canary")
     if not isinstance(canary, Mapping):
         return None
+    if canary_regressed(document):
+        clause = _canary_score_clause(document)
+        detail = f": {clause}" if clause else ""
+        if _task_improved(document):
+            return (
+                f"WARNING: Better on your examples, but forgot general skills "
+                f"(canary regressed{detail})."
+            )
+        return f"WARNING: General skills regressed significantly (canary{detail})."
     if canary.get("summary"):
         return str(canary["summary"])
     orig = canary.get("original")
@@ -557,6 +670,9 @@ def render_receipt_plain(document: Mapping[str, Any]) -> list[str]:
         out.append(f"Actuator chose the {what} {pick} from your data, because {why}.")
     out += plain_results(document)
     out.append(plain_gate(document))
+    judged_note = plain_judged_note(document)
+    if judged_note:
+        out.append(judged_note)
     canary_line = plain_canary(document)
     if canary_line:
         out.append(canary_line)
@@ -659,6 +775,25 @@ def plain_gate(document: Mapping[str, Any]) -> str:
     )
     # A gate that records no `alpha` decided on its point comparison.
     measured = "alpha" in gate
+    if canary_regressed(document):
+        clause = _canary_score_clause(document)
+        detail = f": {clause}" if clause else ""
+        lead = (
+            f"Warning: better on your examples, but forgot general skills (canary regressed{detail})"
+            if _task_improved(document)
+            else f"Warning: your model forgot general skills (canary regressed{detail})"
+        )
+        if gate["status"] == "blocked" or gate.get("blocks_export"):
+            held_msg = (
+                "it was not exported; it is kept, and you can export it anyway"
+                if kept_path(document)
+                else "it is not exported"
+            )
+            return f"{lead}, so {held_msg}."
+        return (
+            f"{lead}, so it is not certified; export proceeded in advisory mode so you can "
+            f"inspect the artifact."
+        )
     if gate["status"] == "certified":
         sentence = (
             f"Your model did not do measurably worse than the original on "
@@ -968,6 +1103,24 @@ def plain_gate_reason(document: Mapping[str, Any]) -> str:
                 else f"the {unit} held back from training"
             )
             better, worse, same = (heldout.get(key) for key in ("better", "worse", "ties"))
+        elif probe == "canary":
+            canary = document.get("canary") if isinstance(document.get("canary"), Mapping) else {}
+            orig = canary.get("original") if isinstance(canary.get("original"), Mapping) else {}
+            tr = canary.get("trained") if isinstance(canary.get("trained"), Mapping) else {}
+            orig_hits, orig_n = orig.get("hits"), orig.get("n")
+            tr_hits, tr_n = tr.get("hits"), tr.get("n")
+            if all(whole(v) for v in (orig_hits, orig_n, tr_hits, tr_n)) and tr_n:
+                sentences.append(
+                    f"Actuator compared your model with the original on {tr_n} general-skills "
+                    f"questions: it dropped from {orig_hits} of {orig_n} to {tr_hits} of {tr_n}, "
+                    f"which is more than chance explains, so it forgot general skills."
+                )
+            else:
+                sentences.append(
+                    "Actuator compared your model with the original on general-skills questions, "
+                    "and it forgot general skills."
+                )
+            continue
         else:
             how, up, down = "how many questions each gets right", "better", "worse"
             numbers = counted.get(probe, {})
@@ -1019,6 +1172,11 @@ def plain_gate_reason(document: Mapping[str, Any]) -> str:
         else "So it did not pass the export check, and it was not exported."
     )
     failed = "So it did not pass the export check; it can still be exported, so you can try it."
+    effective_status = (
+        "blocked"
+        if canary_regressed(document) and gate.get("blocks_export")
+        else ("regressed" if canary_regressed(document) and status == "certified" else status)
+    )
     sentences.append(
         {
             "certified": "So it passed the export check, and it can be exported.",
@@ -1029,8 +1187,13 @@ def plain_gate_reason(document: Mapping[str, Any]) -> str:
                 "So the export check could not tell whether it kept what the original could do; "
                 "it can still be exported."
             ),
-        }.get(status, "What this check means for exporting is not recorded.")
+        }.get(effective_status, "What this check means for exporting is not recorded.")
     )
+    if plain_judged_note(document):
+        sentences.append(
+            "This comparison judged the 4-bit loaded model with its adapter in memory; "
+            "merging to 16-bit weights for export can shift outputs slightly."
+        )
     return " ".join(sentences)
 
 

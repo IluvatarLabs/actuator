@@ -145,10 +145,9 @@ function keyCommand(e: KeyboardEvent): string | null {
 
 /** What a cancelled training run leaves to carry on from. Its saved checkpoints stay, and the run
  * can be resumed from them (`summary.resumable`); before its first training step there are none
- * (while it gets its model its folder is discarded), and a run on a Mac's own engine keeps none. */
+ * (while it gets its model its folder is discarded). */
 function keptOnCancel(job: JobSummary): string {
   const step = job.progress?.step;
-  if (job.trains_to_end) return "A run on this Mac's own engine keeps no progress to carry on from.";
   if (typeof step !== "number" || step < 1) return "It has not trained a step yet, so there is nothing to carry on from.";
   return "Any progress it saved stays in its folder, so Resume can carry on from it.";
 }

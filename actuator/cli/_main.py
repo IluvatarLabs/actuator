@@ -54,8 +54,14 @@ from actuator.errors import (
     write_refusal,
 )
 
-def _load_optional_cli(module_name: str, command: str, help_text: str) -> Any:
-    """Import a subpackage CLI module, degrading gracefully if a sibling lane is unmerged."""
+def _load_optional_cli(
+    module_name: str,
+    command: str,
+    help_text: str,
+    *,
+    missing_hint: str | None = None,
+) -> Any:
+    """Import an optional subpackage CLI module, returning a refusal stub when absent."""
     import importlib
 
     try:
@@ -65,9 +71,13 @@ def _load_optional_cli(module_name: str, command: str, help_text: str) -> Any:
 
         def _add_arguments(parser: argparse.ArgumentParser) -> None:
             parser.add_argument("args", nargs=argparse.REMAINDER, help=argparse.SUPPRESS)
+            parser.set_defaults(_missing_stub=True)
 
-        def _run(_args: argparse.Namespace) -> int:
-            raise ActuatorRefusal(f"`actuator {command}` is unavailable: {err}")
+        def _run(args: argparse.Namespace) -> int:
+            invoked = getattr(args, "command", None) or command
+            if missing_hint:
+                raise ActuatorRefusal(f"`actuator {invoked}` {missing_hint}")
+            raise ActuatorRefusal(f"`actuator {invoked}` is unavailable: {err}")
 
         return argparse.Namespace(
             COMMAND=command,
@@ -94,13 +104,16 @@ def _search_cli() -> Any:
     )
 
 
-# `actuator serve` and `actuator ui` live in actuator/server, which with Actuator Studio is under
-# the AGPL (NOTICE). The rest of the command line is Apache-2.0 and runs in a copy without that
-# folder, where the two commands say they are unavailable.
+# `actuator serve` and `actuator ui` ship in the separate `actuator-studio` package under
+# AGPL-3.0-only (NOTICE). The core `actuator-train` package is Apache-2.0 and runs without it.
 serve_cli = _load_optional_cli(
     "actuator.server.cli",
     "serve",
     "serve the Actuator Studio web app and FastAPI + SSE Job API",
+    missing_hint=(
+        "requires Actuator Studio (licensed under AGPL-3.0-only), which is not installed. "
+        'Install it with: pip install actuator-studio  (or pip install "actuator-train[app]").'
+    ),
 )
 
 __all__ = [
@@ -822,7 +835,9 @@ def _command(argv: list[str] | None) -> int:
         own_refusal_file()
     parser = build_parser()
     try:
-        args = parser.parse_args(argv)
+        args, extras = parser.parse_known_args(argv)
+        if extras and not getattr(args, "_missing_stub", False):
+            parser.parse_args(argv)
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else EXIT_REFUSED
     if args.command is None:
@@ -1001,9 +1016,7 @@ def _stopped(args: Any) -> list[str]:
             document = {}
         training = (document if isinstance(document, dict) else {}).get("training") or {}
         every = training.get("save_steps")
-        if training.get("engine") == "mlx":  # mlx-lm saves its adapters in a temporary folder
-            kept = f"{folder}, but a run on this Mac's engine keeps no checkpoint to resume from"
-        elif every:
+        if every:
             kept = f"{folder}, but no checkpoint had been saved yet (it saves one every {every} steps)"
         else:
             save = " (--save-steps N saves one every N steps)" if args.command == "train" else ""
@@ -1229,10 +1242,14 @@ def _cmd_validate(args: Any) -> int:
     if "merge_method" in parsed:
         return _validate_mergekit(parsed, recipe_path)
 
+    from actuator.recipes.hardware import hardware_recipe_refusal
     from actuator.recipes.pipeline import validate_document
     from actuator.recipes.schema import load_recipe
 
     recipe = load_recipe(recipe_path)
+    hw_refusal = hardware_recipe_refusal(recipe)
+    if hw_refusal is not None:
+        raise hw_refusal
     _, report = validate_document(recipe)
 
     ok = getattr(report, "ok", True) if report is not None else True
@@ -2349,6 +2366,11 @@ def _cmd_run_dry_run(
     # `actuator train --dry-run` makes them (_train_dry_run), its notes on stderr so that
     # stdout is the YAML.
     with contextlib.redirect_stdout(sys.stderr):
+        from actuator.recipes.hardware import hardware_recipe_refusal
+
+        hw_refusal = hardware_recipe_refusal(recipe)
+        if hw_refusal is not None:
+            raise _written(hw_refusal) from None
         try:
             launch.check(recipe, gpus, fsdp_offload=offload, read_hub=False)
         except ActuatorRefusal as exc:
@@ -2373,9 +2395,10 @@ def _cmd_run_dry_run(
 
 
 PROCESSOR_NOTE = (
-    "Training runs on the processor: Actuator found no graphics card it can train on. It works "
+    "Training runs on the processor: Actuator found no supported GPU it can train on. It works "
     "but is slow, and it is not recommended for more than the built-in sample or the smallest "
-    "model; for real training, use a computer with an NVIDIA graphics card or an Apple silicon Mac."
+    "model; for real training, use a computer with an NVIDIA graphics card, an Apple silicon Mac, "
+    "or another supported GPU."
 )
 
 MAC_PROCESSOR_NOTE = (
@@ -2403,11 +2426,11 @@ def _processor_note(recipe: Any) -> list[str]:
 
     settings = getattr(recipe, "trainer_settings", None)
     device = getattr(settings, "device", None)
-    if getattr(settings, "engine", None) in ("mlx", "unsloth") or device == "mps":
+    if getattr(settings, "engine", None) in ("mlx", "unsloth") or device in ("mps", "cuda", "xpu"):
         return []
     kind = hardware.detect().kind
     if kind == "cpu":
-        return [PROCESSOR_NOTE]
+        return [] if hardware.other_gpu_accelerator() else [PROCESSOR_NOTE]
     if kind == "mps" and device is None:
         return [MAC_PROCESSOR_NOTE]
     return []
@@ -2471,7 +2494,9 @@ def _plan(
         if launch._serves(recipe):
             where += ", and another for vLLM's server"
     name = data or (split["source"]["path"] if split else str(environment or dataset))
-    return render_plan(recipe, folder=folder, data=name, split=split, where=where, notes=notes)
+    return render_plan(
+        recipe, folder=folder, data=name, split=split, where=where, notes=notes, gpus=gpus
+    )
 
 
 def _run(args: Any, recipe: Any) -> int:
@@ -2618,6 +2643,7 @@ def _doctor(*, models: bool = True) -> dict[str, Any]:
             "machine": platform.machine(),
         },
         "device": machine.kind,
+        "other_gpu": hardware.other_gpu_accelerator() if machine.kind == "cpu" else None,
         "gpus": [
             {"id": card, "name": names.get(card), "memory_gib": gib}
             for card, gib in zip(machine.gpu_ids, machine.card_memory_gib, strict=True)

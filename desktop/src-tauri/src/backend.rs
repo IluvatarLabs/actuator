@@ -1084,6 +1084,37 @@ pub fn training(folder: &Path) -> bool {
     }
 }
 
+fn offline_mode_from(env_vals: [Option<&str>; 2], saved_offline: Option<bool>) -> bool {
+    let mut any_non_empty = false;
+    for val in env_vals.into_iter().flatten() {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            any_non_empty = true;
+            if matches!(trimmed.to_ascii_uppercase().as_str(), "1" | "ON" | "YES" | "TRUE") {
+                return true;
+            }
+        }
+    }
+    if any_non_empty {
+        return false;
+    }
+    saved_offline.unwrap_or(false)
+}
+
+/// Whether Offline mode is active, decided as `actuator serve` decides it (`offline_now` and
+/// `apply`, `actuator/server/settings.py`): `HF_HUB_OFFLINE` and `TRANSFORMERS_OFFLINE` when set
+/// (true if either is truthy for `1`, `on`, `yes`, `true`, case-insensitive; false if either is
+/// non-empty and neither is truthy), else `offline` saved in `settings.json`.
+pub fn offline_mode() -> bool {
+    let hf = std::env::var("HF_HUB_OFFLINE").ok();
+    let tr = std::env::var("TRANSFORMERS_OFFLINE").ok();
+    let saved = runtime_dir()
+        .and_then(|dir| std::fs::read_to_string(dir.parent()?.join("settings.json")).ok())
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|settings| settings.get("offline")?.as_bool());
+    offline_mode_from([hf.as_deref(), tr.as_deref()], saved)
+}
+
 /// The folder the server keeps its jobs in, decided as `actuator serve` decides it (`apply`,
 /// `actuator/server/settings.py`; `home`, `actuator/recipes/hardware.py`): `ACTUATOR_HOME` when
 /// set, else the folder saved in Settings when it is there, else `Actuator` in the home folder.
@@ -1196,6 +1227,18 @@ pub fn emit_page<T: Serialize>(app: &AppHandle, name: &str, detail: &T, global: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_mode_checks_both_env_vars_before_saved_setting() {
+        assert!(offline_mode_from([Some("0"), Some("1")], Some(false)));
+        assert!(offline_mode_from([Some("false"), Some("true")], None));
+        assert!(offline_mode_from([Some("yes"), Some("0")], Some(false)));
+        assert!(!offline_mode_from([Some("0"), None], Some(true)));
+        assert!(!offline_mode_from([Some("false"), Some("0")], Some(true)));
+        assert!(offline_mode_from([None, None], Some(true)));
+        assert!(offline_mode_from([Some(""), Some("  ")], Some(true)));
+        assert!(!offline_mode_from([None, None], None));
+    }
 
     #[test]
     fn pick_free_port_returns_nonzero_port() {

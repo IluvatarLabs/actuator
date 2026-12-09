@@ -44,15 +44,15 @@ The app keeps its Python environment while the version installed there is the ap
 #   Linux:   ~/.local/share/ai.iluvatarlabs.actuator/env/bin/python
 #   Windows: %APPDATA%\ai.iluvatarlabs.actuator\env\Scripts\python.exe
 uv pip install --python "$HOME/Library/Application Support/ai.iluvatarlabs.actuator/env/bin/python" \
-  --reinstall-package actuator-train ".[app,documents]"
+  --reinstall-package actuator-train --reinstall-package actuator-studio ".[documents]" ./studio
 ```
 
 ## Production Installers
 
-The build scripts keep the building machine's folder and account names out of the app. The release workflow builds nothing unless `desktop/src-tauri/tauri.conf.json`, `desktop/src-tauri/Cargo.toml` (and its lock), `desktop/package.json` and `pyproject.toml` name one version and a pushed tag is `v` + that version, since the app installs its Python side from that tag:
+The build scripts keep the building machine's folder and account names out of the app. The release workflow builds nothing unless `desktop/src-tauri/tauri.conf.json`, `desktop/src-tauri/Cargo.toml` (and its lock), `desktop/package.json`, `pyproject.toml`, `studio/pyproject.toml` (and their cross-package version pins) name one version and a pushed tag is `v` + that version, since the app installs `actuator-train[app,documents]==<version>` (and `actuator-studio==<version>`) from PyPI:
 
 ```bash
-python3 desktop/scripts/check_versions.py --tag v0.2.4
+python3 desktop/scripts/check_versions.py --tag v0.2.5
 ```
 
 ### macOS (`arm64` `.dmg`)
@@ -62,6 +62,16 @@ cd desktop
 npm run build:macos
 # Output: desktop/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/
 ```
+
+#### Opening an unsigned macOS build (Gatekeeper)
+
+Because public `.dmg` builds are not signed with an Apple Developer ID certificate, macOS Gatekeeper blocks the first double-click with a message saying Actuator cannot be opened or verified. After dragging **Actuator.app** to **Applications**:
+
+1. Try to open **Actuator** once (or Control-click **Actuator.app** and choose **Open**).
+2. Open **System Settings › Privacy & Security**, scroll to the **Security** section, and click **Open Anyway** next to the notice for Actuator.
+3. Confirm **Open** (or from Terminal, clear the download quarantine flag with `xattr -dr com.apple.quarantine /Applications/Actuator.app`).
+
+This is only needed once per newly downloaded release.
 
 ### Windows (NSIS `.exe`)
 
@@ -83,4 +93,4 @@ npm run build:linux
 
 ## License
 
-The desktop app is licensed under AGPL-3.0 ([LICENSE](LICENSE)), as is Actuator Studio, the interface it shows. The app installs the Actuator Python package, whose core is Apache-2.0 and whose server and Studio are AGPL-3.0: see [NOTICE](../NOTICE) at the top of the repository.
+The desktop app is licensed under AGPL-3.0-only ([COPYING](../COPYING)), as is Actuator Studio (`actuator-studio`), the web interface and local server it runs. The app installs both `actuator-train` (Apache-2.0) and `actuator-studio` (AGPL-3.0-only): see [NOTICE](../NOTICE) at the top of the repository. Third-party Rust crates and bundled web interface libraries included in the desktop installers are listed in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md), which is also packaged inside each installer.

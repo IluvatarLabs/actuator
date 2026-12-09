@@ -4,6 +4,31 @@ All notable changes to Actuator (`actuator-train` on PyPI; `import actuator`; `a
 
 ---
 
+## v0.2.5
+
+Actuator `0.2.5` launches both Python packages on PyPI (`actuator-train` under Apache-2.0 and `actuator-studio` under AGPL-3.0-only) and refines CPU-only hardware warnings so GPU-equipped APUs are no longer flagged.
+
+### Two-Package Open-Source Split & PyPI Launch
+- **Pure Apache-2.0 core (`actuator-train`):** `pip install actuator-train` (and `[cuda]`, `[mlx]`, `[rl]`, `[documents]`, `[merge]`, `[unsloth]`) now ships exclusively Apache-2.0 code and license files with zero AGPL files (`actuator/server/`, `actuator/ui/static/`, `actuator/ui/web/`, and `COPYING` excluded from both wheel and source distribution).
+- **Separate Actuator Studio (`actuator-studio`, AGPL-3.0-only):** The web interface and local FastAPI + SSE server (`actuator/server/`, `actuator/ui/static/`) ship in `actuator-studio` with zero file overlap and a self-contained source distribution, pulled in automatically by `actuator-train[app]` or installed directly with `pip install actuator-studio`.
+- **Clean CLI refusals & PyPI install hints:** Running `actuator ui` or `actuator serve` without `actuator-studio` exits cleanly (`2`) with install instructions; CLI, SDK, and server refusal messages now print direct PyPI `pip install` commands.
+- **Desktop App & ordered PyPI publishing:** First launch and updates install matched `actuator-train[app,documents]==0.2.5` and `actuator-studio==0.2.5` packages from PyPI while keeping offline fallback for compatible installed servers (`0.2.3` and newer); release publishing uploads `actuator-train` first and `actuator-studio` second via separate PyPI Trusted Publisher environments.
+
+### Hardware Detection & CPU Warning
+- **APU-safe CPU training warning:** Detects AMD ROCm (`amd-smi` / `rocm-smi`) and Intel XPU (`xpu-smi`) compute accelerators alongside Apple silicon (`mps`) and NVIDIA GPUs (`cuda`) so the slow-CPU training note no longer flags GPU-equipped APUs.
+- **Clearer hardware labels:** `actuator doctor --json` and `GET /v0/doctor` now report `other_gpu` when a ROCm or XPU accelerator is detected, and Studio displays `"Processor"` and `"(no supported GPU)"` on CPU-only machines.
+
+### Desktop App, Studio Safety & UX
+- **Native B/W macOS menubar template icon & tray icon:** Added a monochrome `44×44` (`@2x`) template menu-bar glyph (`icon_templated`) for macOS Light/Dark menu bars and a borderless `64×64` color tray icon for Windows and Linux.
+- **Refusal Removal (abliteration) locked behind Settings:** Disabled by default (`allow_abliteration: false`) in Studio and enforced server-side on `POST /v0/jobs` and `POST /v0/addons/heretic/install`; enabling **Settings → For Experts → Allow Refusal Removal** requires explicit confirmation and takes effect immediately without restart.
+- **Update check, third-party notices, catalog & polish:** Added offline-aware **Check for Updates** in **Settings → About**, bundled Rust third-party license notices (`desktop/THIRD-PARTY-NOTICES.md`), marked CUDA-only catalog recipes on non-NVIDIA hosts and refused them upfront in `validate`, refreshed `models.json` with 5 current open models, fixed Mac export judging labels in the Remove dialog, and fixed loopback reverse-proxy (`X-Forwarded-Host`) support for running Studio on Google Colab (`notebooks/00-actuator-studio-colab.ipynb`).
+
+### Mac MLX, Core Reliability, Safety & Windows
+- **Mac MLX rolling checkpoints, Resume, Stop-and-Keep & 3× faster eval:** Added atomic MLX checkpointing (`checkpoint-<step>/` with `save_total_limit` pruning), strict resume validation, isolated-RNG exact SFT batch replay, optimizer state restore, and MLX SFT Stop-and-Keep (`actuator stop` / Studio); switched multi-prompt MLX evaluation to `mlx_lm.generate.BatchGenerator` (cutting `Qwen3-4B` end-phase time ~3×).
+- **Documents, Verdict honesty, `env:python-exec` & Windows tools:** Disabled thinking during Documents → Examples generation (`enable_thinking=False` + `<think>`/`</think>` stripping); recorded honest 4-bit judged vs. export precision notes in `receipt.json` and Verdict; wired `--canary` forgetting regression directly into Ship-Gate before artifact export; updated `env:python-exec` to use Docker automatically when ready (with local fallback warning and fail-closed `ACTUATOR_PYTHON_EXEC_DOCKER=1`); enabled Windows `bitsandbytes` and pinned `llama.cpp b11669` Windows x64/arm64 GGUF tools; updated `README.md` benchmarks to matched-PyTorch 3-seed medians.
+
+---
+
 ## v0.2.4
 
 Actuator `0.2.4` switches to open-source licensing (Apache-2.0 core + AGPL-3.0 Studio/Desktop), fixes default training on CPU-only machines, supports `torch 2.15` and `transformers 5.26` at full speed, polishes the Desktop App, adds long-context client and MoE memory levers, and prepares PyPI-clean packaging.

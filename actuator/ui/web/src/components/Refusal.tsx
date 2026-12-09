@@ -33,6 +33,8 @@ const CAUSES: Record<string, string> = {
   no_model: "no model was kept",
   no_original_model: "the model it started from is not known",
   model_parts_unsupported: "on a Mac, Actuator trains text models only",
+  abliteration_locked: "refusal removal is locked in Settings",
+  addon_locked: "this add-on is locked in Settings",
 };
 
 /** The command the core names for signing in to Hugging Face; the app signs in from Settings. */
@@ -104,6 +106,14 @@ export function Refusal({ record, where, act, retry, children }: RefusalProps) {
     if (remedy.addon) {
       const addon = addons.find((a) => a.name === remedy.addon);
       if (!addon) return; // not an add-on this server installs: nothing to press
+      if (addon.locked) {
+        actions.push(
+          <button key={i} type="button" className="btn btn-sm" onClick={() => go({ to: "library", page: "settings" })}>
+            Open Settings…
+          </button>,
+        );
+        return;
+      }
       if (answered(addon, record)) done.push(addon);
       else
         actions.push(
@@ -135,6 +145,12 @@ export function Refusal({ record, where, act, retry, children }: RefusalProps) {
     actions.unshift(
       <button key="retry" type="button" className="btn btn-sm" onClick={retry.run}>
         {retry.label}
+      </button>,
+    );
+  if ((record.code === "abliteration_locked" || record.code === "addon_locked") && actions.length === 0)
+    actions.push(
+      <button key="settings" type="button" className="btn btn-sm" onClick={() => go({ to: "library", page: "settings" })}>
+        Open Settings…
       </button>,
     );
 

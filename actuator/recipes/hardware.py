@@ -34,6 +34,7 @@ import math
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -46,14 +47,18 @@ __all__ = [
     "Fit",
     "Machine",
     "colocated_share",
+    "cuda_only_recipe_refusal",
     "default_model",
     "detect",
     "fits",
+    "hardware_recipe_refusal",
     "home",
     "host_memory",
     "judge",
     "mac_room",
+    "other_gpu_accelerator",
     "placement_memory",
+    "recipe_hardware_requirement",
     "training_cards",
     "vllm_4bit_unavailable",
     "vllm_fits",
@@ -266,6 +271,69 @@ def detect() -> Machine:
         tuple(card for card, _ in visible),
         tuple(gib for _, gib in visible),
     )
+
+
+@functools.cache
+def _probe_other_gpu(kind: str) -> bool:
+    """Ask AMD ROCm (``amd-smi`` / ``rocm-smi``) or Intel XPU (``xpu-smi``) whether a compute
+    GPU/APU is present, stdlib-only and without importing torch."""
+    if kind == "rocm":
+        if shutil.which("amd-smi"):
+            try:
+                out = subprocess.run(
+                    ["amd-smi", "list", "--json"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=10,
+                ).stdout
+                data = json.loads(out)
+                return isinstance(data, list) and len(data) > 0
+            except (OSError, subprocess.SubprocessError, ValueError):
+                pass
+        if shutil.which("rocm-smi"):
+            try:
+                out = subprocess.run(
+                    ["rocm-smi", "--showid", "--json"],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=10,
+                ).stdout
+                data = json.loads(out)
+                return isinstance(data, dict) and any(k.startswith("card") for k in data)
+            except (OSError, subprocess.SubprocessError, ValueError):
+                pass
+        return False
+    if kind == "xpu" and shutil.which("xpu-smi"):
+        try:
+            out = subprocess.run(
+                ["xpu-smi", "discovery", "--json"],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=10,
+            ).stdout
+            data = json.loads(out)
+            return isinstance(data, dict) and bool(data.get("device_list"))
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return False
+    return False
+
+
+def other_gpu_accelerator() -> str | None:
+    """Non-NVIDIA, non-Apple GPU/APU compute accelerator visible to this process (``"rocm"`` or
+    ``"xpu"``), or ``None``. Used so the CPU-only training warning does not falsely flag AMD ROCm
+    or Intel XPU GPUs/APUs without changing :func:`detect`'s CUDA/MPS contract."""
+    rocm_hidden = any(
+        os.environ.get(var) == ""
+        for var in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")
+    )
+    if not rocm_hidden and _probe_other_gpu("rocm"):
+        return "rocm"
+    if os.environ.get("ZE_AFFINITY_MASK") != "" and _probe_other_gpu("xpu"):
+        return "xpu"
+    return None
 
 
 def _visible(
@@ -933,3 +1001,174 @@ def _parsed(document: Mapping[str, Any]) -> Any:
         return parse_recipe(document)
     except RecipeValidationError as exc:
         raise memory.Unavailable(f"the recipe does not validate: {exc}") from None
+
+
+def _is_cuda_only_optim(optim: str) -> bool:
+    """Whether ``optim`` names a bitsandbytes / CUDA-only optimizer."""
+    low = optim.strip().lower()
+    if not low:
+        return False
+    return (
+        low.startswith("paged_")
+        or "_bnb" in low
+        or low.endswith(("_8bit", "_4bit"))
+        or low in {"bnb_8bit", "lion_8bit", "adamw_8bit"}
+    )
+
+
+def _extract_hardware_fields(recipe: Any) -> dict[str, Any]:
+    """Read hardware-relevant recipe keys from an ``ApplianceRecipe`` or raw YAML mapping
+    (stdlib-only, zero torch import)."""
+    if not isinstance(recipe, Mapping) and hasattr(recipe, "recipe"):
+        recipe = recipe.recipe
+    if isinstance(recipe, Mapping):
+        training = recipe.get("training")
+        training_map = training if isinstance(training, Mapping) else {}
+        trainer_args = recipe.get("trainer_args")
+        trainer_args_map = trainer_args if isinstance(trainer_args, Mapping) else {}
+        return {
+            "quantization": recipe.get("quantization"),
+            "engine": training_map.get("engine"),
+            "device": training_map.get("device"),
+            "padding_free": bool(training_map.get("padding_free")),
+            "expandable_segments": bool(training_map.get("expandable_segments")),
+            "use_liger_kernel": bool(training_map.get("use_liger_kernel")),
+            "activation_offloading": bool(training_map.get("activation_offloading")),
+            "experts_in_4bit": training_map.get("experts_in_4bit") is True,
+            "ple_cpu_offload": training_map.get("ple_cpu_offload") is True,
+            "use_vllm": bool(training_map.get("use_vllm"))
+            or training_map.get("vllm_mode") is not None,
+            "optim": str(training_map.get("optim") or ""),
+            "fsdp": bool(training_map.get("fsdp")) or bool(trainer_args_map.get("fsdp")),
+        }
+    settings = getattr(recipe, "trainer_settings", None) or getattr(recipe, "training", None)
+    trainer_args = getattr(recipe, "trainer_args", None)
+    trainer_args_map = trainer_args if isinstance(trainer_args, Mapping) else {}
+    return {
+        "quantization": getattr(recipe, "quantization", None),
+        "engine": getattr(settings, "engine", None),
+        "device": getattr(settings, "device", None),
+        "padding_free": bool(getattr(settings, "padding_free", False)),
+        "expandable_segments": bool(getattr(settings, "expandable_segments", False)),
+        "use_liger_kernel": bool(getattr(settings, "use_liger_kernel", False)),
+        "activation_offloading": bool(getattr(settings, "activation_offloading", False)),
+        "experts_in_4bit": getattr(settings, "experts_in_4bit", None) is True,
+        "ple_cpu_offload": getattr(settings, "ple_cpu_offload", None) is True,
+        "use_vllm": bool(getattr(settings, "use_vllm", False))
+        or getattr(settings, "vllm_mode", None) is not None,
+        "optim": str(getattr(settings, "optim", None) or ""),
+        "fsdp": bool(getattr(settings, "fsdp", False)) or bool(trainer_args_map.get("fsdp")),
+    }
+
+
+def _cuda_only_settings(recipe: Any) -> list[str]:
+    """List exact CUDA-only settings declared by ``recipe`` (matching engine preflight checks)."""
+    fields = _extract_hardware_fields(recipe)
+    engine = fields["engine"]
+    quantization = fields["quantization"]
+    if engine == "mlx":
+        # MLX safely ignores CUDA-only knobs like expandable_segments/padding_free (MLX_IGNORED_KEYS);
+        # only hard CUDA-only features prevent running on Apple Silicon MLX.
+        return [
+            label
+            for label, active in (
+                ("quantization: nf4", quantization == "nf4"),
+                ("training.device: cuda", fields["device"] == "cuda"),
+                ("training.use_vllm", fields["use_vllm"]),
+            )
+            if active
+        ]
+    cuda_only = [
+        label
+        for label, active in (
+            ("training.engine: unsloth", engine == "unsloth"),
+            ("quantization: nf4", quantization == "nf4"),
+            ("training.device: cuda", fields["device"] == "cuda"),
+            ("training.experts_in_4bit", fields["experts_in_4bit"]),
+            ("training.ple_cpu_offload", fields["ple_cpu_offload"]),
+            ("training.use_liger_kernel", fields["use_liger_kernel"]),
+            ("training.padding_free", fields["padding_free"]),
+            ("training.activation_offloading", fields["activation_offloading"]),
+            ("training.expandable_segments", fields["expandable_segments"]),
+            ("training.use_vllm", fields["use_vllm"]),
+            ("fsdp", fields["fsdp"]),
+        )
+        if active
+    ]
+    if _is_cuda_only_optim(fields["optim"]):
+        cuda_only.append(f"training.optim: {fields['optim']}")
+    return cuda_only
+
+
+def recipe_hardware_requirement(recipe: Any) -> str | None:
+    """Return a plain-English hardware requirement label when ``recipe`` cannot run on this
+    machine, or ``None`` when its declared hardware settings match this machine.
+
+    Pure stdlib (zero torch import). Returns ``"Needs an NVIDIA graphics card"`` on non-CUDA
+    hosts when the recipe requires CUDA settings, ``"Needs an Apple silicon Mac"`` on non-Apple
+    Silicon hosts when the recipe requests the MLX engine, or ``None`` otherwise."""
+    fields = _extract_hardware_fields(recipe)
+    machine = detect()
+    if fields["engine"] == "mlx" or fields["quantization"] == "affine4":
+        if machine.kind != "mps":
+            return "Needs an Apple silicon Mac"
+        if _cuda_only_settings(recipe):
+            return "Needs an NVIDIA graphics card"
+        return None
+    if machine.kind != "cuda" and _cuda_only_settings(recipe):
+        return "Needs an NVIDIA graphics card"
+    return None
+
+
+def cuda_only_recipe_refusal(recipe: Any) -> Any | None:
+    """Return an :class:`~actuator.errors.ActuatorRefusal` naming the exact CUDA-only settings
+    when ``recipe`` cannot run on this non-CUDA machine, or ``None`` when runnable.
+
+    Pure stdlib (zero torch import) so ``actuator validate`` and ``--dry-run`` refuse CUDA-only
+    recipes up front on Macs and CPU machines without loading PyTorch."""
+    machine = detect()
+    if machine.kind == "cuda":
+        return None
+    cuda_only = _cuda_only_settings(recipe)
+    if not cuda_only:
+        return None
+    from actuator.errors import ActuatorRefusal
+
+    here = _WORDS.get(machine.kind, machine.kind)
+    names = ", ".join(cuda_only)
+    tip = (
+        " On an Apple Silicon Mac, use an MLX recipe (such as sft/apple-silicon-mlx-qwen3-4b) "
+        "or switch those CUDA-only settings off."
+        if machine.kind == "mps"
+        else " Switch those CUDA-only settings off, or run on a machine with an NVIDIA GPU."
+    )
+    return ActuatorRefusal(
+        f"This recipe requires an NVIDIA graphics card ({names}), and this computer is {here}."
+        f"{tip} Nothing was run."
+    )
+
+
+def hardware_recipe_refusal(recipe: Any) -> Any | None:
+    """Return an :class:`~actuator.errors.ActuatorRefusal` when ``recipe`` requires hardware this
+    computer does not have (either Apple Silicon MLX on a non-Apple-Silicon machine, or CUDA-only
+    settings on a non-CUDA machine), or ``None`` when runnable.
+
+    Pure stdlib (zero torch import) so ``actuator validate``, ``POST /v0/validate``, and
+    ``--dry-run`` refuse mismatched hardware recipes symmetrically on Mac, Linux, and Windows."""
+    fields = _extract_hardware_fields(recipe)
+    machine = detect()
+    if (fields["engine"] == "mlx" or fields["quantization"] == "affine4") and machine.kind != "mps":
+        from actuator.errors import ActuatorRefusal
+
+        needs = []
+        if fields["engine"] == "mlx":
+            needs.append("training.engine: mlx")
+        if fields["quantization"] == "affine4":
+            needs.append("quantization: affine4")
+        here = _WORDS.get(machine.kind, machine.kind)
+        return ActuatorRefusal(
+            f"This recipe requires an Apple Silicon Mac ({', '.join(needs)}), and this computer "
+            f"is {here}. Train on Actuator's own engine (training.engine: actuator) instead. "
+            "Nothing was run."
+        )
+    return cuda_only_recipe_refusal(recipe)

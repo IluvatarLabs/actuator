@@ -66,11 +66,11 @@ by the incoming gradient.
 **Where TRL's forward runs.** Every call that is not a training forward with labels (evaluation,
 generation, a forward without labels) is TRL's forward, unchanged. :func:`install` leaves TRL's
 loss in place, and says why, on any trainer but TRL's ``SFTTrainer`` and ``DPOTrainer``, for any
-``loss_type`` but ``chunked_nll``, for a family outside ``recipes.schema.DENSE_UNSCALED_MODEL_TYPES``
-(the text decoder's model type, ``families.family``; whose logits are the head's plain projection,
-with no bias, scale or soft cap), for a head that trains (the function gives the head's weight no
-gradient), off a CUDA device, under float16 mixed precision, and where Triton or the kernel cannot
-run. Under float16 mixed precision accelerate multiplies the loss by a scale before the backward,
+``loss_type`` outside unscaled NLL (``chunked_nll``, or ``nll`` only when TRL uses the same
+chunked unscaled NLL forward without Liger or a custom ``compute_loss_func``), for a model without
+an eligible frozen head on CUDA (see :func:`_head_problem`), under float16 mixed precision, and
+where Triton or the kernel cannot run. Under float16 mixed precision accelerate multiplies the loss
+by a scale before the backward,
 so that small gradients stay inside float16's range, and the scale reaches TRL's ``dL/dz`` before
 it is rounded to float16; this part rounds ``dL/dz`` in the forward, before the scale. bfloat16
 has float32's exponent range and is not scaled.
@@ -190,11 +190,26 @@ def install(trainer: Any) -> dict[str, Any]:
             f"another method with its own loss"
         )
     args = trainer.args
-    if args.loss_type != "chunked_nll":
+    # Accept TRL's unscaled NLL routes: `"chunked_nll"` (TRL 1.14 default) and `"nll"` ONLY when
+    # TRL computes the same unscaled chunked NLL loss (no Liger kernel, no custom compute_loss_func,
+    # and TRL's chunked forward is installed on the model). When `loss_type="nll"` uses the
+    # standard full-logits forward (e.g. TRL 1.14 explicit `nll` for KL preservation, distillation,
+    # FSDP CPU offload, or TRL `compute_loss` reading `outputs.logits`), stand aside cleanly so
+    # logits consumers are never broken.
+    if args.loss_type not in ("chunked_nll", "nll"):
         return _inactive(
-            f"fused_loss stands in for TRL's chunked cross-entropy (loss_type 'chunked_nll', "
-            f"SFT's default), and this trainer's loss_type is {args.loss_type!r}, which runs as "
-            f"it is"
+            f"fused_loss stands in for TRL's unscaled chunked cross-entropy (loss_type "
+            f"'chunked_nll' or chunked 'nll'), and this trainer's loss_type is {args.loss_type!r}, "
+            f"which runs as it is"
+        )
+    if getattr(args, "use_liger_kernel", False):
+        return _inactive(
+            "use_liger_kernel is active on this SFT trainer, so Liger owns the fused loss"
+        )
+    if getattr(trainer, "compute_loss_func", None) is not None:
+        return _inactive(
+            "this trainer defines a custom compute_loss_func that reads model logits, so "
+            "fused_loss leaves TRL's loss in place"
         )
     target = _causal(trainer.model)
     problem = _head_problem(target, _DONE)
@@ -202,10 +217,19 @@ def install(trainer: Any) -> dict[str, Any]:
         return _inactive(problem)
     head = _output_head(target)
     previous = vars(target).get("forward")
-    if getattr(getattr(previous, "__func__", None), "__name__", None) != "_chunked_ce_forward":
-        raise ActuatorDefect(
-            "the trainer's loss_type is chunked_nll, but TRL's chunked forward is not on the "
-            "model, so fused_loss has nothing to stand in for"
+    has_chunked_forward = (
+        getattr(getattr(previous, "__func__", None), "__name__", None) == "_chunked_ce_forward"
+    )
+    if not has_chunked_forward:
+        if args.loss_type == "chunked_nll":
+            raise ActuatorDefect(
+                "the trainer's loss_type is chunked_nll, but TRL's chunked forward is not on the "
+                "model, so fused_loss has nothing to stand in for"
+            )
+        return _inactive(
+            "loss_type is 'nll' without TRL's chunked forward on the model (full-logits NLL "
+            "path used by TRL compute_loss, distillation, KL preservation, or FSDP CPU offload), "
+            "so fused_loss leaves TRL's forward in place"
         )
     softcap = _softcap_of(target)
     dtype, problem = _logits_dtype(args, head.weight, _DONE, softcap=softcap)

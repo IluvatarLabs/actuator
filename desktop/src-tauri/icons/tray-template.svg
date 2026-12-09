@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Copyright 2026 Iluvatar Labs -->
+<svg xmlns="http://www.w3.org/2000/svg" width="44" height="44" viewBox="0 0 44 44" fill="none">
+  <path d="M 24.86 7.04 L 36.50 12.94 Q 39.00 14.20 36.50 15.46 L 24.86 21.36 Q 22.00 22.80 19.14 21.36 L 7.50 15.46 Q 5.00 14.20 7.50 12.94 L 19.14 7.04 Q 22.00 5.60 24.86 7.04 Z" fill="#000000"/>
+  <path d="M 6.90 21.16 L 19.14 27.36 Q 22.00 28.80 24.86 27.36 L 37.10 21.16" stroke="#000000" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M 6.90 28.96 L 19.14 35.16 Q 22.00 36.60 24.86 35.16 L 37.10 28.96" stroke="#000000" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

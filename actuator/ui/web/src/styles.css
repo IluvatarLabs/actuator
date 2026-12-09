@@ -1100,6 +1100,7 @@ textarea {
   color: var(--accent-text);
   font-size: inherit;
   font-weight: 500;
+  text-decoration: none;
   cursor: pointer;
 }
 .link:hover {
@@ -2348,9 +2349,13 @@ tr.is-chosen td {
   flex-direction: column;
   gap: var(--s-1);
 }
-.verdict .refusal {
+.verdict .refusal,
+.verdict .banner {
   margin: var(--s-4) 0 0 38px;
   max-width: 660px;
+}
+.verdict .banner p {
+  margin-top: var(--s-1);
 }
 .view > .refusal {
   margin-top: var(--s-4);
@@ -3195,7 +3200,8 @@ line.chart-grid {
   .verdict-prose,
   .tally,
   .stats,
-  .verdict .refusal {
+  .verdict .refusal,
+  .verdict .banner {
     margin-left: 0;
   }
 }

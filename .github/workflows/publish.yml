@@ -1,8 +1,13 @@
-# Optional PyPI Trusted Publisher (OIDC) build and publish workflow.
+# Optional PyPI Trusted Publisher (OIDC) build and publish workflow for both packages
+# (`actuator-train` under Apache-2.0 via GitHub environment `pypi-train`, then
+# `actuator-studio` under AGPL-3.0-only via GitHub environment `pypi-studio`).
+# Separate GitHub environments are required because PyPI Pending Publishers key on
+# (owner, repo, workflow, environment), and ordering ensures `actuator-train==<version>`
+# is live before `actuator-studio` publishes its exact pin on it.
 # On release publication, the workflow stays idle until repository variable
-# ENABLE_PYPI_PUBLISH is explicitly set to 'true' (after registering the PyPI package
-# and Trusted Publisher). Manual workflow_dispatch runs default to a dry-run build and
-# wheel verification unless publish=true is selected.
+# ENABLE_PYPI_PUBLISH is explicitly set to 'true' (after registering both PyPI Pending
+# Publishers and GitHub environments `pypi-train` and `pypi-studio`). Manual
+# workflow_dispatch runs default to a dry-run build and verification unless publish=true.
 name: publish
 
 on:
@@ -35,49 +40,154 @@ jobs:
 
       - uses: astral-sh/setup-uv@v5
 
-      - name: Build wheel and sdist
-        run: uv build --out-dir dist
+      - name: Check package versions agree
+        run: python3 desktop/scripts/check_versions.py
 
-      - name: Verify wheel contents
+      - name: Build wheels and sdists for actuator-train and actuator-studio
+        run: uv build --all-packages --out-dir dist
+
+      - name: Verify both distributions, license boundaries, and stage publish dirs
         run: |
           python - <<'PY'
           import pathlib
+          import shutil
+          import subprocess
+          import sys
+          import tarfile
+          import tempfile
           import zipfile
 
           dist = pathlib.Path("dist")
           wheels = sorted(dist.glob("*.whl"))
           sdists = sorted(dist.glob("*.tar.gz"))
-          assert len(wheels) == 1, f"expected 1 wheel, found {wheels}"
-          assert len(sdists) == 1, f"expected 1 sdist, found {sdists}"
-          assert wheels[0].name.startswith("actuator_train-"), f"unexpected wheel name: {wheels[0].name}"
-          assert sdists[0].name.startswith("actuator_train-"), f"unexpected sdist name: {sdists[0].name}"
+          assert len(wheels) == 2, f"expected 2 wheels, found {wheels}"
+          assert len(sdists) == 2, f"expected 2 sdists, found {sdists}"
 
-          with zipfile.ZipFile(wheels[0]) as archive:
-              names = set(archive.namelist())
+          train_wheels = [w for w in wheels if w.name.startswith("actuator_train-")]
+          studio_wheels = [w for w in wheels if w.name.startswith("actuator_studio-")]
+          train_sdists = [s for s in sdists if s.name.startswith("actuator_train-")]
+          studio_sdists = [s for s in sdists if s.name.startswith("actuator_studio-")]
+          assert len(train_wheels) == 1 and len(studio_wheels) == 1, f"unexpected wheels: {wheels}"
+          assert len(train_sdists) == 1 and len(studio_sdists) == 1, f"unexpected sdists: {sdists}"
 
-          assert "actuator/recipes/catalog_data/index.json" in names, "missing catalog_data/index.json"
+          train_whl, studio_whl = train_wheels[0], studio_wheels[0]
+          train_sdist, studio_sdist = train_sdists[0], studio_sdists[0]
+
+          def read_wheel(path: pathlib.Path) -> tuple[set[str], str]:
+              with zipfile.ZipFile(path) as archive:
+                  names = set(archive.namelist())
+                  meta_path = next(n for n in names if n.endswith(".dist-info/METADATA"))
+                  return names, archive.read(meta_path).decode("utf-8")
+
+          def read_sdist(path: pathlib.Path) -> tuple[set[str], str]:
+              with tarfile.open(path, "r:gz") as archive:
+                  names = set(archive.getnames())
+                  pkg_info = next(n for n in names if n.endswith("/PKG-INFO"))
+                  fileobj = archive.extractfile(pkg_info)
+                  assert fileobj is not None
+                  return names, fileobj.read().decode("utf-8")
+
+          train_names, train_meta = read_wheel(train_whl)
+          train_sdist_names, train_pkg_info = read_sdist(train_sdist)
+          studio_names, studio_meta = read_wheel(studio_whl)
+          studio_sdist_names, studio_pkg_info = read_sdist(studio_sdist)
+
+          # --- actuator-train: pure Apache-2.0 ---
+          assert "License-Expression: Apache-2.0\n" in train_meta, "train wheel missing Apache-2.0 expression"
+          assert "License-Expression: Apache-2.0\n" in train_pkg_info, "train sdist missing Apache-2.0 expression"
+          assert "AGPL" not in train_meta.split("\n\n", 1)[0], "train wheel metadata mentions AGPL"
+          assert "actuator/recipes/catalog_data/index.json" in train_names, "missing catalog_data/index.json"
           catalog_yamls = [
-              n for n in names if n.startswith("actuator/recipes/catalog_data/") and n.endswith(".yaml")
+              n for n in train_names if n.startswith("actuator/recipes/catalog_data/") and n.endswith(".yaml")
           ]
           assert len(catalog_yamls) >= 29, f"expected 29+ catalog YAMLs, found {len(catalog_yamls)}"
-
-          assert "actuator/ui/static/index.html" in names, "missing actuator/ui/static/index.html"
-          static_assets = [n for n in names if n.startswith("actuator/ui/static/assets/")]
-          assert static_assets, "missing compiled assets under actuator/ui/static/assets/"
-
-          web_sources = [n for n in names if n.startswith("actuator/ui/web/")]
-          assert not web_sources, f"wheel must exclude actuator/ui/web/: {web_sources[:5]}"
-
           for required in (
               "actuator/__init__.py",
               "actuator/cli/agent_docs.py",
               "actuator/control/__init__.py",
-              "actuator/server/api.py",
+              "actuator/ui/__init__.py",
+              "actuator/ui/models.json",
           ):
-              assert required in names, f"wheel missing {required}"
+              assert required in train_names, f"actuator-train wheel missing {required}"
+          for lic in ("LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.md"):
+              assert any(n.endswith(f".dist-info/licenses/{lic}") for n in train_names), (
+                  f"actuator-train wheel missing license file {lic}"
+              )
+          assert not any("COPYING" in n for n in train_names), "actuator-train wheel must exclude COPYING"
+          assert not any("COPYING" in n for n in train_sdist_names), "actuator-train sdist must exclude COPYING"
+          for forbidden in ("actuator/server/", "actuator/ui/static/", "actuator/ui/web/"):
+              bad_whl = [n for n in train_names if n.startswith(forbidden)]
+              assert not bad_whl, f"actuator-train wheel must exclude {forbidden}: {bad_whl[:5]}"
+              bad_sdist = [n for n in train_sdist_names if f"/{forbidden}" in n]
+              assert not bad_sdist, f"actuator-train sdist must exclude {forbidden}: {bad_sdist[:5]}"
 
-          print(f"Verified {wheels[0].name}: {len(names)} entries, {len(catalog_yamls)} catalog recipes")
-          print(f"Verified {sdists[0].name}")
+          # --- actuator-studio: pure AGPL-3.0-only ---
+          assert "License-Expression: AGPL-3.0-only\n" in studio_meta, "studio wheel missing AGPL-3.0-only expression"
+          assert "License-Expression: AGPL-3.0-only\n" in studio_pkg_info, "studio sdist missing AGPL-3.0-only expression"
+          assert "actuator/server/api.py" in studio_names, "actuator-studio wheel missing actuator/server/api.py"
+          assert "actuator/ui/static/index.html" in studio_names, "actuator-studio wheel missing index.html"
+          static_assets = [n for n in studio_names if n.startswith("actuator/ui/static/assets/")]
+          assert static_assets, "actuator-studio wheel missing compiled assets under actuator/ui/static/assets/"
+          for lic in ("COPYING", "NOTICE", "THIRD-PARTY-NOTICES.md"):
+              assert any(n.endswith(f".dist-info/licenses/{lic}") for n in studio_names), (
+                  f"actuator-studio wheel missing license file {lic}"
+              )
+              assert any(n.endswith(f"/{lic}") for n in studio_sdist_names), (
+                  f"actuator-studio sdist missing license file {lic}"
+              )
+          for forbidden in (
+              "actuator/__init__.py",
+              "actuator/ui/__init__.py",
+              "actuator/ui/models.json",
+          ):
+              assert forbidden not in studio_names, f"actuator-studio wheel must exclude {forbidden}"
+
+          # --- Zero file overlap outside .dist-info/ ---
+          train_files = {n for n in train_names if ".dist-info/" not in n}
+          studio_files = {n for n in studio_names if ".dist-info/" not in n}
+          overlap = sorted(train_files & studio_files)
+          assert not overlap, f"wheels overlap outside .dist-info/: {overlap[:10]}"
+
+          # --- Self-contained sdist rebuild check with exact file-set and byte parity ---
+          with tempfile.TemporaryDirectory() as tmp:
+              rebuilt_dir = pathlib.Path(tmp) / "rebuilt"
+              subprocess.run(
+                  [sys.executable, "-m", "pip", "wheel", "--no-deps", "-w", str(rebuilt_dir), str(studio_sdist)],
+                  check=True,
+              )
+              rebuilt_whl = next(rebuilt_dir.glob("actuator_studio-*.whl"))
+              rebuilt_names, rebuilt_meta = read_wheel(rebuilt_whl)
+              assert "License-Expression: AGPL-3.0-only\n" in rebuilt_meta
+              rebuilt_files = {n for n in rebuilt_names if ".dist-info/" not in n}
+              assert rebuilt_files == studio_files, (
+                  f"rebuilt wheel file mismatch: extra={sorted(rebuilt_files - studio_files)}, "
+                  f"missing={sorted(studio_files - rebuilt_files)}"
+              )
+              with zipfile.ZipFile(studio_whl) as orig_zf, zipfile.ZipFile(rebuilt_whl) as reb_zf:
+                  for member in sorted(studio_files):
+                      assert orig_zf.read(member) == reb_zf.read(member), (
+                          f"rebuilt wheel content differs for {member}"
+                      )
+              for lic in ("COPYING", "NOTICE", "THIRD-PARTY-NOTICES.md"):
+                  assert any(n.endswith(f".dist-info/licenses/{lic}") for n in rebuilt_names), (
+                      f"rebuilt actuator-studio wheel missing license file {lic}"
+                  )
+
+          # Stage into per-package subdirectories for ordered OIDC publishing.
+          train_dir = dist / "train"
+          studio_dir = dist / "studio"
+          train_dir.mkdir(parents=True, exist_ok=True)
+          studio_dir.mkdir(parents=True, exist_ok=True)
+          shutil.move(str(train_whl), str(train_dir / train_whl.name))
+          shutil.move(str(train_sdist), str(train_dir / train_sdist.name))
+          shutil.move(str(studio_whl), str(studio_dir / studio_whl.name))
+          shutil.move(str(studio_sdist), str(studio_dir / studio_sdist.name))
+          assert len(list(train_dir.iterdir())) == 2
+          assert len(list(studio_dir.iterdir())) == 2
+
+          print(f"Verified {train_whl.name}: {len(train_files)} files, {len(catalog_yamls)} catalog recipes (Apache-2.0)")
+          print(f"Verified {studio_whl.name}: {len(studio_files)} files, 0 overlap (AGPL-3.0-only)")
+          print(f"Verified sdists: {train_sdist.name}, {studio_sdist.name} (self-contained rebuild + byte parity OK)")
           PY
 
       - name: Upload built distributions
@@ -87,14 +197,14 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  publish:
-    name: Publish to PyPI
+  publish-train:
+    name: Publish actuator-train to PyPI
     needs: build
     if: (github.event_name == 'release' && vars.ENABLE_PYPI_PUBLISH == 'true') || (github.event_name == 'workflow_dispatch' && inputs.publish == true)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment:
-      name: pypi
+      name: pypi-train
       url: https://pypi.org/p/actuator-train
     permissions:
       id-token: write
@@ -105,5 +215,30 @@ jobs:
           name: python-package-distributions
           path: dist/
 
-      - name: Publish distributions to PyPI
+      - name: Publish actuator-train to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/train/
+
+  publish-studio:
+    name: Publish actuator-studio to PyPI
+    needs: [build, publish-train]
+    if: (github.event_name == 'release' && vars.ENABLE_PYPI_PUBLISH == 'true') || (github.event_name == 'workflow_dispatch' && inputs.publish == true)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi-studio
+      url: https://pypi.org/p/actuator-studio
+    permissions:
+      id-token: write
+    steps:
+      - name: Download built distributions
+        uses: actions/download-artifact@v4
+        with:
+          name: python-package-distributions
+          path: dist/
+
+      - name: Publish actuator-studio to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/studio/

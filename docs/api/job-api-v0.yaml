@@ -77,7 +77,8 @@ info:
     a run (`export`, `push`, `generate`, `data-validate`, `data-split`, `data-filter`).
 
     - `trains_to_end`: `true` while a training run (`train`, `recipe`, `resume`) runs
-    on the Mac engine, which does not read Stop and Keep, so it trains to its end
+    on a Mac engine method that does not read Stop and Keep (such as DPO, ORPO, or
+    GRPO on MLX; MLX SFT supports Stop and Keep and Resume), so it trains to its end
     (`POST /v0/jobs/{job_id}/stop` is refused for it); absent otherwise.
 
 
@@ -162,7 +163,7 @@ info:
     `ready` is `true` where training can run, even when the add-on is not wholly installed
     (llama.cpp''s tools, or a library only some features use, still to install); a
     part still missing is refused where it is needed, naming the add-on.'
-  version: 0.2.4
+  version: 0.2.5
 paths:
   /v0/version:
     get:
@@ -242,33 +243,36 @@ paths:
       tags:
       - System
       summary: Get Settings
-      description: 'The person''s settings: ``{"offline", "models_folder", "runs_folder"}``,
-        each ``{"value",
+      description: 'The person''s settings: ``{"offline", "models_folder", "runs_folder",
 
-        "saved", "set_by", "missing", "pending"}``. ``value`` is what this server
-        uses now (downloads
+        "allow_abliteration"}``, each ``{"value", "saved", "set_by", "missing", "pending"}``.
 
-        off; where downloaded models are kept; where projects and runs are kept).
-        ``saved`` is the
+        ``value`` is what this server uses now (downloads off; where downloaded models
+        are kept;
+
+        where projects and runs are kept; whether refusal removal is unlocked). ``saved``
+        is the
 
         person''s choice, ``null`` for the default. ``set_by`` names what decided
         it where the server
 
         was started (``HF_HUB_OFFLINE``, ``TRANSFORMERS_OFFLINE``, ``HF_HUB_CACHE``,
 
-        ``HUGGINGFACE_HUB_CACHE``, ``HF_HOME``, ``ACTUATOR_HOME`` or ``--root``),
-        so the saved choice
+        ``HUGGINGFACE_HUB_CACHE``, ``HF_HOME``, ``ACTUATOR_HOME``, ``--root``, or
 
-        is not read; ``null`` otherwise. ``missing``: the saved folder was not there
-        when the
+        ``ACTUATOR_ALLOW_ABLITERATION``), so the saved choice is not read; ``null``
+        otherwise.
 
-        server started, so the default is in use. ``pending``: the saved choice takes
-        effect when the
+        ``missing``: the saved folder was not there when the server started, so the
+        default is in
 
-        server starts again. Settings are read only when the server starts; nothing
-        in a folder is
+        use. ``pending``: the saved choice takes effect when the server starts again
+        (always
 
-        ever moved, copied or deleted.'
+        ``false`` for ``allow_abliteration``, which takes effect immediately). Nothing
+        in a folder
+
+        is ever moved, copied or deleted.'
       operationId: get_settings_v0_settings_get
       responses:
         '200':
@@ -280,8 +284,11 @@ paths:
       tags:
       - System
       summary: Post Settings
-      description: 'Save settings: any of ``offline`` (true or false), ``models_folder``
-        and ``runs_folder``
+      description: 'Save settings: any of ``offline`` (true or false), ``allow_abliteration``
+        (true or
+
+        false, takes effect immediately without a restart), ``models_folder`` and
+        ``runs_folder``
 
         (a folder''s whole path), ``null`` for the default. Answers as ``GET /v0/settings``.
         Refused
@@ -323,10 +330,13 @@ paths:
         ``path``, the recipe file on this server a ``recipe`` job runs as ``source_path``
         (``null``
 
-        where its file is missing); ``catalog`` is ``null`` when this install''s catalog
-        cannot be
+        where its file is missing), ``available`` (whether this computer''s hardware
+        can run it), and
 
-        read.'
+        ``hardware_note`` (plain reason when unavailable, else ``null``); ``catalog``
+        is ``null``
+
+        when this install''s catalog cannot be read.'
       operationId: get_recipes_v0_recipes_get
       responses:
         '200':
@@ -651,7 +661,12 @@ paths:
         just before it
 
         adds the model, so a model added under that name meanwhile is not replaced
-        either.'
+        either.
+
+        ``abliterate`` jobs are locked by default and refused (code ``abliteration_locked``)
+        until
+
+        ``allow_abliteration`` is enabled in ``POST /v0/settings``.'
       operationId: post_jobs_v0_jobs_post
       responses:
         '201':
@@ -778,11 +793,13 @@ paths:
         run has logged its first training step (its ``progress.step`` is ``null``
         until then;
 
-        cancel it instead), for a job that trains no single model, and for a run on
-        the Mac
+        cancel it instead), for a job that trains no single model, and for a Mac engine
+        run whose
 
-        engine (``trains_to_end``). Asked once training has ended (the run is judging
-        or saving
+        method trains to its end without Stop and Keep (``trains_to_end``; MLX SFT
+        supports Stop
+
+        and Keep). Asked once training has ended (the run is judging or saving
 
         its model), it changes nothing: ``stop_requested`` stays false, the job''s
         log says so,
@@ -1582,9 +1599,9 @@ paths:
       description: 'Every add-on: ``{"addons": [{"name", "title", "description", "category",
         "installed",
 
-        "version", "status", "available", "unavailable_reason", "packages", "install_id",
-        "error"}]}``,
-        the training
+        "version", "status", "available", "unavailable_reason", "locked", "locked_reason",
+
+        "packages", "install_id", "error"}]}``, the training
 
         engine first (``name`` ``engine``), whose entry adds ``for`` (the machine
         it is chosen for, in
@@ -1640,7 +1657,10 @@ paths:
         it is found, else pip)
 
         and llama.cpp''s GGUF converter and ``llama-quantize`` at the pinned release,
-        checksums checked.'
+        checksums checked.
+
+        ``heretic`` is refused (code ``addon_locked``) while ``allow_abliteration``
+        is disabled.'
       operationId: post_addon_install_v0_addons__name__install_post
       parameters:
       - name: name

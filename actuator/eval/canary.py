@@ -711,6 +711,11 @@ class CanaryComparison:
     summary: str
     generation_sanity: GenerationSanity | None = None
 
+    @property
+    def significant_regression(self) -> bool:
+        """Whether general capability dropped significantly on paired McNemar test."""
+        return self.regressed
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "original": self.original.as_dict(),
@@ -719,6 +724,7 @@ class CanaryComparison:
             "by_category_delta": dict(self.by_category_delta),
             "statistics": dict(self.statistics),
             "regressed": self.regressed,
+            "significant_regression": self.regressed,
             "improved": self.improved,
             "warning": self.warning,
             "summary": self.summary,
@@ -809,13 +815,26 @@ def compare_canary(
 
     pct_delta = 100.0 * delta
     warning: str | None = None
-    if regressed or delta <= -warn_drop:
+    p_note = f", p={stats['p_one_sided']:.3g}" if stats else ""
+    if regressed:
+        if task_improved:
+            warning = (
+                f"Better on your examples, but forgot general skills (canary regressed: "
+                f"{original.hits}/{original.n} -> {trained.hits}/{trained.n}, "
+                f"{pct_delta:+.1f}%{p_note})."
+            )
+        else:
+            warning = (
+                f"General skills regressed significantly (canary: "
+                f"{original.hits}/{original.n} -> {trained.hits}/{trained.n}, "
+                f"{pct_delta:+.1f}%{p_note})."
+            )
+    elif delta <= -warn_drop:
         lead = (
             "Your task improved, but general instruction-following dropped"
             if task_improved
             else "General instruction-following dropped"
         )
-        p_note = f", p={stats['p_one_sided']:.3g}" if stats else ""
         warning = (
             f"{lead} {pct_delta:+.1f}% ({original.hits}/{original.n} -> "
             f"{trained.hits}/{trained.n}{p_note})."

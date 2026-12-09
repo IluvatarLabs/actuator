@@ -4,10 +4,93 @@
 import { useEffect, useState } from "react";
 import { useApp } from "../context";
 import { PathAction } from "../components/PathAction";
-import { canInvoke, chooseFolder, desktop, invoke, onShellEvent } from "../desktop";
+import { canInvoke, chooseFolder, desktop, invoke, onShellEvent, openExternal } from "../desktop";
 import { Failure } from "../components/Refusal";
 import { errorText, formatBytes, plural } from "../strings";
-import type { CacheReport, SettingState } from "../types";
+import type { CacheReport, SettingState, UpdateCheck } from "../types";
+
+const LATEST_RELEASE_API = "https://api.github.com/repos/IluvatarLabs/actuator/releases/latest";
+const LATEST_RELEASE_PAGE = "https://github.com/IluvatarLabs/actuator/releases/latest";
+
+type PreId = { kind: "num"; value: number } | { kind: "alpha"; value: string };
+interface ParsedVersion {
+  core: number[];
+  pre: PreId[];
+}
+
+function stripVPrefix(raw: string): string {
+  return raw.trim().replace(/^[vV]/, "");
+}
+
+function parseVersion(raw: string): ParsedVersion | null {
+  const trimmed = stripVPrefix(raw);
+  if (!trimmed) return null;
+  const plusIdx = trimmed.indexOf("+");
+  const withoutBuild = plusIdx >= 0 ? trimmed.slice(0, plusIdx) : trimmed;
+  const dashIdx = withoutBuild.indexOf("-");
+  const coreStr = dashIdx >= 0 ? withoutBuild.slice(0, dashIdx) : withoutBuild;
+  const preStr = dashIdx >= 0 ? withoutBuild.slice(dashIdx + 1) : null;
+
+  const coreParts = coreStr.split(".");
+  if (coreParts.length === 0) return null;
+  const core: number[] = [];
+  for (const part of coreParts) {
+    if (!/^\d+$/.test(part)) return null;
+    const n = Number(part);
+    if (!Number.isSafeInteger(n)) return null;
+    core.push(n);
+  }
+
+  const pre: PreId[] = [];
+  if (preStr !== null) {
+    if (preStr === "") return null;
+    for (const id of preStr.split(".")) {
+      if (!id) return null;
+      if (/^\d+$/.test(id)) {
+        const n = Number(id);
+        if (!Number.isSafeInteger(n)) return null;
+        pre.push({ kind: "num", value: n });
+      } else {
+        pre.push({ kind: "alpha", value: id });
+      }
+    }
+  }
+  return { core, pre };
+}
+
+function compareVersions(a: ParsedVersion, b: ParsedVersion): number {
+  const len = Math.max(a.core.length, b.core.length);
+  for (let i = 0; i < len; i += 1) {
+    const av = a.core[i] ?? 0;
+    const bv = b.core[i] ?? 0;
+    if (av !== bv) return av > bv ? 1 : -1;
+  }
+  // SemVer 2.0.0 section 11.3: a release has higher precedence than a pre-release.
+  if (a.pre.length === 0 && b.pre.length === 0) return 0;
+  if (a.pre.length === 0) return 1;
+  if (b.pre.length === 0) return -1;
+  const preLen = Math.min(a.pre.length, b.pre.length);
+  for (let i = 0; i < preLen; i += 1) {
+    const pa = a.pre[i];
+    const pb = b.pre[i];
+    if (pa.kind === "num" && pb.kind === "num") {
+      if (pa.value !== pb.value) return pa.value > pb.value ? 1 : -1;
+    } else if (pa.kind === "alpha" && pb.kind === "alpha") {
+      if (pa.value !== pb.value) return pa.value > pb.value ? 1 : -1;
+    } else {
+      // SemVer 2.0.0 section 11.4.3: numeric identifiers always have lower precedence.
+      return pa.kind === "num" ? -1 : 1;
+    }
+  }
+  return a.pre.length - b.pre.length;
+}
+
+function isNewerVersion(latest: string, current: string): boolean {
+  const a = parseVersion(latest);
+  const b = parseVersion(current);
+  if (!a || !b) return false;
+  return compareVersions(a, b) > 0;
+}
 
 interface SettingsViewProps {
   everySetting: boolean;
@@ -26,7 +109,7 @@ function setByWords(setBy: string): string {
 /** Settings screen: Hugging Face, Offline mode, Storage folders, Show Every Setting, and About. */
 export function SettingsView({ everySetting, onEverySetting, remote }: SettingsViewProps) {
   // `usable`: asked again once an add-on can be used (the engine brings Hugging Face's library).
-  const { client, doctor, refreshDoctor, settings, refreshSettings, jobs, projects, usable } = useApp();
+  const { client, doctor, refreshDoctor, settings, refreshSettings, refreshAddons, jobs, projects, usable, ask } = useApp();
   const [hub, setHub] = useState<{ saved: boolean; name: string | null } | null>(null);
   // A refusal (Hugging Face's library not installed yet) offers what installs it.
   const [hubError, setHubError] = useState<unknown>(null);
@@ -36,7 +119,10 @@ export function SettingsView({ everySetting, onEverySetting, remote }: SettingsV
   const [version, setVersion] = useState<{ actuator: string; api: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [offlineError, setOfflineError] = useState<unknown>(null);
+  const [abliterationError, setAbliterationError] = useState<unknown>(null);
   const [restarting, setRestarting] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateCheck, setUpdateCheck] = useState<UpdateCheck | null>(null);
 
   useEffect(() => {
     let live = true;
@@ -93,6 +179,103 @@ export function SettingsView({ everySetting, onEverySetting, remote }: SettingsV
       (err) => setOfflineError(err),
     );
   };
+
+  const allowAbliteration = settings?.allow_abliteration ?? null;
+  const saveAbliteration = (on: boolean) => {
+    setAbliterationError(null);
+    client.saveSettings({ allow_abliteration: on }).then(
+      () => {
+        refreshSettings();
+        refreshAddons();
+      },
+      (err) => setAbliterationError(err),
+    );
+  };
+  const toggleAbliteration = (on: boolean) => {
+    if (!on) {
+      saveAbliteration(false);
+      return;
+    }
+    ask({
+      title: "Enable Refusal Removal?",
+      message:
+        "Refusal removal (abliteration) modifies a model's weights to remove built-in safety refusals, which can cause it to generate harmful or unsafe outputs. It is intended only for authorized research and testing where you take full responsibility. Are you sure you want to do this?",
+      confirm: "Yes, Enable Refusal Removal",
+      cancel: "Cancel",
+      danger: true,
+      run: () => saveAbliteration(true),
+    });
+  };
+
+  const isOffline = Boolean(offline?.value ?? doctor?.hub?.offline);
+  const currentVersion = desktop?.version ?? version?.actuator ?? doctor?.actuator ?? "";
+  const checkForUpdates = async () => {
+    setCheckingUpdate(true);
+    setUpdateCheck(null);
+    try {
+      if (canInvoke()) {
+        const res = await invoke<UpdateCheck>("check_for_update");
+        setUpdateCheck(res);
+      } else {
+        const resp = await fetch(LATEST_RELEASE_API, {
+          headers: { Accept: "application/vnd.github+json" },
+        });
+        if (!resp.ok) {
+          setUpdateCheck({
+            current: currentVersion,
+            latest: null,
+            update_available: false,
+            url: null,
+            error: `Could not check for updates (${resp.status}).`,
+          });
+          return;
+        }
+        const data = (await resp.json()) as { tag_name?: unknown; html_url?: unknown };
+        const tagName = typeof data.tag_name === "string" ? data.tag_name.trim() : "";
+        if (!tagName) {
+          setUpdateCheck({
+            current: currentVersion,
+            latest: null,
+            update_available: false,
+            url: null,
+            error: "The latest release on GitHub did not include a version tag.",
+          });
+          return;
+        }
+        const latest = stripVPrefix(tagName);
+        if (!parseVersion(latest)) {
+          setUpdateCheck({
+            current: currentVersion,
+            latest: null,
+            update_available: false,
+            url: null,
+            error: `The latest release tag (${tagName}) is not a valid version number.`,
+          });
+          return;
+        }
+        const rawUrl = typeof data.html_url === "string" ? data.html_url.trim() : "";
+        const url = rawUrl.startsWith("https://") ? rawUrl : LATEST_RELEASE_PAGE;
+        setUpdateCheck({
+          current: currentVersion,
+          latest,
+          update_available: Boolean(currentVersion && isNewerVersion(latest, currentVersion)),
+          url,
+          error: null,
+        });
+      }
+    } catch (err) {
+      setUpdateCheck({
+        current: currentVersion,
+        latest: null,
+        update_available: false,
+        url: null,
+        error: errorText(err),
+      });
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+  const updateUrl = updateCheck?.url && /^https:\/\//.test(updateCheck.url) ? updateCheck.url : null;
 
   const pending = Boolean(settings && (settings.offline.pending || settings.models_folder.pending || settings.runs_folder.pending));
   const missing = Boolean(settings && (settings.models_folder.missing || settings.runs_folder.missing));
@@ -263,7 +446,38 @@ export function SettingsView({ everySetting, onEverySetting, remote }: SettingsV
             <div className="g-meta">Adds each setting's flag, and the command under each button that starts something. Nothing moves.</div>
           </div>
         </div>
+        <div className="g-row">
+          <label className="g-label" htmlFor="allow-abliteration">
+            Allow Refusal Removal (Abliteration)
+          </label>
+          <div>
+            {allowAbliteration ? (
+              <input
+                id="allow-abliteration"
+                type="checkbox"
+                role="switch"
+                className="switch"
+                checked={allowAbliteration.set_by ? allowAbliteration.value : (allowAbliteration.saved ?? allowAbliteration.value)}
+                disabled={Boolean(allowAbliteration.set_by)}
+                onChange={(e) => toggleAbliteration(e.target.checked)}
+              />
+            ) : (
+              <span className="g-val">Not reported by this version of Actuator</span>
+            )}
+            <div className="g-meta">
+              {allowAbliteration?.set_by ? (
+                <>
+                  {setByWords(allowAbliteration.set_by)}
+                  {everySetting && <code className="flag">{allowAbliteration.set_by}</code>}
+                </>
+              ) : (
+                "Unlocks refusal removal (abliteration) and its add-on for authorized research and testing. Takes effect immediately."
+              )}
+            </div>
+          </div>
+        </div>
       </div>
+      {abliterationError !== null && <Failure error={abliterationError} where={{ failed: "Can't change Allow Refusal Removal" }} />}
 
       <h2 className="settings-title">About</h2>
       <div className="group">
@@ -283,6 +497,47 @@ export function SettingsView({ everySetting, onEverySetting, remote }: SettingsV
             <span className="g-val">{version.api}</span>
           </div>
         )}
+        <div className="g-row">
+          <span className="g-label">Updates</span>
+          <div>
+            {updateCheck ? (
+              updateCheck.error ? (
+                <span className="g-val tone-bad">{updateCheck.error}</span>
+              ) : updateCheck.update_available && updateCheck.latest ? (
+                <span className="g-val">
+                  Version {updateCheck.latest} is available
+                  {updateUrl && (
+                    <>
+                      {" · "}
+                      <a
+                        className="link"
+                        href={updateUrl}
+                        target="_blank"
+                        rel="noreferrer noopener"
+                        onClick={(e) => {
+                          if (!canInvoke()) return;
+                          e.preventDefault();
+                          void openExternal(updateUrl).catch((err) => setError(errorText(err)));
+                        }}
+                      >
+                        View release
+                      </a>
+                    </>
+                  )}
+                </span>
+              ) : (
+                <span className="g-val tone-good">Up to date{updateCheck.current ? ` (${updateCheck.current})` : ""}</span>
+              )
+            ) : (
+              <span className="g-val muted">{isOffline ? "Turn Offline off to check for updates." : "Check GitHub for newer releases."}</span>
+            )}
+          </div>
+          <div className="g-actions">
+            <button type="button" className="btn btn-sm" disabled={checkingUpdate || isOffline} onClick={() => void checkForUpdates()}>
+              {checkingUpdate ? "Checking…" : "Check for Updates"}
+            </button>
+          </div>
+        </div>
       </div>
     </div>
   );

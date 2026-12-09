@@ -30,7 +30,7 @@ export function installLabel(addon: AddonInfo): string {
  * keeps the log one click away during installation, and offers Try Again on failure.
  */
 export function AddonSheet({ addon, onClose, onReady, onRemote }: AddonSheetProps) {
-  const { client, refreshAddons, everySetting } = useApp();
+  const { client, refreshAddons, everySetting, go } = useApp();
   const [state, setState] = useState<"idle" | "installing" | "installed" | "failed">(
     addon.installed ? "installed" : addon.status === "installing" ? "installing" : "idle",
   );
@@ -127,6 +127,22 @@ export function AddonSheet({ addon, onClose, onReady, onRemote }: AddonSheetProp
             <button type="button" className="btn btn-primary" onClick={onReady}>
               Continue
             </button>
+          ) : addon.locked ? (
+            <>
+              <button type="button" className="btn" onClick={onClose}>
+                Close
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => {
+                  onClose();
+                  go({ to: "library", page: "settings" });
+                }}
+              >
+                Open Settings
+              </button>
+            </>
           ) : (
             <>
               <button type="button" className="btn" onClick={onClose}>
@@ -163,6 +179,11 @@ export function AddonSheet({ addon, onClose, onReady, onRemote }: AddonSheetProp
           </div>
         )}
       </dl>
+      {addon.locked && (
+        <div className="banner banner-warn">
+          {addon.locked_reason || "This add-on is locked by default. Enable Allow Refusal Removal in Settings → For Experts to use it."}
+        </div>
+      )}
       {state === "installing" && (
         <div className="install-progress" aria-live="polite">
           <div className="meter is-busy">

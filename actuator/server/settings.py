@@ -2,21 +2,24 @@
 # Copyright 2026 Iluvatar Labs
 
 """The person's settings for ``actuator serve``: Offline, the folder downloaded models are kept
-in, and the folder projects and runs are kept in.
+in, the folder projects and runs are kept in, and whether refusal removal (abliteration) is
+enabled.
 
-They are kept in ``settings.json`` beside the server's runtime folder (``cli.runtime_dir``) and
-read once, when the server starts (:func:`apply`), as the environment every part of Actuator
-already reads, before anything reads it: ``HF_HUB_OFFLINE`` (huggingface_hub reads it when it is
-imported, and transformers and datasets read huggingface_hub's), ``HF_HUB_CACHE`` (where
-huggingface_hub keeps downloaded models; ``HF_HOME`` is left alone, so the saved Hugging Face
-sign-in stays where it is) and ``ACTUATOR_HOME`` (``recipes.hardware.home``: the server's jobs,
-and what each run keeps beside them). Jobs inherit the server's environment, so the server, chat
-and every run read one setting. A variable already set where the server was started, or
-``--root``, decides instead of the file, and is named as what decided it. A change takes effect
-when the server starts again. Nothing is ever moved, copied or deleted: a folder left behind
-keeps what it holds, and is listed again when it is chosen again. A saved folder that is not
-there when the server starts (a drive not connected) is not used; the default is, and the
-setting says so (``missing``).
+They are kept in ``settings.json`` beside the server's runtime folder (``cli.runtime_dir``).
+``offline``, ``models_folder`` and ``runs_folder`` are read once, when the server starts
+(:func:`apply`), as the environment every part of Actuator already reads, before anything reads
+it: ``HF_HUB_OFFLINE`` (huggingface_hub reads it when it is imported, and transformers and
+datasets read huggingface_hub's), ``HF_HUB_CACHE`` (where huggingface_hub keeps downloaded
+models; ``HF_HOME`` is left alone, so the saved Hugging Face sign-in stays where it is) and
+``ACTUATOR_HOME`` (``recipes.hardware.home``: the server's jobs, and what each run keeps beside
+them). Jobs inherit the server's environment, so the server, chat and every run read one
+setting. A variable already set where the server was started, or ``--root``, decides instead of
+the file, and is named as what decided it. Changes to those three take effect when the server
+starts again. ``allow_abliteration`` (default ``False``) is read live on every check without a
+restart (overridden only if ``ACTUATOR_ALLOW_ABLITERATION`` is set in the environment). Nothing
+is ever moved, copied or deleted: a folder left behind keeps what it holds, and is listed again
+when it is chosen again. A saved folder that is not there when the server starts (a drive not
+connected) is not used; the default is, and the setting says so (``missing``).
 
 Stdlib only.
 """
@@ -32,16 +35,28 @@ from typing import Any
 from actuator import errors
 from actuator.errors import ActuatorRefusal
 
-__all__ = ["apply", "offline_now", "save", "state"]
+__all__ = [
+    "ABLITERATION_LOCKED_REASON",
+    "abliteration_allowed",
+    "apply",
+    "offline_now",
+    "save",
+    "state",
+]
 
-NAMES = ("offline", "models_folder", "runs_folder")
+NAMES = ("offline", "models_folder", "runs_folder", "allow_abliteration")
 VARIABLES: dict[str, tuple[str, ...]] = {
     "offline": ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"),
     "models_folder": ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME"),
     "runs_folder": ("ACTUATOR_HOME",),
+    "allow_abliteration": ("ACTUATOR_ALLOW_ABLITERATION",),
 }
 """Per setting, the variables that decide it where the server is started (huggingface_hub's own,
 ``constants.py``; ``HF_HOME`` moves downloaded models with the rest of its folder)."""
+ABLITERATION_LOCKED_REASON = (
+    "Refusal removal (abliteration) is locked by default. Enable Allow Refusal Removal in "
+    "Settings -> For Experts to use it."
+)
 _TRUE = {"1", "ON", "YES", "TRUE"}  # huggingface_hub's ENV_VARS_TRUE_VALUES
 _IGNORED = {".DS_Store"}
 _LOCK = ".serve.lock"  # jobs.LOCK_NAME: a folder a server has kept jobs in
@@ -97,6 +112,8 @@ def apply(root: str | None) -> None:
                 os.environ["HF_HUB_OFFLINE"] = "1"
                 # So a refusal for want of a download names where it was turned on.
                 os.environ[errors.OFFLINE_SET_IN] = "Settings"
+        elif name == "allow_abliteration":
+            pass  # Read live without requiring a server restart.
         elif value is not None:
             if Path(value).is_dir():
                 variable = "HF_HUB_CACHE" if name == "models_folder" else "ACTUATOR_HOME"
@@ -115,6 +132,16 @@ def offline_now() -> bool:
     except ImportError:
         return any(os.environ.get(v, "").upper() in _TRUE for v in VARIABLES["offline"])
     return bool(constants.HF_HUB_OFFLINE)
+
+
+def abliteration_allowed() -> bool:
+    """Whether refusal removal (abliteration) is enabled: ``ACTUATOR_ALLOW_ABLITERATION`` if set
+    in the environment, else ``allow_abliteration`` saved in ``settings.json`` (default ``False``).
+    Takes effect immediately without a server restart."""
+    raw = os.environ.get("ACTUATOR_ALLOW_ABLITERATION")
+    if raw:
+        return raw.strip().upper() in _TRUE
+    return bool(saved().get("allow_abliteration", False))
 
 
 def _models_now() -> str:
@@ -139,16 +166,31 @@ def state(root: Path) -> dict[str, Any]:
     ``null`` for the default), ``set_by`` (the variable, or ``--root``, that decided it where the
     server was started, so the file is not read for it), ``missing`` (the saved folder was not
     there when the server started, so the default is in use) and ``pending`` (the saved choice
-    takes effect when the server starts again)."""
+    takes effect when the server starts again; always ``false`` for ``allow_abliteration``, which
+    takes effect immediately)."""
     chosen = saved()
     started = _started or {
         name: {"set_by": _set_by(name), "missing": False, "applied": None} for name in NAMES
     }
-    now = {"offline": offline_now(), "models_folder": _models_now(), "runs_folder": str(root)}
+    now: dict[str, Any] = {
+        "offline": offline_now(),
+        "models_folder": _models_now(),
+        "runs_folder": str(root),
+        "allow_abliteration": abliteration_allowed(),
+    }
     shown: dict[str, Any] = {}
     for name in NAMES:
-        found = started[name]
         mine = chosen.get(name)
+        if name == "allow_abliteration":
+            shown[name] = {
+                "value": now[name],
+                "saved": mine,
+                "set_by": _set_by(name),
+                "missing": False,
+                "pending": False,
+            }
+            continue
+        found = started.get(name) or {"set_by": _set_by(name), "missing": False, "applied": None}
         same = (
             bool(mine) == bool(found["applied"])
             if name == "offline"
@@ -197,10 +239,11 @@ def _folder(name: str, raw: Any) -> str:
 
 
 def save(changes: dict[str, Any], root: Path) -> dict[str, Any]:
-    """Save ``changes`` (``offline``: true or false; ``models_folder``, ``runs_folder``: a
-    folder's path; ``null`` returns a setting to its default) and return :func:`state`. A
-    setting a variable decides is refused, and so is a folder that is not there, is not a folder,
-    cannot be written in, or (for projects) already holds files that are not Actuator's."""
+    """Save ``changes`` (``offline``, ``allow_abliteration``: true or false; ``models_folder``,
+    ``runs_folder``: a folder's path; ``null`` returns a setting to its default) and return
+    :func:`state`. A setting a variable decides is refused, and so is a folder that is not there,
+    is not a folder, cannot be written in, or (for projects) already holds files that are not
+    Actuator's."""
     unknown = sorted(set(changes) - set(NAMES))
     if unknown:
         raise ActuatorRefusal(f"{', '.join(unknown)}: not a setting; the settings are {', '.join(NAMES)}.")
@@ -214,9 +257,9 @@ def save(changes: dict[str, Any], root: Path) -> dict[str, Any]:
             )
         if value is None:
             chosen.pop(name, None)
-        elif name == "offline":
+        elif name in ("offline", "allow_abliteration"):
             if not isinstance(value, bool):
-                raise ActuatorRefusal("offline is true or false.")
+                raise ActuatorRefusal(f"{name} is true or false.")
             chosen[name] = value
         else:
             chosen[name] = _folder(name, value)

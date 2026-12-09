@@ -89,8 +89,9 @@ pub fn command(program: impl AsRef<OsStr>) -> Command {
     cmd
 }
 
-/// The tagged release of the app's own version; `ACTUATOR_INSTALL_SPEC` names another source
-/// (a wheel built from a checkout) for builds whose release is not published.
+/// The PyPI release of the app's own version; `ACTUATOR_INSTALL_SPEC` names another source
+/// (such as `--find-links /path/to/dist actuator-train[app,documents]==0.2.3` or a local checkout
+/// pair) for builds whose release is not published yet.
 pub fn install_spec() -> String {
     if let Ok(explicit) = std::env::var("ACTUATOR_INSTALL_SPEC") {
         let trimmed = explicit.trim();
@@ -98,9 +99,51 @@ pub fn install_spec() -> String {
             return trimmed.to_string();
         }
     }
-    format!(
-        "actuator-train[app,documents] @ https://github.com/IluvatarLabs/actuator/archive/refs/tags/v{APP_VERSION}.tar.gz"
-    )
+    format!("actuator-train[app,documents]=={APP_VERSION}")
+}
+
+/// Splits an install spec into `uv pip install` arguments while preserving quoted paths
+/// (with spaces) and keeping unquoted PEP 508 `pkg @ url` specs as a single argument.
+fn parse_install_args(spec: &str) -> Vec<String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if Path::new(trimmed).exists() {
+        return vec![trimmed.to_string()];
+    }
+    let mut raw = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    for ch in trimmed.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => current.push(ch),
+            None if ch == '\'' || ch == '"' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !current.is_empty() {
+                    raw.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        raw.push(current);
+    }
+    let mut args: Vec<String> = Vec::with_capacity(raw.len());
+    let mut iter = raw.into_iter().peekable();
+    while let Some(tok) = iter.next() {
+        if tok == "@" {
+            if let (Some(prev), Some(next)) = (args.last_mut(), iter.next()) {
+                prev.push_str(" @ ");
+                prev.push_str(&next);
+                continue;
+            }
+        }
+        args.push(tok);
+    }
+    args
 }
 
 /// Whether this app's screens can drive a server that reports `server` as its version.
@@ -143,22 +186,39 @@ enum Probe {
     Unusable,
 }
 
-/// The server imports, then every distribution the app installs with it is looked for: what
-/// `actuator-train[app,documents]` names, read from the installed package's own requirements, and
-/// what those name for the extras they were asked for (`markitdown[docx,pdf]`). Prints the
-/// version, then the names not found. A requirement that holds only on some systems is passed
-/// over: that needs a marker evaluator the environment may not have.
+/// The server imports and, when `actuator-studio` is installed, its version matches
+/// `actuator-train` (if `actuator-studio` is absent while `actuator.server.api` still imports,
+/// as in an environment created before the two-package split, `actuator-studio` is reported in
+/// `missing` so online launches upgrade cleanly while offline launches keep the drivable server
+/// running). Then every distribution the app installs with it is looked for: what
+/// `actuator-train[app,documents]` names, read from the installed package's own requirements,
+/// what `actuator-studio` requires unconditionally (`fastapi`, `uvicorn[standard]`,
+/// `python-multipart`), and what those name for the extras they were asked for
+/// (`markitdown[docx,pdf]`). Prints the version, then the names not found. A requirement that
+/// holds only on some systems is passed over: that needs a marker evaluator the environment may
+/// not have.
 const PROBE: &str = r#"import sys
 if sys.version_info < (3, 11): raise SystemExit(3)
 import importlib.metadata as m, re
 v = m.version('actuator-train')
 import actuator.server.api
 seen, missing = set(), []
-def need(dist, extras):
+try:
+    sv = m.version('actuator-studio')
+except m.PackageNotFoundError:
+    sv = None
+    missing.append('actuator-studio')
+else:
+    if sv != v:
+        raise SystemExit(1)
+def need(dist, extras, base=False):
     for line in m.requires(dist) or []:
         req, _, marker = line.partition(';')
-        only = re.fullmatch(r"\s*extra\s*==\s*['\"]([^'\"]+)['\"]\s*", marker)
-        if not only or only.group(1) not in extras:
+        if marker.strip():
+            only = re.fullmatch(r"\s*extra\s*==\s*['\"]([^'\"]+)['\"]\s*", marker)
+            if not only or only.group(1) not in extras:
+                continue
+        elif not base:
             continue
         name, wanted = re.match(r"\s*([A-Za-z0-9._-]+)\s*(?:\[([^\]]*)\])?", req).groups()
         key = (name.lower(), wanted)
@@ -168,10 +228,13 @@ def need(dist, extras):
         try:
             m.version(name)
         except m.PackageNotFoundError:
-            missing.append(name)
+            if name.lower() not in {x.lower() for x in missing}:
+                missing.append(name)
             continue
         need(name, {e.strip() for e in (wanted or '').split(',') if e.strip()})
 need('actuator-train', {'app', 'documents'})
+if sv is not None:
+    need('actuator-studio', set(), base=True)
 print(v)
 print(' '.join(missing))
 "#;
@@ -342,14 +405,19 @@ fn install_into(
         }
     }
 
-    // Its files are written even when this version is already recorded: removing `actuator` above
-    // takes the files the two shared.
+    // Both packages' files are written even when this version is already recorded: removing
+    // `actuator` above takes the files it shared with `actuator-train` and `actuator-studio`.
     let mut install = uv_command(&uv, data_dir);
     install
         .args(["pip", "install", "--python"])
         .arg(python)
-        .args(["--reinstall-package", "actuator-train"])
-        .arg(install_spec());
+        .args([
+            "--reinstall-package",
+            "actuator-train",
+            "--reinstall-package",
+            "actuator-studio",
+        ])
+        .args(parse_install_args(&install_spec()));
     run_streaming(install, log, running, report).map_err(|e| e.failed(Step::Actuator))?;
     Ok(uv)
 }
@@ -494,6 +562,10 @@ fn cause_of(output: &[String]) -> Cause {
         "returned error: 403",
         "returned error: 401",
         "returned error: 410",
+        "there is no version of actuator-train",
+        "there is no version of actuator-studio",
+        "actuator-train was not found in the package registry",
+        "actuator-studio was not found in the package registry",
     ]) {
         Cause::Refused
     } else if any(&[
@@ -887,13 +959,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn install_spec_targets_the_tagged_release_of_this_version() {
+    fn install_spec_targets_the_pypi_release_of_this_version() {
         if std::env::var("ACTUATOR_INSTALL_SPEC").is_err() {
-            assert_eq!(
-                install_spec(),
-                format!("actuator-train[app,documents] @ https://github.com/IluvatarLabs/actuator/archive/refs/tags/v{APP_VERSION}.tar.gz")
-            );
+            assert_eq!(install_spec(), format!("actuator-train[app,documents]=={APP_VERSION}"));
         }
+    }
+
+    #[test]
+    fn parse_install_args_handles_pypi_find_links_quotes_and_direct_urls() {
+        assert_eq!(
+            parse_install_args("actuator-train[app,documents]==0.2.3"),
+            vec!["actuator-train[app,documents]==0.2.3"]
+        );
+        assert_eq!(
+            parse_install_args("--find-links /tmp/dist actuator-train[app,documents]==0.2.3"),
+            vec!["--find-links", "/tmp/dist", "actuator-train[app,documents]==0.2.3"]
+        );
+        assert_eq!(
+            parse_install_args("--find-links '/tmp/my dist' '.[documents]' ./studio"),
+            vec!["--find-links", "/tmp/my dist", ".[documents]", "./studio"]
+        );
+        assert_eq!(
+            parse_install_args("actuator-train[app,documents] @ https://example.com/v0.2.3.tar.gz"),
+            vec!["actuator-train[app,documents] @ https://example.com/v0.2.3.tar.gz"]
+        );
     }
 
     #[test]
@@ -935,6 +1024,14 @@ mod tests {
             "  × Failed to download and build `actuator-train @\n  ├─▶ Failed to fetch:\n  ╰─▶ HTTP status client \
              error (404 Not Found) for url\n      (https://codeload.github.com/x/tar.gz/refs/tags/v9.9.9)",
         );
+        let not_published_pypi = lines(
+            "  × No solution found when resolving dependencies:\n  ╰─▶ Because there is no version of \
+             actuator-train[app]==9.9.9 and\n      you require actuator-train[app]==9.9.9",
+        );
+        let studio_missing_pypi = lines(
+            "  × No solution found when resolving dependencies:\n  ╰─▶ Because actuator-studio was not \
+             found in the package registry",
+        );
         let offline = lines(
             "  ├─▶ Request failed after 3 retries\n  ├─▶ client error (Connect)\n  ├─▶ dns error\n  ╰─▶ failed to \
              lookup address information: nodename nor servname provided, or\n      not known",
@@ -944,6 +1041,8 @@ mod tests {
         let full = lines("error: Failed to install: lib/foo.so\n  Caused by: No space left on device (os error 28)");
         let other = lines("  × No solution found when resolving dependencies:\n  ╰─▶ Because x was not found");
         assert_eq!(cause_of(&not_published), Cause::Refused);
+        assert_eq!(cause_of(&not_published_pypi), Cause::Refused);
+        assert_eq!(cause_of(&studio_missing_pypi), Cause::Refused);
         assert_eq!(cause_of(&offline), Cause::Offline);
         assert_eq!(cause_of(&refused_port), Cause::Offline);
         assert_eq!(cause_of(&curl), Cause::Offline);

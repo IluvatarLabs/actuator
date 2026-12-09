@@ -155,6 +155,8 @@ export interface AddonInfo {
   status: "installed" | "installing" | "failed" | "not_installed";
   available?: boolean;
   unavailable_reason?: string | null;
+  locked?: boolean;
+  locked_reason?: string | null;
   packages: string[];
   install_id: string | null;
   error: string | null;
@@ -297,6 +299,37 @@ export interface CatalogRecipe {
   min_vram_gb?: number;
   description?: string;
   path?: string;
+  available?: boolean;
+  hardware_note?: string | null;
+}
+
+export interface CanarySideScore {
+  n: number;
+  hits: number;
+  scored?: number;
+  fraction?: number;
+  by_category?: Record<string, { n: number; hits: number; fraction: number }>;
+}
+
+export interface CanaryResult {
+  original?: CanarySideScore | null;
+  trained?: CanarySideScore | null;
+  delta?: number | null;
+  by_category_delta?: Record<string, number> | null;
+  statistics?: Record<string, unknown> | null;
+  regressed?: boolean;
+  significant_regression?: boolean;
+  improved?: boolean;
+  warning?: string | null;
+  summary?: string | null;
+}
+
+export interface UpdateCheck {
+  current: string;
+  latest: string | null;
+  update_available: boolean;
+  url: string | null;
+  error: string | null;
 }
 
 export interface PhaseRow {
@@ -369,6 +402,7 @@ export interface DoctorReport {
   python: string;
   platform: string;
   device: string;
+  other_gpu?: string | null;
   gpus: { id: string; name: string | null; memory_gib: number | null }[];
   memory_gib: number[];
   host_memory_gib: number | null;
@@ -403,6 +437,7 @@ export interface SettingsState {
   offline: SettingState<boolean>;
   models_folder: SettingState<string>;
   runs_folder: SettingState<string>;
+  allow_abliteration?: SettingState<boolean>;
 }
 
 export interface CacheReport {

@@ -16,24 +16,24 @@ Create a virtual environment (Python 3.11 or 3.12 recommended; `requires-python 
 python3 -m venv .venv && source .venv/bin/activate
 
 # Linux / WSL2 with an NVIDIA GPU (Turing, SM 7.5, and newer; a driver that supports CUDA 13)
-pip install "actuator-train[cuda] @ git+https://github.com/IluvatarLabs/actuator.git"
+pip install "actuator-train[cuda]"
 
 # Apple Silicon Mac (Apple M1 / Apple M2 / Apple M3 / Apple M4, native MLX)
-pip install "actuator-train[mlx] @ git+https://github.com/IluvatarLabs/actuator.git"
+pip install "actuator-train[mlx]"
 
 # CPU-only or lightweight validation / receipt inspection
-pip install "actuator-train @ git+https://github.com/IluvatarLabs/actuator.git"
+pip install actuator-train
 ```
 
 Using `uv`:
 
 ```bash
-uv tool install --python 3.12 "actuator-train[cuda] @ git+https://github.com/IluvatarLabs/actuator.git"
+uv tool install --python 3.12 "actuator-train[cuda]"
 ```
 
 The `[cuda]` line installs PyTorch's CUDA 13 build, which needs an NVIDIA driver that supports CUDA 13 (version 580 or newer). With an older driver (CUDA 12.x), use the guided script below: it picks PyTorch's CUDA 12.6 build for it.
 
-> **PyPI:** Actuator's PyPI package name is `actuator-train` (the CLI command remains `actuator` and Python imports remain `import actuator`). Once it is on PyPI, `pip install "actuator-train[cuda]"` and `pip install "actuator-train[mlx]"` work without the `@ git+...` part.
+> **Two packages on PyPI:** The core package is `actuator-train` (**Apache-2.0**; CLI `actuator`, Python import `import actuator`). Actuator Studio (`actuator ui`, `actuator serve`) ships separately as `actuator-studio` (**AGPL-3.0-only**), installed directly via `pip install actuator-studio` or pulled in via `actuator-train[app]`.
 
 Add optional features anytime without rebuilding your environment:
 
@@ -45,7 +45,7 @@ Add optional features anytime without rebuilding your environment:
 | `documents` | PDF, DOCX, Markdown, and text extraction (`markitdown`) |
 | `unsloth` | Optional Unsloth engine (`--engine unsloth`, text and vision) |
 | `merge` | Model merging (`actuator merge` via `mergekit`) |
-| `app` | FastAPI + SSE local server and browser Web UI (`actuator ui`) |
+| `app` | Pulls in `actuator-studio` (**AGPL-3.0-only**): FastAPI + SSE local server and browser Web UI (`actuator ui`) |
 
 Refusal removal (`actuator abliterate`) and vLLM export (`actuator export --vllm`) run heretic and llm-compressor from environments of their own beside Actuator: the desktop app installs them as add-ons, and the guided script below makes an Actuator environment that has them when given `--with-heretic` and `--with-llmcompressor`.
 

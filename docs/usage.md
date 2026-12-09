@@ -19,7 +19,7 @@ Also browse:
 - **[11 Free 1-Click Colab Notebooks](../notebooks/README.md)** — run on a free 15 GB Colab GPU or Kaggle GPU
 - **[29 Production YAML Recipes](../recipes/catalog/README.md)** — ready-to-run training configs from 3B to 70B FSDP2
 - **[Catastrophic Forgetting Study](forgetting-study.md)** — 2-seed `Qwen2.5-7B-Instruct` `ifeval` preservation study
-- **[Changelog](../CHANGELOG.md)** — release history (`v0.2.0` through `v0.2.4`) and verified benchmarks
+- **[Changelog](../CHANGELOG.md)** — release history (`v0.2.0` through `v0.2.5`) and verified benchmarks
 - **[OpenAPI Job Contract](api/job-api-v0.yaml)** — HTTP + SSE schema for custom integrations
 
 ---

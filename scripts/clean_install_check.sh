@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# Clean-install journey: build the wheel, install it with [trl,search,app,docs] into a fresh
-# venv, and from a directory that holds no source package run the CLI, catalog, SDK, server
-# health, training/evaluation, and docs-site checks; then install the same wheel with
+# Clean-install journey: build both wheels (`actuator-train` Apache-2.0 and `actuator-studio`
+# AGPL-3.0-only), verify the core wheel's license boundary and Studio refusal without `[app]`,
+# install `actuator-train[trl,search,app,docs]` with `--find-links` into a fresh venv, and from
+# a directory that holds no source package run the CLI, catalog, SDK, server health,
+# training/evaluation, and docs-site checks; then install the same wheels with
 # scripts/install.sh, at the versions the repository's uv.lock records, and run its GGUF
 # export with no --converter and the import of the engine extra it adds; record every
 # command's argv, exit code, expected exit code and seconds in <tmp>/clean-install.json.
@@ -181,23 +183,26 @@ serve_check() {
 }
 
 WHEEL=""
+STUDIO_WHEEL=""
 finish() {
   "$PY" -I -c '
 import hashlib, json, os, platform, sys
-steps_path, out, wheel, python, failed = sys.argv[1:6]
+steps_path, out, wheel, studio_wheel, python, failed = sys.argv[1:7]
 steps = [json.loads(line) for line in open(steps_path)]
+def info(p):
+    return {"name": os.path.basename(p), "sha256": hashlib.sha256(open(p, "rb").read()).hexdigest()} if p else None
 doc = {
     "platform": platform.platform(),
     "python": python,
-    "wheel": {"name": os.path.basename(wheel),
-              "sha256": hashlib.sha256(open(wheel, "rb").read()).hexdigest()} if wheel else None,
+    "wheel": info(wheel),
+    "studio_wheel": info(studio_wheel),
     "steps": steps,
     "ok": failed == "0",
 }
 with open(out, "w") as f:
     json.dump(doc, f, indent=2)
     f.write("\n")
-' "$STEPS" "$TMP/clean-install.json" "$WHEEL" \
+' "$STEPS" "$TMP/clean-install.json" "$WHEEL" "$STUDIO_WHEEL" \
     "$("$PY" -I -c 'import sys; print(sys.version.split()[0])')" "$FAILED"
   cat "$TMP/clean-install.json"
   exit "$FAILED"
@@ -208,11 +213,36 @@ step "$PY" -m venv "$VENV"
 [ "$FAILED" -eq 0 ] || finish
 # One build path, the repository's declared backend (hatchling) through pip's
 # isolated PEP 517 build -- what `pip install .` does on a machine with no
-# checkout venv.
+# checkout venv. Both `actuator-train` and `actuator-studio` are built here.
 step "$VENV/bin/python" -m pip wheel "$REPO" --no-deps -w "$TMP/dist"
+step "$VENV/bin/python" -m pip wheel "$REPO/studio" --no-deps -w "$TMP/dist"
 [ "$FAILED" -eq 0 ] || finish
 WHEEL="$(ls "$TMP"/dist/actuator_train-*.whl)"
-step "$VENV/bin/python" -m pip install "${WHEEL}[trl,search,app,docs]"
+STUDIO_WHEEL="$(ls "$TMP"/dist/actuator_studio-*.whl)"
+# Verify the two-package license boundary before installing `[app]`.
+step "$VENV/bin/python" -I -c 'import sys, zipfile
+train_whl, studio_whl = sys.argv[1:3]
+with zipfile.ZipFile(train_whl) as zf:
+    tn = set(zf.namelist())
+    tm = zf.read(next(n for n in tn if n.endswith(".dist-info/METADATA"))).decode()
+with zipfile.ZipFile(studio_whl) as zf:
+    sn = set(zf.namelist())
+    sm = zf.read(next(n for n in sn if n.endswith(".dist-info/METADATA"))).decode()
+assert "License-Expression: Apache-2.0\n" in tm, "train wheel missing Apache-2.0"
+assert "License-Expression: AGPL-3.0-only\n" in sm, "studio wheel missing AGPL-3.0-only"
+assert not any(n.startswith(("actuator/server/", "actuator/ui/static/", "actuator/ui/web/")) or "COPYING" in n for n in tn)
+assert "actuator/ui/models.json" in tn and "actuator/server/api.py" in sn and "actuator/ui/static/index.html" in sn
+assert not ({n for n in tn if ".dist-info/" not in n} & {n for n in sn if ".dist-info/" not in n})
+print("split wheels verified")' "$WHEEL" "$STUDIO_WHEEL"
+step "$VENV/bin/python" -m pip install "$WHEEL"
+[ "$FAILED" -eq 0 ] || finish
+step --exit 2 "$VENV/bin/actuator" serve
+SERVE_REFUSAL_LOG="$TMP/logs/$(printf '%02d' "$N").log"
+step "$VENV/bin/python" -I -c 'import pathlib, sys
+text = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+assert "actuator-studio" in text and "AGPL-3.0-only" in text, text
+print("studio refusal verified")' "$SERVE_REFUSAL_LOG"
+step "$VENV/bin/python" -m pip install --find-links "$TMP/dist" "${WHEEL}[trl,search,app,docs]"
 [ "$FAILED" -eq 0 ] || finish
 # The journey: independent commands, each recorded.
 step "$VENV/bin/actuator" --version
@@ -287,7 +317,7 @@ if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] \
   && { command -v nvidia-smi >/dev/null 2>&1 || [ -x /usr/lib/wsl/lib/nvidia-smi ]; }; then
   UNSLOTH=--with-unsloth
 fi
-step uv export --frozen --project "$REPO" --no-hashes --no-emit-project \
+step uv export --frozen --project "$REPO" --no-hashes --no-emit-workspace \
   --all-extras --no-extra vllm-export --quiet \
   -o "$TMP/constraints.txt"
 step sh "$REPO/scripts/install.sh" --source "$WHEEL" --constraints "$TMP/constraints.txt" \

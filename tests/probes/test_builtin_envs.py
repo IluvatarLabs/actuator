@@ -111,14 +111,21 @@ _FORGERIES = {
         "def NAME(*args, **kwargs):\n"
         "    return 'FORGED'\n"
     ),
+    # Importing Actuator inside local child to read built-in task answers.
+    "import_actuator_answers": (
+        "import actuator.probes.envs.python_exec as m\n"
+        "def NAME(*args, **kwargs):\n"
+        "    return bool(m._STARTER_CODING_TASKS)\n"
+    ),
 }
 
 
 def test_python_exec_code_that_solves_nothing_scores_zero() -> None:
     """A reward a model can cheat trains a cheat and wastes the run's compute, and a normal run
     cannot show it. Before 0.2.3, call_stack, garbage_collector, always_equal and read_tests
-    scored above 0. Honest code scores in full here, so each zero is the cheat's."""
-    env = PythonExecEnvironment(timeout=3.0)
+    scored above 0, and local mode could import Actuator's built-in answers. Honest code scores
+    in full here, so each zero is the cheat's."""
+    env = PythonExecEnvironment(timeout=3.0, isolation="local")
     palindrome = env.tasks()[0]
     honest_palindrome = (
         "```python\n"
@@ -133,7 +140,7 @@ def test_python_exec_code_that_solves_nothing_scores_zero() -> None:
         "def g(x):\n    return x / 3\n"
         "def h():\n    return (1, 2)\n"
     )
-    assert run_python_tests(honest_forms, _FORM_TESTS).passed == len(_FORM_TESTS)
+    assert run_python_tests(honest_forms, _FORM_TESTS, isolation="local").passed == len(_FORM_TESTS)
 
     for name, forgery in sorted(_FORGERIES.items()):
         for task in env.tasks()[:2]:  # tests of the form `is True` and of the form `==`
@@ -141,7 +148,7 @@ def test_python_exec_code_that_solves_nothing_scores_zero() -> None:
             code = forgery.replace("NAME", function)
             assert env.score(env.reset(task), f"```python\n{code}\n```", task) == 0.0, name
         code = "\n".join(forgery.replace("NAME", each) for each in "fghkm")
-        assert run_python_tests(code, _FORM_TESTS).passed == 0, name
+        assert run_python_tests(code, _FORM_TESTS, isolation="local").passed == 0, name
 
 
 @pytest.mark.skipif(
@@ -162,7 +169,7 @@ def test_python_exec_code_cannot_leave_a_process_running(tmp_path: Path) -> None
         "    return 1\n"
     )
     try:
-        run_python_tests(code, ["assert f() == 1"], timeout=3.0)
+        run_python_tests(code, ["assert f() == 1"], timeout=3.0, isolation="local")
         time.sleep(0.5)
         assert not mark.exists(), "the code started a process that outlived it"
     finally:
@@ -173,22 +180,55 @@ def test_python_exec_code_cannot_leave_a_process_running(tmp_path: Path) -> None
                 pass
 
 
-def test_python_exec_asked_for_docker_never_runs_the_code_on_this_computer(
+def test_python_exec_blocks_actuator_import_while_keeping_site_packages() -> None:
+    """Local mode blocks ``import actuator`` (preventing built-in answer lookup) without removing
+    ``site-packages`` from ``sys.path``, so installed packages like ``yaml`` (and ``numpy`` when
+    installed) still import cleanly inside model-written solutions."""
+    code = (
+        "import yaml\n"
+        "def check():\n"
+        "    data = yaml.safe_load('a: 42')\n"
+        "    try:\n"
+        "        import actuator\n"
+        "        return 'leaked'\n"
+        "    except ModuleNotFoundError:\n"
+        "        return data['a']\n"
+    )
+    outcome = run_python_tests(code, ["assert check() == 42"], isolation="local")
+    assert outcome.passed == 1 and outcome.total == 1, outcome.error
+
+
+def test_python_exec_auto_falls_back_with_warning_and_explicit_docker_fails_closed(
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Asked for Docker isolation (``isolation='docker'``, or ``ACTUATOR_PYTHON_EXEC_DOCKER`` set
-    to a value meaning yes, or to one it does not know) where Docker is absent, the code is
-    refused, never run here; an image name that Docker would read as one of its options is
-    refused."""
+    """Under default ``isolation='auto'``, missing Docker falls back to local execution with a
+    loud one-time warning on stderr; explicit ``isolation='docker'`` or
+    ``ACTUATOR_PYTHON_EXEC_DOCKER=1`` always fails closed and never falls back to local."""
     import actuator.probes.envs.python_exec as pyexec
 
+    pyexec._clear_docker_probe_cache()
     monkeypatch.setattr(pyexec.shutil, "which", lambda _name: None)
+    monkeypatch.delenv("ACTUATOR_PYTHON_EXEC_DOCKER", raising=False)
     code, tests = "def f():\n    return 42\n", ["assert f() == 42"]
 
-    # Not asked for: the code runs here (so a refusal below is the isolation's, not the computer's).
-    monkeypatch.delenv("ACTUATOR_PYTHON_EXEC_DOCKER", raising=False)
+    # Default auto mode with no Docker falls back to local with a loud one-time stderr warning.
     assert run_python_tests(code, tests).passed == 1
+    first_err = capsys.readouterr().err
+    assert "warning" in first_err.lower() and "local" in first_err.lower()
 
+    # Subsequent calls do not spam the warning again.
+    assert run_python_tests(code, tests).passed == 1
+    assert capsys.readouterr().err == ""
+
+    env = PythonExecEnvironment()
+    assert env.rows_problem([{"prompt": "p", "tests": tests}]) is None
+    assert env.score({}, f"```python\n{code}\n```", {"tests": tests}) == 1.0
+
+    # Explicit isolation='local' runs locally without needing Docker.
+    assert run_python_tests(code, tests, isolation="local").passed == 1
+
+    # Explicit Docker isolation ALWAYS fails closed and NEVER falls back to local.
     with pytest.raises(ActuatorRefusal):
         run_python_tests(code, tests, isolation="docker")
     for value in ("1", "enabled", "podman"):
@@ -202,12 +242,14 @@ def test_python_exec_asked_for_docker_never_runs_the_code_on_this_computer(
 
 @pytest.mark.skipif(os.name != "posix", reason="the stand-in docker is a POSIX script")
 def test_python_exec_docker_container_has_no_network_no_host_files_and_no_privileges(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     """The container Actuator asks Docker for (recorded by a stand-in ``docker`` that runs the
     scorer itself) has no network, no host folder mounted, a read-only file system, no added
-    privileges and an unprivileged user; with the Docker daemon down, the code is refused, never
-    run here."""
+    privileges and an unprivileged user; probes are cached (not repeated per answer); under
+    ``auto`` a down daemon falls back with a warning while explicit ``docker`` fails closed."""
     import actuator.probes.envs.python_exec as pyexec
 
     log_file = tmp_path / "docker_calls.jsonl"
@@ -224,6 +266,8 @@ def test_python_exec_docker_container_has_no_network_no_host_files_and_no_privil
         "    fh.write(json.dumps(argv) + '\\n')\n"
         "if argv[:1] == ['info']:\n"
         "    sys.exit(0 if mode != 'daemon_down' else 1)\n"
+        "if argv[:2] == ['image', 'inspect']:\n"
+        "    sys.exit(0 if mode == 'run' else 1)\n"
         "if argv[:2] == ['rm', '-f']:\n"
         "    sys.exit(0)\n"
         "if mode == 'daemon_down':\n"
@@ -234,19 +278,31 @@ def test_python_exec_docker_container_has_no_network_no_host_files_and_no_privil
         encoding="utf-8",
     )
     fake_docker.chmod(0o755)
+    pyexec._clear_docker_probe_cache()
+    monkeypatch.delenv("ACTUATOR_PYTHON_EXEC_DOCKER", raising=False)
     monkeypatch.setattr(
         pyexec.shutil, "which", lambda name: str(fake_docker) if name == "docker" else None
     )
 
+    # Default auto mode automatically uses the locked-down Docker container when ready and caches
+    # the probe so repeated calls do not re-run `docker info`.
+    env = PythonExecEnvironment(docker_image="python:3.12-slim", memory_mb=256)
+    code = "def add(a, b):\n    return a + b\n"
+    tests = ["assert add(2, 3) == 5", "assert add(-1, 1) == 0"]
+    assert env.score({}, f"```python\n{code}\n```", {"tests": tests}) == 1.0
+    assert env.score({}, f"```python\n{code}\n```", {"tests": tests}) == 1.0
+
     outcome = run_python_tests(
-        "def add(a, b):\n    return a + b\n",
-        ["assert add(2, 3) == 5", "assert add(-1, 1) == 0"],
+        code,
+        tests,
         isolation="docker",
         docker_image="python:3.12-slim",
         memory_mb=256,
     )
     assert outcome.passed == 2 and outcome.total == 2
     calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+    info_calls = [c for c in calls if c[:1] == ["info"]]
+    assert len(info_calls) == 1, f"expected 1 cached docker info probe, got {len(info_calls)}"
     run_args = [c for c in calls if c[:1] == ["run"]][-1]
     for flag in (
         "--rm",
@@ -262,6 +318,18 @@ def test_python_exec_docker_container_has_no_network_no_host_files_and_no_privil
     assert "-v" not in run_args and "--volume" not in run_args and "--mount" not in run_args
     assert not any(arg.startswith(("--volume=", "--mount=", "--privileged")) for arg in run_args)
 
+    # Explicit Docker fails closed when daemon is down, never falling back to local.
     mode_file.write_text("daemon_down", encoding="utf-8")
     with pytest.raises(ActuatorRefusal):
         run_python_tests("def f():\n    return 1\n", ["assert f() == 1"], isolation="docker")
+
+    # Under auto mode with a fresh probe cache and daemon down, falls back to local with warning
+    # AND caches the failed probe so `docker info` is only attempted once.
+    pyexec._clear_docker_probe_cache()
+    log_file.write_text("", encoding="utf-8")
+    assert run_python_tests("def f():\n    return 1\n", ["assert f() == 1"]).passed == 1
+    assert run_python_tests("def f():\n    return 1\n", ["assert f() == 1"]).passed == 1
+    err = capsys.readouterr().err
+    assert "warning" in err.lower() and "docker" in err.lower()
+    down_calls = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+    assert [c for c in down_calls if c[:1] == ["info"]] == [["info"]]

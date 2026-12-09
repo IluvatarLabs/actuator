@@ -3855,7 +3855,7 @@ def run_single_process(
     from actuator.adapters.trl.methods import drop_page_cache, merge_lora
     from actuator.adapters.trl.progress import ProgressCallback
     from actuator.adapters.trl.readback import read_back
-    from actuator.audit.shipgate import GateVerdict, ship_gate
+    from actuator.audit.shipgate import GateVerdict, apply_canary, ship_gate
     from actuator.control import attach_control
     from actuator.eval import heldout as heldout_check
     from actuator.eval.canary import compare_canary, run_canary_in_process
@@ -4026,6 +4026,7 @@ def run_single_process(
                     trained_canary,
                     task_improved=(gate.verdict == "improved"),
                 )
+                gate = apply_canary(gate, canary_comparison)
             if (
                 judge
                 and heldout_plan is not None

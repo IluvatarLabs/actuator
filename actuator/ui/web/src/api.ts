@@ -271,7 +271,14 @@ export class ActuatorClient {
   settings() {
     return this.request<SettingsState>("/v0/settings");
   }
-  saveSettings(changes: Partial<{ offline: boolean | null; models_folder: string | null; runs_folder: string | null }>) {
+  saveSettings(
+    changes: Partial<{
+      offline: boolean | null;
+      models_folder: string | null;
+      runs_folder: string | null;
+      allow_abliteration: boolean | null;
+    }>,
+  ) {
     return this.post<SettingsState>("/v0/settings", changes);
   }
   deleteCachedModel(id: string) {

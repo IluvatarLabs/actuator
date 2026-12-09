@@ -83,16 +83,11 @@ def _ollama_name(project: str | None, number: int | None, job_id: str, held: lis
 def _tools_not_fetched() -> str:
     """Why adding to Ollama and saving the one file are not offered on this computer: Actuator
     fetches llama.cpp's export tools only where it pins a build (``_gguf_tools.tools_published``:
-    Linux and Apple Silicon Macs), not because llama.cpp makes none (it publishes Windows builds
-    too)."""
-    if platform.system() == "Windows":
-        return (
-            "Actuator does not fetch the export tools on Windows yet, so adding to Ollama and "
-            "saving the one file are not offered there; make the file in WSL."
-        )
+    Linux x86_64/arm64, Apple Silicon Macs, and Windows x64/arm64)."""
     return (
-        "Actuator does not fetch the export tools on this computer yet (it does on Linux and Apple "
-        "Silicon Macs), so adding to Ollama and saving the one file are not offered here."
+        "Actuator does not fetch the export tools on this computer yet (it does on Linux, "
+        "Apple Silicon Macs, and Windows x64/arm64), so adding to Ollama and saving the one "
+        "file are not offered here."
     )
 
 

@@ -49,7 +49,7 @@ from actuator.audit.receipt import (
     render_receipt,
     write_receipt,
 )
-from actuator.audit.shipgate import GateVerdict, ship_gate
+from actuator.audit.shipgate import GateVerdict, apply_canary, ship_gate
 from actuator.data.rows import SUFFIXES, split_parts
 from actuator.errors import (
     ActuatorDefect,
@@ -406,11 +406,17 @@ def local_dataset_path(spec: str) -> Path | None:
 
 
 def whole_checkpoint(checkpoint: Path) -> bool:
-    """Return True when *checkpoint* contains a complete, readable ``trainer_state.json``."""
+    """Return True when *checkpoint* contains a complete, readable ``trainer_state.json`` (and for
+    Mac MLX checkpoints, its adapter weights and ``adapter_config.json``)."""
     try:
-        json.loads((checkpoint / "trainer_state.json").read_text(encoding="utf-8"))
+        state = json.loads((checkpoint / "trainer_state.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
+    if not isinstance(state, dict):
+        return False
+    if state.get("engine") == "mlx":
+        adapter_name = str(state.get("adapter_file") or "adapters.safetensors")
+        return (checkpoint / adapter_name).is_file() and (checkpoint / "adapter_config.json").is_file()
     return True
 
 
@@ -418,11 +424,12 @@ def refuse_unresumable(checkpoint: str) -> None:
     """Refuse a ``training.resume_from_checkpoint`` path that cannot be resumed."""
     path = Path(checkpoint)
     if not whole_checkpoint(path):
-        why = (
-            "does not exist"
-            if not path.exists()
-            else "is incomplete (missing or unreadable trainer_state.json)"
-        )
+        if not path.exists():
+            why = "does not exist"
+        elif not path.is_dir():
+            why = "is not a checkpoint folder"
+        else:
+            why = "is incomplete (missing or unreadable trainer_state.json or adapter files)"
         raise FlowError(
             f"training.resume_from_checkpoint: {path.absolute()} {why}; name a complete "
             f"checkpoint-<step> folder or remove the key to start fresh. Nothing was run."
@@ -490,6 +497,11 @@ def refuse_before_spending(
 
     _refuse_unmeasurable_checks(recipe)
     _refuse_unrunnable_document(recipe, processes)
+    from actuator.recipes.hardware import hardware_recipe_refusal
+
+    hw_refusal = hardware_recipe_refusal(recipe)
+    if hw_refusal is not None:
+        raise hw_refusal
     _refuse_unrun_on_mac(recipe)
 
     transform = recipe.transform
@@ -2606,8 +2618,20 @@ def _run_fast_pipeline(
     canary_cmp = outcome.get("canary_comparison")
     judge_verdict = outcome.get("judge_verdict")
     gate: GateVerdict = outcome["gate"]
-    export: dict[str, Any] = outcome["export"]
+    export: dict[str, Any] = dict(outcome["export"])
+    stages = list(outcome["stages"])
     numerics: dict[str, Any] = outcome.get("numerics") or {}
+
+    if canary_cmp is not None:
+        gate = apply_canary(gate, canary_cmp)
+        if gate.canary_regressed:
+            export["certified"] = False
+            stages = [
+                replace(stage, status=gate.status, detail=gate.reason)
+                if stage.name == "export + ship-gate"
+                else stage
+                for stage in stages
+            ]
 
     baseline_payload: dict[str, Any] = {
         "eval_mode": "fast",
@@ -2658,6 +2682,59 @@ def _run_fast_pipeline(
             alpha=gate.alpha,
         )
     )
+    training_quant = (outcome.get("training") or {}).get("quantization")
+    prequant_4bit = isinstance(training_quant, Mapping) and bool(
+        training_quant.get("load_in_4bit")
+        or str(training_quant.get("bnb_4bit_quant_type") or "").strip()
+        or str(training_quant.get("bits") or "") == "4"
+    )
+    is_4bit_fast = bool(
+        recipe.quantization == "nf4"
+        or recipe.trainer_settings.experts_in_4bit is True
+        or prequant_4bit
+    )
+    judged_precision: str | None = None
+    export_precision: str | None = None
+    judged_model_note: str | None = None
+    if is_4bit_fast:
+        judged_precision = (
+            "4-bit nf4"
+            if recipe.quantization == "nf4"
+            else ("4-bit experts" if recipe.trainer_settings.experts_in_4bit is True else "4-bit")
+        )
+        base_dtype = str(numerics.get("dtype") or "").strip()
+        merge_dt = base_dtype if base_dtype in ("bfloat16", "float16") else "16-bit"
+        export_formats = export.get("formats") or []
+        merged_exported = bool(export.get("performed")) and "adapter" not in export_formats
+        if merged_exported:
+            export_precision = (
+                f"16-bit merged ({base_dtype})"
+                if base_dtype in ("bfloat16", "float16")
+                else "16-bit merged"
+            )
+            judged_subject = (
+                "the 4-bit loaded model + adapter"
+                if recipe.lora is not None
+                else "the 4-bit loaded model"
+            )
+            judged_model_note = (
+                f"Judged in memory on {judged_subject}, while the exported "
+                f"model was written as {export_precision} weights. Merging to 16-bit can shift "
+                "outputs slightly; pass --eval strict to judge the merged export directly."
+            )
+        elif recipe.lora is not None:
+            export_precision = f"adapter (merges to {merge_dt} on export)"
+            judged_model_note = (
+                "Judged in memory on the 4-bit loaded model + adapter (saved as a LoRA adapter). "
+                f"Merging to {merge_dt} weights on export can shift outputs slightly; pass "
+                "--eval strict --export merged to judge a merged 16-bit export directly."
+            )
+        else:
+            judged_model_note = (
+                "Judged in memory on the 4-bit loaded model; pass --eval strict to judge the "
+                "serialized export directly."
+            )
+
     if heldout_block is not None:
         # Which two models were scored: the model as it trains, before and after.
         held = "4-bit nf4" if recipe.quantization else numerics.get("dtype")
@@ -2672,6 +2749,10 @@ def _run_fast_pipeline(
                 "trained": f"the trained model ({held})",
             }
         )
+        if is_4bit_fast:
+            heldout_block["judged_precision"] = judged_precision
+            heldout_block["export_precision"] = export_precision
+            heldout_block["judged_model_note"] = judged_model_note
 
     outcomes = []
     if HELDOUT in checks:
@@ -2711,7 +2792,7 @@ def _run_fast_pipeline(
         config=recipe_config_dict(recipe),
         outcomes=outcomes,
         gate=gate,
-        stages=[s.as_dict() for s in outcome["stages"]],
+        stages=[s.as_dict() for s in stages],
         evidence=evidence,
         packs={name: pack.as_dict() for name, pack in packs.items()},
         export=export,
@@ -2722,6 +2803,9 @@ def _run_fast_pipeline(
         control_summary=outcome.get("control_summary"),
         canary=canary_cmp.as_dict() if canary_cmp is not None else None,
         judge=judge_verdict.as_dict() if judge_verdict is not None else None,
+        judged_precision=judged_precision,
+        export_precision=export_precision,
+        judged_model_note=judged_model_note,
     )
     document["eval_mode"] = "fast"
     receipt_path = write_receipt(run_dir, document)

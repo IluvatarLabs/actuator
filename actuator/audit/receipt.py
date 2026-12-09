@@ -401,6 +401,9 @@ def build_receipt(
     control_summary: Mapping[str, Any] | None = None,
     canary: Mapping[str, Any] | None = None,
     judge: Mapping[str, Any] | None = None,
+    judged_precision: str | None = None,
+    export_precision: str | None = None,
+    judged_model_note: str | None = None,
 ) -> dict[str, Any]:
     """Assemble the receipt document. Pure; writes nothing.
 
@@ -509,6 +512,9 @@ def build_receipt(
         "refusals": dict(refusals) if refusals is not None else None,
         **({"canary": dict(canary)} if canary is not None else {}),
         **({"judge": dict(judge)} if judge is not None else {}),
+        **({"judged_precision": judged_precision} if judged_precision is not None else {}),
+        **({"export_precision": export_precision} if export_precision is not None else {}),
+        **({"judged_model_note": judged_model_note} if judged_model_note is not None else {}),
         "traded": _traded(compiled, contract, stages, outcomes, config=resolved_config),
         "interventions": _interventions(contract),
         "ship_gate": gate.as_dict(),
@@ -1011,6 +1017,8 @@ def render_receipt(document: Mapping[str, Any], *, verbose: bool = False) -> lis
     if gate.get("verdict"):
         out.append(_row("summary", gate["verdict"]))
     out.append(_row("certified", gate["certified"]))
+    if gate.get("canary_regressed"):
+        out.append(_row("canary regressed", "YES (general skills dropped significantly)"))
     out.append(_row("blocks export", gate["blocks_export"]))
     if "strict_gate" in gate:
         out.append(_row("mode", "strict (--strict-gate)" if gate["strict_gate"] else "advisory"))
@@ -1208,6 +1216,14 @@ def _heldout_block(document: Mapping[str, Any]) -> list[str]:
         )
         for warning in sanity.get("warnings") or ():
             out.append(_row("    warning", warning, indent=2))
+    judged_prec = block.get("judged_precision") or document.get("judged_precision")
+    export_prec = block.get("export_precision") or document.get("export_precision")
+    judged_note = block.get("judged_model_note") or document.get("judged_model_note")
+    if judged_prec:
+        prec_text = f"{judged_prec} (export: {export_prec})" if export_prec else str(judged_prec)
+        out.append(_row("  judged precision", prec_text))
+    if judged_note:
+        out.extend(_wrap("    ", f"note: {judged_note}"))
     for model, passes in sorted(dict(block.get("pass_at_k") or {}).items()):
         if passes:
             out.append(
@@ -1231,15 +1247,27 @@ def _canary_block(document: Mapping[str, Any]) -> list[str]:
         return []
     orig = block.get("original") or {}
     trained = block.get("trained") or {}
+    stats = block.get("statistics") or {}
+    p_one = stats.get("p_one_sided")
+    p_suffix = f", p={float(p_one):.3g}" if isinstance(p_one, (int, float)) else ""
+    orig_hits, orig_n = orig.get("hits", 0), orig.get("n", 0)
+    tr_hits, tr_n = trained.get("hits", 0), trained.get("n", 0)
     out = [
         "\n  GENERAL CAPABILITY CANARY  (built-in instruction-following sanity check)",
         _row(
             "  score",
-            f"{orig.get('hits', 0)}/{orig.get('n', 0)} -> "
-            f"{trained.get('hits', 0)}/{trained.get('n', 0)} "
-            f"({100.0 * float(block.get('delta', 0.0)):+.1f}%)",
+            f"{orig_hits}/{orig_n} -> {tr_hits}/{tr_n} "
+            f"({100.0 * float(block.get('delta', 0.0)):+.1f}%{p_suffix})",
         ),
     ]
+    if block.get("regressed") or block.get("significant_regression"):
+        out.append(
+            _row(
+                "  WARNING",
+                f"SIGNIFICANT REGRESSION ({orig_hits} -> {tr_hits} / {tr_n}{p_suffix}) — "
+                "general capability dropped",
+            )
+        )
     if block.get("summary"):
         out.append(_row("  summary", block["summary"]))
     return out

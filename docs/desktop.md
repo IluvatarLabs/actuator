@@ -14,7 +14,7 @@ Download the installer for your computer from [GitHub Releases](https://github.c
 
 ### First launch
 
-The first launch needs the internet. Actuator sets up its own copy of Python and installs itself into its own folder; it does not use or change a Python already on your computer, and nothing has to be installed first. A strip at the top of the window shows each step and what it prints.
+The first launch needs the internet. Actuator sets up its own copy of Python and installs `actuator-train` and `actuator-studio` into its own folder; it does not use or change a Python already on your computer, and nothing has to be installed first. A strip at the top of the window shows each step and what it prints.
 
 If a step fails, the strip says what went wrong in one sentence, with **Try Again** and **Copy Diagnostics**: no internet connection, this version of Actuator not published yet (or its download refused), not enough free disk space, or otherwise the installer's own last line.
 
@@ -56,7 +56,7 @@ Each training run belongs to a project, named after its examples. The sidebar li
 
 ### More settings
 
-Setup's **Basic** view shows the few settings most runs need, **Advanced** shows more, and **All** opens the Inspector with every setting `actuator train` has. In **Settings › For Experts**, **Show Every Setting** adds each setting's command-line flag, and the command under each button that starts something.
+Setup's **Basic** view shows the few settings most runs need, **Advanced** shows more, and **All** opens the Inspector with every setting `actuator train` has. In **Settings › For Experts**, **Show Every Setting** adds each setting's command-line flag, and the command under each button that starts something; **Allow Refusal Removal (Abliteration)** is locked by default in Studio and must be explicitly enabled there (with confirmation) before refusal removal or its add-on can be used in the app (explicit CLI `actuator abliterate` remains available directly to CLI users).
 
 ---
 
@@ -78,7 +78,7 @@ If a run was refused or failed, the Verdict says why and, where there is one, of
 
 - **Train Again** starts a new run from this run's examples and settings.
 - **Compare Runs** (⌘D on a Mac, Ctrl+D on Windows and Linux) shows the settings that differ, how training went, and the examples that came out differently.
-- A project's **New Run** menu also offers **Search**, **Judge on Another Test**, **Merge Models**, **Remove Refusals** and **Run a Recipe File**. Where one needs an add-on, Actuator offers to install it.
+- A project's **New Run** menu also offers **Search**, **Judge on Another Test**, **Merge Models**, **Run a Recipe File**, and (once unlocked in **Settings › For Experts**) **Remove Refusals**. Where one needs an add-on, Actuator offers to install it.
 
 ---
 
@@ -112,7 +112,7 @@ Run the app on your laptop while a computer with a GPU (at home, at work or in t
 ### On the GPU computer
 
 ```bash
-pip install "actuator-train[app] @ git+https://github.com/IluvatarLabs/actuator.git"
+pip install actuator-studio
 actuator serve
 ```
 
@@ -194,10 +194,10 @@ While a run is going, Actuator keeps the computer from going to sleep on its own
 
 ## 9. Use It in a Browser (`actuator ui`)
 
-To use your browser instead of the app, install Actuator with Python and start it:
+To use your browser instead of the app, install Actuator Studio (`actuator-studio`, AGPL-3.0-only; or `actuator-train[app]`) with Python and start it:
 
 ```bash
-pip install "actuator-train[app] @ git+https://github.com/IluvatarLabs/actuator.git"
+pip install actuator-studio
 actuator ui
 ```
 

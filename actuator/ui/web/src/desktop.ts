@@ -28,7 +28,9 @@ export type DesktopCommand =
   | "restart_backend"
   | "get_diagnostics"
   | "set_run_in_front"
+  | "check_for_update"
   | "plugin:dialog|open"
+  | "plugin:shell|open"
   | "plugin:window|set_theme";
 
 export function canInvoke(): boolean {
@@ -67,6 +69,11 @@ export function revealOrCopy(path: string, say: (text: string, tone?: "bad" | "n
     () => say(`Copied ${path}`, "neutral"),
     () => say(`Could not copy. The path is ${path}`),
   );
+}
+
+/** Open an external URL in the user's browser via Tauri's shell plugin. */
+export function openExternal(url: string): Promise<unknown> {
+  return invoke("plugin:shell|open", { path: url });
 }
 
 /** The system's folder picker (the dialog plugin's `open`): the folder chosen, or null. */

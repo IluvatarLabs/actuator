@@ -33,7 +33,8 @@ const NEW_RUN_KINDS: [RunKind, string][] = [
 
 /** Project overview: best run summary and a sortable table of all runs. */
 export function ProjectView({ project }: { project: string }) {
-  const { jobs, projects, go, openRun, trainAgain, removeRun, startDraft, everySetting, say } = useApp();
+  const { jobs, projects, go, openRun, trainAgain, removeRun, startDraft, everySetting, say, settings } = useApp();
+  const allowAbliteration = settings?.allow_abliteration?.value === true;
   const summary = projects.find((p) => p.name === project) ?? null;
   const runs = useMemo(() => projectRuns(jobs, project), [jobs, project]);
   // Exports, pushes and judgings whose run was removed without them: no run's page shows them, so
@@ -289,7 +290,7 @@ export function ProjectView({ project }: { project: string }) {
             { label: "Training Run", run: () => startDraft(emptyDraft(project)) },
             { label: "Train Again", disabled: !againFrom, detail: againFrom ? runName(againFrom) : undefined, run: () => againFrom && trainAgain(againFrom) },
             "separator",
-            ...NEW_RUN_KINDS.map(([kind, label]) => ({
+            ...NEW_RUN_KINDS.filter(([kind]) => kind !== "abliterate" || allowAbliteration).map(([kind, label]) => ({
               label: `${label}…`,
               disabled: kind === "eval" && !runs.some((j) => readRun(j).hasModel),
               run: () => go({ to: "setup", project, kind, from: kind === "eval" ? best?.id ?? [...runs].reverse().find((j) => readRun(j).hasModel)?.id : undefined }),

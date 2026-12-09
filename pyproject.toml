@@ -1,15 +1,15 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.26"]
 build-backend = "hatchling.build"
 
 [project]
 name = "actuator-train"
-version = "0.2.4"
+version = "0.2.5"
 description = "Fine-tune a language model on your own data, on your own machine, and find out whether it got better."
-# The core is Apache-2.0. Actuator Studio and the server behind it (actuator/ui/static,
-# actuator/server), which this package also carries, are AGPL-3.0-only: NOTICE lists the folders.
-license = "Apache-2.0 AND AGPL-3.0-only"
-license-files = ["LICENSE", "COPYING", "NOTICE", "THIRD-PARTY-NOTICES.md"]
+# Pure Apache-2.0 core package. Actuator Studio and its server (actuator/server/,
+# actuator/ui/static/) ship separately in `actuator-studio` (AGPL-3.0-only), pulled in by `[app]`.
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.md"]
 requires-python = ">=3.11"
 # Base dependencies cover the config surface only so CLI validation, receipt inspection,
 # recipe catalog browsing, and `import actuator` work cleanly with zero torch dependency.
@@ -29,11 +29,9 @@ dev = [
   "ruff>=0.4",
   "httpx>=0.27",
 ]
-# FastAPI + SSE local server and Web UI (`actuator ui`, `actuator serve`).
+# Actuator Studio web UI and local Job API server (`actuator ui`, `actuator serve`; AGPL-3.0-only).
 app = [
-  "fastapi>=0.115",
-  "uvicorn[standard]>=0.32",
-  "python-multipart>=0.0.12",
+  "actuator-studio==0.2.5",
 ]
 # Core PyTorch + Transformers + TRL training and chat stack.
 trl = [
@@ -47,14 +45,14 @@ trl = [
   "sentencepiece>=0.1.98,<0.3.0",
   "datasketch>=2.0,<3",
 ]
-# Core trainer + CUDA acceleration levers on Linux: PyTorch/Transformers/TRL/PEFT (`[trl]`),
+# Core trainer + CUDA acceleration levers: PyTorch/Transformers/TRL/PEFT (`[trl]`),
 # Liger kernels, prebuilt FlashAttention via `kernels`, bitsandbytes 4-bit NF4 and paged
-# optimizers, flash-linear-attention for hybrid models, and torchao.
+# optimizers (Linux & Windows), flash-linear-attention for hybrid models, and torchao.
 cuda = [
   "actuator-train[trl]",
   "liger-kernel>=0.8.2,<1; platform_system == 'Linux'",
   "kernels>=0.16,<1; platform_system == 'Linux'",
-  "bitsandbytes>=0.50,<1; platform_system == 'Linux'",
+  "bitsandbytes>=0.50,<1; platform_system == 'Linux' or platform_system == 'Windows'",
   "flash-linear-attention>=0.4.1,<1; platform_system == 'Linux'",
   "torchao>=0.18,<1; platform_system == 'Linux' and platform_machine == 'x86_64'",
 ]
@@ -116,29 +114,43 @@ documents = [
 actuator = "actuator.cli:main"
 
 [tool.hatch.build.targets.sdist]
-# Keep the PyPI source distribution lean and self-contained (excludes desktop/ and web build trees).
+# Keep the PyPI source distribution lean, self-contained, and purely Apache-2.0
+# (excludes AGPL-3.0 Studio/server/desktop files and web build sources).
 only-include = [
   "actuator",
   "recipes/catalog",
   "pyproject.toml",
   "README.md",
   "LICENSE",
-  "COPYING",
   "NOTICE",
   "THIRD-PARTY-NOTICES.md",
 ]
-exclude = ["actuator/ui/web"]
+exclude = [
+  "actuator/server",
+  "actuator/ui/static",
+  "actuator/ui/web",
+]
 
 [tool.hatch.build.targets.wheel]
-# Includes all code and data files under actuator/ (including actuator/ui/static,
-# actuator/examples, actuator/recipes/named, and actuator/probes/packs), while
-# excluding React/TypeScript build sources under actuator/ui/web/.
+# Includes all Apache-2.0 code and data files under actuator/ (including actuator/ui/models.json,
+# actuator/examples, actuator/recipes/named, and actuator/probes/packs), while excluding
+# AGPL-3.0 Studio assets/server (packaged in actuator-studio) and React/TypeScript build sources.
 packages = ["actuator"]
-exclude = ["actuator/ui/web"]
+exclude = [
+  "actuator/server",
+  "actuator/ui/static",
+  "actuator/ui/web",
+]
 
 [tool.hatch.build.targets.wheel.force-include]
 # Ships the production YAML recipe catalog + index.json inside built wheels.
 "recipes/catalog" = "actuator/recipes/catalog_data"
+
+[tool.uv.workspace]
+members = ["studio"]
+
+[tool.uv.sources]
+actuator-studio = { workspace = true }
 
 [tool.uv]
 # Isolated opt-in toolchain with conflicting upstream pins (`llmcompressor` pins a

@@ -1,0 +1,26 @@
+Actuator
+Copyright 2026 Iluvatar Labs (https://github.com/IluvatarLabs)
+
+Actuator is licensed under the Apache License, Version 2.0 (the file LICENSE),
+except the parts listed below, which are licensed under the GNU Affero General
+Public License, version 3 only (the file COPYING; SPDX: AGPL-3.0-only):
+
+  actuator/server/      the Job API server behind `actuator serve` and `actuator ui`
+  actuator/ui/web/      Actuator Studio, the web interface (source)
+  actuator/ui/static/   Actuator Studio, the web interface (built)
+  desktop/              the Actuator desktop app
+  studio/               packaging for the `actuator-studio` Python distribution
+  tests/server/         tests of the server
+
+Most source files in those parts also say so on their first lines; the list
+above is what decides. Everything else, including the command line, the Python
+SDK, the training engines, the recipes and the model list in
+actuator/ui/models.json, is under the Apache License.
+
+The built web interface in actuator/ui/static/ is made from the source in
+actuator/ui/web/, which is in the repository:
+https://github.com/IluvatarLabs/actuator
+
+Both licences cover Actuator's own work only. Other people's work that ships
+with it keeps its own licence: the sample data, and the libraries built into
+the web interface. See THIRD-PARTY-NOTICES.md.

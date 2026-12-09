@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import json
 import re
+import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
@@ -171,7 +172,16 @@ def generate(
     batch = 1 if spec.backend == "ollama" else DEFAULT_BATCH_SIZE
     kept: list[list[tuple[str, dict[str, Any]]]] = [[] for _ in asked]
     try:
-        complete = _ollama(spec) if spec.backend == "ollama" else _transformers(spec, batch, asked)
+        complete = (
+            _ollama(spec, disable_thinking=(documents is not None))
+            if spec.backend == "ollama"
+            else _transformers(
+                spec,
+                batch,
+                asked,
+                enable_thinking=(False if documents is not None else None),
+            )
+        )
         with partial.open("w", encoding="utf-8") as stream:
             for sample in range(answers):
                 seed = spec.seed + sample
@@ -373,13 +383,30 @@ def _pieces(text: str) -> list[str]:
 
 
 _JSON = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```|(\[[\s\S]*\])")
+_THINK = re.compile(r"<think>[\s\S]*?</think>", re.IGNORECASE)
+_THINK_CLOSE = re.compile(r"</think>", re.IGNORECASE)
+
+
+def _strip_thinking(text: str) -> str:
+    """Drop ``<think>...</think>`` blocks and orphaned ``... </think>`` prefixes (emitted when a
+    chat template pre-opens ``<think>`` inside the prompt) before extracting JSON arrays."""
+    without_blocks = _THINK.sub("", text)
+    matches = list(_THINK_CLOSE.finditer(without_blocks))
+    if matches:
+        return without_blocks[matches[-1].end() :].strip()
+    return without_blocks.strip()
 
 
 def _questions(text: str) -> list[tuple[str, str]]:
     """The question-and-answer pairs in one answer to :data:`QUESTIONS`: the JSON list, bare or
     in a code fence (synthetic-data-kit's ``extract_json_from_text`` rule); none when it holds
     no such list, and the pairs whose question or answer is empty left out."""
-    for found in [text.strip(), *(a or b for a, b in _JSON.findall(text))]:
+    cleaned = _strip_thinking(text)
+    candidates = [cleaned, *(a or b for a, b in _JSON.findall(cleaned))]
+    raw = text.strip()
+    if cleaned != raw:
+        candidates.extend([raw, *(a or b for a, b in _JSON.findall(raw))])
+    for found in candidates:
         try:
             items = json.loads(found)
         except ValueError:
@@ -468,23 +495,41 @@ def _write(out: Path, record: dict[str, Any]) -> None:
     (out / "generation.json").write_text(json.dumps(record, indent=1) + "\n")
 
 
-def _ollama(spec: GenerateSpec) -> Callable[[Sequence[str], int], list[str]]:
+def _ollama(
+    spec: GenerateSpec, *, disable_thinking: bool = False
+) -> Callable[[Sequence[str], int], list[str]]:
     """``complete(prompts, seed)`` as the transformers backend's: one ``/api/chat`` request
-    per prompt, each at ``seed``."""
+    per prompt, each at ``seed``. When ``disable_thinking`` is true, passes top-level
+    ``"think": false`` so reasoning models emit JSON directly, falling back cleanly once on HTTP
+    400 for non-thinking models or older Ollama servers that reject the field."""
     url = spec.endpoint.rstrip("/") + "/api/chat"
+    send_think = bool(disable_thinking)
 
-    def one(prompt: str, seed: int) -> str:
-        body = {
-            "model": spec.model,
-            "messages": [{"role": "user", "content": prompt}],
-            "stream": False,
-            "options": {"seed": seed, "num_predict": spec.max_new_tokens},
-        }
+    def _post(body: Mapping[str, Any]) -> str:
         request = urllib.request.Request(
             url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}
         )
         with urllib.request.urlopen(request, timeout=OLLAMA_TIMEOUT_SECONDS) as response:
             return json.load(response)["message"]["content"]
+
+    def one(prompt: str, seed: int) -> str:
+        nonlocal send_think
+        body: dict[str, Any] = {
+            "model": spec.model,
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": False,
+            "options": {"seed": seed, "num_predict": spec.max_new_tokens},
+        }
+        if send_think:
+            body["think"] = False
+            try:
+                return _post(body)
+            except urllib.error.HTTPError as exc:
+                if exc.code != 400:
+                    raise
+                send_think = False
+                body.pop("think", None)
+        return _post(body)
 
     def complete(prompts: Sequence[str], seed: int) -> list[str]:
         return [one(prompt, seed) for prompt in prompts]
@@ -493,9 +538,19 @@ def _ollama(spec: GenerateSpec) -> Callable[[Sequence[str], int], list[str]]:
 
 
 def _transformers(
-    spec: GenerateSpec, batch: int, asked: list[dict[str, Any]]
+    spec: GenerateSpec,
+    batch: int,
+    asked: list[dict[str, Any]],
+    *,
+    enable_thinking: bool | None = None,
 ) -> Callable[[Sequence[str], int], list[str]]:
     from actuator.adapters.inference.transformers import chat_completer
 
     prompts = [row["prompt"] for row in asked]
-    return chat_completer(spec.model, spec.max_new_tokens, prompts, batch_size=batch)
+    return chat_completer(
+        spec.model,
+        spec.max_new_tokens,
+        prompts,
+        batch_size=batch,
+        enable_thinking=enable_thinking,
+    )

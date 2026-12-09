@@ -30,8 +30,9 @@
 set -eu
 
 # --source is required: Actuator installs from a clone of
-# https://github.com/IluvatarLabs/actuator, a wheel, or a wheel's URL (its PyPI distribution
-# name is `actuator-train`; `actuator` on PyPI is an unrelated project), so there is no default.
+# https://github.com/IluvatarLabs/actuator, a wheel, a wheel's URL, or a PyPI spec
+# (`actuator-train` or `actuator-train==<version>`; `actuator` on PyPI is an unrelated
+# project), so there is no default.
 SOURCE=
 # The pinned uv release (github.com/astral-sh/uv/releases); its versioned
 # installer verifies the binary's sha256 where sha256sum is present.
@@ -112,7 +113,7 @@ main() {
       *) echo "$USAGE" >&2; exit 2 ;;
     esac
   done
-  [ -n "$SOURCE" ] || die "give --source: the path of a clone of https://github.com/IluvatarLabs/actuator (. from inside it), a wheel, or a wheel's URL"
+  [ -n "$SOURCE" ] || die "give --source: the path of a clone of https://github.com/IluvatarLabs/actuator (. from inside it), a wheel, a wheel's URL, or a PyPI spec (actuator-train)"
   case $DIR in /*) ;; *) DIR=$PWD/${DIR#./} ;; esac
   UPDATING=0
   if [ -e "$DIR" ] && [ -n "$(ls -A "$DIR")" ]; then
@@ -123,12 +124,25 @@ main() {
       die "$DIR exists, is not empty, and is not an Actuator environment; choose another --dir"
     fi
   fi
+  SRC_MODE=url
   case $SOURCE in
-    *://*) KIND="a URL given with --source" ;;
-    *) [ -e "$SOURCE" ] || die "source not found: $SOURCE"
-       if [ -d "$SOURCE" ]; then SOURCE=$(cd "$SOURCE" && pwd)
-       else SOURCE=$(cd "$(dirname "$SOURCE")" && pwd)/$(basename "$SOURCE"); fi
-       KIND="a local path given with --source" ;;
+    *://*)
+      KIND="a URL given with --source"
+      SRC_MODE=url ;;
+    actuator-train|actuator-train'='*|actuator-train'<'*|actuator-train'>'*|actuator-train'~'*|actuator-train'!'*)
+      KIND="a PyPI package spec given with --source"
+      SRC_MODE=pypi ;;
+    *)
+      [ -e "$SOURCE" ] || die "source not found: $SOURCE"
+      if [ -d "$SOURCE" ]; then
+        SOURCE=$(cd "$SOURCE" && pwd)
+        if [ -f "$SOURCE/studio/pyproject.toml" ]; then SRC_MODE=checkout_split
+        else SRC_MODE=checkout; fi
+      else
+        SOURCE=$(cd "$(dirname "$SOURCE")" && pwd)/$(basename "$SOURCE")
+        SRC_MODE=wheel
+      fi
+      KIND="a local path given with --source" ;;
   esac
   # The versions to install are the ones uv.lock records, never a fresh resolution per machine
   # (that can put datasets 4.8.5 on one platform and 5.0.1 on another). uv installs
@@ -137,8 +151,9 @@ main() {
   # uv 0.13.5 docs/guides/integration/pytorch.md); so the lock is exported, uv's documented
   # route to other installs (docs/concepts/projects/export.md), and given to `uv pip install` as
   # constraints, which pin every package it installs and install nothing on their own
-  # (docs/pip/compile.md, "Adding constraints"). A checkout carries its uv.lock; a wheel or a URL
-  # carries none, so it is given a file exported from the uv.lock of the checkout it was built from.
+  # (docs/pip/compile.md, "Adding constraints"). A checkout carries its uv.lock; a wheel, URL,
+  # or PyPI spec carries none, so it is given a file exported from the uv.lock of the checkout
+  # it was built from.
   if [ -n "$CONSTRAINTS" ]; then
     [ -f "$CONSTRAINTS" ] || die "constraints file not found: $CONSTRAINTS"
     CONSTRAINTS=$(cd "$(dirname "$CONSTRAINTS")" && pwd)/$(basename "$CONSTRAINTS")
@@ -146,7 +161,7 @@ main() {
   elif [ -d "$SOURCE" ] && [ -f "$SOURCE/uv.lock" ]; then
     LOCK="the versions $SOURCE/uv.lock records"
   else
-    die "$SOURCE carries no uv.lock, so give the versions to install with --constraints FILE, a file exported from the uv.lock of the checkout it was built from (uv export --frozen --no-hashes --no-emit-project --all-extras --no-extra vllm-export -o FILE)"
+    die "$SOURCE carries no uv.lock, so give the versions to install with --constraints FILE, a file exported from the uv.lock of the checkout it was built from (uv export --frozen --no-hashes --no-emit-workspace --all-extras --no-extra vllm-export -o FILE)"
   fi
 
   # The backend, detected before any Python exists. torch 2.13's stable builds: CUDA 12.6 and
@@ -171,7 +186,7 @@ main() {
   # `--eval lm-eval:<task>` needs (pyproject.toml [eval]), and Optuna, which `actuator search` needs
   # ([search]), so the flags the README shows work with no further step.
   OS=$(uname -s) ARCH=$(uname -m) TAG="" EXTRAS=trl,eval,search,app VLLM_INDEX=""
-  EXTRAS_WHY="the trainer (TRL, transformers, torch), lm-eval (for --eval lm-eval:<task>), Optuna (for actuator search), and the Web UI server (FastAPI, Uvicorn for actuator ui)"
+  EXTRAS_WHY="the trainer (TRL, transformers, torch), lm-eval (for --eval lm-eval:<task>), Optuna (for actuator search), and Actuator Studio (actuator-studio, AGPL-3.0-only: FastAPI, Uvicorn, Web UI for actuator ui)"
   NVSMI=$(command -v nvidia-smi || true)
   if [ -z "$NVSMI" ] && [ -x /usr/lib/wsl/lib/nvidia-smi ]; then NVSMI=/usr/lib/wsl/lib/nvidia-smi; fi
   NAMED=auto
@@ -423,7 +438,7 @@ main() {
   if [ -n "$CONSTRAINTS" ]; then
     run cp "$CONSTRAINTS" "$DIR/constraints.txt"
   else
-    run "$DIR/bin/uv" export --frozen --project "$SOURCE" --no-hashes --no-emit-project \
+    run "$DIR/bin/uv" export --frozen --project "$SOURCE" --no-hashes --no-emit-workspace \
       --all-extras --no-extra vllm-export --quiet -o "$DIR/constraints.txt"
   fi
   case $TAG in
@@ -441,14 +456,29 @@ main() {
       fi ;;
   esac
   FAILED="Actuator and its training libraries could not be downloaded and installed; check this computer's internet connection and that its disk has room, then try again"
+  set -- "$DIR/bin/uv" pip install --python "$DIR/bin/python"
+  [ -z "$TAG" ] || set -- "$@" "--torch-backend=$TAG"
   if [ -n "$VLLM_INDEX" ]; then
-    run "$DIR/bin/uv" pip install --python "$DIR/bin/python" "--torch-backend=$TAG" \
-      --extra-index-url "$VLLM_INDEX" --index-strategy unsafe-best-match \
-      -c "$DIR/constraints.txt" "actuator-train[$EXTRAS] @ $SOURCE"
-  else
-    run "$DIR/bin/uv" pip install --python "$DIR/bin/python" ${TAG:+"--torch-backend=$TAG"} \
-      -c "$DIR/constraints.txt" "actuator-train[$EXTRAS] @ $SOURCE"
+    set -- "$@" --extra-index-url "$VLLM_INDEX" --index-strategy unsafe-best-match
   fi
+  set -- "$@" -c "$DIR/constraints.txt"
+  case $SRC_MODE in
+    checkout_split)
+      EXTRAS_NO_APP=$(printf '%s' ",$EXTRAS," | sed 's/,app,/,/g; s/^,//; s/,$//')
+      if [ -n "$EXTRAS_NO_APP" ]; then
+        set -- "$@" "actuator-train[$EXTRAS_NO_APP] @ $SOURCE" "actuator-studio @ $SOURCE/studio"
+      else
+        set -- "$@" "actuator-train @ $SOURCE" "actuator-studio @ $SOURCE/studio"
+      fi ;;
+    wheel)
+      set -- "$@" --find-links "$(dirname "$SOURCE")" "actuator-train[$EXTRAS] @ $SOURCE" ;;
+    pypi)
+      SPEC_VER=${SOURCE#actuator-train}
+      set -- "$@" "actuator-train[$EXTRAS]$SPEC_VER" ;;
+    *)
+      set -- "$@" "actuator-train[$EXTRAS] @ $SOURCE" ;;
+  esac
+  run "$@"
 
   say step "3/$STEPS: the tools beside Actuator: $EXTRA"
   # -I: the Actuator just installed, never a checkout in the folder this runs from. Running this

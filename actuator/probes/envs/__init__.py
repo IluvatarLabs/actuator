@@ -3,7 +3,7 @@
 Exposes zero-setup built-in environments (``env:<name>``):
 
 1. ``math-verify`` — exact symbolic and numeric math equivalence (GSM8K / MATH)
-2. ``python-exec`` — model-written Python run in a separate local process, scored by unit-test pass rate checked outside it (not isolated from files or the network)
+2. ``python-exec`` — model-written Python run inside a locked-down Docker container automatically when Docker and the Python image are available (falling back to a separate local process with a warning otherwise; set ``ACTUATOR_PYTHON_EXEC_DOCKER=1`` to require Docker fail-closed), scored by unit-test pass rate checked outside it
 3. ``json-schema`` — strict JSON validity and recursive JSON Schema conformance
 4. ``tool-call`` — multi-turn calculator, search, and KV-store tool calling
 5. ``sql-exec`` — in-memory SQLite execution + result-set equivalence

@@ -82,6 +82,7 @@ def render_plan(
     split: Mapping[str, Any] | None,
     where: str,
     notes: Sequence[str] = (),
+    gpus: int = 1,
 ) -> list[str]:
     """What a run is about to do, before it starts."""
     from actuator.eval.heldout import MAX_ROWS
@@ -141,7 +142,39 @@ def render_plan(
     if getattr(recipe, "strict_gate", False):
         eval_parts.append("strict-gate=on")
     export_mode = getattr(recipe, "export_mode", "adapter")
-    out += labelled("Verdict", [f"{', '.join(eval_parts)}; export={export_mode}"])
+    settings = getattr(recipe, "trainer_settings", None)
+    engine = getattr(settings, "engine", None)
+    vllm_serves = (
+        bool(getattr(settings, "use_vllm", False))
+        and getattr(settings, "vllm_mode", None) in ("server", "async")
+        and (
+            kind == "grpo"
+            or (kind == "distill" and bool(getattr(settings, "distill_on_policy", False)))
+        )
+    )
+    single_process_trl = (
+        eval_mode in ("fast", "none")
+        and gpus == 1
+        and engine not in ("mlx", "unsloth")
+        and not vllm_serves
+    )
+    held4_single_merged = (
+        single_process_trl
+        and export_mode == "merged"
+        and getattr(recipe, "lora", None) is not None
+        and (
+            getattr(recipe, "quantization", None) is not None
+            or getattr(settings, "experts_in_4bit", None) is True
+        )
+    )
+    mode_label = "4-bit fast mode" if eval_mode == "fast" else "4-bit single-process mode"
+    export_desc = (
+        f"adapter ({mode_label} writes the adapter; run actuator export --merged or "
+        "--eval strict --export merged for 16-bit merged weights)"
+        if held4_single_merged
+        else export_mode
+    )
+    out += labelled("Verdict", [f"{', '.join(eval_parts)}; export={export_desc}"])
     others = [probe for probe in probes if probe != HELDOUT]
     if others:
         also = "also " if HELDOUT in probes else ""
@@ -194,8 +227,10 @@ def render_account(
 
     gate, export = dict(document.get("ship_gate") or {}), dict(document.get("export") or {})
     result = [*_ended_early(document), *narrate.plain_results(document)]
-    if gate.get("status") not in (None, "certified"):
+    if gate.get("status") not in (None, "certified") or narrate.canary_regressed(document):
         result.append(narrate.plain_gate(document))
+    if judged_note := narrate.plain_judged_note(document):
+        result.append(judged_note)
     if any(
         stage.get("name") == "baseline" and stage.get("status") == "cached"
         for stage in document.get("flow") or ()
@@ -238,6 +273,9 @@ def render_account(
     model = export.get("path") if export.get("performed") else None
     if model:
         out += labelled("Saved", [f"{model} (your model)"])
+        export_note = str(export.get("note") or "").strip()
+        if export.get("formats") == ["adapter"] and "--merged --out" in export_note:
+            out += labelled("Note", [export_note])
     elif export.get("refused"):
         out += labelled("Saved", [f"no model: {export['refused']}"])
     elif kept := narrate.kept_path(document):

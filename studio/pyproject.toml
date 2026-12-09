@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026 Iluvatar Labs
+
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "actuator-studio"
+version = "0.2.5"
+description = "Actuator Studio web interface and local FastAPI + SSE Job API server for actuator-train."
+readme = "README.md"
+license = "AGPL-3.0-only"
+license-files = ["COPYING", "NOTICE", "THIRD-PARTY-NOTICES.md"]
+requires-python = ">=3.11"
+dependencies = [
+  "actuator-train==0.2.5",
+  "fastapi>=0.115",
+  "uvicorn[standard]>=0.32",
+  "python-multipart>=0.0.12",
+]
+
+[project.urls]
+Repository = "https://github.com/IluvatarLabs/actuator"
+Issues = "https://github.com/IluvatarLabs/actuator/issues"
+
+[tool.hatch.build.targets.sdist]
+only-include = [
+  "pyproject.toml",
+  "README.md",
+  "hatch_build.py",
+  "COPYING",
+  "NOTICE",
+  "THIRD-PARTY-NOTICES.md",
+]
+
+[tool.hatch.build.targets.wheel]
+bypass-selection = true
+
+[tool.hatch.build.hooks.custom]
+
+[tool.uv.sources]
+actuator-train = { workspace = true }

@@ -55,26 +55,29 @@ any of this cannot be had, the run is refused before anything is spent, not scor
 only the wall-clock limit applies. Everywhere: an empty temporary folder, and no environment
 variables but ``PATH`` and :data:`_ONE_THREAD`.
 
-**Optional Docker isolation.** Off by default. Pass ``isolation="docker"`` or set
-``ACTUATOR_PYTHON_EXEC_DOCKER=1`` (and optionally ``ACTUATOR_PYTHON_EXEC_DOCKER_IMAGE``, default
-``python:3.12-slim``) to run the child inside an isolated container (``docker run --rm
---network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user
-65534:65534 --pids-limit=... --memory=... --memory-swap=...`` with a small ``noexec,nosuid``
-``/tmp`` tmpfs and no host file mounts). When Docker isolation is requested and Docker is
-unavailable, Actuator refuses loudly and never silently falls back to local execution.
+**Docker isolation by default when available (``isolation="auto"``).** By default,
+``env:python-exec`` probes once whether the ``docker`` binary, a reachable Docker daemon, and the
+Python image (``ACTUATOR_PYTHON_EXEC_DOCKER_IMAGE``, default ``python:3.12-slim``) are available
+and runs the child inside a locked-down container (``docker run --rm --network=none --read-only
+--cap-drop=ALL --security-opt=no-new-privileges:true --user 65534:65534 --pids-limit=...
+--memory=... --memory-swap=...`` with a small ``noexec,nosuid`` ``/tmp`` tmpfs and no host file
+mounts). When Docker or the image is unavailable under ``isolation="auto"``, Actuator emits a loud
+one-time warning to stderr and falls back to local execution (caching the resolved mode so it never
+re-probes per answer or flips mid-run). Explicit ``isolation="docker"`` or
+``ACTUATOR_PYTHON_EXEC_DOCKER=1`` always requires Docker and fails closed loudly, never falling
+back to local execution. Pass ``isolation="local"`` (or ``ACTUATOR_PYTHON_EXEC_DOCKER=local``) to
+select local mode explicitly.
 
-**What the code can reach (default local mode).** Without Docker isolation, it runs with the
-user's account and permissions: it can read, change or delete anything that account can (the
-dataset, saved tokens, Actuator's own installed files), use the network and signal the user's
-other processes. It can import Actuator and read the built-in tasks' expected values, so on those
-tasks it can score by looking answers up instead of solving them; a dataset's own tests are in its
-file, which it can read too. A file it changes takes effect wherever that file is loaded next: in
-every later run, and in the running one when the run first loads that file afterwards (a training
-run first loads ``torch.utils.serialization`` when it saves). So it can change how later answers
-are scored, or run anything as the user. As root it runs as ``nobody`` (65534), an account other
-programs share: it can do what that account can, and signal that account's processes. Use local
-mode only with models and data you trust; for untrusted code, enable Docker isolation or use a
-Docker task set (``harbor:``).
+**Local mode (fallback or ``isolation="local"``).** The local child runs under Python's ``-I``
+isolated mode, strips the working directory and any editable repo checkout from ``sys.path``, pops
+``actuator`` modules from ``sys.modules``, and installs an import blocker at the front of
+``sys.meta_path`` so ``import actuator`` fails with ``ModuleNotFoundError`` while installed
+third-party packages (such as ``numpy`` or ``yaml``) remain importable. However, without Docker
+isolation the process still runs with the user's OS account and permissions: it can read, change or
+delete files that account can reach, use the network, and signal the user's other processes. As
+root it switches to ``nobody`` (65534). Use local mode only with models and data you trust; for
+untrusted code, require Docker isolation (``ACTUATOR_PYTHON_EXEC_DOCKER=1``) or use a Docker task
+set (``harbor:``).
 """
 
 from __future__ import annotations
@@ -225,7 +228,44 @@ def _confine(job):
     return "REFUSE nproc"
 
 
+class _BlockActuator:
+    @staticmethod
+    def find_spec(fullname, path=None, target=None):
+        if fullname == "actuator" or fullname.startswith("actuator."):
+            raise ModuleNotFoundError("No module named 'actuator'", name=fullname)
+        return None
+
+
+def _scrub_sys_path():
+    import os
+
+    cwd = os.path.abspath(os.getcwd())
+    kept = []
+    for entry in sys.path:
+        if not entry or entry == ".":
+            continue
+        try:
+            resolved = os.path.abspath(entry)
+        except OSError:
+            continue
+        if resolved == cwd:
+            continue
+        if (
+            os.path.isfile(os.path.join(resolved, "pyproject.toml"))
+            and os.path.isdir(os.path.join(resolved, "actuator"))
+        ):
+            continue
+        kept.append(entry)
+    sys.path[:] = kept
+    sys.path_importer_cache.clear()
+    for mod_name in list(sys.modules):
+        if mod_name == "actuator" or mod_name.startswith("actuator."):
+            sys.modules.pop(mod_name, None)
+    sys.meta_path.insert(0, _BlockActuator)
+
+
 def _main():
+    _scrub_sys_path()
     import io
     import json
     import numbers
@@ -1307,31 +1347,139 @@ def _read_results(path: str, *, max_results: int = _MAX_TESTS_PER_ROW) -> list[A
     return _parse_result_bytes(raw, max_results=max_results)
 
 
-_DOCKER_LOCAL_VALUES = frozenset({"", "0", "false", "no", "off", "local"})
+_DOCKER_AUTO_VALUES = frozenset({"", "0", "false", "no", "off", "auto"})
 _DOCKER_ENABLE_VALUES = frozenset({"1", "true", "yes", "on", "docker"})
+_DOCKER_PROBE_LOCK = threading.Lock()
+_DOCKER_PROBE_CACHE: dict[tuple[str | None, str], tuple[str | None, str | None]] = {}
+_LOCAL_FALLBACK_WARNED = False
+
+
+def _clear_docker_probe_cache() -> None:
+    """Clear cached Docker availability probes and fallback-warning state (used by tests)."""
+    global _LOCAL_FALLBACK_WARNED
+    with _DOCKER_PROBE_LOCK:
+        _DOCKER_PROBE_CACHE.clear()
+        _LOCAL_FALLBACK_WARNED = False
+
+
+def _warn_local_fallback(image: str, problem: str) -> None:
+    """Emit a loud one-time stderr warning when ``isolation='auto'`` falls back to local mode."""
+    global _LOCAL_FALLBACK_WARNED
+    with _DOCKER_PROBE_LOCK:
+        if _LOCAL_FALLBACK_WARNED:
+            return
+        _LOCAL_FALLBACK_WARNED = True
+    print(
+        f"actuator: warning: env:python-exec Docker isolation is unavailable ({problem}); "
+        "falling back to local execution with your user account's permissions (model-written "
+        "code can access files and the network). Start Docker and pull "
+        f"`{image}` to run in a container, or set {_DOCKER_ENV}=1 to require Docker fail-closed.",
+        file=sys.stderr,
+    )
 
 
 def _resolve_isolation(isolation: str | None) -> str:
-    """Resolve ``"local"`` or ``"docker"`` (off by default unless requested explicitly or via
-    :data:`_DOCKER_ENV`). Unknown values fail closed loudly instead of falling back to local."""
+    """Resolve ``"auto"``, ``"docker"``, or ``"local"`` (default ``"auto"``: Docker when
+    available, falling back to local execution with a loud one-time warning otherwise).
+    Unknown values always fail closed loudly."""
     if isolation is None:
         raw = os.environ.get(_DOCKER_ENV, "")
         norm = raw.strip().lower()
-        if norm in _DOCKER_LOCAL_VALUES:
-            return "local"
+        if norm in _DOCKER_AUTO_VALUES:
+            return "auto"
         if norm in _DOCKER_ENABLE_VALUES:
             return "docker"
+        if norm == "local":
+            return "local"
         raise ActuatorRefusal(
-            f"env:python-exec: invalid {_DOCKER_ENV}={raw!r}. Set 1/true/yes/on/docker to enable "
-            "Docker isolation, or 0/false/no/off/local (or unset) for local execution; Actuator "
-            "will not fall back to local execution."
+            f"env:python-exec: invalid {_DOCKER_ENV}={raw!r}. Set 1/true/yes/on/docker to require "
+            "Docker isolation fail-closed, auto (or unset) to use Docker when available and fall "
+            "back to local with a warning, or local for explicit local execution."
         )
     mode = str(isolation).strip().lower()
-    if mode not in ("local", "docker"):
+    if mode not in ("auto", "local", "docker"):
         raise ActuatorRefusal(
-            f"env:python-exec: unknown isolation mode {isolation!r}. Choose 'local' or 'docker'."
+            f"env:python-exec: unknown isolation mode {isolation!r}. "
+            "Choose 'auto', 'docker', or 'local'."
         )
     return mode
+
+
+def _probe_docker(image: str) -> tuple[str | None, str | None]:
+    """Process-cached probe verifying ``docker`` binary, reachable daemon, and local image.
+
+    Caches both ready and unavailable outcomes per ``(docker_bin, image)`` so scoring never runs
+    ``docker info`` before every answer and never flips isolation mode mid-run.
+    """
+    docker_bin = shutil.which("docker")
+    key = (docker_bin, image)
+    with _DOCKER_PROBE_LOCK:
+        cached = _DOCKER_PROBE_CACHE.get(key)
+        if cached is not None:
+            return cached
+    if docker_bin is None:
+        result: tuple[str | None, str | None] = (
+            None,
+            "'docker' is not installed or not on PATH",
+        )
+    else:
+        result = _run_docker_probe(docker_bin, image)
+    with _DOCKER_PROBE_LOCK:
+        _DOCKER_PROBE_CACHE[key] = result
+    return result
+
+
+def _run_docker_probe(docker_bin: str, image: str) -> tuple[str | None, str | None]:
+    try:
+        info = subprocess.run(
+            [docker_bin, "info"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"'docker info' failed ({exc})"
+    if info.returncode != 0:
+        detail = info.stderr.decode("utf-8", errors="replace").strip()[-200:]
+        return None, f"Docker daemon is not reachable ({detail or f'exit {info.returncode}'})"
+    try:
+        inspect = subprocess.run(
+            [docker_bin, "image", "inspect", image],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"'docker image inspect {image}' failed ({exc})"
+    if inspect.returncode != 0:
+        return None, f"Docker image {image!r} is not pulled locally (run `docker pull {image}`)"
+    return docker_bin, None
+
+
+def _select_runtime(
+    isolation: str | None, docker_image: str | None
+) -> tuple[str, str, str]:
+    """Return ``(effective_mode, docker_bin, image)``.
+
+    Under ``"auto"``, uses Docker whenever the daemon and image are ready and otherwise falls back
+    to ``"local"`` with a loud one-time stderr warning. Under explicit ``"docker"``, fails closed
+    and never falls back to local execution.
+    """
+    requested = _resolve_isolation(isolation)
+    if requested == "local":
+        return "local", "", ""
+    image = _resolve_docker_image(docker_image)
+    if requested == "docker":
+        return "docker", _require_docker(), image
+    docker_bin, problem = _probe_docker(image)
+    if docker_bin is not None:
+        return "docker", docker_bin, image
+    _warn_local_fallback(image, problem or "Docker is unavailable")
+    return "local", "", ""
 
 
 def _resolve_docker_image(docker_image: str | None) -> str:
@@ -1353,8 +1501,8 @@ def _require_docker() -> str:
     if docker_bin is None:
         raise ActuatorRefusal(
             "env:python-exec Docker isolation was requested, but 'docker' is not installed or not "
-            "on PATH. Install and start Docker, or unset ACTUATOR_PYTHON_EXEC_DOCKER (or pass "
-            "isolation='local') to run locally; Actuator will not fall back to local execution."
+            f"on PATH. Install and start Docker, or unset {_DOCKER_ENV} / pass isolation='local' "
+            "to run locally; explicit Docker mode never falls back to local execution."
         )
     return docker_bin
 
@@ -1571,17 +1719,17 @@ def run_python_tests(
     isolation: str | None = None,
     docker_image: str | None = None,
 ) -> ExecOutcome:
-    """Run ``code`` in a child process (or an isolated Docker container when ``isolation='docker'``
-    or ``ACTUATOR_PYTHON_EXEC_DOCKER=1``) and check ``tests`` here against the values of the
-    expressions it evaluates (the module docstring has the forms and the limits).
+    """Run ``code`` in a locked-down Docker container (automatic under default ``isolation='auto'``
+    when Docker and the image are ready, or required fail-closed when ``isolation='docker'`` /
+    ``ACTUATOR_PYTHON_EXEC_DOCKER=1``) or in a separate local child process, and check ``tests``
+    here against the values of the expressions it evaluates (the module docstring has the forms and
+    the limits).
 
     Raises :class:`~actuator.errors.ActuatorRefusal` for a test in another form, when the child's
-    limits cannot be set on this computer, or when Docker isolation is requested and Docker is
-    unavailable (never falling back to local execution).
+    limits cannot be set on this computer, or when explicit Docker isolation is requested and
+    Docker is unavailable (never falling back to local execution).
     """
-    mode = _resolve_isolation(isolation)
-    image = _resolve_docker_image(docker_image) if mode == "docker" else ""
-    docker_bin = _require_docker() if mode == "docker" else ""
+    mode, docker_bin, image = _select_runtime(isolation, docker_image)
 
     row_timeout = float(timeout)
     if not math.isfinite(row_timeout) or row_timeout <= 0:
@@ -1714,10 +1862,8 @@ def _confinement_problem(
     and scored. Asked before anything is spent, so a computer where the limits (or requested
     Docker isolation) cannot be set is refused up front rather than at the first scored answer."""
     try:
-        mode = _resolve_isolation(isolation)
-        image = _resolve_docker_image(docker_image) if mode == "docker" else None
+        mode, docker_bin, image = _select_runtime(isolation, docker_image)
         if mode == "docker":
-            docker_bin = _require_docker()
             try:
                 info = subprocess.run(
                     [docker_bin, "info"],
@@ -1730,16 +1876,16 @@ def _confinement_problem(
             except (OSError, subprocess.SubprocessError) as exc:
                 return (
                     "env:python-exec Docker isolation was requested, but 'docker info' failed "
-                    f"({exc}); start Docker or unset ACTUATOR_PYTHON_EXEC_DOCKER; Actuator will "
-                    "not fall back to local execution"
+                    f"({exc}); start Docker, or unset {_DOCKER_ENV} / pass isolation='local' to "
+                    "run locally; explicit Docker mode never falls back to local execution"
                 )
             if info.returncode != 0:
                 detail = info.stderr.decode("utf-8", errors="replace").strip()[-300:]
                 return (
                     "env:python-exec Docker isolation was requested, but the Docker daemon is "
-                    f"not reachable ({detail or f'exit {info.returncode}'}); start Docker or "
-                    "unset ACTUATOR_PYTHON_EXEC_DOCKER; Actuator will not fall back to local "
-                    "execution"
+                    f"not reachable ({detail or f'exit {info.returncode}'}); start Docker, or "
+                    f"unset {_DOCKER_ENV} / pass isolation='local' to run locally; explicit "
+                    "Docker mode never falls back to local execution"
                 )
         outcome = run_python_tests(
             "def ready():\n    return 1\n",
@@ -1747,7 +1893,7 @@ def _confinement_problem(
             timeout=10.0 if mode == "docker" else 3.0,
             memory_mb=memory_mb,
             isolation=mode,
-            docker_image=image,
+            docker_image=image or None,
         )
     except ActuatorRefusal as exc:
         return str(exc).rstrip(".")
@@ -1927,25 +2073,23 @@ _STARTER_CODING_TASKS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 
 
 class PythonExecEnvironment(RolloutEnvironment):
-    """Model-written Python run in a separate local process (or an isolated Docker container when
-    requested via ``isolation="docker"`` or ``ACTUATOR_PYTHON_EXEC_DOCKER=1``), scored by
-    unit-test pass rate.
+    """Model-written Python run in a locked-down Docker container automatically when Docker and
+    the Python image are available (falling back to a separate local process with a loud one-time
+    warning otherwise; set ``ACTUATOR_PYTHON_EXEC_DOCKER=1`` or ``isolation="docker"`` to require
+    Docker fail-closed), scored by unit-test pass rate.
 
     Every check is made in this process on the values the code's expressions produce
-    (:func:`run_python_tests`). By default the code runs locally with the user's permissions and
-    can change any file the user can, Actuator's included (the module docstring); use local mode
-    only with models and data you trust, or enable Docker isolation / Docker task sets
-    (``harbor:``) for untrusted code.
+    (:func:`run_python_tests`). Resolved isolation mode is locked once per instance so a run never
+    flips between Docker and local mid-run.
     """
 
     name = "python-exec"
     title = "Python Code"
     description = (
-        "Writes Python that runs locally with your account's permissions by default (or in an "
-        "isolated Docker container when ACTUATOR_PYTHON_EXEC_DOCKER=1 / isolation='docker' is "
-        "set), scored by how many of each task's tests it passes. Local mode can read, change or "
-        "delete your files, Actuator's included: use local mode only with models and data you "
-        "trust."
+        "Writes Python scored by how many of each task's tests it passes. Automatically runs in a "
+        "locked-down Docker container when Docker and the Python image are available, and falls "
+        "back to local execution with a warning otherwise (set ACTUATOR_PYTHON_EXEC_DOCKER=1 to "
+        "require Docker fail-closed)."
     )
     multi_turn = False
     max_turns = 1
@@ -1968,6 +2112,14 @@ class PythonExecEnvironment(RolloutEnvironment):
         self.memory_mb = memory_mb
         self.isolation = isolation
         self.docker_image = docker_image
+        self._runtime_lock = threading.Lock()
+        self._resolved_runtime: tuple[str, str, str] | None = None
+
+    def _get_runtime(self) -> tuple[str, str, str]:
+        with self._runtime_lock:
+            if self._resolved_runtime is None:
+                self._resolved_runtime = _select_runtime(self.isolation, self.docker_image)
+            return self._resolved_runtime
 
     def tasks(self) -> list[EnvironmentTask]:
         return [
@@ -2013,9 +2165,13 @@ class PythonExecEnvironment(RolloutEnvironment):
                         f"env:python-exec cannot check this test in row {number}: {_quoted(test)} "
                         f"({exc}). {_FORMS}"
                     )
+        try:
+            mode, _docker_bin, image = self._get_runtime()
+        except ActuatorRefusal as exc:
+            return str(exc).rstrip(".")
         return _confinement_problem(
-            isolation=self.isolation,
-            docker_image=self.docker_image,
+            isolation=mode,
+            docker_image=image or None,
             memory_mb=self.memory_mb,
         )
 
@@ -2036,13 +2192,14 @@ class PythonExecEnvironment(RolloutEnvironment):
             raise ActuatorRefusal(f"env:python-exec cannot read this task's tests: {exc}.") from None
         if not tests:
             return 0.0
+        mode, _docker_bin, image = self._get_runtime()
         outcome = run_python_tests(
             code,
             [str(t) for t in tests],
             timeout=self.timeout,
             per_test_timeout=self.per_test_timeout,
             memory_mb=self.memory_mb,
-            isolation=self.isolation,
-            docker_image=self.docker_image,
+            isolation=mode,
+            docker_image=image or None,
         )
         return max(0.0, min(1.0, outcome.pass_rate))

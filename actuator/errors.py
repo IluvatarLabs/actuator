@@ -95,14 +95,14 @@ setting its kind does not take; ``refused`` for any other."""
 REPOSITORY = "https://github.com/IluvatarLabs/actuator"
 """Actuator's public source; its installer (``scripts/install.sh``) installs from a clone."""
 
-PACKAGE_SOURCE = f" @ git+{REPOSITORY}.git"
+PACKAGE_SOURCE = ""
 """Where pip fetches Actuator from in every install line Actuator prints (:func:`install_command`),
-as the README's install line has it. Once the package is on PyPI this is ``""``, the one change."""
+as the README's install line has it. Empty because the package is published on PyPI."""
 
 
 def install_command(*extras: str) -> str:
     """The pip line that adds Actuator's ``extras`` here, in the README's form
-    (:data:`PACKAGE_SOURCE`): ``pip install "actuator-train[trl] @ git+https://..."``."""
+    (:data:`PACKAGE_SOURCE`): ``pip install "actuator-train[trl]"``."""
     return f'pip install "actuator-train[{",".join(extras)}]{PACKAGE_SOURCE}"'
 
 

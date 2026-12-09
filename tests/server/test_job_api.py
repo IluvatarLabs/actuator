@@ -95,6 +95,105 @@ def test_only_a_caller_with_the_key_and_on_this_computer_reaches_the_server(tmp_
         )
         assert legit.status_code == 200
         assert "access-control-allow-credentials" not in legit.headers
+
+        # Local reverse proxy (e.g. Google Colab kernel.proxyPort): loopback peer + allow_remote
+        # allows X-Forwarded-Host to match Origin for cookie-authenticated GET/POST requests,
+        # while still refusing mismatched Origins, non-loopback peers, and allow_remote=False.
+        colab_host = "abc.colab.googleusercontent.com"
+        colab_origin = f"https://{colab_host}"
+        proxy_remote = TestClient(
+            create_app(store, token=TOKEN, port=8765, allow_remote=True),
+            base_url=LOOPBACK,
+            client=("127.0.0.1", 50000),
+        )
+        assert (
+            proxy_remote.post(
+                "/v0/validate",
+                json={"source_text": "foo: bar"},
+                headers={
+                    "Host": "127.0.0.1:8765",
+                    "X-Forwarded-Host": f"{colab_host}, internal.proxy",
+                    "Origin": colab_origin,
+                    **cookie,
+                },
+            ).status_code
+            == 200
+        )
+        assert (
+            proxy_remote.get(
+                "/v0/version",
+                headers={
+                    "Host": "127.0.0.1:8765",
+                    "X-Forwarded-Host": colab_host,
+                    "Origin": colab_origin,
+                    **cookie,
+                },
+            ).status_code
+            == 200
+        )
+        assert (
+            proxy_remote.post(
+                "/v0/validate",
+                json={"source_text": "foo: bar"},
+                headers={
+                    "Host": "127.0.0.1:8765",
+                    "X-Forwarded-Host": colab_host,
+                    "Origin": "https://evil.example",
+                    **cookie,
+                },
+            ).status_code
+            == 403
+        )
+        # Non-loopback peer cannot spoof X-Forwarded-Host even with allow_remote=True.
+        non_loopback_remote = TestClient(
+            create_app(store, token=TOKEN, port=8765, allow_remote=True),
+            base_url=LOOPBACK,
+            client=("198.51.100.10", 50000),
+        )
+        assert (
+            non_loopback_remote.post(
+                "/v0/validate",
+                json={"source_text": "foo: bar"},
+                headers={
+                    "Host": "127.0.0.1:8765",
+                    "X-Forwarded-Host": colab_host,
+                    "Origin": colab_origin,
+                    **cookie,
+                },
+            ).status_code
+            == 403
+        )
+        # With allow_remote=False, X-Forwarded-Host is ignored even from loopback.
+        proxy_local = TestClient(
+            create_app(store, token=TOKEN, port=8765, allow_remote=False),
+            base_url=LOOPBACK,
+            client=("127.0.0.1", 50000),
+        )
+        assert (
+            proxy_local.post(
+                "/v0/validate",
+                json={"source_text": "foo: bar"},
+                headers={
+                    "Host": "127.0.0.1:8765",
+                    "X-Forwarded-Host": colab_host,
+                    "Origin": colab_origin,
+                    **cookie,
+                },
+            ).status_code
+            == 403
+        )
+        assert (
+            proxy_local.get(
+                "/v0/version",
+                headers={
+                    "Host": "127.0.0.1:8765",
+                    "X-Forwarded-Host": colab_host,
+                    "Origin": colab_origin,
+                    **cookie,
+                },
+            ).status_code
+            == 401
+        )
     finally:
         store.close()
 
@@ -266,3 +365,104 @@ def test_symlinked_uploads_root_and_entry_never_touch_the_target(tmp_path):
         assert precious.read_text(encoding="utf-8") == "do not delete\n"
     finally:
         store_b.close()
+
+
+def test_abliteration_is_locked_server_side_until_enabled_in_settings(tmp_path, monkeypatch):
+    """Refusal removal (abliteration) and its heretic add-on must be refused server-side while
+    ``allow_abliteration`` is off, and unlock immediately without a server restart once enabled."""
+    from actuator.server import settings as server_settings
+    from actuator.server.addons import AddonManager
+
+    monkeypatch.delenv("ACTUATOR_ALLOW_ABLITERATION", raising=False)
+    monkeypatch.setattr(server_settings, "path", lambda: tmp_path / "settings.json")
+    monkeypatch.setattr(server_settings, "_started", None)
+
+    store = JobStore(tmp_path / "jobs")
+    addons = AddonManager(store.events, command_builder=lambda _spec: [sys.executable, "-c", "pass"])
+    try:
+        client = TestClient(
+            create_app(store, token=TOKEN, port=8765, addon_manager=addons),
+            base_url=LOOPBACK,
+        )
+
+        # Locked by default (no restart flag, no pending state).
+        initial = client.get("/v0/settings", headers=AUTH)
+        assert initial.status_code == 200
+        abl = initial.json()["allow_abliteration"]
+        assert abl == {
+            "value": False,
+            "saved": None,
+            "set_by": None,
+            "missing": False,
+            "pending": False,
+        }
+
+        refused_job = client.post(
+            "/v0/jobs",
+            json={"kind": "abliterate", "model": "Qwen/Qwen3-0.6B"},
+            headers=AUTH,
+        )
+        assert refused_job.status_code == 400
+        assert refused_job.json()["error"]["code"] == "abliteration_locked"
+
+        heretic = next(
+            a for a in client.get("/v0/addons", headers=AUTH).json()["addons"] if a["name"] == "heretic"
+        )
+        assert heretic["locked"] is True
+        assert heretic["locked_reason"]
+        assert heretic["available"] is True
+
+        refused_addon = client.post("/v0/addons/heretic/install", headers=AUTH)
+        assert refused_addon.status_code == 400
+        assert refused_addon.json()["error"]["code"] == "addon_locked"
+
+        # Non-boolean values are refused cleanly.
+        bad_type = client.post("/v0/settings", json={"allow_abliteration": "yes"}, headers=AUTH)
+        assert bad_type.status_code == 400
+
+        # Enabling takes effect immediately (pending=False) and unlocks both endpoints.
+        enabled = client.post("/v0/settings", json={"allow_abliteration": True}, headers=AUTH)
+        assert enabled.status_code == 200
+        assert enabled.json()["allow_abliteration"]["value"] is True
+        assert enabled.json()["allow_abliteration"]["saved"] is True
+        assert enabled.json()["allow_abliteration"]["pending"] is False
+
+        heretic_open = next(
+            a for a in client.get("/v0/addons", headers=AUTH).json()["addons"] if a["name"] == "heretic"
+        )
+        assert heretic_open["locked"] is False
+        assert heretic_open["locked_reason"] is None
+
+        addon_ok = client.post("/v0/addons/heretic/install", headers=AUTH)
+        assert addon_ok.status_code == 200
+
+        # Job submission passes the lock check (may still hit engine check if uninstalled, never lock).
+        monkeypatch.setattr("actuator.server.jobs.refuse_unequipped", lambda *_a, **_kw: None)
+        monkeypatch.setattr(store, "_run", lambda _job: None)
+        job_ok = client.post(
+            "/v0/jobs",
+            json={"kind": "abliterate", "model": "Qwen/Qwen3-0.6B"},
+            headers=AUTH,
+        )
+        assert job_ok.status_code == 201
+
+        # Turning off re-locks immediately without restart.
+        disabled = client.post("/v0/settings", json={"allow_abliteration": False}, headers=AUTH)
+        assert disabled.status_code == 200
+        assert disabled.json()["allow_abliteration"]["value"] is False
+        assert disabled.json()["allow_abliteration"]["pending"] is False
+
+        assert (
+            client.post(
+                "/v0/jobs",
+                json={"kind": "abliterate", "model": "Qwen/Qwen3-0.6B"},
+                headers=AUTH,
+            ).json()["error"]["code"]
+            == "abliteration_locked"
+        )
+        assert (
+            client.post("/v0/addons/heretic/install", headers=AUTH).json()["error"]["code"]
+            == "addon_locked"
+        )
+    finally:
+        store.close()

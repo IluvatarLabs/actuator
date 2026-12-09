@@ -97,6 +97,18 @@
       "note": "Clean dense 7B instruct checkpoint with strong formatting adherence and wide deployment support."
     },
     {
+      "id": "google/gemma-4-E4B-it",
+      "name": "Gemma 4 E4B Instruct",
+      "revision": "main",
+      "parameters": 7996156490,
+      "size_label": "8B",
+      "tasks": ["vision", "chat", "general"],
+      "hardware": ["cuda"],
+      "peak_memory_gib": 18.8,
+      "gated": false,
+      "note": "Google Gemma 4 E4B multimodal model with native logit softcapping; strong 16-24 GB GPU choice."
+    },
+    {
       "id": "meta-llama/Llama-3.1-8B-Instruct",
       "name": "Llama 3.1 8B Instruct",
       "revision": "main",
@@ -133,6 +145,18 @@
       "note": "High-accuracy vision-language model for charts, screenshots, tables, and document OCR."
     },
     {
+      "id": "Qwen/Qwen3.5-9B",
+      "name": "Qwen 3.5 9B",
+      "revision": "main",
+      "parameters": 9653104368,
+      "size_label": "9.7B",
+      "tasks": ["vision", "chat", "documents"],
+      "hardware": ["cuda"],
+      "peak_memory_gib": 22.1,
+      "gated": false,
+      "note": "Hybrid linear-attention multimodal model for text, vision, and long-context tasks on 16-24 GB GPUs."
+    },
+    {
       "id": "Qwen/Qwen3-14B",
       "name": "Qwen 3 14B",
       "revision": "main",
@@ -143,6 +167,42 @@
       "peak_memory_gib": 31.4,
       "gated": false,
       "note": "High-capacity single-GPU model for 16-24 GB QLoRA cards and 48 GB+ Apple Silicon Macs."
+    },
+    {
+      "id": "openai/gpt-oss-20b",
+      "name": "GPT-OSS 20B",
+      "revision": "main",
+      "parameters": 20914757184,
+      "size_label": "20.9B MoE",
+      "tasks": ["reasoning", "coding", "general"],
+      "hardware": ["cuda"],
+      "peak_memory_gib": 44.4,
+      "gated": false,
+      "note": "Open-weight 21B Mixture-of-Experts model (3.6B active) accelerated by Actuator's fused MoE fastpath."
+    },
+    {
+      "id": "Qwen/Qwen3.5-27B",
+      "name": "Qwen 3.5 27B",
+      "revision": "main",
+      "parameters": 27781427952,
+      "size_label": "27.8B",
+      "tasks": ["vision", "reasoning", "coding"],
+      "hardware": ["cuda"],
+      "peak_memory_gib": 58.9,
+      "gated": false,
+      "note": "High-capacity hybrid linear-attention multimodal model for 24-48 GB QLoRA GPUs and multi-GPU nodes."
+    },
+    {
+      "id": "Qwen/Qwen3-30B-A3B",
+      "name": "Qwen 3 30B-A3B",
+      "revision": "main",
+      "parameters": 30532122624,
+      "size_label": "30.5B MoE",
+      "tasks": ["chat", "reasoning", "coding"],
+      "hardware": ["mps", "cuda"],
+      "peak_memory_gib": 72.0,
+      "gated": false,
+      "note": "Open-weight 30B Mixture-of-Experts model (3.3B active) with strong coding and reasoning efficiency."
     },
     {
       "id": "Qwen/Qwen3-32B",

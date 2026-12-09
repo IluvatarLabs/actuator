@@ -56,6 +56,7 @@ class AddonSpec:
     packages: tuple[str, ...]
     linux_modules: tuple[str, ...] = ()
     unavailable: Callable[[], str | None] | None = None
+    locked: Callable[[], str | None] | None = None
     program: Callable[[], Path] | None = None
     """A program in an environment of its own (``engine.program``), which the add-on makes
     and fills from ``packages`` or Actuator's extra named as the add-on, as ``scripts/install.sh``
@@ -74,6 +75,15 @@ def _linux_x86_64_only(title: str) -> Callable[[], str | None]:
         )
 
     return _check
+
+
+def _abliteration_locked() -> str | None:
+    """Lock ``heretic`` behind ``allow_abliteration`` in Settings."""
+    from actuator.server import settings
+
+    if settings.abliteration_allowed():
+        return None
+    return settings.ABLITERATION_LOCKED_REASON
 
 
 ADDON_CATALOG: tuple[AddonSpec, ...] = (
@@ -100,6 +110,7 @@ ADDON_CATALOG: tuple[AddonSpec, ...] = (
         category="Transforms",
         modules=(),
         packages=(heretic.INSTALL_SPEC,),
+        locked=_abliteration_locked,
         # Its own environment: heretic holds Optuna below 5 and the engine's search needs 5.
         program=heretic.program,
     ),
@@ -505,6 +516,8 @@ class AddonManager:
             "status": status,
             "available": True,
             "unavailable_reason": None,
+            "locked": False,
+            "locked_reason": None,
             "packages": engine.requirements() or [],
             "install_id": record.install_id if record else None,
             "error": record.error if record and not installed else None,
@@ -526,6 +539,7 @@ class AddonManager:
             rec = records.get(spec.name)
             status = "installed" if installed else (rec.status if rec else "not_installed")
             reason = spec.unavailable() if spec.unavailable is not None else None
+            locked_reason = spec.locked() if spec.locked is not None else None
             result.append(
                 {
                     "name": spec.name,
@@ -537,6 +551,8 @@ class AddonManager:
                     "status": status,
                     "available": reason is None,
                     "unavailable_reason": reason,
+                    "locked": locked_reason is not None,
+                    "locked_reason": locked_reason,
                     "packages": list(spec.packages)
                     if spec.packages or spec.program is None
                     else engine.requirements(extra=spec.name) or [],
@@ -589,6 +605,10 @@ class AddonManager:
             raise ActuatorRefusal(
                 f"Unknown add-on {name!r}; available add-ons are {sorted(ADDONS_BY_NAME)}"
             )
+        if spec.locked is not None:
+            locked_reason = spec.locked()
+            if locked_reason is not None:
+                raise ActuatorRefusal(locked_reason, code="addon_locked")
         if spec.unavailable is not None:
             reason = spec.unavailable()
             if reason is not None:

@@ -355,6 +355,30 @@ function toOllama(job: JobSummary): boolean {
   return job.kind === "export" && Boolean(job.artifact) && typeof (job.request || {}).ollama === "string";
 }
 
+const EXPORT_FOLDERS = new Set(["export-native", "export-adapter"]);
+
+/** The test or benchmark name of a judging (`eval`) job from its request, or null. */
+function evalTestName(job: JobSummary): string | null {
+  const req = (job.request || {}) as Record<string, unknown>;
+  const data = req.data;
+  if (typeof data === "string" && data.trim()) {
+    const trimmed = data.trim();
+    if (trimmed.startsWith("example:")) return "Sample";
+    const leaf = lastPart(trimmed.split("@")[0]);
+    const stem = leaf.replace(/\.[^.]+$/, "");
+    if (stem && stem !== "source") return stem;
+  }
+  for (const key of ["pack", "eval"] as const) {
+    const raw = req[key];
+    const items = Array.isArray(raw) ? raw : typeof raw === "string" ? [raw] : [];
+    const names = items
+      .filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+      .map((v) => v.trim());
+    if (names.length > 0) return names.join(", ");
+  }
+  return null;
+}
+
 /** What removing `job` deletes, said before "This cannot be undone.": the job itself (a run's
  * folder, or one export, push or judging) and every job that belongs to it (`belongsTo`), all
  * of which the server removes with it. The server deletes only each job's folder in the folder
@@ -400,8 +424,16 @@ export function removalWords(job: JobSummary, jobs: JobSummary[], runsFolder: st
     away ? `${away === 1 ? "One of its exports was" : `${away} of its exports were`} saved outside the folder your projects are kept in, so what ${away === 1 ? "it" : "they"} saved stays.` : null,
   ];
   // A judging has its own row in its project's table: it is named by that row, so the person sees
-  // that the row goes too.
-  const rows = judged.map((j) => `${j.project !== job.project ? `${j.project} · ` : ""}${runName(j)}`);
+  // that the row goes too (never by an internal export folder name like `export-native`).
+  const rows = judged.map((j) => {
+    const label =
+      j.project && j.project !== job.project
+        ? EXPORT_FOLDERS.has(j.project)
+          ? evalTestName(j)
+          : j.project
+        : null;
+    return `${label ? `${label} · ` : ""}${runName(j)}`;
+  });
   const also = [
     rows.length ? `${listed(rows)}, ${rows.length === 1 ? "its judging on another test" : "its judgings on other tests"}` : null,
     exportsWords(made.filter((j) => j.kind === "export" && !outside(j))),

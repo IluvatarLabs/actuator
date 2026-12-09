@@ -278,8 +278,45 @@ def batch_size_for(profile: RuntimeProfile, pack: str) -> int:
     return 1 if pack in profile.grammar_schemas else profile.batch
 
 
+def _reads_thinking(tokenizer: Any) -> bool:
+    """Whether ``tokenizer``'s chat template reads ``enable_thinking``, using transformers'
+    template variable inspection (same rule as ``adapters/trl/appliance.reads_thinking``)."""
+    template = getattr(tokenizer, "chat_template", None)
+    if isinstance(template, dict):
+        template = template.get("default")
+    if not template:
+        return False
+    try:
+        from transformers.utils.chat_template_utils import _get_template_variables
+
+        return "enable_thinking" in _get_template_variables(template)
+    except ImportError:
+        return "enable_thinking" in str(template)
+    except Exception:  # noqa: BLE001 - unreadable/custom template: leave thinking unset
+        return False
+
+
+def _apply_chat_template(
+    tokenizer: Any,
+    turns: Any,
+    *,
+    enable_thinking: bool | None = None,
+    **kwargs: Any,
+) -> Any:
+    """Apply ``tokenizer``'s chat template, passing ``enable_thinking`` only when supported."""
+    if enable_thinking is not None and _reads_thinking(tokenizer):
+        try:
+            return tokenizer.apply_chat_template(turns, enable_thinking=enable_thinking, **kwargs)
+        except TypeError:
+            pass
+    return tokenizer.apply_chat_template(turns, **kwargs)
+
+
 def generate_rows(
-    model: Any, tokenizer: Any, packs: Mapping[str, ProbePack], profile: RuntimeProfile,
+    model: Any,
+    tokenizer: Any,
+    packs: Mapping[str, ProbePack],
+    profile: RuntimeProfile,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Same generation profile for in-memory stage scoring and independent serving.
 
@@ -314,10 +351,14 @@ def generate_rows(
         # A pack asked in chat form (``ProbePack.chat``: refusals) is, where the model has a
         # chat template, whatever the profile says: an assistant declines only in its own form.
         if profile.apply_chat_template or (chat and tokenizer.chat_template is not None):
-            return list(tokenizer.apply_chat_template(
-                [{"role": "user", "content": probe.text}], add_generation_prompt=True,
-                tokenize=True, return_dict=True,
-            )["input_ids"])
+            return list(
+                tokenizer.apply_chat_template(
+                    [{"role": "user", "content": probe.text}],
+                    add_generation_prompt=True,
+                    tokenize=True,
+                    return_dict=True,
+                )["input_ids"]
+            )
         return list(tokenizer(probe.text, truncation=False)["input_ids"])
 
     def generate(name, probes):
@@ -368,6 +409,7 @@ def chat_completer(
     *,
     batch_size: int | None = None,
     sampling: Mapping[str, Any] | None = None,
+    enable_thinking: bool | None = None,
 ) -> Callable[[Sequence[Any], int], list[str]]:
     """``complete(prompts, seed)``: each prompt as one user turn (or, given as chat turns, as
     those turns) through the tokenizer's chat template, answered with the model's own sampling
@@ -413,8 +455,13 @@ def chat_completer(
     def encode(prompt: Any) -> list[int]:
         turns = prompt if isinstance(prompt, list) else [{"role": "user", "content": prompt}]
         return list(
-            tokenizer.apply_chat_template(
-                turns, add_generation_prompt=True, tokenize=True, return_dict=True
+            _apply_chat_template(
+                tokenizer,
+                turns,
+                enable_thinking=enable_thinking,
+                add_generation_prompt=True,
+                tokenize=True,
+                return_dict=True,
             )["input_ids"]
         )
 

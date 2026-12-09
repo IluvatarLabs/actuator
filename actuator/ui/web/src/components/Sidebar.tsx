@@ -35,19 +35,22 @@ export function machineName(doctor: DoctorReport | null): string | null {
     return gpus.length > 1 ? `${gpus.length} × ${name}` : name;
   }
   if (doctor.device === "mps") return "Apple silicon";
-  if (doctor.device === "cpu") return "No graphics card";
+  if (doctor.device === "cpu") {
+    if (doctor.other_gpu === "rocm") return "AMD ROCm GPU";
+    if (doctor.other_gpu === "xpu") return "Intel XPU";
+    return "Processor";
+  }
   return doctor.device ? doctor.device.toUpperCase() : null;
 }
 
 /** What a person is told, and keeps seeing, where training runs on the processor: the server
- * found no graphics card it can train on (no NVIDIA card or driver, or every card hidden from
- * it), so not on a Mac. `null` everywhere else. `short` is the line a training run's screen
- * shows. */
+ * found no supported GPU it can train on (not Apple silicon, NVIDIA, AMD ROCm, or Intel XPU).
+ * `null` everywhere else. `short` is the line a training run's screen shows. */
 export function processorNote(doctor: DoctorReport | null, short = false): string | null {
-  if (doctor?.device !== "cpu") return null;
+  if (doctor?.device !== "cpu" || doctor.other_gpu) return null;
   return short
-    ? "Training on the processor (no graphics card found), so this is slow."
-    : "Training here runs on the processor: Actuator found no graphics card it can train on. It works, but it is slow, and it is not recommended for more than the sample or the smallest model. For real training, use a computer with an NVIDIA graphics card or an Apple silicon Mac.";
+    ? "Training on the processor (no supported GPU), so this is slow."
+    : "Training here runs on the processor: Actuator found no supported GPU it can train on. It works, but it is slow, and it is not recommended for more than the sample or the smallest model. For real training, use a computer with an NVIDIA graphics card, an Apple silicon Mac, or another supported GPU.";
 }
 
 /** The memory a run trains in: each graphics card's ("24 GiB each"), never the cards' added

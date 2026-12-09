@@ -2,7 +2,7 @@
 # Replace the two model paths below with your own merged checkpoints or Hub model IDs.
 #
 # Install merge extra:
-#   pip install "actuator-train[merge] @ git+https://github.com/IluvatarLabs/actuator.git"
+#   pip install "actuator-train[merge]"
 # Merge full checkpoints (export any LoRA adapter run first):
 #   actuator export runs/qwen3-8b-lora --merged --out runs/qwen3-8b-lora/merged
 # Run (automatically judges the merged model against both input models):

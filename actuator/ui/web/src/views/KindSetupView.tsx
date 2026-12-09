@@ -166,11 +166,12 @@ function ExamplesFile({ label, value, onValue }: { label: string; value: { path:
 
 /** The setup for each other kind of run, and the recipe catalog. */
 export function KindSetupView({ kind, project: initialProject, from }: KindSetupViewProps) {
-  const { client, jobs, catalog, recipes, usable, go, upsertJob, doctor } = useApp();
+  const { client, jobs, catalog, recipes, usable, go, upsertJob, doctor, settings: appSettings } = useApp();
+  const abliterationLocked = kind === "abliterate" && appSettings?.allow_abliteration?.value !== true;
   const again = kind === "recipe" && from ? jobs.find((j) => j.id === from) ?? null : null;
   const meta = KINDS[kind];
   // A recipe file is run as written; every other kind's settings come from the server's list.
-  const { options, error: optionsError } = useKindOptions(kind === "recipe" ? null : kind);
+  const { options, error: optionsError } = useKindOptions(kind === "recipe" || abliterationLocked ? null : kind);
   const listed = optionMap(options);
   const [project, setProject] = useState(initialProject ?? "");
   const [text, setText] = useState("");
@@ -227,10 +228,42 @@ export function KindSetupView({ kind, project: initialProject, from }: KindSetup
       setBusy(false);
     }
   };
-  usePrimary(meta.start, start, missing || (busy ? "Starting…" : null));
+  usePrimary(abliterationLocked ? null : meta.start, start, abliterationLocked ? "Enable Allow Refusal Removal in Settings → For Experts." : missing || (busy ? "Starting…" : null));
 
-  const catalogEntries = recipes?.catalog ?? null;
-  const fromCatalog = Boolean(recipePath && catalogEntries?.some((c) => c.path === recipePath));
+  const catalogEntries = useMemo(() => {
+    const raw = recipes?.catalog ?? null;
+    if (!raw) return null;
+    // Compatible catalog recipes first, preserving catalog order within each group.
+    return [...raw.filter((c) => c.available !== false), ...raw.filter((c) => c.available === false)];
+  }, [recipes]);
+  const chosenCatalog = recipePath ? catalogEntries?.find((c) => c.path === recipePath) ?? null : null;
+  const fromCatalog = Boolean(chosenCatalog);
+
+  if (abliterationLocked) {
+    return (
+      <div className="view view-narrow">
+        <header className="view-head">
+          <div>
+            <h1>{meta.title}</h1>
+            <p className="subline">{meta.about}</p>
+          </div>
+        </header>
+        <section className="panel stack">
+          <div className="panel-head">
+            <h2>Refusal Removal Is Locked</h2>
+          </div>
+          <p>
+            Refusal removal (abliteration) is locked by default because it modifies a model's weights to remove built-in safety refusals. To use it for authorized research and testing, enable <strong>Allow Refusal Removal (Abliteration)</strong> in <strong>Settings → For Experts</strong>.
+          </p>
+          <div className="row-actions">
+            <button type="button" className="btn btn-primary" onClick={() => go({ to: "library", page: "settings" })}>
+              Open Settings
+            </button>
+          </div>
+        </section>
+      </div>
+    );
+  }
 
   return (
     <div className="view">
@@ -326,6 +359,12 @@ export function KindSetupView({ kind, project: initialProject, from }: KindSetup
         </section>
       )}
 
+      {chosenCatalog?.available === false && chosenCatalog.hardware_note && (
+        <div className="banner banner-warn" role="note">
+          {chosenCatalog.title || chosenCatalog.id}: {chosenCatalog.hardware_note}.
+        </div>
+      )}
+
       {kind === "recipe" && catalogEntries && catalogEntries.length > 0 && (
         <section className="panel">
           <div className="panel-head">
@@ -352,6 +391,7 @@ export function KindSetupView({ kind, project: initialProject, from }: KindSetup
                   <tr key={c.id} className={recipePath === c.path ? "is-chosen" : ""}>
                     <td className="cell-text">
                       <strong>{c.title || c.id}</strong>
+                      {c.available === false && c.hardware_note && <div className="tone-warn">{c.hardware_note}</div>}
                       {c.description && <div className="muted">{c.description}</div>}
                     </td>
                     <td className="mono">{c.model}</td>

@@ -4,7 +4,7 @@
 # for colocated vLLM on a 24 GB+ card, drop `quantization: nf4` and set `use_vllm: true`.)
 #
 # Install RL extra:
-#   pip install "actuator-train[cuda,rl] @ git+https://github.com/IluvatarLabs/actuator.git"
+#   pip install "actuator-train[cuda,rl]"
 # Run:
 #   actuator run recipes/catalog/rl/grpo-qwen3-4b-math-1gpu.yaml
 

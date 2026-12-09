@@ -46,7 +46,7 @@ from actuator.eval.stats import (
 )
 from actuator.probes.pack import PackScore
 
-__all__ = ["GateCheck", "GateVerdict", "ship_gate"]
+__all__ = ["GateCheck", "GateVerdict", "apply_canary", "ship_gate"]
 
 
 @dataclass(frozen=True)
@@ -108,6 +108,9 @@ class GateVerdict:
     verdict: str = ""
     """High-level summary verdict: ``improved`` | ``held`` | ``inconclusive`` | ``regressed`` | ``generation_warning``."""
 
+    canary_regressed: bool = False
+    """True when the general-capability forgetting canary ran and significantly regressed."""
+
     def __post_init__(self) -> None:
         if not self.verdict:
             derived = _summary_verdict(self.status, self.checks)
@@ -123,6 +126,7 @@ class GateVerdict:
             "reason": self.reason,
             "tolerance": self.tolerance,
             "alpha": self.alpha,
+            **({"canary_regressed": True} if self.canary_regressed else {}),
             "checks": [c.as_dict() for c in self.checks],
         }
 
@@ -233,6 +237,104 @@ def ship_gate(
             )
 
     return _verdict(tuple(checks), tolerance, alpha, strict_gate=strict_gate)
+
+
+def apply_canary(gate: GateVerdict, canary: Any) -> GateVerdict:
+    """Fold an optional general-capability canary result into ``gate``.
+
+    When ``canary`` ran and ``significant_regression`` (``regressed``) is true,
+    certification is revoked, ``canary_regressed=True`` is recorded, a ``canary``
+    ``GateCheck`` is appended, the summary verdict can never read ``improved`` or
+    ``certified``, and ``strict_gate=True`` (``--strict-gate``) blocks export.
+    """
+    if canary is None:
+        return gate
+    if isinstance(canary, Mapping):
+        regressed = bool(canary.get("significant_regression") or canary.get("regressed"))
+        orig = canary.get("original") or {}
+        trained = canary.get("trained") or {}
+        orig_hits = int(orig.get("hits", 0))
+        orig_n = int(orig.get("n", 0))
+        orig_frac = float(orig.get("fraction", orig_hits / orig_n if orig_n else 0.0))
+        tr_hits = int(trained.get("hits", 0))
+        tr_n = int(trained.get("n", 0))
+        tr_frac = float(trained.get("fraction", tr_hits / tr_n if tr_n else 0.0))
+        delta = float(canary.get("delta", tr_frac - orig_frac))
+        stats = dict(canary.get("statistics") or {})
+    else:
+        regressed = bool(
+            getattr(canary, "significant_regression", False) or getattr(canary, "regressed", False)
+        )
+        orig_obj = getattr(canary, "original", None)
+        tr_obj = getattr(canary, "trained", None)
+        orig_hits = int(getattr(orig_obj, "hits", 0))
+        orig_n = int(getattr(orig_obj, "n", 0))
+        orig_frac = float(getattr(orig_obj, "fraction", orig_hits / orig_n if orig_n else 0.0))
+        tr_hits = int(getattr(tr_obj, "hits", 0))
+        tr_n = int(getattr(tr_obj, "n", 0))
+        tr_frac = float(getattr(tr_obj, "fraction", tr_hits / tr_n if tr_n else 0.0))
+        delta = float(getattr(canary, "delta", tr_frac - orig_frac))
+        stats = dict(getattr(canary, "statistics", None) or {})
+    if not regressed:
+        return gate
+
+    p_one = stats.get("p_one_sided")
+    p_clause = (
+        f", exact one-sided p={float(p_one):.3g}"
+        if isinstance(p_one, (int, float))
+        else ""
+    )
+    score_text = f"{orig_hits}/{orig_n} -> {tr_hits}/{tr_n} ({100.0 * delta:+.1f}%{p_clause})"
+    canary_check = GateCheck(
+        probe="canary",
+        reference=orig_frac,
+        final=tr_frac,
+        delta=delta,
+        verdict="regressed",
+        reason=f"canary regressed: general skills dropped from {score_text}",
+        statistics=stats or None,
+    )
+    existing = tuple(c for c in gate.checks if c.probe != "canary")
+    checks = (*existing, canary_check)
+    task_improved = any(c.improved for c in existing)
+    p_short = f", p={float(p_one):.3g}" if isinstance(p_one, (int, float)) else ""
+    headline = (
+        f"Better on your examples, but forgot general skills "
+        f"(canary regressed: {orig_hits}/{orig_n} -> {tr_hits}/{tr_n}{p_short})"
+        if task_improved
+        else f"General skills regressed significantly "
+        f"(canary: {orig_hits}/{orig_n} -> {tr_hits}/{tr_n}{p_short})"
+    )
+    if gate.strict_gate:
+        return GateVerdict(
+            status="blocked",
+            certified=False,
+            blocks_export=True,
+            reason=f"EXPORT BLOCKED — {headline}.",
+            checks=checks,
+            tolerance=gate.tolerance,
+            alpha=gate.alpha,
+            strict_gate=True,
+            verdict="regressed",
+            canary_regressed=True,
+        )
+    status = gate.status if gate.status in ("blocked", "generation_warning") else "regressed"
+    return GateVerdict(
+        status=status,
+        certified=False,
+        blocks_export=gate.blocks_export,
+        reason=(
+            f"NOT CERTIFIED (canary regression warning) — {headline}. "
+            "Export proceeds so you can inspect the artifact; pass --strict-gate to block "
+            "export automatically on regressions."
+        ),
+        checks=checks,
+        tolerance=gate.tolerance,
+        alpha=gate.alpha,
+        strict_gate=False,
+        verdict="regressed",
+        canary_regressed=True,
+    )
 
 
 def _moved(better: int, worse: int, alpha: float) -> str:

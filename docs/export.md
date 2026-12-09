@@ -99,7 +99,7 @@ actuator push runs/my-run --repo your-username/my-model
 Actuator runs your `mergekit` YAML unchanged, writes the merged checkpoint to `DIR/model`, and automatically judges the merge against **every input parent model** (on `format-invariants` by default, or on your own `--data` rows):
 
 ```bash
-pip install "actuator-train[merge] @ git+https://github.com/IluvatarLabs/actuator.git"
+pip install "actuator-train[merge]"
 
 # The recipe's second model is a trained run exported whole; edit its model paths to your own
 actuator export runs/qwen3-8b-lora --merged --out runs/qwen3-8b-lora/merged
@@ -119,7 +119,7 @@ Ready-to-edit SLERP and TIES configs ship in [examples/merge/](../examples/READM
 
 Remove over-refusals with `heretic` and get an honest side-by-side Verdict showing refusal-rate drop, KL divergence from the original model, and whether format-following or your `--data` task accuracy degraded:
 
-`actuator abliterate` runs heretic from an environment of its own beside Actuator. Install Refusal Removal from the desktop app, or make an Actuator environment that has it with the installer and run that environment's `actuator`:
+`actuator abliterate` runs heretic from an environment of its own beside Actuator. In Actuator Studio / the desktop app, Refusal Removal and its add-on are locked by default behind **Settings › For Experts → Allow Refusal Removal** (explicit CLI invocation via `actuator abliterate` remains available directly to CLI users). Enable it in Studio Settings to install the add-on there, or make an Actuator environment that has it with the installer and run that environment's `actuator`:
 
 ```bash
 git clone https://github.com/IluvatarLabs/actuator && cd actuator && sh scripts/install.sh --source . --with-heretic

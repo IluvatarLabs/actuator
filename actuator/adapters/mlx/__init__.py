@@ -12,8 +12,17 @@ in its torch measurement process. With ``quantization: affine4`` (QLoRA) the ada
 4-bit copy of the base that ``python -m mlx_lm convert --quantize`` makes, and is fused onto the
 16-bit base, so the gate, chat and export get 16-bit weights. Each loss report the trainer
 prints becomes a row of ``<run>/metrics.jsonl``. The trainer's rows, config, 4-bit copy and
-adapter live in a temporary directory removed when the fuse is done, as the TRL engine's
-checkpoints do: only the fused model is written under the run, where the gate exports or
+working adapter live in a temporary directory removed when the fuse is done; when
+``training.save_steps`` is enabled (the default), rolling adapter checkpoints are persisted
+atomically under ``<run>/checkpoints/checkpoint-<step>/`` (with ``adapters.safetensors``,
+``adapter_config.json``, ``trainer_state.json``, and for SFT ``optimizer.safetensors``) and
+rotated by ``training.save_total_limit``, so ``actuator resume`` can resume an interrupted Mac
+run with exact batch-order (SFT) and learning-rate continuation (restoring optimizer state on SFT,
+or recording ``optimizer_state: "restarted"`` and ``batch_order: "reseeded"`` on DPO/ORPO/GRPO). On SFT (``mlx-lm``), the child trainer checks ``<run>/stop`` on every optimizer-step boundary
+via ``mlx_lm.tuner.trainer.train``'s public ``iterate_batches`` parameter, breaking cleanly,
+saving the checkpoint, and fusing/judging it as a stopped-and-kept run (DPO, ORPO and GRPO run
+``mlx-lm-lora`` to completion without checking ``<run>/stop``). Only
+the fused model is written under the run as ``export-native.scoring``, where the gate exports or
 removes it.
 
 Nothing imports ``mlx``, ``mlx_lm`` or ``mlx_lm_lora`` in this process: ``actuator train`` asks
@@ -79,9 +88,11 @@ if TYPE_CHECKING:
     from actuator.recipes.schema import ApplianceRecipe
 
 __all__ = [
+    "CHECKPOINTS_DIR",
     "MLX_CANNOT",
     "MLX_HARD_UNSUPPORTED",
     "MLX_IGNORED_KEYS",
+    "STOP_FILE",
     "evaluate_heldout",
     "evaluate_pair",
     "grpo_rewards",
@@ -95,13 +106,21 @@ __all__ = [
     "train_to_artifact",
 ]
 
+CHECKPOINTS_DIR = "checkpoints"
+"""Where an MLX run with ``training.save_steps`` persists rolling adapter checkpoints."""
+
+STOP_FILE = "stop"
+"""The file ``<run>/stop`` checked on every optimizer-step boundary by MLX SFT for Stop-and-Keep."""
+
+_CHECKPOINT_DIR = re.compile(r"^checkpoint-(\d+)$")
+_MLX_CKPT_FILE = re.compile(r"^(\d+)_adapters\.safetensors$")
+
 MLX_IGNORED_KEYS: dict[str, str] = {
     "use_liger_kernel": "CUDA-only Triton kernels; ignored on Apple Silicon MLX",
     "expandable_segments": "CUDA memory allocator setting; ignored on Apple Silicon unified memory",
     "activation_offloading": "CUDA host-offload setting; Apple Silicon uses unified memory",
     "packing": "ignored on mlx-lm (trains un-packed sequences natively)",
     "padding_free": "CUDA FlashAttention varlen setting; ignored on mlx-lm",
-    "save_total_limit": "checkpoint rotation is not enforced by mlx-lm; ignored",
     "report_to": "external logger integrations are ignored by mlx-lm (metrics.jsonl is still written)",
     "enable_thinking": "template thinking toggle is left to the model's chat template on mlx-lm",
     "chat_template": "custom chat template cloning is left to the tokenizer on mlx-lm",
@@ -238,10 +257,24 @@ revision, ``lora.py:347-351``)."""
 _CHILD = """\
 import importlib
 import json
+import os
 import sys
 
 try:
-    importlib.import_module(sys.argv.pop(1)).main()
+    mod = importlib.import_module(sys.argv.pop(1))
+    step_offset = int(os.environ.get("ACTUATOR_MLX_STEP_OFFSET") or "0")
+    if step_offset > 0 and hasattr(mod, "build_schedule"):
+        import mlx.core as mx
+
+        _orig_build = mod.build_schedule
+        _off = mx.array(step_offset, dtype=mx.uint64)
+
+        def _shifted_build(schedule_config, _orig=_orig_build, _offset=_off):
+            base = _orig(schedule_config)
+            return lambda step, _f=base, _o=_offset: _f(step + _o)
+
+        mod.build_schedule = _shifted_build
+    mod.main()
 except Exception as exc:
     from actuator.errors import plain_error, refusal_record
 
@@ -255,9 +288,400 @@ except Exception as exc:
 command's own arguments): mlx-lm's CLI entry, ``mlx_lm.cli``, as ``python -m mlx_lm`` runs it
 (``__main__.py``, ``cli.py:7-45``), or mlx-lm-lora's trainer, ``mlx_lm_lora.train``, as its
 ``mlx_lm_lora.train`` command runs it (mlx-lm-lora 5.10.2 ``entry_points.txt``,
-``train.py:1478-1525``). A failure the user can fix (out of memory, a full disk) is told in the
+``train.py:1478-1525``). When ``ACTUATOR_MLX_STEP_OFFSET`` is positive on a resumed
+``mlx_lm_lora.train`` run, ``build_schedule`` evaluates the full-run schedule at global step
+``step + step_offset``. A failure the user can fix (out of memory, a full disk) is told in the
 one plain sentence every Actuator process uses (``actuator.errors.plain_error``), on its last
 stderr line, exit 2: the channel the measurement process uses."""
+
+_SFT_CHILD = """\
+import json
+import os
+import sys
+import types
+from pathlib import Path
+
+
+def _main() -> None:
+    os.environ["TOKENIZERS_PARALLELISM"] = "true"
+    spec = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+    raw_cfg = json.loads(Path(spec["config_path"]).read_text(encoding="utf-8"))
+
+    import mlx.core as mx
+    import mlx.optimizers as optim
+    import numpy as np
+    from mlx.utils import tree_flatten, tree_unflatten
+    from mlx_lm.cli_ui import make_console, print_lora_run_header, rprint
+    from mlx_lm.lora import CONFIG_DEFAULTS
+    from mlx_lm.tuner.datasets import CacheDataset, load_dataset
+    from mlx_lm.tuner.trainer import (
+        TrainingArgs,
+        TrainingCallback,
+        iterate_batches as base_iterate_batches,
+        train,
+    )
+    from mlx_lm.tuner.utils import (
+        build_schedule,
+        linear_to_lora_layers,
+        print_trainable_parameters,
+    )
+    from mlx_lm.utils import load, save_config
+
+    from actuator.adapters.mlx import _collect_scratch_checkpoints, _promote_checkpoint
+    from actuator.errors import ActuatorRefusal
+
+    merged = dict(CONFIG_DEFAULTS)
+    for k, v in raw_cfg.items():
+        if v is not None or k not in merged:
+            merged[k] = v
+    args = types.SimpleNamespace(**merged)
+
+    np.random.seed(args.seed)
+    mx.random.seed(args.seed)
+
+    rprint("Loading pretrained model")
+    model, tokenizer = load(
+        args.model,
+        tokenizer_config={"trust_remote_code": args.trust_remote_code},
+        trust_remote_code=args.trust_remote_code,
+    )
+
+    rprint("Loading datasets")
+    train_set, valid_set, _test_set = load_dataset(args, tokenizer)
+
+    rprint("Training")
+    model.freeze()
+    if args.num_layers > len(model.layers):
+        raise ValueError(
+            f"Requested to train {args.num_layers} layers "
+            f"but the model only has {len(model.layers)} layers."
+        )
+    linear_to_lora_layers(
+        model,
+        args.num_layers,
+        args.lora_parameters,
+        use_dora=(args.fine_tune_type == "dora"),
+    )
+    if args.resume_adapter_file is not None:
+        rprint(f"Loading fine-tuned weights from {args.resume_adapter_file}")
+        expected = dict(tree_flatten(model.trainable_parameters()))
+        loaded = mx.load(str(args.resume_adapter_file))
+        mismatches = []
+        for name, weight in loaded.items():
+            if name not in expected:
+                mismatches.append(f"{name} (not a trainable LoRA parameter in this model)")
+            elif weight.shape != expected[name].shape:
+                mismatches.append(
+                    f"{name} (shape {tuple(weight.shape)} != expected {tuple(expected[name].shape)})"
+                )
+        missing = sorted(set(expected) - set(loaded))
+        if missing:
+            mismatches.append(
+                f"missing {len(missing)} expected adapter tensor(s), e.g. {missing[0]}"
+            )
+        if mismatches:
+            shown = "; ".join(mismatches[:4])
+            raise ActuatorRefusal(
+                f"training.resume_from_checkpoint adapter {args.resume_adapter_file} does not "
+                f"match the recipe's model/LoRA parameters ({shown})."
+            )
+        model.load_weights(list(loaded.items()), strict=False)
+
+    if mx.distributed.init().rank() == 0:
+        print_lora_run_header(make_console(), args)
+    print_trainable_parameters(model)
+
+    adapter_path = Path(args.adapter_path)
+    adapter_path.mkdir(parents=True, exist_ok=True)
+    adapter_file = adapter_path / "adapters.safetensors"
+    save_config(vars(args), adapter_path / "adapter_config.json")
+
+    training_args = TrainingArgs(
+        batch_size=args.batch_size,
+        iters=args.iters,
+        val_batches=args.val_batches,
+        steps_per_report=args.steps_per_report,
+        steps_per_eval=args.steps_per_eval,
+        steps_per_save=args.save_every,
+        adapter_file=adapter_file,
+        max_seq_length=args.max_seq_length,
+        grad_checkpoint=args.grad_checkpoint,
+        grad_accumulation_steps=args.grad_accumulation_steps,
+    )
+
+    step_offset = int(spec.get("step_offset") or 0)
+    iter_offset = int(spec.get("iter_offset") or 0)
+    model_spec = spec.get("model_spec")
+    base_lr = build_schedule(args.lr_schedule) if args.lr_schedule else args.learning_rate
+    optimizer_name = args.optimizer.lower()
+    optimizer_config = (args.optimizer_config or {}).get(optimizer_name, {})
+    opt_classes = {
+        "adam": optim.Adam,
+        "adamw": optim.AdamW,
+        "muon": getattr(optim, "Muon", None),
+        "sgd": optim.SGD,
+        "adafactor": optim.Adafactor,
+    }
+    opt_class = opt_classes.get(optimizer_name)
+    if opt_class is None:
+        raise ValueError(f"Unsupported optimizer: {optimizer_name}")
+
+    opt_state_path = (
+        Path(spec["optimizer_state_path"]) if spec.get("optimizer_state_path") else None
+    )
+    restored_tree = None
+    restored_opt_step = None
+    if opt_state_path is not None and opt_state_path.is_file():
+        try:
+            probe_opt = opt_class(learning_rate=base_lr, **optimizer_config)
+            probe_opt.init(model.trainable_parameters())
+            expected_opt = dict(tree_flatten(probe_opt.state))
+            loaded_opt = mx.load(str(opt_state_path))
+            if (
+                set(loaded_opt.keys()) == set(expected_opt.keys())
+                and all(loaded_opt[k].shape == expected_opt[k].shape for k in expected_opt)
+                and "step" in loaded_opt
+            ):
+                restored_tree = tree_unflatten(list(loaded_opt.items()))
+                restored_opt_step = int(loaded_opt["step"].item())
+        except Exception:
+            restored_tree = None
+            restored_opt_step = None
+
+    if restored_tree is not None and restored_opt_step is not None:
+        lr_offset = max(0, step_offset - restored_opt_step)
+        optimizer_state_status = "restored"
+    else:
+        lr_offset = step_offset
+        optimizer_state_status = "restarted" if args.resume_adapter_file is not None else None
+
+    if callable(base_lr) and lr_offset > 0:
+        offset_arr = mx.array(lr_offset, dtype=mx.uint64)
+        lr = lambda step, _f=base_lr, _off=offset_arr: _f(step + _off)
+    else:
+        lr = base_lr
+
+    opt = opt_class(learning_rate=lr, **optimizer_config)
+    if restored_tree is not None:
+        opt.state = restored_tree
+        opt.init(model.trainable_parameters())
+
+    stop_path = Path(spec["stop_file"]) if spec.get("stop_file") else None
+    ckpt_dir = Path(spec["checkpoints_dir"]) if spec.get("checkpoints_dir") else None
+    save_total_limit = spec.get("save_total_limit")
+    accumulate = max(1, int(spec.get("accumulate") or 1))
+    max_steps = int(spec.get("max_steps") or 0)
+    status_path = Path(spec["status_path"])
+    promoted: set[int] = set()
+    state = {
+        "completed_iters": 0,
+        "stopped_early": False,
+        "last_reported_iter": None,
+        "last_train_loss": None,
+    }
+
+    def _stop_requested() -> bool:
+        if stop_path is None:
+            return False
+        try:
+            return stop_path.exists()
+        except OSError:
+            return False
+
+    class _ActuatorCallback(TrainingCallback):
+        def on_train_loss_report(self, train_info: dict) -> None:
+            it = train_info.get("iteration")
+            if isinstance(it, int):
+                state["last_reported_iter"] = it
+            loss = train_info.get("train_loss")
+            if isinstance(loss, (int, float)):
+                state["last_train_loss"] = float(loss)
+
+    def _save_opt_scratch(it: int) -> None:
+        if ckpt_dir is None or not opt.state:
+            return
+        mx.eval(opt.state)
+        flat = dict(tree_flatten(opt.state))
+        if flat:
+            mx.save_safetensors(str(adapter_path / f"{it:07d}_optimizer.safetensors"), flat)
+
+    def _promote_pending() -> None:
+        if ckpt_dir is None:
+            return
+        _collect_scratch_checkpoints(
+            adapter_path,
+            ckpt_dir,
+            accumulate=accumulate,
+            step_offset=step_offset,
+            iter_offset=iter_offset,
+            max_steps=max_steps,
+            kind="sft",
+            model_spec=model_spec,
+            optimizer_name=optimizer_name,
+            save_total_limit=save_total_limit,
+            promoted=promoted,
+        )
+
+    def _stopping_iterate_batches(
+        dataset,
+        batch_size,
+        max_seq_length,
+        loop=False,
+        seed=None,
+        comm_group=None,
+    ):
+        if not loop:
+            yield from base_iterate_batches(
+                dataset=dataset,
+                batch_size=batch_size,
+                max_seq_length=max_seq_length,
+                loop=False,
+                seed=seed,
+                comm_group=comm_group,
+            )
+            return
+        if isinstance(dataset, CacheDataset):
+            len_fn = lambda idx: dataset.itemlen(idx)
+        else:
+            len_fn = lambda idx: len(dataset[idx][0])
+        idx = sorted(range(len(dataset)), key=len_fn)
+        if len(dataset) < batch_size:
+            raise ValueError(
+                f"Dataset must have at least batch_size={batch_size} examples "
+                f"but only has {len(dataset)}."
+            )
+        if comm_group is not None:
+            offset = comm_group.rank()
+            step = comm_group.size()
+        else:
+            offset = 0
+            step = 1
+        if batch_size % step != 0:
+            raise ValueError("The batch size must be divisible by the number of workers")
+        batch_idx = [
+            idx[i + offset : i + offset + batch_size : step]
+            for i in range(0, len(idx) - batch_size + 1, batch_size)
+        ]
+        # Dedicated local RNG isolated from global np.random (which mlx_lm's evaluate() mutates
+        # when a validation split is present), keeping resumed batch order bit-for-bit identical.
+        rng = np.random.RandomState(args.seed if seed is None else seed)
+        epoch_batches = len(batch_idx)
+        if iter_offset > 0 and epoch_batches > 0:
+            full_epochs, rem = divmod(iter_offset, epoch_batches)
+            for _ in range(full_epochs):
+                rng.permutation(epoch_batches)
+        else:
+            rem = 0
+        completed = 0
+        while True:
+            indices = rng.permutation(epoch_batches)
+            if rem > 0:
+                indices = indices[rem:]
+                rem = 0
+            for i in indices:
+                if completed > 0:
+                    state["completed_iters"] = completed
+                    if ckpt_dir is not None and args.save_every and completed % args.save_every == 0:
+                        _save_opt_scratch(completed)
+                        _promote_pending()
+                    if completed % accumulate == 0 and _stop_requested():
+                        state["stopped_early"] = True
+                        return
+                batch = [dataset[j] for j in batch_idx[i]]
+                if len(batch[0]) == 2:
+                    batch, offsets = zip(*batch)
+                else:
+                    offsets = [0] * len(batch)
+                lengths = [len(x) for x in batch]
+                if max(lengths) > max_seq_length:
+                    rprint(
+                        f"[WARNING] Some sequences are longer than {max_seq_length} tokens. "
+                        f"The longest sentence {max(lengths)} will be truncated to "
+                        f"{max_seq_length}. Consider pre-splitting your data to save memory."
+                    )
+                pad_to = 32
+                max_length_in_batch = 1 + pad_to * ((max(lengths) + pad_to - 1) // pad_to)
+                max_length_in_batch = min(max_length_in_batch, max_seq_length)
+                batch_arr = np.zeros((batch_size // step, max_length_in_batch), np.int32)
+                for j in range(batch_size // step):
+                    truncated_length = min(lengths[j], max_seq_length)
+                    batch_arr[j, :truncated_length] = batch[j][:truncated_length]
+                    lengths[j] = truncated_length
+                yield mx.array(batch_arr), mx.array(list(zip(offsets, lengths)))
+                completed += 1
+
+    train(
+        model=model,
+        args=training_args,
+        optimizer=opt,
+        train_dataset=CacheDataset(train_set),
+        val_dataset=CacheDataset(valid_set),
+        iterate_batches=_stopping_iterate_batches,
+        training_callback=_ActuatorCallback(),
+    )
+
+    if not state["stopped_early"]:
+        state["completed_iters"] = int(args.iters)
+        if ckpt_dir is not None and args.save_every and state["completed_iters"] % args.save_every == 0:
+            _save_opt_scratch(state["completed_iters"])
+    _promote_pending()
+    stopped_step = (
+        step_offset + state["completed_iters"] // accumulate if state["stopped_early"] else None
+    )
+    if state["stopped_early"] and ckpt_dir is not None and stopped_step is not None:
+        if adapter_file.is_file() and not (ckpt_dir / f"checkpoint-{stopped_step}").is_dir():
+            opt_final = None
+            if opt.state:
+                mx.eval(opt.state)
+                flat = dict(tree_flatten(opt.state))
+                if flat:
+                    opt_final = adapter_path / "optimizer.safetensors"
+                    mx.save_safetensors(str(opt_final), flat)
+            _promote_checkpoint(
+                adapter_file,
+                adapter_path / "adapter_config.json",
+                ckpt_dir,
+                step=stopped_step,
+                max_steps=max_steps,
+                iteration=iter_offset + state["completed_iters"],
+                kind="sft",
+                model_spec=model_spec,
+                optimizer_name=optimizer_name,
+                optimizer_state=opt_final,
+                save_total_limit=save_total_limit,
+            )
+    status_path.write_text(
+        json.dumps(
+            {
+                "completed_iters": state["completed_iters"],
+                "stopped_early": state["stopped_early"],
+                "stopped_at_step": stopped_step,
+                "last_reported_iter": state["last_reported_iter"],
+                "last_train_loss": state["last_train_loss"],
+                "optimizer_state": optimizer_state_status,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+try:
+    _main()
+except Exception as exc:
+    from actuator.errors import plain_error, refusal_record
+
+    sentence = plain_error(exc)
+    if sentence is None:
+        raise
+    print(json.dumps({"refused": sentence, "refusal": refusal_record(exc)}), file=sys.stderr)
+    sys.exit(2)
+"""
+"""The SFT child program for ``mlx-lm``: drives ``mlx_lm.tuner.trainer.train`` through its
+public ``iterate_batches`` and ``training_callback`` parameters so rolling checkpoints (including
+optimizer state) are promoted atomically under ``<run>/checkpoints/checkpoint-<step>/``, resumed
+runs replay prior epoch permutations and skip already-trained batches with exact LR-schedule
+continuation, and ``<run>/stop`` breaks cleanly at an optimizer-step boundary before ``train()``
+writes the final adapter."""
 
 _REWARDS = """\
 from mlx_lm_lora.trainer.grpo_reward_functions import register_reward_function
@@ -406,6 +830,10 @@ def mlx_unavailable(
     refused = parts_refusal(recipe.model, read_hub=read_hub)
     if refused is not None:
         raise refused
+    resume_spec = getattr(recipe.trainer_settings, "resume_from_checkpoint", None)
+    if resume_spec is not None:
+        _, accumulate = _batches(recipe)
+        _resolve_resume_checkpoint(resume_spec, recipe=recipe, accumulate=accumulate)
     experts = _experts(recipe.model, read_hub=read_hub)
     if experts is not None:
         return (
@@ -590,12 +1018,22 @@ def train_to_artifact(
     """Train ``recipe`` with mlx-lm (SFT) or mlx-lm-lora (DPO, ORPO, GRPO), fuse the adapter,
     and return ``(artifact_dir, readback)``.
 
-    ``out_dir`` is the run directory: ``metrics.jsonl`` is appended there, and the fused model
-    is written to its ``export-native.scoring`` (``flows.SCORED_EXPORT``, where the TRL
-    engine's scored bytes go, which the gate renames to the export or removes). The trainer's
-    rows, config, adapter and, under ``quantization: affine4``, the 4-bit copy of the base live
-    in a temporary directory removed once the fuse is done, so a run the gate blocks leaves no
-    adapter and no copy of the rows; a run that fails leaves no fused model either. The adapter
+    ``out_dir`` is the run directory: ``metrics.jsonl`` is appended there, rolling adapter
+    checkpoints are persisted atomically under ``<out_dir>/checkpoints/checkpoint-<step>/`` when
+    ``training.save_steps`` is enabled (rotated by ``training.save_total_limit``), and the fused
+    model is written to its ``export-native.scoring`` (``flows.SCORED_EXPORT``, where the TRL
+    engine's scored bytes go, which the gate renames to the export or removes). When
+    ``training.resume_from_checkpoint`` is set, the checkpoint's ``trainer_state.json``,
+    ``adapter_config.json``, and ``adapters.safetensors`` are validated against ``recipe`` and
+    training continues for the remaining steps with exact batch-order (SFT) and learning-rate
+    schedule continuation (restoring ``optimizer.safetensors`` on SFT when compatible, or
+    recording ``optimizer_state: "restarted"`` on DPO/ORPO/GRPO or when the optimizer changed).
+    On SFT, ``<out_dir>/stop`` is checked at every optimizer-step boundary and breaks cleanly
+    before saving and fusing the adapter. The trainer's rows, config,
+    working adapter and, under ``quantization: affine4``, the 4-bit copy of the base live in a
+    temporary directory removed once the fuse is done; a run that fails leaves no fused model
+    (while preserving any rolling checkpoints already written under ``checkpoints/`` for
+    ``actuator resume``). The adapter
     is fused onto the 16-bit base whichever base it trained on, so the artifact is de-quantized
     safetensors with the model's ``config.json``, tokenizer and generation config, under the
     original checkpoint's tensor names (checked after the fuse). ``readback`` is the receipt's
@@ -617,6 +1055,8 @@ def train_to_artifact(
             f"the mlx engine was started on {recipe.transform.dataset}, which is not a data-step "
             f"split; pipeline.refuse_before_spending refuses that before anything is spent"
         )
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
     kind, settings = recipe.transform.kind, recipe.trainer_settings
     batch, accumulate = _batches(recipe)
     train = validate(parts["train"], kind)
@@ -626,6 +1066,17 @@ def train_to_artifact(
     dev = validate(parts["dev"], kind) if "dev" in parts else None
     schedule, warmup = _schedule(recipe)
     model = pinned_snapshot(recipe.model, MLX_WEIGHTS)  # mlx-lm takes no revision
+    resume_spec = getattr(settings, "resume_from_checkpoint", None)
+    resume_file, resumed_step, resumed_iter, resume_opt_file = _resolve_resume_checkpoint(
+        resume_spec,
+        recipe=recipe,
+        accumulate=accumulate,
+        model_snapshot=model,
+    )
+    total_steps = recipe.budget.steps
+    total_iters = total_steps * accumulate
+    remaining_steps = max(0, total_steps - resumed_step)
+    remaining_iters = remaining_steps * accumulate
     trainer = "mlx-lm" if kind == "sft" else "mlx-lm-lora"
 
     kept_as_written = False
@@ -642,7 +1093,15 @@ def train_to_artifact(
             kept_as_written = True
             as_written_fn = lambda prompt: as_written(recipe, prompt)  # noqa: E731
 
-    artifact = Path(out_dir) / SCORED_EXPORT
+    save_steps = getattr(settings, "save_steps", None)
+    has_checkpoints = isinstance(save_steps, int) and save_steps > 0
+    checkpoints_dir = out_dir / CHECKPOINTS_DIR if has_checkpoints else None
+    save_total_limit = getattr(settings, "save_total_limit", None) if has_checkpoints else None
+    stopped_at: int | None = None
+    optimizer_state: str | None = None
+    batch_order: str | None = None
+
+    artifact = out_dir / SCORED_EXPORT
     try:
         with tempfile.TemporaryDirectory(prefix=f"actuator-{recipe.run.id}-mlx-") as scratch:
             work = Path(scratch)
@@ -656,7 +1115,7 @@ def train_to_artifact(
             if dev is not None and len(dev.rows) >= batch:
                 _write_rows(data / "valid.jsonl", dev, kind, as_written=as_written_fn)
             base, quantization = model, None
-            if recipe.quantization == "affine4":
+            if recipe.quantization == "affine4" and remaining_steps > 0:
                 # QLoRA: the adapter trains on mlx-lm's own 4-bit copy of the base (LoRA wraps
                 # its quantized layers as they are, tuner/utils.py:75-76) and is fused onto the
                 # 16-bit base below.
@@ -670,17 +1129,12 @@ def train_to_artifact(
             # One iteration is one batch, and the update every `accumulate` of them (mlx-lm
             # tuner/trainer.py:322-326; mlx-lm-lora trainer/dpo_trainer.py:360-366, :579-590),
             # so each of the recipe's optimizer steps is that many.
-            iters = recipe.budget.steps * accumulate
             weight_decay = settings.weight_decay or 0.0  # transformers' default
             checkpointing = bool(settings.gradient_checkpointing)  # undeclared: mlx-lm's, off
             optim_name = _OPTIM_MAP.get(settings.optim or "adamw", "adamw")
-            save_steps = getattr(settings, "save_steps", None)
             save_every = (
-                int(save_steps) * accumulate
-                if isinstance(save_steps, int) and save_steps > 0
-                else iters + 1
+                int(save_steps) * accumulate if has_checkpoints else remaining_iters + 1
             )
-            resume_file = _resolve_resume_adapter(getattr(settings, "resume_from_checkpoint", None))
             optim_cfg: dict[str, Any] = {}
             if optim_name == "adamw":
                 optim_cfg = {
@@ -705,7 +1159,7 @@ def train_to_artifact(
                     "dropout": lora.dropout,
                 },
                 "batch_size": batch,
-                "iters": iters,
+                "iters": remaining_iters,
                 "learning_rate": settings.learning_rate,
                 "lr_schedule": schedule,
                 "optimizer": optim_name,
@@ -738,7 +1192,6 @@ def train_to_artifact(
                     report_to=None,
                     project_name=None,
                 )
-                command = ["mlx_lm.cli", "lora", "--config", str(config_path)]
             else:
                 # Undeclared, TRL's default for the method (the schema's table of them), so
                 # one recipe trains with one coefficient on either engine.
@@ -748,6 +1201,10 @@ def train_to_artifact(
                 # The fuse below is mlx-lm's, onto the 16-bit base; mlx-lm-lora's own would
                 # write a fused model into the adapter directory (train.py:1448-1475).
                 config.update(train_type="lora", train_mode=kind, beta=beta, fuse=False)
+                if resume_spec is not None and resumed_step > 0:
+                    # mlx-lm-lora does not skip already-seen batches on resume; offset the seed so
+                    # resumed DPO/ORPO/GRPO draws fresh batches instead of replaying epoch 1's prefix.
+                    config["seed"] = recipe.run.seed + resumed_step
                 # A flag, not a config key: mlx-lm-lora fills from its config file only the
                 # options its parser leaves at None, and these have defaults there
                 # (train.py:1494-1503, :324-329, :468-476, :515-521).
@@ -778,15 +1235,77 @@ def train_to_artifact(
             # (lora.py:379-386; train.py:1494-1496).
             config_path.write_text(json.dumps(config, indent=1) + "\n", encoding="utf-8")
 
-            last, runtime = _train(
-                command,
-                Path(out_dir) / "metrics.jsonl",
-                trainer=trainer,
-                iters=iters,
-                accumulate=accumulate,
-                # the trainer's whole batches per pass (tuner/trainer.py:136-139)
-                per_epoch=len(train.rows) // batch,
-            )
+            if remaining_steps == 0 and resume_file is not None:
+                # Resumed from a checkpoint that already reached budget.steps: skip training and
+                # fuse the validated checkpoint adapter directly (matching TRL's 0-step resume).
+                adapters.mkdir(parents=True, exist_ok=True)
+                resume_path = Path(resume_file)
+                shutil.copy2(resume_path, adapters / "adapters.safetensors")
+                shutil.copy2(resume_path.parent / "adapter_config.json", adapters / "adapter_config.json")
+                last, runtime, stopped_at, optimizer_state = 0, 0.0, None, "not_used"
+            elif kind == "sft":
+                status_path = work / "train_status.json"
+                sft_spec_path = work / "sft_spec.json"
+                sft_spec_path.write_text(
+                    json.dumps(
+                        {
+                            "config_path": str(config_path),
+                            "stop_file": str(out_dir / STOP_FILE),
+                            "checkpoints_dir": (
+                                str(checkpoints_dir) if checkpoints_dir is not None else None
+                            ),
+                            "save_total_limit": save_total_limit,
+                            "accumulate": accumulate,
+                            "step_offset": resumed_step,
+                            "iter_offset": resumed_iter,
+                            "max_steps": total_steps,
+                            "model_spec": recipe.model,
+                            "optimizer_state_path": (
+                                str(resume_opt_file) if resume_opt_file is not None else None
+                            ),
+                            "status_path": str(status_path),
+                        },
+                        indent=1,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                last, runtime, stopped_at, optimizer_state = _train(
+                    [str(sft_spec_path)],
+                    out_dir / "metrics.jsonl",
+                    trainer=trainer,
+                    iters=remaining_iters,
+                    accumulate=accumulate,
+                    # the trainer's whole batches per pass (tuner/trainer.py:136-139)
+                    per_epoch=len(train.rows) // batch,
+                    script=_SFT_CHILD,
+                    step_offset=resumed_step,
+                    iter_offset=resumed_iter,
+                    total_iters=total_iters,
+                    status_path=status_path,
+                )
+            else:
+                last, runtime, stopped_at, _ = _train(
+                    command,
+                    out_dir / "metrics.jsonl",
+                    trainer=trainer,
+                    iters=remaining_iters,
+                    accumulate=accumulate,
+                    per_epoch=len(train.rows) // batch,
+                    step_offset=resumed_step,
+                    iter_offset=resumed_iter,
+                    total_iters=total_iters,
+                    adapters_dir=adapters,
+                    checkpoints_dir=checkpoints_dir,
+                    save_total_limit=save_total_limit,
+                    kind=kind,
+                    model_spec=recipe.model,
+                    optimizer_name=optim_name,
+                )
+                if resume_spec is not None:
+                    optimizer_state = "restarted"
+                    if resumed_step > 0:
+                        batch_order = "reseeded"
             fuse = ["mlx_lm.cli", "fuse", "--model", str(model), "--adapter-path", str(adapters)]
             _run("mlx-lm's fuse", [*fuse, "--save-path", str(artifact), "--dequantize"])
         foreign = _foreign_layout(model, artifact, recipe.model)
@@ -823,14 +1342,18 @@ def train_to_artifact(
         "max_length": settings.max_length,
         "per_device_train_batch_size": settings.per_device_train_batch_size,
         "gradient_accumulation_steps": settings.gradient_accumulation_steps,
-        "steps": None if last is None else last // accumulate,
-        "max_steps": recipe.budget.steps,
-        "iters": iters,
+        "steps": None if last is None else resumed_step + last // accumulate,
+        "max_steps": total_steps,
+        "iters": total_iters,
         "seed": recipe.run.seed,
         "optim": optim_name,
         "optimizer_class": f"mlx.optimizers.{optim_name.upper() if optim_name == 'sgd' else optim_name.title()}",
         "gradient_checkpointing": checkpointing,
         "quantization": quantization,
+        "save_steps": save_steps if has_checkpoints else None,
+        "save_total_limit": save_total_limit,
+        "resume_from_checkpoint": resume_spec,
+        "stopped": {"by": "stop_request", "step": stopped_at} if stopped_at is not None else None,
         "notes": mlx_key_notes(recipe),
         # The Apple GPU, in PyTorch's name for it: MLX trains there through Metal, and a
         # consumer that scores the artifact in torch uses the same chip.
@@ -848,6 +1371,10 @@ def train_to_artifact(
         "train_runtime_s": round(runtime, 3),
         "unmeasured": unmeasured,
     }
+    if resume_spec is not None and optimizer_state is not None:
+        readback["optimizer_state"] = optimizer_state
+    if resume_spec is not None and batch_order is not None:
+        readback["batch_order"] = batch_order
     if kind == "sft":
         readback["mask_prompt"] = mask_prompt
     else:
@@ -877,18 +1404,438 @@ def _batches(recipe: ApplianceRecipe) -> tuple[int, int]:
     return batch, accumulate
 
 
-def _resolve_resume_adapter(resume: Any) -> str | None:
-    """Resolve ``training.resume_from_checkpoint`` to an MLX adapter ``.safetensors`` file."""
+def _valid_safetensors(path: Path) -> bool:
+    """Return True when ``path`` is a complete, readable safetensors file whose byte size
+    equals ``8 + header_len + max(data_offsets_end)`` across all tensor entries."""
+    try:
+        size = path.stat().st_size
+        if size < 8:
+            return False
+        with path.open("rb") as stream:
+            (header_len,) = struct.unpack("<Q", stream.read(8))
+            if header_len == 0 or size < 8 + header_len:
+                return False
+            header = json.loads(stream.read(header_len))
+        if not isinstance(header, dict):
+            return False
+        max_end = 0
+        tensor_count = 0
+        for key, meta in header.items():
+            if key == "__metadata__":
+                continue
+            if not isinstance(meta, dict):
+                return False
+            offsets = meta.get("data_offsets")
+            if not isinstance(offsets, list) or len(offsets) != 2:
+                return False
+            start, end = offsets
+            if (
+                isinstance(start, bool)
+                or isinstance(end, bool)
+                or not isinstance(start, int)
+                or not isinstance(end, int)
+                or start < 0
+                or end < start
+            ):
+                return False
+            tensor_count += 1
+            if end > max_end:
+                max_end = end
+        return tensor_count > 0 and size == 8 + header_len + max_end
+    except (OSError, ValueError, struct.error):
+        return False
+
+
+def _prune_checkpoints(checkpoints_dir: Path, limit: int | None) -> None:
+    """Keep at most ``limit`` newest ``checkpoint-<step>`` folders in ``checkpoints_dir``."""
+    if not isinstance(limit, int) or limit < 1 or not checkpoints_dir.is_dir():
+        return
+    found = [
+        (int(match.group(1)), child)
+        for child in checkpoints_dir.iterdir()
+        if child.is_dir() and (match := _CHECKPOINT_DIR.match(child.name))
+    ]
+    found.sort(key=lambda item: item[0])
+    for _step, stale in found[:-limit]:
+        shutil.rmtree(stale, ignore_errors=True)
+
+
+def _promote_checkpoint(
+    adapter_file: Path,
+    adapter_config: Path | None,
+    checkpoints_dir: Path,
+    *,
+    step: int,
+    max_steps: int,
+    iteration: int,
+    kind: str,
+    model_spec: str | None = None,
+    optimizer_name: str | None = None,
+    optimizer_state: Path | None = None,
+    save_total_limit: int | None = None,
+) -> Path:
+    """Atomically materialize ``<checkpoints_dir>/checkpoint-<step>/`` with
+    ``adapters.safetensors``, ``adapter_config.json``, ``trainer_state.json``, and (when
+    supplied) ``optimizer.safetensors``."""
+    checkpoints_dir.mkdir(parents=True, exist_ok=True)
+    target = checkpoints_dir / f"checkpoint-{step}"
+    staging = checkpoints_dir / f".checkpoint-{step}.tmp.{os.getpid()}"
+    if staging.exists():
+        shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir(parents=True, exist_ok=True)
+    try:
+        shutil.copy2(adapter_file, staging / "adapters.safetensors")
+        if adapter_config is not None and adapter_config.is_file():
+            try:
+                cfg_data = json.loads(adapter_config.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                cfg_data = None
+            if isinstance(cfg_data, dict):
+                if model_spec:
+                    cfg_data["model"] = model_spec
+                (staging / "adapter_config.json").write_text(
+                    json.dumps(cfg_data, indent=2) + "\n", encoding="utf-8"
+                )
+            else:
+                shutil.copy2(adapter_config, staging / "adapter_config.json")
+        opt_file_name: str | None = None
+        if (
+            optimizer_state is not None
+            and optimizer_state.is_file()
+            and _valid_safetensors(optimizer_state)
+        ):
+            shutil.copy2(optimizer_state, staging / "optimizer.safetensors")
+            opt_file_name = "optimizer.safetensors"
+        state: dict[str, Any] = {
+            "global_step": step,
+            "max_steps": max_steps,
+            "iteration": iteration,
+            "engine": "mlx",
+            "method": kind,
+            "adapter_file": "adapters.safetensors",
+        }
+        if model_spec:
+            state["model"] = model_spec
+        if optimizer_name:
+            state["optimizer"] = optimizer_name
+        if opt_file_name is not None:
+            state["optimizer_state_file"] = opt_file_name
+        (staging / "trainer_state.json").write_text(
+            json.dumps(state, indent=2) + "\n", encoding="utf-8"
+        )
+        if target.exists():
+            shutil.rmtree(target, ignore_errors=True)
+        staging.rename(target)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    _prune_checkpoints(checkpoints_dir, save_total_limit)
+    return target
+
+
+def _collect_scratch_checkpoints(
+    adapters_dir: Path,
+    checkpoints_dir: Path,
+    *,
+    accumulate: int,
+    step_offset: int,
+    max_steps: int,
+    kind: str,
+    save_total_limit: int | None,
+    promoted: set[int],
+    iter_offset: int | None = None,
+    model_spec: str | None = None,
+    optimizer_name: str | None = None,
+    max_ready_iter: int | None = None,
+) -> list[Path]:
+    """Promote completed ``{iter:07d}_adapters.safetensors`` files in ``adapters_dir`` into
+    ``checkpoints_dir/checkpoint-<step>/`` and remove the scratch duplicates.
+
+    When ``max_ready_iter`` is given (parent-process collection while the trainer is still
+    running), only iterations strictly earlier than ``max_ready_iter`` are copied so an in-flight
+    write is never promoted half-written."""
+    if not adapters_dir.is_dir():
+        return []
+    candidates: list[tuple[int, Path]] = []
+    for child in adapters_dir.iterdir():
+        if child.is_file() and (match := _MLX_CKPT_FILE.match(child.name)):
+            it = int(match.group(1))
+            if it not in promoted and (max_ready_iter is None or it < max_ready_iter):
+                candidates.append((it, child))
+    candidates.sort(key=lambda item: item[0])
+    written: list[Path] = []
+    adapter_cfg = adapters_dir / "adapter_config.json"
+    base_iter = step_offset * max(1, accumulate) if iter_offset is None else iter_offset
+    for it, file_path in candidates:
+        if not _valid_safetensors(file_path):
+            continue
+        opt_scratch = adapters_dir / f"{it:07d}_optimizer.safetensors"
+        step = step_offset + max(1, it // max(1, accumulate))
+        written.append(
+            _promote_checkpoint(
+                file_path,
+                adapter_cfg if adapter_cfg.is_file() else None,
+                checkpoints_dir,
+                step=step,
+                max_steps=max_steps,
+                iteration=base_iter + it,
+                kind=kind,
+                model_spec=model_spec,
+                optimizer_name=optimizer_name,
+                optimizer_state=opt_scratch if opt_scratch.is_file() else None,
+                save_total_limit=save_total_limit,
+            )
+        )
+        promoted.add(it)
+        for scratch_file in (file_path, opt_scratch):
+            try:
+                scratch_file.unlink()
+            except OSError:
+                pass
+    return written
+
+
+def _models_compatible(
+    saved: str, recipe_model: str, *, model_snapshot: Path | None = None
+) -> bool:
+    """Return True when checkpoint base-model identifier ``saved`` matches ``recipe_model``."""
+    from actuator.recipes.schema import hub_source
+
+    saved_text = str(saved).strip()
+    recipe_text = str(recipe_model).strip()
+    if not saved_text or not recipe_text:
+        return False
+    if saved_text == recipe_text:
+        return True
+
+    def _safe_hub(spec: str) -> tuple[str, str | None]:
+        try:
+            return hub_source(spec)
+        except Exception:
+            return spec, None
+
+    s_src, s_rev = _safe_hub(saved_text)
+    r_src, r_rev = _safe_hub(recipe_text)
+    if s_src == r_src and (s_rev is None or r_rev is None or s_rev == r_rev):
+        return True
+
+    s_path = Path(s_src).expanduser()
+    r_path = Path(r_src).expanduser()
+    if s_path.exists() and r_path.exists():
+        try:
+            if s_path.resolve() == r_path.resolve():
+                return True
+        except OSError:
+            pass
+    if model_snapshot is not None:
+        try:
+            if s_path.resolve() == model_snapshot.resolve():
+                return True
+        except OSError:
+            pass
+
+    if "/" in r_src and not r_path.exists():
+        cache_tag = f"models--{r_src.replace('/', '--')}"
+        parts = s_path.parts
+        for idx, part in enumerate(parts):
+            if part == cache_tag and idx + 2 < len(parts) and parts[idx + 1] == "snapshots":
+                snap_rev = parts[idx + 2]
+                if r_rev is None or r_rev == snap_rev:
+                    return True
+    return False
+
+
+def _resolve_resume_checkpoint(
+    resume: Any,
+    *,
+    recipe: ApplianceRecipe,
+    accumulate: int,
+    model_snapshot: Path | None = None,
+) -> tuple[str | None, int, int, Path | None]:
+    """Validate and resolve ``training.resume_from_checkpoint`` to
+    ``(adapter_file, step, iteration, optimizer_state_file)``.
+
+    Requires a complete MLX ``checkpoint-<step>/`` directory holding ``trainer_state.json``,
+    ``adapter_config.json``, and a complete ``adapters.safetensors``, and refuses bare
+    ``.safetensors`` files, non-MLX checkpoints, or any LoRA / base-model mismatch loudly."""
     if not resume or resume is True:
-        return None
+        return None, 0, 0, None
     path = Path(str(resume)).expanduser()
     if path.is_file():
-        return str(path)
-    if path.is_dir():
-        candidate = path / "adapters.safetensors"
-        if candidate.is_file():
-            return str(candidate)
-    return str(path)
+        raise ActuatorRefusal(
+            f"training.resume_from_checkpoint: {path} is a bare file, not an MLX checkpoint "
+            f"directory. Name a complete checkpoint-<step> folder containing trainer_state.json, "
+            f"adapter_config.json, and adapters.safetensors, or remove the key to start fresh. "
+            f"Nothing was trained."
+        )
+    if not path.is_dir():
+        raise ActuatorRefusal(
+            f"training.resume_from_checkpoint: {path} does not exist or is not a checkpoint "
+            f"directory. Name a complete checkpoint-<step> folder or remove the key to start "
+            f"fresh. Nothing was trained."
+        )
+    resolved_dir = path.resolve()
+    state_path = resolved_dir / "trainer_state.json"
+    if not state_path.is_file():
+        raise ActuatorRefusal(
+            f"training.resume_from_checkpoint: {path} is incomplete (missing trainer_state.json). "
+            f"Name a complete checkpoint-<step> folder or remove the key to start fresh. "
+            f"Nothing was trained."
+        )
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ActuatorRefusal(
+            f"training.resume_from_checkpoint: {path} has an unreadable trainer_state.json "
+            f"({exc}). Nothing was trained."
+        ) from None
+    if not isinstance(state, dict):
+        raise ActuatorRefusal(
+            f"training.resume_from_checkpoint: {path} has a malformed trainer_state.json. "
+            f"Nothing was trained."
+        )
+    if state.get("engine") != "mlx":
+        found_engine = state.get("engine") or "trl/peft"
+        raise ActuatorRefusal(
+            f"training.resume_from_checkpoint: {path} was saved by engine {found_engine!r}, not "
+            f"the Mac engine ('mlx'), so it cannot be resumed with training.engine: mlx. "
+            f"Nothing was trained."
+        )
+
+    adapter_name = str(state.get("adapter_file") or "adapters.safetensors")
+    candidate = (resolved_dir / adapter_name).resolve()
+    if not candidate.is_relative_to(resolved_dir) or not candidate.is_file():
+        raise ActuatorRefusal(
+            f"training.resume_from_checkpoint: {path} is missing {adapter_name}. "
+            f"Nothing was trained."
+        )
+    if not _valid_safetensors(candidate):
+        raise ActuatorRefusal(
+            f"training.resume_from_checkpoint: {candidate} is truncated or not a valid "
+            f"safetensors file. Nothing was trained."
+        )
+
+    cfg_path = resolved_dir / "adapter_config.json"
+    if not cfg_path.is_file():
+        raise ActuatorRefusal(
+            f"training.resume_from_checkpoint: {path} is missing adapter_config.json, so "
+            f"LoRA and base-model compatibility cannot be verified. Nothing was trained."
+        )
+    try:
+        adapter_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ActuatorRefusal(
+            f"training.resume_from_checkpoint: {cfg_path} is unreadable ({exc}). "
+            f"Nothing was trained."
+        ) from None
+    if not isinstance(adapter_cfg, dict) or "peft_type" in adapter_cfg:
+        raise ActuatorRefusal(
+            f"training.resume_from_checkpoint: {cfg_path} is not an MLX adapter_config.json "
+            f"(PEFT adapters cannot be resumed on training.engine: mlx). Nothing was trained."
+        )
+
+    lora_params = adapter_cfg.get("lora_parameters")
+    if not isinstance(lora_params, dict):
+        raise ActuatorRefusal(
+            f"training.resume_from_checkpoint: {cfg_path} is missing lora_parameters. "
+            f"Nothing was trained."
+        )
+    lora = recipe.lora
+    if lora is None:
+        raise ActuatorRefusal(
+            "training.resume_from_checkpoint: the Mac engine requires a lora: block matching the "
+            "saved checkpoint. Nothing was trained."
+        )
+
+    ckpt_rank = lora_params.get("rank")
+    if isinstance(ckpt_rank, bool) or ckpt_rank != lora.r:
+        raise ActuatorRefusal(
+            f"training.resume_from_checkpoint: {path} was trained with lora.r={ckpt_rank!r}, "
+            f"which does not match this recipe's lora.r={lora.r}. Match lora.r or start a fresh "
+            f"run. Nothing was trained."
+        )
+    expected_scale = lora.alpha / lora.r
+    ckpt_scale = lora_params.get("scale")
+    if (
+        isinstance(ckpt_scale, bool)
+        or not isinstance(ckpt_scale, (int, float))
+        or not math.isclose(float(ckpt_scale), expected_scale, rel_tol=1e-6, abs_tol=1e-9)
+    ):
+        raise ActuatorRefusal(
+            f"training.resume_from_checkpoint: {path} was trained with LoRA scale "
+            f"{ckpt_scale!r} (alpha/r), which does not match this recipe's {expected_scale:g} "
+            f"(lora.alpha={lora.alpha}, lora.r={lora.r}). Match lora.alpha/r or start a fresh "
+            f"run. Nothing was trained."
+        )
+    ckpt_keys = lora_params.get("keys")
+    if ckpt_keys is not None:
+        raise ActuatorRefusal(
+            f"training.resume_from_checkpoint: {path} targeted explicit MLX LoRA keys "
+            f"({ckpt_keys!r}), which does not match this recipe's all-linear LoRA targets. "
+            f"Nothing was trained."
+        )
+    ckpt_layers = adapter_cfg.get("num_layers")
+    if ckpt_layers is not None and (isinstance(ckpt_layers, bool) or ckpt_layers != -1):
+        raise ActuatorRefusal(
+            f"training.resume_from_checkpoint: {path} adapted num_layers={ckpt_layers!r}, "
+            f"which does not match this recipe's all-layer LoRA (num_layers=-1). "
+            f"Nothing was trained."
+        )
+    fine_tune_type = adapter_cfg.get("fine_tune_type")
+    if fine_tune_type is not None and fine_tune_type != "lora":
+        raise ActuatorRefusal(
+            f"training.resume_from_checkpoint: {path} has fine_tune_type={fine_tune_type!r}, "
+            f"not 'lora'. Nothing was trained."
+        )
+
+    saved_model = state.get("model") or adapter_cfg.get("model")
+    if not isinstance(saved_model, str) or not saved_model.strip():
+        raise ActuatorRefusal(
+            f"training.resume_from_checkpoint: {path} records no base model in trainer_state.json "
+            f"or adapter_config.json, so base-model compatibility cannot be verified. "
+            f"Nothing was trained."
+        )
+    if not _models_compatible(saved_model, recipe.model, model_snapshot=model_snapshot):
+        raise ActuatorRefusal(
+            f"training.resume_from_checkpoint: {path} was trained on base model {saved_model!r}, "
+            f"which does not match this recipe's model {recipe.model!r}. Resume with the same "
+            f"base model or remove resume_from_checkpoint to start fresh. Nothing was trained."
+        )
+
+    raw_step = state.get("global_step")
+    if isinstance(raw_step, bool) or not isinstance(raw_step, int) or raw_step < 0:
+        raise ActuatorRefusal(
+            f"training.resume_from_checkpoint: {path} has an invalid global_step ({raw_step!r}) "
+            f"in trainer_state.json. Nothing was trained."
+        )
+    raw_iter = state.get("iteration")
+    if raw_iter is None:
+        iteration = raw_step * max(1, accumulate)
+    elif isinstance(raw_iter, bool) or not isinstance(raw_iter, int) or raw_iter < 0:
+        raise ActuatorRefusal(
+            f"training.resume_from_checkpoint: {path} has an invalid iteration ({raw_iter!r}) "
+            f"in trainer_state.json. Nothing was trained."
+        )
+    else:
+        iteration = raw_iter
+
+    opt_path: Path | None = None
+    opt_name = state.get("optimizer_state_file")
+    expected_optim = _OPTIM_MAP.get(recipe.trainer_settings.optim or "adamw", "adamw")
+    if (
+        isinstance(opt_name, str)
+        and opt_name
+        and (state.get("optimizer") in (None, expected_optim))
+    ):
+        opt_candidate = (resolved_dir / opt_name).resolve()
+        if (
+            opt_candidate.is_relative_to(resolved_dir)
+            and opt_candidate.is_file()
+            and _valid_safetensors(opt_candidate)
+        ):
+            opt_path = opt_candidate
+
+    return str(candidate), raw_step, iteration, opt_path
 
 
 def _schedule(recipe: ApplianceRecipe) -> tuple[dict[str, Any] | None, int]:
@@ -1064,10 +2011,21 @@ def _train(
     iters: int,
     accumulate: int,
     per_epoch: int,
-) -> tuple[int | None, float]:
-    """Run the trainer (``command``: the module :data:`_CHILD` runs, then its arguments),
-    appending a ``metrics.jsonl`` row per loss report (:func:`_report`); return the last
-    reported iteration and the child's wall time.
+    script: str = _CHILD,
+    step_offset: int = 0,
+    iter_offset: int = 0,
+    total_iters: int | None = None,
+    adapters_dir: Path | None = None,
+    checkpoints_dir: Path | None = None,
+    save_total_limit: int | None = None,
+    kind: str = "sft",
+    model_spec: str | None = None,
+    optimizer_name: str | None = None,
+    status_path: Path | None = None,
+) -> tuple[int | None, float, int | None, str | None]:
+    """Run the trainer (``command``: arguments passed to ``script``, defaulting to :data:`_CHILD`),
+    appending a ``metrics.jsonl`` row per loss report (:func:`_report`); return
+    ``(last_iter_in_this_segment, wall_time_s, stopped_at_step, optimizer_state)``.
 
     ``tokens_per_second`` stays ``null``: mlx-lm's rate counts only the tokens its loss is taken
     on (``tuner/trainer.py:87-99``, ``:341-344``), and so does mlx-lm-lora's (the answer tokens,
@@ -1076,18 +2034,25 @@ def _train(
     out for the same reason."""
     from actuator.adapters._time_left import TimeLeft
 
-    command = [sys.executable, "-c", _CHILD, *command]
+    full_command = [sys.executable, "-c", script, *command]
     # Unbuffered, so each report reaches the progress file as it is printed.
     env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
+    if script is _CHILD and step_offset > 0:
+        env["ACTUATOR_MLX_STEP_OFFSET"] = str(step_offset)
     started, last, block = time.monotonic(), None, {}
-    # The time left as the TRL engines show it (tqdm's), sampled at each report line; the
-    # trainer starts at iteration 0 (no resume here, `resume_adapter_file` is None).
-    left = TimeLeft(0, started)
+    total = iters if total_iters is None else total_iters
+    max_steps = total // accumulate
+    left = TimeLeft(iter_offset, started)
+    promoted: set[int] = set()
+    reported_iter: int | None = None
+    parent_collect = (
+        script is _CHILD and adapters_dir is not None and checkpoints_dir is not None
+    )
     with (
         tempfile.TemporaryFile() as stderr,
         metrics.open("a", encoding="utf-8", buffering=1) as out,
         subprocess.Popen(
-            command,
+            full_command,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=stderr,
@@ -1104,16 +2069,33 @@ def _train(
                 done, values = report
                 if values.get("loss") is not None:
                     last = done
+                    reported_iter = done if reported_iter is None else max(reported_iter, done)
+                    if parent_collect:
+                        _collect_scratch_checkpoints(
+                            adapters_dir,
+                            checkpoints_dir,
+                            accumulate=accumulate,
+                            step_offset=step_offset,
+                            iter_offset=iter_offset,
+                            max_steps=max_steps,
+                            kind=kind,
+                            model_spec=model_spec,
+                            optimizer_name=optimizer_name,
+                            save_total_limit=save_total_limit,
+                            promoted=promoted,
+                            max_ready_iter=reported_iter,
+                        )
+                total_done = iter_offset + done
                 now = time.monotonic()
-                left.update(done, now)
+                left.update(total_done, now)
                 elapsed = now - started
                 row = {
                     **_ROW,
-                    "step": done // accumulate,
-                    "max_steps": iters // accumulate,
-                    "epoch": round(done / per_epoch, 4),
+                    "step": step_offset + done // accumulate,
+                    "max_steps": max_steps,
+                    "epoch": round(total_done / per_epoch, 4),
                     "elapsed_s": round(elapsed, 1),
-                    "eta_s": left.eta(done, iters, now),
+                    "eta_s": left.eta(total_done, total, now),
                     **values,
                 }
                 out.write(json.dumps(row) + "\n")
@@ -1127,7 +2109,52 @@ def _train(
                 process.returncode,
                 stderr.read().decode("utf-8", "replace"),
             )
-    return last, time.monotonic() - started
+        if parent_collect:
+            _collect_scratch_checkpoints(
+                adapters_dir,
+                checkpoints_dir,
+                accumulate=accumulate,
+                step_offset=step_offset,
+                iter_offset=iter_offset,
+                max_steps=max_steps,
+                kind=kind,
+                model_spec=model_spec,
+                optimizer_name=optimizer_name,
+                save_total_limit=save_total_limit,
+                promoted=promoted,
+                max_ready_iter=None,
+            )
+        runtime = time.monotonic() - started
+        stopped_at: int | None = None
+        optimizer_state: str | None = None
+        if status_path is not None and status_path.is_file():
+            try:
+                status = json.loads(status_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                status = {}
+            opt_status = status.get("optimizer_state")
+            if isinstance(opt_status, str):
+                optimizer_state = opt_status
+            completed = status.get("completed_iters")
+            if status.get("stopped_early") and isinstance(completed, int):
+                stopped_at = int(
+                    status.get("stopped_at_step") or (step_offset + completed // accumulate)
+                )
+                if last != completed:
+                    total_done = iter_offset + completed
+                    row = {
+                        **_ROW,
+                        "step": stopped_at,
+                        "max_steps": max_steps,
+                        "epoch": round(total_done / per_epoch, 4),
+                        "elapsed_s": round(runtime, 1),
+                        "eta_s": None,
+                    }
+                    out.write(json.dumps(row) + "\n")
+                last = completed
+            elif last is None and isinstance(completed, int) and completed > 0:
+                last = completed
+    return last, runtime, stopped_at, optimizer_state
 
 
 def _report(line: str, block: dict[str, float]) -> tuple[int, dict[str, Any]] | None:

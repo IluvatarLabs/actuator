@@ -6,8 +6,8 @@
 //! notifications and files.
 //!
 //! What the page may invoke: `reveal_path`, `restart_backend`, `get_diagnostics`,
-//! `set_run_in_front`, `get_server_info`, and the dialog plugin's `open` (the folder picker of
-//! Settings). What it is sent, as DOM events on `window`:
+//! `set_run_in_front`, `get_server_info`, `check_for_update`, and the dialog plugin's `open` (the
+//! folder picker of Settings). What it is sent, as DOM events on `window`:
 //! `actuator:bootstrap`, `actuator:server-ready`, `actuator:menu` (`{ id }`), `actuator:quitting`
 //! and `actuator:open-files` (`{ paths }`).
 
@@ -19,11 +19,14 @@ mod process;
 
 use backend::{emit_page, ActiveJobCounts, BackendManager, Bootstrap, Job, ServerInfo};
 use serde::Serialize;
+use std::cmp::Ordering as CmpOrdering;
 use std::collections::HashSet;
+use std::io::Read;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tauri::window::{ProgressBarState, ProgressBarStatus};
@@ -165,6 +168,310 @@ fn reveal_path(path: String) -> Result<(), String> {
         cmd
     };
     cmd.spawn().map(|_| ()).map_err(|e| format!("The file manager could not be opened: {e}"))
+}
+
+/// GitHub's latest published release for Actuator.
+const LATEST_RELEASE_URL: &str = "https://api.github.com/repos/IluvatarLabs/actuator/releases/latest";
+/// How long an update check may wait for GitHub before giving up.
+const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(6);
+/// Hard cap on the release JSON body read from curl/wget (GitHub's response is ~10–30 KiB).
+const MAX_UPDATE_BODY: u64 = 1024 * 1024;
+
+/// Result of checking GitHub Releases for a newer version of Actuator.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UpdateCheck {
+    pub current: String,
+    pub latest: Option<String>,
+    pub update_available: bool,
+    pub url: Option<String>,
+    pub error: Option<String>,
+}
+
+impl UpdateCheck {
+    fn failed(current: &str, message: impl Into<String>) -> Self {
+        Self {
+            current: current.to_string(),
+            latest: None,
+            update_available: false,
+            url: None,
+            error: Some(message.into()),
+        }
+    }
+}
+
+/// Checks GitHub Releases for a newer published version of Actuator.
+/// Respects Offline mode, fails fast when offline or rate-limited, and never blocks the UI thread.
+#[tauri::command]
+async fn check_for_update() -> UpdateCheck {
+    let current = install::APP_VERSION.to_string();
+    match tauri::async_runtime::spawn_blocking(move || check_for_update_blocking(&current)).await {
+        Ok(reply) => reply,
+        Err(err) => UpdateCheck::failed(
+            install::APP_VERSION,
+            format!("The update check did not complete: {err}"),
+        ),
+    }
+}
+
+fn check_for_update_blocking(current: &str) -> UpdateCheck {
+    if backend::offline_mode() {
+        return UpdateCheck::failed(current, "Offline mode is on, so Actuator did not check for updates.");
+    }
+    match fetch_latest_release(current) {
+        Ok((200, body)) => parse_release_json(current, &body),
+        Ok((403 | 429, _)) => UpdateCheck::failed(current, "GitHub rate-limited the update check. Try again later."),
+        Ok((404, _)) => UpdateCheck::failed(current, "No published release was found on GitHub yet."),
+        Ok((status, _)) => UpdateCheck::failed(
+            current,
+            format!("GitHub returned HTTP {status} when checking for updates."),
+        ),
+        Err(msg) => UpdateCheck::failed(current, msg),
+    }
+}
+
+enum BoundedError {
+    NotFound,
+    TimedOut,
+    Failed(String),
+}
+
+fn run_bounded_output(mut cmd: Command, limit: Duration) -> Result<(std::process::ExitStatus, String), BoundedError> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                BoundedError::NotFound
+            } else {
+                BoundedError::Failed(e.to_string())
+            }
+        })?;
+    let stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(stream) = stdout {
+            let _ = stream.take(MAX_UPDATE_BODY).read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(BoundedError::TimedOut);
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(e) => break Err(BoundedError::Failed(e.to_string())),
+        }
+    };
+    let output = reader.join().unwrap_or_default();
+    status.map(|s| (s, output))
+}
+
+/// Fetches the latest GitHub Release JSON using the system's `curl` (or `wget` fallback),
+/// matching `install.rs` with zero extra TLS/HTTP crate weight.
+fn fetch_latest_release(current: &str) -> Result<(u16, String), String> {
+    let user_agent = format!("Actuator/{current}");
+    let timeout_secs = UPDATE_CHECK_TIMEOUT.as_secs().to_string();
+    let wall_limit = UPDATE_CHECK_TIMEOUT + Duration::from_secs(2);
+
+    let mut curl = install::command("curl");
+    curl.args([
+        "-sSL",
+        "--connect-timeout",
+        "4",
+        "--max-time",
+        &timeout_secs,
+        "-H",
+        "Accept: application/vnd.github+json",
+        "-H",
+        &format!("User-Agent: {user_agent}"),
+        "-w",
+        "\n%{http_code}",
+        LATEST_RELEASE_URL,
+    ]);
+    match run_bounded_output(curl, wall_limit) {
+        Ok((status, out)) if status.success() => {
+            let (body, code_str) = out
+                .rsplit_once('\n')
+                .ok_or_else(|| "GitHub returned an incomplete response.".to_string())?;
+            let code = code_str
+                .trim()
+                .parse::<u16>()
+                .map_err(|_| "GitHub returned an unreadable status code.".to_string())?;
+            return Ok((code, body.to_string()));
+        }
+        Ok(_) | Err(BoundedError::TimedOut) => {
+            return Err("Could not reach GitHub to check for updates. Check your internet connection.".into());
+        }
+        Err(BoundedError::Failed(e)) => {
+            return Err(format!("Could not run curl to check for updates: {e}"));
+        }
+        Err(BoundedError::NotFound) => {}
+    }
+
+    let mut wget = install::command("wget");
+    wget.args([
+        "-qO-",
+        &format!("--timeout={timeout_secs}"),
+        "--tries=1",
+        "--header=Accept: application/vnd.github+json",
+        &format!("--header=User-Agent: {user_agent}"),
+        LATEST_RELEASE_URL,
+    ]);
+    match run_bounded_output(wget, wall_limit) {
+        Ok((status, body)) if status.success() => Ok((200, body)),
+        Ok((status, _)) if status.code() == Some(8) => {
+            Err("GitHub did not return a release right now. Try again later.".into())
+        }
+        Err(BoundedError::NotFound) => {
+            Err("Actuator needs curl or wget to check for updates, and this computer has neither.".into())
+        }
+        Ok(_) | Err(BoundedError::TimedOut | BoundedError::Failed(_)) => {
+            Err("Could not reach GitHub to check for updates. Check your internet connection.".into())
+        }
+    }
+}
+
+fn strip_v_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed.strip_prefix('v').or_else(|| trimmed.strip_prefix('V')).unwrap_or(trimmed)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PreId {
+    Numeric(u64),
+    Alpha(String),
+}
+
+impl Ord for PreId {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        match (self, other) {
+            (PreId::Numeric(a), PreId::Numeric(b)) => a.cmp(b),
+            (PreId::Alpha(a), PreId::Alpha(b)) => a.cmp(b),
+            // SemVer 2.0.0 section 11.4.3: numeric identifiers always have lower precedence.
+            (PreId::Numeric(_), PreId::Alpha(_)) => CmpOrdering::Less,
+            (PreId::Alpha(_), PreId::Numeric(_)) => CmpOrdering::Greater,
+        }
+    }
+}
+
+impl PartialOrd for PreId {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedVersion {
+    core: Vec<u64>,
+    pre: Vec<PreId>,
+}
+
+impl Ord for ParsedVersion {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        let len = self.core.len().max(other.core.len());
+        for i in 0..len {
+            let a = self.core.get(i).copied().unwrap_or(0);
+            let b = other.core.get(i).copied().unwrap_or(0);
+            match a.cmp(&b) {
+                CmpOrdering::Equal => {}
+                ord => return ord,
+            }
+        }
+        // SemVer 2.0.0 section 11.3: a release has higher precedence than a pre-release.
+        match (self.pre.is_empty(), other.pre.is_empty()) {
+            (true, true) => CmpOrdering::Equal,
+            (true, false) => CmpOrdering::Greater,
+            (false, true) => CmpOrdering::Less,
+            (false, false) => self.pre.cmp(&other.pre),
+        }
+    }
+}
+
+impl PartialOrd for ParsedVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_version(raw: &str) -> Option<ParsedVersion> {
+    let trimmed = strip_v_prefix(raw);
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_build = trimmed.split_once('+').map_or(trimmed, |(left, _)| left);
+    let (core_str, pre_str) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (without_build, None),
+    };
+    let core: Vec<u64> = core_str
+        .split('.')
+        .map(|part| (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())).then(|| part.parse::<u64>().ok()).flatten())
+        .collect::<Option<_>>()?;
+    if core.is_empty() {
+        return None;
+    }
+    let pre = match pre_str {
+        None => Vec::new(),
+        Some("") => return None,
+        Some(p) => p
+            .split('.')
+            .map(|id| {
+                if id.is_empty() {
+                    return None;
+                }
+                if id.bytes().all(|b| b.is_ascii_digit()) {
+                    id.parse::<u64>().ok().map(PreId::Numeric)
+                } else {
+                    Some(PreId::Alpha(id.to_string()))
+                }
+            })
+            .collect::<Option<Vec<_>>>()?,
+    };
+    Some(ParsedVersion { core, pre })
+}
+
+/// Returns true iff `candidate` is strictly newer than `current` by SemVer comparison.
+fn is_newer_version(current: &str, candidate: &str) -> bool {
+    match (parse_version(current), parse_version(candidate)) {
+        (Some(cur), Some(cand)) => cand > cur,
+        _ => false,
+    }
+}
+
+fn parse_release_json(current: &str, body: &str) -> UpdateCheck {
+    let parsed: serde_json::Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(_) => return UpdateCheck::failed(current, "GitHub returned an unreadable release response."),
+    };
+    let Some(tag_name) = parsed.get("tag_name").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) else {
+        return UpdateCheck::failed(current, "The latest release on GitHub did not include a version tag.");
+    };
+    let latest = strip_v_prefix(tag_name).to_string();
+    if parse_version(&latest).is_none() {
+        return UpdateCheck::failed(
+            current,
+            format!("The latest release tag ({tag_name}) is not a valid version number."),
+        );
+    }
+    let url = parsed
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|u| u.starts_with("https://") && !u.chars().any(char::is_control))
+        .map(str::to_string)
+        .or_else(|| {
+            (!tag_name.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#')))
+                .then(|| format!("https://github.com/IluvatarLabs/actuator/releases/tag/{tag_name}"))
+        });
+    let update_available = is_newer_version(current, &latest);
+    UpdateCheck { current: current.to_string(), latest: Some(latest), update_available, url, error: None }
 }
 
 /// The run the window shows (`null` for none), so the Project and Run menus enable what applies.
@@ -560,24 +867,45 @@ fn build_tray(app: &AppHandle) -> Option<Tray> {
                 &MenuItem::with_id(app, "tray.quit", "Quit Actuator", true, None::<&str>)?,
             ],
         )?;
-        let mut builder = TrayIconBuilder::with_id("actuator")
-            .menu(&menu)
-            .tooltip("Actuator")
-            // A click on the tray icon shows the window on Windows (the right button opens the
-            // menu); on macOS a click opens the menu, as menu-bar items do.
-            .show_menu_on_left_click(!cfg!(windows))
-            .on_tray_icon_event(|tray, event| {
-                if cfg!(windows) {
-                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
-                        show_main_window(tray.app_handle());
+        let make_builder = |icon: Option<(tauri::image::Image<'_>, bool)>| {
+            let mut builder = TrayIconBuilder::with_id("actuator")
+                .menu(&menu)
+                .tooltip("Actuator")
+                // A click on the tray icon shows the window on Windows (the right button opens the
+                // menu); on macOS a click opens the menu, as menu-bar items do.
+                .show_menu_on_left_click(!cfg!(windows))
+                .on_tray_icon_event(|tray, event| {
+                    if cfg!(windows) {
+                        if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                            show_main_window(tray.app_handle());
+                        }
                     }
+                });
+            match icon {
+                Some((image, true)) => {
+                    builder = builder.icon_templated(image);
                 }
-            });
-        builder = match app.default_window_icon() {
-            Some(icon) => builder.icon(icon.clone()),
-            None => builder.title("Actuator"),
+                Some((image, false)) => {
+                    builder = builder.icon(image);
+                }
+                None => {
+                    builder = builder.title("Actuator");
+                }
+            }
+            builder
         };
-        Ok(Tray { icon: builder.build(app)?, status })
+        #[cfg(target_os = "macos")]
+        let preferred = (tauri::include_image!("icons/tray-template.png"), true);
+        #[cfg(not(target_os = "macos"))]
+        let preferred = (tauri::include_image!("icons/tray-color.png"), false);
+        let icon = match make_builder(Some(preferred)).build(app) {
+            Ok(icon) => icon,
+            Err(_) => {
+                let fallback = app.default_window_icon().cloned().map(|i| (i, false));
+                make_builder(fallback).build(app)?
+            }
+        };
+        Ok(Tray { icon, status })
     })();
     made.map_err(|e| eprintln!("Actuator: the tray could not be made: {e}")).ok()
 }
@@ -943,7 +1271,8 @@ pub fn run() {
             restart_backend,
             get_diagnostics,
             reveal_path,
-            set_run_in_front
+            set_run_in_front,
+            check_for_update
         ])
         .on_page_load(|webview, payload| {
             if payload.event() == tauri::webview::PageLoadEvent::Started {
@@ -1060,5 +1389,61 @@ mod tests {
         assert_eq!(dock_progress(&[job("running", Some(0.426))]), Some(43));
         assert_eq!(dock_progress(&[job("running", None)]), None);
         assert_eq!(dock_progress(&[job("finished", Some(1.0))]), None);
+    }
+
+    #[test]
+    fn semver_comparison_handles_multi_digit_prefixes_and_prereleases() {
+        assert!(is_newer_version("0.2.5", "0.2.10"));
+        assert!(is_newer_version("0.2.5", "v0.2.10"));
+        assert!(is_newer_version("0.2.5", &"v0.3.0".to_ascii_uppercase()));
+        assert!(is_newer_version("0.2.5", "1.0.0"));
+        assert!(is_newer_version("0.2.5-rc.1", "0.2.5"));
+        assert!(is_newer_version("0.2.5-alpha.2", "0.2.5-alpha.10"));
+        assert!(is_newer_version("0.2.5-1", "0.2.5-alpha"));
+        assert!(is_newer_version("0.2.5", "0.2.5.1"));
+
+        assert!(!is_newer_version("0.2.5", "v0.2.5"));
+        assert!(!is_newer_version("0.2.5", "0.2.4"));
+        assert!(!is_newer_version("0.2.10", "0.2.5"));
+        assert!(!is_newer_version("0.2.5", "0.2.5-rc.1"));
+        assert!(!is_newer_version("0.2.5+build.1", "0.2.5+build.2"));
+        assert!(!is_newer_version("0.2", "0.2.0"));
+        assert!(!is_newer_version("0.2.5", "vv0.2.6"));
+        assert!(!is_newer_version("0.2.5", "nightly"));
+        assert!(!is_newer_version("0.2.5", ""));
+    }
+
+    #[test]
+    fn parse_release_json_extracts_version_url_and_rejects_bad_inputs() {
+        let newer = parse_release_json(
+            "0.2.5",
+            r#"{"tag_name":"v0.2.10","html_url":"https://github.com/IluvatarLabs/actuator/releases/tag/v0.2.10"}"#,
+        );
+        assert_eq!(
+            newer,
+            UpdateCheck {
+                current: "0.2.5".into(),
+                latest: Some("0.2.10".into()),
+                update_available: true,
+                url: Some("https://github.com/IluvatarLabs/actuator/releases/tag/v0.2.10".into()),
+                error: None,
+            }
+        );
+
+        let same = parse_release_json("0.2.5", r#"{"tag_name":"v0.2.5","html_url":"javascript:alert(1)"}"#);
+        assert!(!same.update_available);
+        assert_eq!(same.latest.as_deref(), Some("0.2.5"));
+        assert_eq!(same.url.as_deref(), Some("https://github.com/IluvatarLabs/actuator/releases/tag/v0.2.5"));
+        assert!(same.error.is_none());
+
+        let invalid_json = parse_release_json("0.2.5", "not json");
+        assert!(!invalid_json.update_available);
+        assert!(invalid_json.latest.is_none());
+        assert!(invalid_json.error.is_some());
+
+        let non_version = parse_release_json("0.2.5", r#"{"tag_name":"nightly"}"#);
+        assert!(!non_version.update_available);
+        assert!(non_version.latest.is_none());
+        assert!(non_version.error.is_some());
     }
 }

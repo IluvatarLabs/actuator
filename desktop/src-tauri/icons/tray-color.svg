@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
+<!-- Copyright 2026 Iluvatar Labs -->
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="layer-top" x1="5" y1="32" x2="59" y2="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4e7ee0"/>
+      <stop offset="50%" stop-color="#7471ca"/>
+      <stop offset="100%" stop-color="#b087d2"/>
+    </linearGradient>
+    <linearGradient id="layer-mid" x1="5" y1="32" x2="59" y2="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4372d6"/>
+      <stop offset="50%" stop-color="#6866c0"/>
+      <stop offset="100%" stop-color="#a078c6"/>
+    </linearGradient>
+    <linearGradient id="layer-bot" x1="5" y1="32" x2="59" y2="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3966cb"/>
+      <stop offset="50%" stop-color="#5b59b5"/>
+      <stop offset="100%" stop-color="#9069ba"/>
+    </linearGradient>
+    <linearGradient id="layer-edge" x1="5" y1="32" x2="59" y2="32" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#223b84"/>
+      <stop offset="50%" stop-color="#333172"/>
+      <stop offset="100%" stop-color="#583c7e"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Bottom layer -->
+  <path d="M 36.80 36.68 L 55.41 46.29 Q 59.50 48.40 55.41 50.51 L 36.80 60.12 Q 32.00 62.60 27.20 60.12 L 8.59 50.51 Q 4.50 48.40 8.59 46.29 L 27.20 36.68 Q 32.00 34.20 36.80 36.68 Z" fill="url(#layer-edge)"/>
+  <path d="M 36.80 34.08 L 55.41 43.69 Q 59.50 45.80 55.41 47.91 L 36.80 57.52 Q 32.00 60.00 27.20 57.52 L 8.59 47.91 Q 4.50 45.80 8.59 43.69 L 27.20 34.08 Q 32.00 31.60 36.80 34.08 Z" fill="url(#layer-bot)" stroke="#dfe5fa" stroke-opacity="0.35" stroke-width="0.9"/>
+
+  <!-- Middle layer -->
+  <path d="M 36.80 22.88 L 55.41 32.49 Q 59.50 34.60 55.41 36.71 L 36.80 46.32 Q 32.00 48.80 27.20 46.32 L 8.59 36.71 Q 4.50 34.60 8.59 32.49 L 27.20 22.88 Q 32.00 20.40 36.80 22.88 Z" fill="url(#layer-edge)"/>
+  <path d="M 36.80 20.28 L 55.41 29.89 Q 59.50 32.00 55.41 34.11 L 36.80 43.72 Q 32.00 46.20 27.20 43.72 L 8.59 34.11 Q 4.50 32.00 8.59 29.89 L 27.20 20.28 Q 32.00 17.80 36.80 20.28 Z" fill="url(#layer-mid)" stroke="#e4e9fc" stroke-opacity="0.45" stroke-width="0.9"/>
+
+  <!-- Top layer -->
+  <path d="M 36.80 9.08 L 55.41 18.69 Q 59.50 20.80 55.41 22.91 L 36.80 32.52 Q 32.00 35.00 27.20 32.52 L 8.59 22.91 Q 4.50 20.80 8.59 18.69 L 27.20 9.08 Q 32.00 6.60 36.80 9.08 Z" fill="url(#layer-edge)"/>
+  <path d="M 36.80 6.48 L 55.41 16.09 Q 59.50 18.20 55.41 20.31 L 36.80 29.92 Q 32.00 32.40 27.20 29.92 L 8.59 20.31 Q 4.50 18.20 8.59 16.09 L 27.20 6.48 Q 32.00 4.00 36.80 6.48 Z" fill="url(#layer-top)" stroke="#edf0ff" stroke-opacity="0.55" stroke-width="0.9"/>
+</svg>

@@ -205,9 +205,10 @@ given twice, after a run is removed or the server restarts (runs recorded before
 kept were numbered once, in the order they were made). Set for every kind a project lists as a \
 run (`train`, `recipe`, `resume`, `search`, `eval`, `merge`, `abliterate`); `null` for the jobs \
 made on a run (`export`, `push`, `generate`, `data-validate`, `data-split`, `data-filter`).
-- `trains_to_end`: `true` while a training run (`train`, `recipe`, `resume`) runs on the Mac \
-engine, which does not read Stop and Keep, so it trains to its end (`POST \
-/v0/jobs/{job_id}/stop` is refused for it); absent otherwise.
+- `trains_to_end`: `true` while a training run (`train`, `recipe`, `resume`) runs on a Mac \
+engine method that does not read Stop and Keep (such as DPO, ORPO, or GRPO on MLX; MLX SFT \
+supports Stop and Keep and Resume), so it trains to its end (`POST /v0/jobs/{job_id}/stop` is \
+refused for it); absent otherwise.
 
 **A run outlives its server.** A job's process keeps running when its server stops without \
 ending it (killed, or crashed), and the next server on the same folder takes it up: it is \
@@ -546,6 +547,24 @@ def _explain_in_process(report: Path) -> dict[str, Any]:
         return {"exit_code": 2, "lines": [f"{type(exc).__name__}: {exc}"], "document": None}
 
 
+def _catalog_hardware_info(yaml_path: str | None) -> tuple[bool, str | None]:
+    """Return ``(available, hardware_note)`` for one catalog recipe YAML on this computer."""
+    if not yaml_path:
+        return True, None
+    import yaml
+
+    from actuator.recipes.hardware import recipe_hardware_requirement
+
+    try:
+        raw = yaml.safe_load(Path(yaml_path).read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return True, None
+    if not isinstance(raw, dict):
+        return True, None
+    note = recipe_hardware_requirement(raw)
+    return (note is None), note
+
+
 def _validate_in_process(body: dict[str, Any]) -> dict[str, Any]:
     """Validate a YAML recipe in-process without spawning a subprocess."""
     import yaml
@@ -610,6 +629,18 @@ def _validate_in_process(body: dict[str, Any]) -> dict[str, Any]:
                 "warnings": warnings,
                 "summary": None,
                 "refused": refusal_record(ActuatorRefusal(errs[0])),
+            }
+        from actuator.recipes.hardware import hardware_recipe_refusal
+
+        hw_refusal = hardware_recipe_refusal(recipe)
+        if hw_refusal is not None:
+            return {
+                "ok": False,
+                "valid": False,
+                "errors": [str(hw_refusal)],
+                "warnings": warnings,
+                "summary": None,
+                "refused": refusal_record(hw_refusal),
             }
         raw_transform = parsed_yaml.get("transform")
         raw_kind = raw_transform.get("kind") if isinstance(raw_transform, dict) else None
@@ -1443,18 +1474,47 @@ def create_app(
         return scheme.lower() == "bearer" and _matches(given.strip())
 
     def _is_same_origin(origin: str, host: str) -> bool:
-        parsed = urlsplit(origin)
-        return (
-            parsed.scheme.lower() in ("http", "https")
-            and bool(host)
-            and parsed.netloc.lower() == host.lower()
-        )
+        try:
+            parsed = urlsplit(origin)
+        except ValueError:
+            return False
+        scheme = parsed.scheme.lower()
+        if (
+            scheme not in ("http", "https")
+            or not host
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            return False
+        netloc = parsed.netloc.lower()
+        target = host.lower()
+        if netloc == target:
+            return True
+        default_port = ":443" if scheme == "https" else ":80"
+        return target.endswith(default_port) and netloc == target[: -len(default_port)]
+
+    def _request_hosts(request: Request) -> tuple[str, ...]:
+        host = request.headers.get("host", "").strip()
+        hosts: list[str] = [host] if host else []
+        if allow_remote and request.client is not None and _is_loopback(request.client.host):
+            forwarded = request.headers.get("x-forwarded-host", "")
+            first = forwarded.split(",", 1)[0].strip()
+            if (
+                first
+                and not any(ch.isspace() or ch in "/\\@" for ch in first)
+                and first.lower() not in {h.lower() for h in hosts}
+            ):
+                hosts.append(first)
+        return tuple(hosts)
+
+    def _origin_matches_request(request: Request, origin: str) -> bool:
+        return any(_is_same_origin(origin, candidate) for candidate in _request_hosts(request))
 
     def _is_cross_origin(request: Request) -> bool:
         origin = request.headers.get("origin")
         if origin is None or origin in _TAURI_ORIGINS:
             return False
-        return not _is_same_origin(origin, request.headers.get("host", ""))
+        return not _origin_matches_request(request, origin)
 
     def _authorized(request: Request) -> bool:
         if _has_valid_bearer(request):
@@ -1513,7 +1573,7 @@ def create_app(
 
         # Origin check for state-changing requests
         if request.method != "GET" and origin is not None:
-            same_origin = _is_same_origin(origin, host)
+            same_origin = _origin_matches_request(request, origin)
             allowed_desktop = origin in _TAURI_ORIGINS
             valid_bearer = _has_valid_bearer(request)
             if not same_origin and not allowed_desktop and not (allow_remote and valid_bearer):
@@ -1705,30 +1765,36 @@ def create_app(
 
     @app.get("/v0/settings", tags=["System"], response_model=None)
     async def get_settings():
-        """The person's settings: ``{"offline", "models_folder", "runs_folder"}``, each ``{"value",
-        "saved", "set_by", "missing", "pending"}``. ``value`` is what this server uses now (downloads
-        off; where downloaded models are kept; where projects and runs are kept). ``saved`` is the
+        """The person's settings: ``{"offline", "models_folder", "runs_folder",
+        "allow_abliteration"}``, each ``{"value", "saved", "set_by", "missing", "pending"}``.
+        ``value`` is what this server uses now (downloads off; where downloaded models are kept;
+        where projects and runs are kept; whether refusal removal is unlocked). ``saved`` is the
         person's choice, ``null`` for the default. ``set_by`` names what decided it where the server
         was started (``HF_HUB_OFFLINE``, ``TRANSFORMERS_OFFLINE``, ``HF_HUB_CACHE``,
-        ``HUGGINGFACE_HUB_CACHE``, ``HF_HOME``, ``ACTUATOR_HOME`` or ``--root``), so the saved choice
-        is not read; ``null`` otherwise. ``missing``: the saved folder was not there when the
-        server started, so the default is in use. ``pending``: the saved choice takes effect when the
-        server starts again. Settings are read only when the server starts; nothing in a folder is
-        ever moved, copied or deleted."""
+        ``HUGGINGFACE_HUB_CACHE``, ``HF_HOME``, ``ACTUATOR_HOME``, ``--root``, or
+        ``ACTUATOR_ALLOW_ABLITERATION``), so the saved choice is not read; ``null`` otherwise.
+        ``missing``: the saved folder was not there when the server started, so the default is in
+        use. ``pending``: the saved choice takes effect when the server starts again (always
+        ``false`` for ``allow_abliteration``, which takes effect immediately). Nothing in a folder
+        is ever moved, copied or deleted."""
         from actuator.server import settings
 
         return _finite_response(await asyncio.to_thread(settings.state, store.root))
 
     @app.post("/v0/settings", tags=["System"], response_model=None)
     async def post_settings(request: Request):
-        """Save settings: any of ``offline`` (true or false), ``models_folder`` and ``runs_folder``
+        """Save settings: any of ``offline`` (true or false), ``allow_abliteration`` (true or
+        false, takes effect immediately without a restart), ``models_folder`` and ``runs_folder``
         (a folder's whole path), ``null`` for the default. Answers as ``GET /v0/settings``. Refused
         for a setting ``set_by`` decides, and for a folder that is not there, is not a folder, cannot
         be written in, or (for projects) already holds files that are not Actuator's."""
         from actuator.server import settings
 
         body = await _json_object(request)
-        return _finite_response(await asyncio.to_thread(settings.save, body, store.root))
+        updated = await asyncio.to_thread(settings.save, body, store.root)
+        if "allow_abliteration" in body:
+            store.events.publish("addons.changed", {})
+        return _finite_response(updated)
 
     @app.post("/v0/validate", tags=["Recipes"], response_model=None)
     async def post_validate(request: Request):
@@ -1741,8 +1807,9 @@ def create_app(
         """The named recipes ``train`` takes by ``mode`` and ``recipe``, each recipe key with its
         flag, and ``catalog``: the recipe catalog's entries (``actuator recipes``), each with
         ``path``, the recipe file on this server a ``recipe`` job runs as ``source_path`` (``null``
-        where its file is missing); ``catalog`` is ``null`` when this install's catalog cannot be
-        read."""
+        where its file is missing), ``available`` (whether this computer's hardware can run it), and
+        ``hardware_note`` (plain reason when unavailable, else ``null``); ``catalog`` is ``null``
+        when this install's catalog cannot be read."""
         from actuator.recipes.catalog import fetch_catalog, list_catalog
         from actuator.recipes.named import flag, listing
 
@@ -1759,7 +1826,10 @@ def create_app(
                 path: str | None = str(fetch_catalog(str(entry.get("id", ""))))
             except ActuatorRefusal:
                 path = None
-            catalog.append({**entry, "path": path})
+            available, hardware_note = _catalog_hardware_info(path)
+            catalog.append(
+                {**entry, "path": path, "available": available, "hardware_note": hardware_note}
+            )
         listed["catalog"] = catalog
         return _finite_response(listed)
 
@@ -1944,7 +2014,9 @@ def create_app(
         Ollama is not installed is refused before any process starts (code ``ollama_missing``),
         and under a name Ollama already has, unless ``ollama_replace`` is ``true`` (code
         ``ollama_name_taken``, facts ``{"names"}``); the export asks Ollama again just before it
-        adds the model, so a model added under that name meanwhile is not replaced either."""
+        adds the model, so a model added under that name meanwhile is not replaced either.
+        ``abliterate`` jobs are locked by default and refused (code ``abliteration_locked``) until
+        ``allow_abliteration`` is enabled in ``POST /v0/settings``."""
         body = await _json_object(request)
         created = await asyncio.to_thread(store.create, body)
         return _finite_response(_shown_job(created), status_code=201)
@@ -1983,8 +2055,9 @@ def create_app(
         """Stop and Keep: the run stops at the end of its step, keeps its model and judges it as
         a finished run is judged (``stop_requested`` true; it ends ``stopped``). Refused until the
         run has logged its first training step (its ``progress.step`` is ``null`` until then;
-        cancel it instead), for a job that trains no single model, and for a run on the Mac
-        engine (``trains_to_end``). Asked once training has ended (the run is judging or saving
+        cancel it instead), for a job that trains no single model, and for a Mac engine run whose
+        method trains to its end without Stop and Keep (``trains_to_end``; MLX SFT supports Stop
+        and Keep). Asked once training has ended (the run is judging or saving
         its model), it changes nothing: ``stop_requested`` stays false, the job's log says so,
         and the run ends ``completed``, as it does where the stop came during its last step."""
         await asyncio.to_thread(_require_job, job_id)
@@ -2701,7 +2774,8 @@ def create_app(
     @app.get("/v0/addons", tags=["Add-ons"], response_model=None)
     async def get_addons():
         """Every add-on: ``{"addons": [{"name", "title", "description", "category", "installed",
-        "version", "status", "available", "unavailable_reason", "packages", "install_id", "error"}]}``, the training
+        "version", "status", "available", "unavailable_reason", "locked", "locked_reason",
+        "packages", "install_id", "error"}]}``, the training
         engine first (``name`` ``engine``), whose entry adds ``for`` (the machine it is chosen for, in
         plain words) and ``download_bytes`` (what installing it downloads now: the packages not
         installed, at the wheel this Python takes, resolved by uv against the package index, plus
@@ -2721,7 +2795,8 @@ def create_app(
     async def post_addon_install(name: str):
         """Install an add-on in the background: ``{"addon", "status", "already_installed",
         "install_id"}``. ``engine`` installs this machine's engine (with uv where it is found, else pip)
-        and llama.cpp's GGUF converter and ``llama-quantize`` at the pinned release, checksums checked."""
+        and llama.cpp's GGUF converter and ``llama-quantize`` at the pinned release, checksums checked.
+        ``heretic`` is refused (code ``addon_locked``) while ``allow_abliteration`` is disabled."""
         return _finite_response(await asyncio.to_thread(addons.start_install, name))
 
     @app.get("/v0/addons/{name}/stream", tags=["Add-ons"], response_model=None)
@@ -2813,6 +2888,9 @@ class JobAPIServer:
             port=self.server_address[1],
             log_level="warning",
             access_log=False,
+            # Keep request.client as the real TCP peer address so _request_hosts only trusts
+            # X-Forwarded-Host from an actual loopback reverse proxy even when X-Forwarded-For is set.
+            proxy_headers=False,
         )
 
         class _Server(uvicorn.Server):

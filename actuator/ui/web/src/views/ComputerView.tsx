@@ -46,11 +46,16 @@ interface Part {
 /** Each engine and tool in the report: an engine (and llama.cpp's GGUF tools) is ready where the
  * report gives no reason it is not, and shows the report's plain sentence where it is not; another
  * tool is installed where the report gives where it was found. */
-function parts(doctor: DoctorReport, addons: AddonInfo[]): Part[] {
+function parts(doctor: DoctorReport, addons: AddonInfo[], allowAbliteration: boolean): Part[] {
+  const lockedAddon = (name: string) => {
+    const addon = addons.find((a) => a.name === INSTALLED_BY[name]);
+    return Boolean(addon?.locked || (INSTALLED_BY[name] === "heretic" && !allowAbliteration));
+  };
   const installer = (name: string, ready: boolean) => {
     if (ready || (ONLY_ON[name] && doctor.device !== ONLY_ON[name])) return null;
     const addon = addons.find((a) => a.name === INSTALLED_BY[name]);
-    return addon && !addon.installed ? addon : null;
+    if (!addon || addon.installed || addon.available === false || lockedAddon(name)) return null;
+    return addon;
   };
   const engines = Object.entries(doctor.engines || {}).map(([name, part]) => {
     const ready = part.reason === null;
@@ -62,16 +67,28 @@ function parts(doctor: DoctorReport, addons: AddonInfo[]): Part[] {
       addon: installer(name, ready),
     };
   });
-  const tools = Object.entries(doctor.tools || {}).map(([name, value]) => {
+  const tools = Object.entries(doctor.tools || {}).flatMap(([name, value]) => {
     const part = name === "gguf" && value && typeof value === "object" ? value : null;
     const ready = name === "gguf" ? !part?.reason : Boolean(value);
-    return {
+    const locked = lockedAddon(name);
+    if (locked && !ready) return [];
+    return [{
       name,
-      ready,
-      state: name === "gguf" ? (ready ? "Ready" : "Not ready") : ready ? "Installed" : "Not installed",
-      reason: !ready && part ? part.plain ?? null : null,
+      ready: locked ? false : ready,
+      state: locked
+        ? "Locked in Settings"
+        : name === "gguf"
+          ? (ready ? "Ready" : "Not ready")
+          : ready
+            ? "Installed"
+            : "Not installed",
+      reason: locked
+        ? "Enable Allow Refusal Removal in Settings → For Experts to use it."
+        : !ready && part
+          ? part.plain ?? null
+          : null,
       addon: installer(name, ready),
-    };
+    }];
   });
   const offered = new Set<string>();
   return [...engines, ...tools].map((part) => {
@@ -181,7 +198,7 @@ export function ComputerView({ connection, onChangeConnection }: ComputerViewPro
 
           <h2 className="settings-title">Engines and Tools</h2>
           <div className="group">
-            {parts(doctor, addons).map((p) => (
+            {parts(doctor, addons, settings?.allow_abliteration?.value === true).map((p) => (
               <div key={p.name} className="g-row">
                 <span className="g-label">{productName(p.name)}</span>
                 <div>
