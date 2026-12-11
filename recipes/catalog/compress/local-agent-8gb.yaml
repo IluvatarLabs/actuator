@@ -1,0 +1,21 @@
+# Open Dynamic GGUF compression for an 8 GB GPU with KV-cache budgeting and quantized verdict.
+# Run with disjoint calibration and held-out evaluation files:
+#   actuator run recipes/catalog/compress/local-agent-8gb.yaml \
+#     --data cal.jsonl --eval-data eval.jsonl --out runs/local-agent-8gb
+name: local-agent-8gb
+model: Qwen/Qwen3-8B
+calibration_data: null
+eval_data: null
+stages:
+  - kind: export
+    runtime: gguf
+    target_vram: 8GB
+    context: 8192
+    kv_quant: q8_0
+    imatrix: true
+    calibration_mode: assistant-dense
+  - kind: eval
+    eval: quantized
+    runtime: gguf
+    kv_quant: q8_0
+    context: 8192

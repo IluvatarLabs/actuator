@@ -10,13 +10,15 @@ Stdlib-only so ``actuator.probes`` stays importable with zero ML dependencies.
 
 from __future__ import annotations
 
+import json
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, ClassVar
 
 __all__ = [
+    "ROW_META_JSON_COL",
     "EnvironmentTask",
     "RolloutEnvironment",
     "StepResult",
@@ -26,6 +28,7 @@ __all__ = [
     "strip_think_block",
 ]
 
+ROW_META_JSON_COL = "_actuator_row_json"
 _THINK_OPEN = "<think>"
 _THINK_CLOSE = "</think>"
 
@@ -155,7 +158,7 @@ class RolloutEnvironment(ABC):
     description: str = ""
     multi_turn: bool = False
     max_turns: int = 1
-    tools_schema: list[dict[str, Any]] = []
+    tools_schema: ClassVar[list[dict[str, Any]]] = []
 
     @abstractmethod
     def tasks(self) -> list[EnvironmentTask]:
@@ -204,15 +207,36 @@ class RolloutEnvironment(ABC):
             **columns: Any,
         ) -> list[float]:
             count = len(completions)
+            meta_col = columns.get(ROW_META_JSON_COL)
             scores: list[float] = []
             for idx in range(count):
                 row: dict[str, Any] = {}
-                if prompts is not None and idx < len(prompts):
+                if (
+                    isinstance(meta_col, Sequence)
+                    and not isinstance(meta_col, (str, bytes))
+                    and idx < len(meta_col)
+                ):
+                    raw_meta = meta_col[idx]
+                    if isinstance(raw_meta, str) and raw_meta:
+                        try:
+                            parsed = json.loads(raw_meta)
+                        except (TypeError, ValueError):
+                            parsed = None
+                        if isinstance(parsed, Mapping):
+                            row.update(parsed)
+                if prompts is not None and idx < len(prompts) and prompts[idx] is not None:
                     row["prompt"] = prompts[idx]
                 for key, values in columns.items():
-                    if isinstance(values, Sequence) and not isinstance(values, (str, bytes)):
-                        if idx < len(values):
-                            row[key] = values[idx]
+                    if key == ROW_META_JSON_COL:
+                        continue
+                    if (
+                        isinstance(values, Sequence)
+                        and not isinstance(values, (str, bytes))
+                        and idx < len(values)
+                    ):
+                        val = values[idx]
+                        if val is not None and key not in row:
+                            row[key] = val
                 state = env.reset(row)
                 try:
                     scores.append(float(env.score(state, completions[idx], row)))

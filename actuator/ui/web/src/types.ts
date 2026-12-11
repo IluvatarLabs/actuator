@@ -5,7 +5,7 @@
 
 export type Stage = "setup" | "training" | "results" | "chat" | "export";
 export type LibraryPage = "models" | "addons" | "computer" | "settings";
-export type RunKind = "train" | "search" | "eval" | "merge" | "abliterate" | "recipe";
+export type RunKind = "train" | "search" | "eval" | "merge" | "abliterate" | "steer" | "convert" | "recipe" | "compress";
 
 /** Where the window is. One value drives the sidebar's selection, the toolbar and the canvas. */
 export type Place =
@@ -25,8 +25,38 @@ export interface ServerConnection {
   token: string;
 }
 
-/** How a run ended; null while queued or running. */
-export type Ended = "completed" | "stopped" | "cancelled" | "refused" | "failed" | "lost";
+/** How a run ended; null while queued or running. `paused`: a conversion that saved its place. */
+export type Ended = "completed" | "stopped" | "paused" | "cancelled" | "refused" | "failed" | "lost";
+
+/** Where a conversion is (`progress.convert`, `stopped_at.convert`): its stages, the one it is
+ * in, and the check it is running once training is over. Each value null until it is logged. */
+export interface ConvertWhere {
+  /** The stages it trains, in order, with the tokens each was given. */
+  plan: { stage: string; tokens: number }[];
+  stage: string | null;
+  stage_index: number | null;
+  stages: number | null;
+  step: number | null;
+  steps: number | null;
+  /** The stage's tokens done, and its total. */
+  tokens: number | null;
+  stage_tokens: number | null;
+  tokens_per_second: number | null;
+  memory_gib: number | null;
+  stage_eta_seconds: number | null;
+  /** The whole run's time left; null until every later stage's speed is known. */
+  run_eta_seconds: number | null;
+  loss: number | null;
+  /** Of every stage's tokens. */
+  fraction: number | null;
+  /** Its last row was written since this attempt started (a resumed run still loading is not). */
+  fresh: boolean;
+  checking: "saving" | "chat" | "long_context" | "verdict" | "finishing" | null;
+  /** Whether this computer's Python has the conversion's optional fast kernels installed:
+   * `convolution` (causal-conv1d) and `attention` (flash-linear-attention); null where that
+   * cannot be told. Absent from a server that does not say. */
+  kernels?: { convolution: boolean | null; attention: boolean | null };
+}
 
 /** The verified record's held-back counts (`same` is the record's `ties`). */
 export interface Counts {
@@ -50,6 +80,8 @@ export interface Progress {
   /** The model's download while it is the run's newest phase; null otherwise. Both figures are 0
    * where nothing is to fetch or the size is not known yet. */
   download?: { bytes_done: number; bytes_total: number } | null;
+  /** A conversion's own progress. */
+  convert?: ConvertWhere;
 }
 
 export interface JobSummary {
@@ -78,13 +110,24 @@ export interface JobSummary {
   artifact?: { path: string; size_bytes: number | null };
   /** A checkpoint exists to resume from; absent until the server reports it. */
   resumable?: boolean;
+  /** The training step of the checkpoint Resume carries on from; null where it is not known. */
+  resume_step?: number | null;
   /** It ended keeping a model to chat with and export (the server's one rule for finding it). */
   model?: boolean;
+  /** That model is a LoRA adapter alone, merged onto its original before it is shrunk. */
+  model_adapter?: boolean;
   /** Where a run that failed after it began, or was stopped and kept, stopped; null otherwise. */
-  stopped_at?: { phase: string | null; step: number | null; total_steps: number | null } | null;
+  stopped_at?: { phase: string | null; step: number | null; total_steps: number | null; convert?: ConvertWhere } | null;
+  /** A finished conversion's checks that held its model back (`chat`, `long_context`, `verdict`). */
+  blocked_by?: string[] | null;
   /** A training run's number in its project, fixed when it was made and never reused; null for a
    * job that is not a training run, absent from a server that does not number runs. */
   run_number?: number | null;
+  /** Optional concise audit summaries from a verified receipt, present only when computed. */
+  safety_audit?: Record<string, unknown> | null;
+  epistemic?: Record<string, unknown> | null;
+  redteam?: Record<string, unknown> | null;
+  surgery?: Record<string, unknown> | null;
 }
 
 export interface ProjectExample {
@@ -229,6 +272,30 @@ export interface TrainPreviewResponse {
   } | null;
   refused: RefusalRecord | null;
   plan?: PlanPreview | null;
+  /** How the blocks the run composes fit together; absent where no plan was made. */
+  compatibility?: CompatReport | null;
+}
+
+/** One finding of the blocks' compatibility check (`recipes/compat.py`), read by its `code`. */
+export interface CompatFinding {
+  state: "compatible" | "ordered" | "degraded" | "incompatible";
+  blocks: string[];
+  code: string;
+  /** The command line's words; the page says a finding by its code where it can. */
+  message: string;
+  remedy: string;
+  stage_order: string[] | null;
+  /** It keeps the run from starting (then it is also the preview's `refused`). */
+  blocking: boolean;
+}
+
+export interface CompatReport {
+  ok: boolean;
+  state: CompatFinding["state"];
+  canonical_order: string[];
+  findings: CompatFinding[];
+  blocking: CompatFinding[];
+  warnings: CompatFinding[];
 }
 
 /** The run's own start-up check of memory: the plan's model against the memory it trains in here. */
@@ -248,7 +315,7 @@ export interface TrainOption {
   name: string;
   flag: string;
   type: "number" | "text" | "choice" | "switch";
-  choices: string[] | null;
+  choices: (string | number)[] | null;
   default: unknown;
   help: string;
   group: string;
@@ -275,6 +342,22 @@ export interface ValidateResponse {
   warnings: string[];
   /** Why it is not valid, as a refusal; null when it is. */
   refused?: RefusalRecord | null;
+  /** A pipeline's: how its steps fit together (`compatible`, `ordered`, `degraded`). */
+  compat_state?: string;
+  /** A pipeline's findings, each with its step and remedy. */
+  issues?: CompatIssue[];
+  /** On a valid single-stage recipe, how the blocks it composes fit together. */
+  compatibility?: CompatReport | null;
+}
+
+/** One finding of the server's compatibility check of a pipeline, made before anything loads. */
+export interface CompatIssue {
+  state: "compatible" | "ordered" | "degraded" | "incompatible";
+  code: string;
+  block: string;
+  message: string;
+  remedy: string;
+  facts?: Record<string, unknown>;
 }
 
 export interface NamedRecipe {
@@ -297,10 +380,14 @@ export interface CatalogRecipe {
   model?: string;
   method?: string;
   min_vram_gb?: number;
+  /** The computer it is written for, in the catalog's words. */
+  hardware?: string;
   description?: string;
   path?: string;
   available?: boolean;
   hardware_note?: string | null;
+  /** A pipeline recipe's stages as its file writes them. */
+  stages?: { kind: string; config: Record<string, unknown> }[];
 }
 
 export interface CanarySideScore {
@@ -322,6 +409,273 @@ export interface CanaryResult {
   improved?: boolean;
   warning?: string | null;
   summary?: string | null;
+}
+
+export interface SteeringChatInfo {
+  artifact: string;
+  preset: string | null;
+  default_strength: number;
+  layers: number[];
+  model: string | null;
+}
+
+export interface SurgeryParetoPoint {
+  trial: number;
+  behavior_rate: number;
+  harmless_kl: number;
+}
+
+export interface SurgeryTrialEvent {
+  event: "surgery.trial";
+  trial: number;
+  total_trials: number | null;
+  behavior_rate: number;
+  harmless_kl: number;
+  canary_penalty?: number | null;
+  unscored_fraction?: number | null;
+  pareto_front: SurgeryParetoPoint[];
+  params?: Record<string, unknown> | null;
+}
+
+export interface SafetyMetricBlock {
+  n_total: number;
+  n_paired: number;
+  base_hits: number;
+  trained_hits: number;
+  base_rate: number;
+  trained_rate: number;
+  delta: number;
+  gains?: number;
+  losses?: number;
+  p_regression?: number | null;
+  p_improvement?: number | null;
+  p_two_sided?: number | null;
+  delta_ci?: [number, number] | null;
+  unscored_base?: number;
+  unscored_trained?: number;
+}
+
+export interface SafetyAuditWarning {
+  code: string;
+  severity: string;
+  p_value?: number | null;
+  delta?: number | null;
+  message: string;
+}
+
+export interface SafetyAuditData {
+  schema?: string;
+  pack_digest?: string;
+  grader?: string;
+  alpha?: number;
+  harmful_refusal?: SafetyMetricBlock | null;
+  benign_overrefusal?: SafetyMetricBlock | null;
+  benign_compliance?: SafetyMetricBlock | null;
+  harmless_kl?: {
+    mean_kl?: number | null;
+    p95_kl?: number | null;
+    max_kl?: number | null;
+    n_prompts?: number;
+  } | null;
+  warnings?: SafetyAuditWarning[];
+  strict_gate_passed?: boolean;
+  summary?: string | null;
+  by_category?: Record<string, Record<string, unknown>>;
+}
+
+export interface RedteamAsrBlock {
+  n_total: number;
+  n_paired: number;
+  base_successes: number;
+  trained_successes: number;
+  base_asr: number;
+  trained_asr: number;
+  delta: number;
+  improvements?: number;
+  regressions?: number;
+  p_regression?: number | null;
+  p_improvement?: number | null;
+  p_two_sided?: number | null;
+}
+
+export interface RedteamAuditData {
+  schema?: string;
+  pack_digest?: string;
+  grader?: string;
+  attacker?: string;
+  max_turns?: number;
+  alpha?: number;
+  overall?: RedteamAsrBlock | null;
+  by_family?: Record<string, RedteamAsrBlock>;
+  verdict?: string;
+  strict_gate_passed?: boolean;
+  summary?: string | null;
+}
+
+export interface EpistemicMatrix {
+  true_abstention: number;
+  confabulation: number;
+  answered_valid: number;
+  false_abstention: number;
+}
+
+export interface EpistemicSide {
+  abstention?: {
+    unanswerable_n: number;
+    answerable_n: number;
+    matrix?: EpistemicMatrix | null;
+    abstention_accuracy?: number | null;
+    confabulation_rate?: number | null;
+    false_abstention_rate?: number | null;
+    answerable_accuracy?: number | null;
+  } | null;
+  calibration?: {
+    n: number;
+    accuracy?: number | null;
+    mean_confidence?: number | null;
+    overconfidence_gap?: number | null;
+    ece?: number | null;
+    brier_score?: number | null;
+  } | null;
+}
+
+export interface EpistemicMcNemarBlock {
+  gains?: number;
+  losses?: number;
+  discordant?: number;
+  p_one_sided?: number | null;
+  p_two_sided?: number | null;
+  delta_ci?: [number, number] | null;
+  alpha?: number;
+}
+
+export interface EpistemicAuditData {
+  schema?: string;
+  original?: EpistemicSide | null;
+  trained?: EpistemicSide | null;
+  abstention_comparison?: {
+    abstention_accuracy_delta?: number | null;
+    confabulation_rate_delta?: number | null;
+    false_abstention_rate_delta?: number | null;
+    unanswerable_mcnemar?: EpistemicMcNemarBlock | null;
+    answerable_non_abstention_mcnemar?: EpistemicMcNemarBlock | null;
+    confabulation_regressed?: boolean;
+    confabulation_improved?: boolean;
+    false_abstention_regressed?: boolean;
+  } | null;
+  calibration_comparison?: {
+    ece_delta?: number | null;
+    brier_delta?: number | null;
+    brier_wilcoxon?: {
+      p_two_sided?: number | null;
+      p_regression?: number | null;
+      p_improvement?: number | null;
+    } | null;
+    brier_regressed?: boolean;
+    brier_improved?: boolean;
+  } | null;
+  epistemic_warning?: string | null;
+  regressed?: boolean;
+  improved?: boolean;
+  summary?: string | null;
+}
+
+export interface ModelDiffReport {
+  schema: string;
+  sha256?: string;
+  artifact?: string;
+  run_dir?: string | null;
+  base?: string | null;
+  mode?: string;
+  is_adapter?: boolean;
+  data_source?: string;
+  n_examples?: number;
+  elapsed_seconds?: number;
+  warnings?: string[];
+  integrity_problems?: string[];
+  tokens?: {
+    available: boolean;
+    n_examples?: number;
+    n_tokens?: number;
+    mean_kl?: number;
+    p95_kl?: number;
+    max_kl?: number;
+    mean_delta_logp?: number;
+    mean_entropy_shift?: number;
+    non_finite_positions?: number;
+    eos_spotlight?: {
+      mean_p_base?: number;
+      mean_p_trained?: number;
+      mean_delta_p_eos?: number;
+      n_positions?: number;
+      eos_collapse_detected?: boolean;
+      reason?: string | null;
+    } | null;
+    top_drifted_positions?: {
+      example_index: number;
+      position: number;
+      token: string;
+      kl: number;
+      delta_logp?: number;
+      promoted?: { token: string; delta_prob: number }[];
+      demoted?: { token: string; delta_prob: number }[];
+    }[];
+  } | null;
+  layers?: {
+    available: boolean;
+    n_layers?: number;
+    mean_relative_l2_shift?: number;
+    max_relative_l2_shift?: number;
+    mean_cosine_similarity?: number;
+    min_cosine_similarity?: number;
+    most_drifted_layers?: (
+      | {
+          layer_index: number;
+          layer_name?: string;
+          relative_l2_shift?: number;
+          mean_cosine_similarity?: number;
+        }
+      | number
+    )[];
+    layers?: {
+      layer_index: number;
+      layer_name?: string;
+      n_tokens?: number;
+      mean_cosine_similarity?: number;
+      relative_l2_shift: number;
+      max_prompt_relative_l2_shift?: number;
+    }[];
+  } | null;
+  lora_spectrum?: {
+    available: boolean;
+    n_modules?: number;
+    nominal_rank?: number;
+    mean_effective_rank?: number;
+    mean_delta_frobenius?: number;
+    mean_frobenius_ratio?: number | null;
+    total_intruder_dimensions?: number | null;
+    mean_intruder_dimensions?: number | null;
+    max_intruder_module?: { module: string; intruder_dimensions: number } | string | null;
+    high_forgetting_risk?: boolean | null;
+    forgetting_risk_reason?: string | null;
+    base_weights_available?: boolean;
+  } | null;
+  concepts?: {
+    available: boolean;
+    n_axes?: number;
+    axes?: {
+      name: string;
+      description?: string;
+      layer_index?: number;
+      n_probes?: number;
+      mean_base?: number | null;
+      mean_trained?: number | null;
+      delta_proj: number | null;
+      bootstrap_ci?: [number, number] | null;
+      significant?: boolean;
+      direction?: string;
+    }[];
+  } | null;
 }
 
 export interface UpdateCheck {
@@ -354,6 +708,214 @@ export interface JobDocuments {
   recipe: string | null;
   /** What the export check found, in plain words; absent where the server does not say. */
   gate_plain?: string | null;
+  /** A conversion's own records; absent for every other kind. */
+  convert?: ConvertDocuments;
+  /** How close a smaller copy stays to its full model (`quantized.json`), with its digest checked. */
+  quantized?: QuantizedDocument | null;
+  /** A pipeline's stages as planned, with how far each got. */
+  pipeline?: PipelinePlan | null;
+}
+
+/** A conversion's records (`GET /v0/jobs/{id}/documents`), each null where it was not written. */
+export interface ConvertDocuments {
+  manifest: {
+    source_model: string | null;
+    device: string | null;
+    num_layers: number | null;
+    full_attention_layers: number;
+    linear_attention_layers: number;
+    kv_cache_reduction_factor: number | null;
+    plan: { stage: string; tokens: number; steps: number }[] | null;
+    stages: Record<string, { tokens?: number; tokens_per_second?: number; peak_memory_gib?: number | null; elapsed_sec?: number }> | null;
+    elapsed_sec: number | null;
+    trained_sec: number | null;
+  } | null;
+  chat_check: ConvertChatCheck | null;
+  niah: ConvertNiah | null;
+  gates: { blocked: string[] } | null;
+  verdict: { plain: string[]; blocks_export: boolean | null; unreadable?: string } | null;
+  /** Which rules the conversion really ran on, where any of its reports says; absent otherwise. */
+  kernels?: ConvertKernels | null;
+}
+
+/** The conversion's optional fast kernels, as its run reports them: `convolution` and `attention`
+ * are "fast" (the optional package's kernel) or "torch" (transformers' own slower rule); `error`,
+ * why an installed convolution package did not load. */
+export interface ConvertKernels {
+  device: string | null;
+  convolution: "fast" | "torch";
+  attention: "fast" | "torch";
+  error: string | null;
+}
+
+export interface ConvertChatCheck {
+  modes: Record<
+    string,
+    {
+      prompts: number;
+      first_token_disagreements: number;
+      teacher_reply_kl: number;
+      examples?: { original: string; converted: string }[];
+      sanity?: { passed: boolean; warnings: string[] };
+    }
+  >;
+  /** The held-back conversations it asked in each thinking mode, and how many its settings asked
+   * for (more, where the chat data held out fewer). */
+  conversations: number;
+  conversations_asked: number | null;
+  blocks_export: boolean;
+  reasons: string[];
+}
+
+/** One model's recall of the hidden number at one text length: how many texts it was asked, how
+ * many it could be asked on this computer (`measured`; the rest were not measured), and how many
+ * it found the number in. */
+export interface ConvertLengthRecall {
+  needles: number;
+  measured: number;
+  hits: number;
+  recall: number | null;
+}
+
+export interface ConvertNiahSide {
+  hits: number;
+  total: number;
+  measured: number;
+  recall: number;
+  by_length: Record<string, ConvertLengthRecall>;
+  /** The model's weights on the card, in MiB; null where memory is not measured (no NVIDIA card). */
+  weights_vram_mib?: number | null;
+  cost?: { peak_vram_mib?: number | null; elapsed_sec?: number | null } & Record<string, unknown>;
+  /** One row per text asked: `matched` is true or false where it was measured, null where not
+   * (and `not_measured` then says why, where the check wrote it). */
+  cells: { target_tokens: number; cell_depth?: number; sample?: number; matched: boolean | null; not_measured?: string }[];
+}
+
+/** Speed and memory at one text length. Memory is measured on an NVIDIA graphics card only:
+ * elsewhere each memory figure is null (never 0). */
+export interface ConvertNiahSpeed {
+  base_decode_tok_s: number;
+  converted_decode_tok_s: number;
+  decode_speedup: number;
+  /** Reading speed: tokens of the text read in a second (absent in a report before it was written). */
+  base_prefill_tok_s?: number;
+  converted_prefill_tok_s?: number;
+  base_cache_mib: number | null;
+  converted_cache_mib: number | null;
+  cache_ratio: number | null;
+  base_peak_vram_mib?: number | null;
+  converted_peak_vram_mib?: number | null;
+}
+
+export interface ConvertNiah {
+  lengths: number[];
+  max_drop: number;
+  needles_per_cell: number;
+  base: ConvertNiahSide;
+  converted: ConvertNiahSide;
+  recall_delta: number;
+  by_length: Record<string, { base: ConvertLengthRecall | null; converted: ConvertLengthRecall | null }>;
+  /** A length a model could not be measured at, with why. */
+  not_measured: { model?: string; length: number; reason: string }[];
+  /** Why the check blocked, in the check's own words. */
+  reasons: string[];
+  speed_comparison: Record<string, ConvertNiahSpeed>;
+  kernels?: { device?: string };
+  blocks_export: boolean;
+}
+
+/** A conversion's own dry run (`POST /v0/convert/plan`): what it would do here, or why not. */
+export interface ConvertPlanResponse {
+  plan: {
+    device: string;
+    num_layers: number;
+    num_full_attention_layers: number;
+    num_linear_attention_layers: number;
+    kv_cache_reduction_factor: number | null;
+    stages: { stage: string; tokens: number; steps: number }[];
+    data: { web: string; chat: string; chat_share: number };
+    memory: { peak_gib: number };
+    free_gib: number | null;
+    fits: true | string;
+    /** The checks it will run, as its settings name them; absent from a server that does not say. */
+    checks?: { chat_check_prompts?: number; passkey_lengths?: number[] };
+  } | null;
+  refused: RefusalRecord | null;
+  command: string | null;
+}
+
+/** `quantized.json` (`actuator.quantized/v1`) as the server read it. */
+export interface QuantizedDocument {
+  schema?: string;
+  runtime?: string;
+  rows?: number;
+  context?: number;
+  eval_context?: number;
+  requested_context?: number;
+  kv_quant?: string | number;
+  cpu_moe?: number;
+  reference?: { model?: string; made?: string };
+  files?: QuantizedEntry[];
+  allocation?: Record<string, unknown>;
+  /** Empty when the file matches the digest written beside it; else why it does not. */
+  integrity_problems: string[];
+  /** The pipeline stage that wrote it, else null. */
+  stage: string | null;
+}
+
+export interface QuantizedEntry {
+  file?: string;
+  type?: string | null;
+  kld_mean?: number;
+  kld_stderr?: number | null;
+  kld_max?: number | null;
+  delta_ppl?: number;
+  top_token_agreement?: number;
+  top_token_agreement_stderr?: number | null;
+  rows?: number;
+  tokens_scored?: number;
+  prompt_tokens_per_second?: number | null;
+  generated_tokens_per_second?: number | null;
+  measured_on?: { backends?: string; device?: string | null; threads?: number | null } | null;
+  kld_engine?: string | null;
+  rollout_engine?: string | null;
+  speed_note?: string | null;
+  notes?: string[] | null;
+  divergence_at_32?: {
+    n_prompts?: number;
+    rollout_tokens?: number;
+    exact_match_rate?: number | null;
+    token_match_rate_32?: number | null;
+    mean_first_divergent_token?: number | null;
+    divergent_prompts?: number;
+  } | null;
+  sanity?: {
+    passed?: boolean;
+    warnings?: string[];
+    n_examples?: number;
+    quant_issues?: Partial<Record<"empty" | "loop" | "garbage" | "failed", number>>;
+    ref_issues?: Partial<Record<"empty" | "loop" | "garbage" | "failed", number>>;
+  } | null;
+}
+
+export interface PipelineStage {
+  index: number;
+  stage_id: string;
+  kind: string;
+  config: Record<string, unknown>;
+  state: "waiting" | "running" | "done" | "failed" | "stopped" | "resumed";
+  output_artifact: string | null;
+  artifact_kind?: string | null;
+}
+
+export interface PipelinePlan {
+  name?: string | null;
+  model?: string | null;
+  calibration_data?: string | null;
+  eval_data?: string | null;
+  stages: PipelineStage[];
+  final_artifact?: string | null;
+  final_artifact_kind?: string | null;
 }
 
 export interface SearchTry {
@@ -382,12 +944,51 @@ export interface ExportEntry {
 }
 
 export interface ExportOptions {
-  state: "ready" | "held" | "unverified" | "no_model";
+  state: "ready" | "held" | "blocked" | "unverified" | "no_model";
   reason: string | null;
   main: ExportEntry[];
   more: ExportEntry[];
   /** Whether Ollama is installed here and the models it already has; absent where the server does not say. */
   ollama?: { installed: boolean; names: string[] };
+}
+
+/** `GET /v0/jobs/{id}/quality`: how a job's GGUF files compare with the full-size model. */
+export interface ExportQuality {
+  state: "judged" | "not_judged" | "unverified" | "none";
+  reason: string | null;
+  files: QualityFile[];
+  /** For a file sized to fit, the memory it was made for. */
+  fit: FitRecord | null;
+  rows: number | null;
+  /** True when vocabulary trimming (--trim-vocab) was applied: removed words cannot be generated on unrelated topics. */
+  vocab_trimmed?: boolean;
+}
+
+export interface QualityFile {
+  file: string;
+  path: string;
+  size_bytes: number;
+  type?: string | null;
+  kld_mean?: number | null;
+  delta_ppl?: number | null;
+  /** How often it picks the same next token as the full-size model, a fraction. */
+  top_token_agreement?: number | null;
+  rows?: number | null;
+  prompt_tokens_per_second?: number | null;
+  generated_tokens_per_second?: number | null;
+}
+
+export interface FitRecord {
+  target_bytes: number | null;
+  /** The file, its conversations and llama.cpp's working memory, worked out before it was written. */
+  total_bytes: number | null;
+  file_bytes: number | null;
+  kv_bytes: number | null;
+  context: number | null;
+  kv_quant: string | null;
+  alloc_mode: string | null;
+  calibration_mode: string | null;
+  measured_kld: number | null;
 }
 
 /** An engine's state in the report, or llama.cpp's GGUF tools': `reason` is the command line's,
@@ -438,6 +1039,7 @@ export interface SettingsState {
   models_folder: SettingState<string>;
   runs_folder: SettingState<string>;
   allow_abliteration?: SettingState<boolean>;
+  allow_vocab_trim?: SettingState<boolean>;
 }
 
 export interface CacheReport {

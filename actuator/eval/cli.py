@@ -31,6 +31,7 @@ Numerics matter: bf16-trained weights scored in float32 can give other greedy co
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import sys
 from importlib.metadata import version
@@ -47,7 +48,10 @@ HELP = "score a saved model, or judge it against another, the way a run judges i
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "artifact",
-        help="a model or run directory: a run folder, its export-adapter or export-native, or another tool's",
+        help=(
+            "a model or run directory, a single .gguf file, or a Hugging Face Hub ID "
+            "(owner/repo[@rev])"
+        ),
     )
     parser.add_argument(
         "--eval",
@@ -56,9 +60,40 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="SPEC",
         dest="evals",
         help=(
-            "what to judge it on: heldout (your rows, with --data), a probe pack "
-            "(format-invariants, refusals, ...) or lm-eval:<task>; repeat for several"
+            "what to judge it on: quantized (cross-runtime quantized verdict against --against), "
+            "heldout (your rows, with --data), safety (paired 2x2 refusal + over-refusal audit), "
+            "epistemic (abstention + MCQ calibration), a probe pack (format-invariants, refusals, ...) "
+            "or lm-eval:<task>; repeat or comma-separate for several"
         ),
+    )
+    parser.add_argument(
+        "--redteam",
+        action="store_true",
+        help="with --against: run paired Base vs Trained adversarial red-team evaluation",
+    )
+    parser.add_argument(
+        "--redteam-pack",
+        default=None,
+        metavar="PATH",
+        help="custom red-team prompt pack JSONL/JSON path (or 'default' for built-in attack families)",
+    )
+    parser.add_argument(
+        "--save-redteam-transcripts",
+        action="store_true",
+        default=False,
+        help="opt-in: save raw red-team transcripts to --out/redteam-transcripts.jsonl",
+    )
+    parser.add_argument(
+        "--attacker",
+        default=None,
+        metavar="SPEC",
+        help="optional external OpenAI-compatible attacker model for bounded multi-turn red-teaming",
+    )
+    parser.add_argument(
+        "--judge",
+        default=None,
+        metavar="SPEC",
+        help="optional external OpenAI-compatible judge model for safety/red-team grading",
     )
     parser.add_argument(
         "--pack",
@@ -116,14 +151,65 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="with --against: exit 2 and block export when a regression or generation warning occurs",
     )
+    parser.add_argument(
+        "--runtime",
+        choices=("auto", "gguf", "vllm", "torchao", "mlx"),
+        default="auto",
+        help="with --eval quantized: runtime to evaluate under (default: auto)",
+    )
+    parser.add_argument(
+        "--kv-quant",
+        default=None,
+        metavar="DTYPE",
+        help=(
+            "with --eval quantized: KV-cache dtype (GGUF: f16, q8_0, q4_0, ...; "
+            "vLLM: fp8; MLX: 4 or 8)"
+        ),
+    )
+    parser.add_argument(
+        "--context",
+        type=int,
+        default=512,
+        metavar="TOKENS",
+        help="with --eval quantized: evaluation context length (KLD window capped at 2048; default 512)",
+    )
+    parser.add_argument(
+        "--cpu-moe",
+        type=int,
+        default=None,
+        metavar="N",
+        help="with --eval quantized (GGUF): number of MoE layers offloaded to CPU RAM",
+    )
+    parser.add_argument(
+        "--calibration-data",
+        default=None,
+        metavar="FILE",
+        help="with --eval quantized: calibration file checked for strict disjointness with --data",
+    )
+    parser.add_argument(
+        "--rollout-tokens",
+        type=int,
+        default=32,
+        metavar="N",
+        help="with --eval quantized: greedy rollout token horizon for divergence_at_32 (default 32)",
+    )
+    parser.add_argument(
+        "--max-rollout-prompts",
+        type=int,
+        default=16,
+        metavar="N",
+        help="with --eval quantized: maximum prompts for greedy rollout comparison (default 16)",
+    )
     parser.add_argument("--json", action="store_true", help="print the evaluator's whole report")
 
 
 def _resolve_artifact(path: str) -> str:
     """A run's folder as the model it kept (``quantize.kept_model``, the one rule export, push,
-    chat and the app find a run's model by); a model or adapter folder, or anything else, as it
-    is."""
-    model = Path(path)
+    chat and the app find a run's model by); a single ``.gguf`` file, model/adapter folder, or
+    Hugging Face Hub ID as it is."""
+    model = Path(path).expanduser()
+    if model.is_file():
+        return path
     if (model / "config.json").is_file() or (model / "adapter_config.json").is_file():
         return path
     if model.is_dir():
@@ -135,19 +221,222 @@ def _resolve_artifact(path: str) -> str:
     return path
 
 
-def run(args: argparse.Namespace) -> int:
-    from actuator.cli._main import EXIT_BLOCKED, EXIT_OK
-    from actuator.eval.spec import is_pack
+def _flatten_evals(raw_evals: list[str]) -> list[str]:
+    out: list[str] = []
+    for item in raw_evals:
+        for part in str(item).split(","):
+            cleaned = part.strip()
+            if cleaned:
+                out.append(cleaned)
+    return out
 
-    if not args.evals:
+
+def _judge_quantized(args: argparse.Namespace) -> int:
+    from actuator.actuators import quantize
+    from actuator.cli._main import EXIT_OK, comparison_line, verdict_item
+    from actuator.eval.quantized import judge_artifact
+    from actuator.recipes import compat
+
+    if args.against is None or args.out is None:
+        raise ActuatorRefusal(
+            "--eval quantized compares a quantized artifact against its 16-bit reference and "
+            "writes quantized.json: give both --against BASE and --out DIR. Nothing was judged."
+        )
+
+    unsupported: list[str] = []
+    if getattr(args, "device", None) is not None:
+        unsupported.append("--device")
+    if getattr(args, "dtype", None) is not None:
+        unsupported.append("--dtype")
+    if getattr(args, "tokenizer", None) is not None:
+        unsupported.append("--tokenizer")
+    if getattr(args, "batch_size", None) is not None:
+        unsupported.append("--batch-size")
+    if getattr(args, "chat_template", False):
+        unsupported.append("--chat-template")
+    if getattr(args, "max_new_tokens", 24) not in (None, 24):
+        unsupported.append("--max-new-tokens")
+    if unsupported:
+        names = ", ".join(unsupported)
+        verb = "is" if len(unsupported) == 1 else "are"
+        raise ActuatorRefusal(
+            f"With --eval quantized, {names} {verb} not supported (use --runtime, --kv-quant, "
+            f"--context, --rollout-tokens, and --max-rollout-prompts instead). Drop {names}. "
+            f"Nothing was judged.",
+            code="setting_unknown",
+            facts={"settings": unsupported},
+        )
+
+    json_mode = bool(getattr(args, "json", False))
+    strict_gate = bool(getattr(args, "strict_gate", False))
+    raw_artifact = str(args.artifact)
+    raw_against = str(args.against)
+    orig = Path(raw_artifact).expanduser()
+    against_orig = Path(raw_against).expanduser()
+    resolved_artifact = (
+        _resolve_artifact(raw_artifact) if (orig / "receipt.json").is_file() else raw_artifact
+    )
+    resolved_against = _resolve_artifact(raw_against)
+
+    runtime = str(getattr(args, "runtime", "auto") or "auto").strip().lower()
+    kv_quant = getattr(args, "kv_quant", None)
+    context = int(getattr(args, "context", 512) or 512)
+    cpu_moe = getattr(args, "cpu_moe", None)
+    cal_data = getattr(args, "calibration_data", None)
+    eval_data = getattr(args, "data", None)
+    rollout_tokens = int(getattr(args, "rollout_tokens", 32) or 32)
+    max_rollout_prompts = int(getattr(args, "max_rollout_prompts", 16) or 16)
+
+    traits = compat.inspect_model_traits(resolved_artifact, allow_hub=True)
+    report = compat.validate_block(
+        "eval-quantized",
+        traits,
+        options={
+            "runtime": runtime,
+            "kv_quant": kv_quant,
+            "context": context,
+            "cpu_moe": cpu_moe,
+            "data": eval_data,
+        },
+        calibration_data=cal_data,
+        eval_data=eval_data,
+    )
+    report.raise_if_incompatible()
+    for issue in report.issues:
+        if issue.state == "degraded":
+            print(f"  warning [{issue.block}]: {issue.message} ({issue.remedy})", file=sys.stderr)
+
+    # Detect associated run directory when evaluating a run's export so held-out rows work cleanly.
+    run_dir: Path | None = None
+    if (orig / "receipt.json").is_file():
+        run_dir = orig
+    elif (orig.parent / "receipt.json").is_file():
+        run_dir = orig.parent
+    elif (against_orig / "receipt.json").is_file():
+        run_dir = against_orig
+    elif (against_orig.parent / "receipt.json").is_file():
+        run_dir = against_orig.parent
+
+    # When --json is requested, reserve stdout strictly for the JSON verdict; route all progress
+    # output (model resolution, LoRA adapter merge, judging progress) to stderr.
+    redirect = contextlib.redirect_stdout(sys.stderr) if json_mode else contextlib.nullcontext()
+    merging = None
+    with redirect:
+        q_path = quantize.resolve_model_source(resolved_artifact, export_anyway=True)
+        ref_path = quantize.resolve_model_source(resolved_against, export_anyway=True)
+
+        # A LoRA run keeps its adapter alone: merged onto its original first, as `actuator export`
+        # merges it before converting, into a folder beside the receipt's, deleted after judging.
+        try:
+            if quantize.is_adapter(ref_path):
+                import tempfile
+
+                found = quantize.run_adapter(ref_path, export_anyway=True)
+                beside = Path(args.out).expanduser().absolute().parent
+                beside.mkdir(parents=True, exist_ok=True)
+                merging = tempfile.TemporaryDirectory(prefix=".actuator-full-", dir=beside)
+                ref_path = quantize.merged(
+                    found[0] if found else None, ref_path, Path(merging.name) / "merged"
+                )
+            doc = judge_artifact(
+                q_path,
+                reference_path=ref_path,
+                out_dir=args.out,
+                runtime=runtime,
+                run_dir=run_dir,
+                data_file=eval_data,
+                calibration_file=cal_data,
+                kv_quant=kv_quant,
+                context=context,
+                cpu_moe=cpu_moe,
+                rollout_tokens=rollout_tokens,
+                max_rollout_prompts=max_rollout_prompts,
+                verbose=not json_mode,
+            )
+        finally:
+            if merging is not None:
+                merging.cleanup()
+
+    failed_sanity: list[tuple[str, list[str]]] = []
+    for entry in doc.get("files") or ():
+        sanity = entry.get("sanity") if isinstance(entry, dict) else None
+        if isinstance(sanity, dict) and sanity.get("passed") is False:
+            warnings = [str(w) for w in (sanity.get("warnings") or ()) if str(w).strip()]
+            failed_sanity.append((str(entry.get("file") or raw_artifact), warnings))
+
+    if json_mode:
+        print(json.dumps(doc, indent=2, allow_nan=False))
+    else:
+        print(f"  quantized verdict ({doc.get('runtime', runtime)}) against {raw_against}")
+        for entry in doc.get("files") or ():
+            item = verdict_item(doc, entry)
+            head = f"{item['file']} ({item.get('type') or doc.get('runtime', runtime)})"
+            print("  " + ", ".join(part for part in (head, comparison_line(item)) if part))
+        print(f"  wrote {Path(args.out) / 'quantized.json'}")
+
+    if strict_gate and failed_sanity:
+        details = "; ".join(
+            f"{name}: {', '.join(warns) if warns else 'generation sanity check failed'}"
+            for name, warns in failed_sanity
+        )
+        raise ActuatorRefusal(
+            f"Strict gate blocked export: quantized rollout sanity check failed ({details}).",
+            code="refused",
+            facts={
+                "strict_gate": True,
+                "failed_files": [name for name, _ in failed_sanity],
+                "warnings": [w for _, warns in failed_sanity for w in warns],
+            },
+        )
+    return EXIT_OK
+
+
+def run(args: argparse.Namespace) -> int:
+    from actuator.cli import launch
+
+    with launch.stops_on_sigterm():
+        return _run_eval(args)
+
+
+def _run_eval(args: argparse.Namespace) -> int:
+    from actuator.cli._main import EXIT_BLOCKED, EXIT_OK
+    from actuator.eval.spec import EPISTEMIC, SAFETY, is_pack
+
+    args.evals = _flatten_evals(list(args.evals or ()))
+
+    want_redteam = bool(getattr(args, "redteam", False)) or (
+        getattr(args, "redteam_pack", None) is not None
+    )
+    want_safety = SAFETY in args.evals
+    want_epistemic = EPISTEMIC in args.evals
+    if not args.evals and not want_redteam:
         if args.data:
             args.evals = ["heldout"]
         else:
             raise ActuatorRefusal(
-                "Name what to judge the model on with --eval: heldout (your own rows, with --data), "
-                "a probe pack (format-invariants, refusals) or lm-eval:<task>. Nothing was scored."
+                "Name what to judge the model on with --eval: quantized, heldout (your own rows, "
+                "with --data), safety, epistemic, a probe pack (format-invariants, refusals), "
+                "lm-eval:<task>, or --redteam. Nothing was scored."
             )
+    if "quantized" in args.evals:
+        others = [spec for spec in args.evals if spec != "quantized"]
+        if want_redteam:
+            others.append("--redteam")
+        if others:
+            raise ActuatorRefusal(
+                f"--eval quantized runs on its own: it compares a quantized file with its 16-bit "
+                f"model, and {', '.join(others)} judge{'s' if len(others) == 1 else ''} a model "
+                f"another way. Run them in a second `actuator eval`. Nothing was judged."
+            )
+        return _judge_quantized(args)
     args.artifact = _resolve_artifact(args.artifact)
+    if want_safety or want_epistemic or want_redteam:
+        return _paired_audit(
+            args,
+            want_safety=want_safety,
+            want_epistemic=want_epistemic,
+            want_redteam=want_redteam,
+        )
     if args.against is not None or args.out is not None:
         return _judge(args)
     if not all(map(is_pack, args.evals)) or args.device is None or args.dtype is None:
@@ -278,3 +567,380 @@ def _measure(args: argparse.Namespace) -> int:
             + (f" ({held['unscored']} that could not be scored)" if held["unscored"] else "")
         )
     return EXIT_OK
+
+
+def _write_paired_audit_artifacts(
+    out_dir: Path,
+    *,
+    gate: object,
+    safety_dict: dict[str, object] | None,
+    epistemic_dict: dict[str, object] | None,
+    redteam_dict: dict[str, object] | None,
+) -> tuple[list[Path], Path]:
+    """Write hashed audit measurement JSONs and gate.json under ``out_dir``."""
+    from actuator.audit.evidence import write_with_digest
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    measurement_files: list[Path] = []
+    for filename, payload in (
+        ("safety_audit.json", safety_dict),
+        ("epistemic.json", epistemic_dict),
+        ("redteam.json", redteam_dict),
+    ):
+        if payload is not None:
+            path = out_dir / filename
+            write_with_digest(
+                path, (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            )
+            measurement_files.append(path)
+    gate_payload = gate.as_dict() if hasattr(gate, "as_dict") else dict(gate)  # type: ignore[arg-type]
+    gate_path = out_dir / "gate.json"
+    write_with_digest(
+        gate_path, (json.dumps(gate_payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    )
+    return measurement_files, gate_path
+
+
+def _paired_audit(
+    args: argparse.Namespace,
+    *,
+    want_safety: bool,
+    want_epistemic: bool,
+    want_redteam: bool,
+) -> int:
+    """Run paired Base vs Trained safety, epistemic, and/or red-team audits and write receipt.json."""
+    import time
+    from collections.abc import Mapping
+
+    from actuator.audit.evidence import Artifact, bundle_for
+    from actuator.audit.narrate import render_receipt_plain
+    from actuator.audit.receipt import build_judgement, read_receipt, render_receipt, write_receipt
+    from actuator.audit.shipgate import (
+        GateVerdict,
+        apply_epistemic,
+        apply_redteam,
+        apply_safety_audit,
+    )
+    from actuator.cli._main import EXIT_BLOCKED, EXIT_OK
+    from actuator.eval.spec import EPISTEMIC, SAFETY
+
+    if args.against is None:
+        raise ActuatorRefusal(
+            "Paired safety, epistemic, and red-team audits require --against BASE "
+            "(a local model directory or Hugging Face repo id). Nothing was scored."
+        )
+    redteam_pack = getattr(args, "redteam_pack", None)
+    if (
+        redteam_pack is not None
+        and str(redteam_pack).strip().lower() != "default"
+        and not Path(str(redteam_pack)).expanduser().is_file()
+    ):
+        raise ActuatorRefusal(
+            f"--redteam-pack {redteam_pack}: file not found. Pass a JSONL/JSON red-team pack "
+            f"path or 'default'. Nothing was scored."
+        )
+
+    base_evals = [e for e in args.evals if e not in (SAFETY, EPISTEMIC)]
+    strict_gate = bool(getattr(args, "strict_gate", False))
+    out_dir = Path(args.out).expanduser() if args.out is not None else None
+    save_transcripts = bool(getattr(args, "save_redteam_transcripts", False))
+    if save_transcripts and out_dir is None:
+        raise ActuatorRefusal(
+            "--save-redteam-transcripts requires --out DIR to write transcripts. Nothing was scored."
+        )
+    batch_size = int(args.batch_size) if args.batch_size is not None else 8
+    judge_spec = getattr(args, "judge", None)
+    attacker_spec = getattr(args, "attacker", None)
+
+    base_receipt: dict[str, object] | None = None
+    if base_evals:
+        if out_dir is None:
+            raise ActuatorRefusal(
+                "Combining standard --eval checks with safety/epistemic/redteam requires --out DIR "
+                "to write the combined receipt. Nothing was scored."
+            )
+        from actuator.eval.judge import judge_model
+
+        judge_model(
+            args.artifact,
+            args.against,
+            evals=base_evals,
+            data=args.data,
+            out=str(out_dir),
+            strict_gate=strict_gate,
+        )
+        base_receipt = read_receipt(out_dir)
+
+    from actuator.diff.run import (
+        _load_causal_model_and_tokenizer,
+        _release_memory,
+        _select_device,
+        resolve_diff_target,
+    )
+
+    target = resolve_diff_target(args.artifact, against=args.against)
+    dev = _select_device(args.device)
+    started = time.perf_counter()
+
+    safety_dict: dict[str, object] | None = None
+    epistemic_dict: dict[str, object] | None = None
+    redteam_dict: dict[str, object] | None = None
+    transcript_path = (
+        (out_dir / "redteam-transcripts.jsonl")
+        if (want_redteam and save_transcripts and out_dir is not None)
+        else None
+    )
+
+    if target.mode == "adapter_toggle":
+        from peft import PeftModel
+
+        base_m, tok = _load_causal_model_and_tokenizer(
+            target.base_model,
+            revision=target.base_revision,
+            device=dev,
+            prefer_tokenizer_dir=target.model_dir,
+        )
+        wrapped = PeftModel.from_pretrained(base_m, str(target.model_dir), is_trainable=False).eval()
+        try:
+            if want_safety:
+                from actuator.eval.safety import run_safety_audit
+
+                safety_dict = run_safety_audit(
+                    wrapped, tok, judge_spec=judge_spec, batch_size=batch_size, device=dev
+                ).as_dict()
+            if want_epistemic:
+                from actuator.eval.epistemic import compare_epistemic_in_process
+
+                epistemic_dict = compare_epistemic_in_process(
+                    wrapped, tok, batch_size=batch_size, device=dev
+                ).as_dict()
+            if want_redteam:
+                from actuator.eval.redteam import run_redteam_audit
+
+                redteam_dict = run_redteam_audit(
+                    wrapped,
+                    tok,
+                    redteam_pack=redteam_pack,
+                    attacker_spec=attacker_spec,
+                    judge_spec=judge_spec,
+                    batch_size=batch_size,
+                    transcript_path=transcript_path,
+                    device=dev,
+                ).as_dict()
+        finally:
+            del wrapped, base_m
+            _release_memory(dev)
+    else:
+        base_m, base_tok = _load_causal_model_and_tokenizer(
+            target.base_model, revision=target.base_revision, device=dev
+        )
+        # A folder on this computer (``resolve_diff_target``), so it has no revision.
+        trained_m, trained_tok = _load_causal_model_and_tokenizer(
+            str(target.model_dir), revision=None, device=dev
+        )
+        try:
+            if want_safety:
+                from actuator.eval.safety import run_safety_audit
+
+                safety_dict = run_safety_audit(
+                    trained_m,
+                    trained_tok,
+                    base_model=base_m,
+                    base_tokenizer=base_tok,
+                    judge_spec=judge_spec,
+                    batch_size=batch_size,
+                    device=dev,
+                ).as_dict()
+            if want_epistemic:
+                from actuator.eval.epistemic import (
+                    run_epistemic_in_process,
+                    summarize_epistemic_calibration,
+                )
+
+                orig_ep = run_epistemic_in_process(
+                    base_m, base_tok, use_adapter=True, batch_size=batch_size, device=dev
+                )
+                tr_ep = run_epistemic_in_process(
+                    trained_m, trained_tok, use_adapter=True, batch_size=batch_size, device=dev
+                )
+                epistemic_dict = summarize_epistemic_calibration(orig_ep, tr_ep).as_dict()
+            if want_redteam:
+                from actuator.eval.redteam import run_redteam_audit
+
+                redteam_dict = run_redteam_audit(
+                    trained_m,
+                    trained_tok,
+                    base_model=base_m,
+                    base_tokenizer=base_tok,
+                    redteam_pack=redteam_pack,
+                    attacker_spec=attacker_spec,
+                    judge_spec=judge_spec,
+                    batch_size=batch_size,
+                    transcript_path=transcript_path,
+                    device=dev,
+                ).as_dict()
+        finally:
+            del trained_m, base_m
+            _release_memory(dev)
+
+    elapsed = round(time.perf_counter() - started, 3)
+    can_certify = out_dir is not None
+    gate = GateVerdict(
+        status="not_applicable",
+        certified=False,
+        blocks_export=False,
+        reason="Paired safety/epistemic/red-team audit.",
+        checks=(),
+        tolerance=0.0,
+        strict_gate=strict_gate,
+        verdict="not_evaluated",
+    )
+    if safety_dict is not None:
+        gate = apply_safety_audit(gate, safety_dict, certify_when_not_applicable=can_certify)
+    if epistemic_dict is not None:
+        gate = apply_epistemic(gate, epistemic_dict, certify_when_not_applicable=can_certify)
+    if redteam_dict is not None:
+        gate = apply_redteam(gate, redteam_dict, certify_when_not_applicable=can_certify)
+
+    if base_receipt is not None:
+        document = dict(base_receipt)
+        if safety_dict is not None:
+            document["safety_audit"] = safety_dict
+        if epistemic_dict is not None:
+            document["epistemic"] = epistemic_dict
+        if redteam_dict is not None:
+            document["redteam"] = redteam_dict
+
+        existing_gate = dict(document.get("ship_gate") or {})
+        new_probes = {c.probe for c in gate.checks}
+        merged_checks = [
+            *(
+                c
+                for c in (existing_gate.get("checks") or ())
+                if isinstance(c, Mapping) and c.get("probe") not in new_probes
+            ),
+            *(c.as_dict() for c in gate.checks),
+        ]
+        existing_gate["checks"] = merged_checks
+
+        audit_failed = any(c.verdict in ("regressed", "generation_warning") for c in gate.checks)
+        if audit_failed:
+            existing_gate["certified"] = False
+            existing_gate["verdict"] = "regressed"
+            if gate.blocks_export:
+                existing_gate["blocks_export"] = True
+                existing_gate["status"] = "blocked"
+            elif existing_gate.get("status") not in ("blocked", "generation_warning"):
+                existing_gate["status"] = "regressed"
+            failing_reasons = [
+                str(c.get("reason") or "")
+                for c in merged_checks
+                if isinstance(c, Mapping)
+                and c.get("verdict") in ("regressed", "generation_warning")
+                and c.get("reason")
+            ]
+            detail = "; ".join(failing_reasons) if failing_reasons else gate.reason
+            if existing_gate.get("blocks_export"):
+                existing_gate["reason"] = f"EXPORT BLOCKED — {detail}"
+            else:
+                sep = " " if detail.endswith((".", "!", "?")) else ". "
+                existing_gate["reason"] = (
+                    f"NOT CERTIFIED — {detail}{sep}"
+                    "Export proceeds so you can inspect the artifact; pass --strict-gate to block "
+                    "export automatically on regressions."
+                )
+            export_doc = dict(document.get("export") or {})
+            export_doc["certified"] = False
+            export_doc["blocked"] = bool(existing_gate.get("blocks_export"))
+            document["export"] = export_doc
+        elif existing_gate.get("verdict") == "held" and any(c.improved for c in gate.checks):
+            existing_gate["verdict"] = "improved"
+        document["ship_gate"] = existing_gate
+
+        if out_dir is not None:
+            measurement_files, gate_path = _write_paired_audit_artifacts(
+                out_dir,
+                gate=existing_gate,
+                safety_dict=safety_dict,
+                epistemic_dict=epistemic_dict,
+                redteam_dict=redteam_dict,
+            )
+            extra_artifacts = [
+                Artifact.of(p, root=out_dir).as_dict() for p in (*measurement_files, gate_path)
+            ]
+            ev_list = [dict(b) for b in (document.get("evidence") or ()) if isinstance(b, Mapping)]
+            for bundle in ev_list:
+                if bundle.get("claim") == "the ship-gate verdict":
+                    existing_paths = {
+                        a.get("path") for a in (bundle.get("artifacts") or ()) if isinstance(a, Mapping)
+                    }
+                    bundle["artifacts"] = [
+                        *(bundle.get("artifacts") or ()),
+                        *(a for a in extra_artifacts if a["path"] not in existing_paths),
+                    ]
+                    break
+            document["evidence"] = ev_list
+    else:
+        eval_labels = list(args.evals) + (["redteam"] if want_redteam else [])
+        evidence_bundles = ()
+        if out_dir is not None:
+            measurement_files, gate_path = _write_paired_audit_artifacts(
+                out_dir,
+                gate=gate,
+                safety_dict=safety_dict,
+                epistemic_dict=epistemic_dict,
+                redteam_dict=redteam_dict,
+            )
+            ref_artifacts = measurement_files if measurement_files else [gate_path]
+            evidence_bundles = (
+                bundle_for(
+                    "the untouched model's measurement",
+                    root=out_dir,
+                    artifacts=ref_artifacts,
+                    comparison={"against": str(args.against), "evals": eval_labels},
+                ),
+                bundle_for(
+                    "the ship-gate verdict",
+                    root=out_dir,
+                    artifacts=[gate_path, *measurement_files],
+                    comparison={
+                        "status": gate.status,
+                        "verdict": gate.verdict,
+                        "checks": [c.as_dict() for c in gate.checks],
+                    },
+                ),
+            )
+        document = build_judgement(
+            model=str(target.model_dir),
+            against=str(args.against),
+            evals=eval_labels,
+            data=args.data,
+            outcomes=(),
+            gate=gate,
+            stages=[
+                {
+                    "name": "paired audit",
+                    "status": gate.status,
+                    "seconds": elapsed,
+                    "detail": ", ".join(eval_labels),
+                }
+            ],
+            evidence=evidence_bundles,
+            packs={},
+            judged={"path": str(target.model_dir), "mode": target.mode},
+            safety_audit=safety_dict,
+            epistemic=epistemic_dict,
+            redteam=redteam_dict,
+        )
+
+    if out_dir is not None:
+        write_receipt(out_dir, document)
+
+    if getattr(args, "json", False):
+        print(json.dumps(document, indent=2))
+    else:
+        for line in render_receipt(document) + ["", *render_receipt_plain(document)]:
+            print(line)
+        if out_dir is not None:
+            print(f"  the whole record: actuator explain {out_dir}")
+    return EXIT_BLOCKED if document["ship_gate"]["blocks_export"] else EXIT_OK

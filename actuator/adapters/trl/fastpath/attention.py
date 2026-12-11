@@ -254,7 +254,7 @@ def unavailable() -> str | None:
     if not torch.cuda.is_available():
         return "torch sees no CUDA device here"
     try:
-        import torch.nn.attention.varlen  # noqa: F401
+        import torch.nn.attention.varlen
     except ImportError:
         return (
             f"torch {torch.__version__} has no variable-length attention "
@@ -475,14 +475,15 @@ def _plan(stack: Any, args: tuple, kwargs: dict[str, Any], *, attend: Any) -> An
     mask = kwargs.get("attention_mask")
     positions = kwargs.get("position_ids")
     packed = None
-    if not stack.training:
-        # In eval/no-grad teacher-forced NLL scoring (use_cache=False, no KV cache), a strictly
-        # right-padded 2-D mask is mathematically identical to unmasked causal attention for every
-        # real token (no real token can attend past itself to trailing right-padding), so routing
-        # it to FlashAttention causal avoids building a 4-D boolean mask. Left-padded generation
-        # always fails both use_cache=False and the right-padding check below.
-        if mask is None or positions is not None:
-            return None
+    # In eval/no-grad forwards (use_cache=False, no KV cache), allow:
+    # 1. Strictly right-padded 2-D masks (positions is None) to take unmasked causal
+    #    FlashAttention (no real token can attend past itself to trailing right-padding).
+    # 2. Packed-rows varlen routing (mask is None and positions is not None, validated below
+    #    for rows == 1, CUDA, and restarting position_ids) so no-grad reference forwards
+    #    stay O(L) varlen instead of materializing an O(L^2) 4-D mask.
+    # Left-padded generation fails both use_cache=False and the right-padding check below.
+    if not stack.training and (mask is None) == (positions is None):
+        return None
     if mask is None and positions is not None:
         if attend is None or rows != 1 or tokens.device.type != "cuda":
             return None

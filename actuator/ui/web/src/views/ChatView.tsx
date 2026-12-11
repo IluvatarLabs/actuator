@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 Iluvatar Labs
 
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import type { ActuatorClient } from "../api";
 import { IconChat } from "../components/Icons";
-import type { JobSummary } from "../types";
+import { SteeringToolbar } from "../components/SteeringToolbar";
+import { AppContext } from "../context";
+import { errorText } from "../strings";
+import type { JobSummary, SteeringChatInfo } from "../types";
 import "../chat/chat.css";
 import { Composer } from "../chat/Composer";
 import { resolveSettings, SettingsPanel } from "../chat/Settings";
@@ -101,6 +104,7 @@ export function ChatView({
   onInstallEngine,
   engineInstalled,
 }: ChatViewProps) {
+  const app = useContext(AppContext);
   const jobId = job?.id ?? null;
   const folder = useFolder(jobId);
   const key = folder ? `folder:${folder}` : jobId ? `job:${jobId}` : null;
@@ -108,6 +112,12 @@ export function ChatView({
   const convo = useConversation(key);
   const model = useModel(key);
   const { info } = model;
+  const extendedInfo = info as (typeof info & { steering?: SteeringChatInfo | null; reversible_surgery?: boolean }) | null;
+  const steeringInfo = extendedInfo?.steering ?? null;
+  const reversibleSurgery = extendedInfo?.reversible_surgery === true;
+  const [steeringStrength, setSteeringStrength] = useState<number>(1.0);
+  const [baking, setBaking] = useState(false);
+  const [bakeError, setBakeError] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
   const [paneShown, setPaneShown] = useState<"original" | "mine">("mine");
   const switcher = usePopover();
@@ -156,8 +166,15 @@ export function ChatView({
     };
   }, [client, key, jobState, ended, jobOutcome, reload]);
 
+  const steeringArtifact = steeringInfo?.artifact ?? null;
+  const steeringDefault = steeringInfo?.default_strength ?? 1.0;
+  useEffect(() => {
+    setSteeringStrength(Math.max(-2.0, Math.min(2.0, Number.isFinite(steeringDefault) ? steeringDefault : 1.0)));
+    setBakeError(null);
+  }, [steeringArtifact, steeringDefault]);
+
   const settings = convo.settings;
-  const canCompare = Boolean(info && (info.is_adapter || info.base_model || settings.compareModel.trim()));
+  const canCompare = Boolean(info && (info.is_adapter || info.base_model || steeringInfo || settings.compareModel.trim()));
   const compare = convo.compare && canCompare;
   const resolved = resolveSettings(settings, info, compare);
   const blocked = resolved.errors.temperature || resolved.errors.maxTokens ? "Check Chat Settings" : null;
@@ -169,11 +186,15 @@ export function ChatView({
   const warm = Boolean(info?.warm);
 
   const optionsFor = useCallback(
-    (asCompare: boolean, temperature?: number) => {
+    (asCompare: boolean, temperature?: number, includeSteering = true) => {
       const c = key ? getConversation(key) : null;
       const r = resolveSettings(c?.settings ?? settings, key ? getModel(key).info : null, asCompare);
+      const effectiveTarget: Target =
+        includeSteering && steeringArtifact
+          ? ({ ...target!, steering: { artifact: steeringArtifact, strength: steeringStrength } } as unknown as Target)
+          : target!;
       return {
-        target: target!,
+        target: effectiveTarget,
         instructions: (c?.settings ?? settings).instructions,
         temperature: temperature ?? r.temperature,
         max_tokens: r.max_tokens,
@@ -183,7 +204,7 @@ export function ChatView({
       };
     },
     // The target and the settings are read through the key when asked.
-    [key, folder, jobId, words],
+    [key, folder, jobId, words, steeringArtifact, steeringStrength],
   );
 
   const onLoaded = useCallback(() => markWarm(key), [key]);
@@ -223,13 +244,59 @@ export function ChatView({
   }, [inspector, settingsPop]);
 
   /** Compare with Original: the original alone is asked the last question, which was asked
-   * of yours alone, with the settings yours is asked with. */
+   * of yours alone, with the settings yours is asked with. Omit steering so the original column
+   * stays unsteered; for steering-only sessions the server reuses the warm base weights on
+   * `only: "base"` without reloading. */
   const compareTurn = useCallback(
     (turnId: string) => {
-      if (key) askOriginal(client, key, turnId, optionsFor(false), { onLoaded });
+      if (key) askOriginal(client, key, turnId, optionsFor(false, undefined, false), { onLoaded });
     },
     [client, key, optionsFor, onLoaded],
   );
+
+  const handleBake = useCallback(async () => {
+    setBakeError(null);
+    const req = (job?.request || {}) as Record<string, unknown>;
+    if (steeringInfo) {
+      const steerModel =
+        (job?.kind === "steer" && typeof req.model === "string" && req.model) ||
+        steeringInfo.model ||
+        info?.base_model;
+      const hasSteerSource =
+        (job?.kind === "steer" && (Boolean(req.preset) || (Boolean(req.pos) && Boolean(req.neg)))) ||
+        Boolean(steeringInfo.preset);
+      if (steerModel && hasSteerSource) {
+        setBaking(true);
+        try {
+          const body: Record<string, unknown> = {
+            kind: "steer",
+            model: steerModel,
+            strength: steeringStrength,
+            bake: "adapter",
+          };
+          if (job?.project) body.project = job.project;
+          if (job?.kind === "steer") {
+            for (const copyKey of ["preset", "pos", "neg", "layers", "data"]) {
+              if (req[copyKey] !== undefined && req[copyKey] !== null) body[copyKey] = req[copyKey];
+            }
+          } else if (steeringInfo.preset) {
+            body.preset = steeringInfo.preset;
+          }
+          const created = await client.createJob(body);
+          app?.upsertJob(created);
+          app?.go({ to: "run", jobId: created.id, stage: "training" });
+        } catch (err) {
+          setBakeError(errorText(err));
+        } finally {
+          setBaking(false);
+        }
+        return;
+      }
+    }
+    if (job && app) {
+      app.go({ to: "run", jobId: job.id, stage: "export" });
+    }
+  }, [app, client, info?.base_model, job, steeringInfo, steeringStrength]);
 
   /** The engine's install is opened; the error then offers to try again, for when it is in. */
   const installEngine = useCallback(
@@ -587,6 +654,19 @@ export function ChatView({
   return (
     <div className="cv">
       {toolbar}
+      {(steeringInfo || reversibleSurgery) && (
+        <SteeringToolbar
+          steeringInfo={steeringInfo}
+          reversibleSurgery={reversibleSurgery}
+          strength={steeringStrength}
+          onStrengthChange={setSteeringStrength}
+          disabled={convo.busy}
+          onBake={app || steeringInfo ? () => void handleBake() : undefined}
+          baking={baking}
+          bakeLabel={steeringInfo ? "Bake into Model" : "Export Merged Model"}
+          bakeError={bakeError}
+        />
+      )}
       {inspector && createPortal(settingsPanel, inspector, "settings")}
       {body}
       <Composer

@@ -31,7 +31,7 @@ Using `uv`:
 uv tool install --python 3.12 "actuator-train[cuda]"
 ```
 
-The `[cuda]` line installs PyTorch's CUDA 13 build, which needs an NVIDIA driver that supports CUDA 13 (version 580 or newer). With an older driver (CUDA 12.x), use the guided script below: it picks PyTorch's CUDA 12.6 build for it.
+The `[cuda]` line installs PyTorch's CUDA 13 build, which needs an NVIDIA driver that supports CUDA 13 (version 580 or newer). With an older driver (CUDA 12.x), use the guided script below: it picks PyTorch's CUDA 12.6 build for it, without vLLM (GRPO then generates its answers with transformers).
 
 > **Two packages on PyPI:** The core package is `actuator-train` (**Apache-2.0**; CLI `actuator`, Python import `import actuator`). Actuator Studio (`actuator ui`, `actuator serve`) ships separately as `actuator-studio` (**AGPL-3.0-only**), installed directly via `pip install actuator-studio` or pulled in via `actuator-train[app]`.
 
@@ -57,6 +57,8 @@ cd actuator
 sh scripts/install.sh --source .
 source actuator-env/bin/activate
 ```
+
+The script runs on Apple Silicon Macs (macOS 14 or newer) and on x86_64 and aarch64 Linux with glibc 2.28 or newer (on Windows, run it in WSL 2); on any other computer, including a Linux that uses musl such as Alpine, it says so before downloading anything. Where it finds ROCm it installs PyTorch's ROCm 7.2 build, on x86_64 only (see [Supported Hardware](usage.md#supported-hardware)). It downloads its own pinned copy of uv, the tool that installs everything else, and uses it only after checking its SHA-256.
 
 Verify your setup and see which models fit your hardware:
 
@@ -174,13 +176,15 @@ actuator export runs/my-first-run --gguf --out my-model-gguf
 
 Add `--image photo.jpg` for vision models, or `--thinking` / `--no-thinking` for reasoning models.
 
-Interrupted a long run on an NVIDIA GPU? Resume cleanly from the latest rolling checkpoint:
+Interrupted a long run, on an NVIDIA GPU or a Mac? Resume from its newest rolling checkpoint:
 
 ```bash
 actuator resume runs/my-first-run --out runs/my-first-run-cont
 ```
 
-On a Mac, an interrupted run keeps no checkpoint yet, so train it again.
+- **A checkpoint a crash left half-written is skipped.** Resume carries on from the newest checkpoint saved whole and prints which file of the newer one was damaged; a checkpoint you name yourself (`training.resume_from_checkpoint`) that is damaged is refused, naming the file.
+- **Out of memory after a checkpoint was saved?** Under the error, the run prints what it kept and the exact `actuator resume` command that carries on from it.
+- **Trained with `--fsdp-offload`?** Give it to `actuator resume` again.
 
 ---
 

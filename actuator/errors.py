@@ -23,6 +23,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import re
 import sys
 import traceback
 import urllib.parse
@@ -32,6 +33,7 @@ from typing import Any
 __all__ = [
     "CODES",
     "OUTPUT_LAYER",
+    "OUT_OF_MEMORY",
     "PACKAGE_SOURCE",
     "REFUSAL_FILE",
     "REPOSITORY",
@@ -45,6 +47,7 @@ __all__ = [
     "plain_error",
     "refusal_record",
     "relay_refusal",
+    "stalled_collective",
     "write_refusal",
 ]
 
@@ -76,6 +79,20 @@ CODES = (
     "thinking_unsupported",
     "conversation_full",
     "setting_unknown",
+    "steering_invalid",
+    "canary_unscored",
+    "budget_infeasible",
+    "calibration_eval_overlap",
+    "compat_conflict",
+    "order_violation",
+    "hardware_unsupported",
+    "eval_data_missing",
+    "calibration_data_missing",
+    "unsupported_stage",
+    "max_kld_unmet",
+    "imatrix_mapping_unsupported",
+    "runtime_failed",
+    "in_use",
     "refused",
 )
 """Every code a refusal's record carries, one per cause: the GPU or this Mac out of memory, a
@@ -190,6 +207,36 @@ _APPLE_OUT_OF_MEMORY = (
 )
 
 
+OUT_OF_MEMORY = (
+    (
+        "This ran out of GPU memory. If something else was using the GPU, run it again once "
+        "that memory is free; otherwise run it again with a smaller model (`--model`, or "
+        "`model` in the recipe), the low-memory recipe (`--low-memory`; `actuator recipes` "
+        "lists the keys it sets), shorter examples (`--max-length`, or `training.max_length` "
+        "in the recipe) or a smaller batch (`--per-device-train-batch-size`, or "
+        "`training.per_device_train_batch_size` in the recipe); if it ran out while the "
+        "model was being measured, measure fewer rows at a time (`--eval-batch-size`, or "
+        "`evaluation.batch_size` in the recipe)."
+    ),
+    (
+        "This ran out of this Mac's memory. If other apps were using much of it, run it again "
+        "once they are closed; otherwise run it again with a smaller model (`--model`, or "
+        "`model` in the recipe), shorter examples (`--max-length`, or `training.max_length` "
+        "in the recipe) or a smaller batch (`--per-device-train-batch-size`, or "
+        "`training.per_device_train_batch_size` in the recipe); if it ran out while the "
+        "model was being measured, measure fewer rows at a time (`--eval-batch-size`, or "
+        "`evaluation.batch_size` in the recipe)."
+    ),
+)
+"""The sentences :func:`plain_error` gives for a GPU (CUDA) and for a Mac out of memory, in that
+order: a launched training stage records the sentence alone (``pipeline.REFUSED_FILE``), and the
+command that launched it reads the refusal's cause from it (``cli/_main``). Run again as it was,
+a run ends the same way unless the memory something else held is free: a resume replays the
+same settings and data order, which is why the lines after it (``cli/_main``'s ``Kept`` and
+``Next``) say to resume once more memory is free and to train again with less where it runs out
+again."""
+
+
 def plain_error(exc: BaseException, *, subject: str | None = None) -> str | None:
     """One plain sentence with the next action for a failure the user can fix, or ``None``,
     which keeps the crash path.
@@ -264,6 +311,9 @@ _NEEDS = {
     "heretic": "Removing refusals",
     "unsloth": "Training on the Unsloth engine",
     "documents": "Reading documents",
+    "science": "Scientific verifiers",
+    "vllm": "Checking a copy made for a vLLM server",
+    "vllm-export": "Compressing or exporting a model for vLLM",
 }
 """What each add-on a refusal names (``addon_missing``'s ``addon`` fact) makes possible, in words."""
 
@@ -341,12 +391,14 @@ def plain(code: str, facts: Mapping[str, Any]) -> str | None:
             )
         if facts.get("device") == "mps":
             return (
-                "Training ran out of this Mac's memory. Choose a smaller model, shorter examples "
+                "Training ran out of this Mac's memory. If other apps were using much of it, try "
+                "again once they are closed; otherwise choose a smaller model, shorter examples "
                 "or fewer examples at a time."
             )
         return (
-            "Training ran out of graphics card memory. Choose a smaller model, shorter examples "
-            "or fewer examples at a time, or use Low Memory."
+            "Training ran out of graphics card memory. If something else was using the card, "
+            "try again once it is free; otherwise choose a smaller model, shorter examples or "
+            "fewer examples at a time, or use Low Memory."
         )
     if code == "gated_model":
         repo = facts.get("repo_id") or "this model"
@@ -453,6 +505,12 @@ def plain(code: str, facts: Mapping[str, Any]) -> str | None:
             f"Choose another name."
         )
     if code == "engine_missing":
+        if facts.get("runtime") == "vllm":
+            # The comparison of a vLLM copy (eval/quantized): vLLM, not the engine, is missing.
+            return (
+                "Checking a copy made for a vLLM server needs vLLM, which is not installed on "
+                "this computer yet."
+            )
         if facts.get("part"):
             return (
                 "Part of the Training Engine that this needs is not installed on this computer "
@@ -461,11 +519,36 @@ def plain(code: str, facts: Mapping[str, Any]) -> str | None:
         where = facts.get("for") or "this computer"
         return f"The Training Engine for {where} is not installed yet."
     if code == "engine_unavailable":
-        if facts.get("engine") == "mlx":
+        if facts.get("engine") == "mlx" or (
+            facts.get("block") == "train" and facts.get("quantization") == "affine4"
+        ):
             return (
                 "The Mac engine trains only on a Mac with Apple silicon. Train on Actuator's own "
                 "engine instead."
             )
+        if facts.get("block") or facts.get("compat_state"):
+            block = str(facts.get("block") or "")
+            if block == "export-mlx":
+                return (
+                    "Exporting to MLX requires a Mac with Apple silicon. Export to GGUF or "
+                    "vLLM instead."
+                )
+            if block == "export-torchao":
+                return (
+                    "Exporting to TorchAO requires a Linux x86_64 computer. Export to GGUF "
+                    "or MLX instead."
+                )
+            if block == "draft-head":
+                return (
+                    "Training a speculative draft head requires a Linux computer with an "
+                    "NVIDIA graphics card."
+                )
+            if block == "train" and facts.get("scheme"):
+                return (
+                    "Quantization-aware training with this scheme requires a Linux x86_64 "
+                    "computer with a supported NVIDIA graphics card."
+                )
+            return "This operation is not supported on this computer's hardware or operating system."
         return (
             "The Unsloth engine trains only on an NVIDIA graphics card, and this computer has "
             "none. Train on Actuator's own engine instead."
@@ -503,6 +586,12 @@ def plain(code: str, facts: Mapping[str, Any]) -> str | None:
     if code == "no_model":
         return _NO_MODEL.get(str(facts.get("why")), "This run kept no model to use.")
     if code == "images_unsupported":
+        if facts.get("block") or facts.get("compat_state"):
+            return (
+                "This model includes a vision or multimodal processor, which this text-only "
+                "export format does not carry. Serve the merged checkpoint in transformers "
+                "or export its LoRA adapter instead."
+            )
         return "This chat reads text only, so it cannot be shown a picture."
     if code == "images_in_compare":
         return "A picture cannot be sent while comparing with the original. Send it in a chat with one model."
@@ -517,6 +606,74 @@ def plain(code: str, facts: Mapping[str, Any]) -> str | None:
         return "This model cannot turn its thinking on or off. Leave thinking as it is."
     if code == "conversation_full":
         return "This conversation is longer than the model can read at once. Start a new chat."
+    if code == "steering_invalid":
+        return (
+            "The steering settings could not be used as given. Check the preset, prompt files, "
+            "strength, and layers, and try again."
+        )
+    if code == "canary_unscored":
+        return (
+            "The requested check cannot run while evaluation is turned off or set to a mode "
+            "that does not score it. Use the default check or leave that option off."
+        )
+    if code == "budget_infeasible":
+        return (
+            "This model does not fit inside the requested memory budget with the chosen "
+            "context and KV cache settings. Reduce the context length, quantize the KV "
+            "cache, or choose a smaller model."
+        )
+    if code == "calibration_eval_overlap":
+        return (
+            "Calibration data and evaluation data overlap. Choose separate datasets so "
+            "quantization quality is judged on unseen examples."
+        )
+    if code == "compat_conflict":
+        return (
+            "Two requested compression or export settings conflict with each other. "
+            "Adjust the conflicting setting and try again."
+        )
+    if code == "order_violation":
+        return (
+            "These pipeline stages are in an incompatible order. Reorder the stages "
+            "so each stage receives the artifact format it expects."
+        )
+    if code == "hardware_unsupported":
+        return "This computer's hardware does not support the requested format or precision."
+    if code == "eval_data_missing":
+        return (
+            "Quantized evaluation needs unseen examples to compare against the full-size "
+            "model. Provide a separate evaluation dataset or evaluate a training run that "
+            "held examples back."
+        )
+    if code == "calibration_data_missing":
+        return (
+            "This compression method needs calibration examples, and none were supplied. "
+            "Provide a calibration dataset or target a training run with local rows."
+        )
+    if code == "unsupported_stage":
+        return "This pipeline stage is not available in this release."
+    if code == "max_kld_unmet":
+        return (
+            "No quantized tier met the requested KL divergence ceiling. Raise the ceiling "
+            "or export the model unquantized."
+        )
+    if code == "imatrix_mapping_unsupported":
+        return (
+            "This model's layers could not be mapped cleanly for assistant-masked "
+            "importance calibration. Use assistant-dense calibration instead."
+        )
+    if code == "runtime_failed":
+        runtime = str(facts.get("runtime") or "").strip()
+        named = f" ({runtime})" if runtime else ""
+        return (
+            f"The evaluation runtime{named} failed or produced invalid numbers while checking "
+            f"this model. Check the run log or try another export setting."
+        )
+    if code == "in_use":
+        return (
+            "This run is still in use by another run or job that depends on its files. "
+            "Remove or finish the dependent run first, then try again."
+        )
     return None
 
 
@@ -602,15 +759,7 @@ def _diagnosis(
     if any(isinstance(e, cuda) for e in chain):
         return (
             "out_of_memory",
-            (
-                "This ran out of GPU memory. Run it again with a smaller model (`--model`, or "
-                "`model` in the recipe), the low-memory recipe (`--low-memory`; `actuator recipes` "
-                "lists the keys it sets), shorter examples (`--max-length`, or `training.max_length` "
-                "in the recipe) or a smaller batch (`--per-device-train-batch-size`, or "
-                "`training.per_device_train_batch_size` in the recipe); if it ran out while the "
-                "model was being measured, measure fewer rows at a time (`--eval-batch-size`, or "
-                "`evaluation.batch_size` in the recipe)."
-            ),
+            OUT_OF_MEMORY[0],
             {"device": "cuda"},
             ({"choose": "model"}, {"recipe": "low-memory"}),
         )
@@ -620,14 +769,7 @@ def _diagnosis(
     ):
         return (
             "out_of_memory",
-            (
-                "This ran out of this Mac's memory. Run it again with a smaller model (`--model`, or "
-                "`model` in the recipe), shorter examples (`--max-length`, or `training.max_length` "
-                "in the recipe) or a smaller batch (`--per-device-train-batch-size`, or "
-                "`training.per_device_train_batch_size` in the recipe); if it ran out while the "
-                "model was being measured, measure fewer rows at a time (`--eval-batch-size`, or "
-                "`evaluation.batch_size` in the recipe)."
-            ),
+            OUT_OF_MEMORY[1],
             {"device": "mps"},
             ({"choose": "model"},),
         )
@@ -638,9 +780,11 @@ def _diagnosis(
         rule = str(invalid).removesuffix(" Use `repo_type` argument if needed.")  # its API's
         return (
             "refused",
-            f"The Hugging Face Hub's own check refuses this name, and no folder on this computer "
-            f'has it: "{rule}" Give a folder\'s full path, or the name the Hub shows (owner/name, '
-            f"optionally @revision).",
+            (
+                f"The Hugging Face Hub's own check refuses this name, and no folder on this computer "
+                f'has it: "{rule}" Give a folder\'s full path, or the name the Hub shows (owner/name, '
+                f"optionally @revision)."
+            ),
             {},
             (),
         )
@@ -783,6 +927,42 @@ _NO_COMPILER = (
 """Triton 3.7.1's fixed text for no C compiler (``runtime/build.py:32-33``, a builtin
 ``RuntimeError``): ``CC``, else gcc, else clang (``:26-30``), asked only where the launcher it
 builds is not already in its cache (``:80-84``)."""
+
+
+_NCCL_TIMEOUT = re.compile(
+    r"Watchdog caught collective operation timeout: WorkNCCL\(SeqNum=\d+, OpType=(?P<op>\w+)"
+    r"[^)]*Timeout\(ms\)=(?P<limit>\d+)\) ran for (?P<ran>\d+) milliseconds before timing out"
+)
+"""PyTorch's NCCL watchdog's own report of a collective one process waited in until the process
+group's timeout passed (torch 2.14.1 ``torch/csrc/distributed/c10d/ProcessGroupNCCL.cpp``,
+``WorkNCCL::checkTimeout`` with the ``WorkNCCL`` printer above it). The watchdog's thread then
+rethrows it, uncaught, which ends that process (``std::terminate``, SIGABRT; ``Watchdog::run``,
+``TORCH_NCCL_RETHROW_CUDA_ERRORS`` on by default): no Python handler in it ever sees it, so the
+command that launched the processes reads it from what they printed (:func:`stalled_collective`)."""
+
+
+def stalled_collective(text: str, log: str | None = None) -> str | None:
+    """The sentence for a run on several GPUs that ended because one process gave up waiting for
+    the others at a step they take together, where ``text``, what its processes printed, holds
+    the watchdog's report (:data:`_NCCL_TIMEOUT`); else ``None``. ``log`` is the file that holds
+    what they printed, named where given; without one (``-v``) they printed it above, on the
+    terminal. The wait it gave up after is ``ddp_timeout``'s, which
+    ``trainer_args`` sets (1800 seconds by default, transformers' ``TrainingArguments``)."""
+    found = _NCCL_TIMEOUT.search(text)
+    if found is None:
+        return None
+    seconds = int(found.group("limit")) // 1000
+    waited = f"{seconds // 60} minutes" if seconds >= 120 else f"{seconds} seconds"
+    where = f"in the run's log ({log})" if log else "above"
+    return (
+        f"The run on several GPUs stopped: one GPU's process waited {waited} for the others at "
+        f"a step they take together ({found.group('op')}) and gave up, so another process had "
+        f"stalled or failed first; what that one printed is {where}, before this report. If it "
+        f"was busy rather than stuck (a long save, or a long step on one GPU), "
+        f"let the processes wait longer: set ddp_timeout, in seconds, under trainer_args in the "
+        f"recipe (`--trainer-args '{{\"ddp_timeout\": 3600}}'`; this run waited {seconds}), then "
+        f"run again."
+    )
 
 
 _RUST_DISK_FULL = f"(os error {errno.ENOSPC})"

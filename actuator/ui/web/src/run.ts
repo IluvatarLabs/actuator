@@ -6,8 +6,9 @@
 // `outcome`, `counts`, `progress`, `stopped_at` (where a failed or stopped run stopped), `model`,
 // `exit_code` and `started_at`. A field the server has not sent is not known.
 
+import { pipelineRoot } from "./compress";
 import { formatBytes, lastPart } from "./strings";
-import type { Counts, Ended, JobSummary, Progress } from "./types";
+import type { ConvertKernels, ConvertWhere, Counts, Ended, JobSummary, Progress, RefusalRecord } from "./types";
 
 export type Tone = "good" | "warn" | "bad" | "neutral" | "live";
 
@@ -26,11 +27,16 @@ export interface RunReading {
   progress: Progress | null;
   /** The record failed verification: nothing from it is shown as a result. */
   unverified: boolean;
-  /** A model was kept (the server's `model`): it can be chatted with and exported. */
+  /** A model was kept (the server's `model`): it can be chatted with. */
   hasModel: boolean;
+  /** Its model may be exported: kept, and not a conversion its checks held back. */
+  canExport: boolean;
   /** Stop and Keep applies: a training run that is running, has trained its first step (before
    * then there is nothing to keep, and the server refuses it) and has not been asked to stop. */
   canStop: boolean;
+  /** Pause applies: a conversion that is running, has logged its progress (before then it has no
+   * place to save, and the server refuses it) and has not been asked to pause. */
+  canPause: boolean;
   /** A checkpoint to resume from exists (asked of the server as `resumable`). */
   canResume: boolean;
   /** "stopped at step 14 of 34" for a run stopped and kept before its last step; else null. */
@@ -60,7 +66,109 @@ const OUTCOMES: Record<string, { headline: string; word: string; tone: Tone }> =
   not_qualified: { headline: "Found nothing better than your recipe", word: "Nothing better", tone: "neutral" },
   indeterminate: { headline: "Could not tell which settings are better", word: "Can't tell", tone: "neutral" },
   failed: { headline: "The search could not finish its comparison", word: "Search failed", tone: "bad" },
+  // A conversion's result: its checks (`gates.json`).
+  passed: { headline: "Passed every check", word: "Passed", tone: "good" },
+  blocked: { headline: "Held back by its checks", word: "Held back", tone: "bad" },
+  // A pipeline's (a smaller copy made in steps): every step it was given finished.
+  completed: { headline: "Every step finished", word: "Finished", tone: "neutral" },
 };
+
+/** A conversion's stages (`actuator convert`'s `stage1`, `stage2`, `chat`), in plain words. */
+export const CONVERT_STAGE_WORDS: Record<string, string> = {
+  stage1: "Teaching the new layers",
+  stage2: "Learning from the original",
+  chat: "Tuning its chat replies",
+};
+
+/** What a conversion does once it has trained (`progress.convert.checking`), in plain words. */
+export const CONVERT_CHECK_WORDS: Record<string, string> = {
+  saving: "Saving the model",
+  chat: "Checking it still chats",
+  long_context: "Checking it remembers long texts",
+  verdict: "Comparing it with the original",
+  finishing: "Finishing",
+};
+
+/** The checks that can hold a converted model back (the server's `blocked_by`), as a sentence names them. */
+export const CONVERT_GATE_WORDS: Record<string, string> = {
+  chat: "the chat check",
+  long_context: "the long-text check",
+  verdict: "the comparison with the original",
+};
+
+/** The conversion's settings that turn a check off (its command line's switches), in the order
+ * its result lists the checks. */
+export const CONVERT_CHECK_FLAGS = ["skip_chat_check", "skip_niah", "skip_judge"] as const;
+
+/** A conversion's optional fast kernels, in plain words, and the package each comes in. */
+const KERNEL_WORDS = {
+  convolution: { name: "the faster convolution kernel", package: "causal-conv1d" },
+  attention: { name: "the faster attention kernels", package: "flash-linear-attention" },
+} as const;
+
+type KernelName = keyof typeof KERNEL_WORDS;
+
+/** What running without the faster convolution kernel costs, as the conversion's own report says
+ * of it (measured on one graphics card): the share of a training step and of reading a text. */
+const CONVOLUTION_COST = "about 14% of a training step and 11–17% of reading a text go into a slower stand-in for it";
+
+/** The kernels named, as a sentence lists them. */
+function kernelNames(names: KernelName[]): string {
+  if (names.length === 2) return `${KERNEL_WORDS.convolution.name} and ${KERNEL_WORDS.attention.name}`;
+  return names.length === 1 ? KERNEL_WORDS[names[0]].name : "";
+}
+
+/** The packages the kernels come in. */
+function kernelPackages(names: KernelName[]): string {
+  return names.map((name) => KERNEL_WORDS[name].package).join(" and ");
+}
+
+/** Why a conversion is slower than the model's own speed while it runs here: a fast kernel that
+ * is not installed in this Python (`progress.convert.kernels`), said with what the convolution's
+ * costs. Null where both are installed, or where that is not known. */
+export function convertKernelsMissingWords(kernels: ConvertWhere["kernels"]): string | null {
+  const names = (["convolution", "attention"] as const).filter((name) => kernels?.[name] === false);
+  if (names.length === 0) return null;
+  return [
+    `It runs without ${kernelNames(names)}, which ${names.length === 1 ? "is" : "are"} not installed here`,
+    names.includes("convolution") ? `: ${CONVOLUTION_COST}, so its speed here is lower than the model's own` : "",
+    `. Installing the optional ${kernelPackages(names)} package${names.length === 2 ? "s" : ""} for Actuator's Python can make it faster.`,
+  ].join("");
+}
+
+/** What a finished conversion's speeds were measured with (`documents.convert.kernels`): when a
+ * fast kernel did not run, said with what the convolution's costs, so its slower reading is not
+ * taken for the model's own speed. Null where both ran, or where nothing says. */
+export function convertKernelsWords(kernels: ConvertKernels | null | undefined): string | null {
+  if (!kernels) return null;
+  const names = (["convolution", "attention"] as const).filter((name) => kernels[name] === "torch");
+  if (names.length === 0) return null;
+  if (kernels.device !== "cuda") {
+    return `Its speeds were measured without ${kernelNames(names)}: this computer has no NVIDIA graphics card to run them on, so it ran on slower stand-in rules.`;
+  }
+  const convolution = names.includes("convolution");
+  return [
+    convolution
+      ? kernels.error
+        ? `Its speeds were measured without the faster convolution kernel, which is installed here but did not load (${kernels.error}).`
+        : "Its speeds were measured without the faster convolution kernel, which is not installed here."
+      : null,
+    names.includes("attention") ? "It also ran without the faster attention kernels (flash-linear-attention is not installed here), on slower stand-in rules." : null,
+    convolution ? `${CONVOLUTION_COST[0].toUpperCase()}${CONVOLUTION_COST.slice(1)}, so its speeds read lower than the model's own.` : null,
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
+/** Where a conversion is or stopped, as the end of a sentence: "in stage 2 of 2, 41% of the way",
+ * "while checking it still chats"; null where nothing was logged. */
+export function convertWhereWords(at: ConvertWhere | null | undefined): string | null {
+  if (!at) return null;
+  if (at.checking) return `while ${CONVERT_CHECK_WORDS[at.checking]?.replace(/^./, (c) => c.toLowerCase()) ?? "checking it"}`;
+  if (at.stage_index == null) return null;
+  const of = at.stages != null ? ` of ${at.stages}` : "";
+  return `in stage ${at.stage_index}${of}${at.fraction != null ? `, ${Math.floor(at.fraction * 100)}% of the way` : ""}`;
+}
 
 /** The phases a run goes through (the server's `phases.jsonl` names), in plain words. */
 export const PHASE_WORDS: Record<string, string> = {
@@ -70,7 +178,28 @@ export const PHASE_WORDS: Record<string, string> = {
   measure_trained: "Scoring your model",
   save: "Saving",
   export: "Exporting",
+  // A refusal removal's tries (the server derives it from the tries the run logged).
+  search: "Trying settings",
 };
+
+/** A pipeline's stage (`01-export`, its `phases.jsonl` name) as the step it is. */
+const STAGE_WORDS: Record<string, string> = {
+  export: "shrinking",
+  eval: "checking how close it stays",
+  rotate: "rotating the weights",
+  prune: "removing experts",
+  train: "training",
+  merge: "merging",
+  surgery: "removing refusals",
+};
+
+/** A phase in words: a run's (`PHASE_WORDS`), or a pipeline's step, "Step 1: shrinking". */
+export function phaseWords(phase: string): string | null {
+  if (PHASE_WORDS[phase]) return PHASE_WORDS[phase];
+  const m = /^(\d+)-([a-z_]+)$/.exec(phase);
+  if (m) return `Step ${Number(m[1])}: ${STAGE_WORDS[m[2]] ?? m[2].replace(/_/g, " ")}`;
+  return null;
+}
 
 /** The model's download while a running run has logged no step (the summary's `progress.download`):
  * "Getting the model · 1.2 GiB of 9.6 GiB" with its fraction, and `short`, for the sidebar,
@@ -91,6 +220,7 @@ export function gettingModel(progress: Progress | null): { words: string; short:
 const ENDINGS: Record<Ended, { headline: string; word: string; tone: Tone }> = {
   completed: { headline: "Finished", word: "Finished", tone: "neutral" },
   stopped: { headline: "Stopped and kept", word: "Stopped and kept", tone: "neutral" },
+  paused: { headline: "Paused", word: "Paused", tone: "neutral" },
   cancelled: { headline: "Cancelled", word: "Cancelled", tone: "neutral" },
   refused: { headline: "Refused before it started", word: "Refused", tone: "bad" },
   failed: { headline: "Failed", word: "Failed", tone: "bad" },
@@ -126,6 +256,8 @@ export function readRun(job: JobSummary): RunReading {
     counts,
     unverified,
     canResume: job.resumable === true && job.status === "finished",
+    canPause: false,
+    canExport: false,
     stop: null,
     cancelling: false,
     stopping: null,
@@ -162,6 +294,31 @@ export function readRun(job: JobSummary): RunReading {
       canResume: false,
     };
   }
+  if (job.status === "running" && job.kind === "convert") {
+    const at = job.progress?.convert;
+    const fraction = job.progress?.fraction;
+    // While it trains it finishes its step and saves its place; in a check there is nothing to save.
+    const stopping = job.stop_requested
+      ? at?.checking
+        ? "pausing: what is done so far is kept"
+        : "pausing: finishing its step and saving its place"
+      : null;
+    return {
+      ...base,
+      phase: "running",
+      ended: null,
+      word: at?.checking && at.checking !== "saving" ? "Checking" : typeof fraction === "number" ? `${Math.floor(fraction * 100)}%` : "Running",
+      headline: stopping ? `${stopping[0].toUpperCase()}${stopping.slice(1)}` : "Converting",
+      tone: "live",
+      progress: job.progress ?? null,
+      hasModel: false,
+      canStop: false,
+      // Before its first logged row it has no place to save.
+      canPause: !job.stop_requested && (at?.stage_index != null || at?.checking != null),
+      canResume: false,
+      stopping,
+    };
+  }
   if (job.status === "running") {
     const { fraction, step, total_steps: total } = job.progress ?? {};
     // A stop that came once every step was trained changes nothing: the run is judged and saved as usual.
@@ -189,6 +346,7 @@ export function readRun(job: JobSummary): RunReading {
   const ended = job.ended ?? null;
   const kept = ended === "completed" || ended === "stopped";
   const hasModel = kept && job.model === true && !unverified;
+  if (job.kind === "convert") return convertEnded(job, base, ended, hasModel);
   const stop = ended === "stopped" ? stoppedEarly(job.stopped_at) : null;
   // A verdict speaks for a run that kept a model; an ending that kept nothing speaks for itself;
   // a run that began and then failed says where it stopped.
@@ -213,10 +371,80 @@ export function readRun(job: JobSummary): RunReading {
     tone: words.tone,
     progress: null,
     hasModel,
+    canExport: hasModel,
     canStop: false,
     stop,
     reason: ended === "failed" && job.exit_code === KILLED ? "The system ended it, most often because the computer ran out of memory." : null,
   };
+}
+
+/** A finished conversion's reading: its checks' result once they have all reported; else how it
+ * ended and where (paused in stage 2 of 2; failed while checking it still chats). */
+function convertEnded(job: JobSummary, base: Omit<RunReading, "phase" | "ended" | "word" | "headline" | "tone" | "progress" | "hasModel" | "canStop">, ended: Ended | null, hasModel: boolean): RunReading {
+  const outcome = base.outcome;
+  const where = convertWhereWords(job.stopped_at?.convert);
+  let words: { headline: string; word: string; tone: Tone };
+  if (ended === "completed" && outcome) {
+    words = outcomeWords(outcome);
+    const held = (job.blocked_by || []).map((b) => CONVERT_GATE_WORDS[b] ?? b);
+    if (outcome === "blocked" && held.length) words = { ...words, headline: `Held back by ${listed(held)}` };
+    // A check turned off in its settings did not pass: it was not run.
+    const req = (job.request || {}) as Record<string, unknown>;
+    const off = CONVERT_CHECK_FLAGS.filter((flag) => req[flag] === true).length;
+    if (outcome === "passed" && off) {
+      words =
+        off === CONVERT_CHECK_FLAGS.length
+          ? { headline: "No check was run", word: "Unchecked", tone: "neutral" }
+          : { ...words, headline: "Passed the checks that ran" };
+    }
+  } else if (ended === "lost" && !job.started_at) {
+    words = LOST_QUEUED;
+  } else {
+    const ending = ended ? ENDINGS[ended] : { headline: "Ended", word: "Ended", tone: "neutral" as Tone };
+    words = where && ended !== "refused" && ended !== "completed" ? { ...ending, headline: `${ending.headline} ${where}` } : ending;
+  }
+  return {
+    ...base,
+    phase: "ended",
+    ended,
+    word: words.word,
+    headline: words.headline,
+    tone: words.tone,
+    progress: null,
+    hasModel,
+    canExport: hasModel && outcome === "passed",
+    canStop: false,
+    reason: ended === "failed" && job.exit_code === KILLED ? "The system ended it, most often because the computer ran out of memory." : null,
+  };
+}
+
+/** The estimate's figures an out-of-memory refusal carries when it was refused by the memory
+ * estimate rather than running out (`actuator/errors.py` `plain`, which words the two apart). */
+const ESTIMATED = ["need_gib", "gpu_gib", "memory_gib", "host_gib", "gpu_free_gib"];
+
+/** Whether a run's refusal is that training ran out of memory as it ran (not the estimate's). */
+function ranOutOfMemory(refusal: RefusalRecord | null | undefined): refusal is RefusalRecord {
+  if (refusal?.code !== "out_of_memory") return false;
+  const facts = refusal.facts ?? {};
+  return facts.during !== "chat" && !ESTIMATED.some((key) => key in facts);
+}
+
+/** That an ended run can carry on, and from where: "Its progress up to step 50 was kept, so
+ * Resume carries on from there." (the server's `resume_step`, the checkpoint Resume reads); null
+ * where there is nothing to resume. After running out of memory (`refusal`, its record), Resume
+ * takes no other settings and repeats the same steps, so it helps once memory something else held
+ * is free; the words say so, and what to do if it runs out again: Train Again with Low Memory or
+ * a smaller model (on a Mac a smaller model, as its refusal says). `besideRefusal`: the refusal's
+ * own box is shown below the words (the Verdict page), and it gives those choices itself. */
+export function resumeWords(job: JobSummary, refusal?: RefusalRecord | null, besideRefusal = false): string | null {
+  if (!(job.resumable === true && job.status === "finished")) return null;
+  const step = typeof job.resume_step === "number" ? job.resume_step : null;
+  const kept = step !== null ? `Its progress up to step ${step} was kept` : "The progress it saved is in its folder";
+  const from = step !== null ? "from there" : "from it";
+  if (!ranOutOfMemory(refusal)) return step !== null ? `${kept}, so Resume carries on ${from}.` : `${kept}, so Resume can carry on ${from}.`;
+  if (besideRefusal) return `${kept}: once more memory is free, Resume carries on ${from}.`;
+  const instead = refusal.facts?.device === "mps" ? "a smaller model" : "Low Memory or a smaller model";
+  return `${kept}. Once more memory is free, Resume carries on ${from}; if it runs out of memory again, Train Again with ${instead}.`;
 }
 
 /** "stopped at step 14 of 34" for Stop and Keep before the last step; null where the run had
@@ -231,12 +459,12 @@ function stoppedEarly(at: JobSummary["stopped_at"] | undefined): string | null {
 /** "Failed at step 30 of 100", or the phase it was in where it logged no step. */
 function failedWhere(at: NonNullable<JobSummary["stopped_at"]>): string {
   if (typeof at.step === "number") return `Failed at step ${at.step}${typeof at.total_steps === "number" ? ` of ${at.total_steps}` : ""}`;
-  const phase = at.phase ? PHASE_WORDS[at.phase] : undefined;
+  const phase = at.phase ? phaseWords(at.phase) ?? undefined : undefined;
   return phase ? `Failed while ${phase[0].toLowerCase()}${phase.slice(1)}` : ENDINGS.failed.headline;
 }
 
 /** Kinds that are attempts at a model, listed as a project's runs (the rest are jobs on a run). */
-const NOT_RUNS = new Set(["export", "push", "generate", "data-validate", "data-split", "data-filter"]);
+const NOT_RUNS = new Set(["export", "push", "diff", "generate", "data-validate", "data-split", "data-filter"]);
 
 export function isRun(job: JobSummary): boolean {
   return !NOT_RUNS.has(job.kind);
@@ -250,6 +478,12 @@ export const KIND_WORDS: Record<string, string> = {
   eval: "Judged on another test",
   merge: "Merge",
   abliterate: "Refusals removed",
+  convert: "Conversion",
+  steer: "Concept steering",
+  diff: "Model diff",
+  pipeline: "Smaller copy",
+  "compress-rotate": "Weights rotated",
+  "compress-prune": "Experts removed",
   export: "Export",
   push: "Push",
   generate: "Writing examples",
@@ -267,8 +501,8 @@ export function projectRuns(jobs: JobSummary[], project: string): JobSummary[] {
 }
 
 /** Kinds made from a run, which go when it is removed (the server's `BY_JOB`): its exports, its
- * pushes to Hugging Face and its judgings on another test. */
-const MADE_KINDS = new Set(["export", "push", "eval"]);
+ * pushes to Hugging Face, its model diffs, and its judgings on another test. */
+const MADE_KINDS = new Set(["export", "push", "eval", "diff"]);
 
 /** `path` is `folder` or inside it, at a path-separator boundary (`/a/report2` is not inside
  * `/a/report`), in either path style. */
@@ -282,7 +516,7 @@ function inside(path: string, folder: string): boolean {
  * starts (which names the model by its path), the one whose `report` folder holds the model it
  * took (`source`), the innermost where folders nest. null for any other kind, or where it was
  * made from nothing listed. */
-function madeFromJob(job: JobSummary, jobs: JobSummary[]): JobSummary | null {
+export function madeFromJob(job: JobSummary, jobs: JobSummary[]): JobSummary | null {
   if (!MADE_KINDS.has(job.kind)) return null;
   const named = (job.request || {}).job;
   const byId = typeof named === "string" ? jobs.find((j) => j.id === named && j.id !== job.id) : undefined;
@@ -390,6 +624,7 @@ export function removalWords(job: JobSummary, jobs: JobSummary[], runsFolder: st
   const made = jobs.filter((j) => belongsTo(j, job, jobs));
   const pushed = made.filter((j) => j.kind === "push");
   const judged = made.filter((j) => j.kind === "eval");
+  const diffs = made.filter((j) => j.kind === "diff");
   const size = job.artifact?.size_bytes != null ? ` (${formatBytes(job.artifact.size_bytes)})` : "";
   // An export's `artifact` is its one GGUF file, else the folder it wrote.
   const itself = outside(job)
@@ -404,7 +639,14 @@ export function removalWords(job: JobSummary, jobs: JobSummary[], runsFolder: st
         ? "Its record on this computer is deleted"
         : job.kind === "eval"
           ? "Its record on this computer, with its scores, is deleted"
-          : "Its folder on this computer, with its model and its record, is deleted";
+          : job.kind === "diff"
+            ? "Its record on this computer, with its model diff, is deleted"
+            : pipelineRoot(job, jobs)
+              ? // A resumed pipeline's copy is where its first run wrote it, so it stays with that run.
+                job.artifact && job.report && !inside(job.artifact.path, job.report)
+                ? "Its record on this computer is deleted; the smaller copy stays with the run it resumed"
+                : `Its folder on this computer, with ${job.artifact ? `the smaller copy it made${size}` : "what it made"} and its record, is deleted`
+            : "Its folder on this computer, with its model and its record, is deleted";
   // What it, or an export made from it, saved outside the projects folder: the server leaves it there.
   const away = made.filter((j) => j.kind === "export" && outside(j)).length;
   const stays = [
@@ -420,7 +662,9 @@ export function removalWords(job: JobSummary, jobs: JobSummary[], runsFolder: st
             : `The files it saved are outside the folder your projects are kept in, so they stay, in ${job.artifact.path}.`
         : job.kind === "eval"
           ? "Its scores are outside the folder your projects are kept in, so they stay."
-          : "Its folder, with its model, is outside the folder your projects are kept in, so it stays.",
+          : job.kind === "diff"
+            ? "Its model diff is outside the folder your projects are kept in, so it stays."
+            : "Its folder, with its model, is outside the folder your projects are kept in, so it stays.",
     away ? `${away === 1 ? "One of its exports was" : `${away} of its exports were`} saved outside the folder your projects are kept in, so what ${away === 1 ? "it" : "they"} saved stays.` : null,
   ];
   // A judging has its own row in its project's table: it is named by that row, so the person sees
@@ -436,6 +680,7 @@ export function removalWords(job: JobSummary, jobs: JobSummary[], runsFolder: st
   });
   const also = [
     rows.length ? `${listed(rows)}, ${rows.length === 1 ? "its judging on another test" : "its judgings on other tests"}` : null,
+    diffs.length ? (diffs.length === 1 ? "its model diff" : `its ${diffs.length} model diffs`) : null,
     exportsWords(made.filter((j) => j.kind === "export" && !outside(j))),
     pushed.length ? (pushed.length === 1 ? "the record of its push to Hugging Face" : `the records of its ${pushed.length} pushes to Hugging Face`) : null,
   ].filter((p): p is string => p !== null);

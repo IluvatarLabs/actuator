@@ -7,11 +7,42 @@ import { listedValues, optionMap } from "../settings";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useApp, usePrimary } from "../context";
 import { PathAction } from "../components/PathAction";
+import { DownloadButton } from "../components/Download";
 import { belongsTo, busyForRemoval, countsSentence, readRun, runName } from "../run";
 import { formatBytes, formatWhen, productName, stripPaths } from "../strings";
 import { Failure, type Where } from "../components/Refusal";
 import { ApiError } from "../api";
-import type { ExportEntry, ExportOptions, JobSummary } from "../types";
+import type { AddonInfo, ExportEntry, ExportOptions, JobSummary, TrainOption } from "../types";
+import {
+  addonReady,
+  defaultTarget,
+  machineMemoryGb,
+  MLX_SIZES,
+  mlxSize,
+  newStep,
+  OPTION_OF,
+  percent,
+  pipelineRoot,
+  pipelineYaml,
+  recipeName,
+  shrinkStep,
+  SIMPLE_KEYS,
+  stageDetail,
+  stageKeys,
+  stageTitle,
+  stepAddon,
+  targetBlocked,
+  TARGETS,
+  VLLM_SCHEMES,
+  withMerge,
+  type Step,
+  type Target,
+} from "../compress";
+import { installLabel } from "../components/AddonSheet";
+import { QualityText, RunFileRow, useQuality } from "../components/ExportQuality";
+import { CheckResult, useJobDocuments, usePipelineCheck } from "../components/Shrink";
+import { SettingControl } from "../components/SettingControl";
+import { words } from "../strings";
 
 interface ExportViewProps {
   job: JobSummary;
@@ -23,6 +54,7 @@ interface ExportViewProps {
 const STATE_WORDS: Record<ExportOptions["state"], { word: string; tone: string }> = {
   ready: { word: "Ready", tone: "is-good" },
   held: { word: "Held back", tone: "is-warn" },
+  blocked: { word: "Held back by its checks", tone: "is-bad" },
   unverified: { word: "Record does not verify", tone: "is-bad" },
   no_model: { word: "No model to export", tone: "is-bad" },
 };
@@ -49,7 +81,22 @@ function ollamaKey(name: string): string {
 const addsToOllama = (entry: ExportEntry) => typeof entry.request.ollama === "string";
 
 /** The fields an export request names its way out by (the server's export options' `request`). */
-const WAY_OUT = ["gguf", "quant", "ollama", "merged", "mlx", "q_bits", "torchao", "vllm", "adapter"];
+const WAY_OUT = [
+  "gguf",
+  "quant",
+  "ollama",
+  "merged",
+  "mlx",
+  "q_bits",
+  "q_mode",
+  "quant_predicate",
+  "torchao",
+  "vllm",
+  "algorithm",
+  "adapter",
+  "target_vram",
+  "max_kld",
+];
 
 /** The forms `actuator export` writes, by their flags (`jobs.FORMATS`). */
 const FORMS = ["gguf", "merged", "torchao", "vllm", "mlx", "adapter"];
@@ -66,13 +113,40 @@ export function exportLabel(job: JobSummary, ways: ExportEntry[]): string {
   const ran = (job.command || []).find((w) => FORMS.includes(w.replace(/^--/, "")) && w.startsWith("--"));
   const form = FORMS.find((f) => r[f] !== undefined && r[f] !== null && r[f] !== false) ?? (ran ? ran.slice(2) : null);
   const level = r.quant;
-  if (form === "gguf") return typeof level === "string" ? `GGUF ${level.toUpperCase()}` : "GGUF";
-  if (form === "mlx") return typeof r.q_bits === "number" ? `MLX, ${r.q_bits}-bit` : "MLX";
+  const trimmed = r.trim_vocab != null && r.trim_vocab !== false && r.trim_vocab !== "" ? ", vocabulary trimmed" : "";
+  if (form === "gguf" && typeof r.target_vram === "string") return `GGUF, sized to fit ${r.target_vram.replace(/(\d)([A-Za-z])/, "$1 $2")}${trimmed}`;
+  if (form === "gguf") return `${typeof level === "string" ? `GGUF ${level.toUpperCase()}` : "GGUF"}${trimmed}`;
+  if (form === "mlx") {
+    if (r.quant_predicate === "mixed_4_6") return "MLX, Mixed 4/6-bit";
+    if (typeof r.quant_predicate === "string" && r.quant_predicate) return `MLX, ${r.quant_predicate.replace(/_/g, " ")}`;
+    if (typeof r.q_mode === "string" && r.q_mode && r.q_mode !== "affine") return `MLX, ${r.q_mode.toUpperCase()}`;
+    return typeof r.q_bits === "number" ? `MLX, ${r.q_bits}-bit` : "MLX";
+  }
   if (form === "torchao") return typeof r.torchao === "string" ? `torchao ${r.torchao}` : "torchao";
-  if (form === "vllm") return typeof r.vllm === "string" ? `vLLM ${r.vllm}` : "vLLM";
+  if (form === "vllm") {
+    const algo =
+      typeof r.algorithm === "string" && r.algorithm && r.algorithm !== "rtn"
+        ? r.algorithm === "autoround"
+          ? "AutoRound"
+          : r.algorithm.toUpperCase()
+        : null;
+    const scheme = typeof r.vllm === "string" ? r.vllm : null;
+    return ["vLLM", algo, scheme].filter(Boolean).join(" ");
+  }
   if (form === "merged") return "Hugging Face model, merged";
   if (form === "adapter") return "LoRA adapter";
   return form ? productName(form) : "Export";
+}
+
+/** A finished GGUF export's comparison with the full-size model, under its name in the list. */
+function ExportQualityLine({ job }: { job: JobSummary }) {
+  // A full-size file is the model it would be compared with: nothing to say under it.
+  const asked = job.request?.quant;
+  const level = typeof asked === "string" ? asked.toLowerCase() : null;
+  const fullSize = level !== null && ["f16", "bf16", "f32"].includes(level);
+  // Sized to a memory asked (its name says which), or to a quality floor alone.
+  const sizedTo = typeof job.request?.target_vram === "string" && job.request.target_vram.trim() !== "";
+  return <QualityText quality={useQuality(fullSize ? null : job)} sizedTo={sizedTo} />;
 }
 
 export function ExportView({ job, focus, onFocused }: ExportViewProps) {
@@ -124,6 +198,17 @@ export function ExportView({ job, focus, onFocused }: ExportViewProps) {
     () =>
       jobs
         .filter((j) => (j.kind === "export" || j.kind === "push") && belongsTo(j, job, jobs))
+        .sort((a, b) => b.created_at.localeCompare(a.created_at)),
+    [jobs, job],
+  );
+
+  // Smaller copies made from this run: pipelines whose model is this run's (Make a Smaller Copy
+  // below, or Shrink a Model with this run chosen), and each Resume of one; each is a run of its
+  // own in the project, listed as the project lists it.
+  const copies = useMemo(
+    () =>
+      jobs
+        .filter((j) => (pipelineRoot(j, jobs)?.request || {}).model === job.report)
         .sort((a, b) => b.created_at.localeCompare(a.created_at)),
     [jobs, job],
   );
@@ -215,6 +300,9 @@ export function ExportView({ job, focus, onFocused }: ExportViewProps) {
 
   const stateWords = opts ? STATE_WORDS[opts.state] : null;
   const counts = reading.counts;
+  // The GGUF file a recipe's run exported itself (its `export.format: gguf`), listed with its exports.
+  const runQuality = useQuality(["train", "recipe", "resume"].includes(job.kind) ? job : null);
+  const madeByRecipe = Boolean(runQuality && runQuality.state !== "none" && runQuality.files.length > 0);
 
   return (
     <div className="view">
@@ -285,6 +373,8 @@ export function ExportView({ job, focus, onFocused }: ExportViewProps) {
               </div>
             ))}
           </div>
+
+          <MakeSmaller job={job} held={held} />
 
           {opts.more.length > 0 && (
             // Folded beside the usual ways out; open where they are the only ones.
@@ -379,25 +469,46 @@ export function ExportView({ job, focus, onFocused }: ExportViewProps) {
         </>
       )}
 
-      {exports.length > 0 && (
+      {copies.length > 0 && (
+        <section className="panel">
+          <div className="panel-head">
+            <h2>Smaller Copies of This Run</h2>
+          </div>
+          <div className="list">
+            {copies.map((c) => (
+              <CopyRow key={c.id} job={c} onError={(text) => setError({ error: new Error(text), where: { failed: "Can't show the file" } })} />
+            ))}
+          </div>
+        </section>
+      )}
+
+      {(exports.length > 0 || madeByRecipe) && (
         <section className="panel">
           <div className="panel-head">
             <h2>Exports of This Run</h2>
           </div>
           <div className="list">
+            {madeByRecipe && runQuality && (
+              <RunFileRow quality={runQuality} onError={(text) => setError({ error: new Error(text), where: { failed: "Can't show the file" } })} />
+            )}
             {exports.map((e) => {
               const r = readRun(e);
               const label = exportLabel(e, opts ? [...opts.main, ...opts.more] : []);
               return (
                 <div key={e.id} className="list-row">
-                  <button type="button" className="list-main link-row" onClick={() => openRun(e)}>
-                    {label}
-                  </button>
+                  <span className="list-main">
+                    <button type="button" className="link-row" onClick={() => openRun(e)}>
+                      {label}
+                    </button>
+                    {e.kind === "export" && <ExportQualityLine job={e} />}
+                  </span>
                   <span className={`tone-${r.tone}`}>{r.word}</span>
+                  {e.kind === "export" && r.ended === "completed" && <CloseWord job={e} />}
                   <span className="muted">{e.artifact?.size_bytes != null ? formatBytes(e.artifact.size_bytes) : formatWhen(e.created_at)}</span>
                   {e.artifact?.path && (
                     <PathAction path={e.artifact.path} onError={(text) => setError({ error: new Error(text), where: { failed: "Can't show the file" } })} />
                   )}
+                  <DownloadButton job={e} />
                   <button
                     type="button"
                     className="btn btn-sm"
@@ -413,6 +524,346 @@ export function ExportView({ job, focus, onFocused }: ExportViewProps) {
           </div>
         </section>
       )}
+    </div>
+  );
+}
+
+/** How close a finished export stays to the full model, in a few words, where it was compared.
+ * GGUF exports show their full quality line under the label via ExportQualityLine, so this badge
+ * shows only sanity warnings for GGUF and the compact agreement badge for non-GGUF formats. */
+function CloseWord({ job }: { job: JobSummary }) {
+  const { docs } = useJobDocuments(job);
+  const q = docs?.quantized;
+  if (!q || q.integrity_problems.length > 0 || !q.files?.length) return null;
+  const failed = q.files.some((f) => f.sanity?.passed === false);
+  if (failed) return <span className="tone-warn">Replies failed the check</span>;
+  const isGguf = q.runtime === "gguf" || q.files.some((f) => typeof f.file === "string" && f.file.endsWith(".gguf"));
+  if (isGguf) return null;
+  const top = q.files[0].top_token_agreement;
+  return typeof top === "number" ? <span className="muted">{percent(top)} same next token</span> : null;
+}
+
+/** Make a smaller copy of this run's model that fits where it will run (a GGUF file sized to a
+ * memory budget, this computer's by default; an MLX model for a Mac; a vLLM checkpoint): a run of
+ * its own in this project, with the steps Shrink a Model puts together (the merge of the LoRA
+ * adapter where the run kept one, the shrink, then the check against this model on the run's
+ * held-back examples), so every copy ends with how close it stays. Each setting is the export's
+ * own by name under More Settings. */
+function MakeSmaller({ job, held }: { job: JobSummary; held: boolean }) {
+  const { client, doctor, addons, requestAddon, everySetting, upsertJob, go, ask, settings, jobs } = useApp();
+  const allowVocabTrim = settings?.allow_vocab_trim?.value === true;
+  const exportOpts = useKindOptions("export");
+  const pipelineOpts = useKindOptions("pipeline");
+  const adapter = job.model_adapter === true;
+  const isConvert = job.kind === "convert";
+  const hasHeldout =
+    job.kind === "train" ||
+    job.kind === "recipe" ||
+    job.kind === "search" ||
+    (job.kind === "resume" && pipelineRoot(job, jobs) === null);
+  const initialTarget = (): Target => {
+    const t = defaultTarget(doctor);
+    return isConvert && t === "mlx" ? "gguf" : t;
+  };
+  const [target, setTarget] = useState<Target>(() => initialTarget());
+  const [step, setStep] = useState<Step>(() => shrinkStep(initialTarget(), doctor, hasHeldout));
+  const [touched, setTouched] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<unknown>(null);
+  useEffect(() => {
+    if (touched || !doctor) return;
+    const t = initialTarget();
+    setTarget(t);
+    setStep(shrinkStep(t, doctor, hasHeldout));
+  }, [doctor, touched, isConvert, hasHeldout]);
+  const pick = (t: Target) => {
+    setTouched(true);
+    setTarget(t);
+    setStep(shrinkStep(t, doctor, hasHeldout));
+  };
+  const set = (values: Record<string, unknown>) => {
+    setTouched(true);
+    setStep((s) => ({ ...s, values: { ...s.values, ...values } }));
+  };
+  const blockedFor = (t: Target): string | null =>
+    isConvert && t === "mlx" ? "Apple's MLX cannot load a converted model yet." : targetBlocked(t, doctor);
+  const blocked = blockedFor(target);
+  // What it is made in (vLLM Quantization, for vLLM), and what the check after it runs in (vLLM).
+  const checkStep = useMemo(() => (hasHeldout ? newStep("check", doctor, true) : null), [doctor, hasHeldout]);
+  const stages = useMemo(() => (checkStep ? [step, checkStep] : [step]), [step, checkStep]);
+  const needed = [stepAddon(step), ...(checkStep ? [stepAddon(checkStep, stages)] : [])]
+    .map((name) => (name ? addons.find((a) => a.name === name) ?? null : null))
+    .filter((a): a is AddonInfo => a !== null && !addonReady(addons, a.name));
+  const needsAddon = needed.length > 0;
+  const memory = machineMemoryGb(doctor);
+  const fitGb = typeof step.values.target_vram === "string" ? step.values.target_vram.replace(/\s*(GB|GiB)$/i, "") : "";
+  const sized = target !== "gguf" || Boolean(fitGb) || step.values.quant != null || step.values.max_kld != null;
+
+  const yaml = useMemo(
+    () => pipelineYaml(recipeName(`${job.project ?? ""}-${runName(job)}`), job.report, withMerge(stages, adapter, doctor)),
+    [job, stages, adapter, doctor],
+  );
+  const { check, checking } = usePipelineCheck(
+    blocked || needsAddon || !sized
+      ? null
+      : { source_text: yaml, model: job.report, ...(held ? { export_anyway: true } : {}) },
+  );
+  const refused = Boolean(check.refusal);
+
+  const start = async (anyway: boolean) => {
+    setBusy(true);
+    setError(null);
+    try {
+      const created = await client.createJob({
+        kind: "pipeline",
+        project: job.project ?? runName(job),
+        source_text: yaml,
+        ...listedValues({ model: job.report, export_anyway: anyway ? true : undefined }, pipelineOpts.options),
+      });
+      upsertJob(created);
+      go({ to: "run", jobId: created.id, stage: "training" });
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const choose = () =>
+    held
+      ? ask({
+          title: "Make a smaller copy of a model that was held back?",
+          message: hasHeldout
+            ? "This model was held back from export. A smaller copy of it can be made anyway, and is compared with it as usual."
+            : "This model was held back from export. A smaller copy of it can be made anyway.",
+          confirm: "Make It Anyway",
+          danger: true,
+          run: () => void start(true),
+        })
+      : void start(false);
+
+  const listed = optionMap(exportOpts.options);
+  const simple = SIMPLE_KEYS[target];
+  const more = stageKeys(step)
+    .filter((k) => !simple.includes(k) && (k !== "trim_vocab" || allowVocabTrim))
+    .flatMap((k) => {
+      const opt = listed.get(OPTION_OF[k] ?? k);
+      return opt ? [{ key: k, opt }] : [];
+    });
+  const why = blocked ?? (needsAddon ? null : !sized ? "Say how much memory it should fit in." : checking ? "Checking…" : refused ? "These steps can't run as they are." : busy ? "Starting…" : null);
+
+  return (
+    <section className="panel make-smaller" aria-label="Make a smaller copy">
+      <div className="panel-head">
+        <h2>Make a Smaller Copy</h2>
+        <span className="muted">
+          {hasHeldout ? "Sized for where it will run, then compared with this model." : "Sized for where it will run."}
+        </span>
+      </div>
+      <div className="target-cards" role="radiogroup" aria-label="Where it will run">
+        {(Object.keys(TARGETS) as Target[]).map((t) => {
+          const off = blockedFor(t);
+          return (
+            <button key={t} type="button" role="radio" aria-checked={target === t} className={`target-card ${target === t ? "is-chosen" : ""}`} disabled={off !== null} title={off ?? undefined} onClick={() => pick(t)}>
+              <strong>{TARGETS[t].title}</strong>
+              <span className="muted">{off ?? TARGETS[t].about}</span>
+            </button>
+          );
+        })}
+      </div>
+      <div className="make-body">
+        {target === "gguf" && (
+          <div className="step-fields">
+            <label className="step-field">
+              <span className="step-field-label">Fit in</span>
+              <span className="input-unit">
+                <input className="input is-number" inputMode="decimal" aria-label="Memory to fit in, in gigabytes" value={fitGb} onChange={(e) => set({ target_vram: e.target.value.trim() ? `${e.target.value.trim()}GB` : undefined })} />
+                <span className="muted">GB</span>
+              </span>
+              {memory !== null && (
+                <span className="step-hint">
+                  This computer: {memory} GB{" "}
+                  {fitGb !== String(memory) && (
+                    <button type="button" className="link" onClick={() => set({ target_vram: `${memory}GB` })}>
+                      Use
+                    </button>
+                  )}
+                </span>
+              )}
+            </label>
+            <label className="step-field">
+              <span className="step-field-label">Room for a conversation of</span>
+              <select className="select" value={String(step.values.context ?? 4096)} onChange={(e) => set({ context: Number(e.target.value) })}>
+                {[...new Set([2048, 4096, 8192, 16384, 32768, 65536, 131072, Number(step.values.context ?? 4096)])].sort((a, b) => a - b).map((c) => (
+                  <option key={c} value={c}>
+                    {c.toLocaleString()} tokens
+                  </option>
+                ))}
+              </select>
+            </label>
+            {hasHeldout && (
+              <label className="step-field step-switch">
+                <input
+                  type="checkbox"
+                  role="switch"
+                  className="switch"
+                  checked={step.values.imatrix === true}
+                  onChange={(e) => set(e.target.checked ? { imatrix: true, calibration_mode: "assistant-dense" } : { imatrix: undefined, calibration_mode: undefined })}
+                />
+                <span>
+                  Tune on its training examples
+                  <span className="step-hint">Keeps the weights your examples use most at higher precision.</span>
+                </span>
+              </label>
+            )}
+          </div>
+        )}
+        {target === "mlx" && (
+          <div className="step-fields">
+            <div className="step-field">
+              <span className="step-field-label">Size</span>
+              <div className="seg seg-sm" role="radiogroup" aria-label="Size">
+                {MLX_SIZES.map((s) => (
+                  <button key={s.id} type="button" role="radio" aria-checked={mlxSize(step.values) === s.id} className={mlxSize(step.values) === s.id ? "is-active" : ""} onClick={() => set(s.values)}>
+                    {s.label}
+                  </button>
+                ))}
+                {mlxSize(step.values) === "custom" && (
+                  <button type="button" role="radio" aria-checked className="is-active">
+                    Custom
+                  </button>
+                )}
+              </div>
+            </div>
+            <label className="step-field">
+              <span className="step-field-label">Method</span>
+              <select className="select" value={String(step.values.mlx_method ?? "convert")} onChange={(e) => set({ mlx_method: e.target.value === "convert" ? undefined : e.target.value })}>
+                <option value="convert">Quick: rounds every weight</option>
+                <option value="dwq">Distilled (DWQ): best quality for its size, takes longer</option>
+                {!["convert", "dwq"].includes(String(step.values.mlx_method ?? "convert")) && <option value={String(step.values.mlx_method)}>{String(step.values.mlx_method)}</option>}
+              </select>
+            </label>
+          </div>
+        )}
+        {target === "vllm" && (
+          <div className="step-fields">
+            <label className="step-field">
+              <span className="step-field-label">Format</span>
+              <select className="select" value={String(step.values.scheme ?? "W4A16")} onChange={(e) => set({ scheme: e.target.value })}>
+                {VLLM_SCHEMES.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="step-field">
+              <span className="step-field-label">Method</span>
+              <select className="select" value={String(step.values.algorithm ?? "rtn")} onChange={(e) => set({ algorithm: e.target.value === "rtn" ? undefined : e.target.value })}>
+                <option value="rtn">Quick: rounds every weight</option>
+                <option value="autoround">AutoRound: tuned on examples, better at 4 bits</option>
+                <option value="gptq">GPTQ: tuned on examples</option>
+              </select>
+            </label>
+          </div>
+        )}
+        {needed.map((addon) => (
+          <div key={addon.name} className="step-note step-addon">
+            {addon.available === false ? (
+              <span>{addon.unavailable_reason ? stripPaths(addon.unavailable_reason) : `${addon.title} is not available on this computer.`}</span>
+            ) : (
+              <>
+                <span>{addon.name === "vllm" ? "Checked" : "Made"} in {addon.title}, which is not installed.</span>
+                <button type="button" className="btn btn-sm" onClick={() => requestAddon(addon.name)}>
+                  {installLabel(addon)}
+                </button>
+              </>
+            )}
+          </div>
+        ))}
+        {more.length > 0 && (
+          <details className="fold step-more">
+            <summary>
+              <IconChevronRight size={13} className="fold-caret" />
+              More Settings
+            </summary>
+            <div className="step-settings">
+              {more.map(({ key, opt }: { key: string; opt: TrainOption }) => (
+                <div key={key} className="step-setting">
+                  <label htmlFor={`smaller-${key}`} className="step-setting-label">
+                    {words(key)}
+                  </label>
+                  <SettingControl id={`smaller-${key}`} opt={opt} label={words(key)} value={step.values[key]} onChange={(v) => set({ [key]: v })} />
+                  <div className="g-meta">
+                    {stripPaths(opt.help)}
+                    {everySetting && <code className="flag">{opt.flag}</code>}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </details>
+        )}
+        <CheckResult result={check.result} refusal={check.refusal} error={check.error} checking={checking} actions={() => null} quiet />
+        {error !== null && <Failure error={error} where="start" />}
+        <div className="row-actions">
+          <button type="button" className="btn" disabled={why !== null || needsAddon} title={why ?? undefined} onClick={choose}>
+            {held ? "Make It Anyway…" : "Make the Smaller Copy"}
+          </button>
+          <span className="muted">
+            {hasHeldout
+              ? `${adapter ? "Merges the adapter, shrinks, then compares the copy with this model" : "Shrinks, then compares the copy with this model"} on its held-back examples, as a new run in this project.`
+              : `${adapter ? "Merges the adapter and shrinks this model" : "Shrinks this model"} as a new run in this project.`}
+          </span>
+        </div>
+        {everySetting && (
+          <details className="fold">
+            <summary>
+              <IconChevronRight size={13} className="fold-caret" />
+              Recipe File
+            </summary>
+            <pre className="code">{yaml}</pre>
+            <pre className="code code-under">{`actuator run pipeline.yaml --model ${JSON.stringify(job.report)}${held ? " --export-anyway" : ""} --out <folder>`}</pre>
+          </details>
+        )}
+      </div>
+    </section>
+  );
+}
+
+/** A smaller copy made from this run (a pipeline whose model is this run's), as the Export page
+ * lists it: what it was made for, how far it got, how close it stays, its file. */
+function CopyRow({ job, onError }: { job: JobSummary; onError: (text: string) => void }) {
+  const { openRun, removeRun, jobs } = useApp();
+  const { docs } = useJobDocuments(job);
+  const r = readRun(job);
+  const shrink = docs?.pipeline?.stages.find((s) => s.kind === "export") ?? null;
+  const label = `${runName(job)}${job.kind === "resume" ? ", resumed" : ""}${shrink ? `: ${stageTitle(shrink)}${stageDetail(shrink) ? ` · ${stageDetail(shrink)}` : ""}` : ""}`;
+  const q = docs?.quantized;
+  const close =
+    q && q.integrity_problems.length === 0 && q.files?.length
+      ? q.files.some((f) => f.sanity?.passed === false)
+        ? { text: "Replies failed the check", cls: "tone-warn" }
+        : typeof q.files[0].top_token_agreement === "number"
+          ? { text: `${percent(q.files[0].top_token_agreement)} same next token`, cls: "muted" }
+          : null
+      : null;
+  return (
+    <div className="list-row">
+      <button type="button" className="list-main link-row" onClick={() => openRun(job)} title={runName(job)}>
+        {label}
+      </button>
+      <span className={`tone-${r.tone}`}>{r.word}</span>
+      {close && <span className={close.cls}>{close.text}</span>}
+      <span className="muted">{job.artifact?.size_bytes != null ? formatBytes(job.artifact.size_bytes) : formatWhen(job.created_at)}</span>
+      {job.artifact?.path && <PathAction path={job.artifact.path} onError={onError} />}
+      <button
+        type="button"
+        className="btn btn-sm"
+        disabled={busyForRemoval(job, jobs)}
+        title={busyForRemoval(job, jobs) ? "Can be removed once it finishes" : undefined}
+        onClick={() => removeRun(job, label)}
+      >
+        Remove…
+      </button>
     </div>
   );
 }

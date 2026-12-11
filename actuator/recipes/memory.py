@@ -1272,8 +1272,9 @@ def settings_of(
             entry = (head if equals else item).strip()
             if entry.startswith("rm:") and entry.removeprefix("rm:").strip():
                 scorers += _reward_model(entry.removeprefix("rm:").strip(), read_hub=read_hub)
+    grpo_beta = recipe.effective_grpo_beta() if kind == "grpo" else 0.0
     reference = (t.engine == "mlx" and kind in ("dpo", "grpo")) or (
-        not lora and (kind in ("dpo", "kto") or (kind == "grpo" and bool(t.beta)))
+        not lora and (kind in ("dpo", "kto") or (kind == "grpo" and (bool(t.beta) or grpo_beta > 0.0)))
     )
     return Settings(
         lora=lora,
@@ -1339,6 +1340,7 @@ _METHOD_WORDS = {
     "grpo": "GRPO",
     "distill": "distillation",
     "reward": "reward-model training",
+    "circuit_breaker": "circuit-breaker training",
 }
 
 
@@ -1350,7 +1352,8 @@ def basis(s: Settings) -> str:
         return f"{method}{where} at batch {s.batch} x {s.length} tokens"
     what = "completions" if s.on_policy else "tokens"
     pairs = ", two sequences per row (chosen and rejected)" if s.kind in _PAIRED else ""
-    return f"{_METHOD_WORDS[s.kind]} with {method}{where} at batch {s.batch} x {s.length} {what}{pairs}"
+    label = _METHOD_WORDS.get(s.kind, s.kind)
+    return f"{label} with {method}{where} at batch {s.batch} x {s.length} {what}{pairs}"
 
 
 def read_config(model: str, *, read_hub: bool = True) -> dict[str, Any]:

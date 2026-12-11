@@ -4,15 +4,20 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Chart, measurementName, measurements, type ChartSeries } from "../components/Chart";
 import { commandLine } from "../components/Inspector";
+import { DownloadButton } from "../components/Download";
 import { PathAction } from "../components/PathAction";
-import { Refusal, useTryAgain } from "../components/Refusal";
-import { processorNote } from "../components/Sidebar";
+import { convertAt, ConvertProgress, convertSubline } from "../components/ConvertProgress";
+import { Refusal, refusalCause, useTryAgain } from "../components/Refusal";
+import { CloseVerdict, StageList, useJobDocuments } from "../components/Shrink";
+import { judgesCopy, pipelineRoot } from "../compress";
+import { convertNote, processorNote } from "../components/Sidebar";
+import { SurgeryParetoChart } from "../components/SurgeryParetoChart";
 import { useApp, usePrimary } from "../context";
 import { emptyDraft, reportFile } from "../draft";
-import { gettingModel, isRun, KIND_WORDS, PHASE_WORDS, readRun, runName } from "../run";
+import { gettingModel, isRun, KIND_WORDS, PHASE_WORDS, phaseWords, readRun, resumeWords, runName } from "../run";
 import { showValue } from "../settings";
 import { errorText, formatNumber, plural, stripPaths, timeLeft, took, words } from "../strings";
-import type { JobSummary, PhaseRow, RefusalRecord, SearchTry } from "../types";
+import type { JobSummary, PhaseRow, RefusalRecord, SearchTry, SurgeryTrialEvent } from "../types";
 
 /** Colors for overlaid series: the accent, then hues that stay apart in light and dark. */
 export const SERIES_COLORS = ["var(--accent)", "var(--series-2)", "var(--series-3)", "var(--series-4)", "var(--series-5)"];
@@ -20,18 +25,29 @@ export const SERIES_COLORS = ["var(--accent)", "var(--series-2)", "var(--series-
 interface TrainingViewProps {
   job: JobSummary;
   onStopKeep: () => void;
+  /** A conversion's Stop: it finishes its step, saves its place and ends, to be resumed. */
+  onPause: () => void;
   onCancel: () => void;
   onResume: () => void;
 }
 
-/** One job's live stream: its log, its logged measurements and phases (`/v0/jobs/{id}/stream`). */
+/** One job's live stream: its log, its logged measurements and phases (`/v0/jobs/{id}/stream`).
+ * A conversion resumed in place is the same job run again: its stream starts again with it.
+ * `settled` is true once the stream has delivered all it holds for a job that has ended. */
 function useJobStream(job: JobSummary) {
+  // Counted each time the job goes from ended back to waiting or running (a conversion resumed).
+  const runs = useRef({ status: job.status, attempt: 0 });
+  if (runs.current.status === "finished" && job.status !== "finished") runs.current.attempt += 1;
+  runs.current.status = job.status;
+  const attempt = runs.current.attempt;
   const { client, upsertJob } = useApp();
   const [log, setLog] = useState<string[]>([]);
   const [rows, setRows] = useState<Record<string, unknown>[]>([]);
   const [phases, setPhases] = useState<PhaseRow[]>([]);
   const [tries, setTries] = useState<Record<string, unknown>[]>([]);
+  const [surgeryTrials, setSurgeryTrials] = useState<SurgeryTrialEvent[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [settled, setSettled] = useState(false);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -43,6 +59,8 @@ function useJobStream(job: JobSummary) {
         setRows([]);
         setPhases([]);
         setTries([]);
+        setSurgeryTrials([]);
+        setSettled(false);
         let ended = false;
         try {
           await client.consumeSse(`/v0/jobs/${encodeURIComponent(job.id)}/stream`, {
@@ -51,7 +69,10 @@ function useJobStream(job: JobSummary) {
               const data = (ev.data || {}) as Record<string, unknown>;
               if (ev.event === "status" || ev.event === "done") {
                 if (data.job) upsertJob(data.job as JobSummary);
-                if (ev.event === "done") ended = true;
+                if (ev.event === "done") {
+                  ended = true;
+                  setSettled(true);
+                }
               } else if (ev.event === "log" && Array.isArray(data.lines)) {
                 const lines = data.lines as string[];
                 setLog((prev) => (prev.length + lines.length > 4000 ? [...prev, ...lines].slice(-4000) : [...prev, ...lines]));
@@ -62,8 +83,35 @@ function useJobStream(job: JobSummary) {
               } else if (ev.event === "completion" && data.row && typeof data.row === "object") {
                 // A learning-by-trying run's latest answers and their scores: the newest few are kept.
                 setTries((prev) => [...prev.slice(-(TRIES_KEPT - 1)), data.row as Record<string, unknown>]);
+              } else if (
+                ev.event === "surgery.trial" &&
+                typeof data.trial === "number" &&
+                typeof data.behavior_rate === "number" &&
+                typeof data.harmless_kl === "number"
+              ) {
+                const item: SurgeryTrialEvent = {
+                  event: "surgery.trial",
+                  trial: data.trial,
+                  total_trials: typeof data.total_trials === "number" ? data.total_trials : null,
+                  behavior_rate: data.behavior_rate,
+                  harmless_kl: data.harmless_kl,
+                  canary_penalty: typeof data.canary_penalty === "number" ? data.canary_penalty : null,
+                  unscored_fraction: typeof data.unscored_fraction === "number" ? data.unscored_fraction : null,
+                  pareto_front: Array.isArray(data.pareto_front)
+                    ? (data.pareto_front as SurgeryTrialEvent["pareto_front"])
+                    : [],
+                  params: data.params && typeof data.params === "object" ? (data.params as Record<string, unknown>) : null,
+                };
+                setSurgeryTrials((prev) => {
+                  const idx = prev.findIndex((p) => p.trial === item.trial);
+                  if (idx === -1) return [...prev, item];
+                  const next = [...prev];
+                  next[idx] = item;
+                  return next;
+                });
               } else if (ev.event === "deleted") {
                 ended = true;
+                setSettled(true);
               }
             },
           });
@@ -81,9 +129,9 @@ function useJobStream(job: JobSummary) {
       live = false;
       ctrl.abort();
     };
-  }, [client, job.id, upsertJob]);
+  }, [client, job.id, upsertJob, attempt]);
 
-  return { log, rows, phases, tries, error };
+  return { log, rows, phases, tries, surgeryTrials, error, settled };
 }
 
 /** The sampled answers kept from the stream (`completion` events): enough for the latest step's. */
@@ -177,12 +225,13 @@ function LatestTries({ tries }: { tries: Record<string, unknown>[] }) {
   );
 }
 
-/** Why a job that is not a run (an export, a push, work on examples) could not start or stopped:
- * its refusal record. A run's is on its Verdict page. */
+/** Why a job could not start or stopped: its refusal record. A job that is not a run (an export, a
+ * push, work on examples) shows it whole here; a run names its cause here, and shows it whole on
+ * its Verdict page. */
 function useJobRefusal(job: JobSummary): RefusalRecord | null {
   const { client } = useApp();
   const [record, setRecord] = useState<RefusalRecord | null>(null);
-  const bad = !isRun(job) && (job.ended === "refused" || job.ended === "failed");
+  const bad = job.ended === "refused" || job.ended === "failed";
   useEffect(() => {
     setRecord(null);
     if (!bad) return;
@@ -198,16 +247,21 @@ function useJobRefusal(job: JobSummary): RefusalRecord | null {
   return record;
 }
 
-export function TrainingView({ job, onStopKeep, onCancel, onResume }: TrainingViewProps) {
-  const { go, everySetting, trainAgain, startDraft, doctor } = useApp();
+export function TrainingView({ job, onStopKeep, onPause, onCancel, onResume }: TrainingViewProps) {
+  const { go, everySetting, trainAgain, startDraft, doctor, jobs } = useApp();
   const refusal = useJobRefusal(job);
   const again = useTryAgain(job);
-  const { log, rows, phases, tries, error } = useJobStream(job);
+  const { log, rows, phases, tries, surgeryTrials, error, settled } = useJobStream(job);
   const [showConsole, setShowConsole] = useState(true);
   const [consoleTab, setConsoleTab] = useState<"log" | "metrics">("log");
   const logRef = useRef<HTMLPreElement | null>(null);
   const reading = readRun(job);
   const series = useMemo(() => measurements(rows), [rows]);
+  const convert = job.kind === "convert";
+  // A pipeline, or the Resume carrying one on: its steps in place of a training run's charts.
+  const pipeline = pipelineRoot(job, jobs) !== null;
+  // A job that trains nothing and logged no measurement (a check, an export) has only its console.
+  const consoleOnly = !TRAINS.has(job.kind) && !convert && !pipeline && series.size === 0 && tries.length === 0 && surgeryTrials.length === 0;
   const last = rows[rows.length - 1] as Record<string, unknown> | undefined;
 
   useEffect(() => {
@@ -233,15 +287,26 @@ export function TrainingView({ job, onStopKeep, onCancel, onResume }: TrainingVi
   const step = p?.step ?? lastStep;
   // Before its first step, a run getting its model shows the download: its words, and the bar at its fraction.
   const getting = reading.phase === "running" && step === null ? gettingModel(p) : null;
+  const lastSurgery = surgeryTrials[surgeryTrials.length - 1] ?? null;
+  const surgeryFraction =
+    lastSurgery && typeof lastSurgery.total_trials === "number" && lastSurgery.total_trials > 0
+      ? Math.min(1, lastSurgery.trial / lastSurgery.total_trials)
+      : null;
   // Cancelling: no figure, since nothing is progressing any more.
-  const fraction = reading.cancelling
+  const fraction = reading.cancelling || (pipeline && reading.phase === "running")
     ? null
-    : reading.phase === "running"
-      ? p?.fraction ?? loggedFraction ?? getting?.fraction ?? null
+    : convert
+      ? reading.phase === "running"
+        ? p?.fraction ?? null
+        : reading.ended === "completed"
+          ? 1
+          : convertAt(job)?.fraction ?? null
+      : reading.phase === "running"
+        ? p?.fraction ?? loggedFraction ?? surgeryFraction ?? getting?.fraction ?? null
       : reading.ended === "completed"
         ? 1
         : reading.phase === "ended"
-          ? loggedFraction
+          ? loggedFraction ?? surgeryFraction
           : null;
   const total = p?.total_steps ?? lastTotal;
   const activePhase = [...phaseList].reverse().find((ph) => !ph.done)?.name ?? p?.phase ?? null;
@@ -250,16 +315,24 @@ export function TrainingView({ job, onStopKeep, onCancel, onResume }: TrainingVi
     (activePhase !== null && ["measure_trained", "save", "export"].includes(activePhase)) ||
     (step !== null && total !== null && total > 0 && step >= total);
   const eta = trainDone ? null : p?.eta_seconds ?? (typeof last?.eta_s === "number" && last.eta_s > 0 ? last.eta_s : null);
-  const afterTrain = trainDone && activePhase && activePhase !== "train" ? (PHASE_WORDS[activePhase] ?? words(activePhase)) : null;
-  const beforeStepPhase = activePhase ? (PHASE_WORDS[activePhase] ?? words(activePhase)) : null;
+  const afterTrain = trainDone && activePhase && activePhase !== "train" ? (phaseWords(activePhase) ?? words(activePhase)) : null;
+  const beforeStepPhase = activePhase ? (phaseWords(activePhase) ?? words(activePhase)) : null;
 
-  const subline = reading.cancelling
+  const subline = convert && convertSubline(job, reading)
+    ? convertSubline(job, reading)
+    : reading.cancelling
     ? reading.headline
     : reading.phase === "queued"
       ? "Waiting to start"
       : reading.phase === "running"
         ? [
-            step !== null ? `Step ${step}${total ? ` of ${total}` : ""}` : getting ? getting.words : beforeStepPhase || "Starting",
+            step !== null
+              ? `${p?.phase === "search" ? "Trial" : "Step"} ${step}${total ? ` of ${total}` : ""}`
+              : lastSurgery
+                ? `Trial ${lastSurgery.trial}${lastSurgery.total_trials ? ` of ${lastSurgery.total_trials}` : ""}`
+                : getting
+                  ? getting.words
+                  : beforeStepPhase || (judgesCopy(job) ? "Checking how close it stays" : "Starting"),
             fraction !== null && !afterTrain ? `${Math.floor(fraction * 100)}%` : null,
             afterTrain || timeLeft(eta),
             reading.stopping,
@@ -280,11 +353,19 @@ export function TrainingView({ job, onStopKeep, onCancel, onResume }: TrainingVi
   // A training run that has not trained its first step (waiting, getting its model, scoring the
   // original) has nothing to keep: its main button is Cancel until Stop and Keep applies.
   const cancelFirst =
-    reading.phase !== "ended" && !reading.cancelling && !job.stop_requested && !reading.canStop && ["train", "recipe", "resume"].includes(job.kind) && !(typeof step === "number" && step >= 1);
-  const cancelLabel = reading.phase === "queued" ? "Cancel…" : "Cancel Training…";
+    reading.phase !== "ended" &&
+    !reading.cancelling &&
+    !job.stop_requested &&
+    !reading.canStop &&
+    ((["train", "recipe", "resume"].includes(job.kind) && !pipeline && !(typeof step === "number" && step >= 1)) || (convert && !reading.canPause));
+  const cancelLabel = reading.phase === "queued" || !TRAINS.has(job.kind) || pipeline ? "Cancel…" : "Cancel Training…";
   const primary: [string | null, () => void] = reading.canStop
     ? ["Stop and Keep", onStopKeep]
-    : cancelFirst
+    : reading.canPause
+      ? ["Pause", onPause]
+      : convert && reading.canResume
+        ? ["Resume", onResume]
+        : cancelFirst
       ? [cancelLabel, onCancel]
       : generated || filtered
         ? ["Train on These Examples", trainOn]
@@ -323,7 +404,7 @@ export function TrainingView({ job, onStopKeep, onCancel, onResume }: TrainingVi
               {cancelLabel}
             </button>
           )}
-          {reading.canResume && (
+          {reading.canResume && !convert && (
             <button type="button" className="btn" onClick={onResume}>
               Resume
             </button>
@@ -333,7 +414,8 @@ export function TrainingView({ job, onStopKeep, onCancel, onResume }: TrainingVi
               Train Again
             </button>
           )}
-          {(rows.length > 0 || log.length > 0) && (
+          <DownloadButton job={job} className="btn" />
+          {(rows.length > 0 || log.length > 0 || surgeryTrials.length > 0) && !pipeline && !consoleOnly && (
             <div className="seg" role="radiogroup" aria-label="Layout">
               <button type="button" role="radio" aria-checked={showConsole} className={showConsole ? "is-active" : ""} onClick={() => setShowConsole(true)}>
                 Show Console
@@ -356,7 +438,9 @@ export function TrainingView({ job, onStopKeep, onCancel, onResume }: TrainingVi
         </div>
       ) : null}
 
-      {phaseList.length > 0 && (
+      {job.kind === "export" && reading.ended === "completed" && <ExportClose job={job} />}
+
+      {!convert && phaseList.length > 0 && !pipeline && (
         <div className="phases" aria-label="Phases">
           {phaseList.map((ph) => (
             <span key={ph.name} className={ph.done ? "is-done" : reading.phase === "running" ? "is-now" : "is-stopped"}>
@@ -367,18 +451,27 @@ export function TrainingView({ job, onStopKeep, onCancel, onResume }: TrainingVi
       )}
 
       {/* While a run that trains is running here on the processor: why it is slow. */}
-      {reading.phase === "running" && !reading.cancelling && TRAINS.has(job.kind) && processorNote(doctor, true) && (
+      {reading.phase === "running" && !reading.cancelling && TRAINS.has(job.kind) && !pipeline && processorNote(doctor, true) && (
         <div className="banner banner-note" role="note">
           {processorNote(doctor, true)}
         </div>
       )}
+      {/* A conversion without an NVIDIA card here runs without its fast kernels. */}
+      {convert && reading.phase === "running" && !reading.cancelling && convertNote(doctor, true) && (
+        <div className="banner banner-note" role="note">
+          {convertNote(doctor, true)}
+        </div>
+      )}
 
-      {refusal ? (
+      {refusal && !isRun(job) ? (
         <Refusal record={refusal} where={reading.ended === "refused" ? "start" : "stopped"} retry={again} />
       ) : reading.phase === "ended" && reading.tone === "bad" && (
         <div className="banner banner-bad banner-row">
           <span>
-            {reading.headline}.{reading.reason ? ` ${reading.reason}` : ""}
+            {/* A run that failed says why in a word (out of memory) and, where it can, from where Resume carries on. */}
+            {[`${reading.headline}${refusal && refusalCause(refusal) ? `: ${refusalCause(refusal)}` : ""}.`, reading.reason, resumeWords(job, refusal)]
+              .filter(Boolean)
+              .join(" ")}
           </span>
           {isRun(job) && (
             <button type="button" className="link" onClick={() => go({ to: "run", jobId: job.id, stage: "results" })}>
@@ -389,7 +482,7 @@ export function TrainingView({ job, onStopKeep, onCancel, onResume }: TrainingVi
       )}
       {error && reading.phase !== "ended" && <div className="banner banner-warn">The live view lost touch with Actuator: {error}. It reconnects on its own.</div>}
 
-      {kpis.length > 0 && (
+      {!convert && kpis.length > 0 && (
         <div className="kpis">
           {kpis.map((k) => (
             <div key={k.key} className="kpi">
@@ -403,14 +496,17 @@ export function TrainingView({ job, onStopKeep, onCancel, onResume }: TrainingVi
         </div>
       )}
 
-      <div className={`train-layout ${showConsole ? "" : "is-charts-only"}`}>
+      <div className={`train-layout ${consoleOnly ? "is-one" : showConsole ? "" : "is-one"}`}>
+        {!consoleOnly && (
         <div className="train-charts">
-          {lossSeries.length > 0 && (
+          {convert && <ConvertProgress job={job} reading={reading} rows={rows} settled={settled} />}
+          {pipeline && <PipelineSteps job={job} />}
+          {!convert && lossSeries.length > 0 && (
             <div className="chart-card">
               <Chart title={lossSeries.length > 1 ? "Training and dev loss" : "Training loss"} series={lossSeries} height={210} smoothable />
             </div>
           )}
-          {others.length > 0 && (
+          {!convert && others.length > 0 && (
             <div className="chart-grid">
               {others.map((k, i) => (
                 <div key={k} className="chart-card">
@@ -419,7 +515,8 @@ export function TrainingView({ job, onStopKeep, onCancel, onResume }: TrainingVi
               ))}
             </div>
           )}
-          {series.size === 0 && (
+          {surgeryTrials.length > 0 && <SurgeryParetoChart trials={surgeryTrials} />}
+          {!convert && series.size === 0 && surgeryTrials.length === 0 && !pipeline && (
             <div className="empty-card">
               {reading.phase === "running" || reading.phase === "queued"
                 ? "Charts appear when the run logs its first step."
@@ -429,8 +526,9 @@ export function TrainingView({ job, onStopKeep, onCancel, onResume }: TrainingVi
           {tries.length > 0 && <LatestTries tries={tries} />}
           {job.kind === "search" && <SearchTries job={job} />}
         </div>
+        )}
 
-        {showConsole && (
+        {(showConsole || consoleOnly) && (
           <aside className="console" aria-label="Console">
             <div className="console-head">
               <div className="seg" role="tablist">
@@ -489,6 +587,45 @@ export function TrainingView({ job, onStopKeep, onCancel, onResume }: TrainingVi
       </div>
       {everySetting && job.command?.length > 0 && <pre className="code code-under">{commandLine(job.command)}</pre>}
     </div>
+  );
+}
+
+/** A pipeline's steps as they run: each in order, with how far it got. */
+function PipelineSteps({ job }: { job: JobSummary }) {
+  const { docs } = useJobDocuments(job);
+  const plan = docs?.pipeline ?? null;
+  if (!plan || plan.stages.length === 0) return null;
+  return (
+    <section className="panel" aria-label="Steps">
+      <StageList plan={plan} />
+    </section>
+  );
+}
+
+/** A finished export's comparison with the full model, where it was compared (a GGUF export of a
+ * run is, by default); else the way to compare it. */
+function ExportClose({ job }: { job: JobSummary }) {
+  const { go } = useApp();
+  const { docs } = useJobDocuments(job);
+  if (!docs) return null;
+  if (docs.quantized) return <CloseVerdict doc={docs.quantized} size={job.artifact?.size_bytes ?? null} />;
+  const req = (job.request || {}) as Record<string, unknown>;
+  // A whole 16-bit model or an adapter is not a smaller copy: nothing to compare.
+  const fullSize =
+    req.merged === true ||
+    req.adapter === true ||
+    (typeof req.quant === "string" && ["f16", "bf16", "f32"].includes(String(req.quant).toLowerCase())) ||
+    (req.mlx === true && req.q_bits == null && req.quant_predicate == null && req.q_mode == null && req.mlx_method == null);
+  if (fullSize) return null;
+  return (
+    <section className="verdict" aria-label="How close it stays">
+      <p className="verdict-prose verdict-prose-flush">
+        This copy was not compared with the full model.{" "}
+        <button type="button" className="link" onClick={() => go({ to: "setup", project: job.project ?? null, kind: "compress", from: job.id })}>
+          Check how close it stays
+        </button>
+      </p>
+    </section>
   );
 }
 

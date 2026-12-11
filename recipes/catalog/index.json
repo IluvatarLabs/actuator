@@ -1,12 +1,14 @@
 {
   "schema_version": 1,
-  "count": 29,
+  "count": 40,
   "categories": [
     "sft",
     "vision",
     "preference",
     "rl",
-    "distill"
+    "distill",
+    "science",
+    "compress"
   ],
   "recipes": [
     {
@@ -327,6 +329,127 @@
       "hardware": "1x 24 GB CUDA GPU (RTX 3090, RTX 4090, 24 GB L4)",
       "path": "recipes/catalog/distill/distill-qlora-8b-to-3b.yaml",
       "description": "Memory-efficient off-policy distillation from an 8B teacher into a fast 3B QLoRA student on a single 24 GB GPU."
+    },
+    {
+      "id": "science/lit-qa-grounded-sft",
+      "category": "science",
+      "title": "Grounded Scientific Literature QA SFT (Qwen3-4B QLoRA)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "sft",
+      "min_vram_gb": 8,
+      "hardware": "1x 8-16 GB CUDA GPU (RTX 4060, free Colab 15 GB GPU)",
+      "path": "recipes/catalog/science/lit-qa-grounded-sft.yaml",
+      "description": "Provenance-grounded literature synthesis SFT with all-linear QLoRA and the 48-prompt scientific retention canary."
+    },
+    {
+      "id": "science/hypothesis-evidence-dpo",
+      "category": "science",
+      "title": "Calibrated Scientific Hypothesis & Evidence DPO (Qwen3-8B QLoRA)",
+      "model": "Qwen/Qwen3-8B",
+      "method": "dpo",
+      "min_vram_gb": 16,
+      "hardware": "1x 16-24 GB CUDA GPU (RTX 3090, RTX 4090, 24 GB L4)",
+      "path": "recipes/catalog/science/hypothesis-evidence-dpo.yaml",
+      "description": "Safe LoRA DPO rewarding calibrated uncertainty, evidence-grounded hypotheses, and honest abstention with scientific canary and epistemic calibration."
+    },
+    {
+      "id": "science/sci-math-units-grpo",
+      "category": "science",
+      "title": "Scientific Math, Formulas & SI Unit Reasoning GRPO (Qwen3-4B)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "grpo",
+      "min_vram_gb": 12,
+      "hardware": "1x 12-24 GB CUDA GPU",
+      "path": "recipes/catalog/science/sci-math-units-grpo.yaml",
+      "description": "Deterministic SymPy symbolic math, significant-figure accuracy, and Pint SI dimensional-analysis GRPO via env:sci-math."
+    },
+    {
+      "id": "science/sci-chem-grpo",
+      "category": "science",
+      "title": "Molecular Design & Stoichiometry Balancing GRPO (Qwen3-4B)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "grpo",
+      "min_vram_gb": 12,
+      "hardware": "1x 12-24 GB CUDA GPU",
+      "path": "recipes/catalog/science/sci-chem-grpo.yaml",
+      "description": "Deterministic RDKit SMILES canonicalization, physicochemical/SMARTS constraints, and reaction stoichiometry GRPO via env:sci-chem."
+    },
+    {
+      "id": "science/sci-code-grpo",
+      "category": "science",
+      "title": "Reproducible Scientific Computing & Statistics GRPO (Qwen3-4B)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "grpo",
+      "min_vram_gb": 12,
+      "hardware": "1x 12-24 GB CUDA GPU",
+      "path": "recipes/catalog/science/sci-code-grpo.yaml",
+      "description": "Deterministic numerical analysis, statistics, and seeded-reproducibility GRPO in isolated execution via env:sci-code."
+    },
+    {
+      "id": "compress/local-agent-8gb",
+      "category": "compress",
+      "title": "Local Agent Dynamic GGUF (8 GB VRAM + q8_0 KV Budget)",
+      "model": "Qwen/Qwen3-8B",
+      "method": "compress",
+      "min_vram_gb": 8,
+      "hardware": "1x 8 GB+ GPU or Apple Silicon / CPU (llama.cpp, Ollama, LM Studio)",
+      "path": "recipes/catalog/compress/local-agent-8gb.yaml",
+      "description": "Open dynamic mixed-precision GGUF allocation fitting an 8B model plus 8192-token q8_0 KV cache into 8 GB VRAM with assistant-dense imatrix calibration and quantized verdict."
+    },
+    {
+      "id": "compress/mac-apple-silicon-dwq",
+      "category": "compress",
+      "title": "Apple Silicon MLX Mixed 4/6-Bit DWQ + Native Verdict",
+      "model": "Qwen/Qwen3-4B",
+      "method": "compress",
+      "min_vram_gb": 16,
+      "hardware": "Apple Silicon Mac (Apple M1 / Apple M2 / Apple M3 / Apple M4, 16 GB+ unified memory)",
+      "path": "recipes/catalog/compress/mac-apple-silicon-dwq.yaml",
+      "description": "Apple Silicon MLX mixed_4_6 Distilled Weight Quantization with disk-cached teacher logits so teacher and student never coexist in RAM, followed by native MLX quantized verdict."
+    },
+    {
+      "id": "compress/vllm-autoround-fp8",
+      "category": "compress",
+      "title": "vLLM AutoRound W4A16 Compressed-Tensors + Verdict",
+      "model": "Qwen/Qwen3-8B",
+      "method": "compress",
+      "min_vram_gb": 16,
+      "hardware": "1x 16-24 GB+ CUDA GPU (vLLM serving)",
+      "path": "recipes/catalog/compress/vllm-autoround-fp8.yaml",
+      "description": "One-shot AutoRound W4A16 quantization via llm-compressor with assistant-dense calibration, emitting a vLLM-ready compressed-tensors checkpoint judged against the 16-bit reference."
+    },
+    {
+      "id": "compress/moe-specialist-24gb",
+      "category": "compress",
+      "title": "MoE Domain Specialist (Uniform Expert Pruning -> 4 GB GGUF)",
+      "model": "allenai/OLMoE-1B-7B-0125-Instruct",
+      "method": "sft",
+      "min_vram_gb": 24,
+      "hardware": "1x 24 GB CUDA GPU for training (+ >=32 GB system RAM for 16-bit CPU-spill merge, or 32-48 GB GPU for all-GPU merge/eval); serves in 4 GB VRAM",
+      "path": "recipes/catalog/compress/moe-specialist-24gb.yaml",
+      "description": "Specializes OLMoE-1B-7B-0125-Instruct (6.9B total / 1.3B active, 64 experts) with damped live-batch KL preservation and A-GEM conflict projection (~6.2 GiB train peak; 16-bit merge/eval peaks near ~27 GiB and uses host RAM/CPU spill on 24 GB cards), then applies stock-safe uniform MoE expert pruning (64 -> 48 experts with automatic imatrix subsetting) and dynamic mixed-precision 4 GB GGUF export."
+    },
+    {
+      "id": "compress/domain-specialist-tiny",
+      "category": "compress",
+      "title": "Compact Domain Specialist (KL-Preserved rsLoRA + Dynamic GGUF + Rule-P Vocab Trim)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "sft",
+      "min_vram_gb": 12,
+      "hardware": "1x 12-16 GB CUDA GPU (RTX 3060 12 GB, RTX 4070, free Colab 15 GB GPU); serves in 4 GB VRAM",
+      "path": "recipes/catalog/compress/domain-specialist-tiny.yaml",
+      "description": "Concentrates domain behavior with rank-32 rsLoRA anchored by damped KL preservation and A-GEM conflict projection, then exports a stock-safe 4 GB GGUF using empirical kl-surrogate allocation and Rule-P BPE vocabulary trimming (byte-exact quantized row copy for kept tokens; dropped entries cannot be generated on off-domain text)."
+    },
+    {
+      "id": "compress/long-context-12gb",
+      "category": "compress",
+      "title": "Long-Context Assistant (12 GB VRAM Budget at 32,768 Context)",
+      "model": "Qwen/Qwen3-8B",
+      "method": "sft",
+      "min_vram_gb": 16,
+      "hardware": "1x 16-24 GB CUDA GPU for 8,192-token training; serves 32,768 context in 12 GB VRAM (RTX 3060 12 GB, RTX 4070)",
+      "path": "recipes/catalog/compress/long-context-12gb.yaml",
+      "description": "Long-context 4-bit NF4 QLoRA fine-tuning paired with dynamic mixed-precision GGUF allocation that explicitly budgets weights plus 32,768-token q8_0 KV cache and runtime scratch inside 12 GB VRAM."
     }
   ]
 }

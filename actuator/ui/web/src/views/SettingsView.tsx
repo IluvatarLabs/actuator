@@ -120,6 +120,7 @@ export function SettingsView({ everySetting, onEverySetting, remote }: SettingsV
   const [error, setError] = useState<string | null>(null);
   const [offlineError, setOfflineError] = useState<unknown>(null);
   const [abliterationError, setAbliterationError] = useState<unknown>(null);
+  const [vocabTrimError, setVocabTrimError] = useState<unknown>(null);
   const [restarting, setRestarting] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateCheck, setUpdateCheck] = useState<UpdateCheck | null>(null);
@@ -204,6 +205,29 @@ export function SettingsView({ everySetting, onEverySetting, remote }: SettingsV
       cancel: "Cancel",
       danger: true,
       run: () => saveAbliteration(true),
+    });
+  };
+
+  const allowVocabTrim = settings?.allow_vocab_trim ?? null;
+  const saveVocabTrim = (on: boolean) => {
+    setVocabTrimError(null);
+    client.saveSettings({ allow_vocab_trim: on }).then(
+      () => refreshSettings(),
+      (err) => setVocabTrimError(err),
+    );
+  };
+  const toggleVocabTrim = (on: boolean) => {
+    if (!on) {
+      saveVocabTrim(false);
+      return;
+    }
+    ask({
+      title: "Enable Vocabulary Trimming?",
+      message:
+        "Vocabulary trimming drops words your examples never use to make a smaller file. Because removed words are cut from the model's vocabulary, the model can no longer output those words on unrelated topics. Enable this only for narrow, domain-specific deployments.",
+      confirm: "Enable Vocabulary Trimming",
+      cancel: "Cancel",
+      run: () => saveVocabTrim(true),
     });
   };
 
@@ -476,8 +500,39 @@ export function SettingsView({ everySetting, onEverySetting, remote }: SettingsV
             </div>
           </div>
         </div>
+        <div className="g-row">
+          <label className="g-label" htmlFor="allow-vocab-trim">
+            Allow Vocabulary Trimming
+          </label>
+          <div>
+            {allowVocabTrim ? (
+              <input
+                id="allow-vocab-trim"
+                type="checkbox"
+                role="switch"
+                className="switch"
+                checked={allowVocabTrim.set_by ? allowVocabTrim.value : (allowVocabTrim.saved ?? allowVocabTrim.value)}
+                disabled={Boolean(allowVocabTrim.set_by)}
+                onChange={(e) => toggleVocabTrim(e.target.checked)}
+              />
+            ) : (
+              <span className="g-val">Not reported by this version of Actuator</span>
+            )}
+            <div className="g-meta">
+              {allowVocabTrim?.set_by ? (
+                <>
+                  {setByWords(allowVocabTrim.set_by)}
+                  {everySetting && <code className="flag">{allowVocabTrim.set_by}</code>}
+                </>
+              ) : (
+                "Unlocks vocabulary trimming for exports and recipes. Trimming drops unused words to shrink the file, so the model can no longer output removed words on unrelated topics. Takes effect immediately."
+              )}
+            </div>
+          </div>
+        </div>
       </div>
       {abliterationError !== null && <Failure error={abliterationError} where={{ failed: "Can't change Allow Refusal Removal" }} />}
+      {vocabTrimError !== null && <Failure error={vocabTrimError} where={{ failed: "Can't change Allow Vocabulary Trimming" }} />}
 
       <h2 className="settings-title">About</h2>
       <div className="group">

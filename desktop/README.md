@@ -52,7 +52,7 @@ uv pip install --python "$HOME/Library/Application Support/ai.iluvatarlabs.actua
 The build scripts keep the building machine's folder and account names out of the app. The release workflow builds nothing unless `desktop/src-tauri/tauri.conf.json`, `desktop/src-tauri/Cargo.toml` (and its lock), `desktop/package.json`, `pyproject.toml`, `studio/pyproject.toml` (and their cross-package version pins) name one version and a pushed tag is `v` + that version, since the app installs `actuator-train[app,documents]==<version>` (and `actuator-studio==<version>`) from PyPI:
 
 ```bash
-python3 desktop/scripts/check_versions.py --tag v0.2.5
+python3 desktop/scripts/check_versions.py --tag v0.3.0
 ```
 
 ### macOS (`arm64` `.dmg`)

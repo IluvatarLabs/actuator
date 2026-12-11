@@ -466,3 +466,112 @@ def test_abliteration_is_locked_server_side_until_enabled_in_settings(tmp_path, 
         )
     finally:
         store.close()
+
+
+def _finished_export(root: Path, fill) -> tuple[str, Path]:
+    """A finished export's record in ``root``, its report folder filled by ``fill(report)``."""
+    job_id = str(uuid.uuid4())
+    report = root / job_id / "report"
+    (root / job_id).mkdir(parents=True)
+    fill(report)
+    made = Job(
+        job_id,
+        "export",
+        str(report),
+        str(root / "model"),
+        [],
+        EPOCH_TS,
+        status="finished",
+        exit_code=0,
+        started_at=EPOCH_TS,
+        finished_at=EPOCH_TS,
+        request={"kind": "export", "format": "adapter"},
+    )
+    (root / job_id / "job.json").write_text(json.dumps(made.summary()), encoding="utf-8")
+    return job_id, report
+
+
+def _adapter(report: Path) -> None:
+    report.mkdir()
+    (report / "adapter_model.safetensors").write_bytes(b"weights")
+
+
+def test_an_exports_files_leave_only_with_the_key_or_a_ticket_for_that_download_once(
+    tmp_path, monkeypatch
+):
+    """A download sends model weights to whoever asks, so it needs the key (header or cookie) or
+    a ticket the app made with the key: for that one export, used once, within its time, and
+    for its download alone."""
+    from actuator.server import download
+
+    root = tmp_path / "jobs"
+    first, _ = _finished_export(root, _adapter)
+    second, _ = _finished_export(root, _adapter)
+    store = JobStore(root)
+    try:
+        client = TestClient(create_app(store, token=TOKEN, port=8765), base_url=LOOPBACK)
+        at = f"/v0/jobs/{first}/artifact"
+
+        assert client.get(at).status_code == 401
+        assert client.post(f"{at}/ticket").status_code == 401
+        assert client.get(at, params={"ticket": "made-up"}).status_code == 401
+        assert client.get(at, headers=AUTH).status_code == 200
+
+        ticket = client.post(f"{at}/ticket", headers=AUTH).json()["ticket"]
+        # Another export's download, or another route of this one, does not take it.
+        assert client.get(f"/v0/jobs/{second}/artifact", params={"ticket": ticket}).status_code == 401
+        assert client.get(f"/v0/jobs/{first}/log", params={"ticket": ticket}).status_code == 401
+        assert client.get(at, params={"ticket": ticket}).status_code == 200
+        assert client.get(at, params={"ticket": ticket}).status_code == 401  # used
+
+        monkeypatch.setattr(download.Tickets, "seconds", 0.0)
+        late = client.post(f"{at}/ticket", headers=AUTH).json()["ticket"]
+        assert client.get(at, params={"ticket": late}).status_code == 401  # expired
+    finally:
+        store.close()
+
+
+def test_a_download_never_follows_a_link_out_of_the_exports_folder(tmp_path):
+    """A link in an export's folder, the folder itself a link, or its one GGUF file a link, is
+    refused, and nothing of what it points to is sent."""
+    secret = tmp_path / "secret.txt"
+    secret.write_text("private key material\n", encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "adapter_model.safetensors").write_text("not this export's\n", encoding="utf-8")
+
+    def linked_inside(report: Path) -> None:
+        _adapter(report)
+        (report / "notes.txt").symlink_to(secret)
+
+    def linked_folder(report: Path) -> None:
+        report.symlink_to(elsewhere, target_is_directory=True)
+
+    def linked_gguf(report: Path) -> None:
+        report.mkdir()
+        (report / "model.gguf").symlink_to(secret)
+
+    def broken_gguf(report: Path) -> None:
+        report.mkdir()
+        (report / "model.gguf").symlink_to(tmp_path / "does-not-exist.gguf")
+
+    root = tmp_path / "jobs"
+    made = [_finished_export(root, fill)[0] for fill in (linked_inside, linked_folder, linked_gguf)]
+    broken_id = _finished_export(root, broken_gguf)[0]
+    store = JobStore(root)
+    try:
+        client = TestClient(create_app(store, token=TOKEN, port=8765), base_url=LOOPBACK)
+        listing = client.get("/v0/jobs", headers=AUTH)
+        assert listing.status_code == 200
+        for job_id in made:
+            at = f"/v0/jobs/{job_id}/artifact"
+            refused = client.get(at, headers=AUTH)
+            assert refused.status_code == 400, (job_id, refused.status_code)
+            assert b"private key material" not in refused.content
+            assert b"not this export" not in refused.content
+            assert client.post(f"{at}/ticket", headers=AUTH).status_code == 400
+        assert client.get(f"/v0/jobs/{broken_id}/artifact", headers=AUTH).status_code == 404
+        assert client.post(f"/v0/jobs/{broken_id}/artifact/ticket", headers=AUTH).status_code == 404
+        assert secret.read_text(encoding="utf-8") == "private key material\n"
+    finally:
+        store.close()

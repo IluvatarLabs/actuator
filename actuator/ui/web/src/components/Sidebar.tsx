@@ -5,10 +5,11 @@ import { useState } from "react";
 import { useApp } from "../context";
 import { MOD } from "../desktop";
 import { examplesName } from "../draft";
-import { countsSentence, gettingModel, listText, PHASE_WORDS, projectRuns, readRun, runName, type Tone } from "../run";
+import { CONVERT_CHECK_WORDS, countsSentence, gettingModel, listText, phaseWords, projectRuns, readRun, runName, type Tone } from "../run";
 import { formatGib, lastPart, timeLeft, words } from "../strings";
+import { judgesCopy } from "../compress";
 import type { DoctorReport, JobSummary, Place, ServerConnection, ThemePreference } from "../types";
-import { IconChat, IconCpu, IconCube, IconFile, IconGear, IconMoon, IconPlus, IconPuzzle, IconSearch, IconSidebar, IconSun } from "./Icons";
+import { IconChat, IconCpu, IconCube, IconFile, IconGear, IconMoon, IconPlus, IconPuzzle, IconSearch, IconShrink, IconSidebar, IconSun } from "./Icons";
 import { Menu, useMenu } from "./Menu";
 
 interface SidebarProps {
@@ -23,6 +24,8 @@ interface SidebarProps {
   onOpenPalette: () => void;
   onNewTraining: () => void;
   onOpenChat: () => void;
+  /** Shrink a Model, the setup for making a smaller copy of any model. */
+  onShrink: () => void;
   onNewRunIn: (project: string) => void;
   onRename: (from: string, to: string) => Promise<void>;
 }
@@ -51,6 +54,16 @@ export function processorNote(doctor: DoctorReport | null, short = false): strin
   return short
     ? "Training on the processor (no supported GPU), so this is slow."
     : "Training here runs on the processor: Actuator found no supported GPU it can train on. It works, but it is slow, and it is not recommended for more than the sample or the smallest model. For real training, use a computer with an NVIDIA graphics card, an Apple silicon Mac, or another supported GPU.";
+}
+
+/** Why a conversion here is not practical, where it is not: it is built for an NVIDIA graphics
+ * card, whose fast kernels it needs; `null` on a computer with one. `short` is the line its run's
+ * screen shows. */
+export function convertNote(doctor: DoctorReport | null, short = false): string | null {
+  if (!doctor || doctor.device === "cuda") return null;
+  return short
+    ? "No NVIDIA graphics card here, so this runs without its fast kernels and is far slower."
+    : "Converting is built for an NVIDIA graphics card. This computer has none, so it would run without the fast kernels it needs and take far longer than on a card: the standard size is not practical here. To try the steps, give each stage a small number of tokens under Advanced.";
 }
 
 /** The memory a run trains in: each graphics card's ("24 GiB each"), never the cards' added
@@ -153,12 +166,20 @@ export function Sidebar(props: SidebarProps) {
         </button>
         <button
           type="button"
-          className={`sb-row ${place.to === "setup" && place.project === null ? "is-selected" : ""}`}
+          className={`sb-row ${place.to === "setup" && place.project === null && place.kind !== "compress" ? "is-selected" : ""}`}
           onClick={props.onNewTraining}
         >
           <IconPlus size={16} />
           <span className="sb-row-label">New Training Run</span>
           <span className="sb-row-key">{MOD}N</span>
+        </button>
+        <button
+          type="button"
+          className={`sb-row ${place.to === "setup" && place.kind === "compress" && place.project === null ? "is-selected" : ""}`}
+          onClick={props.onShrink}
+        >
+          <IconShrink size={16} />
+          <span className="sb-row-label">Shrink a Model</span>
         </button>
       </nav>
 
@@ -330,18 +351,25 @@ export function Sidebar(props: SidebarProps) {
     const getting = reading.phase === "running" ? gettingModel(p) : null;
     const meter = p?.fraction ?? getting?.fraction ?? null;
     const phase = p?.phase ?? null;
-    const phaseLabel = phase ? (PHASE_WORDS[phase] ?? words(phase)) : null;
+    const phaseLabel = phase ? (phaseWords(phase) ?? words(phase)) : null;
+    const checking = p?.convert?.checking ?? null;
+    const checkLabel = checking ? (CONVERT_CHECK_WORDS[checking] ?? words(checking)) : null;
     const afterTrain = phase !== null && ["measure_trained", "save", "export"].includes(phase);
     const sub = reading.cancelling
       ? reading.headline
-      : afterTrain && phaseLabel
-        ? phaseLabel
-        : [
-            pct != null ? `${pct}%` : reading.phase === "queued" ? "Waiting to start" : getting ? getting.short : phaseLabel || "Starting",
-            timeLeft(p?.eta_seconds),
-          ]
-            .filter(Boolean)
-            .join(" · ");
+      : checkLabel
+        ? checkLabel
+        : afterTrain && phaseLabel
+          ? phaseLabel
+          : [
+              pct != null ? `${pct}%` : reading.phase === "queued" ? "Waiting to start" : getting ? getting.short : phaseLabel || (judgesCopy(job) ? "Checking how close it stays" : "Starting"),
+              // A run that counts something other than training steps (a refusal removal's tries)
+              // says what it is counting; a training run's percentage speaks for itself.
+              pct != null && phase && phase !== "train" ? phaseLabel : null,
+              timeLeft(p?.eta_seconds),
+            ]
+              .filter(Boolean)
+              .join(" · ");
     return (
       <button type="button" className="sb-card" onClick={() => go({ to: "run", jobId: job.id, stage: "training" })}>
         <div className="sb-card-top">

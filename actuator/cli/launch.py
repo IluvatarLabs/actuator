@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from actuator.cli._render import labelled, render_refusal
-from actuator.errors import ActuatorRefusal, install_command
+from actuator.errors import ActuatorRefusal, install_command, stalled_collective, write_refusal
 
 __all__ = [
     "CHECKPOINTS_DIR",
@@ -131,6 +131,24 @@ STOP_GRACE = 60
 """Seconds the training stage gets to end after its stop signal (SIGINT on Ctrl-C, SIGTERM
 otherwise) before it is killed (:func:`_call`). The Job API gives a cancelled job the same before
 it kills the job's process group (``server/jobs.py`` ``_stop``)."""
+
+RECORDER_SIZE = ("TORCH_FR_BUFFER_SIZE", "TORCH_NCCL_TRACE_BUFFER_SIZE")
+"""PyTorch's NCCL flight recorder size, by its name and its older one. torch 2.13.0, 2.14.x and
+2.15.0 (all ``pyproject.toml`` allows) read them alike, from the same source
+(``torch/csrc/distributed/c10d/FlightRecorder.hpp`` ``:109-110`` with ``Utils.hpp``
+``getCvarInt``; the first name is in the Linux CUDA wheels' ``libtorch_cuda.so`` of 2.13.0 and
+2.14.1): the first wins where both are set, and the second, where set, prints in every process
+that it is deprecated. ``ProcessGroupNCCL``'s own reading of the older name only decides
+whether the recorder's entries are written out on a timeout (``dumpDebuggingInfo``), and with
+the recorder off it holds none. So a launch on several GPUs (:func:`_relaunch`) sets the first
+to 0 where neither is set, which turns the recorder off on each of them. On a collective one
+process waited in past the timeout, the watchdog first prints that collective's Python stack
+from the recorder;
+where the process's main thread was waiting on the GPU at the batch's token count, which every
+step gathers (transformers 5.17.0 ``trainer.py:2268``), the watchdog stopped there and the run
+never ended (3 stalls of 3 on two RTX PRO 6000, one waited 12 minutes before it was killed by
+hand); with the recorder off, the same stall ended in 2.5 minutes, the watchdog ending the
+process as it is made to, and the run's refusal said why (``errors.stalled_collective``)."""
 
 SERVER_ENV = "ACTUATOR_VLLM_SERVER"
 """Set, to :data:`VLLM_URL`, in the environment of the training a server-mode launch starts:
@@ -545,9 +563,7 @@ def needs_subprocess(recipe: Any, args: Any) -> bool:
     engine = getattr(getattr(recipe, "trainer_settings", None), "engine", None)
     if engine == "unsloth":
         return True
-    if _eval_mode_of(recipe, args) == "strict":
-        return True
-    return False
+    return _eval_mode_of(recipe, args) == "strict"
 
 
 def _pipeline_runner() -> Any:
@@ -575,6 +591,17 @@ def _result_exit_code(result: Any) -> int:
     if getattr(gate, "blocks_export", False):
         return EXIT_BLOCKED
     return EXIT_OK
+
+
+def _canary_suites(recipe: Any, args: Any) -> tuple[str, ...]:
+    """The retention canary suites a launch makes, kept as suites: those the command line names
+    (``--canary science``, ``--canary general,science``; a bare ``--canary`` is the general one),
+    else the recipe's own ``canary`` as written. Read as on/off, ``science`` would run the general
+    suite in its place and the run could be marked not certified on a check nobody asked for."""
+    from actuator.eval.spec import normalize_canary_suites
+
+    asked = getattr(args, "canary", None)
+    return normalize_canary_suites(asked if asked else getattr(recipe, "canary", False))
 
 
 def _run_single_process(args: Any, recipe: Any) -> int:
@@ -608,7 +635,11 @@ def _run_single_process(args: Any, recipe: Any) -> int:
         else bool(getattr(recipe, "strict_gate", False))
     )
     export_mode = getattr(args, "export_mode", None) or getattr(recipe, "export_mode", "adapter")
-    canary = True if getattr(args, "canary", False) else bool(getattr(recipe, "canary", False))
+    canary_suites = _canary_suites(recipe, args)
+    # As ``train`` writes it into the recipe it runs: on for the general suite, else the suites.
+    canary: bool | str | None = None
+    if canary_suites:
+        canary = True if canary_suites == ("general",) else ",".join(canary_suites)
     judge = getattr(args, "judge", None) or getattr(recipe, "judge", None)
 
     args.claimed = run_dir
@@ -769,6 +800,8 @@ def _relaunch(args: Any, recipe: Any) -> int:
     }
     if log is not None:
         env.setdefault("PYTHONUNBUFFERED", "1")
+    if gpus > 1 and not any(name in env for name in RECORDER_SIZE):
+        env[RECORDER_SIZE[0]] = "0"
     if unsloth:
         from actuator.adapters.trl.unsloth import standby
 
@@ -786,6 +819,10 @@ def _relaunch(args: Any, recipe: Any) -> int:
         f"the training on {gpus} GPUs; this can take up to a minute ..."
     )
     scored_export = getattr(pipeline, "SCORED_EXPORT", "export-native.scoring")
+    since = log.stat().st_size if log is not None and log.is_file() else 0
+    # With -v on several GPUs, what the stage writes to stderr passes through here, so an NCCL
+    # watchdog timeout in it is read as it is from the log without -v (_exit_code).
+    said = bytearray() if log is None and gpus > 1 and os.name == "posix" else None
     try:
         try:
             with around or contextlib.nullcontext():
@@ -796,11 +833,12 @@ def _relaunch(args: Any, recipe: Any) -> int:
                     alone=gpus > 1,
                     showing=shown,
                     stopping=labelled("Stopping", [stopping])[0],
+                    said=said,
                 )
                 tail = _last_lines(log) if log is not None and code != 0 else None
         finally:
             after_playing()
-        code = _exit_code(code, run_dir, gpus, log, tail=tail)
+        code = _exit_code(code, run_dir, gpus, log, tail=tail, since=since, said=said)
         if code != EXIT_OK:
             return code
         if hasattr(pipeline, "after_training"):
@@ -977,8 +1015,11 @@ def _run_argv(args: Any, recipe: Any) -> list[str]:
     export_mode = getattr(args, "export_mode", None)
     if export_mode:
         argv += ["--export", str(export_mode)]
-    if getattr(args, "canary", False):
-        argv.append("--canary")
+    canary_suites = _canary_suites(recipe, args)
+    if canary_suites:
+        # With its suites: a bare ``--canary`` names the general one, which would stand in for
+        # ``science`` on the stage's own command line.
+        argv.append(f"--canary={','.join(canary_suites)}")
     # The controls and early stop typed beside the recipe, which the training reads again from
     # its file (``train`` writes its own into the recipe it runs).
     for name in ("preserve_kl", "replay_mix", "adaptive_kl"):
@@ -1691,6 +1732,8 @@ def _exit_code(
     log: Path | None = None,
     *,
     tail: str | None = None,
+    since: int = 0,
+    said: bytes | bytearray | None = None,
 ) -> int:
     """The training stage's exit, under the CLI's contract (``_main.main``): 0, it trained, and
     the parent goes on to ``pipeline.after_training``. One process returns its own refusal (2, which
@@ -1700,10 +1743,16 @@ def _exit_code(
     is unknown. A stage ended by a signal has no verdict (exit 3); the training stage writes no
     receipt, so no blocked gate can be read here.
 
-    With ``log`` (no ``-v``), what the stage printed is in that file, not on the terminal: a
-    refusal, one process or many, is the sentence the stage recorded, rendered as the stage
-    renders one (``_render.render_refusal``), and any other end is :func:`_crashed`'s,
-    with the log's last lines as ``tail`` read them, when given."""
+    On several GPUs, a process the NCCL watchdog ended after waiting for the others past the
+    timeout, which no process can record (``errors.stalled_collective``), is a refusal too,
+    recorded here (``errors.write_refusal``), read from what the stage wrote: with ``log`` (no
+    ``-v``), to the log from byte ``since`` on; with ``-v``, to its stderr, which reached the
+    terminal through this process (``said``, its last 4 MiB, :func:`_passed_through`).
+
+    With ``log``, what the stage printed is in that file, not on the terminal: a refusal, one
+    process or many, is the sentence the stage recorded, rendered as the stage renders one
+    (``_render.render_refusal``); any other end is :func:`_crashed`'s, with the log's last lines
+    as ``tail`` read them, when given."""
     from actuator.cli._main import EXIT_CRASH, EXIT_REFUSED
     from actuator.recipes.pipeline import REFUSED_FILE
 
@@ -1715,6 +1764,13 @@ def _exit_code(
         if refused:
             for line in render_refusal(ActuatorRefusal(refused)):
                 print(line, file=sys.stderr)
+            return EXIT_REFUSED
+        stalled = _stalled(log, since) if gpus > 1 else None
+        if stalled is not None:
+            refusal = ActuatorRefusal(stalled)
+            for line in render_refusal(refusal):
+                print(line, file=sys.stderr)
+            write_refusal(refusal)
             return EXIT_REFUSED
         if code < 0:
             what = f"the training process was stopped from outside it (signal {-code})"
@@ -1738,6 +1794,13 @@ def _exit_code(
         refused = ""
     if refused:
         print(f"error: {refused}", file=sys.stderr)
+        return EXIT_REFUSED
+    stalled = None if said is None else stalled_collective(bytes(said).decode("utf-8", "replace"))
+    if stalled is not None:
+        refusal = ActuatorRefusal(stalled)
+        for line in render_refusal(refusal):
+            print(line, file=sys.stderr)
+        write_refusal(refusal)
         return EXIT_REFUSED
     print(
         f"actuator: the run on {gpus} GPUs ended with an error in one of its processes, so its "
@@ -1893,6 +1956,81 @@ def _healthy() -> bool:
         return False
 
 
+def _stalled(log: Path, since: int) -> str | None:
+    """``errors.stalled_collective``'s sentence for what the training stage wrote to ``log`` from
+    byte ``since`` on (its last :data:`_SAID` bytes at most: the watchdog's report comes as the
+    stage ends), naming the log; ``None`` where that holds no NCCL watchdog timeout."""
+    try:
+        with log.open("rb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            stream.seek(max(since, size - _SAID))
+            text = stream.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    return stalled_collective(text, str(log))
+
+
+_SAID = 4 << 20
+"""How much of the end of what the training stage wrote is read for the NCCL watchdog's report
+(:func:`_stalled`, :func:`_passed_through`)."""
+
+
+@contextlib.contextmanager
+def _passed_through(said: bytearray) -> Iterator[int]:
+    """A descriptor to give a child as its stderr, whose every byte this process writes to its
+    own stderr as it comes, keeping the last :data:`_SAID` in ``said``, while the block runs and
+    after it until the child's side is closed (5 s at most). Where this stderr is a terminal the
+    descriptor is a pseudo-terminal's (``pty.openpty``), the terminal's size given and output
+    passed as written (``OPOST`` off), so the child draws as it did on the terminal itself;
+    elsewhere a pipe. POSIX only (``pty``, ``termios``): the one caller, ``-v`` on several GPUs,
+    is NCCL's, Linux's."""
+    import fcntl
+    import pty
+    import termios
+
+    target = sys.stderr
+    if target.isatty():
+        reading, writing = pty.openpty()
+        mode = termios.tcgetattr(writing)
+        mode[1] &= ~termios.OPOST
+        termios.tcsetattr(writing, termios.TCSANOW, mode)
+        with contextlib.suppress(OSError):
+            size = fcntl.ioctl(target.fileno(), termios.TIOCGWINSZ, bytes(8))
+            fcntl.ioctl(writing, termios.TIOCSWINSZ, size)
+    else:
+        reading, writing = os.pipe()
+    raw = getattr(target, "buffer", None)
+
+    def copy() -> None:
+        while True:
+            try:
+                chunk = os.read(reading, 1 << 16)
+            except OSError:  # EIO: the pseudo-terminal's last writer closed it (Linux)
+                return
+            if not chunk:
+                return
+            with contextlib.suppress(OSError, ValueError):
+                target.flush()
+                if raw is not None:
+                    raw.write(chunk)
+                    raw.flush()
+                else:
+                    target.write(chunk.decode("utf-8", "replace"))
+                    target.flush()
+            said.extend(chunk)
+            del said[: max(0, len(said) - _SAID)]
+
+    copying = threading.Thread(target=copy, name="stage-stderr", daemon=True)
+    copying.start()
+    try:
+        yield writing
+    finally:
+        os.close(writing)
+        copying.join(timeout=5)
+        if not copying.is_alive():  # else a process the child started holds it open still
+            os.close(reading)
+
+
 def _tail(log: IO[bytes], lines: int = 30) -> str:
     log.seek(0)
     kept = collections.deque(log, maxlen=lines)
@@ -1965,10 +2103,13 @@ def _call(
     alone: bool = False,
     showing: contextlib.AbstractContextManager[Any] | None = None,
     stopping: str | None = None,
+    said: bytearray | None = None,
 ) -> int:
     """``subprocess.call`` of the training stage, with ``showing`` (the progress) while it runs,
     and a stop that leaves none of its processes running. With ``log``, the child's output, and
-    everything it starts, is appended to that file instead of reaching this terminal.
+    everything it starts, is appended to that file instead of reaching this terminal. Without
+    ``log``, with ``said``: the child's stderr reaches this one's through this process, which
+    keeps its last 4 MiB in ``said`` (:func:`_passed_through`).
 
     Ctrl-C, from the moment the child starts: the press is kept (a signal handler that records
     it, never an exception raised wherever this process happens to be), the progress ends, the
@@ -1995,12 +2136,17 @@ def _call(
     if previous is not signal.SIG_IGN:
         signal.signal(signal.SIGINT, lambda signum, frame: pressed.append(signum))
     try:
-        with log.open("ab") if log is not None else contextlib.nullcontext() as output:
+        with (
+            log.open("ab") if log is not None else contextlib.nullcontext() as output,
+            _passed_through(said)
+            if said is not None and log is None
+            else contextlib.nullcontext() as errors,
+        ):
             child = subprocess.Popen(
                 command,
                 env=env,
                 stdout=output,
-                stderr=subprocess.STDOUT if output is not None else None,
+                stderr=subprocess.STDOUT if output is not None else errors,
                 start_new_session=alone,
             )
             try:

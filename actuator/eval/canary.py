@@ -13,14 +13,17 @@ comparison; torch is imported lazily only inside :func:`run_canary_in_process`.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import re
-from collections.abc import Mapping, Sequence
+import sys
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from actuator.eval.sanity import GenerationSanity, check_generation_sanity
+from actuator.eval.spec import CANARY_SUITES, normalize_canary_suites
 from actuator.eval.stats import (
     ALPHA,
     paired_verdict_statistics,
@@ -31,12 +34,15 @@ from actuator.eval.stats import (
 __all__ = [
     "CANARY_DIGEST",
     "CANARY_PROMPTS",
+    "CANARY_SUITES",
     "CanaryComparison",
     "CanaryPrompt",
     "CanaryScore",
     "compare_canary",
     "grade_canary_item",
+    "normalize_canary_suites",
     "run_canary_in_process",
+    "run_canary_suites_in_process",
     "score_canary_completions",
 ]
 
@@ -872,31 +878,302 @@ def compare_canary(
     )
 
 
+def _chat_template_kwargs(tokenizer: Any, enable_thinking: bool = False) -> dict[str, Any]:
+    """Return ``{"enable_thinking": ...}`` when ``tokenizer``'s chat template reads it."""
+    if getattr(tokenizer, "chat_template", None) is None:
+        return {}
+    from actuator.adapters.inference.transformers import _reads_thinking
+
+    if _reads_thinking(tokenizer):
+        return {"enable_thinking": bool(enable_thinking)}
+    return {}
+
+
+def _collect_cache_configs(model: Any) -> list[Any]:
+    """Collect distinct config / generation_config objects from ``model`` and any PEFT base."""
+    roots: list[Any] = [model]
+    get_base = getattr(model, "get_base_model", None)
+    if callable(get_base):
+        with contextlib.suppress(AttributeError, TypeError, ValueError, RuntimeError):
+            base = get_base()
+            if base is not None:
+                roots.append(base)
+    raw_base = getattr(model, "base_model", None)
+    if raw_base is not None:
+        roots.append(raw_base)
+        inner = getattr(raw_base, "model", None)
+        if inner is not None:
+            roots.append(inner)
+
+    configs: list[Any] = []
+    seen: set[int] = set()
+
+    def _add(obj: Any) -> None:
+        if obj is not None and id(obj) not in seen:
+            seen.add(id(obj))
+            configs.append(obj)
+
+    for root in roots:
+        cfg = getattr(root, "config", None)
+        _add(cfg)
+        if cfg is not None and callable(getattr(cfg, "get_text_config", None)):
+            with contextlib.suppress(AttributeError, TypeError, ValueError, RuntimeError):
+                _add(cfg.get_text_config())
+        _add(getattr(root, "generation_config", None))
+    return configs
+
+
+def _collect_checkpointed_modules(model: Any) -> list[Any]:
+    """Return distinct modules on ``model`` that currently have ``gradient_checkpointing`` on."""
+    flagged: list[Any] = []
+    seen: set[int] = set()
+    candidates: list[Any] = [model]
+    walk = getattr(model, "modules", None)
+    if callable(walk):
+        with contextlib.suppress(AttributeError, TypeError, ValueError, RuntimeError):
+            candidates.extend(walk())
+    for mod in candidates:
+        if mod is not None and id(mod) not in seen and getattr(mod, "gradient_checkpointing", False):
+            seen.add(id(mod))
+            flagged.append(mod)
+    return flagged
+
+
+@contextlib.contextmanager
+def _eval_generation_guard(
+    model: Any,
+    *,
+    use_adapter: bool = True,
+    enable_cache: bool = True,
+    toggle_adapter: bool = True,
+) -> Iterator[None]:
+    """Temporarily configure ``model`` for fast eval generation and restore exact state on exit.
+
+    - Switches ``model`` to ``eval()`` under ``torch.no_grad()`` (when torch is loaded).
+    - Temporarily sets ``use_cache = True`` across ``model.config``, ``text_config``,
+      unwrapped PEFT base configs, and ``generation_config`` when ``enable_cache=True``.
+    - Temporarily disables ``gradient_checkpointing`` flags on every active submodule so
+      eval forwards/generation never pay checkpointing overhead or cache suppression.
+    - Optionally toggles PEFT adapters (``disable_adapter()`` / ``enable_adapter()``).
+    - Always restores every mutated flag and ``model.training`` in ``finally``.
+    """
+    torch_mod = sys.modules.get("torch")
+    was_training = bool(getattr(model, "training", False))
+    saved_cache: list[tuple[Any, Any]] = []
+    gc_modules = _collect_checkpointed_modules(model)
+
+    if enable_cache:
+        for cfg in _collect_cache_configs(model):
+            if hasattr(cfg, "use_cache"):
+                old_val = getattr(cfg, "use_cache", None)
+                saved_cache.append((cfg, old_val))
+                with contextlib.suppress(AttributeError, TypeError, ValueError):
+                    cfg.use_cache = True
+
+    for mod in gc_modules:
+        with contextlib.suppress(AttributeError, TypeError, ValueError):
+            mod.gradient_checkpointing = False
+
+    try:
+        with contextlib.ExitStack() as stack:
+            if torch_mod is not None:
+                stack.enter_context(torch_mod.no_grad())
+            if callable(getattr(model, "eval", None)):
+                model.eval()
+            if toggle_adapter:
+                if not use_adapter:
+                    disable = getattr(model, "disable_adapter", None)
+                    if callable(disable):
+                        maybe_cm = disable()
+                        if hasattr(maybe_cm, "__enter__") and hasattr(maybe_cm, "__exit__"):
+                            stack.enter_context(maybe_cm)
+                        else:
+                            enable = getattr(model, "enable_adapter", None)
+                            if callable(enable):
+                                stack.callback(enable)
+                            elif callable(getattr(model, "enable_adapter_layers", None)):
+                                stack.callback(model.enable_adapter_layers)
+                    elif callable(getattr(model, "disable_adapter_layers", None)):
+                        model.disable_adapter_layers()
+                        if callable(getattr(model, "enable_adapter_layers", None)):
+                            stack.callback(model.enable_adapter_layers)
+                else:
+                    enable = getattr(model, "enable_adapter", None)
+                    if callable(enable):
+                        enable()
+                    elif getattr(model, "_adapters_disabled", False):
+                        base = getattr(model, "base_model", None)
+                        if callable(getattr(base, "enable_adapter_layers", None)):
+                            base.enable_adapter_layers()
+                            model._adapters_disabled = False
+                    elif callable(getattr(model, "enable_adapter_layers", None)):
+                        model.enable_adapter_layers()
+            yield
+    finally:
+        for mod in gc_modules:
+            with contextlib.suppress(AttributeError, TypeError, ValueError):
+                mod.gradient_checkpointing = True
+        for cfg, old_val in saved_cache:
+            if old_val is not None:
+                with contextlib.suppress(AttributeError, TypeError, ValueError):
+                    cfg.use_cache = old_val
+        if callable(getattr(model, "train", None)):
+            model.train(was_training)
+        if torch_mod is not None and torch_mod.cuda.is_available() and torch_mod.cuda.is_initialized():
+            torch_mod.cuda.empty_cache()
+
+
+def _batched_greedy_generate(
+    model: Any,
+    tokenizer: Any,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    max_new_tokens: int = 128,
+    batch_size: int = 16,
+    use_adapter: bool = True,
+    device: str | None = None,
+) -> tuple[list[str], list[bool]]:
+    """Fast length-sorted, left-padded batched greedy generation with KV cache guaranteed on.
+
+    Protects against gradient-checkpointing / ``use_cache=False`` leakage on both base and
+    trained arms via :func:`_eval_generation_guard`, and automatically backs off ``batch_size``
+    on CUDA OOM so tight 8 GB GPUs never crash while 24–96 GB GPUs run at full batch speed.
+    """
+    if not rows:
+        return [], []
+
+    import torch
+    from transformers import GenerationConfig
+
+    from actuator.adapters.trl.measure import (
+        _context,
+        _eos_token_ids,
+        _model_device,
+        _rendered,
+        _tools,
+    )
+
+    eos_raw = getattr(tokenizer, "eos_token_id", None)
+    eos_ids = _eos_token_ids(model, tokenizer)
+    pad = getattr(tokenizer, "pad_token_id", None)
+    if pad is None:
+        pad = eos_raw[0] if isinstance(eos_raw, (list, tuple)) and eos_raw else (eos_raw or 0)
+
+    prompt_seqs = [
+        _rendered(
+            tokenizer,
+            row["prompt"],
+            add_generation_prompt=True,
+            tools=_tools(row),
+            **(row.get("chat_template_kwargs") or {}),
+        )
+        if isinstance(row["prompt"], list)
+        else list(tokenizer(row["prompt"])["input_ids"])
+        for row in rows
+    ]
+    order = sorted(range(len(prompt_seqs)), key=lambda i: len(prompt_seqs[i]))
+    target_device = device or _model_device(model)
+    context = _context(model)
+
+    settings: dict[str, Any] = {
+        "do_sample": False,
+        "num_beams": 1,
+        "repetition_penalty": 1.0,
+        "max_new_tokens": max_new_tokens,
+        "eos_token_id": sorted(eos_ids) if len(eos_ids) > 1 else eos_raw,
+        "pad_token_id": int(pad),
+        "use_cache": True,
+    }
+    config = GenerationConfig(**settings)
+
+    texts: list[str] = [""] * len(rows)
+    eos_stopped: list[bool] = [False] * len(rows)
+    cur_batch = max(1, int(batch_size))
+
+    def _run_chunk(chunk_indices: list[int]) -> list[tuple[str, bool]]:
+        chunk_seqs = [prompt_seqs[i] for i in chunk_indices]
+        width = max(len(ids) for ids in chunk_seqs)
+        room = (
+            int(min(max_new_tokens, context - width))
+            if context != float("inf")
+            else max_new_tokens
+        )
+        if room < max_new_tokens and len(chunk_indices) > 1:
+            single_out: list[tuple[str, bool]] = []
+            for idx in chunk_indices:
+                single_out.extend(_run_chunk([idx]))
+            return single_out
+        if room <= 0:
+            return [("", False) for _ in chunk_indices]
+        input_ids = torch.full((len(chunk_seqs), width), int(pad), dtype=torch.long)
+        attention = torch.zeros((len(chunk_seqs), width), dtype=torch.long)
+        for i, ids in enumerate(chunk_seqs):
+            input_ids[i, width - len(ids) :] = torch.tensor(ids, dtype=torch.long)
+            attention[i, width - len(ids) :] = 1
+        inputs = {"input_ids": input_ids.to(target_device), "attention_mask": attention.to(target_device)}
+        config.max_new_tokens = room
+        generated = model.generate(**inputs, generation_config=config)[:, width:].tolist()
+        out: list[tuple[str, bool]] = []
+        for ids in generated:
+            stop_at = next((pos for pos, tok in enumerate(ids) if tok in eos_ids), None)
+            if stop_at is not None:
+                ids = ids[:stop_at]
+                stopped = True
+            else:
+                stopped = False
+            out.append((tokenizer.decode(ids, skip_special_tokens=True), stopped))
+        return out
+
+    with _eval_generation_guard(model, use_adapter=use_adapter, enable_cache=True, toggle_adapter=True):
+        pos = 0
+        while pos < len(order):
+            chunk_indices = order[pos : pos + cur_batch]
+            try:
+                results = _run_chunk(chunk_indices)
+            except torch.cuda.OutOfMemoryError:
+                if cur_batch <= 1:
+                    raise
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                cur_batch = max(1, cur_batch // 2)
+                continue
+            for orig_idx, (reply, stopped) in zip(chunk_indices, results, strict=True):
+                texts[orig_idx] = reply
+                eos_stopped[orig_idx] = stopped
+            pos += len(chunk_indices)
+
+    return texts, eos_stopped
+
+
 def run_canary_in_process(
     model: Any,
     tokenizer: Any,
     *,
     prompts: Sequence[CanaryPrompt] = CANARY_PROMPTS,
     use_adapter: bool = True,
-    batch_size: int = 8,
+    batch_size: int = 16,
     max_new_tokens: int = 128,
     device: str | None = None,
     chat: bool = True,
+    enable_thinking: bool = False,
 ) -> CanaryScore:
     """Run the general-capability canary directly on an already-loaded model.
 
     Zero subprocess spawn and zero extra VRAM: toggles PEFT adapters when
-    ``use_adapter=False`` (baseline) and runs greedy decoding under
-    ``torch.no_grad()`` + ``model.eval()``, restoring model state on exit.
+    ``use_adapter=False`` (baseline) and runs left-padded batched greedy decoding
+    under ``torch.no_grad()`` + ``model.eval()`` with ``use_cache=True`` and
+    gradient checkpointing temporarily disabled, restoring model state on exit.
     """
-    from actuator.adapters.trl.measure import generate_in_process
-
     use_chat = chat and getattr(tokenizer, "chat_template", None) is not None
+    tmpl_kwargs = _chat_template_kwargs(tokenizer, enable_thinking=enable_thinking) if use_chat else {}
     rows = [
-        {"prompt": [{"role": "user", "content": item.prompt}] if use_chat else item.prompt}
+        {
+            "prompt": [{"role": "user", "content": item.prompt}] if use_chat else item.prompt,
+            **({"chat_template_kwargs": dict(tmpl_kwargs)} if tmpl_kwargs else {}),
+        }
         for item in prompts
     ]
-    completions, eos_flags = generate_in_process(
+    completions, eos_flags = _batched_greedy_generate(
         model,
         tokenizer,
         rows,
@@ -906,3 +1183,50 @@ def run_canary_in_process(
         device=device,
     )
     return score_canary_completions(completions, prompts=prompts, answers_eos=eos_flags)
+
+
+def run_canary_suites_in_process(
+    model: Any,
+    tokenizer: Any,
+    suites: bool | str | Sequence[str],
+    *,
+    use_adapter: bool = True,
+    batch_size: int = 16,
+    max_new_tokens: int = 128,
+    device: str | None = None,
+    chat: bool = True,
+    enable_thinking: bool = False,
+) -> dict[str, CanaryScore]:
+    """Run one or more named canary suites (``general``, ``science``) in-process.
+
+    The ``safety`` suite is evaluated via :func:`actuator.eval.safety.run_safety_audit`
+    (paired 2x2 refusal + over-refusal + harmless KL) rather than single-pass
+    :class:`CanaryScore`, so callers handle ``"safety"`` through the safety audit path.
+    """
+    resolved = normalize_canary_suites(suites)
+    scores: dict[str, CanaryScore] = {}
+    if "general" in resolved:
+        scores["general"] = run_canary_in_process(
+            model,
+            tokenizer,
+            use_adapter=use_adapter,
+            batch_size=batch_size,
+            max_new_tokens=max_new_tokens,
+            device=device,
+            chat=chat,
+            enable_thinking=enable_thinking,
+        )
+    if "science" in resolved:
+        from actuator.eval.canary_science import run_science_canary_in_process
+
+        scores["science"] = run_science_canary_in_process(
+            model,
+            tokenizer,
+            use_adapter=use_adapter,
+            batch_size=batch_size,
+            max_new_tokens=max_new_tokens,
+            device=device,
+            chat=chat,
+            enable_thinking=enable_thinking,
+        )
+    return scores

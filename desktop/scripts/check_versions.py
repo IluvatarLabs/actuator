@@ -10,6 +10,10 @@ The app installs ``actuator-train[app,documents]==<version>`` (which pulls
 tag the installers are attached to must all name the same version. A pushed tag that is not
 ``v<version>`` (a release of the Python packages alone, say) builds and attaches nothing.
 
+The app and ``scripts/install.sh`` each download a pinned uv release and use its archive only
+when its SHA-256 is the one they carry, so the two must also pin the same uv: the same
+``UV_VERSION``, and for every archive ``install.sh`` names, the hash ``install.rs`` gives it.
+
     python3 desktop/scripts/check_versions.py [--tag TAG] [--root DIR]
 
 Prints ``v<version>``, the tag to attach to, and exits 0; exits 1 saying what disagrees otherwise.
@@ -69,6 +73,53 @@ def versions(root: Path) -> dict[str, str]:
     }
 
 
+_RS_UV_VERSION = re.compile(r'^const UV_VERSION: &str = "([^"]+)";$', re.MULTILINE)
+_RS_UV_ASSET = re.compile(r'\("(uv-[^"]+)",\s*"([^"]+)"\)')
+_SH_UV_VERSION = re.compile(r"^UV_VERSION=(\S+)$", re.MULTILINE)
+_SH_UV_ASSET = re.compile(r"UV_ASSET=(\S+)\s+UV_SHA256=(\S+)")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def uv_pin_errors(root: Path) -> list[str]:
+    """Where ``scripts/install.sh``'s pinned uv differs from the app's (``install.rs``)."""
+    rs_path, sh_path = "desktop/src-tauri/src/install.rs", "scripts/install.sh"
+    rs = (root / rs_path).read_text(encoding="utf-8")
+    sh = (root / sh_path).read_text(encoding="utf-8")
+    rs_versions, sh_versions = _RS_UV_VERSION.findall(rs), _SH_UV_VERSION.findall(sh)
+    rs_pairs, sh_assets = _RS_UV_ASSET.findall(rs), _SH_UV_ASSET.findall(sh)
+    rs_assets = dict(rs_pairs)
+    errors = []
+    if len(rs_versions) != 1 or len(sh_versions) != 1:
+        errors.append(
+            f"one UV_VERSION could not be read from each of {rs_path} "
+            f"({rs_versions or 'none'}) and {sh_path} ({sh_versions or 'none'})"
+        )
+    elif rs_versions != sh_versions:
+        errors.append(f"{rs_path} pins uv {rs_versions[0]} and {sh_path} pins uv {sh_versions[0]}")
+    if not rs_assets or not sh_assets:
+        errors.append(f"no uv archive and SHA-256 could be read from {rs_path} or {sh_path}")
+    sh_asset_defs = len(re.findall(r"\bUV_ASSET=", sh))
+    sh_sha_defs = len(re.findall(r"\bUV_SHA256=", sh))
+    if len(sh_assets) != sh_asset_defs or len(sh_assets) != sh_sha_defs:
+        errors.append(
+            f"{sh_path} has unmatched UV_ASSET/UV_SHA256 assignments "
+            f"({len(sh_assets)} paired, {sh_asset_defs} UV_ASSET, {sh_sha_defs} UV_SHA256)"
+        )
+    for asset, digest in rs_pairs:
+        if not _SHA256_RE.match(digest):
+            errors.append(f"{rs_path} pins {asset} with a malformed SHA-256 ({digest!r})")
+    for asset, digest in sh_assets:
+        if not _SHA256_RE.match(digest):
+            errors.append(f"{sh_path} pins {asset} with a malformed SHA-256 ({digest!r})")
+        elif asset not in rs_assets:
+            errors.append(f"{sh_path} pins {asset}, which {rs_path} does not")
+        elif rs_assets[asset] != digest:
+            errors.append(
+                f"{asset}: {sh_path} expects SHA-256 {digest}, {rs_path} {rs_assets[asset]}"
+            )
+    return errors
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
@@ -83,6 +134,17 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, KeyError, StopIteration, ValueError) as exc:
         print(f"error: the app's version could not be read: {exc!r}", file=sys.stderr)
         return 1
+    try:
+        uv_errors = uv_pin_errors(args.root)
+    except (OSError, ValueError) as exc:
+        uv_errors = [f"the pinned uv could not be read: {exc!r}"]
+    if uv_errors:
+        print(
+            "error: the app and scripts/install.sh must pin the same uv release and hashes:",
+            file=sys.stderr,
+        )
+        for line in uv_errors:
+            print(f"  {line}", file=sys.stderr)
     if len(set(found.values())) != 1:
         print(
             "error: these files name different versions; give them all the same one:",
@@ -90,6 +152,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         for path, version in found.items():
             print(f"  {path}: {version}", file=sys.stderr)
+        return 1
+    if uv_errors:
         return 1
     tag = f"v{next(iter(found.values()))}"
     if args.tag and args.tag != tag:

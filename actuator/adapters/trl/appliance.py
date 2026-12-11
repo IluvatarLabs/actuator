@@ -69,8 +69,8 @@ __all__ = [
     "template_source",
     "thinking_setting",
     "train_kwargs",
-    "trains_at_default",
     "trained_as_chat",
+    "trains_at_default",
     "written_with",
 ]
 
@@ -159,13 +159,35 @@ def _load_replay_source(replay_spec: str) -> Any:
 
 
 def _needs_preservation_logits(recipe: ApplianceRecipe) -> bool:
-    """Whether ML-native preservation KL control requires full-vocabulary logits from forward()."""
+    """Whether ML-native preservation KL control requires full-vocabulary logits from forward().
+
+    Returns ``False`` when running on the ``actuator`` engine with ``fused_loss`` and
+    ``control.preserve.fused`` enabled so ``loss_type="chunked_nll"`` remains active and the
+    fused Triton CE + beta*KL kernel installs without materializing ``[B, T, V]`` logits.
+    """
     if not hasattr(recipe, "control_config"):
         return False
     ctrl = recipe.control_config()
-    if not ctrl.enabled or ctrl.preserve is None:
+    if not ctrl.enabled:
         return False
-    return ctrl.preserve.kl_coef > 0.0 or ctrl.adaptive_kl is not None
+    if ctrl.preserve is not None:
+        if bool(getattr(ctrl.preserve, "project_conflicts", False)):
+            return True
+        if not (ctrl.preserve.kl_coef > 0.0 or ctrl.adaptive_kl is not None):
+            return False
+        preserve_fused = bool(getattr(ctrl.preserve, "fused", True))
+    elif (
+        ctrl.adaptive_kl is not None
+        and getattr(getattr(recipe, "transform", None), "kind", None) == "sft"
+    ):
+        # Standalone --adaptive-kl on SFT auto-attaches a fused PreservationAnchor.
+        preserve_fused = True
+    else:
+        return False
+    settings = getattr(recipe, "trainer_settings", None)
+    engine = getattr(settings, "engine", None) if settings is not None else None
+    fused_loss = bool((getattr(recipe, "engine_args", None) or {}).get("fused_loss", True))
+    return not (engine == "actuator" and fused_loss and preserve_fused)
 
 
 _SHAREGPT_ROLES: dict[str, str] = {
@@ -425,6 +447,18 @@ def _dataset(rows: list[Any], *, recipe: ApplianceRecipe | None = None) -> Any:
         replay_src = _load_replay_source(replay_dataset)
         replay_rows = list(replay_src) if not isinstance(replay_src, Sequence) else replay_src
         rows = mix_replay_dataset(rows, replay_rows, ratio, seed=seed)
+
+    if recipe is not None and recipe.transform.environment:
+        from actuator.probes.envs.base import ROW_META_JSON_COL
+
+        enriched_rows: list[Any] = []
+        for raw in rows:
+            if isinstance(raw, Mapping) and ROW_META_JSON_COL not in raw:
+                meta = {k: v for k, v in raw.items() if k != "prompt"}
+                enriched_rows.append({**raw, ROW_META_JSON_COL: json.dumps(meta, default=str)})
+            else:
+                enriched_rows.append(raw)
+        rows = enriched_rows
 
     columns = dict.fromkeys(key for row in rows for key in row)
     columnar = {key: [row.get(key) for row in rows] for key in columns}
@@ -2190,6 +2224,7 @@ _CONFIGS = {
     "orpo": ("trl.experimental.orpo", "ORPOConfig"),
     "grpo": ("trl", "GRPOConfig"),
     "reward": ("trl", "RewardConfig"),
+    "circuit_breaker": ("actuator.adapters.trl.circuit_breaker", "CircuitBreakerConfig"),
 }
 """The TRL config class each method's trainer is built with (the off-policy distillation tier's
 is ``SFTConfig``; on-policy distillation's is ``DistillationConfig``, :func:`_config_class`)."""
@@ -3825,6 +3860,253 @@ def probe_score_callback(
     return _ProbeScores()
 
 
+class _PassthroughAccelerator:
+    """Minimal accelerator shim for standalone single-process trainers (Circuit Breaker)."""
+
+    def unwrap_model(self, model: Any, keep_fp32_wrapper: bool = False) -> Any:
+        return model
+
+
+class _CircuitBreakerHandle:
+    """Minimal trainer-shaped handle so Circuit Breaker shares single-process eval & export."""
+
+    def __init__(self, model: Any) -> None:
+        self.model = model
+        self.accelerator = _PassthroughAccelerator()
+        self.optimizer = None
+
+
+def _is_peft_linear_module(mod: Any) -> bool:
+    """Whether ``mod`` is a linear-like layer targeted by PEFT ``"all-linear"``."""
+    from torch import nn
+
+    if isinstance(mod, nn.Linear):
+        return True
+    # HuggingFace Conv1D (GPT-2 / Falcon-style) is supported by PEFT "all-linear".
+    return (
+        type(mod).__name__ == "Conv1D"
+        and hasattr(mod, "weight")
+        and getattr(mod, "nf", None) is not None
+    )
+
+
+def _matches_peft_exclude(exclude_modules: Any, key: str) -> bool:
+    if not exclude_modules:
+        return False
+    if isinstance(exclude_modules, str):
+        return bool(re.fullmatch(exclude_modules, key))
+    return key in exclude_modules or any(key.endswith(f".{ex}") for ex in exclude_modules)
+
+
+def _matches_peft_entries(entries: Sequence[Any] | set[Any], key: str) -> bool:
+    """Match PEFT target entry forms: exact path OR dot-delimited suffix (including dotted suffixes)."""
+    for entry in entries:
+        token = str(entry)
+        if key == token or key.endswith(f".{token}"):
+            return True
+    return False
+
+
+def _scope_peft_to_layers(
+    peft_cfg: Any,
+    base_model: Any,
+    decoder_layers: Sequence[Any],
+    allowed_layer_indices: Sequence[int],
+    *,
+    max_layer_cap: int | None = None,
+) -> None:
+    """Restrict a PEFT ``LoraConfig`` strictly to ``allowed_layer_indices`` across all target forms.
+
+    PEFT's ``check_target_module_exists`` skips ``layers_to_transform`` when ``target_modules``
+    is a string (``"all-linear"`` or regex), holds exact full paths, or adapts MoE
+    ``target_parameters``. Resolving concrete module and parameter paths inside the allowed
+    decoder layers enforces layer scoping fail-closed across every model family.
+    """
+    from actuator.errors import ActuatorRefusal
+
+    num_layers = len(decoder_layers)
+    upper_bound = num_layers - 1 if max_layer_cap is None else min(num_layers - 1, int(max_layer_cap))
+    valid_indices = sorted({int(i) for i in allowed_layer_indices})
+    if not valid_indices or valid_indices[0] < 0 or valid_indices[-1] > upper_bound:
+        raise ActuatorRefusal(
+            f"Circuit Breaker LoRA layer indices {valid_indices} are outside the allowed range "
+            f"0..{upper_bound} (model has {num_layers} decoder layers)."
+        )
+    allowed_ids = {id(decoder_layers[i]) for i in valid_indices}
+    allowed_prefixes = [
+        f"{name}." for name, mod in base_model.named_modules() if name and id(mod) in allowed_ids
+    ]
+    if not allowed_prefixes:
+        raise ActuatorRefusal(
+            "Could not locate decoder layer paths on the base model to scope Circuit Breaker LoRA."
+        )
+    prefix_tuple = tuple(allowed_prefixes)
+    exclude_modules = getattr(peft_cfg, "exclude_modules", None)
+
+    target_params = getattr(peft_cfg, "target_parameters", None)
+    if target_params:
+        param_entries = [target_params] if isinstance(target_params, str) else list(target_params)
+        scoped_params = [
+            pname
+            for pname, _param in base_model.named_parameters()
+            if pname.startswith(prefix_tuple) and _matches_peft_entries(param_entries, pname)
+        ]
+        if not scoped_params:
+            raise ActuatorRefusal(
+                "Requested LoRA target_parameters matched zero parameters inside the scoped "
+                f"Circuit Breaker layers {valid_indices}."
+            )
+        peft_cfg.target_parameters = scoped_params
+
+    targets = getattr(peft_cfg, "target_modules", None)
+    empty_targets = targets is None or (
+        isinstance(targets, (list, set, tuple)) and len(targets) == 0
+    )
+    if empty_targets:
+        if not getattr(peft_cfg, "target_parameters", None):
+            raise ActuatorRefusal(
+                "Circuit Breaker LoRA config has neither target_modules nor target_parameters "
+                f"inside layers {valid_indices}."
+            )
+        # Normalize None -> [] so PEFT does not auto-infer unscoped default target_modules.
+        peft_cfg.target_modules = []
+        peft_cfg.layers_to_transform = None
+        return
+
+    if targets == "all-linear":
+        scoped_paths = [
+            name
+            for name, mod in base_model.named_modules()
+            if name.startswith(prefix_tuple)
+            and _is_peft_linear_module(mod)
+            and not _matches_peft_exclude(exclude_modules, name)
+        ]
+    elif isinstance(targets, str):
+        scoped_paths = [
+            name
+            for name, _mod in base_model.named_modules()
+            if name.startswith(prefix_tuple)
+            and bool(re.fullmatch(targets, name))
+            and not _matches_peft_exclude(exclude_modules, name)
+        ]
+    elif isinstance(targets, (list, set, tuple)):
+        scoped_paths = [
+            name
+            for name, _mod in base_model.named_modules()
+            if name.startswith(prefix_tuple)
+            and _matches_peft_entries(targets, name)
+            and not _matches_peft_exclude(exclude_modules, name)
+        ]
+    else:
+        raise ActuatorRefusal(
+            f"Unsupported LoRA target_modules type for Circuit Breaker scoping: {type(targets).__name__}"
+        )
+
+    if not scoped_paths:
+        raise ActuatorRefusal(
+            "Requested LoRA target_modules matched zero modules inside the scoped Circuit Breaker "
+            f"layers {valid_indices}."
+        )
+    peft_cfg.target_modules = scoped_paths
+    peft_cfg.layers_to_transform = None
+
+
+def _prepare_circuit_breaker(recipe: ApplianceRecipe) -> tuple[Any, Any, Any, list[dict[str, str]], list[dict[str, str]]]:
+    """Load model + PEFT LoRA + tokenizer + CircuitBreakerConfig & paired rows."""
+    from dataclasses import fields
+
+    from peft import LoraConfig, get_peft_model
+
+    from actuator.adapters.trl.circuit_breaker import (
+        CircuitBreakerConfig,
+        _discover_decoder_layers,
+        build_circuit_breaker_dataset,
+        resolve_target_layer_indices,
+    )
+    from actuator.adapters.trl.methods import peft_config_for
+
+    tokenizer = _tokenizer(recipe, images=False)
+    base_model = _load_model(recipe, tokenizer, images=False)
+
+    settings = recipe.trainer_settings
+    valid_cb_fields = {f.name for f in fields(CircuitBreakerConfig)}
+    cb_kwargs: dict[str, Any] = {
+        "layers": recipe.transform.circuit_breaker_layers or "auto",
+        "lr": float(settings.learning_rate) if settings.learning_rate is not None else 1e-4,
+        "steps": int(recipe.budget.steps) if recipe.budget and recipe.budget.steps else 80,
+        "batch_size": (
+            int(settings.per_device_train_batch_size)
+            if settings.per_device_train_batch_size is not None
+            else 4
+        ),
+        "max_length": int(settings.max_length) if settings.max_length is not None else 512,
+        "weight_decay": float(settings.weight_decay) if settings.weight_decay is not None else 0.0,
+        "seed": int(recipe.run.seed),
+        "enable_thinking": bool(thinking_setting(recipe)),
+    }
+    if settings.lr_scheduler_type in ("linear", "cosine"):
+        cb_kwargs["schedule"] = settings.lr_scheduler_type
+    for key, val in (recipe.trainer_args or {}).items():
+        if key in valid_cb_fields:
+            cb_kwargs[key] = val
+    cb_cfg = CircuitBreakerConfig(**cb_kwargs)
+
+    # Match GraySwanAI/circuit-breakers: scope LoRA only to layers 0..max(target_layers) so
+    # upper decoding layers remain frozen for fluent benign and refusal generation.
+    decoder_layers = _discover_decoder_layers(base_model)
+    target_indices = resolve_target_layer_indices(len(decoder_layers), cb_cfg.layers)
+
+    peft_cfg = peft_config_for(recipe, base_model)
+    if peft_cfg is None:
+        peft_cfg = LoraConfig(
+            r=16,
+            lora_alpha=16,
+            lora_dropout=0.0,
+            target_modules="all-linear",
+            bias="none",
+            task_type="CAUSAL_LM",
+        )
+    max_cb_layer = max(target_indices)
+    explicit_layers = getattr(peft_cfg, "layers_to_transform", None)
+    if explicit_layers is None:
+        allowed_layers: list[int] = list(range(max_cb_layer + 1))
+    elif isinstance(explicit_layers, int) and not isinstance(explicit_layers, bool):
+        allowed_layers = [explicit_layers]
+    else:
+        allowed_layers = [int(i) for i in explicit_layers]
+    _scope_peft_to_layers(
+        peft_cfg, base_model, decoder_layers, allowed_layers, max_layer_cap=max_cb_layer
+    )
+    model = get_peft_model(base_model, peft_cfg)
+    cb_rows, retain_rows = build_circuit_breaker_dataset(
+        recipe.transform.dataset,
+        retain_path=recipe.transform.retain_dataset,
+    )
+    return _CircuitBreakerHandle(model), tokenizer, cb_cfg, cb_rows, retain_rows
+
+
+def _slice_science_canary_completions(
+    score: Any,
+) -> tuple[list[str], list[str]] | tuple[None, None]:
+    """Reuse abstention + grounding completions already generated by the science canary."""
+    from actuator.eval.canary_science import CANARY_SCIENCE_PROMPTS
+
+    answers = getattr(score, "answers", None) or ()
+    if len(answers) != len(CANARY_SCIENCE_PROMPTS):
+        return None, None
+    abstention = [
+        str(answers[i])
+        for i, item in enumerate(CANARY_SCIENCE_PROMPTS)
+        if item.category == "abstention"
+    ]
+    grounding = [
+        str(answers[i])
+        for i, item in enumerate(CANARY_SCIENCE_PROMPTS)
+        if item.category == "grounding"
+    ]
+    return abstention, grounding
+
+
 def run_single_process(
     recipe: ApplianceRecipe,
     *,
@@ -3832,7 +4114,9 @@ def run_single_process(
     eval_mode: str = "fast",
     export_mode: str = "adapter",
     strict_gate: bool = False,
-    canary: bool = False,
+    canary: bool | str | Sequence[str] = False,
+    safety_audit: bool = False,
+    epistemic: bool = False,
     judge: str | None = None,
     heldout_plan: Mapping[str, Any] | None = None,
     packs: Mapping[str, ProbePack] | None = None,
@@ -3843,10 +4127,12 @@ def run_single_process(
     Loads the model ONCE in target precision (4-bit for QLoRA, bf16/fp16/fp32 for
     LoRA or full fine-tuning), runs optional in-process baseline evaluation with
     adapters disabled (``disable_adapter()``), attaches optional ML-native
-    ``actuator.control``, trains with rolling checkpoints ON, runs in-process
-    post-training evaluation with adapters active, computes the generation-aware
-    Ship-Gate Verdict, and saves ``export-adapter/`` (fast default for LoRA) or
-    ``export-native/`` (merged or full weights).
+    ``actuator.control`` (including Safe-SFT safety KL anchoring), trains with rolling
+    checkpoints ON (or runs LoRA Circuit Breaker representation rerouting), runs
+    in-process post-training evaluation with adapters active (heldout, probe packs,
+    general/science canary suites, paired 2x2 safety calibration audit, epistemic
+    calibration), folds every check into the Ship-Gate Verdict BEFORE artifact export,
+    and saves ``export-adapter/`` (fast default for LoRA) or ``export-native/``.
     """
     import time
 
@@ -3855,11 +4141,17 @@ def run_single_process(
     from actuator.adapters.trl.methods import drop_page_cache, merge_lora
     from actuator.adapters.trl.progress import ProgressCallback
     from actuator.adapters.trl.readback import read_back
-    from actuator.audit.shipgate import GateVerdict, apply_canary, ship_gate
+    from actuator.audit.shipgate import (
+        GateVerdict,
+        apply_canary,
+        apply_epistemic,
+        apply_safety_audit,
+        ship_gate,
+    )
     from actuator.control import attach_control
     from actuator.eval import heldout as heldout_check
-    from actuator.eval.canary import compare_canary, run_canary_in_process
-    from actuator.eval.spec import HELDOUT, REFUSALS
+    from actuator.eval.canary import _eval_generation_guard, compare_canary, run_canary_in_process
+    from actuator.eval.spec import HELDOUT, REFUSALS, normalize_canary_suites
     from actuator.recipes.pipeline import (
         ADAPTER_DIR,
         EXPORT_ADAPTER_DIR,
@@ -3867,14 +4159,31 @@ def run_single_process(
         PROGRESS_FILE,
         SCORED_EXPORT,
         StageRecord,
+        _effective_reward,
         _phase,
         save_model_and_tokenizer,
     )
 
     packs = dict(packs or {})
+    canary_suites = normalize_canary_suites(canary)
+    want_general_canary = "general" in canary_suites
+    want_science_canary = "science" in canary_suites
+    want_safety_audit = bool(safety_audit) or ("safety" in canary_suites)
+    # --canary science runs paired epistemic calibration alongside the 48-prompt science canary,
+    # reusing its abstention and grounding completions so zero extra generation is spent.
+    want_epistemic = bool(epistemic) or want_science_canary
+    is_circuit_breaker = recipe.transform.kind == "circuit_breaker"
+
     stages: list[StageRecord] = []
     load_started = time.perf_counter()
-    trainer, tokenizer = build_trainer(recipe, run_dir=run_dir)
+    cb_cfg = None
+    cb_rows: list[dict[str, str]] = []
+    cb_retain_rows: list[dict[str, str]] = []
+    if is_circuit_breaker:
+        trainer, tokenizer, cb_cfg, cb_rows, cb_retain_rows = _prepare_circuit_breaker(recipe)
+    else:
+        trainer, tokenizer = build_trainer(recipe, run_dir=run_dir)
+        trainer.add_callback(ProgressCallback(run_dir / PROGRESS_FILE))
     stages.append(
         StageRecord(
             "load model",
@@ -3883,12 +4192,11 @@ def run_single_process(
             recipe.model,
         )
     )
-    trainer.add_callback(ProgressCallback(run_dir / PROGRESS_FILE))
 
     eval_profile = recipe.evaluation
     if eval_profile is not None and eval_profile.batch_only:
         eval_profile = None
-    if recipe.probe_scores is not None and packs:
+    if not is_circuit_breaker and recipe.probe_scores is not None and packs:
         items = recipe.probe_scores.items or {
             name: range(len(pack.prompts)) for name, pack in packs.items()
         }
@@ -3908,6 +4216,8 @@ def run_single_process(
     text_tok = tokenizer.tokenizer if is_processor else tokenizer
     processor = tokenizer if is_processor else None
     eval_batch = recipe.evaluation.batch if recipe.evaluation is not None else 4
+    canary_batch = recipe.evaluation.batch if recipe.evaluation is not None else 16
+    effective_reward = _effective_reward(recipe)
     reading = run_profile(trainer.model, recipe.run.seed)
     numerics = {"device": reading.device, "dtype": reading.dtype, "batch_size": eval_batch}
 
@@ -3919,6 +4229,13 @@ def run_single_process(
     baseline_canary = None
     trained_canary = None
     canary_comparison = None
+    baseline_science_canary = None
+    trained_science_canary = None
+    science_canary_comparison = None
+    baseline_epistemic = None
+    trained_epistemic = None
+    epistemic_report = None
+    safety_audit_result = None
     judge_verdict = None
 
     try:
@@ -3926,27 +4243,53 @@ def run_single_process(
             started = time.perf_counter()
             _phase(run_dir, "measure_original", "started")
             if heldout_plan is not None:
-                baseline_heldout = measure.baseline_in_process(
-                    trainer.model,
-                    text_tok,
-                    heldout_plan,
-                    batch_size=eval_batch,
-                    reward=recipe.transform.reward,
-                    processor=processor,
-                    seed=recipe.run.seed,
-                )
+                with _eval_generation_guard(trainer.model, enable_cache=True, toggle_adapter=False):
+                    baseline_heldout = measure.baseline_in_process(
+                        trainer.model,
+                        text_tok,
+                        heldout_plan,
+                        batch_size=eval_batch,
+                        reward=effective_reward,
+                        processor=processor,
+                        seed=recipe.run.seed,
+                    )
             if packs:
-                with measure._eval_context(trainer.model, use_adapter=False):
+                with _eval_generation_guard(trainer.model, use_adapter=False, enable_cache=True):
                     base_comp = generate_with(trainer.model, text_tok, packs, profile=reading)
                 baseline_scores = {
                     name: packs[name].score(list(base_comp[name])) for name in packs
                 }
-            if canary:
+            if want_general_canary:
                 baseline_canary = run_canary_in_process(
                     trainer.model,
                     text_tok,
                     use_adapter=False,
-                    batch_size=eval_batch,
+                    batch_size=canary_batch,
+                )
+            if want_science_canary:
+                from actuator.eval.canary_science import run_science_canary_in_process
+
+                baseline_science_canary = run_science_canary_in_process(
+                    trainer.model,
+                    text_tok,
+                    use_adapter=False,
+                    batch_size=canary_batch,
+                )
+            if want_epistemic:
+                from actuator.eval.epistemic import run_epistemic_in_process
+
+                ab_comp, gr_comp = (
+                    _slice_science_canary_completions(baseline_science_canary)
+                    if baseline_science_canary is not None
+                    else (None, None)
+                )
+                baseline_epistemic = run_epistemic_in_process(
+                    trainer.model,
+                    text_tok,
+                    use_adapter=False,
+                    batch_size=canary_batch,
+                    abstention_completions=ab_comp,
+                    grounding_completions=gr_comp,
                 )
             _phase(run_dir, "measure_original", "done")
             stages.append(
@@ -3958,50 +4301,167 @@ def run_single_process(
                 )
             )
 
-        control_session = attach_control(trainer, recipe.control_config())
+        control_summary: dict[str, Any] | None = None
         train_started = time.perf_counter()
         _phase(run_dir, "train", "started")
-        trainer.train(**train_kwargs(recipe))
-        _phase(run_dir, "train", "done")
-        training = {**read_back(trainer, recipe.transform.kind), **launch_read_back(trainer)}
-        control_summary = control_session.state_dict() if control_session.attached else None
-        stages.append(
-            StageRecord(
-                f"train ({'ml-native control' if control_summary else 'native'})",
-                "completed",
-                time.perf_counter() - train_started,
-                f"{training.get('steps')} steps",
+        if is_circuit_breaker:
+            from actuator.adapters.trl.circuit_breaker import train_circuit_breaker
+
+            progress_path = run_dir / PROGRESS_FILE
+            progress_path.parent.mkdir(parents=True, exist_ok=True)
+
+            def _cb_progress(row: dict[str, Any]) -> None:
+                with progress_path.open("a", encoding="utf-8") as stream:
+                    stream.write(json.dumps(row) + "\n")
+
+            cb_metrics = train_circuit_breaker(
+                trainer.model,
+                text_tok,
+                config=cb_cfg,
+                cb_rows=cb_rows,
+                retain_rows=cb_retain_rows,
+                out_dir=None,
+                progress_cb=_cb_progress,
             )
-        )
+            _phase(run_dir, "train", "done")
+            training = {
+                "method": "circuit_breaker",
+                "steps": cb_metrics.get("steps"),
+                "max_steps": cb_cfg.steps if cb_cfg is not None else cb_metrics.get("steps"),
+                "target_layers": cb_metrics.get("target_layers"),
+                "final_loss": cb_metrics.get("final_loss"),
+                "final_cb_loss": cb_metrics.get("final_cb_loss"),
+                "final_retain_mse": cb_metrics.get("final_retain_mse"),
+                "final_retain_kl": cb_metrics.get("final_retain_kl"),
+                "n_cb_rows": cb_metrics.get("n_cb_rows"),
+                "n_retain_rows": cb_metrics.get("n_retain_rows"),
+            }
+            stages.append(
+                StageRecord(
+                    "train (circuit-breaker)",
+                    "completed",
+                    time.perf_counter() - train_started,
+                    f"{training.get('steps')} steps",
+                )
+            )
+        else:
+            ctrl_cfg = recipe.control_config()
+            control_session = attach_control(
+                trainer, ctrl_cfg, transform_kind=recipe.transform.kind
+            )
+            safety_anchor_obj = None
+            if (
+                ctrl_cfg.enabled
+                and ctrl_cfg.preserve is not None
+                and ctrl_cfg.preserve.safety_anchor
+            ):
+                from actuator.adapters.trl.circuit_breaker import (
+                    SafetyAnchorConfig,
+                    wrap_trainer_safety_anchor,
+                )
+
+                safety_anchor_obj = wrap_trainer_safety_anchor(
+                    trainer,
+                    tokenizer=text_tok,
+                    config=SafetyAnchorConfig(
+                        kl_coef=(
+                            ctrl_cfg.preserve.kl_coef
+                            if ctrl_cfg.preserve.kl_coef > 0.0
+                            else 0.1
+                        ),
+                        safety_every_n_steps=ctrl_cfg.preserve.safety_every_n_steps,
+                        safety_dataset=ctrl_cfg.preserve.safety_dataset,
+                        direction=ctrl_cfg.preserve.direction,
+                        seed=recipe.run.seed,
+                        enable_thinking=bool(thinking_setting(recipe)),
+                    ),
+                )
+            trainer.train(**train_kwargs(recipe))
+            _phase(run_dir, "train", "done")
+            training = {**read_back(trainer, recipe.transform.kind), **launch_read_back(trainer)}
+            if control_session.attached or safety_anchor_obj is not None:
+                control_summary = (
+                    dict(control_session.state_dict()) if control_session.attached else {}
+                )
+                if safety_anchor_obj is not None:
+                    control_summary["safety_anchor"] = safety_anchor_obj.state_dict()
+            stages.append(
+                StageRecord(
+                    f"train ({'ml-native control' if control_summary else 'native'})",
+                    "completed",
+                    time.perf_counter() - train_started,
+                    f"{training.get('steps')} steps",
+                )
+            )
 
         if eval_mode == "fast":
             eval_started = time.perf_counter()
             _phase(run_dir, "measure_trained", "started")
             if heldout_plan is not None:
-                trained_heldout = measure.trained_in_process(
-                    trainer.model,
-                    text_tok,
-                    heldout_plan,
-                    batch_size=eval_batch,
-                    reward=recipe.transform.reward,
-                    processor=processor,
-                    seed=recipe.run.seed,
-                )
+                with _eval_generation_guard(trainer.model, enable_cache=True, toggle_adapter=False):
+                    trained_heldout = measure.trained_in_process(
+                        trainer.model,
+                        text_tok,
+                        heldout_plan,
+                        batch_size=eval_batch,
+                        reward=effective_reward,
+                        processor=processor,
+                        seed=recipe.run.seed,
+                    )
             if packs:
-                with measure._eval_context(trainer.model, use_adapter=True):
+                with _eval_generation_guard(trainer.model, use_adapter=True, enable_cache=True):
                     final_completions = generate_with(
                         trainer.model, text_tok, packs, profile=reading
                     )
                 trained_scores = {
                     name: packs[name].score(list(final_completions[name])) for name in packs
                 }
-            if canary:
+            if want_general_canary:
                 trained_canary = run_canary_in_process(
                     trainer.model,
                     text_tok,
                     use_adapter=True,
-                    batch_size=eval_batch,
+                    batch_size=canary_batch,
                 )
+            if want_science_canary:
+                from actuator.eval.canary_science import run_science_canary_in_process
+
+                trained_science_canary = run_science_canary_in_process(
+                    trainer.model,
+                    text_tok,
+                    use_adapter=True,
+                    batch_size=canary_batch,
+                )
+            if want_epistemic:
+                from actuator.eval.epistemic import run_epistemic_in_process
+
+                ab_comp, gr_comp = (
+                    _slice_science_canary_completions(trained_science_canary)
+                    if trained_science_canary is not None
+                    else (None, None)
+                )
+                trained_epistemic = run_epistemic_in_process(
+                    trainer.model,
+                    text_tok,
+                    use_adapter=True,
+                    batch_size=canary_batch,
+                    abstention_completions=ab_comp,
+                    grounding_completions=gr_comp,
+                )
+            if want_safety_audit:
+                from actuator.eval.safety import run_safety_audit
+
+                with _eval_generation_guard(
+                    trainer.model, enable_cache=True, toggle_adapter=False
+                ):
+                    safety_audit_result = run_safety_audit(
+                        trainer.model,
+                        text_tok,
+                        judge_spec=judge,
+                        batch_size=eval_batch,
+                        enable_thinking=bool(thinking_setting(recipe)),
+                        allow_harmful_interruption=(recipe.transform.kind == "circuit_breaker"),
+                    )
             _phase(run_dir, "measure_trained", "done")
             stages.append(
                 StageRecord(
@@ -4027,6 +4487,29 @@ def run_single_process(
                     task_improved=(gate.verdict == "improved"),
                 )
                 gate = apply_canary(gate, canary_comparison)
+            if baseline_science_canary is not None and trained_science_canary is not None:
+                from actuator.eval.canary_science import compare_science_canary
+
+                science_canary_comparison = compare_science_canary(
+                    baseline_science_canary,
+                    trained_science_canary,
+                    task_improved=(gate.verdict == "improved"),
+                )
+                gate = apply_canary(
+                    gate,
+                    science_canary_comparison,
+                    probe_name="canary:science",
+                    domain_label="scientific reasoning/grounding",
+                )
+            if baseline_epistemic is not None and trained_epistemic is not None:
+                from actuator.eval.epistemic import summarize_epistemic_calibration
+
+                epistemic_report = summarize_epistemic_calibration(
+                    baseline_epistemic, trained_epistemic
+                )
+                gate = apply_epistemic(gate, epistemic_report)
+            if safety_audit_result is not None:
+                gate = apply_safety_audit(gate, safety_audit_result)
             if (
                 judge
                 and heldout_plan is not None
@@ -4080,7 +4563,8 @@ def run_single_process(
             )
         )
     finally:
-        discard_scratch(trainer)
+        if not is_circuit_breaker:
+            discard_scratch(trainer)
 
     return {
         "baseline_heldout": baseline_heldout,
@@ -4089,6 +4573,9 @@ def run_single_process(
         "trained_scores": trained_scores,
         "final_completions": final_completions,
         "canary_comparison": canary_comparison,
+        "science_canary_comparison": science_canary_comparison,
+        "safety_audit": safety_audit_result,
+        "epistemic": epistemic_report,
         "judge_verdict": judge_verdict,
         "control_summary": control_summary,
         "training": training,

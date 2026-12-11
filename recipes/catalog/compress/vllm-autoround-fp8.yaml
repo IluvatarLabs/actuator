@@ -1,0 +1,18 @@
+# vLLM compressed-tensors quantization with AutoRound W4A16 and cross-runtime quantized verdict.
+# Run with disjoint calibration and held-out evaluation files:
+#   actuator run recipes/catalog/compress/vllm-autoround-fp8.yaml \
+#     --data cal.jsonl --eval-data eval.jsonl --out runs/vllm-autoround-fp8
+name: vllm-autoround-fp8
+model: Qwen/Qwen3-8B
+calibration_data: null
+eval_data: null
+stages:
+  - kind: export
+    runtime: vllm
+    scheme: W4A16
+    algorithm: autoround
+    calibration_mode: assistant-dense
+  - kind: eval
+    eval: quantized
+    runtime: vllm
+    context: 2048

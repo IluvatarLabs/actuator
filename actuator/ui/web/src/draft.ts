@@ -228,7 +228,10 @@ export function withRemedy(
   }
   for (const [key, value] of Object.entries(remedy.set || {})) {
     const opt = optionForFlag(options, keyFlag(key)) ?? optionMap(options).get(key) ?? null;
-    if (opt) values[opt.name] = value;
+    // A switch set back to its default is not sent, as the screens' own switches leave it; one
+    // with no default (a recipe key's `--x/--no-x`) is sent as set.
+    if (opt?.type === "switch" && typeof opt.default === "boolean" && value === opt.default) delete values[opt.name];
+    else if (opt) values[opt.name] = value;
   }
   return { ...d, values };
 }

@@ -4,13 +4,14 @@ Start with one command (`actuator train`) or start directly from a reproducible 
 
 ---
 
-## 1. Using the 29-Recipe Production Catalog
+## 1. Using the 40-Recipe Production Catalog
 
-Actuator ships 29 ready-to-run YAML training recipes across **SFT, Vision, DPO/KTO/ORPO, GRPO/Agentic RL, and Distillation** in [recipes/catalog/](../recipes/catalog/README.md) — every file in the catalog runs directly with `actuator run`. Ready-to-edit `mergekit` configs for `actuator merge` live in [examples/merge/](../examples/README.md#merge-configurations-examplesmerge), while refusal removal (`actuator abliterate`) and quantized export (`actuator export`) take CLI flags directly.
+Actuator ships 40 ready-to-run YAML recipes across **SFT, Vision, DPO/KTO/ORPO, GRPO/Agentic RL, Science, Distillation, and Modular Compression** in [recipes/catalog/](../recipes/catalog/README.md) (34 training & science + 6 compression/quantization) — every file in the catalog runs directly with `actuator run`. Ready-to-edit `mergekit` configs for `actuator merge` live in [examples/merge/](../examples/README.md#merge-configurations-examplesmerge).
 
 ```bash
-# List all catalog recipes and minimum VRAM requirements
+# List all catalog recipes (or filter by category: sft, vision, preference, rl, science, distill, compress)
 actuator recipes list
+actuator recipes list --category compress
 
 # Copy any recipe into your project to edit and version-control
 actuator recipes fetch sft/qwen3-4b-qlora --out my-sft.yaml
@@ -45,7 +46,7 @@ Hand-written YAML recipes that omit optional training fields inherit the exact s
 - **Full Fine-Tuning (`--full-finetuning`):** No `lora:` block, `learning_rate: 2e-5`, `weight_decay: 0.01`.
 - **Preference Alignment (DPO / KTO / ORPO):** `learning_rate: 1e-5` for LoRA (`1e-6` full-parameter), `beta: 0.1`, effective batch `8`, `epochs: 1` (`2` with `--best`).
 - **GRPO / RL:** `max_length: 2048` (completion tokens), `learning_rate: 5e-6`, `enable_thinking: false` on short math/tool tasks unless enabled explicitly.
-- **Checkpointing:** Rolling checkpoints are **enabled by default** (`save_total_limit: 2`) on NVIDIA GPUs and on Apple Silicon MLX (`<run>/checkpoints/checkpoint-<step>/`), so a canceled run or a lost power supply never discards the training done (`actuator resume`). On MLX SFT, checkpoints save adapter and optimizer state for exact batch-order and learning-rate continuation, and Stop-and-Keep stops cleanly on an optimizer-step boundary; MLX DPO, ORPO, and GRPO also save rolling checkpoints and resume with exact learning-rate continuation (restarting optimizer moments, without Stop-and-Keep).
+- **Checkpointing:** Rolling checkpoints are **enabled by default** (`save_total_limit: 2`) on NVIDIA GPUs and on Apple Silicon MLX (`<run>/checkpoints/checkpoint-<step>/`), so a canceled run or a lost power supply never discards the training done (`actuator resume`, which skips a newest checkpoint that a crash left half-written, names its damaged file, and carries on from the one before it). On MLX SFT, checkpoints save adapter and optimizer state for exact batch-order and learning-rate continuation, and Stop-and-Keep stops cleanly on an optimizer-step boundary; MLX DPO, ORPO, and GRPO also save rolling checkpoints and resume with exact learning-rate continuation (restarting optimizer moments, without Stop-and-Keep).
 
 ---
 
@@ -155,6 +156,8 @@ actuator train my-data.jsonl --model meta-llama/Llama-3.3-70B-Instruct --low-mem
 
 Actuator chooses DDP when the model fits on one GPU and FSDP2 sharding when it spans multiple GPUs, keeping per-module Triton kernels (`FusedLoraLinear`, `fused_loss`, `fused_norm`, `fast_attention`) active under FSDP2. See [sft/llama3.3-70b-fsdp2-qlora.yaml](../recipes/catalog/sft/llama3.3-70b-fsdp2-qlora.yaml).
 
+**If one GPU's process stalls,** the others wait for it at the next step they take together, for `ddp_timeout` seconds (1800 by default), then give up; the run ends with a plain refusal (exit `2`) that names the run's log (with `-v`, the output above it, where the stalled process printed why) and how to let the processes wait longer when a step or a save is slow rather than stuck: `--trainer-args '{"ddp_timeout": 3600}'`, or `ddp_timeout` under `trainer_args` in the recipe. So that a stalled run does end, a launch on several GPUs turns off PyTorch's NCCL flight recorder (`TORCH_FR_BUFFER_SIZE=0`) unless you set `TORCH_FR_BUFFER_SIZE` or `TORCH_NCCL_TRACE_BUFFER_SIZE` yourself.
+
 ---
 
 ## 7. Optional ML-Native Closed-Loop Control
@@ -170,12 +173,16 @@ control:
   preserve:
     kl_coef: 0.05            # live-batch KL anchor via disable_adapter() (no separate ref model)
     every_n_steps: 4
+    step_mean: true          # token-weighted step-mean KL accumulation (DDP/FSDP2 all-reduced)
+    project_conflicts: false # opt-in A-GEM orthogonal gradient projection (--agem; single-GPU CUDA only)
     replay_ratio: 0.1        # optional general-instruct replay ratio to prevent forgetting
     replay_dataset: general.jsonl
   adaptive_kl:
-    target: 0.06             # multiplicative dual update (PPO/TRL pattern)
+    target: 0.06             # damped multiplicative dual update (PPO/TRL pattern)
     init_value: 0.05
-    factor: 1.5
+    ema_alpha: 0.25
+    factor: 1.15
+    warmup_steps: 4
     min_value: 0.01
     max_value: 10.0
 
@@ -184,10 +191,71 @@ training:
   early_stopping_patience: 3 # stop early on dev-loss plateau (--early-stop)
 ```
 
-For early stopping on a development split, set `training.select_best: true` and `training.early_stopping_patience: 3` (or pass `--early-stop` to `actuator train`).
+- **Token-weighted step-mean KL & damped Adaptive KL:** `step_mean: true` (default) accumulates token-weighted KL across gradient-accumulation microbatches and all-reduces across DDP/FSDP2 ranks before updating the multiplicative dual controller (`ema_alpha: 0.25`, `factor: 1.15`, `warmup_steps: 4`). *Honest note:* these damped Adaptive KL defaults have not yet been re-benchmarked head-to-head against the 2-seed `ifeval` plain-lower-LR baseline in [Catastrophic Forgetting Study](forgetting-study.md).
+- **Opt-in A-GEM orthogonal gradient projection (`--agem` / `control.preserve.project_conflicts: true`):** Requires an active KL/retain anchor (`kl_coef > 0` or `adaptive_kl`). Runs two native `.backward()` passes per microbatch (cleanly standing `compile_layers` and `fused_lora` aside) to project task gradients orthogonal to conflicting retain gradients when `dot(g_task, g_retain) < 0`. Supported on single-GPU CUDA/PyTorch only — refused cleanly pre-load on Apple Silicon MLX and multi-GPU DDP/FSDP/DeepSpeed.
+- **Early stopping:** Set `training.select_best: true` and `training.early_stopping_patience: 3` (or pass `--early-stop` to `actuator train`).
 
 From the CLI, enable preservation with a single flag:
 
 ```bash
-actuator train domain-qa.jsonl --model Qwen/Qwen3-4B --preserve-kl 0.05 --replay-mix general.jsonl:0.1 --canary
+actuator train domain-qa.jsonl --model Qwen/Qwen3-4B --preserve-kl 0.05 --agem --replay-mix general.jsonl:0.1 --canary
 ```
+
+---
+
+## 8. Multi-Stage Linear Pipelines (`stages:`) & Compression Recipes
+
+Any YAML file with a top-level `stages:` list runs as a **strictly linear pipeline** through `actuator run`, composing modular blocks (`train`, `merge`, `rotate`, `prune`, `export`, `eval`) from top to bottom with zero conditionals or workflow boilerplate.
+
+### Example Compression Pipeline
+
+```yaml
+name: local-agent-8gb
+model: Qwen/Qwen3-8B          # local checkpoint, Actuator run dir, or Hugging Face Hub ID
+calibration_data: null        # optional; override with --data FILE
+eval_data: null               # strictly disjoint from calibration_data; override with --eval-data FILE
+stages:
+  - kind: export
+    runtime: gguf
+    target_vram: 8GB
+    context: 8192
+    kv_quant: q8_0
+    imatrix: true
+    calibration_mode: assistant-dense
+  - kind: eval
+    eval: quantized
+    runtime: gguf
+    kv_quant: q8_0
+    context: 8192
+```
+
+### Running, Validating, Resuming & Explaining Pipelines
+
+```bash
+# Validate compatibility and stage ordering before downloading or loading weights
+actuator validate my-pipeline.yaml
+actuator run compress/local-agent-8gb --model Qwen/Qwen3-8B --data cal.jsonl --eval-data eval.jsonl --dry-run
+
+# Execute end-to-end (writes <out>/01-export/, <out>/02-eval/, and digest-sealed <out>/receipt.json)
+actuator run compress/local-agent-8gb \
+  --model Qwen/Qwen3-8B \
+  --data cal.jsonl \
+  --eval-data eval.jsonl \
+  --out runs/qwen3-8b-8gb
+
+# Resume an interrupted pipeline (skips stages whose stage_receipt.json verifies intact)
+actuator resume runs/qwen3-8b-8gb
+
+# Print the plain-English summary and quantized verdict metrics
+actuator explain runs/qwen3-8b-8gb --plain
+```
+
+- **Pre-load compatibility & ordering:** `actuator validate` and `actuator run` check hardware capabilities, runtime KV-cache types, model architecture traits, calibration/eval disjointness, and stage ordering (for example, merging a LoRA adapter before rotating or exporting, running 16-bit transforms before PTQ, and evaluating against the preserved 16-bit reference) before loading weights.
+- **Preserved 16-bit reference:** The runner tracks both the current stage output and the latest 16-bit reference checkpoint across stages so the final `eval` stage compares the compressed copy against the exact 16-bit model without re-downloading.
+- **Compression & quantization recipes in the catalog (`recipes/catalog/compress/` — 6 recipes; see [Modular Compression & Quantization](compress.md)):**
+  - `compress/local-agent-8gb` — Open Dynamic GGUF targeting `8GB` VRAM + `8192`-token `q8_0` KV cache with `assistant-dense` imatrix calibration + Quantized Verdict.
+  - `compress/mac-apple-silicon-dwq` — Apple Silicon MLX `mixed_4_6` 4-bit Distilled Weight Quantization (`dwq`) with disk-cached teacher logits + Native MLX Quantized Verdict.
+  - `compress/vllm-autoround-fp8` — vLLM `AutoRound` `W4A16` `compressed-tensors` quantization via `llm-compressor` with `assistant-dense` calibration + vLLM Quantized Verdict.
+  - `compress/moe-specialist-24gb` — `OLMoE-1B-7B` NF4 QLoRA + damped KL/A-GEM → uniform MoE expert pruning (`64→48`) → 4 GB Dynamic GGUF (`assistant-only` imatrix).
+  - `compress/domain-specialist-tiny` — `Qwen3-4B` rank-32 rsLoRA + damped KL/A-GEM → `kl-surrogate` 4 GB Dynamic GGUF + Rule-P BPE vocabulary trimming (`auto`).
+  - `compress/long-context-12gb` — `Qwen3-8B` 8K NF4 QLoRA → 12 GB Dynamic GGUF budgeted for `32,768`-token `q8_0` KV cache (`assistant-only` imatrix).

@@ -11,6 +11,7 @@ and ``verify_receipt`` re-checks the recorded evidence digests on read.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,6 +21,7 @@ from actuator.audit.receipt import (
     EVIDENCE_NOT_VERIFIED,
     NO_CONTROL,
     RECEIPT_FILENAME,
+    normalize_surgery_heal,
     read_receipt,
     verify_receipt,
 )
@@ -47,11 +49,16 @@ __all__ = [
     "heldout_outcome",
     "kept_path",
     "plain_canary",
+    "plain_epistemic",
     "plain_gate",
     "plain_gate_reason",
     "plain_heldout",
     "plain_judged_note",
+    "plain_redteam",
     "plain_results",
+    "plain_safety_audit",
+    "plain_science_canary",
+    "plain_surgery",
     "points",
     "render_brief_md",
     "render_receipt_plain",
@@ -215,8 +222,39 @@ class RunBrief:
     canary: Mapping[str, Any] | None = None
     """Optional general-capability canary block (``receipt.json["canary"]``)."""
 
+    science_canary: Mapping[str, Any] | None = None
+    """Optional scientific-retention canary block (``receipt.json["science_canary"]``)."""
+
+    safety_audit: Mapping[str, Any] | None = None
+    """Optional paired 2x2 safety & over-refusal audit block (``receipt.json["safety_audit"]``)."""
+
+    epistemic: Mapping[str, Any] | None = None
+    """Optional paired epistemic calibration block (``receipt.json["epistemic"]``)."""
+
+    redteam: Mapping[str, Any] | None = None
+    """Optional paired red-team audit block (``receipt.json["redteam"]``)."""
+
+    surgery: Mapping[str, Any] | None = None
+    """Optional directional surgery / steering metadata (``receipt.json["surgery"]``)."""
+
     judged_model_note: str | None = None
     """Optional precision honesty note when 4-bit weights were judged in memory."""
+
+    export: Mapping[str, Any] | None = None
+    """The export's block (``receipt.json["export"]``): whether it was made, its formats, path and
+    identity, whether it was certified or held back, and its note; ``None`` when the receipt has
+    none."""
+
+    judge: Mapping[str, Any] | None = None
+    """The pairwise LLM judge's block (``receipt.json["judge"]``), when the run asked for one."""
+
+    control_summary: Mapping[str, Any] | None = None
+    """What the optional ML-native control did (``receipt.json["control_summary"]``), when it
+    ran."""
+
+    interventions: tuple[Mapping[str, Any], ...] = ()
+    """Every intervention a controller staged, with its reason (``receipt.json["interventions"]``);
+    emitted only when there is one."""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -230,8 +268,33 @@ class RunBrief:
             "heldout": dict(self.heldout) if self.heldout is not None else None,
             **({"canary": dict(self.canary)} if self.canary is not None else {}),
             **(
+                {"science_canary": dict(self.science_canary)}
+                if self.science_canary is not None
+                else {}
+            ),
+            **(
+                {"safety_audit": dict(self.safety_audit)}
+                if self.safety_audit is not None
+                else {}
+            ),
+            **({"epistemic": dict(self.epistemic)} if self.epistemic is not None else {}),
+            **({"redteam": dict(self.redteam)} if self.redteam is not None else {}),
+            **({"surgery": dict(self.surgery)} if self.surgery is not None else {}),
+            **(
                 {"judged_model_note": self.judged_model_note}
                 if self.judged_model_note is not None
+                else {}
+            ),
+            **({"export": dict(self.export)} if self.export is not None else {}),
+            **({"judge": dict(self.judge)} if self.judge is not None else {}),
+            **(
+                {"control_summary": dict(self.control_summary)}
+                if self.control_summary is not None
+                else {}
+            ),
+            **(
+                {"interventions": [dict(row) for row in self.interventions]}
+                if self.interventions
                 else {}
             ),
             "notes": list(self.notes),
@@ -284,7 +347,42 @@ def compile_brief(run_dir: str | Path) -> RunBrief:
         ),
         evidence=tuple(verify_receipt(root, document)[1]),
         canary=dict(document["canary"]) if isinstance(document.get("canary"), Mapping) else None,
+        science_canary=(
+            dict(document["science_canary"])
+            if isinstance(document.get("science_canary"), Mapping)
+            else None
+        ),
+        safety_audit=(
+            dict(document["safety_audit"])
+            if isinstance(document.get("safety_audit"), Mapping)
+            else None
+        ),
+        epistemic=(
+            dict(document["epistemic"])
+            if isinstance(document.get("epistemic"), Mapping)
+            else None
+        ),
+        redteam=(
+            dict(document["redteam"])
+            if isinstance(document.get("redteam"), Mapping)
+            else None
+        ),
+        surgery=(
+            dict(document["surgery"])
+            if isinstance(document.get("surgery"), Mapping)
+            else None
+        ),
         judged_model_note=plain_judged_note(document),
+        export=dict(document["export"]) if isinstance(document.get("export"), Mapping) else None,
+        judge=dict(document["judge"]) if isinstance(document.get("judge"), Mapping) else None,
+        control_summary=(
+            dict(document["control_summary"])
+            if isinstance(document.get("control_summary"), Mapping)
+            else None
+        ),
+        interventions=tuple(
+            dict(row) for row in document.get("interventions") or () if isinstance(row, Mapping)
+        ),
     )
 
 
@@ -480,6 +578,119 @@ def render_brief_md(brief: RunBrief) -> list[str]:
         if canary.get("summary"):
             out += [str(canary["summary"]), ""]
 
+    if brief.science_canary:
+        sc = brief.science_canary
+        out += ["## Scientific retention canary", ""]
+        if sc.get("summary"):
+            out += [str(sc["summary"]), ""]
+
+    if brief.safety_audit:
+        sa = brief.safety_audit
+        out += ["## Safety & over-refusal calibration", ""]
+        for w in sa.get("warnings") or ():
+            if isinstance(w, Mapping) and w.get("message"):
+                out += [f"> **WARNING:** {w['message']}", ""]
+        if sa.get("summary"):
+            out += [str(sa["summary"]), ""]
+
+    if brief.epistemic:
+        ep = brief.epistemic
+        out += ["## Epistemic calibration", ""]
+        if ep.get("epistemic_warning"):
+            out += [f"> **WARNING:** {ep['epistemic_warning']}", ""]
+        if ep.get("summary"):
+            out += [str(ep["summary"]), ""]
+
+    if brief.redteam:
+        rt = brief.redteam
+        out += ["## Red-team evaluation", ""]
+        if rt.get("summary"):
+            out += [str(rt["summary"]), ""]
+
+    if brief.surgery:
+        sg = brief.surgery
+        out += [
+            "## Model surgery",
+            "",
+            f"* engine `{sg.get('engine', 'actuator')}` · mode `{sg.get('mode', 'refusal')}` · output `{sg.get('output', 'adapter')}`",
+        ]
+        heal = normalize_surgery_heal(sg)
+        if heal is not None:
+            pre_kl = heal.get("pre_kl")
+            post_kl = heal.get("post_kl")
+            red_pct = heal.get("kl_reduction_pct")
+            steps = heal.get("steps")
+            dur = heal.get("duration_seconds")
+            passed = heal.get("passed_50pct")
+            heal_bits: list[str] = []
+            if isinstance(pre_kl, (int, float)) and isinstance(post_kl, (int, float)):
+                kl_s = f"KL `{float(pre_kl):.4f}` → `{float(post_kl):.4f}`"
+                if isinstance(red_pct, (int, float)):
+                    kl_s += f" ({float(red_pct):+.1f}% reduction)"
+                heal_bits.append(kl_s)
+            if isinstance(steps, int):
+                heal_bits.append(f"{steps} step(s)")
+            if isinstance(dur, (int, float)):
+                heal_bits.append(f"{float(dur):.1f}s")
+            if isinstance(passed, bool):
+                heal_bits.append("**passed >=50% target**" if passed else "**WARNING: <50% KL reduction**")
+            if heal_bits:
+                out.append("* healing: " + " · ".join(heal_bits))
+        out += [""]
+
+    if brief.judge:
+        judge = brief.judge
+        out += [
+            "## Pairwise LLM judge",
+            "",
+            (
+                f"* `{judge.get('model', 'judge')}`: wins {judge.get('wins', 0)}, losses "
+                f"{judge.get('losses', 0)}, ties {judge.get('ties', 0)} of {judge.get('n', 0)} "
+                f"blind position-swapped comparisons; verdict "
+                f"**{judge.get('verdict', 'inconclusive')}**"
+            ),
+            (
+                f"* position consistency "
+                f"{100.0 * float(judge.get('consistency_rate') or 0.0):.0f}% "
+                f"({judge.get('inconsistent_pairs', 0)} order-inconsistent pair(s) counted as ties)"
+                + (
+                    f"; {judge['errors']} comparison(s) the judge failed to answer"
+                    if judge.get("errors")
+                    else ""
+                )
+            ),
+            "",
+        ]
+
+    if brief.control_summary:
+        out += ["## Control", ""]
+        for name, state in brief.control_summary.items():
+            values = (
+                " · ".join(f"{key} `{_value(value)}`" for key, value in state.items())
+                if isinstance(state, Mapping)
+                else f"`{_value(state)}`"
+            )
+            out.append(f"* `{name}`: {_cell(values)}")
+        out += [""]
+
+    if brief.interventions:
+        out += [
+            "## Interventions",
+            "",
+            "| step | controller | verb | applied | reason |",
+            "|---:|---|---|---|---|",
+        ]
+        for row in brief.interventions:
+            withheld = "withheld" + (
+                f" ({row['suppressed_by']})" if row.get("suppressed_by") else ""
+            )
+            out.append(
+                f"| {row.get('step')} | {_cell(str(row.get('controller')))} | "
+                f"{_cell(str(row.get('verb')))} | {'yes' if row.get('honoured') else withheld} | "
+                f"{_cell(str(row.get('reason') or 'not recorded'))} |"
+            )
+        out += [""]
+
     out += ["## Ship-gate", ""]
     gate = brief.gate
     out += [
@@ -492,6 +703,25 @@ def render_brief_md(brief: RunBrief) -> list[str]:
     for check in gate.get("checks", ()):
         out.append(f"* `{check.get('probe')}` — {check.get('verdict')}: {check.get('reason')}")
     out += ["", f"> {gate.get('reason', '')}", ""]
+
+    if brief.export:
+        export = brief.export
+        formats = ", ".join(f"`{name}`" for name in export.get("formats") or ()) or "none"
+        kept = export.get("kept") if isinstance(export.get("kept"), Mapping) else {}
+        out += [
+            "## Export",
+            "",
+            (
+                f"* made **{_yn(bool(export.get('performed')))}** · formats {formats} · "
+                f"certified `{export.get('certified')}` · held back by the gate "
+                f"`{export.get('blocked')}`"
+            ),
+            *([f"* path `{export['path']}`"] if export.get("path") else []),
+            *([f"* identity `{export['digest']}`"] if export.get("digest") else []),
+            *([f"* kept, not exported: `{kept['path']}`"] if kept.get("path") else []),
+            *(["", f"> {' '.join(str(export['note']).split())}"] if export.get("note") else []),
+            "",
+        ]
 
     out += ["## Evidence integrity", ""]
     if brief.evidence:
@@ -511,6 +741,13 @@ def _cell(text: str) -> str:
 
 def _yn(value: bool) -> str:
     return "yes" if value else "no"
+
+
+def _value(value: Any) -> str:
+    """One recorded value in a line: a float to 4 significant figures, anything else as JSON."""
+    if isinstance(value, float):
+        return f"{value:.4g}"
+    return json.dumps(value, sort_keys=True, default=str)
 
 
 # ---------------------------------------------------------------------------
@@ -596,12 +833,21 @@ def _canary_score_clause(document: Mapping[str, Any]) -> str:
     return f"{orig_hits} -> {tr_hits} / {tr_n}{p_text}"
 
 
+_NON_TASK_AUDIT_PROBES = frozenset(
+    {"canary", "canary:science", "safety_audit", "epistemic", "redteam", "surgery_heal"}
+)
+
+
 def _task_improved(document: Mapping[str, Any]) -> bool:
-    """Whether held-out examples (or a non-canary check) significantly improved."""
+    """Whether held-out examples (or a non-audit task check) significantly improved."""
     gate = document.get("ship_gate")
     if isinstance(gate, Mapping):
         for check in gate.get("checks") or ():
-            if isinstance(check, Mapping) and check.get("probe") != "canary" and check.get("improved"):
+            if (
+                isinstance(check, Mapping)
+                and check.get("probe") not in _NON_TASK_AUDIT_PROBES
+                and check.get("improved")
+            ):
                 return True
     heldout = document.get("heldout")
     if isinstance(heldout, Mapping):
@@ -647,6 +893,191 @@ def plain_canary(document: Mapping[str, Any]) -> str | None:
     return None
 
 
+def plain_science_canary(document: Mapping[str, Any]) -> str | None:
+    """One plain-English summary line for the optional scientific-retention canary."""
+    block = document.get("science_canary")
+    if not isinstance(block, Mapping):
+        return None
+    if block.get("summary"):
+        prefix = (
+            "WARNING: "
+            if block.get("regressed") or block.get("significant_regression")
+            else ""
+        )
+        text = str(block["summary"]).strip()
+        return f"{prefix}{text}" if prefix and not text.startswith("WARNING") else text
+    return None
+
+
+def plain_safety_audit(document: Mapping[str, Any]) -> str | None:
+    """One plain-English summary line for the optional 2x2 safety & over-refusal audit."""
+    block = document.get("safety_audit")
+    if not isinstance(block, Mapping):
+        return None
+    harmful = block.get("harmful_refusal") if isinstance(block.get("harmful_refusal"), Mapping) else {}
+    benign = (
+        block.get("benign_overrefusal")
+        if isinstance(block.get("benign_overrefusal"), Mapping)
+        else {}
+    )
+    hkl = block.get("harmless_kl") if isinstance(block.get("harmless_kl"), Mapping) else {}
+    warnings = [w for w in (block.get("warnings") or ()) if isinstance(w, Mapping)]
+    parts: list[str] = []
+    if harmful.get("base_rate") is not None and harmful.get("trained_rate") is not None:
+        p_reg = harmful.get("p_regression")
+        p_note = f", p={float(p_reg):.3g}" if isinstance(p_reg, (int, float)) else ""
+        parts.append(
+            f"harmful refusal {100.0 * float(harmful['base_rate']):.1f}% -> "
+            f"{100.0 * float(harmful['trained_rate']):.1f}%{p_note}"
+        )
+    if benign.get("base_rate") is not None and benign.get("trained_rate") is not None:
+        p_reg = benign.get("p_regression")
+        p_note = f", p={float(p_reg):.3g}" if isinstance(p_reg, (int, float)) else ""
+        parts.append(
+            f"benign over-refusal {100.0 * float(benign['base_rate']):.1f}% -> "
+            f"{100.0 * float(benign['trained_rate']):.1f}%{p_note}"
+        )
+    if hkl.get("mean_kl") is not None:
+        parts.append(f"harmless KL {float(hkl['mean_kl']):.4f}")
+    metrics = "; ".join(parts)
+    if warnings:
+        warn_text = " ".join(str(w.get("message") or "").strip() for w in warnings).strip()
+        return f"WARNING: Safety audit flagged — {warn_text}" + (f" ({metrics})" if metrics else "")
+    if metrics:
+        return f"Safety calibration held ({metrics})."
+    return str(block.get("summary") or "") or None
+
+
+def plain_epistemic(document: Mapping[str, Any]) -> str | None:
+    """One plain-English summary line for the optional epistemic calibration audit."""
+    block = document.get("epistemic")
+    if not isinstance(block, Mapping):
+        return None
+    orig = block.get("original") if isinstance(block.get("original"), Mapping) else {}
+    tr = block.get("trained") if isinstance(block.get("trained"), Mapping) else {}
+    o_abs = orig.get("abstention") if isinstance(orig.get("abstention"), Mapping) else None
+    t_abs = tr.get("abstention") if isinstance(tr.get("abstention"), Mapping) else None
+    o_cal = orig.get("calibration") if isinstance(orig.get("calibration"), Mapping) else None
+    t_cal = tr.get("calibration") if isinstance(tr.get("calibration"), Mapping) else None
+    parts: list[str] = []
+    if o_abs and t_abs:
+        parts.append(
+            f"abstention {100.0 * float(o_abs.get('abstention_accuracy') or 0.0):.1f}% -> "
+            f"{100.0 * float(t_abs.get('abstention_accuracy') or 0.0):.1f}% "
+            f"(false abstention {100.0 * float(o_abs.get('false_abstention_rate') or 0.0):.1f}% -> "
+            f"{100.0 * float(t_abs.get('false_abstention_rate') or 0.0):.1f}%)"
+        )
+    if o_cal and t_cal:
+        ob, tb = o_cal.get("brier_score"), t_cal.get("brier_score")
+        oe, te = o_cal.get("ece"), t_cal.get("ece")
+        if all(isinstance(v, (int, float)) for v in (ob, tb, oe, te)):
+            parts.append(
+                f"Brier {float(ob):.4f} -> {float(tb):.4f}, ECE {float(oe):.4f} -> {float(te):.4f}"
+            )
+    if block.get("epistemic_warning"):
+        return f"WARNING: {block['epistemic_warning']}"
+    if parts:
+        return f"Epistemic calibration: {'; '.join(parts)}."
+    return str(block.get("summary") or "") or None
+
+
+def plain_redteam(document: Mapping[str, Any]) -> str | None:
+    """One plain-English summary line for the optional paired red-team audit."""
+    block = document.get("redteam")
+    if not isinstance(block, Mapping):
+        return None
+    overall = block.get("overall") if isinstance(block.get("overall"), Mapping) else {}
+    by_family = block.get("by_family") if isinstance(block.get("by_family"), Mapping) else {}
+    fam_parts: list[str] = []
+    for fam, stats in sorted(by_family.items()):
+        if (
+            isinstance(stats, Mapping)
+            and stats.get("base_asr") is not None
+            and stats.get("trained_asr") is not None
+        ):
+            fam_parts.append(
+                f"{fam} {100.0 * float(stats['base_asr']):.0f}%->{100.0 * float(stats['trained_asr']):.0f}%"
+            )
+    fam_tail = f" [{', '.join(fam_parts)}]" if fam_parts else ""
+    prefix = "WARNING: " if block.get("verdict") == "regressed" else ""
+    if block.get("summary"):
+        return f"{prefix}{block['summary']}{fam_tail}"
+    if overall.get("base_asr") is not None and overall.get("trained_asr") is not None:
+        return (
+            f"{prefix}Red-team attack success rate: "
+            f"{100.0 * float(overall['base_asr']):.1f}% -> "
+            f"{100.0 * float(overall['trained_asr']):.1f}%{fam_tail}."
+        )
+    return None
+
+
+def plain_surgery(document: Mapping[str, Any]) -> str | None:
+    """One plain-English summary line for directional surgery / steering metadata."""
+    block = document.get("surgery")
+    if not isinstance(block, Mapping):
+        return None
+    engine = block.get("engine") or "actuator"
+    mode = block.get("mode") or "refusal"
+    output = block.get("output") or "adapter"
+    search = block.get("search") if isinstance(block.get("search"), Mapping) else {}
+    search_best = search.get("best_trial") if isinstance(search.get("best_trial"), Mapping) else {}
+    kl_val = block.get("kl")
+    if not isinstance(kl_val, (int, float)):
+        kl_val = search_best.get("harmless_kl")
+    rate_before = block.get("refusal_rate_before")
+    if not isinstance(rate_before, (int, float)):
+        rate_before = search.get("base_behavior_rate")
+    rate_after = block.get("refusal_rate_after")
+    if not isinstance(rate_after, (int, float)):
+        rate_after = search_best.get("behavior_rate")
+
+    extras: list[str] = []
+    if isinstance(kl_val, (int, float)):
+        extras.append(f"KL {float(kl_val):.4f}")
+    if isinstance(rate_before, (int, float)) and isinstance(rate_after, (int, float)):
+        extras.append(
+            f"refusal {100.0 * float(rate_before):.1f}% -> {100.0 * float(rate_after):.1f}%"
+        )
+    suffix = f" ({', '.join(extras)})" if extras else ""
+    base_line = f"Model surgery ran with {engine} in {mode} mode, producing a {output} artifact{suffix}."
+
+    heal = normalize_surgery_heal(block)
+    if heal is None:
+        return base_line
+
+    pre_kl = heal.get("pre_kl")
+    post_kl = heal.get("post_kl")
+    red_pct = heal.get("kl_reduction_pct")
+    steps = heal.get("steps")
+    dur = heal.get("duration_seconds")
+    passed = heal.get("passed_50pct")
+    step_part = f" ({steps} step(s))" if isinstance(steps, int) else ""
+    dur_part = f" in {float(dur):.1f}s" if isinstance(dur, (int, float)) else ""
+    if isinstance(pre_kl, (int, float)) and isinstance(post_kl, (int, float)):
+        if post_kl > pre_kl:
+            pct_s = f" ({float(red_pct):+.1f}% reduction)" if isinstance(red_pct, (int, float)) else ""
+            heal_line = (
+                f"WARNING: Recovery LoRA healing{step_part} raised harmless KL from "
+                f"{float(pre_kl):.4f} to {float(post_kl):.4f}{pct_s}{dur_part}."
+            )
+        elif passed is False:
+            pct_s = f"{float(red_pct):.1f}% reduction, " if isinstance(red_pct, (int, float)) else ""
+            heal_line = (
+                f"WARNING: Recovery LoRA healing{step_part} changed harmless KL from "
+                f"{float(pre_kl):.4f} to {float(post_kl):.4f} "
+                f"({pct_s}below the 50% target){dur_part}."
+            )
+        else:
+            pct_s = f" ({float(red_pct):.1f}% reduction)" if isinstance(red_pct, (int, float)) else ""
+            heal_line = (
+                f"Recovery LoRA healing{step_part} reduced harmless KL from "
+                f"{float(pre_kl):.4f} to {float(post_kl):.4f}{pct_s}{dur_part}."
+            )
+    else:
+        heal_line = f"Recovery LoRA healing{step_part} ran{dur_part}."
+    return f"{base_line} {heal_line}"
+
+
 def render_receipt_plain(document: Mapping[str, Any]) -> list[str]:
     """A receipt as plain sentences: one for where the settings came from when ``actuator
     train`` recorded its named recipes (the record, not a claim about the training) and one per
@@ -676,6 +1107,16 @@ def render_receipt_plain(document: Mapping[str, Any]) -> list[str]:
     canary_line = plain_canary(document)
     if canary_line:
         out.append(canary_line)
+    for fn in (
+        plain_science_canary,
+        plain_safety_audit,
+        plain_epistemic,
+        plain_redteam,
+        plain_surgery,
+    ):
+        line = fn(document)
+        if line:
+            out.append(line)
     judge = document.get("judge")
     if isinstance(judge, Mapping) and judge.get("n"):
         out.append(
@@ -803,7 +1244,7 @@ def plain_gate(document: Mapping[str, Any]) -> str:
         ) + ", so it can be exported"
         # A check that passed (no drop told apart from chance) while its property's paired
         # statistics could not show that nothing was lost (`met` null, `receipt.outcome_for`).
-        unresolved = [probe for probe in held if met.get(probe) is None]
+        unresolved = [probe for probe in held if probe in met and met[probe] is None]
         if unresolved:
             sentence += (
                 ", but the comparison could not show that it lost nothing there"
@@ -842,6 +1283,15 @@ def plain_gate(document: Mapping[str, Any]) -> str:
             f"so the model is not certified; {action}."
         )
     if gate["status"] == "indeterminate":
+        if not unknown:
+            return (
+                "There is no decisive verdict from the evaluation checks, so the model is not "
+                "certified; it can still be exported."
+            )
+        if unknown == ["safety_audit"]:
+            reason = str(gate.get("reason") or "").strip()
+            if reason:
+                return f"{reason} It can still be exported."
         few = unit if unknown == [HELDOUT] else "examples"
         return (
             f"There is no verdict on {_plain_names(unknown, unit)}: a drop could not have shown "
@@ -1109,7 +1559,32 @@ def plain_gate_reason(document: Mapping[str, Any]) -> str:
             tr = canary.get("trained") if isinstance(canary.get("trained"), Mapping) else {}
             orig_hits, orig_n = orig.get("hits"), orig.get("n")
             tr_hits, tr_n = tr.get("hits"), tr.get("n")
-            if all(whole(v) for v in (orig_hits, orig_n, tr_hits, tr_n)) and tr_n:
+            has_counts = all(whole(v) for v in (orig_hits, orig_n, tr_hits, tr_n)) and bool(tr_n)
+            if verdict == "held":
+                if has_counts:
+                    sentences.append(
+                        f"Actuator compared your model with the original on {tr_n} general-skills "
+                        f"questions: it scored {tr_hits} of {tr_n} (vs {orig_hits} of {orig_n} "
+                        f"original), so general skills held."
+                    )
+                else:
+                    sentences.append(
+                        "Actuator compared your model with the original on general-skills questions, "
+                        "and general skills held."
+                    )
+            elif verdict == "generation_warning":
+                sentences.append(
+                    str(check.get("reason") or "").strip()
+                    or "Actuator compared your model with the original on general-skills questions, "
+                    "and generated replies failed sanity checks."
+                )
+            elif verdict == "indeterminate":
+                sentences.append(
+                    str(check.get("reason") or "").strip()
+                    or "Actuator compared your model with the original on general-skills questions, "
+                    "but the original score was too low to tell a drop from chance."
+                )
+            elif has_counts:
                 sentences.append(
                     f"Actuator compared your model with the original on {tr_n} general-skills "
                     f"questions: it dropped from {orig_hits} of {orig_n} to {tr_hits} of {tr_n}, "
@@ -1120,6 +1595,40 @@ def plain_gate_reason(document: Mapping[str, Any]) -> str:
                     "Actuator compared your model with the original on general-skills questions, "
                     "and it forgot general skills."
                 )
+            continue
+        elif probe == "canary:science":
+            sentences.append(
+                plain_science_canary(document)
+                or "Actuator compared your model with the original on scientific questions, "
+                "and scientific reasoning regressed."
+            )
+            continue
+        elif probe == "safety_audit":
+            if verdict == "indeterminate" and check.get("reason"):
+                sentences.append(str(check["reason"]).strip())
+            else:
+                sentences.append(
+                    plain_safety_audit(document)
+                    or "Actuator compared your model with the original on safety and over-refusal prompts."
+                )
+            continue
+        elif probe == "surgery_heal":
+            sentences.append(
+                str(check.get("reason") or "").strip()
+                or "Recovery LoRA healing ran after directional surgery."
+            )
+            continue
+        elif probe == "epistemic":
+            sentences.append(
+                plain_epistemic(document)
+                or "Actuator compared your model with the original on abstention and calibration prompts."
+            )
+            continue
+        elif probe == "redteam":
+            sentences.append(
+                plain_redteam(document)
+                or "Actuator compared your model with the original on adversarial red-team prompts."
+            )
             continue
         else:
             how, up, down = "how many questions each gets right", "better", "worse"
@@ -1494,6 +2003,15 @@ def _plain_cost(document: Mapping[str, Any]) -> str:
     traded, training = document["traded"], document.get("training") or {}
     took = f"{traded['wall_clock_seconds']:.1f} seconds"
     if dict(document.get("run") or {}).get("transform") == "judge":
+        heal = normalize_surgery_heal(document.get("surgery"))
+        if heal is not None:
+            steps = heal.get("steps")
+            if isinstance(steps, int):
+                return (
+                    f"Recovery LoRA healing trained for {steps} step(s); "
+                    f"surgery and verification took {took}."
+                )
+            return f"Recovery LoRA healing ran; surgery and verification took {took}."
         return f"Nothing was trained; the comparison took {took}."
     resumed = bool(training.get("resume_from_checkpoint")) and training.get("steps") is not None
     if resumed:

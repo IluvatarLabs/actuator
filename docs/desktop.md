@@ -56,13 +56,18 @@ Each training run belongs to a project, named after its examples. The sidebar li
 
 ### More settings
 
-Setup's **Basic** view shows the few settings most runs need, **Advanced** shows more, and **All** opens the Inspector with every setting `actuator train` has. In **Settings › For Experts**, **Show Every Setting** adds each setting's command-line flag, and the command under each button that starts something; **Allow Refusal Removal (Abliteration)** is locked by default in Studio and must be explicitly enabled there (with confirmation) before refusal removal or its add-on can be used in the app (explicit CLI `actuator abliterate` remains available directly to CLI users).
+Setup's **Basic** view shows the few settings most runs need, **Advanced** shows more — including **Protect what it knew** (`--agem`, automatically disabled when the Mac MLX engine is explicitly selected) — and **All** opens the Inspector with every setting `actuator train` has. **Run Preview** surfaces live compatibility notes and one-click fixes before a run starts (for example, pairing **Protect what it knew** with a KL anchor or turning it off).
+
+In **Settings › For Experts**:
+- **Show Every Setting** adds each setting's command-line flag, the command under each button that starts something, and detailed comparison metrics (KLD, perplexity delta, and tool timing) beside finished GGUF exports.
+- **Allow Refusal Removal (Abliteration)** is locked off by default in Studio and must be explicitly enabled there (with confirmation) before refusal removal or its add-on can be used in the app (explicit CLI `actuator abliterate` remains available directly to CLI users).
+- **Allow Vocabulary Trimming** is locked off by default in Studio and enforced by the server across every job kind (exports, recipes, pipelines, search, training, and resume) because trimming drops unused words so the model can no longer output removed words on unrelated topics; enabling it (with confirmation) takes effect immediately without restarting the server.
 
 ---
 
 ## 3. Read the Verdict
 
-When a run ends, the **Verdict** stage says whether your model is better than the model it started from, on examples held back from training: how many came out better, the same and worse. Both models also answer a few of those questions, and each answer is checked for being blank, repeating itself, being unreadable or not stopping. If your model's answers fail that check, the headline says which and on how many, and the result is not counted as better. Where no answers were checked (examples with no questions), the Verdict says the result rests on fit alone.
+When a run ends, the **Verdict** stage says whether your model is better than the model it started from, on examples held back from training: how many came out better, the same and worse. Both models also answer a few of those questions, and each answer is checked for being blank, repeating itself, being unreadable, leaking unparsed tool-call tags, or not stopping. If your model's answers fail that check, the headline says which and on how many, and the result is not counted as better. Where no answers were checked (examples with no questions), the Verdict says the result rests on fit alone.
 
 - **Held-Back Examples** lists them, one row each, with both answers for the first few. Open a row to read the expected answer and the two replies side by side; **Raw** shows the exact text. Filter them by Better, Same or Worse.
 - **Ask Both in Chat** asks the original and your model the same question.
@@ -78,7 +83,7 @@ If a run was refused or failed, the Verdict says why and, where there is one, of
 
 - **Train Again** starts a new run from this run's examples and settings.
 - **Compare Runs** (⌘D on a Mac, Ctrl+D on Windows and Linux) shows the settings that differ, how training went, and the examples that came out differently.
-- A project's **New Run** menu also offers **Search**, **Judge on Another Test**, **Merge Models**, **Run a Recipe File**, and (once unlocked in **Settings › For Experts**) **Remove Refusals**. Where one needs an add-on, Actuator offers to install it.
+- A project's **New Run** menu also offers **Search**, **Judge on Another Test**, **Merge Models**, **Run a Recipe File** (with the 40-recipe catalog organized into grouped categories), and (once unlocked in **Settings › For Experts**) **Remove Refusals**. Where one needs an add-on, Actuator offers to install it.
 
 ---
 
@@ -94,14 +99,23 @@ Chat needs the Training Engine.
 
 The **Export** stage lists the ways out this computer can make for this run, with their sizes where they can be worked out:
 
+- **Make a Smaller Copy**: shrinks this run's model for where it will run (a GGUF file sized to a memory budget, an Apple Silicon MLX model, or a vLLM checkpoint) as a multi-stage run of its own — automatically merging a LoRA adapter first, shrinking the weights, and checking how close the smaller copy stays to this model on the run's held-back examples.
 - **Add to Ollama**: needs [Ollama](https://ollama.com) installed. Choose the name it gets there (if Ollama already has a model with that name, you are asked before it is replaced); the `ollama run` line to copy is shown under it.
 - **Save the File**: a model file, small or full.
 - **More Formats**: every other format this computer can export.
 - **Push to Hugging Face**: sign in first in **Settings**.
 
-**Add to Ollama** and **Save the File** need Linux or a Mac today. On Windows they are not offered yet, as Actuator does not fetch the tools that make the file there; make it in WSL with the command line instead (`actuator export`, see the [export guide](export.md)).
+**Smaller Copies of This Run** lists every smaller copy made from this run (including resumed runs) with its verdict summary, size, and **Show in Finder** (on Windows and Linux, the file manager) where the files are on this computer, or their path with **Copy**. **Exports of This Run** lists direct exports (and any GGUF written directly by a recipe) the same way — showing a per-export **quality line** under each finished GGUF with how often it picks the same next token as the full-size model, its estimated memory fit, and (when **Show Every Setting** is on) its KLD, perplexity change, and local tool timing. Vocabulary-trimmed exports display a clear amber warning that removed words cannot be generated on other topics and that agreement is measured on kept words only. The project's page lists exports too.
 
-**Exports of This Run** lists what you have exported, with **Show in Finder** (on Windows and Linux, the file manager).
+**Download** saves a finished export to the computer you are using. It is offered in a browser (`actuator ui`, Colab, or a server reached over SSH) and in the app when it is connected to another computer (section 5), where the files are not on your own disk. A single GGUF file downloads as that file; every other export (a LoRA adapter, a merged model, MLX, several GGUF types at once) downloads as one `.zip` of its folder. In the app connected to another computer, the download opens in your web browser, which shows where it went. If the files cannot be sent (they were removed on that computer, for example), the app says why instead. A download that stopped part way starts again from **Download**.
+
+### Shrink a Model
+
+Open **Shrink a Model** in the sidebar (or from a project's **New Run** menu) to compress **any** model — a run you trained here, a local folder, or a Hugging Face model — or to check a quantized copy you already have:
+
+- **Make a Smaller Copy:** Pick your model and optional calibration (**Tune it on**) and evaluation (**Check it on**) files, then choose **Use a Recipe** (ready-made compression recipes, with **Change These Steps** to customize any stage) or **Choose the Steps** (add, tune, remove, or reorder steps such as weight rotation, MoE pruning, shrinking for GGUF / MLX / vLLM, and checking against the full model). A live compatibility panel validates your steps against this computer and the chosen model before anything downloads; when **Settings › For Experts → Show Every Setting** is on, **Recipe File and Command** shows the exact YAML and `actuator run` command.
+- **Check One You Have:** Select a smaller copy made here (or enter any `.gguf` file, folder, or Hugging Face model) and its full 16-bit model to run a Quantized Verdict showing next-token agreement, first-32-token reply match, divergence (`±` standard error), reply sanity check, size, and speed.
+- **Multi-stage progress, Resume & vLLM add-ons:** Pipelines show each stage's progress as it runs; if a multi-stage shrink stops or is cancelled, **Resume** picks up from the last completed stage without repeating earlier work. Making a vLLM copy uses the **vLLM Quantization** add-on, and checking a vLLM copy uses the **vLLM** add-on (Linux with an NVIDIA GPU) — Studio detects missing add-ons and offers to install them before a job starts.
 
 ---
 
@@ -130,6 +144,8 @@ Then either:
 
 - In the app, open **Library › This Computer**, and under **Train on Another Computer** enter the address `http://127.0.0.1:8765` and the key, then choose **Connect**. **Use This Computer** switches back. If that computer has no Training Engine yet, the app offers to install it there.
 - Or paste the address `actuator serve` printed into your laptop's browser.
+
+Models you export there stay on that computer; **Download**, beside each finished export, brings a copy to your laptop (section 4).
 
 ---
 
@@ -188,6 +204,7 @@ While a run is going, Actuator keeps the computer from going to sleep on its own
 - **The server is not answering.** The app keeps trying; runs already started go on.
 - **Actuator could not stop its server or a run.** It says which process it could not stop; restarting the computer stops it.
 - **A run was refused or failed.** The Verdict says why and, where there is one, offers the change that fixes it.
+- **A run failed partway, for example out of memory.** The run's screen says why (such as "not enough memory") and, where the run saved its progress, the step it was kept up to; **Resume** carries on from there. Resume keeps the run's settings, so after running out of memory it helps once memory something else was using is free; if it runs out again, choose **Train Again** with **Low memory** on or a smaller model. If the newest saved progress was not written whole (the computer crashed or lost power during a save), Resume uses the save before it, and the resumed run's console names the damaged file.
 - **Something needs an add-on.** Actuator names the add-on and offers to install it.
 
 ---

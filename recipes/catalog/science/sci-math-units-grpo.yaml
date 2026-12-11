@@ -1,0 +1,65 @@
+# Scientific Math, Symbolic Formulas & SI Unit Reasoning GRPO (env:sci-math)
+# Trains symbolic algebra, calculus, physics/chemistry formula derivation, significant-figure
+# accuracy, and dimensional/SI unit conversions using deterministic verification.
+#
+# Install RL + science verifiers (SymPy & Pint):
+#   pip install "actuator-train[cuda,rl,science]"
+# Run:
+#   actuator run recipes/catalog/science/sci-math-units-grpo.yaml
+# Custom lab/course problem set JSONL:
+#   actuator train my-sci-math.jsonl --reward env:sci-math --goal grpo --model Qwen/Qwen3-4B
+
+run:
+  id: sci-math-units-grpo
+  seed: 42
+
+model: Qwen/Qwen3-4B
+quantization: nf4
+
+lora:
+  r: 16
+  alpha: 16
+  dropout: 0.0
+  targets: all-linear
+
+transform:
+  kind: grpo
+  environment: env:sci-math
+
+budget:
+  steps: 250
+
+training:
+  engine: actuator
+  learning_rate: 5e-6
+  beta: 0.01
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.05
+  weight_decay: 0.01
+  max_length: 2048
+  enable_thinking: false
+  per_device_train_batch_size: 4
+  gradient_accumulation_steps: 2
+  optim: paged_adamw_8bit
+  gradient_checkpointing: true
+  use_vllm: false
+  expandable_segments: true
+  save_steps: 50
+  save_total_limit: 2
+
+trainer_args:
+  num_generations: 8
+
+eval:
+  mode: fast
+  strict_gate: false
+
+control:
+  safety:
+    nan_guard: true
+    zclip: true
+
+export:
+  format: adapter
+
+report: runs/sci-math-units-grpo/

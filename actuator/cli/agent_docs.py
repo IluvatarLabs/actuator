@@ -28,7 +28,7 @@ distillation, merging, and refusal removal with paired before/after Verdict.
 - `actuator train DATA [flags]` — Auto-fit hardware, build recipe, train, and compute Verdict.
 - `actuator run RECIPE.yaml [flags]` — Run a YAML recipe end-to-end (`--dry-run` is read-only).
 - `actuator chat MODEL [--compare [BASE]] [--image FILE] [--thinking|--no-thinking] [--json]`
-- `actuator export MODEL --out DIR (--gguf [--quant q4_k_m] [--imatrix] [--ollama NAME [--replace]] | --merged | --vllm SCHEME | --mlx [--q-bits 4|8] | --torchao [SCHEME] | --adapter)`
+- `actuator export MODEL --out DIR (--gguf [--quant q4_k_m] [--imatrix] [--target-vram SIZE | --max-kld FLOAT | --allocation MASK.json] [--alloc-mode {imatrix,kl-surrogate}] [--calibration-mode {full,assistant-dense,assistant-masked,assistant-only}] [--calibration-mix FLOAT] [--context INT] [--kv-quant {f16,q8_0,q4_0}] [--prune-experts K] [--trim-vocab VAL] [--allow-unverified] [--allow-custom-runtime] [--ollama NAME [--replace]] | --merged | --vllm SCHEME | --mlx [--q-bits 4|8] | --torchao [SCHEME] | --adapter)`
 - `actuator eval MODEL --eval SPEC [--data FILE] [--against BASE --out DIR] [--strict-gate]`
 - `actuator push ARTIFACT --repo OWNER/NAME [--public] [--export-anyway]`
 - `actuator merge CONFIG.yml --out DIR [--data FILE]`
@@ -38,12 +38,14 @@ distillation, merging, and refusal removal with paired before/after Verdict.
 ## More Commands
 
 - `actuator abliterate MODEL --out DIR [--data FILE]` — Directional refusal removal with Verdict.
+- `actuator compress {rotate|prune|prune-gguf|slice-mlp|trim-vocab} MODEL --out PATH [flags]` — Weight rotation (SpinQuant), REAP MoE pruning (16-bit HF), and pure-GGUF structural compression (`prune-gguf --experts K`, `slice-mlp --width W`, `trim-vocab --vocab K|auto`).
+- `actuator convert MODEL --out DIR [--preset standard|thorough] [--data FILE] [--dry-run]` — Rebuild a dense model with linear-attention layers (a 4x smaller conversation cache), then check its chat, long-text recall and Verdict; nothing is exported unless every check passes.
 - `actuator data {validate|split|generate|filter}` — Schema validation, deduplication, PDF/DOCX QA synthesis, RL prompt filtering.
 - `actuator serve [--host 127.0.0.1 --port 8765]` — Headless FastAPI + SSE HTTP server.
 - `actuator stop RUN` — Stop training gracefully at end of current step and keep model.
-- `actuator resume RUN [--out DIR]` — Continue from latest rolling checkpoint.
+- `actuator resume RUN [--out DIR] [--fsdp-offload]` — Continue from the latest rolling checkpoint saved whole (a newer one a save left torn is skipped, and named); give `--fsdp-offload` again for a run trained with it.
 - `actuator explain RUN [--plain|--md|--json]` — Deterministic Verdict and receipt rendering.
-- `actuator validate RECIPE.yaml` — Validate recipe without loading models or GPU.
+- `actuator validate RECIPE.yaml [--json]` — Validate recipe without loading models or GPU; `--json` prints `{ok, valid, errors, warnings, summary, refused}` (the shape of `POST /v0/validate`), a refusal included (exit `2`).
 - `actuator search SPEC.yaml --out DIR` — Hyperparameter search with Optuna.
 - `actuator agent-docs [--json]` — Print this reference.
 
@@ -74,6 +76,7 @@ distillation, merging, and refusal removal with paired before/after Verdict.
   - `--preserve-kl BETA`: Live-batch KL preservation anchor via LoRA `disable_adapter()`.
   - `--replay-mix PATH:RATIO`: Deterministic replay dataset mixing (`0 < ratio < 1`).
   - `--adaptive-kl TARGET`: Multiplicative dual controller steering KL toward `TARGET`.
+  - `--agem`: Project conflicting task gradients orthogonal to the active KL/retain anchor (A-GEM).
   - `--early-stop`: Stop early on dev-loss plateau via TRL `EarlyStoppingCallback` (`select_best`, `patience=3`).
 
 ## RL Environments & Rewards (prompt-only rows or an environment as `DATA`)
@@ -110,8 +113,8 @@ training:
   max_length: 2048
   per_device_train_batch_size: 2
   gradient_accumulation_steps: 4
-  save_steps: 100                  # rolling checkpoints ON by default
-  save_total_limit: 2
+  save_steps: 50                   # rolling checkpoints ON by default: every 50 steps, or a quarter of a run under 200 steps; 0 turns them off
+  save_total_limit: 2              # default: the 2 latest checkpoints kept
 eval_mode: fast                    # fast | strict | none
 strict_gate: false
 export_mode: adapter               # adapter | merged
@@ -188,6 +191,8 @@ def agent_docs_data() -> dict[str, Any]:
         ],
         "more_commands": [
             "abliterate",
+            "compress",
+            "convert",
             "data",
             "serve",
             "stop",
@@ -206,6 +211,7 @@ def agent_docs_data() -> dict[str, Any]:
             "--preserve-kl",
             "--replay-mix",
             "--adaptive-kl",
+            "--agem",
             "--early-stop",
         ],
         "rl_environments": {
@@ -229,11 +235,18 @@ def agent_docs_data() -> dict[str, Any]:
         "sdk": [
             "actuator.train",
             "actuator.run",
+            "actuator.run_pipeline",
             "actuator.evaluate",
             "actuator.eval",
             "actuator.export",
+            "actuator.compress",
+            "actuator.compress_gguf",
+            "actuator.compress_rotate",
+            "actuator.compress_prune",
+            "actuator.check_compatibility",
             "actuator.merge",
             "actuator.abliterate",
+            "actuator.doors.convert.convert_model",
             "actuator.ControlConfig",
             "actuator.attach_control",
             "actuator.LongContextClient",

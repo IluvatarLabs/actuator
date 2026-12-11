@@ -1,180 +1,176 @@
 openapi: 3.1.0
 info:
   title: Actuator Job API
-  description: 'Local and remote-attachable API for Actuator Studio: in-process recipe
-    preview, validation, hardware diagnostics, real-time SSE job streaming, multipart
-    binary uploads, warm adapter-toggled Compare Chat, and 1-click add-on installation.
+  description: 'Local and remote-attachable API for Actuator Studio: in-process recipe preview, validation, hardware
+    diagnostics, real-time SSE job streaming, multipart binary uploads, warm adapter-toggled Compare Chat, and
+    1-click add-on installation.
 
 
-    **Job summary.** Every listing and stream of a job (`GET /v0/jobs`, `GET /v0/jobs/{job_id}`,
-    `POST /v0/jobs`, `GET /v0/projects`, and the job frames of `/v0/events` and `/v0/jobs/{job_id}/stream`)
-    sends the job''s record with:
+    **Job summary.** Every listing and stream of a job (`GET /v0/jobs`, `GET /v0/jobs/{job_id}`, `POST /v0/jobs`,
+    `GET /v0/projects`, and the job frames of `/v0/events` and `/v0/jobs/{job_id}/stream`) sends the job''s record
+    with:
 
 
-    - `outcome`: the held-back verdict of the run''s record, `better`, `same`, `worse`,
-    `no_change`, `too_few` (fewer than 5 rows held back, so no result could be told
-    apart from chance), `generation_warning` (also when the record''s gate saw answers
-    that do not end properly and there is no held-back comparison) or `nothing_compared`;
-    a search''s, its record''s result: `qualified`, `not_qualified`, `indeterminate`
-    or `failed`; `unverified` when the record does not verify (a file it rests on
-    changed after the run wrote it, or the record cannot be read); `null` until the
-    job has finished, or where it wrote no run record.
+    - `outcome`: the held-back verdict of the run''s record, `better`, `same`, `worse`, `no_change`, `too_few`
+    (fewer than 5 rows held back, so no result could be told apart from chance), `generation_warning` (also when
+    the record''s gate saw answers that do not end properly and there is no held-back comparison) or `nothing_compared`;
+    a pipeline''s, `completed`; a search''s, its record''s result: `qualified`, `not_qualified`, `indeterminate`
+    or `failed`; a conversion''s (`convert`), `passed` (every check it ran passed) or `blocked` (`blocked_by`
+    lists the checks that held its model back: `chat`, `long_context`, `verdict`); `unverified` when the record
+    does not verify (a file it rests on changed after the run wrote it, or the record cannot be read); `null`
+    until the job has finished, or where it wrote no run record.
 
-    - `ended`: `null` while queued or running; else `completed`, `stopped` (Stop and
-    Keep), `cancelled`, `refused` (the command refused before its run began, and wrote
-    why: it logged no step and started no phase but a download that finished), `failed`
-    (it exited with an error, a refusal written after its run began among them, or
-    its process never started) or `lost` (the server stopped while it ran).
+    - `ended`: `null` while queued or running; else `completed`, `stopped` (Stop and Keep), `cancelled`, `refused`
+    (the command refused before its run began, and wrote why: it logged no step and started no phase but a download
+    that finished), `failed` (it exited with an error, a refusal written after its run began among them, or its
+    process never started), `lost` (the server stopped while it ran) or, for a conversion, `paused` (it was paused,
+    saved its place and can be resumed in place, `POST /v0/jobs/{job_id}/resume`).
 
-    - `stopped_at`: where a job that `failed` after its run began, or was `stopped`
-    and kept, stopped, `{"phase", "step", "total_steps"}`: the phase it was in (`download`,
-    `measure_original`, `train`, `measure_trained`, `save`, `export`; `null` where
-    it stopped between phases) and its last logged step and planned steps, each `null`
-    where it did not record it; `null` otherwise. Why a failed job stopped is its
-    refusal record (`GET /v0/jobs/{job_id}/documents`), where it wrote one.
+    - `stopped_at`: where a job that `failed` after its run began, or was `stopped` and kept, stopped, `{"phase",
+    "step", "total_steps"}`: the phase it was in (`download`, `measure_original`, `train`, `measure_trained`,
+    `save`, `export`; `null` where it stopped between phases) and its last logged step and planned steps, each
+    `null` where it did not record it; `null` otherwise; a conversion''s, for one that ended before its checks
+    did, adds `convert` (as in `progress`), its `phase` the stage or check it was in. Why a failed job stopped
+    is its refusal record (`GET /v0/jobs/{job_id}/documents`), where it wrote one.
 
-    - `model`: `true` when the job ended (`completed` or `stopped`) keeping a model,
-    the one chat, export and judging use: a run''s, the folder its record names (its
-    export, or what its gate held back); a search''s, its chosen try''s export; a
-    merge''s or a refusal removal''s, the model it wrote; `false` otherwise.
+    - `model`: `true` when the job ended (`completed` or `stopped`) keeping a model, the one chat, export and
+    judging use: a run''s, the folder its record names (its export, or what its gate held back); a search''s,
+    its chosen try''s export; a merge''s, refusal removal''s, rotation''s, pruning''s, or pipeline''s, the model
+    it wrote; a conversion''s, the model it rebuilt once its checks have reported (held back from export where
+    one blocked it); `false` otherwise.
 
-    - `counts`: `{"n", "better", "same", "worse", "held_back"}`, the held-back rows
-    of the verified record that were judged (`n`) and how they came out, and how many
-    the run held back (`held_back`, more than `n` when a fixed sample of them was
-    judged; `null` when the record does not say); `null` otherwise.
+    - `model_adapter`: `true` when that model is a LoRA adapter alone (no `config.json` of its own), which a pipeline
+    merges onto its original (a `merge` stage) before it shrinks it; `false` otherwise.
 
-    - `progress`: a running job''s `{"step", "total_steps", "fraction", "loss", "eta_seconds",
-    "phase", "download"}` from the rows it logged, each `null` until logged (`eta_seconds`
-    is the run''s own estimate from its measured step rate, cleared to `null` once
-    training steps finish so post-training scoring never shows a stale countdown;
-    `phase` is the newest active phase name such as `download`, `measure_original`,
-    `train`, `measure_trained`, `save` or `export`); `download` is `{"bytes_done",
-    "bytes_total"}` while the run is getting its model (the newest phase it started
-    is `download`), `bytes_total` `0` where nothing was counted (all of it already
-    on this computer, or before the first count), and `null` otherwise; `null` when
-    not running.
+    - `counts`: `{"n", "better", "same", "worse", "held_back"}`, the held-back rows of the verified record that
+    were judged (`n`) and how they came out, and how many the run held back (`held_back`, more than `n` when a
+    fixed sample of them was judged; `null` when the record does not say); `null` otherwise.
 
-    - `artifact`: a completed export''s `{"path", "size_bytes"}` (its one GGUF file,
-    else the folder it wrote); absent otherwise.
+    - `progress`: a running job''s `{"step", "total_steps", "fraction", "loss", "eta_seconds", "phase", "download"}`
+    from the rows it logged, each `null` until logged (`eta_seconds` is the run''s own estimate from its measured
+    step rate, cleared to `null` once training steps finish so post-training scoring never shows a stale countdown;
+    `phase` is the newest active phase name such as `download`, `measure_original`, `train`, `measure_trained`,
+    `save` or `export`; a refusal removal that logs tries rather than steps has `step` and `total_steps` as the
+    try it reached and the tries planned, and `phase` `search`, `save` or `measure_trained`); `download` is `{"bytes_done",
+    "bytes_total"}` while the run is getting its model (the newest phase it started is `download`), `bytes_total`
+    `0` where nothing was counted (all of it already on this computer, or before the first count), and `null`
+    otherwise; `null` when not running. A conversion''s adds `convert`: its stages (`plan`), the stage it is in,
+    its tokens, speed, memory, time left for the stage and the whole run, and the check it is running (`checking`);
+    its `fraction` is of every stage''s tokens and its `step` the stage''s.
 
-    - `resumable`: `true` when a training run''s job has ended and `actuator resume`
-    would resume its run now (it wrote its recipe, has no receipt, and holds a checkpoint
-    written in full), so a `resume` job with `job` set to it starts; `false` otherwise.
-    A `resume` job for a run that cannot resume is refused, saying why, before any
-    process starts.
+    - `artifact`: a completed export''s `{"path", "size_bytes"}` (its one GGUF file, else the folder it wrote;
+    `GET /v0/jobs/{job_id}/artifact` downloads it, a folder as one `.zip`), or a completed pipeline''s (or its
+    `resume`''s) last artifact as its verified receipt names it (`final_artifact`: the smaller copy, or the model
+    it ended on); absent otherwise.
 
-    - `cancel_requested`: `true` from the moment a cancel of a running job is accepted
-    until the job has finished (its process is being ended; `ended` then says how
-    it ended), as `stop_requested` is `true` once Stop and Keep is accepted; absent
-    otherwise. Each is sent at once, in `job.updated` and the job stream''s `status`.
+    - `resumable`: `true` when a training run''s or pipeline''s job has ended and `actuator resume` would resume
+    it now (a training run wrote its recipe, has no receipt, and holds a checkpoint written in full; a pipeline
+    wrote `pipeline.yaml` without a completed receipt), so a `resume` job with `job` set to it starts; for a conversion,
+    when it ended before its checks reported with a place saved, so `POST /v0/jobs/{job_id}/resume` carries it
+    on in place; `false` otherwise. A `resume` job for a run that cannot resume is refused, saying why, before
+    any process starts. `resume_step`: the training step of the checkpoint it would resume from, where the checkpoint''s
+    name says it (`checkpoint-50`); `null` otherwise.
 
-    - `run_number`: the run''s number in its project, `Run 3`, given when the job
-    is created and never changed: one more than the highest that project has ever
-    given, so a number is never given twice, after a run is removed or the server
-    restarts (runs recorded before numbers were kept were numbered once, in the order
-    they were made). Set for every kind a project lists as a run (`train`, `recipe`,
-    `resume`, `search`, `eval`, `merge`, `abliterate`); `null` for the jobs made on
-    a run (`export`, `push`, `generate`, `data-validate`, `data-split`, `data-filter`).
+    - `cancel_requested`: `true` from the moment a cancel of a running job is accepted until the job has finished
+    (its process is being ended; `ended` then says how it ended), as `stop_requested` is `true` once Stop and
+    Keep is accepted; absent otherwise. Each is sent at once, in `job.updated` and the job stream''s `status`.
 
-    - `trains_to_end`: `true` while a training run (`train`, `recipe`, `resume`) runs
-    on a Mac engine method that does not read Stop and Keep (such as DPO, ORPO, or
-    GRPO on MLX; MLX SFT supports Stop and Keep and Resume), so it trains to its end
-    (`POST /v0/jobs/{job_id}/stop` is refused for it); absent otherwise.
+    - `run_number`: the run''s number in its project, `Run 3`, given when the job is created and never changed:
+    one more than the highest that project has ever given, so a number is never given twice, after a run is removed
+    or the server restarts (runs recorded before numbers were kept were numbered once, in the order they were
+    made). Set for every kind a project lists as a run (`train`, `recipe`, `pipeline`, `resume`, `search`, `eval`,
+    `merge`, `abliterate`, `convert`, `steer`, `compress-rotate`, `compress-prune`); `null` for the jobs made
+    on a run (`export`, `push`, `diff`, `generate`, `data-validate`, `data-split`, `data-filter`).
 
+    - `trains_to_end`: `true` while a training run (`train`, `recipe`, `resume`) runs on a Mac engine method that
+    does not read Stop and Keep (such as DPO, ORPO, or GRPO on MLX; MLX SFT supports Stop and Keep and Resume),
+    so it trains to its end (`POST /v0/jobs/{job_id}/stop` is refused for it); absent otherwise.
 
-    **A run outlives its server.** A job''s process keeps running when its server
-    stops without ending it (killed, or crashed), and the next server on the same
-    folder takes it up: it is `running`, with its `progress`, can be stopped and kept
-    or cancelled, and ends as it ends. A job is `lost` only where its process had
-    ended when the next server looked, leaving no exit code, or where a process of
-    it could not be ended; one that ended with its code is finished with that code,
-    at the time it ended. A process is taken up, or signalled, only when it is the
-    job''s own: its start time (and on Linux the boot) are the ones recorded, and
-    its command line names Actuator''s job runner and the job''s own id. On Linux
-    and macOS a job''s training never outlives the job''s process unseen: when that
-    process is ended from outside (a person, or the system for lack of memory), what
-    it started is ended too, the job ends `failed` (or `lost`, for a job taken up)
-    and its log says how it was ended. On Windows Actuator does not yet end what such
-    a process started: its training can go on until it ends by itself, and the job
-    ends `failed` (or `lost`, for a job taken up). Cancel ends the job''s process
-    and everything it started (on Windows only while that process still runs), and
-    on Linux and macOS a job reads `cancelled` only once nothing of it runs.
+    - Optional audit summaries (`safety_audit`, `epistemic`, `redteam`, `surgery`): concise aggregate summaries
+    attached from a verified `receipt.json` only when present (never raw red-team transcripts).
 
 
-    **Refusals.** A refused request answers 400 with `{"error": {"code", "reason"},
-    "refusal"}`. `code` is the refusal''s own: `out_of_memory`, `gated_model`, `hub_denied`,
-    `hub_unreachable`, `offline_missing`, `disk_full`, `columns_unknown`, `reward_needed`,
-    `no_chat_template`, `export_tools_missing`, `ollama_missing`, `ollama_name_taken`
-    (Ollama already has a model of the name asked for, facts `{"names"}`), `ollama_name_invalid`
-    (a name Ollama does not take, facts `{"name"}`), `engine_missing`, `engine_unavailable`
-    (an engine this computer cannot run at all), `addon_missing` (an add-on other
-    than the engine), `model_unsupported` (a model that cannot train the examples
-    or answer as asked), `model_parts_unsupported` (a model with picture or sound
-    parts beside its language model, which the Mac engine cannot train; facts `{"model",
-    "parts"}`, each part `vision` or `audio`), `chat_busy`, `no_model`, `images_unsupported`,
-    `images_in_compare`, `image_unreadable`, `no_original_model`, `thinking_unsupported`,
-    `conversation_full`, `setting_unknown` (a job request holding a field its kind
-    does not take, facts `{"kind", "settings"}`), or `refused` for any other. `refusal`,
-    present where the refusal says more, is its record `{"schema": "actuator.refusal/v1",
-    "code", "message", "facts", "remedies", "plain"}`: `message` is the command line''s
-    sentence; `plain`, present for every code but `refused`, is one sentence for a
-    person using the app, made from the code and facts alone, naming no flag, command,
-    library or file path, and no setting key but the one a `setting_unknown` refusal
-    is about. Each remedy is one of `{"recipe": NAME}`, `{"set": {KEY: VALUE}}`, `{"choose":
-    "model" | "data" | "reward"}`, `{"command": "..."}` or `{"addon": NAME}` (install
-    that add-on: `POST /v0/addons/NAME/install`), an add-on named only where installing
-    it makes the thing work on this computer. A chat stream''s `error` event carries
-    `{"code", "reason"}` and the same `plain`, said of a chat. A job request with
-    a field its kind does not take is refused, naming the field and `GET /v0/jobs/options?kind=KIND`,
-    which lists the ones it takes. What an add-on installs is named by that add-on
-    where something needs it: `merge` (model merging, and a recipe''s `merge_back`),
-    `heretic` (refusal removal), `vllm-export` (vLLM quantization, kept in its own
-    environment), `unsloth` (the Unsloth engine), and `engine` for the Hugging Face
-    sign-in, Hub datasets, lm-eval''s benchmarks and llama.cpp''s tools (GGUF and
-    Ollama exports, on Linux and Apple Silicon Macs, where Actuator fetches them;
-    Actuator does not fetch the export tools on Windows yet, so adding to Ollama and
-    saving the one file are not offered there, and the refusal says so and names no
-    add-on: make the file in WSL). A GGUF export downloads llama.cpp''s tools itself
-    the first time it needs them; `export_tools_missing` has facts `{"tool", "path",
-    "published", "offline"}`, and `error` where that download failed. `offline_missing`
-    has facts `{"variable", "set_in": "Settings"}` when Offline was turned on in Actuator''s
-    settings.
+    **A run outlives its server.** A job''s process keeps running when its server stops without ending it (killed,
+    or crashed), and the next server on the same folder takes it up: it is `running`, with its `progress`, can
+    be stopped and kept or cancelled, and ends as it ends. A job is `lost` only where its process had ended when
+    the next server looked, leaving no exit code, or where a process of it could not be ended; one that ended
+    with its code is finished with that code, at the time it ended. A process is taken up, or signalled, only
+    when it is the job''s own: its start time (and on Linux the boot) are the ones recorded, and its command line
+    names Actuator''s job runner and the job''s own id. On Linux and macOS a job''s training never outlives the
+    job''s process unseen: when that process is ended from outside (a person, or the system for lack of memory),
+    what it started is ended too, the job ends `failed` (or `lost`, for a job taken up) and its log says how it
+    was ended. On Windows Actuator does not yet end what such a process started: its training can go on until
+    it ends by itself, and the job ends `failed` (or `lost`, for a job taken up). Cancel ends the job''s process
+    and everything it started (on Windows only while that process still runs), and on Linux and macOS a job reads
+    `cancelled` only once nothing of it runs.
 
 
-    **Learned facts.** What the server learns from the network (the default model
-    of `GET /v0/models`, the listed models'' fit and the default model in `GET /v0/doctor`
-    (`models`, `default_model`), a named model''s Hub metadata for `POST /v0/train/preview`,
-    and the training engine''s `download_bytes` in `GET /v0/addons`) is learned off
-    the request, once, and kept: a request waits at most two seconds for it and is
-    otherwise answered with `null` in its place (unknown), and `GET /v0/events` sends
-    `models.changed` or `addons.changed` (`{"type", "at"}`) when it arrives, so the
-    screen asks again. With Offline on, the network is not asked.
+    **Refusals.** A refused request answers 400 with `{"error": {"code", "reason"}, "refusal"}`. `code` is the
+    refusal''s own: `out_of_memory`, `gated_model`, `hub_denied`, `hub_unreachable`, `offline_missing`, `disk_full`,
+    `columns_unknown`, `reward_needed`, `no_chat_template`, `export_tools_missing`, `ollama_missing`, `ollama_name_taken`
+    (Ollama already has a model of the name asked for, facts `{"names"}`), `ollama_name_invalid` (a name Ollama
+    does not take, facts `{"name"}`), `engine_missing`, `engine_unavailable` (an engine this computer cannot run
+    at all), `addon_missing` (an add-on other than the engine), `model_unsupported` (a model that cannot train
+    the examples or answer as asked), `model_parts_unsupported` (a model with picture or sound parts beside its
+    language model, which the Mac engine cannot train; facts `{"model", "parts"}`, each part `vision` or `audio`),
+    `chat_busy`, `no_model`, `images_unsupported`, `images_in_compare`, `image_unreadable`, `no_original_model`,
+    `thinking_unsupported`, `conversation_full`, `canary_unscored` (a requested canary, safety, or epistemic check
+    cannot run while evaluation is turned off or set to a mode that does not score it), `steering_invalid` (invalid
+    steering strength, incompatible steering vector dimensions, or a steering artifact outside the server''s runs
+    directory), `setting_unknown` (a job request holding a field its kind does not take, facts `{"kind", "settings"}`),
+    `budget_infeasible` (target VRAM below physical floor), `calibration_eval_overlap` (calibration and evaluation
+    data resolve to the same source), `compat_conflict` (incompatible block options or artifact types), `order_violation`
+    (pipeline stages declared in an invalid sequence), `hardware_unsupported` (target runtime or precision requires
+    hardware this computer does not have), or `refused` for any other. `refusal`, present where the refusal says
+    more, is its record `{"schema": "actuator.refusal/v1", "code", "message", "facts", "remedies", "plain"}`:
+    `message` is the command line''s sentence; `plain`, present for every code but `refused`, is one sentence
+    for a person using the app, made from the code and facts alone, naming no flag, command, library or file path,
+    and no setting key but the one a `setting_unknown` refusal is about. Each remedy is one of `{"recipe": NAME}`,
+    `{"set": {KEY: VALUE}}`, `{"choose": "model" | "data" | "reward"}`, `{"command": "..."}` or `{"addon": NAME}`
+    (install that add-on: `POST /v0/addons/NAME/install`), an add-on named only where installing it makes the
+    thing work on this computer. A chat stream''s `error` event carries `{"code", "reason"}` and the same `plain`,
+    said of a chat. A job request with a field its kind does not take is refused, naming the field and `GET /v0/jobs/options?kind=KIND`,
+    which lists the ones it takes. What an add-on installs is named by that add-on where something needs it: `merge`
+    (model merging, and a recipe''s `merge_back`), `heretic` (opt-in external refusal removal backend), `science`
+    (symbolic math, unit conversion, chemistry, and scientific computation verifiers: SymPy, Pint, RDKit, SciPy),
+    `vllm-export` (vLLM quantization, kept in its own environment), `vllm` (vLLM itself, which the check of a
+    copy made for vLLM runs in; Linux only), `unsloth` (the Unsloth engine), and `engine` for the Hugging Face
+    sign-in, Hub datasets, lm-eval''s benchmarks and llama.cpp''s tools (GGUF and Ollama exports, on Linux and
+    Apple Silicon Macs, where Actuator fetches them; Actuator does not fetch the export tools on Windows yet,
+    so adding to Ollama and saving the one file are not offered there, and the refusal says so and names no add-on:
+    make the file in WSL). A GGUF export downloads llama.cpp''s tools itself the first time it needs them; `export_tools_missing`
+    has facts `{"tool", "path", "published", "offline"}`, and `error` where that download failed. `offline_missing`
+    has facts `{"variable", "set_in": "Settings"}` when Offline was turned on in Actuator''s settings.
 
 
-    **The training engine** is the add-on `engine` (`GET /v0/addons`). Where it is
-    not installed, each request that needs it is refused before any process starts,
-    with code `engine_missing`, facts `{"engine", "for"}` and remedies `[{"addon":
-    "engine"}, {"command": "pip install ..."}]` (pip''s line for the extras this computer''s
-    engine needs, in the form of the README''s install line): every run (`recipe`,
-    `train`, `resume`, `search`), `eval`, `merge`, `abliterate`, `data-filter`, every
-    `export` but the adapter''s, `data-validate` with a `model`, `generate` with the
-    `transformers` backend, the training preview, chat, and the Hugging Face sign-in
-    and Hub search (`/v0/hub/*`). `actuator train` refuses the same way. The add-on''s
-    `ready` is `true` where training can run, even when the add-on is not wholly installed
-    (llama.cpp''s tools, or a library only some features use, still to install); a
-    part still missing is refused where it is needed, naming the add-on.'
-  version: 0.2.5
+    **Learned facts.** What the server learns from the network (the default model of `GET /v0/models`, the listed
+    models'' fit and the default model in `GET /v0/doctor` (`models`, `default_model`), a named model''s Hub metadata
+    for `POST /v0/train/preview`, and the training engine''s `download_bytes` in `GET /v0/addons`) is learned
+    off the request, once, and kept: a request waits at most two seconds for it and is otherwise answered with
+    `null` in its place (unknown), and `GET /v0/events` sends `models.changed` or `addons.changed` (`{"type",
+    "at"}`) when it arrives, so the screen asks again. With Offline on, the network is not asked.
+
+
+    **The training engine** is the add-on `engine` (`GET /v0/addons`). Where it is not installed, each request
+    that needs it is refused before any process starts, with code `engine_missing`, facts `{"engine", "for"}`
+    and remedies `[{"addon": "engine"}, {"command": "pip install ..."}]` (pip''s line for the extras this computer''s
+    engine needs, in the form of the README''s install line): every run (`recipe`, `pipeline`, `train`, `resume`,
+    `search`), `eval`, `merge`, `abliterate`, `convert`, `steer`, `diff`, `data-filter`, every `export` but the
+    adapter''s, `data-validate` with a `model`, `generate` with the `transformers` backend, the training preview,
+    chat, and the Hugging Face sign-in and Hub search (`/v0/hub/*`). `actuator train` refuses the same way. The
+    add-on''s `ready` is `true` where training can run, even when the add-on is not wholly installed (llama.cpp''s
+    tools, or a library only some features use, still to install); a part still missing is refused where it is
+    needed, naming the add-on.'
+  version: 0.3.0
 paths:
   /v0/version:
     get:
       tags:
       - System
       summary: Get Version
-      description: '``{"actuator", "api", "documents", "streaming", "features"}``.
-        ``actuator`` is this
+      description: '``{"actuator", "api", "documents", "streaming", "features"}``. ``actuator`` is this
 
-        product''s version (``actuator-train``''s, installed or in the checkout it
-        runs from), or
+        product''s version (``actuator-train``''s, installed or in the checkout it runs from), or
 
         ``null`` where it cannot be known.'
       operationId: get_version_v0_version_get
@@ -189,32 +185,23 @@ paths:
       tags:
       - System
       summary: Get Doctor
-      description: 'The machine''s diagnostics, ``actuator doctor --json``''s report,
-        with every add-on as
+      description: 'The machine''s diagnostics, ``actuator doctor --json``''s report, with every add-on as
 
-        ``GET /v0/addons`` lists it but without the engine''s ``download_bytes`` (working
-        it out asks
+        ``GET /v0/addons`` lists it but without the engine''s ``download_bytes`` (working it out asks
 
-        the package index), and ``quarantined_jobs``. Each entry of ``engines``, and
-        llama.cpp''s
+        the package index), and ``quarantined_jobs``. Each entry of ``engines``, and llama.cpp''s
 
-        GGUF tools'' ``tools.gguf``, is ``{"reason", "plain"}``: ``reason`` the command
-        line''s,
+        GGUF tools'' ``tools.gguf``, is ``{"reason", "plain"}``: ``reason`` the command line''s,
 
-        ``null`` when ready; ``plain``, where it is not ready, one sentence for a
-        person using the
+        ``null`` when ready; ``plain``, where it is not ready, one sentence for a person using the
 
-        app, true of this computer, naming no flag, command, setting key, library
-        or file path.
+        app, true of this computer, naming no flag, command, setting key, library or file path.
 
-        ``models`` (each listed model''s fit here) and ``default_model`` (``{"id",
-        "revision",
+        ``models`` (each listed model''s fit here) and ``default_model`` (``{"id", "revision",
 
-        "reason", "plain"}``) read each listed model''s files, so they are learned
-        (see the API
+        "reason", "plain"}``) read each listed model''s files, so they are learned (see the API
 
-        description''s learned facts): ``null`` while they are, and ``models.changed``
-        says when
+        description''s learned facts): ``null`` while they are, and ``models.changed`` says when
 
         they arrive.'
       operationId: get_doctor_v0_doctor_get
@@ -245,34 +232,29 @@ paths:
       summary: Get Settings
       description: 'The person''s settings: ``{"offline", "models_folder", "runs_folder",
 
-        "allow_abliteration"}``, each ``{"value", "saved", "set_by", "missing", "pending"}``.
+        "allow_abliteration", "allow_vocab_trim"}``, each ``{"value", "saved", "set_by", "missing",
 
-        ``value`` is what this server uses now (downloads off; where downloaded models
-        are kept;
+        "pending"}``. ``value`` is what this server uses now (downloads off; where downloaded
 
-        where projects and runs are kept; whether refusal removal is unlocked). ``saved``
-        is the
+        models are kept; where projects and runs are kept; whether refusal removal is unlocked;
 
-        person''s choice, ``null`` for the default. ``set_by`` names what decided
-        it where the server
+        whether vocabulary trimming is unlocked). ``saved`` is the person''s choice, ``null`` for
 
-        was started (``HF_HUB_OFFLINE``, ``TRANSFORMERS_OFFLINE``, ``HF_HUB_CACHE``,
+        the default. ``set_by`` names what decided it where the server was started
 
-        ``HUGGINGFACE_HUB_CACHE``, ``HF_HOME``, ``ACTUATOR_HOME``, ``--root``, or
+        (``HF_HUB_OFFLINE``, ``TRANSFORMERS_OFFLINE``, ``HF_HUB_CACHE``,
 
-        ``ACTUATOR_ALLOW_ABLITERATION``), so the saved choice is not read; ``null``
-        otherwise.
+        ``HUGGINGFACE_HUB_CACHE``, ``HF_HOME``, ``ACTUATOR_HOME``, ``--root``,
 
-        ``missing``: the saved folder was not there when the server started, so the
-        default is in
+        ``ACTUATOR_ALLOW_ABLITERATION``, or ``ACTUATOR_ALLOW_VOCAB_TRIM``), so the saved choice is
 
-        use. ``pending``: the saved choice takes effect when the server starts again
-        (always
+        not read; ``null`` otherwise. ``missing``: the saved folder was not there when the server
 
-        ``false`` for ``allow_abliteration``, which takes effect immediately). Nothing
-        in a folder
+        started, so the default is in use. ``pending``: the saved choice takes effect when the
 
-        is ever moved, copied or deleted.'
+        server starts again (always ``false`` for ``allow_abliteration`` and ``allow_vocab_trim``,
+
+        which take effect immediately). Nothing in a folder is ever moved, copied or deleted.'
       operationId: get_settings_v0_settings_get
       responses:
         '200':
@@ -284,17 +266,15 @@ paths:
       tags:
       - System
       summary: Post Settings
-      description: 'Save settings: any of ``offline`` (true or false), ``allow_abliteration``
-        (true or
+      description: 'Save settings: any of ``offline`` (true or false), ``allow_abliteration`` (true or
 
-        false, takes effect immediately without a restart), ``models_folder`` and
-        ``runs_folder``
+        false, takes effect immediately without a restart), ``allow_vocab_trim`` (true or false,
 
-        (a folder''s whole path), ``null`` for the default. Answers as ``GET /v0/settings``.
-        Refused
+        takes effect immediately without a restart), ``models_folder`` and ``runs_folder`` (a
 
-        for a setting ``set_by`` decides, and for a folder that is not there, is not
-        a folder, cannot
+        folder''s whole path), ``null`` for the default. Answers as ``GET /v0/settings``. Refused
+
+        for a setting ``set_by`` decides, and for a folder that is not there, is not a folder, cannot
 
         be written in, or (for projects) already holds files that are not Actuator''s.'
       operationId: post_settings_v0_settings_post
@@ -309,6 +289,33 @@ paths:
       tags:
       - Recipes
       summary: Post Validate
+      description: 'Validate a single-stage training recipe or a linear ``PipelineRecipe`` YAML in-process,
+
+        given as exactly one of ``source_text``, ``source_path`` or ``recipe`` (a catalog id, as
+
+        a ``pipeline`` job takes it). For a ``PipelineRecipe`` (top-level ``stages``), returns
+
+        ``{"ok", "valid", "errors", "warnings", "compat_state", "issues", "stages", "summary",
+
+        "refused"}`` when compatible, and refuses with HTTP 400 and a structured ``refusal``
+
+        record when incompatible or malformed. A request that also gives any of ``model``,
+
+        ``data`` or ``eval_data`` is checked as ``actuator run`` checks it before it starts:
+
+        with those overrides (``data`` as the calibration rows; ``example:<name>`` read as the
+
+        built-in example file), a Hugging Face model id allowed, and the rows a stage needs
+
+        required. Pass optional boolean ``export_anyway`` (``true``) to validate a pipeline whose
+
+        input is a held-back training run (matching ``--export-anyway``). On a valid single-stage
+
+        recipe when ``recipes.compat.validate_recipe_compatibility`` is available, includes
+
+        ``compatibility`` (``{"ok", "state", "canonical_order", "findings", "blocking",
+
+        "warnings"}``) and omits duplicate CLI-worded findings from ``warnings``.'
       operationId: post_validate_v0_validate_post
       responses:
         '200':
@@ -321,22 +328,19 @@ paths:
       tags:
       - Recipes
       summary: Get Recipes
-      description: 'The named recipes ``train`` takes by ``mode`` and ``recipe``,
-        each recipe key with its
+      description: 'The named recipes ``train`` takes by ``mode`` and ``recipe``, each recipe key with its
 
-        flag, and ``catalog``: the recipe catalog''s entries (``actuator recipes``),
-        each with
+        flag, and ``catalog``: the recipe catalog''s entries (``actuator recipes``), each with
 
-        ``path``, the recipe file on this server a ``recipe`` job runs as ``source_path``
-        (``null``
+        ``path``, the recipe file on this server a ``recipe`` job runs as ``source_path`` (``null``
 
-        where its file is missing), ``available`` (whether this computer''s hardware
-        can run it), and
+        where its file is missing), ``available`` (whether this computer''s hardware can run it), and
 
-        ``hardware_note`` (plain reason when unavailable, else ``null``); ``catalog``
-        is ``null``
+        ``hardware_note`` (plain reason when unavailable, else ``null``) and, for a pipeline
 
-        when this install''s catalog cannot be read.'
+        recipe (top-level ``stages``), ``stages``: ``[{"kind", "config"}]`` as its file writes
+
+        them; ``catalog`` is ``null`` when this install''s catalog cannot be read.'
       operationId: get_recipes_v0_recipes_get
       responses:
         '200':
@@ -349,38 +353,27 @@ paths:
       tags:
       - Recipes
       summary: Get Train Options
-      description: 'Every option of ``actuator train`` a request sets, from the command''s
-        own parser:
+      description: 'Every option of ``actuator train`` a request sets, from the command''s own parser:
 
-        ``{"options": [{"name", "flag", "type", "choices", "default", "help", "group"}]}``
-        in the
+        ``{"options": [{"name", "flag", "type", "choices", "default", "help", "group"}]}`` in the
 
-        command''s order. ``name`` is the flag without its dashes, dashes as underscores
-        (``--lora-r``
+        command''s order. ``name`` is the flag without its dashes, dashes as underscores (``--lora-r``
 
-        is ``lora_r``); ``type`` is ``switch`` (true or false), ``choice`` (one of
-        ``choices``),
+        is ``lora_r``); ``type`` is ``switch`` (true or false), ``choice`` (one of ``choices``),
 
-        ``number`` or ``text``; ``default`` is the command''s (``null`` where it has
-        none); ``group`` is
+        ``number`` or ``text``; ``default`` is the command''s (``null`` where it has none); ``group`` is
 
-        the section of ``actuator train --help`` it is listed under. Left out: help,
-        the flags the
+        the section of ``actuator train --help`` it is listed under. Left out: help, the flags the
 
-        server sets itself (``--out``, ``--output``, ``--report``, ``--dry-run``,
-        ``--json``,
+        server sets itself (``--out``, ``--report``, ``--dry-run``, ``--json``,
 
-        ``--overwrite``, ``--live``, ``--new-run-id``) and ``--data`` (the request''s
-        source fields).
+        ``--overwrite``, ``--live``, ``--new-run-id``) and ``--data`` (the request''s source fields).
 
-        ``POST /v0/jobs`` (kind ``train``) and ``POST /v0/train/preview`` take each
-        by its ``name``.
+        ``POST /v0/jobs`` (kind ``train``) and ``POST /v0/train/preview`` take each by its ``name``.
 
-        ``goal`` adds ``choice_words``: each choice in plain words. ``environments``
-        lists the
+        ``goal`` adds ``choice_words``: each choice in plain words. ``environments`` lists the
 
-        built-in environments a run learns in by trying tasks a checker scores (``actuator
-        train
+        built-in environments a run learns in by trying tasks a checker scores (``actuator train
 
         env:NAME``): ``[{"name", "title", "spec", "description", "multi_turn", "max_turns",
 
@@ -399,11 +392,9 @@ paths:
       tags:
       - Jobs
       summary: Get Job Options
-      description: '``GET /v0/train/options``'' list for any job ``kind`` (``train``
-        when not given):
+      description: '``GET /v0/train/options``'' list for any job ``kind`` (``train`` when not given):
 
-        ``{"kind", "options": [...]}``, each option of that kind''s command, by the
-        same rule. A request
+        ``{"kind", "options": [...]}``, each option of that kind''s command, by the same rule. A request
 
         of that kind takes each by its ``name``. An unknown kind is refused.'
       operationId: get_job_options_v0_jobs_options_get
@@ -432,86 +423,67 @@ paths:
       tags:
       - Recipes
       summary: Post Train Preview
-      description: 'What ``actuator train`` would run for this request, without running
-        it: ``{"recipe",
+      description: 'What ``actuator train`` would run for this request, without running it: ``{"recipe",
 
-        "settings", "split", "command", "out", "estimate", "refused", "plan"}``. ``plan``
-        is ``{"engine",
+        "settings", "split", "command", "out", "estimate", "refused", "plan"}``. ``plan`` is ``{"engine",
 
-        "engine_installed", "steps", "quant_4bit", "notes"}``: the engine the run
-        uses here (``actuator``,
+        "engine_installed", "steps", "quant_4bit", "notes"}``: the engine the run uses here (``actuator``,
 
-        ``trl``, ``unsloth`` or ``mlx``; the one the request names, else the one train
-        chooses for this
+        ``trl``, ``unsloth`` or ``mlx``; the one the request names, else the one train chooses for this
 
-        machine), whether it is installed, the run''s step count where the recipe
-        sets one (else
+        machine), whether it is installed, the run''s step count where the recipe sets one (else
 
-        ``null``), the 4-bit scheme that engine takes here (``nf4`` on an NVIDIA GPU,
-        ``affine4`` with
+        ``null``), the 4-bit scheme that engine takes here (``nf4`` on an NVIDIA GPU, ``affine4`` with
 
-        mlx, else ``null``) and train''s own notes, each a sentence in plain words
-        (no flag, command
+        mlx, else ``null``) and train''s own notes, each a sentence in plain words (no flag, command
 
-        or setting key). No time estimate. Hub metadata for uncached models is learned
-        off the
+        or setting key). No time estimate. Hub metadata for uncached models is learned off the
 
-        request (see the API description''s learned facts): this route waits at most
-        two seconds and
+        request (see the API description''s learned facts): this route waits at most two seconds and
 
-        returns ``plan`` and ``estimate`` as ``null`` while metadata is still fetching,
-        then
+        returns ``plan`` and ``estimate`` as ``null`` while metadata is still fetching, then
 
-        publishes ``models.changed`` once cached so a subsequent preview resolves
-        cleanly. When the
+        publishes ``models.changed`` once cached so a subsequent preview resolves cleanly. When the
 
         engine is not installed, ``refused`` is the engine''s refusal (code ``engine_missing``,
 
-        remedy ``{"addon": "engine"}``) and ``plan`` is ``{"engine": <the one named,
-        or null>,
+        remedy ``{"addon": "engine"}``) and ``plan`` is ``{"engine": <the one named, or null>,
 
-        "engine_installed": false, "steps": null, "quant_4bit": null, "notes": []}``.
-        ``estimate``
+        "engine_installed": false, "steps": null, "quant_4bit": null, "notes": []}``. ``estimate``
 
-        is the plan''s memory, ``{"peak_gib", "basis", "toggles", "fit"}``, or ``null``
-        where it
+        is the plan''s memory, ``{"peak_gib", "basis", "toggles", "fit"}``, or ``null`` where it
 
-        cannot be estimated; ``fit`` is the verdict this exact plan gets from the
-        run''s own start-up
+        cannot be estimated; ``fit`` is the verdict this exact plan gets from the run''s own start-up
 
-        check (``launch.check_before_download``, the check that refuses a run that
-        does not fit
+        check (``launch.check_before_download``, the check that refuses a run that does not fit
 
-        before anything downloads): ``{"fit", "peak_gib", "memory_gib", "reason",
-        "basis"}``,
+        before anything downloads): ``{"fit", "peak_gib", "memory_gib", "reason", "basis"}``,
 
-        ``fit`` one of ``fits``, ``fits_low_memory``, ``too_big`` or ``not_checked``,
-        ``peak_gib``
+        ``fit`` one of ``fits``, ``fits_low_memory``, ``too_big`` or ``not_checked``, ``peak_gib``
 
         the figure it compared (each GPU''s share on an NVIDIA machine; also the estimate''s
 
-        ``peak_gib``, so the plan has one peak), ``memory_gib`` what it compared it
-        with (the
+        ``peak_gib``, so the plan has one peak), ``memory_gib`` what it compared it with (the
 
-        smallest GPU the run trains on, or the Mac''s unified memory; ``null`` where
-        not reported),
+        smallest GPU the run trains on, or the Mac''s unified memory; ``null`` where not reported),
 
-        ``reason`` why, and ``basis`` ``"estimated"`` (Actuator''s memory estimate
-        of this plan;
+        ``reason`` why, and ``basis`` ``"estimated"`` (Actuator''s memory estimate of this plan;
 
-        ``"measured"`` is kept for a peak measured on a run of this plan, which no
-        check gives yet),
+        ``"measured"`` is kept for a peak measured on a run of this plan, which no check gives yet),
 
-        ``null`` where no figure was compared. A model that cannot train the examples
-        is refused here
+        ``null`` where no figure was compared. A model that cannot train the examples is refused here
 
-        (code ``model_unsupported``, remedy ``{"choose": "model"}``). Options are
-        named as
+        (code ``model_unsupported``, remedy ``{"choose": "model"}``). Options are named as
 
-        ``GET /v0/train/options`` lists them, beside ``overrides`` (recipe keys);
-        an option the
+        ``GET /v0/train/options`` lists them, beside ``overrides`` (recipe keys); an option the
 
-        command line refuses is refused here with its reason.'
+        command line refuses is refused here with its reason. When
+
+        ``recipes.compat.validate_recipe_compatibility`` is available and a plan was made,
+
+        ``compatibility`` reports how the run''s blocks fit together (blocking findings are also
+
+        promoted to ``refused`` and duplicate findings are omitted from ``plan.notes``).'
       operationId: post_train_preview_v0_train_preview_post
       responses:
         '200':
@@ -524,8 +496,8 @@ paths:
       tags:
       - Projects
       summary: Get Projects
-      description: 'The projects, newest active first: ``{"projects": [{..., "job_ids",
-        "jobs"}]}``. ``jobs`` is
+      description: 'The projects, newest active first: ``{"projects": [{..., "job_ids", "jobs"}]}``. ``jobs``
+        is
 
         the project''s jobs, newest first, each a job summary (see the API description).'
       operationId: get_projects_v0_projects_get
@@ -552,8 +524,7 @@ paths:
       tags:
       - Jobs
       summary: Get Jobs
-      description: 'Every job, newest first (``project`` filters by project): ``{"jobs":
-        [<job summary>],
+      description: 'Every job, newest first (``project`` filters by project): ``{"jobs": [<job summary>],
 
         "quarantined"}``. A job summary is described in the API description.'
       operationId: get_jobs_v0_jobs_get
@@ -582,91 +553,116 @@ paths:
       tags:
       - Jobs
       summary: Post Jobs
-      description: 'Start a job: 201 with its job summary. ``kind`` is one of ``recipe``,
-        ``train``,
+      description: 'Start a job: 201 with its job summary. ``kind`` is one of ``recipe``, ``pipeline``,
 
-        ``resume``, ``search``, ``eval``, ``merge``, ``abliterate``, ``export``, ``push``,
+        ``train``, ``resume``, ``search``, ``eval``, ``merge``, ``abliterate``, ``convert``,
+
+        ``steer``, ``diff``, ``compress-rotate``, ``compress-prune``, ``export``, ``push``,
+
         ``generate``,
 
-        ``data-validate``, ``data-split``, ``data-filter``. Every option of the kind''s
-        command is a field
+        ``data-validate``, ``data-split``, ``data-filter``. Every option of the kind''s command is a field
 
-        named as ``GET /v0/jobs/options?kind=`` lists it: a switch is ``true`` or
-        ``false`` (``false``
+        named as ``GET /v0/jobs/options?kind=`` lists it: a switch is ``true`` or ``false`` (``false``
 
-        writes ``--no-X`` where the command has it), a list repeats a flag that takes
-        several,
+        writes ``--no-X`` where the command has it), a list repeats a flag that takes several,
 
-        ``null`` leaves it unset; ``train`` also takes ``mode``, ``recipe``, ``overrides``
-        (recipe keys),
+        ``null`` leaves it unset; ``train`` also takes ``mode``, ``recipe``, ``overrides`` (recipe keys),
 
-        ``more_sources`` and ``mix_weights``. ``export``, ``push`` and ``eval`` take
-        ``job``, a
+        ``more_sources`` and ``mix_weights``. ``pipeline`` runs a linear multi-stage recipe from
 
-        finished job''s id, in place of ``artifact``: the model that job saved; an
-        ``eval`` given
+        ``recipe`` (file path or catalog id), ``source_path``, or ``source_text`` and seals its
 
-        ``job`` and no ``against`` judges it against the model its run started from
-        (refused with
+        stages into an ``actuator.pipeline/v1`` receipt; its ``data``, ``eval_data`` and
 
-        code ``no_original_model`` when that cannot be told); a LoRA adapter kept
-        alone is judged
+        ``calibration_data`` (and an ``eval``''s) take ``example:<name>``, read as the built-in
 
-        on that original, merged as its export would be. A model its run''s gate held
-        back is
+        example file. ``compress-rotate`` (offline SpinQuant
 
-        exported or pushed only with ``export_anyway: true`` (``--export-anyway``),
-        the person''s
+        rotation) and ``compress-prune`` (structural REAP MoE expert pruning) take ``model`` (a
 
-        own choice; asked for by ``job`` without it, it is refused before any process
-        starts.
+        local model directory or Hugging Face Hub ID) and require the isolated ``vllm-export``
+
+        add-on (refused with ``addon_missing`` naming ``{"addon": "vllm-export"}`` when absent).
+
+        A ``pipeline`` with a check of a copy made for vLLM (an ``eval`` stage whose runtime, its
+
+        own or the last ``export``''s before it, is ``vllm``), an ``eval`` comparing such a copy,
+
+        and a ``resume`` of such a pipeline are refused before any process starts where neither
+
+        vLLM nor compressed-tensors is installed (``addon_missing`` naming ``{"addon": "vllm"}``,
+
+        the add-on offered on Linux only).
+
+        ``export`` accepts local model directories or Hugging Face Hub IDs; ``eval`` accepts local
+
+        model directories, single ``.gguf`` files, or Hugging Face Hub IDs. ``export``, ``push``,
+
+        ``eval`` and ``diff`` take ``job``, a finished job''s id, in place of ``artifact``: the model that job
+        saved; an ``eval`` given
+
+        ``job`` and no ``against`` judges it against the model its run started from (refused with
+
+        code ``no_original_model`` when that cannot be told); a LoRA adapter kept alone is judged
+
+        on that original, merged as its export would be. A model its run''s gate held back is
+
+        exported or pushed only with ``export_anyway: true`` (``--export-anyway``), the person''s
+
+        own choice; asked for by ``job`` without it, it is refused before any process starts. A
+
+        converted model whose checks did not all pass or whose record does not verify is refused
+
+        for ``export`` and ``push`` unconditionally (whether named by ``job`` or by ``artifact``).
 
         ``resume`` takes ``job``, a job whose
 
-        summary says ``resumable``. The request is checked by the command line''s
-        own parser
+        summary says ``resumable``. The request is checked by the command line''s own parser
 
-        before any process starts; one it refuses is refused with its reason. ``generate``
-        from
+        before any process starts; one it refuses is refused with its reason. ``generate`` from
 
-        documents alone: ``documents`` (a file or folder), ``backend`` (``ollama``
-        or ``transformers``),
+        documents alone: ``documents`` (a file or folder), ``backend`` (``ollama`` or ``transformers``),
 
-        ``model``, ``endpoint`` (Ollama''s) and ``count`` (questions per document),
-        with
+        ``model``, ``endpoint`` (Ollama''s) and ``count`` (questions per document), with
 
-        ``max_new_tokens`` 4096 unless given. A job the training engine is needed
-        for (see the API
+        ``max_new_tokens`` 4096 unless given. A job the training engine is needed for (see the API
 
-        description) is refused before any process starts when the engine is not installed
-        (code
+        description) is refused before any process starts when the engine is not installed (code
 
-        ``engine_missing``, naming ``{"addon": "engine"}``); a GGUF export without
-        llama.cpp''s
+        ``engine_missing``, naming ``{"addon": "engine"}``); an ``eval`` that is only the
 
-        tools, likewise, where offline mode keeps the export from downloading them
-        itself (code
+        ``quantized`` comparison of an MLX model on an Apple Silicon Mac needs only the Mac engine
+
+        (mlx-lm runs both of its passes); a GGUF export without llama.cpp''s
+
+        tools, likewise, where offline mode keeps the export from downloading them itself (code
 
         ``export_tools_missing``). A GGUF export of a whole model
 
-        with a converter of the person''s own needs no engine. Adding to Ollama (``ollama``)
-        where
+        with a converter of the person''s own needs no engine. Adding to Ollama (``ollama``) where
 
         Ollama is not installed is refused before any process starts (code ``ollama_missing``),
 
-        and under a name Ollama already has, unless ``ollama_replace`` is ``true``
-        (code
+        and under a name Ollama already has, unless ``ollama_replace`` is ``true`` (code
 
-        ``ollama_name_taken``, facts ``{"names"}``); the export asks Ollama again
-        just before it
+        ``ollama_name_taken``, facts ``{"names"}``); the export asks Ollama again just before it
 
-        adds the model, so a model added under that name meanwhile is not replaced
-        either.
+        adds the model, so a model added under that name meanwhile is not replaced either.
 
-        ``abliterate`` jobs are locked by default and refused (code ``abliteration_locked``)
-        until
+        ``abliterate`` jobs are locked by default and refused (code ``abliteration_locked``) until
 
-        ``allow_abliteration`` is enabled in ``POST /v0/settings``.'
+        ``allow_abliteration`` is enabled in ``POST /v0/settings``. Vocabulary trimming
+
+        (``trim_vocab`` on ``export`` or ``compress`` jobs, ``export.trim_vocab`` in ``recipe``,
+
+        ``pipeline`` or ``train`` overrides, ``resume`` of a run whose recipe enables
+
+        ``export.trim_vocab``, or ``search`` specs / base recipes enabling ``export.trim_vocab``)
+
+        is locked by default and refused (code ``vocab_trim_locked``) until ``allow_vocab_trim``
+
+        is enabled in ``POST /v0/settings``.'
       operationId: post_jobs_v0_jobs_post
       responses:
         '201':
@@ -704,39 +700,33 @@ paths:
       tags:
       - Jobs
       summary: Delete Job
-      description: 'Remove the job and every job made from it, each with its folder:
-        an ``export``,
+      description: 'Remove the job and every job made from it, each with its folder: an ``export``,
 
-        ``push`` or ``eval`` whose request named it by ``job``, or, naming no listed
-        job, whose
+        ``push``, ``eval`` or ``diff`` whose request named it by ``job``, or, naming no listed job, whose
 
-        model (its ``source``) is in its report folder (the innermost, where report
-        folders
+        model (its ``source``) is in its report folder (the innermost, where report folders
 
-        nest), then each made from those. A run made from it (``again_from``, a ``resume``,
-        a
+        nest), then each made from those. A run made from it (``again_from``, a ``resume``, a
 
         merge) stays. All of them go, or none where one folder cannot be moved
 
-        aside (refused, naming it); ``job.removed`` is sent for each removed, and
-        a folder that
+        aside (refused, naming it); ``job.removed`` is sent for each removed, and a folder that
 
-        could not be wholly deleted after is named in a refusal (the server deletes
-        it when it
+        could not be wholly deleted after is named in a refusal (the server deletes it when it
 
-        next starts). Refused (409) while the job itself, any job made from it, or
-        another active
+        next starts). Refused (409) while the job itself, any job made from it, or another active
 
-        job using its files is queued or running, and (400) where a job''s folder
-        in the server''s
+        job using its files is queued or running, and (400) where a job''s folder in the server''s
 
-        folder is a link, which only the person can judge. A job whose report folder
-        is outside the
+        folder is a link, which only the person can judge. A job whose report folder is outside the
 
-        server''s folder (its request''s ``out``, as an export saved elsewhere) leaves
-        that folder and
+        server''s folder (its request''s ``out``, as an export saved elsewhere) leaves that folder and
 
-        every file in it, ``artifact.path`` among them, where it is.'
+        every file in it, ``artifact.path`` among them, where it is. Refused (400, code ``in_use``)
+
+        where a finished pipeline that resumed it keeps its smaller copy or model in its folder
+
+        (a resumed pipeline names the steps its first run finished where that run wrote them).'
       operationId: delete_job_v0_jobs__job_id__delete
       parameters:
       - name: job_id
@@ -784,28 +774,27 @@ paths:
       tags:
       - Jobs
       summary: Post Stop Job
-      description: 'Stop and Keep: the run stops at the end of its step, keeps its
-        model and judges it as
+      description: 'Stop and Keep: the run stops at the end of its step, keeps its model and judges it as
 
-        a finished run is judged (``stop_requested`` true; it ends ``stopped``). Refused
-        until the
+        a finished run is judged (``stop_requested`` true; it ends ``stopped``). A conversion
 
-        run has logged its first training step (its ``progress.step`` is ``null``
-        until then;
+        (kind ``convert``) pauses instead: it is sent SIGTERM once, finishes its step, saves its
 
-        cancel it instead), for a job that trains no single model, and for a Mac engine
-        run whose
+        place and ends ``paused`` (``stop_requested`` true), and ``POST /v0/jobs/{id}/resume``
 
-        method trains to its end without Stop and Keep (``trains_to_end``; MLX SFT
-        supports Stop
+        carries it on; refused before its first logged step, and on Windows. Refused until the
+
+        run has logged its first training step (its ``progress.step`` is ``null`` until then;
+
+        cancel it instead), for a job that trains no single model, and for a Mac engine run whose
+
+        method trains to its end without Stop and Keep (``trains_to_end``; MLX SFT supports Stop
 
         and Keep). Asked once training has ended (the run is judging or saving
 
-        its model), it changes nothing: ``stop_requested`` stays false, the job''s
-        log says so,
+        its model), it changes nothing: ``stop_requested`` stays false, the job''s log says so,
 
-        and the run ends ``completed``, as it does where the stop came during its
-        last step.'
+        and the run ends ``completed``, as it does where the stop came during its last step.'
       operationId: post_stop_job_v0_jobs__job_id__stop_post
       parameters:
       - name: job_id
@@ -826,6 +815,77 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /v0/jobs/{job_id}/resume:
+    post:
+      tags:
+      - Jobs
+      summary: Post Resume Job
+      description: 'Carry on a conversion (kind ``convert``) whose summary says ``resumable``, in place: the
+
+        same job, run number and report folder, its command run again, which continues from the
+
+        last place it saved (``actuator convert`` continues when run again on the same
+
+        ``--out``). Its summary comes back ``queued``. A training run resumes as a new run
+
+        instead (``POST /v0/jobs``, kind ``resume``); any other kind, a job not yet ended, and a
+
+        conversion with nothing saved to carry on from are refused.'
+      operationId: post_resume_job_v0_jobs__job_id__resume_post
+      parameters:
+      - name: job_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Job Id
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v0/convert/plan:
+    post:
+      tags:
+      - Jobs
+      summary: Post Convert Plan
+      description: 'What a conversion (``POST /v0/jobs`` kind ``convert``, the same fields) would do here,
+
+        without doing it: ``{"plan", "refused", "command"}``. ``plan`` is ``actuator convert
+
+        --dry-run``''s own JSON (the model''s layers and what each becomes, the stages and their
+
+        tokens, the data, the memory estimate against this computer''s free graphics-card memory,
+
+        ``fits``), run in a process of its own: it reads only the model''s configuration.
+
+        ``refused`` is the refusal record where it would be refused before it starts (code
+
+        ``out_of_memory`` where its estimate does not fit the free memory, with a smaller model
+
+        and the lighter settings that fit as remedies; also where a pass size the request forced,
+
+        ``micro_batch``, is over the free memory, which the dry run itself refuses on any device
+
+        whose free memory is known, with the largest size that fits as the remedy; and for a
+
+        failure the command line does not name as a refusal, with its last line); ``command``
+
+        the line it would run.'
+      operationId: post_convert_plan_v0_convert_plan_post
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
   /v0/jobs/{job_id}/log:
     get:
       tags:
@@ -864,6 +924,7 @@ paths:
       tags:
       - Jobs
       summary: Get Job Metrics
+      description: The job's logged progress rows (``metrics.jsonl``; a conversion's ``progress.jsonl``).
       operationId: get_job_metrics_v0_jobs__job_id__metrics_get
       parameters:
       - name: job_id
@@ -899,41 +960,57 @@ paths:
       summary: Get Job Documents
       description: 'The job''s records: ``{"receipt", "gate_plain", "search", "tries",
 
-        "refusal", "recipe"}``. ``gate_plain`` is the run''s check in plain words,
-        for a person
+        "refusal", "recipe"}`` (plus ``"convert"`` for a ``convert`` job: its ``manifest``,
 
-        using the app, made from its record''s own fields: what was compared, on how
-        many
+        ``chat_check``, ``niah``, ``gates``, ``verdict`` and ``kernels``). ``receipt`` holds either
 
-        examples, what it found, and what that means for exporting (it passed or did
-        not pass the
+        a training run receipt (``actuator.receipt/v1``) or a multi-stage pipeline receipt
 
-        export check; whether it can be exported, or its export was held back), naming
-        no
+        (``actuator.pipeline/v1``), each verified with its ``integrity_problems`` list.
+
+        ``gate_plain`` is the run''s check in plain words, for a person
+
+        using the app, made from its record''s own fields: what was compared, on how many
+
+        examples, what it found, and what that means for exporting (it passed or did not pass the
+
+        export check; whether it can be exported, or its export was held back), naming no
 
         statistic, flag or setting key; a string wherever the run wrote a record (``receipt``),
 
-        saying so where the record does not verify, and ``null`` where it wrote none.
-        ``tries`` lists a finished
+        saying so where the record does not verify, and ``null`` where it wrote none. ``tries`` lists a finished
 
         search''s tries from its record, ``[{"number",
 
-        "settings", "score", "status", "reason", "duplicate_of", "report"}]`` (``settings``:
-        the try''s
+        "settings", "score", "status", "reason", "duplicate_of", "report"}]`` (``settings``: the try''s
 
-        chosen values; ``score``: its score on the dev rows; ``report``: its report
-        folder); ``null``
+        chosen values; ``score``: its score on the dev rows; ``report``: its report folder); ``null``
 
-        until the search has written its record, which it does when it ends. ``search``
-        carries
+        until the search has written its record, which it does when it ends. ``search`` carries
 
-        ``plain``, the search''s result in the plain sentences ``actuator explain``
-        gives, where its
+        ``plain``, the search''s result in the plain sentences ``actuator explain`` gives, where its
 
-        record can be read. ``receipt.ship_gate.reason`` is the command line''s reason
-        with its
+        record can be read. ``receipt.ship_gate.reason`` is the command line''s reason with its
 
-        flags left out (the run''s ``receipt.json`` keeps the command line''s words).'
+        flags left out (the run''s ``receipt.json`` keeps the command line''s words). ``quantized``
+
+        is the comparison of a smaller copy with its full model (``actuator.quantized/v1``, the
+
+        ``quantized.json`` an ``eval`` with ``quantized``, a pipeline''s ``eval`` stage, or a GGUF
+
+        export wrote), with its ``integrity_problems``; ``null`` where there is none.
+
+        ``pipeline`` is a pipeline''s (or its ``resume``''s) steps, ``{"name", "model",
+
+        "calibration_data", "eval_data", "final_artifact", "final_artifact_kind", "stages":
+
+        [{"index", "stage_id", "kind", "config", "state", "output_artifact",
+
+        "artifact_kind"}]}`` (``state``: ``waiting``, ``running``, ``done``, ``failed``,
+
+        ``stopped``, or ``resumed`` where a resume took it from the first run); ``null`` for any
+
+        other job.'
       operationId: get_job_documents_v0_jobs__job_id__documents_get
       parameters:
       - name: job_id
@@ -959,116 +1036,163 @@ paths:
       tags:
       - Export
       summary: Get Job Export Options
-      description: 'Whether this job''s model may be exported here, and the ways to
-        export it:
+      description: 'Whether this job''s model may be exported here, and the ways to export it:
 
-        ``{"state", "reason", "main", "more", "ollama"}``. The model is the one the
-        job kept (the job
+        ``{"state", "reason", "main", "more", "ollama"}``. The model is the one the job kept (the job
 
-        summary''s ``model``: a run''s export or what its gate held back, a search''s
-        chosen try''s).
+        summary''s ``model``: a run''s export or what its gate held back, a search''s chosen try''s).
 
-        ``state`` is ``ready``; ``held`` (the run''s gate held its export back; each
-        request exports
+        ``state`` is ``ready``; ``held`` (the run''s gate held its export back; each request exports
 
-        the model the run scored, and ``reason`` says why); ``unverified`` (the run''s
-        record does not
+        the model the run scored, and ``reason`` says why); ``blocked`` (a conversion whose checks held
 
-        verify, so nothing is offered); or ``no_model`` (unfinished, or no model kept).
+        its model back: nothing is offered, and ``reason`` names the checks); ``unverified`` (the
+
+        run''s record does not verify, so nothing is offered); or ``no_model`` (unfinished, or no model kept).
         ``reason`` is
 
-        sentences, in plain words, on every state: on a held run the gate''s; then,
-        where a way out
+        sentences, in plain words, on every state: on a held run the gate''s; then, where a way out
 
-        is not offered here, why: a LoRA adapter kept alone is made one model with
-        its original
+        is not offered here, why: a LoRA adapter kept alone is made one model with its original
 
-        only where the training engine is installed, Actuator does not fetch the export
-        tools for
+        only where the training engine is installed, Actuator does not fetch the export tools for
 
-        this computer, or Ollama is not installed; ``null`` when ready and nothing
-        is missing. On a
+        this computer, or Ollama is not installed; ``null`` when ready and nothing is missing. On a
 
-        held run ``reason`` is the run''s check in plain words (``gate_plain`` of
-        its documents).
+        held run ``reason`` is the run''s check in plain words (``gate_plain`` of its documents).
 
-        ``main`` is the ways out (Add to Ollama, where Ollama is installed; Save the
-        File small
+        ``main`` is the ways out (Add to Ollama, where Ollama is installed; Save the File small
 
-        ``q4_k_m`` and full ``f16``), offered on Linux and Apple Silicon Macs, where
-        Actuator
+        ``q4_k_m`` and full ``f16``), offered on Linux and Apple Silicon Macs, where Actuator
 
-        fetches llama.cpp''s export tools (the export downloads them the first time);
-        Actuator does
+        fetches llama.cpp''s export tools (the export downloads them the first time); Actuator does
 
-        not fetch them on Windows yet, so adding to Ollama and saving the one file
-        are not offered
+        not fetch them on Windows yet, so adding to Ollama and saving the one file are not offered
 
         there (make the file in WSL). On a held
 
         run each entry''s ``command`` is the line Export Anyway runs (with ``--export-anyway``),
 
-        and its ``request`` is sent with ``export_anyway: true`` for it; ``more``
-        every other type
+        and its ``request`` is sent with ``export_anyway: true`` for it; ``more`` every other type
 
         ``actuator export`` writes on this machine:
 
-        the other GGUF types, MLX (full, 4-bit, 8-bit) on Apple silicon, the LoRA
-        adapter where the
+        the other GGUF types (including dynamic VRAM-budgeted GGUF with assistant-dense imatrix),
 
-        run kept one, torchao''s schemes where torchao is installed and llm-compressor''s
-        where its
+        MLX (full, 4-bit, 8-bit, plus mixed 4/6-bit and MXFP4 when mlx-lm is installed) on Apple
 
-        environment is. For a LoRA adapter kept alone (a run''s ``export-adapter``,
-        the default), the
+        silicon, the LoRA adapter where the run kept one, torchao''s schemes where torchao is
 
-        adapter is always offered and every other way only where the training engine
-        is installed,
+        installed and llm-compressor''s (including FP8_BLOCK and AutoRound W4A16) where its
 
-        ``actuator export`` merging it onto its original first (on the NVIDIA GPUs
-        where there are
+        environment is. For a LoRA adapter kept alone (a run''s ``export-adapter``, the default), the
 
-        any, else in this computer''s memory), the merged 16-bit Hugging Face model
-        itself
+        adapter is always offered and every other way only where the training engine is installed,
+
+        ``actuator export`` merging it onto its original first (on the NVIDIA GPUs where there are
+
+        any, else in this computer''s memory), the merged 16-bit Hugging Face model itself
 
         (``merged``) among them. Each entry is ``{"id", "label", "request",
 
-        "size_bytes", "command"}``: ``request`` is the ``POST /v0/jobs`` body that
-        starts it,
+        "size_bytes", "command"}``: ``request`` is the ``POST /v0/jobs`` body that starts it,
 
-        ``size_bytes`` the file''s size worked out from the model''s parameter count
-        and the type''s
+        ``size_bytes`` the file''s size worked out from the model''s parameter count and the type''s
 
-        bits per weight (an estimate; the adapter''s is exact), ``null`` where it
-        cannot be worked
+        bits per weight (an estimate; the adapter''s is exact), ``null`` where it cannot be worked
 
-        out, and ``command`` the same export as an ``actuator export`` line (without
-        ``--out``,
+        out, and ``command`` the same export as an ``actuator export`` line (without ``--out``,
 
-        which the job is given when it starts). Add to Ollama''s ``request.ollama``
-        is a name for
+        which the job is given when it starts). Add to Ollama''s ``request.ollama`` is a name for
 
         this run alone: its project''s name and its ``run_number``, which never changes
 
-        (``sample-3``), or ``actuator-`` and the job id''s first 8 characters where
-        the project''s
+        (``sample-3``), or ``actuator-`` and the job id''s first 8 characters where the project''s
 
-        name has no letter or digit Ollama takes; never a name Ollama already has
-        (then the next
+        name has no letter or digit Ollama takes; never a name Ollama already has (then the next
 
         free number after it, ``sample-3-2``). ``ollama`` is ``{"installed", "names"}``:
 
-        whether Ollama is on this computer, and the models it already has (``ollama
-        list``; empty
+        whether Ollama is on this computer, and the models it already has (``ollama list``; empty
 
-        where it is not installed or does not answer). Ollama replaces a model whose
-        name it
+        where it is not installed or does not answer). Ollama replaces a model whose name it
 
-        already has, so ``POST /v0/jobs`` refuses such a name (code ``ollama_name_taken``,
-        facts
+        already has, so ``POST /v0/jobs`` refuses such a name (code ``ollama_name_taken``, facts
 
         ``{"names"}``) unless the request carries ``ollama_replace: true``.'
       operationId: get_job_export_options_v0_jobs__job_id__export_options_get
+      parameters:
+      - name: job_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Job Id
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v0/jobs/{job_id}/quality:
+    get:
+      tags:
+      - Export
+      summary: Get Job Quality
+      description: 'How the GGUF files a finished job made compare with the full-size model they were
+
+        made from: an ``export`` job''s own files, or the file a training run''s recipe exported
+
+        itself (``export.format: gguf``, in the run''s ``export-gguf``). ``{"state", "reason",
+
+        "files", "fit", "rows", "vocab_trimmed"}``: ``state`` is ``judged`` (``actuator export``
+
+        compared each smaller file with the full-size model on the examples the run held back, its
+
+        record''s digest holds and every file it compared has the bytes it compared), ``not_judged``
+
+        (no comparison was made: too little held-back text, ``--no-judge``, or a model of no run),
+
+        ``unverified`` (the record, or a file it compared, changed after it was written: no figure
+
+        is given, ``reason`` says so), or ``none`` (the job made no GGUF file, or has not
+
+        finished). ``files`` is each GGUF file, ``{"file", "path", "size_bytes"}``, and where
+
+        judged its ``type``, ``kld_mean`` (mean KL divergence from the full-size model),
+
+        ``delta_ppl`` (perplexity change), ``top_token_agreement`` (how often both pick the same
+
+        next token, a fraction), ``rows``, ``prompt_tokens_per_second`` and
+
+        ``generated_tokens_per_second`` (``llama-bench`` on this computer), each ``null`` where
+
+        not measured. ``fit`` is, for a file sized to fit (``--target-vram``, ``--max-kld``),
+
+        ``{"target_bytes", "total_bytes", "file_bytes", "kv_bytes", "context", "kv_quant",
+
+        "alloc_mode", "calibration_mode", "measured_kld"}``: the memory asked for and what the
+
+        file, its conversations of ``context`` tokens and llama.cpp''s working memory come to, as
+
+        worked out before it was written, from the comparison''s sealed record; ``null`` for any
+
+        other file and where no comparison was written. ``vocab_trimmed`` is ``true`` when
+
+        vocabulary trimming (``--trim-vocab``) was applied (removed words cannot be generated on
+
+        unrelated topics, and any comparison covers only the kept vocabulary). Reading a file''s
+
+        identity the first time reads the whole file, on threads of the route''s own, so a page
+
+        asking for many exports at once never holds up the server''s other routes.'
+      operationId: get_job_quality_v0_jobs__job_id__quality_get
       parameters:
       - name: job_id
         in: path
@@ -1113,34 +1237,146 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/HTTPValidationError'
+  /v0/jobs/{job_id}/diff:
+    get:
+      tags:
+      - Jobs
+      summary: Get Job Diff
+      description: 'Return the digest-verified ``actuator.diff/v1`` model-diff report for ``job_id``
+
+        (either a ``diff`` job itself or a run with a computed diff report), including
+
+        ``integrity_problems`` (empty when valid, non-empty if the file was modified). Returns
+
+        404 when no diff has been computed yet.'
+      operationId: get_job_diff_v0_jobs__job_id__diff_get
+      parameters:
+      - name: job_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Job Id
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v0/jobs/{job_id}/artifact:
+    get:
+      tags:
+      - Export
+      summary: Get Job Artifact
+      description: 'A completed export''s files, to save: its one GGUF file as it is, else its folder as
+
+        one `.zip` made as it is sent (each file stored as it is). Either way `Content-Length` is
+
+        known before the first byte, so a download cut short (the export removed meanwhile, a
+
+        file changed) ends short of it and the browser says it failed. Sent whole, never in
+
+        part: there is no `Range` (`Accept-Ranges: none`), so a download that stopped starts
+
+        again from the app''s Download. `Content-Disposition: attachment` names it after its
+
+        project, run and form. Nothing but the export''s own files is ever sent: refused where
+
+        its folder, or anything in it, is a link or not a regular file, and each file is opened
+
+        once without following a link and must be the very file listed, which is then read from
+
+        that open file alone. Besides the key''s header or cookie, a ticket (`?ticket=`,
+
+        `POST /v0/jobs/{job_id}/artifact/ticket`) lets a browser that cannot send the key fetch
+
+        it, once. Refused (400) for a job that is not an export, or that ended without its
+
+        files; 409 while it runs; 404 where its files are gone.'
+      operationId: get_job_artifact_v0_jobs__job_id__artifact_get
+      parameters:
+      - name: job_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Job Id
+      responses:
+        '200':
+          description: The export's one GGUF file, or its folder as one .zip
+          content:
+            application/octet-stream: {}
+            application/zip: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
+  /v0/jobs/{job_id}/artifact/ticket:
+    post:
+      tags:
+      - Export
+      summary: Post Job Artifact Ticket
+      description: 'A ticket for the download of export `job_id` (`GET /v0/jobs/{job_id}/artifact`):
+
+        `{"ticket", "url", "expires_in", "name", "size_bytes"}`. A browser''s own download (a
+
+        link it follows) cannot send the key''s header, and the key in an address would stay in
+
+        its history and any proxy''s log, so the app asks for a ticket with the key and the
+
+        browser fetches `url` (this server''s path, the ticket in it): good for that download
+
+        alone, once, within `expires_in` seconds, and kept in memory only. Refused as the
+
+        download is, before a ticket is made.'
+      operationId: post_job_artifact_ticket_v0_jobs__job_id__artifact_ticket_post
+      parameters:
+      - name: job_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Job Id
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+        '422':
+          description: Validation Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HTTPValidationError'
   /v0/events:
     get:
       tags:
       - Streaming
       summary: Stream Global Events
-      description: 'Server-sent events for the whole server: ``connected`` with ``{"jobs",
-        "projects",
+      description: 'Server-sent events for the whole server: ``connected`` with ``{"jobs", "projects",
 
-        "quarantined"}`` (each job a job summary), then every change as it happens:
-        ``job.created`` and
+        "quarantined"}`` (each job a job summary), then every change as it happens: ``job.created`` and
 
-        ``job.updated`` with ``{"type", "at", "job": <job summary>}``, ``job.removed``
-        with ``{"type",
+        ``job.updated`` with ``{"type", "at", "job": <job summary>}``, ``job.removed`` with ``{"type",
 
-        "at", "id"}``, ``project.renamed`` with ``{"type", "at", "from", "to"}``,
-        an add-on install''s
+        "at", "id"}``, ``project.renamed`` with ``{"type", "at", "from", "to"}``, an add-on install''s
 
-        ``addon.*`` events, and ``models.changed`` and ``addons.changed`` with ``{"type",
-        "at"}`` when
+        ``addon.*`` events, and ``models.changed`` and ``addons.changed`` with ``{"type", "at"}`` when
 
-        the default model or the engine''s download size has been learned and differs
-        from what was
+        the default model or the engine''s download size has been learned and differs from what was
 
-        kept (ask ``GET /v0/models`` or ``GET /v0/addons`` again). A running job''s
-        progress is looked
+        kept (ask ``GET /v0/models`` or ``GET /v0/addons`` again). A running job''s progress is looked
 
-        at every second and sent as ``job.updated`` when it moved. A comment line
-        keeps a quiet
+        at every second and sent as ``job.updated`` when it moved. A comment line keeps a quiet
 
         connection open every 15 seconds.'
       operationId: stream_global_events_v0_events_get
@@ -1155,16 +1391,13 @@ paths:
       tags:
       - Streaming
       summary: Stream Job
-      description: 'Server-sent events for one job: ``status`` (``{"job": <job summary>}``)
-        whenever its status,
+      description: 'Server-sent events for one job: ``status`` (``{"job": <job summary>}``) whenever its status,
 
-        outcome, how it ended or its progress changes; ``log``, ``metric``, ``phase``
-        and
+        outcome, how it ended or its progress changes; ``log``, ``metric``, ``phase``,
 
-        ``completion`` rows as they are written; ``done`` (``{"job": <job summary>}``)
-        when it has
+        ``completion``, and ``surgery.trial`` rows as they are written; ``done``
 
-        finished; ``deleted`` when it is removed.'
+        (``{"job": <job summary>}``) when it has finished; ``deleted`` when it is removed.'
       operationId: stream_job_v0_jobs__job_id__stream_get
       parameters:
       - name: job_id
@@ -1254,17 +1487,13 @@ paths:
       tags:
       - Models
       summary: Get Models
-      description: 'The model catalog (``actuator/ui/models.json``) with ``device``
-        (``cuda``, ``mps`` or
+      description: 'The model catalog (``actuator/ui/models.json``) with ``device`` (``cuda``, ``mps`` or
 
-        ``cpu``), ``gpu_memory_gib`` and ``default``, ``{"id", "revision", "reason"}``:
-        the listed
+        ``cpu``), ``gpu_memory_gib`` and ``default``, ``{"id", "revision", "reason"}``: the listed
 
-        model that trains best here by the memory estimate, among those that can train
-        text
+        model that trains best here by the memory estimate, among those that can train text
 
-        examples, and why, in plain words; ``id`` ``null`` where none can, and every
-        field
+        examples, and why, in plain words; ``id`` ``null`` where none can, and every field
 
         ``null`` while it is being learned (see the API description''s learned facts).'
       operationId: get_models_v0_models_get
@@ -1382,14 +1611,11 @@ paths:
       tags:
       - Cache
       summary: Get Cache
-      description: 'The downloaded models: ``{"cache", "size_bytes", "models", "disks"}``,
-        each of ``models``
+      description: 'The downloaded models: ``{"cache", "size_bytes", "models", "disks"}``, each of ``models``
 
-        ``{"id", "path", "size_bytes", "revisions", "downloaded"}``: ``path`` is the
-        model''s folder
+        ``{"id", "path", "size_bytes", "revisions", "downloaded"}``: ``path`` is the model''s folder
 
-        in the cache, ``revisions`` its commits, newest first, and ``downloaded``
-        those whose
+        in the cache, ``revisions`` its commits, newest first, and ``downloaded`` those whose
 
         weight files are all there.'
       operationId: get_cache_v0_cache_get
@@ -1416,14 +1642,11 @@ paths:
       tags:
       - Data
       summary: Post Data Preview
-      description: 'The first rows of ``source`` (a file on this computer, a shipped
-        example
+      description: 'The first rows of ``source`` (a file on this computer, a shipped example
 
-        ``example:<name>`` as ``actuator train --data`` takes it, or a Hub dataset
-        id) or of
+        ``example:<name>`` as ``actuator train --data`` takes it, or a Hub dataset id) or of
 
-        ``source_text`` (the rows themselves, named by ``source_name``), with the
-        columns found and
+        ``source_text`` (the rows themselves, named by ``source_name``), with the columns found and
 
         how each would be used.'
       operationId: post_data_preview_v0_data_preview_post
@@ -1438,22 +1661,23 @@ paths:
       tags:
       - Chat
       summary: Get Chat Info
-      description: 'What chat knows of a model before loading it: ``{"artifact", "is_adapter",
-        "base_model",
+      description: 'What chat knows of a model before loading it: ``{"artifact", "is_adapter", "base_model",
 
-        "images", "thinking": {"offered", "trained"}, "warm", "context_length"}``.
-        ``images`` is true
+        "images", "thinking": {"offered", "trained"}, "steering", "reversible_surgery", "warm",
 
-        only where the model takes pictures (a saved processor); ``context_length``
-        is the context the
+        "context_length"}``. ``images`` is true only where the model takes pictures (a saved
 
-        model declares (``max_position_embeddings``), ``null`` where it declares none
-        or it cannot be
+        processor); ``steering`` holds ``{"artifact", "preset", "default_strength", "layers",
 
-        read. Refused with code ``engine_missing`` when the training engine is not
-        installed, and
+        "model"}`` when chatting with a steering artifact (else ``null``); ``reversible_surgery``
 
-        ``no_model`` when the job has no model or is unfinished.'
+        is true when chatting with a reversible surgery adapter; ``context_length`` is the context
+
+        the model declares (``max_position_embeddings``), ``null`` where it declares none or it
+
+        cannot be read. Refused with code ``engine_missing`` when the training engine is not
+
+        installed, and ``no_model`` when the job has no model or is unfinished.'
       operationId: get_chat_info_v0_chat_get
       parameters:
       - name: artifact
@@ -1501,39 +1725,33 @@ paths:
       tags:
       - Chat
       summary: Post Chat Stream
-      description: 'One chat turn as server-sent events: ``meta``, ``delta`` (``{"side":
-        "trained", "delta"}``),
+      description: 'One chat turn as server-sent events: ``meta``, ``delta`` (``{"side": "trained", "delta"}``),
 
-        then ``done`` with ``{"message", "usage"}``, or ``error`` with ``{"code",
-        "reason", "plain"}``
+        then ``done`` with ``{"message", "usage"}``, or ``error`` with ``{"code", "reason", "plain"}``
 
-        (``plain``, where the code has one, the refusal record''s sentence for a person
-        using the
+        (``plain``, where the code has one, the refusal record''s sentence for a person using the
 
         app, true of a chat). The body:
 
-        ``artifact`` or ``job_id``, ``messages`` (instructions are a leading ``system``
-        message; a
+        ``artifact`` or ``job_id``, ``messages`` (instructions are a leading ``system`` message; a
 
-        picture is an ``{"type": "image_url", "image_url": {"url": "data:image/...;base64,..."}}``
-        part
+        picture is an ``{"type": "image_url", "image_url": {"url": "data:image/...;base64,..."}}`` part
 
-        beside a ``text`` part, answered by the model''s image-text chat as ``actuator
-        chat --image``
+        beside a ``text`` part, answered by the model''s image-text chat as ``actuator chat --image``
 
-        answers it), ``temperature``, ``max_tokens`` (unset: the model''s own longest
-        answer, at least
+        answers it), ``temperature``, ``max_tokens`` (unset: the model''s own longest answer, at least
 
-        1024, cut to what the context leaves) and ``thinking`` (unset: the run''s
-        own setting, where the
+        1024, cut to what the context leaves), ``thinking`` (unset: the run''s own setting, where the
 
-        template has the switch). ``usage`` is ``{"prompt_tokens", "completion_tokens",
+        template has the switch), and optional ``steering`` (``{"artifact", "strength"}`` with
 
-        "tokens_per_second", "first_token_seconds"}``: the conversation''s tokens
-        as sent to the model
+        ``strength`` finite in ``[-3.0, 3.0]`` and ``artifact`` confined inside the server''s runs
 
-        this turn, the answer''s, its speed after the first token, and the wait for
-        the first; each
+        directory, applied via a forward hook with zero model reload). ``usage`` is ``{"prompt_tokens", "completion_tokens",
+
+        "tokens_per_second", "first_token_seconds"}``: the conversation''s tokens as sent to the model
+
+        this turn, the answer''s, its speed after the first token, and the wait for the first; each
 
         ``null`` where not measured. Codes (also a refusal''s ``error.code``): ``engine_missing``,
 
@@ -1541,8 +1759,8 @@ paths:
 
         ``image_unreadable``, ``no_original_model``, ``thinking_unsupported``, ``conversation_full``,
 
-        ``out_of_memory`` and the other codes of the API description, ``refused``
-        for any other refusal,
+        ``steering_invalid``, ``out_of_memory`` and the other codes of the API description, ``refused`` for any
+        other refusal,
 
         ``defect`` for a failure with no plain sentence.'
       operationId: post_chat_stream_v0_chat_stream_post
@@ -1557,27 +1775,27 @@ paths:
       tags:
       - Chat
       summary: Post Chat Compare Stream
-      description: 'The trained model and its original side by side, as server-sent
-        events: ``meta``,
+      description: 'The trained model and its original side by side, as server-sent events: ``meta``,
 
-        ``delta`` events with ``side`` ``base`` and ``trained``, ``side_done`` with
-        ``{"side",
+        ``delta`` events with ``side`` ``base`` and ``trained``, ``side_done`` with ``{"side",
 
         "content", "usage"}`` as each side finishes, then ``done`` with ``{"message",
 
-        "original_reply", "instant_toggle", "usage": {"trained", "base"}}`` (each
-        ``usage`` as
+        "original_reply", "instant_toggle", "usage": {"trained", "base"}}`` (each ``usage`` as
 
-        ``/v0/chat/stream``''s), or ``error`` with ``{"code", "reason", "plain", "side"}``
-        (as
+        ``/v0/chat/stream``''s), or ``error`` with ``{"code", "reason", "plain", "side"}`` (as
 
-        ``/v0/chat/stream``''s, naming the side that failed so an already-finished
-        side stays intact).
+        ``/v0/chat/stream``''s, naming the side that failed so an already-finished side stays intact).
 
         ``original_messages`` is the original''s own conversation (default: ``messages``);
 
-        ``compare_model`` names another original. With ``"only": "base"`` only the
-        original is
+        ``compare_model`` names another original; optional ``steering`` (``{"artifact", "strength"}``
+
+        with ``strength`` in ``[-3.0, 3.0]``, confined inside the server''s runs directory) applies
+
+        live steering to the trained/steered column while the original column runs unsteered (zero
+
+        model reload). With ``"only": "base"`` only the original is
 
         asked: ``base`` deltas, then ``done`` with ``{"original_reply", "instant_toggle",
 
@@ -1596,47 +1814,35 @@ paths:
       tags:
       - Add-ons
       summary: Get Addons
-      description: 'Every add-on: ``{"addons": [{"name", "title", "description", "category",
-        "installed",
+      description: 'Every add-on: ``{"addons": [{"name", "title", "description", "category", "installed",
 
         "version", "status", "available", "unavailable_reason", "locked", "locked_reason",
 
         "packages", "install_id", "error"}]}``, the training
 
-        engine first (``name`` ``engine``), whose entry adds ``for`` (the machine
-        it is chosen for, in
+        engine first (``name`` ``engine``), whose entry adds ``for`` (the machine it is chosen for, in
 
-        plain words) and ``download_bytes`` (what installing it downloads now: the
-        packages not
+        plain words) and ``download_bytes`` (what installing it downloads now: the packages not
 
-        installed, at the wheel this Python takes, resolved by uv against the package
-        index, plus
+        installed, at the wheel this Python takes, resolved by uv against the package index, plus
 
-        llama.cpp''s tools, a file the index lists without its size sized as its server
-        answers for
+        llama.cpp''s tools, a file the index lists without its size sized as its server answers for
 
-        it; ``0`` when installed; ``null`` where it cannot be worked out, while it
-        is being learned,
+        it; ``0`` when installed; ``null`` where it cannot be worked out, while it is being learned,
 
         and with Offline on: see the API description''s learned facts) and
 
-        ``ready`` (this computer trains now, as a plan''s ``engine_installed`` says,
-        even where a part
+        ``ready`` (this computer trains now, as a plan''s ``engine_installed`` says, even where a part
 
-        of the engine that training does not use, such as llama.cpp''s tools, is not
-        installed). Its
+        of the engine that training does not use, such as llama.cpp''s tools, is not installed). Its
 
-        ``packages`` are this machine''s requirements, platform markers kept. ``heretic``
-        and
+        ``packages`` are this machine''s requirements, platform markers kept. ``heretic`` and
 
-        ``vllm-export`` each install in an environment of their own beside this one
-        (heretic''s
+        ``vllm-export`` each install in an environment of their own beside this one (heretic''s
 
-        Optuna below 5 cannot share the engine''s search; llm-compressor''s pins cannot
-        share
+        Optuna below 5 cannot share the engine''s search; llm-compressor''s pins cannot share
 
-        Actuator''s), as the installer''s ``--with-heretic`` and ``--with-llmcompressor``
-        do, with this
+        Actuator''s), as the installer''s ``--with-heretic`` and ``--with-llmcompressor`` do, with this
 
         environment''s torch.'
       operationId: get_addons_v0_addons_get
@@ -1653,14 +1859,11 @@ paths:
       summary: Post Addon Install
       description: 'Install an add-on in the background: ``{"addon", "status", "already_installed",
 
-        "install_id"}``. ``engine`` installs this machine''s engine (with uv where
-        it is found, else pip)
+        "install_id"}``. ``engine`` installs this machine''s engine (with uv where it is found, else pip)
 
-        and llama.cpp''s GGUF converter and ``llama-quantize`` at the pinned release,
-        checksums checked.
+        and llama.cpp''s GGUF converter and ``llama-quantize`` at the pinned release, checksums checked.
 
-        ``heretic`` is refused (code ``addon_locked``) while ``allow_abliteration``
-        is disabled.'
+        ``heretic`` is refused (code ``addon_locked``) while ``allow_abliteration`` is disabled.'
       operationId: post_addon_install_v0_addons__name__install_post
       parameters:
       - name: name
@@ -1686,8 +1889,7 @@ paths:
       tags:
       - Add-ons
       summary: Stream Addon Install
-      description: 'An add-on install''s progress as server-sent events (its output
-        lines, then how it
+      description: 'An add-on install''s progress as server-sent events (its output lines, then how it
 
         ended).'
       operationId: stream_addon_install_v0_addons__name__stream_get
@@ -1716,6 +1918,7 @@ components:
       properties:
         file:
           type: string
+          format: binary
           contentMediaType: application/octet-stream
           title: File
         project:
@@ -1762,6 +1965,73 @@ components:
       - msg
       - type
       title: ValidationError
+    PipelineReceipt:
+      title: PipelineReceipt
+      type: object
+      description: Sealed multi-stage pipeline receipt (`actuator.pipeline/v1`) written to `receipt.json` upon
+        completing a linear pipeline recipe.
+      required:
+      - schema
+      - model
+      - final_artifact
+      - final_artifact_kind
+      - stages
+      - completed_at
+      properties:
+        schema:
+          type: string
+          const: actuator.pipeline/v1
+        name:
+          anyOf:
+          - type: string
+          - type: 'null'
+        model:
+          type: string
+        calibration_data:
+          anyOf:
+          - type: string
+          - type: 'null'
+        eval_data:
+          anyOf:
+          - type: string
+          - type: 'null'
+        compat:
+          type: object
+        final_artifact:
+          type: string
+        final_artifact_kind:
+          type: string
+        reference_16bit:
+          anyOf:
+          - type: string
+          - type: 'null'
+        stages:
+          type: array
+          items:
+            type: object
+            properties:
+              index:
+                type: integer
+              stage_id:
+                type: string
+              kind:
+                type: string
+              status:
+                type: string
+              receipt_path:
+                type: string
+              receipt_sha256:
+                type: string
+              output_artifact:
+                type: string
+              artifact_kind:
+                type: string
+        completed_at:
+          type: string
+        integrity_problems:
+          type: array
+          items:
+            type: string
   securitySchemes:
     bearerAuth:
       type: http

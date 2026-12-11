@@ -132,16 +132,19 @@ backward multiplies its gradient by the one the loss receives.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import inspect
+import math
 import types
+import weakref
 from typing import Any
 
 import torch
 
 from actuator.errors import ActuatorDefect
 
-__all__ = ["fused_token_nll", "install"]
+__all__ = ["fused_chunked_kl_loss", "fused_token_nll", "install"]
 
 _ROW_BYTES = 1024
 """Bytes of logits per vocabulary entry one chunk may hold: 512 positions of 16-bit logits or 256
@@ -154,11 +157,42 @@ _BLOCK = 4096
 """Vocabulary entries one step of the kernel reads."""
 
 _KERNEL: Any = None
-"""The Triton kernel, built on the first :func:`install` that gets as far as running it."""
+"""The Triton CE kernel, built on the first :func:`install` that gets as far as running it."""
+
+_KL_KERNEL: Any = None
+"""The Triton fused CE+KL kernel, built lazily on the first fused preservation KL call."""
 
 _DONE = "TRL's chunked cross-entropy runs"
 
 _DPO_DONE = "TRL's chunked DPO log-probabilities run"
+
+
+@contextlib.contextmanager
+def _eval_mode(module: Any, *, walks: Any = None):
+    if (
+        walks is not None
+        and hasattr(walks, "of")
+        and getattr(walks, "model", None) in (None, module)
+    ):
+        all_modules = walks.of(module).modules
+    elif hasattr(module, "modules"):
+        all_modules = module.modules()
+    else:
+        all_modules = (module,)
+    flipped = [m for m in all_modules if getattr(m, "training", False) is True]
+    for m in flipped:
+        m.training = False
+    try:
+        yield
+    finally:
+        for m in flipped:
+            m.training = True
+
+
+def _as_device_divisor(value: Any, device: Any) -> Any:
+    if isinstance(value, torch.Tensor):
+        return value.to(device=device, dtype=torch.float32).reshape(()).clamp_min(1.0)
+    return torch.tensor(float(max(value, 1)), dtype=torch.float32, device=device)
 
 
 def _softcap_of(target: Any) -> float:
@@ -211,6 +245,11 @@ def install(trainer: Any) -> dict[str, Any]:
             "this trainer defines a custom compute_loss_func that reads model logits, so "
             "fused_loss leaves TRL's loss in place"
         )
+    if getattr(trainer, "label_smoother", None) is not None:
+        return _inactive(
+            "this trainer uses a label_smoother that reads model logits, so "
+            "fused_loss leaves TRL's loss in place"
+        )
     target = _causal(trainer.model)
     problem = _head_problem(target, _DONE)
     if problem is not None:
@@ -235,14 +274,23 @@ def install(trainer: Any) -> dict[str, Any]:
     dtype, problem = _logits_dtype(args, head.weight, _DONE, softcap=softcap)
     if problem is not None:
         return _inactive(problem)
-    rows = _ROW_BYTES // dtype.itemsize
+    rows = max(1, _ROW_BYTES // dtype.itemsize)
+    kl_rows = max(1, (_ROW_BYTES // 2) // dtype.itemsize)
     config = getattr(target, "config", None)
     text_config = (
         config.get_text_config() if config is not None and hasattr(config, "get_text_config") else config
     )
+    original_forward = None
+    try:
+        original_forward = inspect.getclosurevars(previous.__func__).nonlocals.get(
+            "original_forward"
+        )
+    except Exception:  # noqa: BLE001 - best-effort closure lookup
+        original_forward = None
+    trainer_ref = weakref.ref(trainer)
     from trl.trainer.sft_trainer import _ChunkedCELMHeadOutput
 
-    def forward(
+    def _actuator_fused_ce_forward(
         self: Any,
         input_ids: Any = None,
         attention_mask: Any = None,
@@ -252,7 +300,12 @@ def install(trainer: Any) -> dict[str, Any]:
         output_router_logits: Any = None,
         **kwargs: Any,
     ) -> Any:
-        if not self.training or (labels is None and shift_labels is None):
+        if (
+            not self.training
+            or not torch.is_grad_enabled()
+            or head.weight.requires_grad
+            or (labels is None and shift_labels is None)
+        ):
             return previous(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
@@ -267,23 +320,129 @@ def install(trainer: Any) -> dict[str, Any]:
         kwargs.pop("use_cache", None)
         if output_router_logits is None:
             output_router_logits = getattr(text_config, "output_router_logits", False)
-        decoder_kwargs = {"output_router_logits": True} if output_router_logits else {}
-        outputs = self.base_model(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            use_cache=False,
-            **decoder_kwargs,
-            **kwargs,
+        decoder_kwargs = dict(kwargs)
+        decoder_kwargs["input_ids"] = input_ids
+        decoder_kwargs["attention_mask"] = attention_mask
+        decoder_kwargs["use_cache"] = False
+        decoder_kwargs["return_dict"] = True
+        if output_router_logits:
+            decoder_kwargs["output_router_logits"] = True
+        outputs = self.base_model(**decoder_kwargs)
+
+        tr = trainer_ref()
+        anchor = getattr(tr, "_actuator_preserve_anchor", None) if tr is not None else None
+        step = int(getattr(getattr(tr, "state", None), "global_step", 0)) if tr is not None else 0
+        use_fused_kl = (
+            self.training
+            and torch.is_grad_enabled()
+            and not head.weight.requires_grad
+            and tr is not None
+            and bool(getattr(tr, "_actuator_fused_kl_active", False))
+            and anchor is not None
+            and anchor.config.fused
+            and anchor.should_apply(step)
         )
-        loss, correct, entropy, counted = _loss(
-            outputs.last_hidden_state,
-            head.weight,
-            labels,
-            shift_labels,
-            num_items_in_batch,
-            rows,
-            softcap=softcap,
-        )
+
+        if use_fused_kl:
+            ref_decoder_kwargs = {
+                k: v
+                for k, v in decoder_kwargs.items()
+                if k
+                not in (
+                    "past_key_values",
+                    "output_router_logits",
+                    "output_hidden_states",
+                    "output_attentions",
+                    "use_cache",
+                    "return_dict",
+                )
+            }
+            ref_decoder_kwargs["use_cache"] = False
+            ref_decoder_kwargs["output_router_logits"] = False
+            ref_decoder_kwargs["return_dict"] = True
+            resolved_ref = getattr(tr, "_actuator_preserve_ref_model", None)
+            if resolved_ref is None:
+                resolved_ref = getattr(tr, "ref_model", None)
+            accelerator = getattr(tr, "accelerator", None)
+            if resolved_ref is not None:
+                ref_unwrapped = (
+                    accelerator.unwrap_model(resolved_ref)
+                    if accelerator is not None and hasattr(accelerator, "unwrap_model")
+                    else getattr(resolved_ref, "module", resolved_ref)
+                )
+                ref_causal = _causal(ref_unwrapped)
+                ref_head_weight = _output_head(ref_causal).weight
+                with _eval_mode(ref_causal), torch.no_grad():
+                    ref_out = ref_causal.base_model(**ref_decoder_kwargs)
+            else:
+                live_model = getattr(tr, "_actuator_live_model", None)
+                pol_model = live_model if live_model is not None else tr.model
+                unwrapped = (
+                    accelerator.unwrap_model(pol_model)
+                    if accelerator is not None and hasattr(accelerator, "unwrap_model")
+                    else getattr(pol_model, "module", pol_model)
+                )
+                ref_head_weight = None
+                walks = getattr(tr, "_actuator_lean_step", None)
+                if walks is not None and walks.can_fast_disable_adapters(unwrapped):
+                    adapter_ctx = walks.fast_disable_adapters(unwrapped)
+                else:
+                    adapter_ctx = unwrapped.disable_adapter()
+                eval_target = (
+                    pol_model
+                    if walks is not None and getattr(walks, "model", None) in (None, pol_model)
+                    else self
+                )
+                with adapter_ctx, _eval_mode(eval_target, walks=walks), torch.no_grad():
+                    ref_out = self.base_model(**ref_decoder_kwargs)
+
+            h_pol = outputs.last_hidden_state
+            h_ref = ref_out.last_hidden_state
+            try:
+                if h_ref.shape != h_pol.shape:
+                    raise ActuatorDefect(
+                        f"fused preservation KL received mismatched hidden-state shapes: "
+                        f"policy {tuple(h_pol.shape)} vs reference {tuple(h_ref.shape)}"
+                    )
+                if h_ref.device != h_pol.device:
+                    h_ref = h_ref.to(h_pol.device)
+                if ref_head_weight is not None and ref_head_weight.device != h_pol.device:
+                    ref_head_weight = ref_head_weight.to(h_pol.device)
+                loss, correct, entropy, counted, kl_sum_scaled, kl_counted = _loss_with_kl(
+                    h_pol,
+                    h_ref,
+                    head.weight,
+                    labels,
+                    shift_labels,
+                    attention_mask,
+                    num_items_in_batch,
+                    kl_rows,
+                    kl_coef=anchor.kl_coef,
+                    temperature=anchor.config.temperature,
+                    direction=anchor.config.direction,
+                    kl_ignore_index=anchor.config.ignore_index,
+                    softcap=softcap,
+                    ref_weight=ref_head_weight,
+                )
+            finally:
+                del h_ref, ref_out
+            anchor.record_fused_kl(
+                kl_sum_scaled,
+                kl_counted,
+                step=step,
+                kl_coef=anchor.kl_coef,
+            )
+        else:
+            loss, correct, entropy, counted = _loss(
+                outputs.last_hidden_state,
+                head.weight,
+                labels,
+                shift_labels,
+                num_items_in_batch,
+                rows,
+                softcap=softcap,
+            )
+
         aux_loss = None
         if output_router_logits and getattr(outputs, "router_logits", None) is not None:
             from transformers.models.mixtral.modeling_mixtral import load_balancing_loss_func
@@ -318,8 +477,19 @@ def install(trainer: Any) -> dict[str, Any]:
         )
 
     # TRL's forward carries the model's own signature for generate's checks.
-    forward.__signature__ = inspect.signature(previous.__func__)
-    target.forward = types.MethodType(forward, target)
+    _actuator_fused_ce_forward.__signature__ = inspect.signature(previous.__func__)
+    _actuator_fused_ce_forward._actuator_original_forward = original_forward
+    target.forward = types.MethodType(_actuator_fused_ce_forward, target)
+    trainer._actuator_fused_loss_active = True
+    existing_anchor = getattr(trainer, "_actuator_preserve_anchor", None)
+    if existing_anchor is not None:
+        from actuator.control.preserve import can_use_fused_kl
+
+        trainer._actuator_fused_kl_active = can_use_fused_kl(
+            trainer,
+            existing_anchor,
+            ref_model=getattr(trainer, "_actuator_preserve_ref_model", None),
+        )
     return {"active": True, "modules": 1, "why_not": None, "softcap": softcap or None}
 
 
@@ -354,11 +524,17 @@ def _head_problem(target: Any, done: str) -> str | None:
     text = (
         config.get_text_config() if config is not None and hasattr(config, "get_text_config") else config
     )
-    logit_scale = getattr(text, "logit_scale", None)
-    if isinstance(logit_scale, (int, float)) and logit_scale != 1.0:
-        return (
-            f"the model declares logit_scale={logit_scale}, which fused_loss does not apply; {done}"
-        )
+    for scale_attr in ("logit_scale", "logits_scaling", "output_multiplier"):
+        scale_val = getattr(text, scale_attr, None)
+        if (
+            not isinstance(scale_val, bool)
+            and isinstance(scale_val, (int, float))
+            and float(scale_val) != 1.0
+        ):
+            return (
+                f"the model declares {scale_attr}={scale_val}, which fused_loss does not apply; "
+                f"{done}"
+            )
     weight = head.weight
     if weight.dim() != 2:
         return f"the output head weight is not 2-dimensional; {done}"
@@ -530,12 +706,12 @@ def fused_token_nll(
     matching dtype (or convertible via ``to(hidden.dtype)``), and 1-D ``targets`` ``[positions]``.
     """
     global _KERNEL
+    full_weight = weight.full_tensor() if hasattr(weight, "full_tensor") else weight
     positions = hidden.size(0)
     if positions == 0:
         return torch.empty((0,), dtype=torch.float32, device=hidden.device)
     if _KERNEL is None:
         _KERNEL = _build_kernel()
-    full_weight = weight.full_tensor() if hasattr(weight, "full_tensor") else weight
     vocab = full_weight.size(0)
     w = full_weight if full_weight.dtype == hidden.dtype else full_weight.to(hidden.dtype)
     rows = max(1, _ROW_BYTES // hidden.dtype.itemsize)
@@ -803,3 +979,847 @@ def _build_kernel() -> Any:
                 tl.store(out + 2 * count + position, (best == target).to(tl.float32))
 
     return cross_entropy_rows
+
+
+def _loss_with_kl(
+    h_pol: Any,
+    h_ref: Any,
+    weight: Any,
+    labels: Any,
+    shift_labels: Any,
+    attention_mask: Any,
+    num_items: Any,
+    rows: int,
+    *,
+    kl_coef: float,
+    temperature: float = 1.0,
+    direction: str = "forward",
+    kl_ignore_index: int = -100,
+    softcap: float = 0.0,
+    ref_weight: Any = None,
+) -> tuple[Any, Any, Any, Any, Any, Any]:
+    """Fused chunked ``CE + beta * T^2 * KL`` plus TRL counts and unnormalized scaled KL sum."""
+    if weight.requires_grad:
+        raise ActuatorDefect(
+            "_loss_with_kl requires a frozen output head (weight.requires_grad=False); "
+            "use fused_chunked_kl_loss for trainable output heads"
+        )
+    if labels is None and shift_labels is None:
+        raise ValueError("_loss_with_kl requires labels or shift_labels")
+    if shift_labels is None:
+        targets = torch.nn.functional.pad(labels, (0, 1), value=-100)[..., 1:]
+        if kl_ignore_index == -100:
+            kl_mask = targets != -100
+        else:
+            kl_targets = torch.nn.functional.pad(labels, (0, 1), value=kl_ignore_index)[..., 1:]
+            kl_mask = kl_targets != kl_ignore_index
+        if attention_mask is not None and attention_mask.ndim == labels.ndim:
+            shifted_attn = torch.nn.functional.pad(attention_mask, (0, 1), value=0)[..., 1:]
+            kl_mask = kl_mask & shifted_attn.bool()
+    else:
+        targets = shift_labels
+        kl_mask = targets != kl_ignore_index
+        if (
+            attention_mask is not None
+            and attention_mask.ndim == targets.ndim
+            and attention_mask.shape == kl_mask.shape
+        ):
+            kl_mask = kl_mask & attention_mask.bool()
+
+    targets_flat = targets.reshape(-1).contiguous()
+    kl_mask_flat = kl_mask.reshape(-1).to(torch.uint8).contiguous()
+    counted = (targets_flat != -100).sum()
+    kl_counted = kl_mask_flat.sum(dtype=torch.int64)
+    ce_divisor = _as_device_divisor(counted if num_items is None else num_items, h_pol.device)
+    kl_divisor = _as_device_divisor(kl_counted if num_items is None else num_items, h_pol.device)
+
+    loss, sums = _FusedCrossEntropyKL.apply(
+        h_pol.reshape(-1, h_pol.size(-1)),
+        h_ref.detach().reshape(-1, h_ref.size(-1)),
+        weight,
+        ref_weight,
+        targets_flat,
+        kl_mask_flat,
+        ce_divisor,
+        kl_divisor,
+        rows,
+        float(kl_coef),
+        float(temperature),
+        direction == "forward",
+        True,
+        torch.is_grad_enabled() and h_pol.requires_grad,
+        float(softcap),
+        True,
+    )
+    return loss, sums[2], sums[1], counted, sums[3], kl_counted
+
+
+class _FusedCrossEntropyKL(torch.autograd.Function):
+    """Chunked logitless Triton ``CE + beta * T^2 * KL`` with hidden-state gradient computed in
+    the forward pass (exact Forward KL in 2 passes, exact Reverse KL in 3 passes)."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        h_pol: Any,
+        h_ref: Any,
+        weight: Any,
+        ref_weight: Any,
+        targets: Any,
+        kl_mask: Any,
+        ce_divisor: Any,
+        kl_divisor: Any,
+        rows: int,
+        kl_coef: float,
+        temperature: float,
+        forward_kl: bool,
+        do_ce: bool,
+        need_grad: bool,
+        softcap: float,
+        compute_entropy: bool,
+    ) -> Any:
+        global _KL_KERNEL
+        full_w = weight.full_tensor() if hasattr(weight, "full_tensor") else weight
+        full_wr = (
+            None
+            if ref_weight is None
+            else (
+                full_w
+                if ref_weight is weight
+                else (
+                    ref_weight.full_tensor() if hasattr(ref_weight, "full_tensor") else ref_weight
+                )
+            )
+        )
+        positions = h_pol.size(0)
+        if positions == 0:
+            zero_loss = h_pol.new_zeros((), dtype=torch.float32)
+            zero_sums = torch.zeros(4, dtype=torch.float32, device=h_pol.device)
+            if need_grad:
+                ctx.save_for_backward(torch.zeros_like(h_pol))
+            ctx.mark_non_differentiable(zero_sums)
+            return zero_loss, zero_sums
+
+        if _KL_KERNEL is None:
+            _KL_KERNEL = _build_kl_kernel()
+
+        vocab = full_w.size(0)
+        w_pol = full_w if full_w.dtype == h_pol.dtype else full_w.to(h_pol.dtype)
+        h_ref_d = h_ref.detach()
+        if full_wr is None:
+            w_ref = w_pol
+            if h_ref_d.dtype != w_ref.dtype:
+                h_ref_d = h_ref_d.to(w_ref.dtype)
+        else:
+            w_ref = full_wr if full_wr.dtype == h_ref_d.dtype else full_wr.to(h_ref_d.dtype)
+
+        gradient = torch.empty_like(h_pol) if need_grad else None
+        per_row = torch.empty((4, positions), dtype=torch.float32, device=h_pol.device)
+        ce_div_f32 = _as_device_divisor(ce_divisor, h_pol.device)
+        kl_div_f32 = _as_device_divisor(kl_divisor, h_pol.device)
+        inv_ce = ce_div_f32.reciprocal()
+        beta_t_inv_kl = kl_div_f32.reciprocal() * (float(kl_coef) * float(temperature))
+
+        targets_arg = (
+            targets
+            if targets is not None
+            else torch.empty(1, dtype=torch.int64, device=h_pol.device)
+        )
+        kl_mask_c = kl_mask.contiguous()
+        do_softcap = softcap > 0.0
+        cap_val = float(softcap) if do_softcap else 1.0
+        unit_temp = temperature == 1.0
+        inv_temp = 1.0 / float(temperature)
+
+        chunk_limit = max(1, int(rows))
+        chunks = -(-positions // chunk_limit)
+        size = -(-positions // chunks) if chunks else 1
+        kernel = _KL_KERNEL
+        with torch.cuda.device(h_pol.device):
+            for start in range(0, positions, size):
+                end = min(start + size, positions)
+                logits_pol = torch.mm(h_pol[start:end], w_pol.t())
+                logits_ref = torch.mm(h_ref_d[start:end], w_ref.t())
+                kernel[(end - start,)](
+                    logits_pol,
+                    logits_ref,
+                    targets_arg,
+                    kl_mask_c,
+                    inv_ce,
+                    beta_t_inv_kl,
+                    per_row,
+                    start,
+                    positions,
+                    logits_pol.stride(0),
+                    logits_ref.stride(0),
+                    vocab,
+                    inv_temp,
+                    cap_val,
+                    DO_CE=bool(do_ce),
+                    DO_SOFTCAP=do_softcap,
+                    FORWARD_KL=bool(forward_kl),
+                    UNIT_TEMP=unit_temp,
+                    COMPUTE_GRAD=bool(need_grad),
+                    COMPUTE_ENTROPY=bool(compute_entropy),
+                    BLOCK=_BLOCK,
+                    num_warps=8,
+                )
+                del logits_ref
+                if need_grad:
+                    gradient[start:end] = torch.mm(logits_pol, w_pol)
+                del logits_pol
+
+        if need_grad:
+            ctx.save_for_backward(gradient)
+
+        sums = per_row.sum(dim=1)
+        scale_t2 = float(temperature * temperature) if not unit_temp else 1.0
+        kl_sum_scaled = sums[3] * scale_t2
+        ce_loss = (sums[0] / ce_div_f32) if do_ce else sums[0].new_zeros(())
+        kl_loss = (kl_sum_scaled / kl_div_f32) * float(kl_coef)
+        total_loss = ce_loss + kl_loss
+        out_sums = torch.stack((sums[0], sums[1], sums[2], kl_sum_scaled))
+        ctx.mark_non_differentiable(out_sums)
+        return total_loss, out_sums
+
+    @staticmethod
+    def backward(ctx: Any, grad_loss: Any, _: Any) -> Any:
+        (gradient,) = ctx.saved_tensors
+        scaled = (gradient * grad_loss).to(gradient.dtype)
+        return (
+            scaled,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+def _build_kl_kernel() -> Any:
+    """Triton row kernel fusing cross-entropy and Forward/Reverse KL with optional softcapping
+    and temperature scaling.
+
+    - Forward KL (``FORWARD_KL=True``): 2 passes over logits per row; exact bounded gradient
+      ``(beta * T / N_kl) * (p_pol^(T) - p_ref^(T)) * d_cap``.
+    - Reverse KL (``FORWARD_KL=False``): 3 passes over logits per row (Pass 1 online LSE, Pass 2
+      exact scalar ``kl_t``, Pass 3 exact gradient
+      ``(beta * T / N_kl) * p_pol^(T) * ((log p_pol^(T) - log p_ref^(T)) - kl_t) * d_cap``).
+    """
+    import triton
+    import triton.language as tl
+    from triton.language.extra import libdevice
+
+    @triton.jit(do_not_specialize=["first", "count", "inv_temp", "softcap"])
+    def cross_entropy_kl_rows(
+        logits_pol,
+        logits_ref,
+        targets,
+        kl_mask,
+        inv_ce,
+        beta_t_inv_kl,
+        out,
+        first,
+        count,
+        stride_pol,
+        stride_ref,
+        vocab,
+        inv_temp,
+        softcap,
+        DO_CE: tl.constexpr,
+        DO_SOFTCAP: tl.constexpr,
+        FORWARD_KL: tl.constexpr,
+        UNIT_TEMP: tl.constexpr,
+        COMPUTE_GRAD: tl.constexpr,
+        COMPUTE_ENTROPY: tl.constexpr,
+        BLOCK: tl.constexpr,
+    ):
+        row = tl.program_id(0).to(tl.int64)
+        base_pol = logits_pol + row * stride_pol
+        base_ref = logits_ref + row * stride_ref
+        position = first + row
+        p0 = out + position
+        p1 = p0 + count
+        p2 = p1 + count
+        p3 = p2 + count
+        columns = tl.arange(0, BLOCK)
+
+        kl_flag = tl.load(kl_mask + position)
+        is_kl = kl_flag != 0
+        if DO_CE:
+            target = tl.load(targets + position)
+            is_ce = target != -100
+            skip_row = (target == -100) & (kl_flag == 0)
+        else:
+            skip_row = kl_flag == 0
+
+        if skip_row:
+            if COMPUTE_GRAD:
+                for start in range(0, vocab, BLOCK):
+                    at = start + columns
+                    tl.store(
+                        base_pol + at,
+                        tl.zeros([BLOCK], logits_pol.dtype.element_ty),
+                        mask=at < vocab,
+                    )
+            tl.store(p0, 0.0)
+            tl.store(p1, 0.0)
+            tl.store(p2, 0.0)
+            tl.store(p3, 0.0)
+        else:
+            zero_f32 = tl.full((), 0.0, tl.float32)
+            m_pol = zero_f32 + float("-inf")
+            d_pol = zero_f32
+            best = 0
+
+            m_pol_t = zero_f32 + float("-inf")
+            d_pol_t = zero_f32
+
+            m_ref_t = zero_f32 + float("-inf")
+            d_ref_t = zero_f32
+
+            for start in range(0, vocab, BLOCK):
+                at = start + columns
+                inside = at < vocab
+                raw_p = tl.load(base_pol + at, mask=inside, other=0.0).to(tl.float32)
+                if DO_SOFTCAP:
+                    z_p_raw = softcap * libdevice.tanh(raw_p / softcap)
+                else:
+                    z_p_raw = raw_p
+
+                if DO_CE or UNIT_TEMP:
+                    z_p = tl.where(inside, z_p_raw, float("-inf"))
+                    if DO_CE:
+                        blk_m, blk_best = tl.max(z_p, 0, return_indices=True)
+                        best = tl.where(blk_m > m_pol, start + blk_best, best)
+                    else:
+                        blk_m = tl.max(z_p, 0)
+                    grown = tl.maximum(m_pol, blk_m)
+                    d_pol = d_pol * tl.exp(m_pol - grown) + tl.sum(tl.exp(z_p - grown), 0)
+                    m_pol = grown
+
+                if not UNIT_TEMP:
+                    z_p_t = tl.where(inside, z_p_raw * inv_temp, float("-inf"))
+                    blk_m_pt = tl.max(z_p_t, 0)
+                    grown_pt = tl.maximum(m_pol_t, blk_m_pt)
+                    d_pol_t = d_pol_t * tl.exp(m_pol_t - grown_pt) + tl.sum(
+                        tl.exp(z_p_t - grown_pt), 0
+                    )
+                    m_pol_t = grown_pt
+
+                if is_kl:
+                    raw_r = tl.load(base_ref + at, mask=inside, other=0.0).to(tl.float32)
+                    if DO_SOFTCAP:
+                        z_r_raw = softcap * libdevice.tanh(raw_r / softcap)
+                    else:
+                        z_r_raw = raw_r
+                    if UNIT_TEMP:
+                        z_r_t = tl.where(inside, z_r_raw, float("-inf"))
+                    else:
+                        z_r_t = tl.where(inside, z_r_raw * inv_temp, float("-inf"))
+                    blk_m_rt = tl.max(z_r_t, 0)
+                    grown_rt = tl.maximum(m_ref_t, blk_m_rt)
+                    d_ref_t = d_ref_t * tl.exp(m_ref_t - grown_rt) + tl.sum(
+                        tl.exp(z_r_t - grown_rt), 0
+                    )
+                    m_ref_t = grown_rt
+
+            if DO_CE or UNIT_TEMP:
+                lse_pol = m_pol + tl.log(d_pol)
+            else:
+                lse_pol = zero_f32
+
+            if UNIT_TEMP:
+                lse_pol_t = lse_pol
+            else:
+                lse_pol_t = m_pol_t + tl.log(d_pol_t)
+
+            safe_d_ref = tl.where(is_kl, d_ref_t, 1.0)
+            lse_ref_t = tl.where(is_kl, m_ref_t + tl.log(safe_d_ref), 0.0)
+
+            if DO_CE:
+                if is_ce:
+                    picked = tl.load(base_pol + target).to(tl.float32)
+                    if DO_SOFTCAP:
+                        picked = softcap * libdevice.tanh(picked / softcap)
+                    tl.store(p0, lse_pol - picked)
+                    tl.store(p2, (best == target).to(tl.float32))
+                else:
+                    tl.store(p0, 0.0)
+                    tl.store(p2, 0.0)
+            else:
+                tl.store(p0, 0.0)
+                tl.store(p2, 0.0)
+
+            kl_t = zero_f32
+            if not FORWARD_KL:  # noqa: SIM102 - keep Triton constexpr guard separate from runtime tensor
+                if is_kl:
+                    for start in range(0, vocab, BLOCK):
+                        at = start + columns
+                        inside = at < vocab
+                        raw_p = tl.load(base_pol + at, mask=inside, other=0.0).to(tl.float32)
+                        raw_r = tl.load(base_ref + at, mask=inside, other=0.0).to(tl.float32)
+                        if DO_SOFTCAP:
+                            z_p_raw = softcap * libdevice.tanh(raw_p / softcap)
+                            z_r_raw = softcap * libdevice.tanh(raw_r / softcap)
+                        else:
+                            z_p_raw = raw_p
+                            z_r_raw = raw_r
+                        if UNIT_TEMP:
+                            log_pt = z_p_raw - lse_pol_t
+                            log_qt = z_r_raw - lse_ref_t
+                        else:
+                            log_pt = z_p_raw * inv_temp - lse_pol_t
+                            log_qt = z_r_raw * inv_temp - lse_ref_t
+                        p_t = tl.exp(log_pt)
+                        kl_t += tl.sum(tl.where(inside, p_t * (log_pt - log_qt), 0.0), 0)
+
+            if DO_CE:
+                ce_scale = tl.where(is_ce, tl.load(inv_ce), 0.0)
+            else:
+                ce_scale = zero_f32
+            kl_scale = tl.where(is_kl, tl.load(beta_t_inv_kl), 0.0)
+            entropy = zero_f32
+            need_final = COMPUTE_GRAD or (DO_CE and COMPUTE_ENTROPY) or FORWARD_KL
+
+            if need_final:
+                for start in range(0, vocab, BLOCK):
+                    at = start + columns
+                    inside = at < vocab
+                    raw_p = tl.load(base_pol + at, mask=inside, other=0.0).to(tl.float32)
+                    if DO_SOFTCAP:
+                        t_p = libdevice.tanh(raw_p / softcap)
+                        z_p_raw = softcap * t_p
+                        d_cap = 1.0 - t_p * t_p
+                    else:
+                        z_p_raw = raw_p
+                        d_cap = 1.0
+
+                    if COMPUTE_GRAD:
+                        g = tl.zeros([BLOCK], tl.float32)
+
+                    if DO_CE:
+                        log_p = z_p_raw - lse_pol
+                        p = tl.exp(log_p)
+                        if COMPUTE_ENTROPY:  # noqa: SIM102 - Triton constexpr + runtime guard
+                            if is_ce:
+                                entropy += tl.sum(tl.where(inside, p * log_p, 0.0), 0)
+                        if COMPUTE_GRAD:  # noqa: SIM102 - Triton constexpr + runtime guard
+                            if is_ce:
+                                g += tl.where(at == target, p - 1.0, p) * ce_scale
+
+                    if is_kl:
+                        raw_r = tl.load(base_ref + at, mask=inside, other=0.0).to(tl.float32)
+                        if DO_SOFTCAP:
+                            z_r_raw = softcap * libdevice.tanh(raw_r / softcap)
+                        else:
+                            z_r_raw = raw_r
+                        if UNIT_TEMP:
+                            log_pt = z_p_raw - lse_pol_t
+                            log_qt = z_r_raw - lse_ref_t
+                        else:
+                            log_pt = z_p_raw * inv_temp - lse_pol_t
+                            log_qt = z_r_raw * inv_temp - lse_ref_t
+
+                        if FORWARD_KL:
+                            q_t = tl.exp(log_qt)
+                            kl_t += tl.sum(tl.where(inside, q_t * (log_qt - log_pt), 0.0), 0)
+                            if COMPUTE_GRAD:
+                                if DO_CE and UNIT_TEMP:
+                                    p_t = p
+                                else:
+                                    p_t = tl.exp(log_pt)
+                                g += (p_t - q_t) * kl_scale
+                        else:
+                            if COMPUTE_GRAD:
+                                if DO_CE and UNIT_TEMP:
+                                    p_t = p
+                                else:
+                                    p_t = tl.exp(log_pt)
+                                g += p_t * ((log_pt - log_qt) - kl_t) * kl_scale
+
+                    if COMPUTE_GRAD:
+                        g = g * d_cap
+                        tl.store(base_pol + at, g.to(logits_pol.dtype.element_ty), mask=inside)
+
+            tl.store(p1, -entropy)
+            tl.store(p3, kl_t)
+
+    return cross_entropy_kl_rows
+
+
+class _ChunkedTorchKL(torch.autograd.Function):
+    """Memory-bounded chunked PyTorch KL fallback for CPU, MPS, fp16, or non-Triton CUDA when
+    ``weight`` is frozen."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        h_pol: Any,
+        h_ref: Any,
+        weight: Any,
+        ref_weight: Any,
+        mask: Any,
+        kl_divisor: Any,
+        rows: int,
+        kl_coef: float,
+        temperature: float,
+        forward_kl: bool,
+        need_grad: bool,
+        softcap: float,
+    ) -> Any:
+        import torch.nn.functional as F
+
+        full_w = weight.full_tensor() if hasattr(weight, "full_tensor") else weight
+        full_wr = (
+            None
+            if ref_weight is None
+            else (
+                full_w
+                if ref_weight is weight
+                else (
+                    ref_weight.full_tensor() if hasattr(ref_weight, "full_tensor") else ref_weight
+                )
+            )
+        )
+        positions = h_pol.size(0)
+        if positions == 0:
+            zero = h_pol.new_zeros((), dtype=torch.float32)
+            zero_f32 = torch.zeros((), dtype=torch.float32, device=h_pol.device)
+            if need_grad:
+                ctx.save_for_backward(torch.zeros_like(h_pol))
+                ctx.input_dtype = h_pol.dtype
+            ctx.mark_non_differentiable(zero_f32)
+            return zero, zero_f32
+
+        w_pol = full_w if full_w.dtype == h_pol.dtype else full_w.to(h_pol.dtype)
+        h_ref_d = h_ref.detach()
+        if full_wr is None:
+            w_ref = w_pol
+            if h_ref_d.dtype != w_ref.dtype:
+                h_ref_d = h_ref_d.to(w_ref.dtype)
+        else:
+            w_ref = full_wr if full_wr.dtype == h_ref_d.dtype else full_wr.to(h_ref_d.dtype)
+
+        fp16_autocast = (
+            torch.is_autocast_enabled(h_pol.device.type)
+            and torch.get_autocast_dtype(h_pol.device.type) == torch.float16
+        )
+        keep_fp32_grad = need_grad and (h_pol.dtype == torch.float16 or fp16_autocast)
+        grad_dtype = torch.float32 if keep_fp32_grad else h_pol.dtype
+        gradient = (
+            torch.empty(h_pol.shape, dtype=grad_dtype, device=h_pol.device) if need_grad else None
+        )
+        w_grad = full_w.float() if keep_fp32_grad else w_pol
+
+        kl_div_f32 = _as_device_divisor(kl_divisor, h_pol.device)
+        beta_t_inv_kl = kl_div_f32.reciprocal() * (float(kl_coef) * float(temperature))
+        inv_t = 1.0 / float(temperature)
+        do_softcap = softcap > 0.0
+        chunk_limit = max(1, int(rows))
+        kl_sum = torch.zeros((), dtype=torch.float32, device=h_pol.device)
+
+        with torch.no_grad():
+            for start in range(0, positions, chunk_limit):
+                end = min(start + chunk_limit, positions)
+                raw_p = torch.mm(h_pol[start:end], w_pol.t()).float()
+                raw_r = torch.mm(h_ref_d[start:end], w_ref.t()).float()
+                if do_softcap:
+                    t_p = torch.tanh(raw_p / softcap)
+                    z_p = softcap * t_p
+                    d_cap: Any = 1.0 - t_p * t_p
+                    z_r = softcap * torch.tanh(raw_r / softcap)
+                else:
+                    z_p = raw_p
+                    d_cap = 1.0
+                    z_r = raw_r
+                log_p = F.log_softmax(z_p * inv_t, dim=-1)
+                log_r = F.log_softmax(z_r * inv_t, dim=-1)
+                m = mask[start:end].to(dtype=torch.float32)
+
+                if forward_kl:
+                    q = log_r.exp()
+                    kl_tok = (q * (log_r - log_p)).sum(dim=-1)
+                    if need_grad:
+                        g = (log_p.exp() - q) * d_cap * (m * beta_t_inv_kl).unsqueeze(1)
+                else:
+                    p = log_p.exp()
+                    diff = log_p - log_r
+                    kl_tok = (p * diff).sum(dim=-1)
+                    if need_grad:
+                        g = p * (diff - kl_tok.unsqueeze(1)) * d_cap * (m * beta_t_inv_kl).unsqueeze(1)
+
+                kl_sum = kl_sum + (kl_tok * m).sum()
+                if need_grad:
+                    if keep_fp32_grad:
+                        with torch.amp.autocast(device_type=h_pol.device.type, enabled=False):
+                            gradient[start:end] = torch.mm(g.float(), w_grad)
+                    else:
+                        gradient[start:end] = torch.mm(g.to(w_grad.dtype), w_grad)
+                del raw_p, raw_r, z_p, z_r, log_p, log_r
+
+        if need_grad:
+            ctx.save_for_backward(gradient)
+            ctx.input_dtype = h_pol.dtype
+
+        scale_t2 = float(temperature * temperature) if temperature != 1.0 else 1.0
+        kl_sum_scaled = kl_sum * scale_t2
+        loss = (kl_sum_scaled / kl_div_f32) * float(kl_coef)
+        ctx.mark_non_differentiable(kl_sum_scaled)
+        return loss, kl_sum_scaled
+
+    @staticmethod
+    def backward(ctx: Any, grad_loss: Any, _: Any) -> Any:
+        (gradient,) = ctx.saved_tensors
+        scaled = (gradient * grad_loss).to(ctx.input_dtype)
+        return scaled, None, None, None, None, None, None, None, None, None, None, None
+
+
+def _chunked_torch_kl_trainable_head(
+    h_pol: Any,
+    h_ref: Any,
+    weight: Any,
+    ref_weight: Any,
+    mask: Any,
+    kl_divisor: Any,
+    rows: int,
+    *,
+    kl_coef: float,
+    temperature: float,
+    forward_kl: bool,
+    softcap: float,
+) -> tuple[Any, Any]:
+    """Differentiable memory-bounded chunked PyTorch KL fallback when ``weight.requires_grad`` is
+    true."""
+    import torch.nn.functional as F
+    import torch.utils.checkpoint as _ckpt
+
+    full_w = weight.full_tensor() if hasattr(weight, "full_tensor") else weight
+    if ref_weight is None:
+        full_wr = None
+    elif ref_weight is weight:
+        full_wr = full_w.detach()
+    else:
+        with torch.no_grad():
+            full_wr = (
+                ref_weight.full_tensor() if hasattr(ref_weight, "full_tensor") else ref_weight
+            ).detach()
+
+    need_grad = torch.is_grad_enabled() and (h_pol.requires_grad or full_w.requires_grad)
+    positions = h_pol.size(0)
+    if positions == 0:
+        if need_grad:
+            zero = h_pol.sum().float() * 0.0 + full_w.sum().float() * 0.0
+        else:
+            zero = h_pol.new_zeros((), dtype=torch.float32)
+        return zero, torch.zeros((), dtype=torch.float32, device=h_pol.device)
+
+    w_pol = full_w if full_w.dtype == h_pol.dtype else full_w.to(h_pol.dtype)
+    h_ref_d = h_ref.detach()
+    if full_wr is None:
+        w_ref = w_pol.detach()
+    else:
+        w_ref = full_wr if full_wr.dtype == h_ref_d.dtype else full_wr.to(h_ref_d.dtype)
+    if h_ref_d.dtype != w_ref.dtype:
+        h_ref_d = h_ref_d.to(w_ref.dtype)
+
+    kl_div_f32 = _as_device_divisor(kl_divisor, h_pol.device)
+    inv_t = 1.0 / float(temperature)
+    do_softcap = softcap > 0.0
+    chunk_limit = max(1, int(rows))
+
+    def _chunk_kl(hp: Any, wp: Any, hr: Any, wr: Any, m_chunk: Any) -> Any:
+        z_p = torch.mm(hp, wp.t()).float()
+        with torch.no_grad():
+            z_r = torch.mm(hr, wr.t()).float()
+            if do_softcap:
+                z_r = softcap * torch.tanh(z_r / softcap)
+            log_r = F.log_softmax(z_r * inv_t, dim=-1)
+        if do_softcap:
+            z_p = softcap * torch.tanh(z_p / softcap)
+        log_p = F.log_softmax(z_p * inv_t, dim=-1)
+        m_f = m_chunk.to(dtype=torch.float32)
+        if forward_kl:
+            kl_tok = (log_r.exp() * (log_r - log_p)).sum(dim=-1)
+        else:
+            kl_tok = (log_p.exp() * (log_p - log_r)).sum(dim=-1)
+        return (kl_tok * m_f).sum()
+
+    kl_sum: Any = None
+    for start in range(0, positions, chunk_limit):
+        end = min(start + chunk_limit, positions)
+        if need_grad:
+            chunk_val = _ckpt.checkpoint(
+                _chunk_kl,
+                h_pol[start:end],
+                w_pol,
+                h_ref_d[start:end],
+                w_ref,
+                mask[start:end],
+                use_reentrant=False,
+            )
+        else:
+            chunk_val = _chunk_kl(
+                h_pol[start:end],
+                w_pol,
+                h_ref_d[start:end],
+                w_ref,
+                mask[start:end],
+            )
+        kl_sum = chunk_val if kl_sum is None else kl_sum + chunk_val
+
+    scale_t2 = float(temperature * temperature) if temperature != 1.0 else 1.0
+    kl_sum_scaled = kl_sum * scale_t2
+    loss = (kl_sum_scaled / kl_div_f32) * float(kl_coef)
+    return loss, kl_sum_scaled.detach()
+
+
+def fused_chunked_kl_loss(
+    h_pol: Any,
+    h_ref: Any,
+    weight: Any,
+    mask: Any = None,
+    *,
+    kl_coef: float = 1.0,
+    temperature: float = 1.0,
+    softcap: float = 0.0,
+    direction: str = "forward",
+    chunk_rows: int | None = None,
+    ref_weight: Any = None,
+    return_stats: bool = False,
+) -> Any:
+    """Chunked logitless KL loss ``kl_coef * T^2 * mean_masked_KL(h_pol, h_ref)``.
+
+    Uses the Triton :class:`_FusedCrossEntropyKL` kernel (``DO_CE=False``) on CUDA when ``weight``
+    is a frozen 2-D matrix (not fp16 with grad) and Triton is installed, and automatically falls
+    back to memory-bounded chunked PyTorch on CPU, MPS, fp16 GradScaler, or trainable ``weight``.
+
+    Accepts ``h_pol`` / ``h_ref`` of shape ``[P, H]`` or ``[B, S, H]`` and an optional boolean or
+    uint8 ``mask`` of shape ``[P]`` or ``[B, S]`` (``None`` includes every position). When
+    ``return_stats=True``, returns ``(loss, kl_sum_scaled, valid_count)`` as device scalars with
+    zero host synchronization.
+    """
+    if not math.isfinite(kl_coef) or kl_coef < 0.0:
+        raise ValueError(f"kl_coef must be finite and >= 0, got {kl_coef}")
+    if not math.isfinite(temperature) or temperature <= 0.0:
+        raise ValueError(f"temperature must be finite and > 0, got {temperature}")
+    if not math.isfinite(softcap) or softcap < 0.0:
+        raise ValueError(f"softcap must be finite and >= 0, got {softcap}")
+    if direction not in ("forward", "reverse"):
+        raise ValueError(f"direction must be 'forward' or 'reverse', got {direction!r}")
+    if h_pol.shape != h_ref.shape:
+        raise ValueError(
+            f"h_pol and h_ref must have identical shapes, got {tuple(h_pol.shape)} vs {tuple(h_ref.shape)}"
+        )
+
+    h_pol_flat = h_pol.reshape(-1, h_pol.size(-1))
+    h_ref_flat = h_ref.detach().reshape(-1, h_ref.size(-1))
+    positions = h_pol_flat.size(0)
+    if mask is None:
+        mask_flat = torch.ones((positions,), dtype=torch.uint8, device=h_pol.device)
+    else:
+        mask_flat = mask.reshape(-1).ne(0).to(device=h_pol.device, dtype=torch.uint8).contiguous()
+        if mask_flat.numel() != positions:
+            raise ValueError(
+                f"mask has {mask_flat.numel()} elements, expected {positions} to match h_pol"
+            )
+
+    valid_count = mask_flat.sum(dtype=torch.int64)
+    kl_divisor = _as_device_divisor(valid_count, h_pol.device)
+    rows = (
+        max(1, int(chunk_rows))
+        if chunk_rows is not None
+        else max(1, (_ROW_BYTES // 2) // max(1, h_pol.dtype.itemsize))
+    )
+    need_grad = torch.is_grad_enabled() and h_pol.requires_grad
+    forward_kl = direction == "forward"
+
+    if ref_weight is not None and ref_weight.size(0) != weight.size(0):
+        raise ValueError(
+            f"weight and ref_weight must share vocab dimension, got {weight.size(0)} vs {ref_weight.size(0)}"
+        )
+
+    fp16_autocast = (
+        torch.is_autocast_enabled(h_pol.device.type)
+        and torch.get_autocast_dtype(h_pol.device.type) == torch.float16
+    )
+    can_triton = (
+        h_pol.is_cuda
+        and weight.device == h_pol.device
+        and weight.dim() == 2
+        and not weight.requires_grad
+        and (
+            ref_weight is None
+            or (
+                ref_weight.device == h_pol.device
+                and ref_weight.dim() == 2
+                and not ref_weight.requires_grad
+            )
+        )
+        and not ((h_pol.dtype == torch.float16 or fp16_autocast) and need_grad)
+        and importlib.util.find_spec("triton") is not None
+    )
+
+    if can_triton:
+        loss, sums = _FusedCrossEntropyKL.apply(
+            h_pol_flat,
+            h_ref_flat,
+            weight,
+            ref_weight,
+            None,
+            mask_flat,
+            kl_divisor,
+            kl_divisor,
+            rows,
+            float(kl_coef),
+            float(temperature),
+            forward_kl,
+            False,
+            need_grad,
+            float(softcap),
+            False,
+        )
+        kl_sum_scaled = sums[3]
+    elif weight.requires_grad:
+        loss, kl_sum_scaled = _chunked_torch_kl_trainable_head(
+            h_pol_flat,
+            h_ref_flat,
+            weight,
+            ref_weight,
+            mask_flat,
+            kl_divisor,
+            rows,
+            kl_coef=float(kl_coef),
+            temperature=float(temperature),
+            forward_kl=forward_kl,
+            softcap=float(softcap),
+        )
+    else:
+        loss, kl_sum_scaled = _ChunkedTorchKL.apply(
+            h_pol_flat,
+            h_ref_flat,
+            weight,
+            ref_weight,
+            mask_flat,
+            kl_divisor,
+            rows,
+            float(kl_coef),
+            float(temperature),
+            forward_kl,
+            need_grad,
+            float(softcap),
+        )
+
+    if return_stats:
+        return loss, kl_sum_scaled, valid_count
+    return loss

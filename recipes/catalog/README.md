@@ -1,6 +1,6 @@
 # Actuator Production Recipe Catalog
 
-Ready-to-run YAML recipes (29 total) across **1B to 70B** models, single consumer GPUs, multi-GPU FSDP2 clusters, and Apple Silicon Macs — every file in this catalog runs directly with `actuator run`.
+Ready-to-run YAML recipes (40 total: 34 training & science + 6 compression/quantization) across **1B to 70B** models, single consumer GPUs, multi-GPU FSDP2 clusters, and Apple Silicon Macs — every file in this catalog runs directly with `actuator run`.
 
 Every recipe uses validated defaults (`r=16, alpha=16, dropout=0.0, weight_decay=0.01`, effective batch 8 for SFT; safe `1e-5` learning rate for DPO/KTO/ORPO; `2048`-token completions for GRPO), rolling checkpoints enabled out of the box, and, wherever a recipe trains on a dataset, Actuator's **Before/After Verdict** on examples held back from it, on one GPU or several (`actuator run RECIPE --dry-run` says on how many).
 
@@ -75,6 +75,17 @@ Machine-readable metadata for every recipe lives in [index.json](index.json).
 | --- | --- | --- | --- | --- |
 | [distill-on-policy-14b-to-4b.yaml](distill/distill-on-policy-14b-to-4b.yaml) | `Qwen3-4B` ← `Qwen3-14B` | On-policy JSD | 48 GB | Student samples via vLLM; frozen teacher scores logits |
 | [distill-qlora-8b-to-3b.yaml](distill/distill-qlora-8b-to-3b.yaml) | `Llama-3.2-3B` ← `Llama-3.1-8B` | Off-policy QLoRA | 24 GB | Supervised + teacher KL on a single 24 GB card |
+
+## Modular Compression & Quantization (`compress/`)
+
+| Recipe | Default Model | Pipeline | Min VRAM | Hardware |
+| --- | --- | --- | --- | --- |
+| [local-agent-8gb.yaml](compress/local-agent-8gb.yaml) | `Qwen/Qwen3-8B` | Dynamic GGUF (`8GB`, `q8_0` KV, `assistant-dense` imatrix) → Quantized Verdict | 8 GB | 8 GB+ GPU, Apple Silicon, or CPU |
+| [mac-apple-silicon-dwq.yaml](compress/mac-apple-silicon-dwq.yaml) | `Qwen/Qwen3-4B` | MLX `mixed_4_6` 4-bit DWQ (disk-cached teacher logits) → Native MLX Verdict | 16 GB unified | Apple M1 / Apple M2 / Apple M3 / Apple M4 |
+| [vllm-autoround-fp8.yaml](compress/vllm-autoround-fp8.yaml) | `Qwen/Qwen3-8B` | `llm-compressor` AutoRound `W4A16` (`assistant-dense`) → vLLM Verdict | 16 GB | 16–24 GB+ CUDA GPU (vLLM serving) |
+| [moe-specialist-24gb.yaml](compress/moe-specialist-24gb.yaml) | `allenai/OLMoE-1B-7B-0125-Instruct` | NF4 QLoRA + KL/A-GEM → Uniform MoE Pruning (`64→48`) → 4 GB Dynamic GGUF | 24 GB (+ ≥32 GB RAM for 16-bit spill merge) | 24 GB GPU (train; 32–48 GB GPU for all-GPU merge) → serves in 4 GB |
+| [domain-specialist-tiny.yaml](compress/domain-specialist-tiny.yaml) | `Qwen/Qwen3-4B` | rsLoRA + KL/A-GEM → `kl-surrogate` 4 GB GGUF + Rule-P Vocab Trim | 12 GB | 12–16 GB GPU (RTX 3060 / Colab) → serves in 4 GB |
+| [long-context-12gb.yaml](compress/long-context-12gb.yaml) | `Qwen/Qwen3-8B` | 8K NF4 QLoRA → 12 GB Dynamic GGUF (`32,768` ctx + `q8_0` KV) | 16 GB | 16–24 GB GPU (train) → serves 32K ctx in 12 GB |
 
 ## Model Merging, Refusal Removal & Quantized Export
 

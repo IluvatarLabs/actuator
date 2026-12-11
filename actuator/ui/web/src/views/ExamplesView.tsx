@@ -277,6 +277,7 @@ function DataJobSheet({ kind, onClose, onStart }: { kind: DataJob; path: string;
       {options && (
         <div className="group">
           <KindOptionRows
+            kind={kind}
             options={options}
             values={values}
             onChange={(name, v) => setValues((x) => ({ ...x, [name]: v }))}

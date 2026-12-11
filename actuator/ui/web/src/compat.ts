@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Iluvatar Labs
+
+// The blocks' compatibility check (`recipes/compat.py`) says each finding in the command line's
+// words (flags, recipe keys). The screens say it by its code, in their own words; a code not here
+// keeps the check's own sentence, which is true if not plain.
+
+import { formatBytes, plural } from "./strings";
+import { settingWords } from "./settings";
+import type { CompatFinding, CompatReport, RefusalRecord, RemedyItem } from "./types";
+
+const KEEP = settingWords("preserve_kl");
+const ADAPT = settingWords("adaptive_kl");
+const PROTECT = settingWords("agem");
+
+/** Each finding by its code: the sentence, and the changes the screens can make for it. */
+const FINDINGS: Record<string, { says: string; remedies?: RemedyItem[] }> = {
+  agem_without_retain_anchor: {
+    says: `${PROTECT} works together with ${KEEP} or ${ADAPT}: give one of them a value, or turn it off.`,
+    // The hold the catalog's own recipes pair with it (`recipes/catalog/compress/`: `kl_coef: 0.05`
+    // beside `project_conflicts: true`), first, as what the person asked for; then turning it off.
+    remedies: [{ set: { preserve_kl: 0.05 } }, { set: { agem: false } }],
+  },
+  qlora_qat_incompatible: {
+    says: "Training for a smaller saved file needs the model at full precision, so it cannot also load the model in 4-bit.",
+  },
+  vlm_text_only_export: {
+    says: "This model reads pictures, and this kind of file holds a text model only. Save the adapter or the whole model instead.",
+  },
+  hardware_mlx_requires_apple_silicon: {
+    says: "The Mac engine and its files work only on a Mac with Apple silicon, and this computer is not one.",
+  },
+  hardware_nf4_requires_cuda: {
+    says: "Loading the model in 4-bit this way needs an NVIDIA graphics card, and this computer has none.",
+  },
+  hardware_ada_required: {
+    says: "This format needs an NVIDIA graphics card of the RTX 40 series (Ada) or newer, and this computer has none.",
+  },
+  hardware_blackwell_required: {
+    says: "This format needs an NVIDIA graphics card of the newest (Blackwell) generation, and this computer has none.",
+  },
+  fused_kl_eager_fallback: {
+    says: `With these settings, ${KEEP.toLowerCase()} takes more memory than usual: its leaner way needs an adapter trained in bfloat16 on an NVIDIA graphics card.`,
+  },
+  sub3bit_without_imatrix: {
+    says: "A file under 3 bits a weight loses much of its quality unless it is tuned on the run's examples. A file sized to fit is tuned on them.",
+  },
+  dynamic_budget_requires_gguf: { says: "Sizing a file to fit memory works for GGUF files only." },
+  multi_quant_with_dynamic_budget: { says: "A file sized to fit is one file, so it takes one type at most." },
+  moe_prune_dense_model: { says: "Keeping fewer experts works only on a Mixture-of-Experts model, and this model is not one." },
+  moe_prune_non_uniform: { says: "Every layer must keep the same number of experts for Ollama and llama.cpp to run it." },
+  moe_prune_below_active: { says: "It must keep at least as many experts as it uses for each token." },
+  moe_prune_exceeds_total: { says: "It cannot keep more experts than the model has." },
+  mlp_slice_unsupported_arch: { says: "Ollama and llama.cpp cannot run this model with narrower layers." },
+  custom_runtime_required: { says: "This cut makes a file that Ollama and llama.cpp cannot run as they are." },
+  vocab_trim_requires_gguf: { says: "Trimming unused words works on GGUF files only." },
+  vocab_trim_after_quantization: { says: "Unused words are trimmed from a file made smaller, never from a full-size one." },
+  vocab_trim_hashed_ple: { says: "This model's unused words cannot be trimmed: it looks words up by their numbers inside its layers." },
+};
+
+/** A finding in the screens' words; the check's own sentence where its code has none. */
+export function findingSays(finding: Pick<CompatFinding, "code" | "message">): string {
+  return FINDINGS[finding.code]?.says ?? finding.message;
+}
+
+/** What a report says beside a plan that can start: its findings that do not stop it (a slower or
+ * costlier way, an order the run keeps), each once, in the screens' words. */
+export function compatNotes(report: CompatReport | null | undefined): string[] {
+  if (!report) return [];
+  const said = report.findings
+    .filter((f) => !f.blocking && (f.state === "degraded" || f.state === "ordered"))
+    .map(findingSays);
+  return Array.from(new Set(said));
+}
+
+function isFinding(value: unknown): value is CompatFinding {
+  return Boolean(value) && typeof value === "object" && typeof (value as { code?: unknown }).code === "string";
+}
+
+/** A refusal the compatibility check made (its blocking findings in `facts.findings`), or one of
+ * the sizing's own (`budget_infeasible`, `kld_target_unmet`, trimming's tokenizer), in the screens' words, with the
+ * changes the screens can make for it; null for any other refusal, or one whose findings have no
+ * words here. */
+export function compatRefusal(record: RefusalRecord): { plain: string; remedies: RemedyItem[] } | null {
+  if (record.code === "budget_infeasible") return budgetWords(record);
+  if (record.code === "kld_target_unmet") return floorWords(record);
+  if (record.code === "incompatible_block" && typeof record.facts?.tokenizer_model === "string")
+    return {
+      plain: "This model's file keeps its words in a form that trimming cannot read, so its unused words cannot be trimmed. Export it again with Trim unused words off.",
+      remedies: [{ set: { trim_vocab: false } }],
+    };
+  const findings = record.facts?.findings;
+  if (!Array.isArray(findings) || findings.length === 0 || !findings.every(isFinding)) return null;
+  if (!findings.every((f) => FINDINGS[f.code])) return null;
+  const plain = Array.from(new Set(findings.map((f) => FINDINGS[f.code].says))).join(" ");
+  return { plain, remedies: findings.flatMap((f) => FINDINGS[f.code].remedies ?? []) };
+}
+
+/** The sizing's refusal (`dynamic_gguf._budget_infeasible_refusal`): even the smallest file it
+ * makes of this model, with its conversations, needs more than the memory asked for. */
+function budgetWords(record: RefusalRecord): { plain: string; remedies: RemedyItem[] } {
+  const facts = record.facts || {};
+  const need = typeof facts.min_bytes === "number" ? facts.min_bytes : null;
+  const asked = typeof facts.target_bytes === "number" ? facts.target_bytes : null;
+  const context = typeof facts.context === "number" ? facts.context : null;
+  const plain =
+    need !== null && asked !== null
+      ? `Even the smallest file of this model${context ? `, with room for conversations of ${plural(context, "token")},` : ""} needs about ${formatBytes(need)}, more than the ${formatBytes(asked)} chosen. Choose more memory, shorter conversations, or a smaller model.`
+      : "This model does not fit in the memory chosen, even as its smallest file. Choose more memory, shorter conversations, or a smaller model.";
+  return { plain, remedies: record.remedies || [] };
+}
+
+/** The quality floor's refusal (`dynamic_gguf.search_max_kld`): no file within the memory it may
+ * take stays as close to the full-size model as asked. */
+function floorWords(record: RefusalRecord): { plain: string; remedies: RemedyItem[] } {
+  const facts = record.facts || {};
+  const floor = typeof facts.max_kld === "number" ? facts.max_kld : null;
+  const best = typeof facts.best_kld === "number" ? facts.best_kld : null;
+  const within = typeof facts.target_vram_bytes === "number" ? facts.target_vram_bytes : null;
+  const plain =
+    floor !== null
+      ? `No file${within !== null ? ` within ${formatBytes(within)}` : ""} stays within the quality floor of ${floor}${best !== null ? `: the closest came to ${Number(best.toFixed(4))}` : ""}. Allow a looser floor, or choose more memory.`
+      : "No file stays as close to the full-size model as the quality floor asks. Allow a looser floor, or choose more memory.";
+  return { plain, remedies: record.remedies || [] };
+}

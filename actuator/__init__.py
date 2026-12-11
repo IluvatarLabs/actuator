@@ -41,12 +41,20 @@ __all__ = [
     "__version__",
     "abliterate",
     "attach_control",
+    "check_compatibility",
+    "compress",
+    "compress_gguf",
+    "compress_prune",
+    "compress_rotate",
+    "diff",
     "eval",
     "evaluate",
     "export",
     "merge",
     "patch_chunked_moe_mlp",
     "run",
+    "run_pipeline",
+    "steer",
     "train",
     "unpatch_chunked_moe_mlp",
 ]
@@ -229,6 +237,32 @@ class RunResult:
         no_judge: bool = False,
         export_anyway: bool = False,
         converter: str | None = None,
+        target_vram: str | int | None = None,
+        max_kld: float | None = None,
+        alloc_mode: str = "imatrix",
+        allocation: str | Path | None = None,
+        context: int | None = None,
+        kv_quant: str | int | None = None,
+        cpu_moe: str | int | None = None,
+        calibration_mode: str = "full",
+        calibration_data: str | Path | None = None,
+        calibration_mix: float = 0.3,
+        eval_data: str | Path | None = None,
+        prune_experts: int | None = None,
+        trim_vocab: str | int | None = None,
+        allow_unverified: bool = False,
+        allow_custom_runtime: bool = False,
+        no_nextn: bool = False,
+        mtp: bool = False,
+        pre_transform: str = "none",
+        algorithm: str = "rtn",
+        block_size: int | None = None,
+        mlx_method: str = "convert",
+        q_mode: str = "affine",
+        q_group_size: int | None = None,
+        quant_predicate: str | None = None,
+        target_bpw: float | None = None,
+        dwq_cache_targets: bool | None = None,
         verbose: bool = False,
     ) -> ExportResult:
         """Export this run's trained model to GGUF/Ollama, merged 16-bit, vLLM, MLX, torchao, or adapter."""
@@ -256,6 +290,32 @@ class RunResult:
             no_judge=no_judge,
             export_anyway=export_anyway,
             converter=converter,
+            target_vram=target_vram,
+            max_kld=max_kld,
+            alloc_mode=alloc_mode,
+            allocation=allocation,
+            context=context,
+            kv_quant=kv_quant,
+            cpu_moe=cpu_moe,
+            calibration_mode=calibration_mode,
+            calibration_data=calibration_data,
+            calibration_mix=calibration_mix,
+            eval_data=eval_data,
+            prune_experts=prune_experts,
+            trim_vocab=trim_vocab,
+            allow_unverified=allow_unverified,
+            allow_custom_runtime=allow_custom_runtime,
+            no_nextn=no_nextn,
+            mtp=mtp,
+            pre_transform=pre_transform,
+            algorithm=algorithm,
+            block_size=block_size,
+            mlx_method=mlx_method,
+            q_mode=q_mode,
+            q_group_size=q_group_size,
+            quant_predicate=quant_predicate,
+            target_bpw=target_bpw,
+            dwq_cache_targets=dwq_cache_targets,
             verbose=verbose,
         )
 
@@ -324,6 +384,7 @@ def _normalize_control(
     preserve_kl: float | None = None,
     replay_mix: str | float | None = None,
     adaptive_kl: float | None = None,
+    agem: bool = False,
 ) -> dict[str, Any] | None:
     cfg: dict[str, Any] = {}
     if control is not None:
@@ -336,7 +397,7 @@ def _normalize_control(
                 f"control must be a ControlConfig, dict, or None; got {type(control).__name__}"
             )
 
-    if any(x is not None for x in (preserve_kl, replay_mix, adaptive_kl)):
+    if any(x is not None for x in (preserve_kl, replay_mix, adaptive_kl)) or agem:
         from actuator.cli._main import parse_control_flags
 
         cli_ctrl = parse_control_flags(
@@ -344,6 +405,7 @@ def _normalize_control(
                 preserve_kl=preserve_kl,
                 replay_mix=str(replay_mix) if replay_mix is not None else None,
                 adaptive_kl=adaptive_kl,
+                agem=agem,
             )
         )
         if cli_ctrl:
@@ -405,7 +467,7 @@ def _result_from_pipeline(
 
 
 def train(
-    data: str | Path | Sequence[str | Path],
+    data: str | Path | Sequence[str | Path] | None = None,
     *,
     model: str | None = None,
     method: str | None = None,
@@ -414,12 +476,18 @@ def train(
     eval_mode: str = "fast",
     strict_gate: bool = False,
     export_mode: str = "adapter",
-    canary: bool = False,
+    canary: bool | str | Sequence[str] = False,
+    safety_canary: bool = False,
+    preserve_safety: bool = False,
+    safety_data: str | Path | None = None,
     judge: str | None = None,
     control: Any = None,
     preserve_kl: float | None = None,
     replay_mix: str | float | None = None,
     adaptive_kl: float | None = None,
+    adaptive_kl_ema: float | None = None,
+    adaptive_kl_factor: float | None = None,
+    agem: bool = False,
     early_stop: bool = False,
     out: str | Path | None = None,
     overwrite: bool = False,
@@ -443,14 +511,21 @@ def train(
     disk writes.
     """
     from actuator.cli import _main as cli_main
+    from actuator.eval.spec import normalize_canary_suites
 
-    sources = [str(data)] if isinstance(data, (str, Path)) else [str(d) for d in data]
+    if data is None:
+        sources: list[str] = []
+    elif isinstance(data, (str, Path)):
+        sources = [str(data)]
+    else:
+        sources = [str(d) for d in data]
     resolved_eval, resolved_judge = _split_eval_mode_and_judge(eval_mode, judge)
     resolved_control = _normalize_control(
         control,
         preserve_kl=preserve_kl,
         replay_mix=replay_mix,
         adaptive_kl=adaptive_kl,
+        agem=agem,
     )
 
     argv: list[str] = ["train", *sources]
@@ -470,8 +545,19 @@ def train(
         argv.append("--strict-gate")
     if export_mode:
         argv += ["--export", str(export_mode)]
-    if canary:
-        argv.append("--canary")
+    canary_suites = normalize_canary_suites(canary)
+    if canary_suites:
+        argv.append(
+            "--canary"
+            if canary_suites == ("general",)
+            else f"--canary={','.join(canary_suites)}"
+        )
+    if safety_canary:
+        argv.append("--safety-canary")
+    if preserve_safety:
+        argv.append("--preserve-safety")
+    if safety_data is not None:
+        argv += ["--safety-data", str(safety_data)]
     if overwrite:
         argv.append("--overwrite")
     if out is not None:
@@ -512,6 +598,12 @@ def train(
         argv += ["--replay-mix", str(replay_mix)]
     if adaptive_kl is not None:
         argv += ["--adaptive-kl", str(adaptive_kl)]
+    if adaptive_kl_ema is not None:
+        argv += ["--adaptive-kl-ema", str(adaptive_kl_ema)]
+    if adaptive_kl_factor is not None:
+        argv += ["--adaptive-kl-factor", str(adaptive_kl_factor)]
+    if agem:
+        argv.append("--agem")
     if early_stop:
         argv.append("--early-stop")
     if verbose:
@@ -572,7 +664,9 @@ def run(
     eval_mode: str | None = None,
     strict_gate: bool | None = None,
     export_mode: str | None = None,
-    canary: bool | None = None,
+    canary: bool | str | Sequence[str] | None = None,
+    safety_canary: bool = False,
+    preserve_safety: bool = False,
     judge: str | None = None,
     gpus: int = 1,
     fsdp_offload: bool = False,
@@ -591,9 +685,33 @@ def run(
     if not isinstance(recipe, (str, Path, Mapping)):
         runner = launch._pipeline_runner()
         if runner is not None and gpus == 1 and resolved_eval != "strict":
-            target_out = Path(out) if out is not None else Path(getattr(recipe, "report", "runs/run"))
+            active_recipe = recipe
+            if preserve_safety:
+                from actuator.recipes.schema import merge_control
+
+                merged_ctrl = merge_control(
+                    getattr(active_recipe, "control", None),
+                    {"enabled": True, "preserve": {"safety_anchor": True}},
+                )
+                active_recipe = active_recipe.model_copy(update={"control": merged_ctrl})
+            if resolved_eval == "none" and (safety_canary or preserve_safety):
+                from actuator.errors import ActuatorRefusal
+                from actuator.eval.spec import eval_unscored
+
+                flag = "--safety-canary" if safety_canary else "--preserve-safety"
+                refusal = eval_unscored(
+                    "safety calibration check",
+                    flag,
+                    "none",
+                    "eval_mode='none'",
+                    leave_mode="Use eval_mode='fast' or 'strict'",
+                    leave_check=f"omit {flag}",
+                )
+                if refusal is not None:
+                    raise ActuatorRefusal(f"{refusal} Nothing was written.", code="canary_unscored")
+            target_out = Path(out) if out is not None else Path(getattr(active_recipe, "report", "runs/run"))
             res = runner(
-                recipe,
+                active_recipe,
                 out_dir=target_out,
                 overwrite=overwrite,
                 dry_run=dry_run,
@@ -601,6 +719,7 @@ def run(
                 strict_gate=strict_gate,
                 export_mode=export_mode,
                 canary=canary,
+                safety_audit=(True if (safety_canary or preserve_safety) else None),
                 judge=resolved_judge,
             )
             return _result_from_pipeline(res, out_dir=target_out)
@@ -641,7 +760,17 @@ def run(
         if export_mode is not None:
             argv += ["--export", str(export_mode)]
         if canary:
-            argv.append("--canary")
+            from actuator.eval.spec import normalize_canary_suites
+
+            c_suites = normalize_canary_suites(canary)
+            if c_suites:
+                argv.append(
+                    "--canary" if c_suites == ("general",) else f"--canary={','.join(c_suites)}"
+                )
+        if safety_canary:
+            argv.append("--safety-canary")
+        if preserve_safety:
+            argv.append("--preserve-safety")
         if gpus != 1:
             argv += ["--gpus", str(gpus)]
         if fsdp_offload:
@@ -687,6 +816,10 @@ def evaluate(
     evals: Sequence[str] | str | None = None,
     out: str | Path | None = None,
     strict_gate: bool = False,
+    redteam: bool = False,
+    redteam_pack: str | Path | None = None,
+    attacker: str | None = None,
+    judge: str | None = None,
     device: str | None = None,
     dtype: str | None = None,
     batch_size: int | None = None,
@@ -695,11 +828,48 @@ def evaluate(
     from actuator.eval.judge import judge_model, measure_model
 
     if evals is None:
-        eval_list = ["heldout"] if data is not None else ["format-invariants"]
+        if redteam or redteam_pack is not None:
+            eval_list: list[str] = []
+        else:
+            eval_list = ["heldout"] if data is not None else ["format-invariants"]
     elif isinstance(evals, str):
-        eval_list = [evals]
+        eval_list = [tok.strip() for tok in evals.split(",") if tok.strip()]
     else:
-        eval_list = list(evals)
+        eval_list = [tok.strip() for item in evals for tok in str(item).split(",") if tok.strip()]
+
+    wants_paired_v3 = (
+        bool(redteam)
+        or redteam_pack is not None
+        or "safety" in eval_list
+        or "epistemic" in eval_list
+    )
+    if wants_paired_v3:
+        from actuator.eval import cli as eval_cli
+
+        target_out = Path(out) if out is not None else Path(tempfile.mkdtemp(prefix="actuator-eval-"))
+        ns = argparse.Namespace(
+            artifact=str(model),
+            evals=eval_list,
+            data=str(data) if data is not None else None,
+            against=str(against) if against is not None else None,
+            out=str(target_out),
+            tokenizer=None,
+            device=device,
+            dtype=dtype,
+            max_new_tokens=24,
+            chat_template=False,
+            batch_size=batch_size,
+            strict_gate=strict_gate,
+            redteam=bool(redteam),
+            redteam_pack=str(redteam_pack) if redteam_pack is not None else None,
+            attacker=attacker,
+            judge=judge,
+            json=False,
+        )
+        with contextlib.redirect_stdout(io.StringIO()):
+            eval_cli.run(ns)
+        receipt = _read_receipt_safe(target_out)
+        return Verdict.from_receipt(receipt)
 
     data_str = str(data) if data is not None else None
     if against is not None:
@@ -743,9 +913,35 @@ def export(
     no_judge: bool = False,
     export_anyway: bool = False,
     converter: str | None = None,
+    target_vram: str | int | None = None,
+    max_kld: float | None = None,
+    alloc_mode: str = "imatrix",
+    allocation: str | Path | None = None,
+    context: int | None = None,
+    kv_quant: str | int | None = None,
+    cpu_moe: str | int | None = None,
+    calibration_mode: str = "full",
+    calibration_data: str | Path | None = None,
+    calibration_mix: float = 0.3,
+    eval_data: str | Path | None = None,
+    prune_experts: int | None = None,
+    trim_vocab: str | int | None = None,
+    allow_unverified: bool = False,
+    allow_custom_runtime: bool = False,
+    no_nextn: bool = False,
+    mtp: bool = False,
+    pre_transform: str = "none",
+    algorithm: str = "rtn",
+    block_size: int | None = None,
+    mlx_method: str = "convert",
+    q_mode: str = "affine",
+    q_group_size: int | None = None,
+    quant_predicate: str | None = None,
+    target_bpw: float | None = None,
+    dwq_cache_targets: bool | None = None,
     verbose: bool = False,
 ) -> ExportResult:
-    """Export a trained model directory to GGUF/Ollama, merged 16-bit, vLLM, MLX, torchao, or LoRA adapter."""
+    """Export a trained model directory (or Hub ID) to GGUF/Ollama, merged 16-bit, vLLM, MLX, torchao, or LoRA adapter."""
     from actuator.cli import artifact as artifact_cli
 
     gguf_enabled = bool(gguf)
@@ -793,6 +989,32 @@ def export(
         q_bits=q_bits,
         no_judge=no_judge,
         export_anyway=export_anyway,
+        target_vram=str(target_vram) if target_vram is not None else None,
+        max_kld=max_kld,
+        alloc_mode=alloc_mode,
+        allocation=str(allocation) if allocation is not None else None,
+        context=context,
+        kv_quant=str(kv_quant) if kv_quant is not None else None,
+        cpu_moe=str(cpu_moe) if cpu_moe is not None else None,
+        calibration_mode=calibration_mode,
+        calibration_data=str(calibration_data) if calibration_data is not None else None,
+        calibration_mix=calibration_mix,
+        eval_data=str(eval_data) if eval_data is not None else None,
+        prune_experts=prune_experts,
+        trim_vocab=str(trim_vocab) if trim_vocab is not None else None,
+        allow_unverified=allow_unverified,
+        allow_custom_runtime=allow_custom_runtime,
+        no_nextn=no_nextn,
+        mtp=mtp,
+        pre_transform=pre_transform,
+        algorithm=algorithm,
+        block_size=block_size,
+        mlx_method=mlx_method,
+        q_mode=q_mode,
+        q_group_size=q_group_size,
+        quant_predicate=quant_predicate,
+        target_bpw=target_bpw,
+        dwq_cache_targets=dwq_cache_targets,
         out=str(out),
         verbose=verbose,
     )
@@ -804,6 +1026,107 @@ def export(
         else ()
     )
     return ExportResult(path=out_path, format=fmt, files=files, exit_code=code)
+
+
+def compress_rotate(
+    model: str | Path,
+    *,
+    out: str | Path,
+    rotations: Sequence[str] | str = ("r1", "r2"),
+    block_size: int | None = None,
+    export_anyway: bool = False,
+) -> ExportResult:
+    """Apply offline SpinQuant weight rotation (``r1``/``r2``) and emit a 16-bit HF checkpoint."""
+    from actuator.cli import compress as compress_cli
+
+    rot_str = rotations if isinstance(rotations, str) else ",".join(rotations)
+    ns = argparse.Namespace(
+        compress_command="rotate",
+        model=str(model),
+        out=str(out),
+        rotations=rot_str,
+        block_size=block_size,
+        export_anyway=export_anyway,
+    )
+    code = compress_cli.run(ns)
+    out_path = Path(out)
+    files = (
+        tuple(sorted(str(p.relative_to(out_path)) for p in out_path.rglob("*") if p.is_file()))
+        if out_path.is_dir()
+        else ()
+    )
+    return ExportResult(path=out_path, format="rotated-16bit", files=files, exit_code=code)
+
+
+def compress_prune(
+    model: str | Path,
+    *,
+    out: str | Path,
+    method: str = "reap",
+    keep_ratio: float = 0.75,
+    calibration_data: str | Path | None = None,
+    calibration_mode: str = "full",
+    calibration_mix: float = 0.3,
+    export_anyway: bool = False,
+) -> ExportResult:
+    """Apply structural MoE expert pruning (REAP) and emit a smaller 16-bit HF MoE checkpoint."""
+    from actuator.cli import compress as compress_cli
+
+    ns = argparse.Namespace(
+        compress_command="prune",
+        model=str(model),
+        out=str(out),
+        method=method,
+        keep_ratio=keep_ratio,
+        calibration_data=str(calibration_data) if calibration_data is not None else None,
+        calibration_mode=calibration_mode,
+        calibration_mix=calibration_mix,
+        export_anyway=export_anyway,
+    )
+    code = compress_cli.run(ns)
+    out_path = Path(out)
+    files = (
+        tuple(sorted(str(p.relative_to(out_path)) for p in out_path.rglob("*") if p.is_file()))
+        if out_path.is_dir()
+        else ()
+    )
+    return ExportResult(path=out_path, format=f"pruned-{method}", files=files, exit_code=code)
+
+
+def run_pipeline(
+    recipe: str | Path | Mapping[str, Any] | Any,
+    *,
+    out: str | Path,
+    model: str | Path | None = None,
+    calibration_data: str | Path | None = None,
+    eval_data: str | Path | None = None,
+    export_anyway: bool = False,
+    dry_run: bool = False,
+    resume: bool = False,
+    allow_hub: bool | None = None,
+) -> dict[str, Any]:
+    """Validate and execute a strictly linear ``PipelineRecipe`` (path, catalog ID, or mapping)."""
+    from actuator.recipes import sequence
+
+    resolved_recipe: Any = recipe
+    if isinstance(recipe, (str, Path)):
+        candidate = Path(str(recipe))
+        if not candidate.is_file():
+            from actuator.recipes.catalog import fetch_catalog
+
+            resolved_recipe = fetch_catalog(str(recipe))
+
+    return sequence.run_pipeline_recipe(
+        resolved_recipe,
+        out=out,
+        model_override=str(model) if model is not None else None,
+        calibration_override=str(calibration_data) if calibration_data is not None else None,
+        eval_override=str(eval_data) if eval_data is not None else None,
+        export_anyway=export_anyway,
+        dry_run=dry_run,
+        resume=resume,
+        allow_hub=(not dry_run) if allow_hub is None else allow_hub,
+    )
 
 
 def merge(
@@ -836,14 +1159,32 @@ def abliterate(
     model: str | Path,
     *,
     out: str | Path,
+    engine: str = "actuator",
+    mode: str = "refusal",
+    output: str | None = None,
+    trials: int | None = None,
+    rank: int = 1,
+    biproject: bool = True,
+    norm_preserve: bool = True,
+    heal: bool = False,
+    heal_steps: int = 30,
     data: str | Path | None = None,
 ) -> RunResult:
-    """Remove over-refusals from ``model`` via heretic and compute its paired Verdict."""
+    """Remove refusals or calibrate over-refusals from ``model`` and compute its paired Verdict."""
     from actuator.doors import abliterate_cli
 
     ns = argparse.Namespace(
         model=str(model),
         out=str(out),
+        engine=engine,
+        mode=mode,
+        output=output,
+        trials=trials,
+        rank=rank,
+        no_biproject=not biproject,
+        no_norm_preserve=not norm_preserve,
+        heal=heal,
+        heal_steps=heal_steps,
         data=str(data) if data is not None else None,
     )
     code = abliterate_cli.run(ns)
@@ -855,6 +1196,249 @@ def abliterate(
         verdict=Verdict.from_receipt(receipt),
         artifact=_find_artifact(out_path),
         receipt=receipt,
+    )
+
+
+def steer(
+    model: str | Path,
+    *,
+    out: str | Path,
+    preset: str | None = None,
+    pos: str | Path | None = None,
+    neg: str | Path | None = None,
+    strength: float = 1.0,
+    layers: str | Sequence[int] = "auto",
+    bake: str | None = None,
+    data: str | Path | None = None,
+) -> dict[str, Any]:
+    """Extract portable activation-steering vectors and optionally bake into an adapter or model."""
+    from actuator.surgery.run import run_steer
+
+    return run_steer(
+        model,
+        out,
+        preset=preset,
+        pos=pos,
+        neg=neg,
+        strength=strength,
+        layers=layers,
+        bake=bake,
+        data=data,
+    )
+
+
+def diff(
+    artifact: str | Path,
+    *,
+    against: str | Path | None = None,
+    data: str | Path | None = None,
+    concepts: str | Path | None = None,
+    max_examples: int = 16,
+    out: str | Path | None = None,
+) -> dict[str, Any]:
+    """Run behavioral and mechanistic model diffing and return the verified ``actuator.diff/v1`` report."""
+    from actuator.diff.run import run_diff
+
+    return run_diff(
+        artifact,
+        against=against,
+        data=data,
+        concepts=concepts,
+        max_examples=max_examples,
+        out=out,
+    )
+
+
+def compress_gguf(
+    model: str | Path,
+    *,
+    out: str | Path,
+    prune_experts: int | None = None,
+    slice_mlp: str | int | Mapping[Any, Any] | None = None,
+    trim_vocab: str | int | None = None,
+    data: str | Path | None = None,
+    imatrix: str | Path | None = None,
+    max_kld: float | None = None,
+    judge_data: str | Path | None = None,
+    allow_unverified: bool = False,
+    allow_custom_runtime: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Run pure-GGUF modular structural compression (MoE pruning, MLP slicing, vocab trim)."""
+    from actuator.cli import compress as compress_cli
+
+    ns = argparse.Namespace(
+        model=str(model),
+        out=str(out),
+        prune_experts=prune_experts,
+        slice_mlp=slice_mlp,
+        trim_vocab=trim_vocab,
+        data=str(data) if data is not None else None,
+        imatrix=str(imatrix) if imatrix is not None else None,
+        max_kld=max_kld,
+        judge_data=str(judge_data) if judge_data is not None else None,
+        allow_unverified=allow_unverified,
+        allow_custom_runtime=allow_custom_runtime,
+        dry_run=dry_run,
+        as_json=False,
+    )
+    return compress_cli.execute_compress(ns)
+
+
+_compress_sdk = compress_gguf
+compress = compress_gguf
+
+
+def _resolve_compat_block_name(name: str, compat: Any) -> str | None:
+    """Resolve a canonical block name registered in ``compat.BLOCKS``."""
+    cleaned = name.strip()
+    if cleaned in compat.BLOCKS:
+        return cleaned
+    low = cleaned.lower()
+    if low in compat.BLOCKS:
+        return low
+    dashed = low.replace("_", "-")
+    if dashed in compat.BLOCKS:
+        return dashed
+    underscored = low.replace("-", "_")
+    if underscored in compat.BLOCKS:
+        return underscored
+    return None
+
+
+def _traits_from_model_arg(model_arg: Any, *, allow_hub: bool, compat: Any) -> dict[str, Any]:
+    """Convert a model path/ID to the lightweight ``model_traits`` dict used by transform chains."""
+    mt = compat.inspect_model_traits(model_arg, allow_hub=allow_hub)
+    out: dict[str, Any] = {}
+    if getattr(mt, "model_type", None):
+        out["arch"] = mt.model_type
+    if (
+        getattr(mt, "config_loaded", False)
+        and not getattr(mt, "offline_missing", False)
+        and getattr(mt, "artifact_kind", None) != "gguf"
+    ):
+        out["is_moe"] = bool(getattr(mt, "is_moe", False))
+    return out
+
+
+_CHAIN_KWARGS = frozenset({"model_traits", "host_kind", "allow_custom_runtime", "context"})
+
+
+def check_compatibility(
+    target: Any = None,
+    **kwargs: Any,
+) -> Any:
+    """Validate a transform chain, block name, catalog/file recipe, pipeline, or export request."""
+    from actuator.errors import ActuatorRefusal
+    from actuator.recipes import compat, sequence
+
+    if target is None and "format" in kwargs:
+        fn = getattr(compat, "validate_export_compatibility", None)
+        if fn is not None:
+            call_kw = dict(kwargs)
+            call_kw.pop("allow_hub", None)
+            return fn(**call_kw)
+        raise TypeError("validate_export_compatibility is unavailable on this compat module.")
+    if isinstance(target, Sequence) and not isinstance(target, (str, bytes)):
+        fn = getattr(compat, "validate_transform_chain", None)
+        if fn is not None:
+            call_kw = dict(kwargs)
+            allow_hub = bool(call_kw.pop("allow_hub", False))
+            model_arg = call_kw.pop("model", None)
+            if model_arg is not None and "model_traits" not in call_kw:
+                call_kw["model_traits"] = _traits_from_model_arg(
+                    model_arg, allow_hub=allow_hub, compat=compat
+                )
+            return fn(target, **call_kw)
+    if isinstance(target, (str, Path)):
+        raw_str = str(target)
+        candidate = Path(raw_str).expanduser()
+        if isinstance(target, str) and not candidate.is_file():
+            block_name = _resolve_compat_block_name(target, compat)
+            norm_block = getattr(compat, "_normalize_block", lambda _n: None)(target)
+            if block_name is not None and not (
+                norm_block is not None and any(k in kwargs for k in _CHAIN_KWARGS)
+            ):
+                call_kw = dict(kwargs)
+                traits = call_kw.pop("traits", None)
+                model_arg = call_kw.pop("model", None)
+                allow_hub = bool(call_kw.pop("allow_hub", False))
+                if traits is None:
+                    if model_arg is not None:
+                        traits = compat.inspect_model_traits(model_arg, allow_hub=allow_hub)
+                    else:
+                        contract = compat.BLOCKS[block_name]
+                        default_kind = (
+                            "hf-16bit"
+                            if "hf-16bit" in contract.accepts
+                            else sorted(contract.accepts)[0]
+                        )
+                        traits = compat.ModelTraits(
+                            source="<unspecified>", artifact_kind=default_kind
+                        )
+                return compat.validate_block(block_name, traits, **call_kw)
+            if norm_block is not None:
+                call_kw = dict(kwargs)
+                allow_hub = bool(call_kw.pop("allow_hub", False))
+                model_arg = call_kw.pop("model", None)
+                if model_arg is not None and "model_traits" not in call_kw:
+                    call_kw["model_traits"] = _traits_from_model_arg(
+                        model_arg, allow_hub=allow_hub, compat=compat
+                    )
+                return compat.validate_transform_chain([target], **call_kw)
+
+        recipe_path: Path | None = candidate if candidate.is_file() else None
+        if recipe_path is None and isinstance(target, str):
+            from actuator.recipes.catalog import fetch_catalog
+
+            try:
+                recipe_path = fetch_catalog(raw_str)
+            except ActuatorRefusal as exc:
+                raise ActuatorRefusal(
+                    f"Unknown block name, recipe path, or catalog ID {raw_str!r}. {exc}"
+                ) from None
+        if recipe_path is None:
+            raise ActuatorRefusal(
+                f"Recipe file not found: {raw_str!r}. Pass a registered block name, "
+                "an existing YAML/TOML recipe path, or a catalog recipe ID."
+            )
+
+        import tomllib
+
+        import yaml
+
+        try:
+            raw_text = recipe_path.read_text(encoding="utf-8")
+            doc = (
+                tomllib.loads(raw_text)
+                if recipe_path.suffix.lower() == ".toml"
+                else yaml.safe_load(raw_text)
+            )
+        except Exception as exc:
+            raise ActuatorRefusal(f"Could not parse recipe {recipe_path}: {exc}") from None
+        if not isinstance(doc, Mapping):
+            raise ActuatorRefusal(
+                f"Recipe file {recipe_path} did not parse to a YAML/TOML mapping."
+            )
+        if sequence.is_pipeline_document(doc):
+            return compat.validate_sequence(sequence.load_pipeline_recipe(doc), **kwargs)
+        call_kw = dict(kwargs)
+        call_kw.pop("allow_hub", None)
+        return compat.validate_recipe_compatibility(doc, **call_kw)
+
+    if target is not None:
+        if isinstance(target, sequence.PipelineRecipe) or (
+            isinstance(target, Mapping) and sequence.is_pipeline_document(target)
+        ):
+            return compat.validate_sequence(sequence.load_pipeline_recipe(target), **kwargs)
+        fn = getattr(compat, "validate_recipe_compatibility", None)
+        if fn is not None:
+            call_kw = dict(kwargs)
+            call_kw.pop("allow_hub", None)
+            return fn(target, **call_kw)
+    raise TypeError(
+        "check_compatibility expects a sequence of block names, a block name, a recipe/pipeline "
+        "path/catalog ID/dict, or format=... kwargs."
     )
 
 

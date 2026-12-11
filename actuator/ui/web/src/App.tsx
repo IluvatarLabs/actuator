@@ -11,7 +11,7 @@ import { Inspector, type InspectorTab } from "./components/Inspector";
 import { Confirm, type ConfirmRequest } from "./components/Sheet";
 import { Sidebar } from "./components/Sidebar";
 import { AppContext, type AppValue, type PrimaryAction } from "./context";
-import { ALT, canInvoke, canReveal, invoke, isDesktop, isMac, MOD, onShellEvent, REVEAL_LABEL, revealOrCopy, setWindowTheme } from "./desktop";
+import { ALT, canInvoke, filesHere, invoke, isDesktop, isMac, MOD, onShellEvent, REVEAL_LABEL, revealOrCopy, setWindowTheme } from "./desktop";
 import { awaitsModel, changedCount, draftDirty, draftFromJob, emptyDraft, trainRequest } from "./draft";
 import { belongsTo, isRun, projectRuns, readRun, removalWords, runName, runNumber } from "./run";
 import { groupTitle, optionLabel, isSetting } from "./settings";
@@ -39,6 +39,11 @@ import { ComputerView } from "./views/ComputerView";
 import { ExamplesView } from "./views/ExamplesView";
 import { ExportView } from "./views/ExportView";
 import { AddonsView } from "./views/AddonsView";
+import { ConvertResultsView } from "./views/ConvertResultsView";
+import { CONVERT_TITLE, ConvertSetupView } from "./views/ConvertSetupView";
+import { CompressView } from "./views/CompressView";
+import { ShrinkResult, ShrinkSetup } from "./components/Shrink";
+import { isShrinkJob, pipelineRoot } from "./compress";
 import { KindSetupView } from "./views/KindSetupView";
 import { ModelsView } from "./views/ModelsView";
 import { ProjectView } from "./views/ProjectView";
@@ -675,6 +680,7 @@ export function App() {
     if (!placeJob || !placeReading) return false;
     if (stage === "setup" || stage === "training") return true;
     if (stage === "results") return placeReading.phase === "ended";
+    if (stage === "export") return placeReading.canExport;
     return placeReading.hasModel;
   };
   const activeStage: Stage | null = place.to === "setup" ? "setup" : place.to === "run" ? place.stage : null;
@@ -688,6 +694,7 @@ export function App() {
   // ---------------------------------------------------------------- commands (menus, keys, ⌘K)
   const runningJob = jobs.find((j) => j.status === "running") ?? null;
   const stopTarget = placeJob && readRun(placeJob).canStop ? placeJob : runningJob && readRun(runningJob).canStop ? runningJob : null;
+  const pauseTarget = placeJob && readRun(placeJob).canPause ? placeJob : runningJob && readRun(runningJob).canPause ? runningJob : null;
   // A run already being cancelled is offered no second cancel: on screen it disables the command, elsewhere it is passed over.
   const open = (j: JobSummary) => j.status !== "finished" && !readRun(j).cancelling;
   const cancelTarget =
@@ -732,9 +739,13 @@ export function App() {
         title: `Cancel ${jobTitle(job)}?`,
         message: queued
           ? `${elsewhere}It has not started yet; it is taken off the queue.`
-          : ["train", "recipe", "resume"].includes(job.kind)
-            ? `${elsewhere}It stops now and no model is made from it. ${keptOnCancel(job)}${readRun(job).canStop ? " Stop and Keep keeps what it learned so far instead." : ""}`
-            : `${elsewhere}It stops now and nothing it has made is kept.`,
+          : pipelineRoot(job, jobs)
+            ? `${elsewhere}It stops now. The steps it has finished stay in its folder, so Resume can carry on from the step it was on.`
+            : ["train", "recipe", "resume"].includes(job.kind)
+              ? `${elsewhere}It stops now and no model is made from it. ${keptOnCancel(job)}${readRun(job).canStop ? " Stop and Keep keeps what it learned so far instead." : ""}`
+              : job.kind === "convert"
+                ? `${elsewhere}It stops now, without waiting to save its place: Resume carries on from the last place it saved.${readRun(job).canPause ? " Pause saves its place first." : ""}`
+              : `${elsewhere}It stops now and nothing it has made is kept.`,
         confirm: queued ? "Cancel It" : "Cancel Now",
         cancel: queued ? "Keep It Queued" : "Keep Running",
         danger: true,
@@ -745,29 +756,81 @@ export function App() {
     },
     [ask, client, fail, upsertJob, placeJob, jobs],
   );
+  // A conversion pauses (the server's stop): it finishes its step, saves its place and ends.
+  const pauseRun = useCallback(
+    (job: JobSummary) => {
+      const pause = () => client.stopJob(job.id).then(upsertJob, (err) => fail(err, { failed: "Can't pause it" }));
+      if (job.id === placeJob?.id) return void pause();
+      ask({
+        title: `Pause ${jobTitle(job)}?`,
+        message: `${jobTitle(job)} is not the run on screen. It finishes the step it is on, saves its place and stops; Resume carries on from there.`,
+        confirm: "Pause",
+        cancel: "Keep Running",
+        run: () => void pause(),
+      });
+    },
+    [ask, client, fail, upsertJob, placeJob, jobs],
+  );
   const resume = useCallback(
     (job: JobSummary) => {
-      client.createJob({ kind: "resume", job: job.id, project: job.project }).then(
-        (created) => {
-          upsertJob(created);
-          go({ to: "run", jobId: created.id, stage: "training" });
-        },
-        (err) => fail(err, "start"),
-      );
+      // A conversion carries on in place, as the same run; a training run resumes as a new run.
+      if (job.kind === "convert") {
+        client.resumeJob(job.id).then(
+          (again) => {
+            upsertJob(again);
+            go({ to: "run", jobId: again.id, stage: "training" });
+          },
+          (err) => fail(err, { failed: "Can't resume it" }),
+        );
+        return;
+      }
+      const exportAnyway = pipelineRoot(job, jobs)?.request?.export_anyway === true;
+      client
+        .createJob({
+          kind: "resume",
+          job: job.id,
+          project: job.project,
+          ...(exportAnyway ? { export_anyway: true } : {}),
+        })
+        .then(
+          (created) => {
+            upsertJob(created);
+            go({ to: "run", jobId: created.id, stage: "training" });
+          },
+          (err) => fail(err, "start"),
+        );
     },
-    [client, go, fail, upsertJob],
+    [client, go, fail, upsertJob, jobs],
   );
 
+  // Whether the server's files are on this computer: Show in Finder where they are, else Copy Folder Path.
+  const here = filesHere(connection.mode);
   const commands: Command[] = useMemo(() => {
     const list: Command[] = [
       { id: "new_project", label: "New Training Run", group: "File", key: `${MOD}N`, enabled: true, run: newTraining },
       { id: "command_palette", label: "Find…", group: "File", key: `${MOD}K`, enabled: true, run: () => setPaletteOpen((v) => !v) },
+      {
+        id: "shrink_model",
+        label: "Shrink a Model…",
+        group: "File",
+        enabled: true,
+        run: () => go({ to: "setup", project: selectedProject ?? null, kind: "compress" }),
+      },
       {
         id: "run_recipe",
         label: "Run a Recipe File…",
         group: "File",
         enabled: true,
         run: () => go({ to: "setup", project: selectedProject ?? null, kind: "recipe" }),
+      },
+      // As a recipe file: a conversion needs no project of its own, so it is reached from here
+      // too, not only from a project's New Run menu.
+      {
+        id: "convert",
+        label: `${CONVERT_TITLE}…`,
+        group: "File",
+        enabled: true,
+        run: () => go({ to: "setup", project: selectedProject ?? null, kind: "convert" }),
       },
       {
         id: "project.new_run",
@@ -786,10 +849,10 @@ export function App() {
       { id: "project.compare", label: "Compare Runs", group: "Project", key: `${MOD}D`, enabled: projectRunCount >= 2, run: compare },
       {
         id: "project.reveal",
-        label: canReveal ? REVEAL_LABEL : "Copy Folder Path",
+        label: here ? REVEAL_LABEL : "Copy Folder Path",
         group: "Project",
         enabled: Boolean(focusRun),
-        run: () => focusRun && revealOrCopy(focusRun.report, say),
+        run: () => focusRun && revealOrCopy(focusRun.report, here, say),
       },
       {
         id: "run.train",
@@ -808,6 +871,14 @@ export function App() {
         run: () => stopTarget && stopKeep(stopTarget),
       },
       {
+        id: "run.pause",
+        label: "Pause",
+        group: "Run",
+        detail: pauseTarget && pauseTarget !== placeJob ? jobTitle(pauseTarget) : undefined,
+        enabled: Boolean(pauseTarget),
+        run: () => pauseTarget && pauseRun(pauseTarget),
+      },
+      {
         id: "run.cancel",
         label: "Cancel Training…",
         group: "Run",
@@ -821,7 +892,7 @@ export function App() {
         id: "run.export",
         label: "Export…",
         group: "Run",
-        enabled: Boolean(focusReading?.hasModel),
+        enabled: Boolean(focusReading?.canExport),
         run: () => {
           if (!focusRun) return;
           setExportFocus(null);
@@ -832,7 +903,7 @@ export function App() {
         id: "run.push",
         label: "Push to Hugging Face…",
         group: "Run",
-        enabled: Boolean(focusReading?.hasModel),
+        enabled: Boolean(focusReading?.canExport),
         run: () => {
           if (!focusRun) return;
           setExportFocus("push");
@@ -880,17 +951,19 @@ export function App() {
     return list;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
-    newTraining, selectedProject, focusRun, focusReading, projectRunCount, compare, primary, place, stopTarget,
-    cancelTarget, stagesShown, sidebarOpen, inspectorOpen, everySetting, resolvedTheme, placeJob, jobs,
+    newTraining, selectedProject, focusRun, focusReading, projectRunCount, compare, primary, place, stopTarget, pauseTarget,
+    cancelTarget, stagesShown, sidebarOpen, inspectorOpen, everySetting, resolvedTheme, placeJob, jobs, here,
   ]);
 
   const commandsRef = useRef(commands);
   commandsRef.current = commands;
 
   // The shell's Project and Run menus enable exactly what the toolbar and palette would, from the same reading.
+  // The shell's own item for project.reveal is Show in Finder alone, so it is off where the files are on
+  // another computer (the palette's Copy Folder Path stays).
   const frontJobId = place.to === "run" ? place.jobId : null;
   const menuActions = commands
-    .filter((c) => c.enabled && (c.id.startsWith("project.") || c.id.startsWith("run.")))
+    .filter((c) => c.enabled && (c.id.startsWith("project.") || c.id.startsWith("run.")) && (c.id !== "project.reveal" || here))
     .map((c) => c.id)
     .join(",");
   useEffect(() => {
@@ -1022,7 +1095,8 @@ export function App() {
 
   const crumb = (() => {
     if (place.to === "setup") {
-      const title = place.kind === "train" ? draft.project.trim() || place.project || "New Training Run" : place.project || "New Run";
+      const title =
+        place.kind === "train" ? draft.project.trim() || place.project || "New Training Run" : place.project || (place.kind === "compress" ? "Shrink a Model" : "New Run");
       return { title, sub: place.kind === "train" ? "Setup" : null, project: place.project };
     }
     if (place.to === "run" && placeJob) return { title: placeJob.project || runName(placeJob), sub: placeJob.project ? runName(placeJob) : null, project: placeJob.project ?? null };
@@ -1054,6 +1128,7 @@ export function App() {
             onOpenPalette={() => setPaletteOpen(true)}
             onNewTraining={() => go({ to: "setup", project: draft.project || null, kind: "train" })}
             onOpenChat={() => go({ to: "chat" })}
+            onShrink={() => go({ to: "setup", project: null, kind: "compress" })}
             onNewRunIn={(p) => startDraft(emptyDraft(p))}
             onRename={async (from, to) => {
               try {
@@ -1110,7 +1185,7 @@ export function App() {
                       title={`${s.label} (${MOD}${i + 1})`}
                       onClick={() => goStage(s.id)}
                     >
-                      {s.label}
+                      {s.id === "training" && placeJob && pipelineRoot(placeJob, jobs) ? "Steps" : s.id === "training" && placeJob && isShrinkJob(placeJob, jobs) ? "Checking" : s.label}
                     </button>
                   ))}
                 </nav>
@@ -1222,14 +1297,24 @@ export function App() {
                   }}
                 />
               )}
-              {place.to === "setup" && place.kind !== "train" && (
+              {place.to === "setup" && place.kind === "convert" && <ConvertSetupView key="convert" project={place.project} />}
+              {place.to === "setup" && place.kind === "compress" && (
+                <CompressView key={`compress-${place.project ?? ""}-${place.from ?? ""}`} project={place.project} from={place.from ?? null} />
+              )}
+              {place.to === "setup" && place.kind !== "train" && place.kind !== "convert" && place.kind !== "compress" && (
                 <KindSetupView key={`${place.kind}-${place.from ?? ""}`} kind={place.kind} project={place.project} from={place.from ?? null} />
               )}
-              {place.to === "run" && placeJob && place.stage === "setup" && <RunPlan job={placeJob} />}
+              {place.to === "run" && placeJob && place.stage === "setup" && (isShrinkJob(placeJob, jobs) ? <ShrinkSetup job={placeJob} /> : <RunPlan job={placeJob} />)}
               {place.to === "run" && placeJob && place.stage === "training" && (
-                <TrainingView key={placeJob.id} job={placeJob} onStopKeep={() => stopKeep(placeJob)} onCancel={() => cancelRun(placeJob)} onResume={() => resume(placeJob)} />
+                <TrainingView key={placeJob.id} job={placeJob} onStopKeep={() => stopKeep(placeJob)} onPause={() => pauseRun(placeJob)} onCancel={() => cancelRun(placeJob)} onResume={() => resume(placeJob)} />
               )}
-              {place.to === "run" && placeJob && place.stage === "results" && (
+              {place.to === "run" && placeJob && place.stage === "results" && placeJob.kind === "convert" && (
+                <ConvertResultsView key={placeJob.id} job={placeJob} onResume={() => resume(placeJob)} />
+              )}
+              {place.to === "run" && placeJob && place.stage === "results" && placeJob.kind !== "convert" && isShrinkJob(placeJob, jobs) && (
+                <ShrinkResult key={placeJob.id} job={placeJob} onResume={() => resume(placeJob)} />
+              )}
+              {place.to === "run" && placeJob && place.stage === "results" && placeJob.kind !== "convert" && !isShrinkJob(placeJob, jobs) && (
                 <ResultsView
                   key={placeJob.id}
                   job={placeJob}

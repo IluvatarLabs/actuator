@@ -47,8 +47,17 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--data",
         metavar="FILE",
         help=(
-            f"your own rows: the merged model and each input answer them, and the merge is "
-            f"blocked if it does worse (default: the {PACK} probe pack)"
+            f"your own rows: the merged model and each input answer them; one that does worse on "
+            f"them is reported as not certified and, under --strict-gate, exits 2 (default: the "
+            f"{PACK} probe pack)"
+        ),
+    )
+    parser.add_argument(
+        "--strict-gate",
+        action="store_true",
+        help=(
+            "exit 2 when the merged model did worse on --data or on the probe pack (by default "
+            "that is reported and the exit code is 0)"
         ),
     )
 
@@ -69,4 +78,11 @@ def run(args: argparse.Namespace) -> int:
     model = out / "model"
     inputs = merge(config, model)
     print(f"  merged into {model}")
-    return judge(model, inputs, out, evals=[HELDOUT] if data else [PACK], data=data)
+    return judge(
+        model,
+        inputs,
+        out,
+        evals=[HELDOUT] if data else [PACK],
+        data=data,
+        strict_gate=bool(getattr(args, "strict_gate", False)),
+    )

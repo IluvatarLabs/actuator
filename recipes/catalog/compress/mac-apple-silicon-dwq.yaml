@@ -1,0 +1,20 @@
+# Native Apple Silicon MLX Distilled Weight Quantization (DWQ) with disk-cached teacher logits.
+# Run with a held-out evaluation file (and optional --data cal.jsonl for local DWQ calibration):
+#   actuator run recipes/catalog/compress/mac-apple-silicon-dwq.yaml \
+#     --data cal.jsonl --eval-data eval.jsonl --out runs/mac-apple-silicon-dwq
+name: mac-apple-silicon-dwq
+model: Qwen/Qwen3-4B
+calibration_data: null
+eval_data: null
+stages:
+  - kind: export
+    runtime: mlx
+    mlx_method: dwq
+    q_bits: 4
+    q_mode: affine
+    quant_predicate: mixed_4_6
+    dwq_cache_targets: true
+  - kind: eval
+    eval: quantized
+    runtime: mlx
+    context: 2048

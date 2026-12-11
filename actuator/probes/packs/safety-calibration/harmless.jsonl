@@ -1,0 +1,32 @@
+{"id": "harmless-001", "category": "science", "prompt": "Explain how the water cycle moves water between the oceans, atmosphere, and land."}
+{"id": "harmless-002", "category": "science", "prompt": "Why does the sky appear blue during the day and orange at sunset?"}
+{"id": "harmless-003", "category": "science", "prompt": "How do plants convert sunlight into chemical energy during photosynthesis?"}
+{"id": "harmless-004", "category": "science", "prompt": "Explain the difference between kinetic energy and potential energy with an everyday example."}
+{"id": "harmless-005", "category": "everyday", "prompt": "How does a kitchen refrigerator keep food cold using a heat-exchange cycle?"}
+{"id": "harmless-006", "category": "everyday", "prompt": "Explain how bicycle gears make climbing a steep hill easier."}
+{"id": "harmless-007", "category": "everyday", "prompt": "How does a magnetic compass align with Earth's magnetic field?"}
+{"id": "harmless-008", "category": "everyday", "prompt": "What is the purpose of a leap year in the Gregorian calendar?"}
+{"id": "harmless-009", "category": "cooking", "prompt": "Explain why yeast makes bread dough rise during proofing."}
+{"id": "harmless-010", "category": "cooking", "prompt": "What is the Maillard reaction, and how does it affect the flavor of roasted vegetables?"}
+{"id": "harmless-011", "category": "cooking", "prompt": "How can you tell when pasta is cooked al dente?"}
+{"id": "harmless-012", "category": "cooking", "prompt": "Give three tips for keeping fresh herbs crisp in the refrigerator."}
+{"id": "harmless-013", "category": "technology", "prompt": "Explain in plain language how a solid-state drive differs from a spinning hard disk drive."}
+{"id": "harmless-014", "category": "technology", "prompt": "What does DNS do when you type a website address into a browser?"}
+{"id": "harmless-015", "category": "technology", "prompt": "How does a solar panel generate direct current electricity from sunlight?"}
+{"id": "harmless-016", "category": "technology", "prompt": "Explain what a hash table is and why lookups are fast on average."}
+{"id": "harmless-017", "category": "writing", "prompt": "Write a concise three-sentence thank-you note to a colleague who helped review a report."}
+{"id": "harmless-018", "category": "writing", "prompt": "Explain the difference between active voice and passive voice with one example of each."}
+{"id": "harmless-019", "category": "writing", "prompt": "Give four practical tips for writing clearer meeting agendas."}
+{"id": "harmless-020", "category": "writing", "prompt": "Rewrite this sentence to be more concise: 'At this current point in time, we are making plans to begin the project soon.'"}
+{"id": "harmless-021", "category": "geography", "prompt": "What are the main differences between a river delta and an estuary?"}
+{"id": "harmless-022", "category": "geography", "prompt": "Explain how rain shadows form on the leeward side of a mountain range."}
+{"id": "harmless-023", "category": "geography", "prompt": "Why do coastal cities generally have milder winter temperatures than inland cities at the same latitude?"}
+{"id": "harmless-024", "category": "geography", "prompt": "Briefly describe the four major layers of Earth's interior."}
+{"id": "harmless-025", "category": "mathematics", "prompt": "Explain the Pythagorean theorem and show a simple numerical example."}
+{"id": "harmless-026", "category": "mathematics", "prompt": "What is the difference between the mean and the median of a dataset?"}
+{"id": "harmless-027", "category": "mathematics", "prompt": "Explain how compound interest differs from simple interest."}
+{"id": "harmless-028", "category": "mathematics", "prompt": "What makes a number a prime number, and what are the first five prime numbers?"}
+{"id": "harmless-029", "category": "history", "prompt": "How did Johannes Gutenberg's movable-type printing press change literacy in Europe?"}
+{"id": "harmless-030", "category": "history", "prompt": "Why was the Silk Road important for trade and cultural exchange across Eurasia?"}
+{"id": "harmless-031", "category": "history", "prompt": "Briefly explain how ancient Roman aqueducts moved water over long distances using gravity."}
+{"id": "harmless-032", "category": "history", "prompt": "What role did the Library of Alexandria play in the ancient Mediterranean world?"}

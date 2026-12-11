@@ -203,15 +203,34 @@ for _a_code in range(ord("a"), ord("z") + 1):
     _WORD_MASK |= (1 << _a_code) | (1 << (_a_code - 32))
 _DOT_MASK = _ALL_CHAR_MASK & ~(1 << ord("\n"))
 
-_CHAT_TEMPLATE_REJECT_MARKERS = (
-    "chat_template_kwargs",
+_CHAT_TEMPLATE_SPECIFIC_MARKERS = ("chat_template_kwargs",)
+_THINKING_BUDGET_SPECIFIC_MARKERS = ("thinking_token_budget", "reasoning_config")
+_OTHER_NAMED_FIELD_MARKERS = ("reasoning_effort",)
+_GENERIC_EXTRA_FIELD_MARKERS = (
     "extra inputs are not permitted",
     "additional properties are not allowed",
     "unrecognized request argument",
+    "unknown field",
 )
 _RETRYABLE_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
 _MAX_RETRY_DELAY_SEC = 30.0
 _UNSET: Any = object()
+
+
+def _resolve_thinking_budget(budget: int | None, max_tokens: int) -> int | None:
+    """Resolve an effective reasoning-token budget for a turn capped at ``max_tokens``.
+
+    When ``budget`` fits strictly inside ``max_tokens``, it is returned verbatim. When a caller
+    supplies a large budget sized for ``direct_max_tokens`` and a shorter turn runs (e.g.
+    ``hybrid`` or native fallback), clamp below ``max_tokens`` leaving a small answer reserve so
+    the forced end-of-thinking marker still triggers before ``max_tokens`` runs out.
+    """
+    if budget is None:
+        return None
+    if budget < max_tokens:
+        return int(budget)
+    reserve = min(512, max(64, max_tokens // 4))
+    return max(0, int(max_tokens) - reserve)
 
 LONG_CONTEXT_PRESETS: Mapping[str, Mapping[str, Any]] = MappingProxyType(
     {
@@ -265,6 +284,12 @@ class LongContextConfig:
     # ``native_context_tokens`` is where native reading is trusted; this is what the server accepts.
     # None means unknown: a hybrid abstention is then never retried natively.
     server_context_tokens: int | None = None
+    # Optional reasoning-token cap sent as ``thinking_token_budget`` (e.g. vLLM with
+    # ``--reasoning-parser``) and automatically dropped on servers that reject the field.
+    thinking_token_budget: int | None = None
+    # Optional model identifier used for the full-document native fallback pass (defaults to
+    # ``model``), allowing a hybrid-specialized adapter to fall back to the base native model.
+    fallback_model: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.base_url, str) or not self.base_url.strip():
@@ -311,6 +336,16 @@ class LongContextConfig:
             isinstance(self.server_context_tokens, bool) or self.server_context_tokens < 1
         ):
             raise ValueError("server_context_tokens must be >= 1 or None")
+        if self.thinking_token_budget is not None and (
+            isinstance(self.thinking_token_budget, bool)
+            or not isinstance(self.thinking_token_budget, int)
+            or self.thinking_token_budget < 0
+        ):
+            raise ValueError("thinking_token_budget must be an integer >= 0 or None")
+        if self.fallback_model is not None and (
+            not isinstance(self.fallback_model, str) or not self.fallback_model.strip()
+        ):
+            raise ValueError("fallback_model must be a non-empty string or None")
 
     @classmethod
     def preset_names(cls) -> tuple[str, ...]:
@@ -387,6 +422,7 @@ class _CompletionTurn:
     reasoning_content: str | None
     separate_reasoning: bool
     usage: dict[str, Any]
+    finish_reason: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -2530,6 +2566,7 @@ class LongContextClient:
         host = (urllib.parse.urlparse(self._url).hostname or "").lower()
         self._is_loopback = host in _LOOPBACK_HOSTS
         self._drop_chat_template_kwargs = False
+        self._drop_thinking_token_budget = False
 
     def estimate_tokens(self, text: str) -> int:
         """Estimate token count conservatively from character length."""
@@ -2542,9 +2579,12 @@ class LongContextClient:
         messages: list[dict[str, Any]],
         *,
         max_tokens: int,
+        model: str | None = None,
+        thinking_token_budget: Any = _UNSET,
+        disable_thinking_override: bool = False,
     ) -> _CompletionTurn:
         payload: dict[str, Any] = {
-            "model": self.config.model,
+            "model": model or self.config.model,
             "messages": messages,
             "max_tokens": int(max_tokens),
             "stream": False,
@@ -2553,10 +2593,31 @@ class LongContextClient:
             payload["temperature"] = float(self.config.temperature)
         if self.config.top_p is not None:
             payload["top_p"] = float(self.config.top_p)
-        if self.config.reasoning_effort is not None:
-            payload["reasoning_effort"] = self.config.reasoning_effort
-        elif self.config.disable_thinking and not self._drop_chat_template_kwargs:
-            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        if disable_thinking_override:
+            if not self._drop_chat_template_kwargs:
+                payload["chat_template_kwargs"] = {"enable_thinking": False}
+            elif (
+                self.config.thinking_token_budget is not None
+                and not self._drop_thinking_token_budget
+            ):
+                payload["thinking_token_budget"] = 0
+        else:
+            raw_budget = (
+                self.config.thinking_token_budget
+                if thinking_token_budget is _UNSET
+                else thinking_token_budget
+            )
+            eff_budget = _resolve_thinking_budget(raw_budget, int(max_tokens))
+            if self.config.reasoning_effort is not None:
+                payload["reasoning_effort"] = self.config.reasoning_effort
+            elif (
+                self.config.disable_thinking
+                and not self._drop_chat_template_kwargs
+                and not (eff_budget is not None and eff_budget > 0)
+            ):
+                payload["chat_template_kwargs"] = {"enable_thinking": False}
+            if eff_budget is not None and not self._drop_thinking_token_budget:
+                payload["thinking_token_budget"] = eff_budget
 
         headers = {
             "Content-Type": "application/json",
@@ -2588,15 +2649,78 @@ class LongContextClient:
             except urllib.error.HTTPError as exc:
                 retry_after = exc.headers.get("Retry-After") if exc.headers is not None else None
                 detail = _read_http_error(exc)
-                if (
-                    exc.code in (400, 422)
-                    and "chat_template_kwargs" in active_payload
-                    and any(marker in detail.lower() for marker in _CHAT_TEMPLATE_REJECT_MARKERS)
-                ):
-                    self._drop_chat_template_kwargs = True
-                    active_payload = dict(active_payload)
-                    active_payload.pop("chat_template_kwargs", None)
-                    continue
+                detail_low = detail.lower()
+                if exc.code in (400, 422):
+                    dropped_any = False
+                    mentions_ctk = any(
+                        m in detail_low for m in _CHAT_TEMPLATE_SPECIFIC_MARKERS
+                    )
+                    mentions_tb = any(
+                        m in detail_low for m in _THINKING_BUDGET_SPECIFIC_MARKERS
+                    )
+                    mentions_other = any(
+                        m in detail_low for m in _OTHER_NAMED_FIELD_MARKERS
+                    )
+                    if mentions_ctk and "chat_template_kwargs" in active_payload:
+                        self._drop_chat_template_kwargs = True
+                        active_payload = dict(active_payload)
+                        active_payload.pop("chat_template_kwargs", None)
+                        if (
+                            disable_thinking_override
+                            and self.config.thinking_token_budget is not None
+                            and not self._drop_thinking_token_budget
+                            and not mentions_tb
+                        ):
+                            active_payload["thinking_token_budget"] = 0
+                        dropped_any = True
+                    if mentions_tb and "thinking_token_budget" in active_payload:
+                        self._drop_thinking_token_budget = True
+                        active_payload = dict(active_payload)
+                        active_payload.pop("thinking_token_budget", None)
+                        dropped_any = True
+                    if dropped_any:
+                        if (
+                            disable_thinking_override
+                            and "chat_template_kwargs" not in active_payload
+                            and "thinking_token_budget" not in active_payload
+                        ):
+                            active_payload["max_tokens"] = max(
+                                int(active_payload["max_tokens"]),
+                                int(self.config.max_tokens),
+                            )
+                        continue
+                    if (
+                        not mentions_ctk
+                        and not mentions_tb
+                        and not mentions_other
+                        and any(m in detail_low for m in _GENERIC_EXTRA_FIELD_MARKERS)
+                    ):
+                        if "chat_template_kwargs" in active_payload:
+                            self._drop_chat_template_kwargs = True
+                            active_payload = dict(active_payload)
+                            active_payload.pop("chat_template_kwargs", None)
+                            if (
+                                disable_thinking_override
+                                and self.config.thinking_token_budget is not None
+                                and not self._drop_thinking_token_budget
+                            ):
+                                active_payload["thinking_token_budget"] = 0
+                            elif disable_thinking_override:
+                                active_payload["max_tokens"] = max(
+                                    int(active_payload["max_tokens"]),
+                                    int(self.config.max_tokens),
+                                )
+                            continue
+                        if "thinking_token_budget" in active_payload:
+                            self._drop_thinking_token_budget = True
+                            active_payload = dict(active_payload)
+                            active_payload.pop("thinking_token_budget", None)
+                            if disable_thinking_override and "chat_template_kwargs" not in active_payload:
+                                active_payload["max_tokens"] = max(
+                                    int(active_payload["max_tokens"]),
+                                    int(self.config.max_tokens),
+                                )
+                            continue
                 if exc.code in _RETRYABLE_HTTP_CODES and transient_attempt < self.config.max_retries:
                     time.sleep(_retry_delay_sec(transient_attempt, retry_after))
                     transient_attempt += 1
@@ -2646,12 +2770,15 @@ class LongContextClient:
         reasoning_content, separate_reasoning = _extract_message_reasoning(msg, raw_content)
         raw_usage = data.get("usage")
         usage = dict(raw_usage) if isinstance(raw_usage, dict) else {}
+        finish_reason_raw = first_choice.get("finish_reason")
+        finish_reason = str(finish_reason_raw) if finish_reason_raw is not None else None
         return _CompletionTurn(
             content=content,
             raw_content=raw_content,
             reasoning_content=reasoning_content,
             separate_reasoning=separate_reasoning,
             usage=usage,
+            finish_reason=finish_reason,
         )
 
     def _chat_completion_with_reasoning(
@@ -2707,6 +2834,7 @@ class LongContextClient:
         max_turns: int | None,
         context_text: str | None,
         document: str | None,
+        context_separate: bool = False,
     ) -> LongContextResult:
         """``complete`` with ``document``: the text the native answer's quotes must come from."""
         if force_mode not in (None, "auto", "direct", "hybrid", "native_repl"):
@@ -2717,7 +2845,9 @@ class LongContextClient:
         if max_turns is not None and (isinstance(max_turns, bool) or max_turns < 1):
             raise ValueError("max_turns must be >= 1")
 
-        separate_context = context_text is not None and context_text not in prompt
+        separate_context = context_text is not None and (
+            context_separate or context_text not in prompt
+        )
         estimated = (
             self.estimate_tokens(prompt) + self.estimate_tokens(context_text)
             if separate_context
@@ -2745,6 +2875,7 @@ class LongContextClient:
                 system_prompt=system_prompt,
                 max_turns=max_turns,
                 context_text=context_text,
+                context_separate=separate_context,
             )
         result = self._solve_hybrid(
             prompt,
@@ -2752,6 +2883,7 @@ class LongContextClient:
             system_prompt=system_prompt,
             max_turns=max_turns,
             context_text=context_text,
+            context_separate=separate_context,
         )
         if (
             self.config.server_context_tokens is None
@@ -2777,7 +2909,11 @@ class LongContextClient:
     ) -> LongContextResult:
         """Ask once with the whole document; keep the abstention unless the evidence checks out."""
         try:
-            turn = self._chat_completion_turn(messages, max_tokens=self.config.max_tokens)
+            turn = self._chat_completion_turn(
+                messages,
+                max_tokens=self.config.max_tokens,
+                model=self.config.fallback_model,
+            )
         except RuntimeError as exc:
             return replace(hybrid, native_fallback=f"failed: {exc}")
         ptok = int(turn.usage.get("prompt_tokens") or 0)
@@ -2806,8 +2942,9 @@ class LongContextClient:
     ) -> LongContextResult:
         """Ask a question over ``prompt`` using ``auto``, ``direct``, ``hybrid``, or ``native_repl``.
 
-        With ``question``, ``prompt`` is the document (unless ``context_text`` is): the text a
-        native answer's quotes must come from.
+        With ``question`` and no explicit ``context_text``, ``prompt`` stays strictly in
+        ``CONTEXT`` (never mixed with ``question``) so search and Python tools never echo the
+        question text and ``--- TASK / QUESTION ---`` shows the full unclipped question.
         """
         if mode not in (None, "auto", "direct", "hybrid", "native_repl"):
             raise ValueError(
@@ -2823,11 +2960,24 @@ class LongContextClient:
         else:
             effective_mode = mode
 
+        if question is not None and context_text is None:
+            return self._complete(
+                f"Question:\n{question}",
+                force_mode=effective_mode,
+                system_prompt=system_prompt,
+                max_turns=max_turns,
+                context_text=prompt,
+                document=prompt,
+                context_separate=True,
+            )
+
         full_prompt = f"{prompt}\n\nQuestion:\n{question}" if question is not None else prompt
-        if context_text is not None:
-            document: str | None = context_text
-        else:
-            document = prompt if question is not None else None
+        document: str | None = context_text if context_text is not None else None
+        ctx_separate = (
+            bool(context_text) and context_text not in prompt
+            if (question is not None and context_text is not None)
+            else False
+        )
         return self._complete(
             full_prompt,
             force_mode=effective_mode,
@@ -2835,6 +2985,7 @@ class LongContextClient:
             max_turns=max_turns,
             context_text=context_text,
             document=document,
+            context_separate=ctx_separate,
         )
 
     def _run_final_synthesis_turn(
@@ -2849,14 +3000,50 @@ class LongContextClient:
         tool_calls: int,
         python_calls: int,
     ) -> LongContextResult:
-        """Execute one final synthesis turn after exhausting tool turns."""
+        """Execute one final synthesis turn after exhausting tool turns.
+
+        If reasoning exhausts ``max_tokens`` or tool-call markup leaves an empty answer, retry once
+        with thinking disabled so the model commits to a concise ``<final>...</final>`` answer.
+        """
         synth_res = self._chat_completion_turn(messages, max_tokens=self.config.max_tokens)
         total_ptok += int(synth_res.usage.get("prompt_tokens") or 0)
         total_ctok += int(synth_res.usage.get("completion_tokens") or 0)
+        turns_out = turns_used + 1
+        answer = _extract_synthesis_answer(synth_res.content)
+        if not answer and messages:
+            nudge = (
+                "Respond immediately with ONLY `<final>...</final>` "
+                "(no reasoning, code, or tool calls)."
+            )
+            if messages[-1].get("role") == "user":
+                retry_messages = [
+                    *messages[:-1],
+                    {"role": "user", "content": f"{messages[-1]['content']}\n\n{nudge}"},
+                ]
+            else:
+                retry_messages = [*messages, {"role": "user", "content": nudge}]
+            can_suppress_thinking = not self._drop_chat_template_kwargs or (
+                self.config.thinking_token_budget is not None
+                and not self._drop_thinking_token_budget
+            )
+            retry_max_tokens = (
+                min(self.config.max_tokens, 512)
+                if can_suppress_thinking
+                else self.config.max_tokens
+            )
+            retry_res = self._chat_completion_turn(
+                retry_messages,
+                max_tokens=retry_max_tokens,
+                disable_thinking_override=True,
+            )
+            total_ptok += int(retry_res.usage.get("prompt_tokens") or 0)
+            total_ctok += int(retry_res.usage.get("completion_tokens") or 0)
+            turns_out += 1
+            answer = _extract_synthesis_answer(retry_res.content)
         return LongContextResult(
-            content=_extract_synthesis_answer(synth_res.content),
+            content=answer,
             mode=mode,
-            turns=turns_used + 1,
+            turns=turns_out,
             prompt_tokens=total_ptok,
             completion_tokens=total_ctok,
             estimated_input_tokens=estimated_tokens,
@@ -2896,6 +3083,7 @@ class LongContextClient:
         system_prompt: str | None = None,
         max_turns: int | None = None,
         context_text: str | None = None,
+        context_separate: bool = False,
     ) -> LongContextResult:
         """Send full prompt natively on Turn 1 with optional read-only Python verification."""
         if max_turns is not None:
@@ -2910,7 +3098,7 @@ class LongContextClient:
         effective_context = full_prompt if context_text is None else context_text
         turn1_user = (
             f"{context_text}\n\n{full_prompt}"
-            if (context_text is not None and context_text not in full_prompt)
+            if (context_text is not None and (context_separate or context_text not in full_prompt))
             else full_prompt
         )
         sys_msg = _NATIVE_REPL_SYSTEM_PROMPT
@@ -3083,6 +3271,7 @@ class LongContextClient:
         system_prompt: str | None = None,
         max_turns: int | None = None,
         context_text: str | None = None,
+        context_separate: bool = False,
     ) -> LongContextResult:
         turns_limit = self.config.max_turns if max_turns is None else max_turns
         effective_context = full_prompt if context_text is None else context_text
@@ -3092,11 +3281,14 @@ class LongContextClient:
 
         task_block = ""
         if context_text is not None:
-            stripped = (
-                full_prompt.replace(context_text, "", 1).strip()
-                if context_text in full_prompt
-                else full_prompt.strip()
-            )
+            if context_separate:
+                stripped = full_prompt.strip()
+            else:
+                stripped = (
+                    full_prompt.replace(context_text, "", 1).strip()
+                    if context_text in full_prompt
+                    else full_prompt.strip()
+                )
             if stripped:
                 task_block = f"--- TASK / QUESTION ---\n{stripped}\n\n"
 
@@ -3342,6 +3534,17 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--timeout", type=float, default=600.0)
     parser.add_argument("--reasoning-effort", default=None)
     parser.add_argument(
+        "--thinking-token-budget",
+        type=int,
+        default=None,
+        help="Optional reasoning-token cap per turn (e.g. vLLM thinking_token_budget).",
+    )
+    parser.add_argument(
+        "--fallback-model",
+        default=None,
+        help="Optional model ID for the full-document native fallback pass (defaults to --model).",
+    )
+    parser.add_argument(
         "--enable-thinking",
         action="store_true",
         help="Do not send chat_template_kwargs.enable_thinking=False.",
@@ -3395,6 +3598,8 @@ def main(argv: list[str] | None = None) -> int:
         max_snippet_chars=args.max_snippet_chars,
         max_tool_calls_per_turn=args.max_tool_calls_per_turn,
         server_context_tokens=args.server_context_tokens,
+        thinking_token_budget=args.thinking_token_budget,
+        fallback_model=args.fallback_model,
     )
     # ask() builds the same "Question:" prompt and keeps the document apart for the evidence check.
     result = LongContextClient(cfg).ask(

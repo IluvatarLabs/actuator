@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import functools
+import importlib.util
 import json
 import logging
 import os
@@ -51,7 +52,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -72,6 +73,7 @@ except ImportError:  # Windows
 #: Job kind -> CLI words before its source.
 COMMANDS: dict[str, list[str]] = {
     "recipe": ["run"],
+    "pipeline": ["run"],
     "search": ["search"],
     "train": ["train", "--data"],
     "generate": ["data", "generate"],
@@ -81,6 +83,11 @@ COMMANDS: dict[str, list[str]] = {
     "eval": ["eval"],
     "merge": ["merge"],
     "abliterate": ["abliterate"],
+    "convert": ["convert"],
+    "steer": ["steer"],
+    "diff": ["diff"],
+    "compress-rotate": ["compress", "rotate"],
+    "compress-prune": ["compress", "prune"],
     "data-validate": ["data", "validate"],
     "data-split": ["data", "split"],
     "data-filter": ["data", "filter"],
@@ -95,21 +102,39 @@ REPORT_FLAGS: dict[str, str | None] = {kind: "--out" for kind in COMMANDS} | {
 FILTERED = "kept.jsonl"
 
 SOURCE_KEYS: dict[str, str] = {
+    "pipeline": "recipe",
     "export": "artifact",
     "push": "artifact",
     "eval": "artifact",
+    "diff": "artifact",
     "abliterate": "model",
+    "convert": "model",
+    "steer": "model",
+    "compress-rotate": "model",
+    "compress-prune": "model",
 }
 
-FOLDER_SOURCES = ("export", "push", "eval")
+FOLDER_SOURCES = ("export", "push", "eval", "diff", "compress-rotate", "compress-prune")
 ROWS_KINDS = ("train", "data-validate", "data-split", "data-filter")
 FORMATS = ("gguf", "merged", "torchao", "vllm", "mlx", "adapter")
-BY_JOB = ("export", "push", "eval")
-RUNS = ("train", "recipe", "resume", "search", "merge", "abliterate")
+BY_JOB = ("export", "push", "eval", "diff")
+RUNS = (
+    "train",
+    "recipe",
+    "pipeline",
+    "resume",
+    "search",
+    "merge",
+    "abliterate",
+    "convert",
+    "steer",
+    "compress-rotate",
+    "compress-prune",
+)
 NUMBERED = tuple(
     kind
     for kind in COMMANDS
-    if kind not in ("export", "push", "generate", "data-validate", "data-split", "data-filter")
+    if kind not in ("export", "push", "diff", "generate", "data-validate", "data-split", "data-filter")
 )
 """The kinds a project lists as its runs (the app's ``isRun``: every attempt at a model, a judging
 on another test among them), each given a ``run_number`` when it is created; the others are jobs
@@ -117,21 +142,55 @@ on a run, numbered ``null``."""
 PROJECT_LIMIT = 80
 
 SERVER_FLAGS = frozenset(
-    {"--out", "--output", "--report", "--dry-run", "--json", "--overwrite", "--live", "--new-run-id"}
+    {"--out", "--report", "--dry-run", "--json", "--overwrite", "--live", "--new-run-id"}
 )
 """Flags the server sets itself, so no request sets them: the report folder (a new one for each
 job, so nothing is ever overwritten), the preview's read-only dry run, and the terminal's own
-display."""
-OWNED: dict[str, frozenset[str]] = {"train": frozenset({"--data"})}
+display. ``--output`` is intentionally not here because ``abliterate`` uses ``--output`` to choose
+``adapter`` vs ``merged`` rather than a filesystem path."""
+OWNED: dict[str, frozenset[str]] = {
+    "train": frozenset({"--data"}),
+    "pipeline": frozenset(
+        {
+            "--eval",
+            "--no-eval",
+            "--verify-export",
+            "--strict-gate",
+            "--export",
+            "--canary",
+            "--safety-canary",
+            "--preserve-safety",
+            "--safety-data",
+            "--judge",
+            "--preserve-kl",
+            "--replay-mix",
+            "--adaptive-kl",
+            "--adaptive-kl-ema",
+            "--adaptive-kl-factor",
+            "--agem",
+            "--early-stop",
+            "--no-cache",
+            "--fsdp-offload",
+            "--gpus",
+        }
+    ),
+}
 """Per kind, a flag the request sets by another field: train's ``--data`` carries the source
 (``source_path``, ``source_text``, ``source_hub``) and ``more_sources``."""
 RESERVED = frozenset(
     {
         "kind", "project", "again_from", "source_path", "source_text", "source_name",
-        "source_hub", "artifact", "job", "out", "format", "mode", "overrides", "more_sources",
+        "source_hub", "artifact", "job", "out",
     }
 )
-"""Request fields that are the server's own, never read as a command's option."""
+"""Request fields that are the server's own across every kind, never read as a command's option."""
+RESERVED_BY_KIND: dict[str, frozenset[str]] = {
+    "train": frozenset({"mode", "overrides", "more_sources"}),
+    "export": frozenset({"format"}),
+}
+"""Per-kind request fields handled directly by the server (e.g. train's ``mode``/``overrides``/
+``more_sources`` and export's ``format``), keeping colliding CLI flags such as ``abliterate``'s
+``--mode`` exposed as normal options."""
 SPEC_FIELDS = ("backend", "model", "endpoint", "max_new_tokens")
 """Documents to examples: the generation spec the server writes from these fields
 (``recipes.data.GenerateSpec``), with ``documents`` and ``count`` passed as flags."""
@@ -162,6 +221,7 @@ OPTIONAL_KEYS: dict[str, Any] = {
 }
 
 LOG_NAME = "stdout.log"
+EVENTS_NAME = "events.jsonl"
 REFUSAL_NAME = "refusal.json"
 PROCESS_NAME = "process.json"
 """A running job's process, ``{"pid", "started", "tasks", "boot_id"}``: the runner's process id,
@@ -300,7 +360,8 @@ def _parser() -> argparse.ArgumentParser:
 
 def _command_parser(kind: str) -> argparse.ArgumentParser:
     parser = _parser()
-    for word in (w for w in COMMANDS[kind] if not w.startswith("-")):
+    words = [w for w in COMMANDS[kind] if not w.startswith("-")]
+    for word in words:
         found = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
         parser = found.choices[word]
     return parser
@@ -389,7 +450,25 @@ def _options(kind: str) -> dict[str, tuple[argparse.Action, dict[str, Any]]]:
         from actuator.recipes.train import GOAL_WORDS
 
         found["goal"][1]["choice_words"] = dict(GOAL_WORDS)
+    if kind == "convert" and "preset" in found:
+        from actuator.doors.convert import PRESETS
+
+        # Each preset's token budget, every stage's tokens added up, as the setup offers it.
+        found["preset"][1]["choice_words"] = {
+            name: _tokens_words(sum(v for k, v in preset.items() if k.endswith("_tokens")))
+            for name, preset in PRESETS.items()
+        }
     return found
+
+
+def _tokens_words(count: int) -> str:
+    """``about 708 million tokens``: a token budget in words, to three figures at most."""
+    for size, unit in ((1e9, "billion"), (1e6, "million"), (1e3, "thousand")):
+        if count >= size:
+            value = count / size
+            figure = f"{value:.0f}" if value >= 10 else f"{value:.1f}".rstrip("0").rstrip(".")
+            return f"about {figure} {unit} tokens"
+    return f"{count} tokens"
 
 
 def options(kind: str) -> list[dict[str, Any]]:
@@ -427,11 +506,16 @@ def option_argv(kind: str, body: dict[str, Any]) -> list[str]:
     """The request's options as ``kind``'s flags: a field named as a listed option
     (:func:`options`) sets that flag; a switch is true or false (``false`` writes ``--no-X``
     where the command has it); a list repeats a flag that takes several. ``null`` leaves an
-    option unset. Fields the server owns (:data:`RESERVED`, the kind's source field and, for
-    documents to examples, :data:`SPEC_FIELDS`) are not options; any other field is refused by
-    name, so a setting the request meant is never dropped in silence."""
+    option unset. Fields the server owns (:data:`RESERVED`, :data:`RESERVED_BY_KIND`, the kind's
+    source field and, for documents to examples, :data:`SPEC_FIELDS`) are not options; any other
+    field is refused by name, so a setting the request meant is never dropped in silence."""
     known = _options(kind)
-    own = RESERVED | {SOURCE_KEYS.get(kind)} | (set(SPEC_FIELDS) if kind == "generate" else set())
+    own = (
+        RESERVED
+        | RESERVED_BY_KIND.get(kind, frozenset())
+        | {SOURCE_KEYS.get(kind)}
+        | (set(SPEC_FIELDS) if kind == "generate" else set())
+    )
     unknown = sorted(name for name in body if name not in known and name not in own)
     if unknown:
         article = "An" if kind[0] in "aeiou" else "A"
@@ -502,6 +586,87 @@ def _generation_spec(body: dict[str, Any]) -> str:
     return yaml.safe_dump(spec, sort_keys=False)
 
 
+def _validate_model_source(kind: str, source_key: str, raw: str) -> str:
+    """Validate and resolve a model/artifact source for ``FOLDER_SOURCES`` kinds.
+
+    * ``eval`` accepts local model directories, single ``.gguf`` files (verifying the resolved
+      target also ends in ``.gguf`` to prevent symlink-extension spoofing), and Hugging Face Hub
+      IDs (``quantize.is_hub_repo_id``).
+    * ``export``, ``compress-rotate``, and ``compress-prune`` accept local directories and
+      Hugging Face Hub IDs.
+    * ``push`` accepts local directories only.
+    """
+    from actuator.actuators import quantize
+
+    cleaned = raw.strip()
+    if not cleaned or "\x00" in cleaned or "\n" in cleaned or "\r" in cleaned:
+        raise ActuatorRefusal(f"{source_key} {raw!r} is not a valid path or identifier")
+    candidate = Path(cleaned).expanduser()
+    if candidate.is_dir():
+        return str(candidate.resolve())
+    if kind == "eval" and candidate.is_file():
+        resolved = candidate.resolve()
+        if candidate.suffix.lower() == ".gguf" and resolved.suffix.lower() == ".gguf":
+            return str(resolved)
+        raise ActuatorRefusal(
+            f"{source_key} {raw!r} is not a model directory, .gguf file, or Hugging Face Hub ID "
+            "this server can read"
+        )
+    if (
+        kind in ("eval", "export", "compress-rotate", "compress-prune")
+        and ".." not in cleaned.split("/")
+        and quantize.is_hub_repo_id(cleaned)
+    ):
+        return cleaned
+    if kind == "eval":
+        raise ActuatorRefusal(
+            f"{source_key} {raw!r} is not a model directory, .gguf file, or Hugging Face Hub ID "
+            "this server can read"
+        )
+    if kind in ("export", "compress-rotate", "compress-prune"):
+        raise ActuatorRefusal(
+            f"{source_key} {raw!r} is not a directory or Hugging Face Hub ID this server can read"
+        )
+    raise ActuatorRefusal(f"{source_key} {raw!r} is not a directory this server can read")
+
+
+def _validate_pipeline_recipe_source(raw: Any) -> str:
+    """Resolve a ``pipeline`` job's ``recipe`` field (a readable YAML file or catalog id)."""
+    if not raw or not isinstance(raw, str):
+        raise ActuatorRefusal("give recipe, a pipeline YAML path or catalog recipe id")
+    cleaned = raw.strip()
+    if not cleaned or "\x00" in cleaned or "\n" in cleaned or "\r" in cleaned:
+        raise ActuatorRefusal(f"recipe {raw!r} is not a valid path or catalog recipe id")
+    candidate = Path(cleaned).expanduser()
+    if candidate.is_file():
+        return str(candidate.resolve())
+    if not cleaned.startswith(("/", "./", "../", "~", "\\")) and ".." not in cleaned.split("/"):
+        from actuator.recipes.catalog import fetch_catalog
+
+        try:
+            return str(fetch_catalog(cleaned).resolve())
+        except ActuatorRefusal:
+            pass
+    raise ActuatorRefusal(f"recipe {raw!r} is not a readable YAML file or catalog recipe id")
+
+
+_EXAMPLE_KEYS = ("data", "eval_data", "calibration_data")
+"""Rows files a ``pipeline`` or ``eval`` job reads that the app may name as a shipped example."""
+
+
+def resolve_examples(body: dict[str, Any]) -> None:
+    """A rows file named ``example:<name>`` in ``body`` (the built-in sample the app offers to
+    check a model it did not train on) becomes the shipped file's path, as ``actuator train
+    --data example:<name>`` reads it (``recipes.train._example``); ``actuator run`` and
+    ``actuator eval`` read only files. An unknown name is refused, naming the shipped ones."""
+    from actuator.recipes.train import EXAMPLE, _example
+
+    for key in _EXAMPLE_KEYS:
+        value = body.get(key)
+        if isinstance(value, str) and value.startswith(EXAMPLE):
+            body[key] = _example(value)
+
+
 def job_request(
     kind: str, body: dict[str, Any], folder: Path
 ) -> tuple[str | None, str | None, list[str]]:
@@ -510,19 +675,32 @@ def job_request(
     is_folder = kind in FOLDER_SOURCES
     is_rows = kind in ROWS_KINDS
 
-    if source_key is not None:
+    if kind == "pipeline":
+        recipe_val = body.get("recipe")
+        path = body.get("source_path")
+        text = body.get("source_text")
+        if sum(given is not None for given in (recipe_val, path, text)) != 1:
+            raise ActuatorRefusal("give exactly one of recipe, source_path and source_text")
+        if recipe_val is not None:
+            source: str | None = _validate_pipeline_recipe_source(recipe_val)
+            text = None
+        elif path is not None:
+            if not isinstance(path, str) or not Path(path).expanduser().is_file():
+                raise ActuatorRefusal(f"source_path {path!r} is not a file this server can read")
+            source = str(Path(path).expanduser().resolve())
+            text = None
+        else:
+            source = str(folder / "source.yaml")
+    elif source_key is not None:
         raw = body.get(source_key)
         if not raw or not isinstance(raw, str):
             raise ActuatorRefusal(f"give {source_key}, the model path or identifier for {kind}")
         if is_folder:
-            resolved = Path(raw).expanduser()
-            if not resolved.is_dir():
-                raise ActuatorRefusal(f"{source_key} {raw!r} is not a directory this server can read")
-            source: str | None = str(resolved.resolve())
+            source = _validate_model_source(kind, source_key, raw)
         else:
             candidate = Path(raw).expanduser()
             source = str(candidate.resolve()) if candidate.exists() else raw
-        text: str | None = None
+        text = None
     elif (
         kind == "generate"
         and body.get("documents") is not None
@@ -574,18 +752,22 @@ def job_request(
 def engine_needed(kind: str, body: dict[str, Any], text: str | None) -> tuple[bool, str | None]:
     """Whether a ``kind`` job needs the training engine, and which (``None``: the one the run's
     recipe or ``actuator train`` chooses): every run, and every command that loads a model with
-    torch (eval, merge and refusal removal judge against the original; a filter and a
+    torch (eval, merge and refusal removal judge against the original; a conversion trains and
+    checks the model it rebuilds; a filter and a
     transformers generation answer with the model; a validation with a model reads its
     tokenizer; an export converts, quantizes or merges it, ``merged`` included, which the app
     offers only for a LoRA adapter kept alone). An adapter's copy, a GGUF export of a whole
-    model with a converter of the person's own (``converter``), a push, a split and an Ollama
-    generation do not."""
+    model with a converter of the person's own (``converter``), a push, a split, an Ollama
+    generation, and isolated ``llm-compressor`` transforms (``compress-rotate``,
+    ``compress-prune``) do not require the base training engine."""
     if kind == "train":
         typed = (body.get("overrides") or {}).get("training.engine")
         return True, body.get("engine") or (typed if isinstance(typed, str) else None)
-    if kind in ("recipe", "resume", "search"):
+    if kind in ("recipe", "pipeline", "resume", "search"):
         return True, None
-    if kind in ("eval", "merge", "abliterate", "data-filter"):
+    if kind == "eval" and _judges_mlx(body):
+        return True, "mlx"
+    if kind in ("eval", "merge", "abliterate", "convert", "steer", "diff", "data-filter"):
         return True, "trl"
     if kind == "export":
         form = export_form(body)
@@ -615,22 +797,103 @@ def engine_needed(kind: str, body: dict[str, Any], text: str | None) -> tuple[bo
     return False, None
 
 
+def _judges_mlx(body: dict[str, Any]) -> bool:
+    """Whether an ``eval`` job is only a quantized verdict on an MLX model on an Apple Silicon
+    Mac: mlx-lm runs both of its passes (``adapters/mlx/eval.judge_quantized_mlx``), so it needs
+    the Mac engine and never torch. Any other judging in the same job loads the model with
+    torch."""
+    from actuator import engine
+
+    named = body.get("eval")
+    if (named if isinstance(named, list) else [named]) != ["quantized"]:
+        return False
+    if engine.machine() != "mps":
+        return False
+    runtime = body.get("runtime")
+    if runtime not in (None, "auto"):
+        return runtime == "mlx"
+    artifact = body.get("artifact")
+    if not isinstance(artifact, str) or not artifact:
+        return False
+    from actuator.eval.quantized import detect_runtime
+
+    try:
+        return detect_runtime(artifact) == "mlx"
+    except ActuatorRefusal:
+        return False
+
+
 def refuse_unequipped(kind: str, body: dict[str, Any], text: str | None) -> None:
     """Refuse, before any process starts, a job this computer cannot run for want of the
-    training engine (``engine.refusal``), naming that add-on as the remedy; a GGUF export for
-    want of llama.cpp's tools where the export cannot fetch them itself because offline mode is
-    on (``_gguf_tools.offline``; online, the export downloads them the first time,
-    ``_gguf_tools.ensure_tools``), by ``quantize.tools_refusal``; adding a model to Ollama
-    where Ollama is not installed (``quantize.refuse_without_ollama``), or under a name Ollama
-    already has without ``ollama_replace: true`` (``quantize.refuse_taken_ollama``)."""
+    training engine (``engine.refusal``), naming that add-on as the remedy; ``compress-rotate``
+    and ``compress-prune`` for want of the isolated ``vllm-export`` (``llm-compressor``) add-on;
+    a GGUF export for want of llama.cpp's tools where the export cannot fetch them itself
+    because offline mode is on (``_gguf_tools.offline``; online, the export downloads them the
+    first time, ``_gguf_tools.ensure_tools``), by ``quantize.tools_refusal``; adding a model to
+    Ollama where Ollama is not installed (``quantize.refuse_without_ollama``), or under a name
+    Ollama already has without ``ollama_replace: true`` (``quantize.refuse_taken_ollama``), and
+    an MLX export of a model mlx-lm cannot load, a converted one among them
+    (``quantize.mlx_ready``)."""
     from actuator import engine
+
+    if kind in ("compress-rotate", "compress-prune"):
+        what = (
+            "Offline weight rotation"
+            if kind == "compress-rotate"
+            else "MoE expert pruning"
+        )
+        refuse_missing_llmcompressor(what)
+    elif kind == "export" and export_form(body) == "vllm":
+        refuse_missing_llmcompressor("vLLM quantization export")
 
     needed, which = engine_needed(kind, body, text)
     if needed:
         refused = engine.unavailable(which)
         if refused is not None:
             raise refused
+    if kind == "abliterate" and str(body.get("engine") or "actuator").strip().lower() == "heretic":
+        from actuator.doors import heretic
+        from actuator.errors import installer_command
+
+        program = heretic.program()
+        if not program.is_file():
+            raise ActuatorRefusal(
+                f"actuator abliterate --engine heretic runs heretic, which is not installed "
+                f"beside this Actuator (looked for {program}). Install Refusal Removal from "
+                f"the app, or make an Actuator environment that has it with Actuator's installer "
+                f"({installer_command('--with-heretic')}). Nothing was started.",
+                code="addon_missing",
+                facts={"addon": "heretic", "tool": "heretic", "path": str(program)},
+                remedies=(
+                    {"addon": "heretic"},
+                    {"command": installer_command("--with-heretic")},
+                ),
+            )
     gguf = kind == "export" and export_form(body) == "gguf"
+    dynamic_gguf = gguf and (
+        body.get("target_vram") is not None or body.get("max_kld") is not None
+    )
+    if dynamic_gguf and body.get("quant"):
+        flags = [
+            flag
+            for flag, key in (("--target-vram", "target_vram"), ("--max-kld", "max_kld"))
+            if body.get(key) is not None
+        ]
+        raise ActuatorRefusal(
+            f"quant cannot be combined with {' and '.join(flags)}: dynamic GGUF sizing chooses "
+            f"the quantization profile automatically. Leave out quant, or leave out "
+            f"{' and '.join(flags)}. Nothing was started.",
+            code="compat_conflict",
+            facts={"flags": ["--quant", *flags]},
+        )
+    if gguf and body.get("max_kld") is not None and body.get("no_judge") is True:
+        raise ActuatorRefusal(
+            "max_kld selects the smallest GGUF profile meeting a KLD threshold, which requires "
+            "KLD judging and cannot be combined with no_judge. Leave out no_judge, or use "
+            "target_vram / quant instead. Nothing was started.",
+            code="compat_conflict",
+            facts={"flags": ["--max-kld", "--no-judge"]},
+        )
     if gguf and body.get("ollama"):
         from actuator.actuators.quantize import (
             GGUF_DEFAULT,
@@ -642,10 +905,15 @@ def refuse_unequipped(kind: str, body: dict[str, Any], text: str | None) -> None
         refuse_without_ollama()
         # A name Ollama already has is replaced only when the request says so (ollama_replace);
         # the export asks again before it adds the model.
-        asked = body.get("quant") if isinstance(body.get("quant"), str) else GGUF_DEFAULT
-        types = list(dict.fromkeys(t.strip().lower() for t in asked.split(",") if t.strip()))
+        if dynamic_gguf:
+            types = [GGUF_DEFAULT]
+        else:
+            asked = body.get("quant") if isinstance(body.get("quant"), str) else GGUF_DEFAULT
+            types = list(dict.fromkeys(t.strip().lower() for t in asked.split(",") if t.strip()))
+            if not types:
+                types = [GGUF_DEFAULT]
         refuse_taken_ollama(
-            ollama_names(str(body["ollama"]), types or [GGUF_DEFAULT]),
+            ollama_names(str(body["ollama"]), types),
             replace=body.get("ollama_replace") is True,
         )
     if gguf and not body.get("converter") and engine.tools_missing():
@@ -658,6 +926,72 @@ def refuse_unequipped(kind: str, body: dict[str, Any], text: str | None) -> None
                 f"and llama-quantize, which are not on this computer (looked in "
                 f"{engine.tools_dir()})."
             )
+    if dynamic_gguf and body.get("converter"):
+        from actuator.actuators import _gguf_tools
+        from actuator.actuators.quantize import GGUF_DEFAULT, gguf_tools
+
+        if _gguf_tools.offline():
+            gguf_tools([GGUF_DEFAULT], converter=str(body["converter"]), verbose=False)
+    if kind == "export" and export_form(body) == "mlx" and isinstance(body.get("artifact"), str):
+        # An MLX export's own checks, which need none of the weights (`quantize.mlx_ready`, the
+        # first thing `actuator export --mlx` does), here before any process starts: a model mlx-lm
+        # cannot load is refused with the command line's own reason, a converted one among them
+        # (`actuator convert` makes a kind mlx-lm has no model for).
+        from actuator.actuators.quantize import mlx_ready
+
+        mlx_ready(body["artifact"])
+
+
+_CONVERT_CHECK_WORDS = {
+    "chat": "the chat check",
+    "long_context": "the long-text check",
+    "verdict": "the comparison with the original",
+}
+
+
+def _convert_folder_for(artifact: Path) -> Path | None:
+    """The conversion folder holding ``artifact`` (``DIR/model`` or ``DIR`` itself), where either
+    ``convert_manifest.json`` or ``gates.json`` sits beside or in it; ``None`` otherwise."""
+    resolved = artifact.expanduser().resolve(strict=False)
+    for candidate in (resolved.parent, resolved):
+        if (candidate / "convert_manifest.json").is_file() or (candidate / "gates.json").is_file():
+            return candidate
+    return None
+
+
+def _convert_export_refusal(
+    kind: str,
+    outcome: str | None,
+    blocked_by: list[str] | None,
+    *,
+    job_id: str | None = None,
+) -> ActuatorRefusal:
+    """Unconditional refusal for exporting or pushing a conversion whose checks did not all pass
+    or whose verdict record does not verify."""
+    verb = (
+        "exported"
+        if kind == "export"
+        else ("uploaded" if kind == "push" else "compressed or exported")
+    )
+    subject = f"Conversion job {job_id}" if job_id else "This conversion"
+    if outcome == "unverified":
+        return ActuatorRefusal(
+            f"{subject}'s record does not verify: files it rests on changed after the run wrote "
+            f"them, so its model cannot be {verb}. Nothing was started."
+        )
+    if outcome == "blocked" and blocked_by:
+        which = [_CONVERT_CHECK_WORDS.get(name, name) for name in blocked_by]
+        named = (
+            ", ".join(which[:-1]) + " and " + which[-1] if len(which) > 2 else " and ".join(which)
+        )
+        return ActuatorRefusal(
+            f"{subject} was held back by {named}, so its model cannot be {verb}. "
+            "Nothing was started."
+        )
+    return ActuatorRefusal(
+        f"{subject}'s checks have not all passed, so its model cannot be {verb}. "
+        "Nothing was started."
+    )
 
 
 @dataclass
@@ -745,6 +1079,11 @@ def _derive_project(job: Job) -> str:
         tested = _eval_project(req)
         if tested:
             return tested
+    if job.kind == "convert" and isinstance(job.source, str) and job.source.strip():
+        # The model's own name (Qwen/Qwen3-0.6B is Qwen3-0.6B): a stem would cut its size off.
+        return (
+            Path(job.source.split("@")[0].rstrip("/\\")).name[:PROJECT_LIMIT] or "Default Project"
+        )
     name = req.get("source_name") or req.get("source_hub") or req.get("source_path")
     for given in (name, job.source):
         if not isinstance(given, str) or not given.strip():
@@ -1050,7 +1389,7 @@ def _signal_name(number: int) -> str:
         return f"signal {number}"
 
 
-_YAML_SPEC_KINDS = ("merge", "recipe", "generate", "search")
+_YAML_SPEC_KINDS = ("merge", "recipe", "pipeline", "generate", "search")
 _YAML_SCAN_MAX_BYTES = 10 * 1024 * 1024
 _NON_PATH_REQUEST_KEYS = frozenset({"again_from", "project", "kind", "source_name", "source_text"})
 
@@ -1070,18 +1409,28 @@ def _collect_strings(value: Any, out: list[str]) -> None:
 
 def _candidate_paths(raw: str, *, base: Path | None = None) -> list[Path]:
     """Resolve candidate local filesystem paths represented by ``raw`` (handling ``~``, ``..``,
-    symlinks, ``path:weight`` and ``path@rev`` annotations, and optional YAML-relative ``base``)."""
+    symlinks, comma-separated path lists such as ``a.gguf,b.gguf``, ``path:weight`` and
+    ``path@rev`` annotations, and optional YAML-relative ``base``)."""
     if not raw or "\x00" in raw or "\n" in raw or "\r" in raw or len(raw) > 4096:
         return []
-    variants = [raw]
-    if ":" in raw:
-        stem, _, _tail = raw.rpartition(":")
-        if len(stem) > 1 and stem not in variants:
-            variants.append(stem)
-    if "@" in raw:
-        stem = raw.split("@", 1)[0]
-        if stem and stem not in variants:
-            variants.append(stem)
+    tokens = [raw]
+    if "," in raw:
+        for part in raw.split(","):
+            stripped = part.strip()
+            if stripped and stripped not in tokens:
+                tokens.append(stripped)
+    variants: list[str] = []
+    for tok in tokens:
+        if tok not in variants:
+            variants.append(tok)
+        if ":" in tok:
+            stem, _, _tail = tok.rpartition(":")
+            if len(stem) > 1 and stem not in variants:
+                variants.append(stem)
+        if "@" in tok:
+            stem = tok.split("@", 1)[0]
+            if stem and stem not in variants:
+                variants.append(stem)
     resolved: list[Path] = []
     for item in variants:
         try:
@@ -1108,6 +1457,73 @@ def _path_in_dirs(raw: str, going_dirs: list[Path], *, base: Path | None = None)
     )
 
 
+def _is_trim_vocab_enabled(value: Any) -> bool:
+    """Whether a ``trim_vocab`` field requests vocabulary trimming."""
+    if value is None or value is False:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    return True
+
+
+def _parse_recipe_doc(raw: str, *, suffix: str = "") -> Any:
+    """Parse a YAML or TOML recipe/search document without raising on syntax errors."""
+    import tomllib
+    import yaml
+
+    if suffix.lower() == ".toml":
+        with suppress(tomllib.TOMLDecodeError):
+            return tomllib.loads(raw)
+        return None
+    with suppress(yaml.YAMLError):
+        return yaml.safe_load(raw)
+    with suppress(tomllib.TOMLDecodeError):
+        return tomllib.loads(raw)
+    return None
+
+
+def _doc_requests_vocab_trim(doc: Any) -> bool:
+    """Whether a parsed recipe, pipeline, or receipt mapping sets ``trim_vocab``."""
+    if not isinstance(doc, Mapping):
+        return False
+    export_section = doc.get("export")
+    if isinstance(export_section, Mapping) and _is_trim_vocab_enabled(
+        export_section.get("trim_vocab")
+    ):
+        return True
+    stages = doc.get("stages")
+    if isinstance(stages, list):
+        for stage in stages:
+            if not isinstance(stage, Mapping):
+                continue
+            if _is_trim_vocab_enabled(stage.get("trim_vocab")):
+                return True
+            for nested_key in ("config", "params"):
+                nested = stage.get(nested_key)
+                if isinstance(nested, Mapping) and _is_trim_vocab_enabled(nested.get("trim_vocab")):
+                    return True
+    return False
+
+
+def _yaml_file_requests_vocab_trim(path: Path) -> bool:
+    """Whether a YAML or TOML recipe file on disk sets ``export.trim_vocab``."""
+    with suppress(OSError, UnicodeDecodeError):
+        raw = path.read_text(encoding="utf-8")
+        return _doc_requests_vocab_trim(_parse_recipe_doc(raw, suffix=path.suffix))
+    return False
+
+
+def _enforce_vocab_trim_allowed() -> None:
+    """Raise ``vocab_trim_locked`` when Studio vocabulary trimming is locked."""
+    from actuator.server import settings
+
+    if not settings.vocab_trim_allowed():
+        raise ActuatorRefusal(
+            settings.VOCAB_TRIM_LOCKED_REASON,
+            code="vocab_trim_locked",
+        )
+
+
 def _scan_yaml_strings(yaml_path: Path) -> list[str] | None:
     """Read and extract all strings from YAML file ``yaml_path``, returning ``None`` if the file
     is missing, non-regular, oversized, unreadable, or unparseable."""
@@ -1125,6 +1541,202 @@ def _scan_yaml_strings(yaml_path: Path) -> list[str] | None:
         if doc is not None:
             _collect_strings(doc, found)
     return found
+
+
+def _recipe_doc(source: str | None, text: str | None) -> dict[str, Any] | None:
+    """A pipeline's or recipe's file as a mapping (``text``, else the file at ``source``: TOML by
+    its suffix, else YAML); ``None`` where it cannot be read or is not a mapping."""
+    raw_text = text
+    if raw_text is None and source is not None:
+        with suppress(OSError, UnicodeDecodeError):
+            raw_text = Path(source).read_text(encoding="utf-8")
+    if not raw_text:
+        return None
+    doc: Any = None
+    if text is None and source is not None and Path(source).suffix.lower() == ".toml":
+        import tomllib
+
+        try:
+            doc = tomllib.loads(raw_text)
+        except tomllib.TOMLDecodeError:
+            return None
+    else:
+        import yaml
+
+        try:
+            doc = yaml.safe_load(raw_text)
+        except yaml.YAMLError:
+            return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _pipeline_needs_llmcompressor(source: str | None, text: str | None) -> bool:
+    """Whether a pipeline runs a stage that needs llm-compressor (the ``vllm-export`` add-on):
+    ``rotate``, ``prune``, or an ``export`` stage targeting ``vllm``."""
+    doc = _recipe_doc(source, text)
+    stages = doc.get("stages") if doc is not None else None
+    if not isinstance(stages, list):
+        return False
+    for stage in stages:
+        if not isinstance(stage, dict):
+            continue
+        stage_kind = str(stage.get("kind") or "").strip().lower()
+        if stage_kind in ("rotate", "prune"):
+            return True
+        if stage_kind == "export" and str(stage.get("runtime") or "").strip().lower() == "vllm":
+            return True
+    return False
+
+
+def refuse_missing_llmcompressor(what: str) -> None:
+    """Refuse, before any process starts, a job that runs llm-compressor in its own environment
+    beside Actuator (the ``vllm-export`` add-on) when that environment is not ready."""
+    from actuator.adapters import llmcompressor
+    from actuator.errors import installer_command
+    from actuator.server.addons import ADDONS_BY_NAME, ready_beside
+
+    python = llmcompressor.python()
+    if ready_beside(ADDONS_BY_NAME["vllm-export"]):
+        return
+    raise ActuatorRefusal(
+        f"{what} runs llm-compressor in its own environment beside Actuator, which is not "
+        f"installed (looked for {python}). Install vLLM Quantization from the app, or "
+        f"make an Actuator environment that has it with Actuator's installer "
+        f"({installer_command('--with-llmcompressor')}). Nothing was started.",
+        code="addon_missing",
+        facts={"addon": "vllm-export", "tool": "llm-compressor", "path": str(python)},
+        remedies=(
+            {"addon": "vllm-export"},
+            {"command": installer_command("--with-llmcompressor")},
+        ),
+    )
+
+
+def _pipeline_checks_vllm(source: str | None, text: str | None) -> bool:
+    """Whether a pipeline compares a copy made for vLLM with its full model: an ``eval`` stage
+    whose runtime, its own or (``auto``) the one the last ``export`` before it made, is ``vllm``.
+    Any other stage makes a full-size model again, which an ``eval`` after it judges as such."""
+    doc = _recipe_doc(source, text)
+    stages = doc.get("stages") if doc is not None else None
+    if not isinstance(stages, list):
+        return False
+    made: str | None = None
+    for stage in stages:
+        if not isinstance(stage, dict):
+            continue
+        stage_kind = str(stage.get("kind") or "").strip().lower()
+        runtime = str(stage.get("runtime") or "auto").strip().lower()
+        if stage_kind == "export":
+            made = runtime
+        elif stage_kind == "eval":
+            if (made if runtime == "auto" else runtime) == "vllm":
+                return True
+        else:
+            made = None
+    return False
+
+
+def _pipeline_vllm_needs_fp8_kv(source: str | None, text: str | None) -> bool:
+    """Whether a pipeline's vLLM ``eval`` stage checks FP8 KV cache, which needs vLLM itself
+    (not only ``compressed_tensors``)."""
+    doc = _recipe_doc(source, text)
+    stages = doc.get("stages") if doc is not None else None
+    if not isinstance(stages, list):
+        return False
+    made: str | None = None
+    made_kv: str | None = None
+    for stage in stages:
+        if not isinstance(stage, dict):
+            continue
+        stage_kind = str(stage.get("kind") or "").strip().lower()
+        runtime = str(stage.get("runtime") or "auto").strip().lower()
+        kv = str(stage.get("kv_quant") or "").strip().lower() or None
+        if stage_kind == "export":
+            made = runtime
+            made_kv = kv
+        elif stage_kind == "eval":
+            if (made if runtime == "auto" else runtime) == "vllm":
+                effective_kv = kv if kv is not None else made_kv
+                if effective_kv == "fp8":
+                    return True
+        else:
+            made = None
+            made_kv = None
+    return False
+
+
+def _eval_checks_vllm(body: dict[str, Any]) -> bool:
+    """Whether an ``eval`` job compares a copy made for vLLM with its full model: a ``quantized``
+    comparison whose runtime, named or read from the copy, is ``vllm``."""
+    named = body.get("eval")
+    if "quantized" not in (named if isinstance(named, list) else [named]):
+        return False
+    runtime = body.get("runtime")
+    if runtime not in (None, "auto"):
+        return runtime == "vllm"
+    artifact = body.get("artifact")
+    if not isinstance(artifact, str) or not artifact:
+        return False
+    from actuator.eval.quantized import detect_runtime
+
+    try:
+        return detect_runtime(artifact) == "vllm"
+    except ActuatorRefusal:
+        return False
+
+
+def refuse_unchecked_vllm(*, require_vllm: bool = False) -> None:
+    """Refuse, before any process starts, a job that compares a copy made for vLLM with its full
+    model where neither vLLM nor the compressed-tensors package it brings is installed (or, when
+    ``require_vllm`` is True for ``kv_quant == "fp8"``, where vLLM itself is not installed): the
+    comparison (``eval/quantized``) needs it, and would otherwise fail only after the copy is
+    made. The remedy is the ``vllm`` add-on, which installs Actuator's ``vllm`` extra."""
+    import platform
+
+    from actuator.errors import install_command
+
+    needed = ("vllm",) if require_vllm else ("vllm", "compressed_tensors")
+    if any(importlib.util.find_spec(name) is not None for name in needed):
+        return
+    remedies: tuple[dict[str, str], ...] = ({"command": install_command("vllm")},)
+    if platform.system() == "Linux":
+        remedies = ({"addon": "vllm"}, *remedies)
+    raise ActuatorRefusal(
+        "Checking a copy made for a vLLM server runs it in vLLM, which is not installed here: "
+        f"install vLLM from the app's Add-ons, or {install_command('vllm')}. Nothing was "
+        "started.",
+        code="addon_missing",
+        facts={"addon": "vllm", "missing": ["vllm"]},
+        remedies=remedies,
+    )
+
+
+def _pipeline_uses_abliteration(source: str | None, text: str | None) -> bool:
+    """Return True if a pipeline or recipe declares a ``surgery`` stage or ``abliterate`` method."""
+    doc = _recipe_doc(source, text)
+    if doc is None:
+        return False
+    stages = doc.get("stages")
+    if isinstance(stages, list):
+        for stage in stages:
+            if not isinstance(stage, dict):
+                continue
+            stage_kind = str(stage.get("kind") or "").strip().lower()
+            if stage_kind == "surgery":
+                return True
+            if stage_kind == "train" and str(stage.get("method") or "").strip().lower() == "abliterate":
+                return True
+    transform = doc.get("transform")
+    if isinstance(transform, dict) and str(transform.get("method") or "").strip().lower() == "abliterate":
+        return True
+    return False
+
+
+def _pipeline_kept_model(report: Path) -> tuple[Path, bool] | None:
+    """The model a completed ``pipeline`` job kept (``summary.pipeline_model``, the one rule)."""
+    from actuator.server.summary import pipeline_model
+
+    return pipeline_model(report)
 
 
 def _origin(job: Job, jobs: dict[str, Job], reports: list[tuple[str, Path]]) -> str | None:
@@ -1255,6 +1867,31 @@ def _remove_tasks(tasks: str | None, job_id: str) -> None:
         shutil.rmtree(folder)
     except OSError as exc:
         logger.warning("could not remove the job's task folder %s: %s", folder, exc)
+
+
+def parse_surgery_event(obj: Any) -> dict[str, Any] | None:
+    """Normalize a ``surgery.trial`` telemetry row from ``events.jsonl`` or structured stdout."""
+    if not isinstance(obj, dict):
+        return None
+    is_surgery = obj.get("event") == "surgery.trial" or (
+        isinstance(obj.get("trial"), int)
+        and not isinstance(obj.get("trial"), bool)
+        and "behavior_rate" in obj
+    )
+    if not is_surgery:
+        return None
+    payload: dict[str, Any] = {
+        "event": "surgery.trial",
+        "trial": obj.get("trial"),
+        "total_trials": obj.get("total_trials"),
+        "behavior_rate": obj.get("behavior_rate"),
+        "harmless_kl": obj.get("harmless_kl"),
+        "pareto_front": obj.get("pareto_front") if isinstance(obj.get("pareto_front"), list) else [],
+    }
+    for extra in ("canary_penalty", "unscored_fraction", "params"):
+        if extra in obj:
+            payload[extra] = obj[extra]
+    return payload
 
 
 def tail_file(path: Path, offset: int) -> tuple[bytes, int]:
@@ -1630,6 +2267,16 @@ class JobStore:
         linux = sys.platform.startswith("linux")
         left = group is not None and _end_group(group, terminate=not (linux and recorded is None))
         ended_too = "; what it had started was ended with it" if left else ""
+        # A conversion this server paused (`JobStore._pause`) ends by that SIGTERM: while it
+        # trains it saves its place and exits 143 itself; in a check it has no signal handler
+        # left (`radlads._Run.install_signals` is undone after training), so it ends by the signal.
+        term = getattr(signal, "SIGTERM", None)
+        paused = (
+            job.kind == "convert"
+            and job.stop_requested
+            and term is not None
+            and recorded in (-int(term), 128 + int(term))
+        )
         if recorded is None and waited is not None and waited < 0:
             self._note(
                 job,
@@ -1642,6 +2289,22 @@ class JobStore:
                 f"The job's process ended without writing down how its command ended: it was "
                 f"ended from outside Actuator{ended_too}.",
             )
+        elif paused and recorded is not None and recorded < 0:
+            if (Path(job.report) / "convert_manifest.json").is_file():
+                self._note(
+                    job,
+                    "Paused in a check: Actuator asked it to stop (Pause) and it ended at once. "
+                    "Nothing was lost: the model is saved and every check that reported is kept, "
+                    "so Resume runs each check that has no report.",
+                )
+            else:
+                self._note(
+                    job,
+                    "Paused while starting or resuming before the next step: Actuator asked it to "
+                    "stop (Pause) and it ended at once. Any checkpoint saved earlier is kept.",
+                )
+            if left:
+                self._note(job, "What it had started was ended with it.")
         elif recorded is not None and recorded < 0:
             name = _signal_name(-recorded)
             why = (
@@ -1686,6 +2349,9 @@ class JobStore:
     def log_path(self, job_id: str) -> Path:
         return self.root / job_id / LOG_NAME
 
+    def events_path(self, job_id: str) -> Path:
+        return self.root / job_id / EVENTS_NAME
+
     def refusal_path(self, job_id: str) -> Path:
         return self.root / job_id / REFUSAL_NAME
 
@@ -1707,6 +2373,21 @@ class JobStore:
         summary = job.summary()
         summary["project"] = _derive_project(job)
         return summary
+
+    def origin(self, job_id: str) -> dict[str, Any] | None:
+        """The job that ``job_id``, an export, a push or a judging, was made from, by the rule a
+        removal goes by (:func:`_origin`); ``None`` where it was made from nothing listed."""
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None
+            reports = [
+                (each.id, Path(each.report))
+                for each in self._jobs.values()
+                if isinstance(each.report, str) and Path(each.report).is_absolute()
+            ]
+            found = _origin(job, self._jobs, reports)
+            return None if found is None else self._shown(self._jobs[found])
 
     def projects(self) -> list[dict[str, Any]]:
         """Group jobs into projects, newest active project first."""
@@ -1835,6 +2516,12 @@ class JobStore:
                 )
             summary = job.summary()
         found = kept(summary)
+        if found is None and job.kind in ("compress-rotate", "compress-prune"):
+            report = Path(summary["report"])
+            if (report / "config.json").is_file() or (report / "adapter_config.json").is_file():
+                found = (report, False)
+        if found is None and job.kind in ("pipeline", "resume"):
+            found = _pipeline_kept_model(Path(summary["report"]))
         if found is None:
             raise ActuatorRefusal(
                 "This search chose no try whose model was saved, so there is no model to use."
@@ -1849,6 +2536,30 @@ class JobStore:
         with self._lock:
             return any(j.status != "finished" for j in self._jobs.values())
 
+    def _refuse_blocked_conversion_path(
+        self, kind: str, raw_path: Any, *, fallback_id: str | None = None
+    ) -> None:
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return
+        convert_dir = _convert_folder_for(Path(raw_path))
+        if convert_dir is None:
+            return
+        from actuator.server.summary import convert_outcome
+
+        matched_summary: dict[str, Any] | None = None
+        matched_id: str | None = fallback_id
+        with self._lock:
+            for existing in self._jobs.values():
+                if existing.kind == "convert":
+                    with suppress(OSError):
+                        if Path(existing.report).resolve(strict=False) == convert_dir:
+                            matched_summary = existing.summary()
+                            matched_id = existing.id
+                            break
+        outcome, blocked_by, _ = convert_outcome(convert_dir, job=matched_summary)
+        if outcome != "passed":
+            raise _convert_export_refusal(kind, outcome, blocked_by, job_id=matched_id)
+
     def create(self, body: dict[str, Any]) -> dict[str, Any]:
         kind = body.get("kind")
         if kind not in COMMANDS:
@@ -1861,6 +2572,12 @@ class JobStore:
                     settings.ABLITERATION_LOCKED_REASON,
                     code="abliteration_locked",
                 )
+        if kind in ("export", "compress", "compress-rotate", "compress-prune") and _is_trim_vocab_enabled(
+            body.get("trim_vocab")
+        ):
+            _enforce_vocab_trim_allowed()
+        if kind == "train" and self._requests_vocab_trim("train", body, None, None):
+            _enforce_vocab_trim_allowed()
         proj = project_name(body.get("project"))
         again_from = body.get("again_from")
         if again_from is not None and not isinstance(again_from, str):
@@ -1876,9 +2593,20 @@ class JobStore:
             by_job_id = str(resolved_body["job"])
             model, held = self.run_model(by_job_id)
             resolved_body["artifact"] = str(model)
+            with self._lock:
+                ref_job = self._jobs.get(by_job_id)
+                ref_summary = ref_job.summary() if ref_job is not None else None
+            if kind in ("export", "push") and ref_summary is not None and ref_summary.get("kind") == "convert":
+                from actuator.server.summary import convert_outcome
+
+                outcome, blocked_by, _ = convert_outcome(
+                    Path(ref_summary["report"]), job=ref_summary
+                )
+                if outcome != "passed":
+                    raise _convert_export_refusal(kind, outcome, blocked_by, job_id=by_job_id)
             # A model its run's gate held back leaves only by the person's choice, as `actuator
             # export` and `actuator push` refuse it otherwise: refused here, before any process.
-            if kind in ("export", "push") and held and not resolved_body.get("export_anyway"):
+            elif kind in ("export", "push") and held and not resolved_body.get("export_anyway"):
                 raise ActuatorRefusal(
                     f"The gate of job {resolved_body['job']} held its model back, so it is "
                     f"{'exported' if kind == 'export' else 'uploaded'} only when you choose to "
@@ -1898,11 +2626,51 @@ class JobStore:
                     )
                 resolved_body["against"] = original
 
+        # A conversion model passed directly by ``artifact`` path (e.g. ``DIR/model``) is also
+        # refused unconditionally when its conversion's checks did not all pass or verify.
+        if kind in ("export", "push"):
+            self._refuse_blocked_conversion_path(
+                kind, resolved_body.get("artifact"), fallback_id=by_job_id
+            )
+
+        if kind in ("pipeline", "recipe", "eval"):
+            resolve_examples(resolved_body)
         if kind == "resume":
             source, text, options = None, None, option_argv(kind, resolved_body)
         else:
             source, text, options = job_request(kind, resolved_body, directory)
+        if kind == "recipe":
+            from actuator.recipes import sequence
+
+            if sequence.is_pipeline_document(_recipe_doc(source, text)):
+                kind = "pipeline"
+                resolved_body["kind"] = "pipeline"
+                options = option_argv("pipeline", resolved_body)
+        if kind in ("pipeline", "compress-rotate", "compress-prune"):
+            self._refuse_blocked_conversion_path(kind, resolved_body.get("model"))
+            if kind == "pipeline":
+                doc = _recipe_doc(source, text)
+                if isinstance(doc, dict):
+                    self._refuse_blocked_conversion_path(kind, doc.get("model"))
+        if kind in ("pipeline", "recipe") and _pipeline_uses_abliteration(source, text):
+            from actuator.server import settings
+
+            if not settings.abliteration_allowed():
+                raise ActuatorRefusal(
+                    settings.ABLITERATION_LOCKED_REASON,
+                    code="abliteration_locked",
+                )
+        if self._requests_vocab_trim(kind, resolved_body, source, text):
+            _enforce_vocab_trim_allowed()
         refuse_unequipped(kind, resolved_body, text)
+        if kind == "pipeline" and _pipeline_needs_llmcompressor(source, text):
+            refuse_missing_llmcompressor("This pipeline")
+        if kind == "pipeline" and _pipeline_checks_vllm(source, text):
+            refuse_unchecked_vllm(require_vllm=_pipeline_vllm_needs_fp8_kv(source, text))
+        elif kind == "eval" and _eval_checks_vllm(resolved_body):
+            refuse_unchecked_vllm(
+                require_vllm=str(resolved_body.get("kv_quant") or "").strip().lower() == "fp8"
+            )
 
         out = resolved_body.get("out")
         if out is not None:
@@ -1971,17 +2739,25 @@ class JobStore:
                 # DELETE cannot race between validation and job admission.
                 if by_job_id is not None:
                     current_model, _ = self.run_model(by_job_id)
-                    if not Path(current_model).is_dir():
+                    current_path = Path(current_model)
+                    valid_by_job = current_path.is_dir() or (
+                        kind == "eval"
+                        and current_path.is_file()
+                        and current_path.suffix.lower() == ".gguf"
+                    )
+                    if not valid_by_job:
                         raise ActuatorRefusal(
                             f"artifact {str(current_model)!r} is not a directory this server can read",
                             code="no_model",
                         )
                 source_key = SOURCE_KEYS.get(kind)
                 if source_key is not None and kind in FOLDER_SOURCES and source is not None:
-                    if not Path(source).is_dir():
+                    _validate_model_source(kind, source_key, source)
+                elif kind == "pipeline" and text is None and source is not None:
+                    if not Path(source).is_file():
                         raise ActuatorRefusal(
-                            f"{source_key} {resolved_body.get(source_key)!r} is not a directory "
-                            "this server can read"
+                            f"recipe {resolved_body.get('recipe') or resolved_body.get('source_path')!r} "
+                            "is not a file this server can read"
                         )
                 elif kind == "generate" and resolved_body.get("documents") is not None:
                     if not Path(str(resolved_body["documents"])).expanduser().exists():
@@ -2040,6 +2816,120 @@ class JobStore:
         self.events.publish("job.created", {"job": shown})
         return shown
 
+    def _requests_vocab_trim(
+        self,
+        kind: str,
+        resolved_body: Mapping[str, Any],
+        source: str | None,
+        text: str | None,
+    ) -> bool:
+        """Whether this job request (directly or via recipe/pipeline/resume/search YAML or TOML)
+        enables ``trim_vocab``."""
+        if kind in ("export", "compress", "compress-rotate", "compress-prune"):
+            return _is_trim_vocab_enabled(resolved_body.get("trim_vocab"))
+        if kind == "train":
+            overrides = resolved_body.get("overrides")
+            if isinstance(overrides, Mapping):
+                if _is_trim_vocab_enabled(overrides.get("export.trim_vocab")):
+                    return True
+                if _doc_requests_vocab_trim(overrides):
+                    return True
+            raw_set = resolved_body.get("set")
+            entries = [raw_set] if isinstance(raw_set, str) else list(raw_set or ())
+            for item in entries:
+                if isinstance(item, str) and "=" in item:
+                    k, v = item.split("=", 1)
+                    if k.strip() == "export.trim_vocab" and v.strip().lower() not in (
+                        "",
+                        "false",
+                        "null",
+                        "none",
+                        "~",
+                    ):
+                        return True
+            return False
+        if kind in ("recipe", "pipeline"):
+            if text is not None:
+                suffix = Path(source).suffix if source is not None else ""
+                return _doc_requests_vocab_trim(_parse_recipe_doc(text, suffix=suffix))
+            if source is not None:
+                cand = Path(source).expanduser()
+                if cand.is_file():
+                    return _yaml_file_requests_vocab_trim(cand)
+            return False
+        if kind == "resume":
+            earlier = resolved_body.get("job")
+            with self._lock:
+                job = self._jobs.get(earlier) if isinstance(earlier, str) else None
+            if job is None:
+                return False
+            report_dir = Path(job.report)
+            for name in ("recipe.yaml", "pipeline.yaml"):
+                cand_file = report_dir / name
+                if cand_file.is_file() and _yaml_file_requests_vocab_trim(cand_file):
+                    return True
+            receipt_file = report_dir / "receipt.json"
+            if receipt_file.is_file():
+                with suppress(OSError, UnicodeDecodeError, ValueError):
+                    receipt = json.loads(receipt_file.read_text(encoding="utf-8"))
+                    if isinstance(receipt, Mapping):
+                        if _doc_requests_vocab_trim(receipt.get("recipe")):
+                            return True
+                        run_block = receipt.get("run")
+                        run_source = (
+                            run_block.get("source") if isinstance(run_block, Mapping) else None
+                        )
+                        if isinstance(run_source, str) and run_source.strip():
+                            src_path = Path(run_source).expanduser()
+                            if src_path.is_file() and _yaml_file_requests_vocab_trim(src_path):
+                                return True
+            if job.kind in ("recipe", "pipeline") and job.source:
+                job_src = Path(job.source).expanduser()
+                if job_src.is_file() and _yaml_file_requests_vocab_trim(job_src):
+                    return True
+            return False
+        if kind == "search":
+            doc: Any = None
+            if text is not None:
+                suffix = Path(source).suffix if source is not None else ""
+                doc = _parse_recipe_doc(text, suffix=suffix)
+            elif source is not None:
+                cand = Path(source).expanduser()
+                if cand.is_file():
+                    with suppress(OSError, UnicodeDecodeError):
+                        doc = _parse_recipe_doc(
+                            cand.read_text(encoding="utf-8"), suffix=cand.suffix
+                        )
+            if not isinstance(doc, Mapping):
+                return False
+            if _doc_requests_vocab_trim(doc):
+                return True
+            space = doc.get("space")
+            if isinstance(space, Mapping) and "export.trim_vocab" in space:
+                dim = space["export.trim_vocab"]
+                if isinstance(dim, Mapping):
+                    choices = dim.get("choices")
+                    if isinstance(choices, list):
+                        if any(_is_trim_vocab_enabled(c) for c in choices):
+                            return True
+                    else:
+                        return True
+                elif _is_trim_vocab_enabled(dim):
+                    return True
+            for key in ("base", "base_recipe"):
+                ref = doc.get(key)
+                if not isinstance(ref, str) or not ref.strip():
+                    continue
+                ref_path = Path(ref).expanduser()
+                candidates = [ref_path]
+                if source is not None and not ref_path.is_absolute():
+                    candidates.append(Path(source).expanduser().parent / ref)
+                for cand in candidates:
+                    if cand.is_file() and _yaml_file_requests_vocab_trim(cand):
+                        return True
+            return False
+        return False
+
     def _resumed(self, earlier: Any) -> str:
         job = self._jobs.get(earlier) if isinstance(earlier, str) else None
         if job is None:
@@ -2052,10 +2942,28 @@ class JobStore:
                 f"job {earlier} is {job.status}, so its run is not resumed; a run resumes "
                 "once its job has ended (cancel it first)"
             )
-        from actuator.cli._main import resume_point
+        from actuator.cli._main import _is_pipeline_run_dir, pipeline_resume_point, resume_point
 
-        # The resume command's own rule and sentence, before any process starts.
-        resume_point(Path(job.report))
+        report = Path(job.report)
+        if job.kind == "pipeline" or _is_pipeline_run_dir(report):
+            pipeline_file = pipeline_resume_point(report)
+            if _pipeline_uses_abliteration(str(pipeline_file), None):
+                from actuator.server import settings
+
+                if not settings.abliteration_allowed():
+                    raise ActuatorRefusal(
+                        settings.ABLITERATION_LOCKED_REASON,
+                        code="abliteration_locked",
+                    )
+            if _pipeline_needs_llmcompressor(str(pipeline_file), None):
+                refuse_missing_llmcompressor("Resuming this pipeline")
+            if _pipeline_checks_vllm(str(pipeline_file), None):
+                refuse_unchecked_vllm(
+                    require_vllm=_pipeline_vllm_needs_fp8_kv(str(pipeline_file), None)
+                )
+        else:
+            # The resume command's own rule and sentence, before any process starts.
+            resume_point(report)
         return job.report
 
     def stop(self, job_id: str) -> dict[str, Any] | None:
@@ -2067,6 +2975,17 @@ class JobStore:
         from actuator.cli.launch import request_stop
         from actuator.server.summary import progress, training_ended
 
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None
+            if job.kind == "convert":  # a conversion pauses: it saves its place and ends
+                asked = self._pause(job)
+                shown = self._shown(job)
+        if job.kind == "convert":
+            if asked:
+                self.events.publish("job.updated", {"job": shown})
+            return shown
         with self._lock:
             job = self._jobs.get(job_id)
             if job is None:
@@ -2104,6 +3023,102 @@ class JobStore:
                 return self._shown(job)
             request_stop(job.report)
             job.stop_requested = True
+            self._mirror(job)
+            shown = self._shown(job)
+        self.events.publish("job.updated", {"job": shown})
+        return shown
+
+    def _pause(self, job: Job) -> bool:
+        """Pause a conversion (``actuator convert``'s own stop, ``POST /v0/jobs/{id}/stop``): its
+        process group is sent SIGTERM once, and nothing after it, so the command finishes the step
+        it is on, saves its place (its checkpoint) and ends, however long saving takes; a second
+        SIGTERM would end it without saving (``convert/radlads._Run.install_signals``), so a pause
+        asked again sends nothing. Refused before its first logged step (``progress.jsonl``), when
+        it has no place to save, and where a process group cannot be sent a signal (Windows). The
+        job ends ``paused`` (``summary.ended``) and :meth:`resume` carries it on in place. ``False``
+        where it was already asked. Caller holds ``_lock``."""
+        if job.status != "running" or job.stopping:
+            raise ActuatorRefusal(
+                "Only a running conversion can be paused: this one is "
+                f"{'being cancelled' if job.stopping else job.status}."
+            )
+        if job.stop_requested:
+            return False
+        from actuator.server.summary import convert_place
+
+        report = Path(job.report)
+        # Its place is a checkpoint in any of the three folders a save leaves one in
+        # (`summary.convert_place`): a save cut between its two renames is still a place.
+        if not (report / "progress.jsonl").is_file() and convert_place(report) is None:
+            raise ActuatorRefusal(
+                "This conversion has not started training yet, so it has no place to save: cancel "
+                "it to end it now, or pause it once its progress shows."
+            )
+        if os.name != "posix":
+            raise ActuatorRefusal(
+                "Pausing a conversion is not available on Windows yet. Cancel it instead: Resume "
+                "carries on from the last place it saved, which it does every 30 minutes."
+            )
+        if job.process is not None:
+            pid: int | None = job.process.pid
+        elif _ours(job):
+            pid = job.pid
+        else:
+            pid = None
+        if pid is None:
+            raise ActuatorRefusal(
+                "Actuator cannot reach this conversion's process to pause it; cancel it instead."
+            )
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            raise ActuatorRefusal("This conversion has already ended.") from None
+        job.stop_requested = True
+        self._mirror(job)
+        return True
+
+    def resume(self, job_id: str) -> dict[str, Any] | None:
+        """Carry on a conversion that ended before its checks were done (paused, cancelled,
+        failed, or ended with its computer or Actuator), in place: the same job, its number, its
+        report folder and its command, run again, which continues from the last place it saved
+        (``actuator convert``: the same command on the same ``--out`` continues). Its log goes on
+        in the same file. Refused for any other kind (a training run resumes as a new run: a job
+        of kind ``resume``), while it is queued or running, and where nothing was saved to carry
+        on from (``summary.convert_resumable``)."""
+        from actuator.server.summary import convert_resumable
+
+        with self.admission_lock, self._lock:
+            job = self._jobs.get(job_id)
+            if job is None:
+                return None
+            if job.kind != "convert":
+                raise ActuatorRefusal(
+                    f"A {job.kind} job is not carried on in place; a training run resumes as a "
+                    "new run (a job of kind resume naming it)."
+                )
+            if job.status != "finished":
+                raise ActuatorRefusal(
+                    f"This conversion is {job.status}; it carries on once it has ended."
+                )
+            if not convert_resumable(job.summary()):
+                raise ActuatorRefusal(
+                    "This conversion saved nothing to carry on from, or it has already "
+                    "finished its checks. Start a new conversion instead."
+                )
+            refuse_unequipped(job.kind, dict(job.request or {}), None)
+            folder = self.root / job.id
+            for stale in (EXIT_NAME, REFUSAL_NAME, PROCESS_NAME):
+                with suppress(FileNotFoundError):
+                    (folder / stale).unlink()
+            job.status, job.exit_code, job.cancelled, job.lost = "queued", None, False, False
+            job.started_at = job.finished_at = None
+            job.stop_requested = job.stopping = job.unended = job.late_stop_noted = False
+            job.process = None
+            job.pid = job.started = job.tasks = job.boot = None
+            self._note(
+                job, "Resumed: the same command again, carrying on from its last saved place."
+            )
+            job.future = self._executor.submit(self._run, job)
             self._mirror(job)
             shown = self._shown(job)
         self.events.publish("job.updated", {"job": shown})
@@ -2219,6 +3234,29 @@ class JobStore:
                     return True
         return False
 
+    def _keeps_inside(self, going_ids: set[str], going_dirs: list[Path]) -> Job | None:
+        """A finished pipeline or resume, not itself going, whose kept model or smaller copy is
+        inside a folder being removed: a resumed pipeline names the stages its first run
+        finished where that run wrote them (``recipes/pipeline``), so its result lives in the
+        first run's folder. Caller holds ``_lock``."""
+        from actuator.server import summary
+
+        for other in self._jobs.values():
+            if (
+                other.id in going_ids
+                or other.kind not in ("pipeline", "resume")
+                or other.status != "finished"
+                or not isinstance(other.report, str)
+            ):
+                continue
+            report = Path(other.report)
+            made = summary.pipeline_artifact(report)
+            kept = summary.pipeline_model(report)
+            paths = ([made["path"]] if made else []) + ([str(kept[0])] if kept else [])
+            if any(_path_in_dirs(raw, going_dirs) for raw in paths):
+                return other
+        return None
+
     def remove(self, job_id: str) -> bool:
         """Remove ``job_id`` and every job made from it (:meth:`_made_from`), each with its folder
         in the root: all of them, or none where one folder cannot be moved aside. An event for
@@ -2255,6 +3293,20 @@ class JobStore:
                         "This run cannot be removed while another queued or running job is using "
                         "its files: let that job finish, or cancel it first."
                     )
+            keeper = self._keeps_inside(going_ids, going_dirs)
+            if keeper is not None:
+                named_run = (
+                    f"Run {keeper.run_number}"
+                    if keeper.run_number is not None
+                    else "the run that resumed it"
+                )
+                raise ActuatorRefusal(
+                    f"Nothing was removed: {named_run} resumed this run, and what {named_run} "
+                    "made is kept in this run's folder, so removing this run would remove it "
+                    f"too. Remove {named_run} first if you no longer need it.",
+                    code="in_use",
+                    facts={"job": keeper.id},
+                )
             for each in going:
                 try:
                     named_here = str(uuid.UUID(each.id)) == each.id

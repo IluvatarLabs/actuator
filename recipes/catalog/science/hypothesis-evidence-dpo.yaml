@@ -1,0 +1,67 @@
+# Calibrated Scientific Hypothesis & Evidence Preference Tuning (DPO)
+# Rewards calibrated uncertainty, source-grounded hypotheses, and honest abstention over
+# overconfident confabulation using safe LoRA DPO hyperparameters (lr=1e-5, 1 epoch, beta=0.1).
+#
+# Run with default starter preference data:
+#   actuator run recipes/catalog/science/hypothesis-evidence-dpo.yaml
+# Swap in your own scientific preference pairs JSONL (prompt, chosen, rejected):
+#   actuator train my-sci-prefs.jsonl --goal dpo --model Qwen/Qwen3-8B --low-memory --canary science
+
+run:
+  id: hypothesis-evidence-dpo
+  seed: 42
+
+model: Qwen/Qwen3-8B
+quantization: nf4
+
+lora:
+  r: 16
+  alpha: 16
+  dropout: 0.0
+  targets: all-linear
+
+transform:
+  kind: dpo
+  dataset: HuggingFaceH4/ultrafeedback_binarized/default/train_prefs
+  system_prompt: >-
+    Propose well-calibrated, evidence-grounded scientific hypotheses. Distinguish directly
+    observed data from speculation, state uncertainty clearly, and abstain rather than
+    confabulating unsupported claims or citations.
+
+budget:
+  epochs: 1
+
+training:
+  engine: actuator
+  learning_rate: 1e-5
+  beta: 0.1
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.1
+  weight_decay: 0.01
+  max_length: 2048
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 4
+  optim: paged_adamw_8bit
+  gradient_checkpointing: true
+  use_liger_kernel: true
+  expandable_segments: true
+  save_steps: 100
+  save_total_limit: 2
+
+eval:
+  mode: fast
+  heldout_fraction: 0.1
+  generation_samples: 8
+  canary: science
+  epistemic: true
+  strict_gate: false
+
+control:
+  safety:
+    nan_guard: true
+    zclip: true
+
+export:
+  format: adapter
+
+report: runs/hypothesis-evidence-dpo/

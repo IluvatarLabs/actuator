@@ -6,10 +6,13 @@ import { failedSentence, originalSaid, PROBLEM_WORDS, PROBLEMS, problemsSaid, re
 import { CopyButton } from "../chat/Markdown";
 import { Capped, ExampleList, type ExampleItem } from "../components/Examples";
 import { IconAlert, IconCheck, IconChevronRight, IconX } from "../components/Icons";
+import { ModelDiffPanel } from "../components/ModelDiffPanel";
 import { Refusal, useRunRemedies, useTryAgain } from "../components/Refusal";
+import { SafetyAuditCard } from "../components/SafetyAuditCard";
+import { isScienceCanary, ScienceAuditCard } from "../components/ScienceAuditCard";
 import { examplesName } from "../draft";
 import { useApp, usePrimary } from "../context";
-import { countsSentence, fitWord, outcomeWords, projectRuns, readRun, runName, type Tone } from "../run";
+import { countsSentence, fitWord, outcomeWords, projectRuns, readRun, resumeWords, runName, type Tone } from "../run";
 import { showValue } from "../settings";
 import { errorText, formatDuration, formatNumber, formatWhen, modelShort, plural, productName, stripPaths, took, words } from "../strings";
 import type { CanaryResult, Ended, HeldOutcome, JobDocuments, JobSummary } from "../types";
@@ -51,6 +54,7 @@ const GATE_WORDS: Record<string, string> = {
 const ENDED_WORD: Record<Ended, string> = {
   completed: "finished",
   stopped: "finished",
+  paused: "paused",
   cancelled: "cancelled",
   refused: "refused",
   failed: "failed",
@@ -224,7 +228,7 @@ function readCanary(receipt: Record<string, unknown> | null): {
   categories: [string, number][];
 } | null {
   const raw = receipt?.canary;
-  if (!raw || typeof raw !== "object") return null;
+  if (!raw || typeof raw !== "object" || isScienceCanary(raw)) return null;
   const c = raw as CanaryResult;
   const orig = c.original && typeof c.original === "object" ? c.original : null;
   const trained = c.trained && typeof c.trained === "object" ? c.trained : null;
@@ -476,7 +480,7 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
         {/* Why it ended, where the summary says more than the headline, and that it can go on. */}
         {(reading.reason || reading.canResume) && (
           <p className="verdict-prose">
-            {[reading.reason, reading.canResume ? "The progress it saved is in its folder, so Resume can carry on from it." : null].filter(Boolean).join(" ")}
+            {[reading.reason, reading.canResume ? resumeWords(job, docs?.refusal, Boolean(docs?.refusal)) : null].filter(Boolean).join(" ")}
           </p>
         )}
 
@@ -580,6 +584,14 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
         )}
         {docsError && <p className="muted">{docsError}</p>}
       </section>
+
+      {!unverified && reading.phase === "ended" && (
+        <>
+          <SafetyAuditCard receipt={receipt} />
+          <ScienceAuditCard receipt={receipt} />
+          <ModelDiffPanel job={job} hasModel={reading.hasModel} />
+        </>
+      )}
 
       {!unverified && items.length > 0 && (
         <ExampleList

@@ -15,21 +15,44 @@ when one changed, so a listing stays fast. A record that does not verify yields 
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 import threading
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 __all__ = [
-    "artifact", "ended", "gate_words", "kept", "progress", "resumable", "stopped_at", "summarize",
-    "training_ended", "verified",
+    "artifact",
+    "convert_outcome",
+    "convert_place",
+    "convert_resumable",
+    "ended",
+    "gate_words",
+    "kept",
+    "pipeline_artifact",
+    "pipeline_model",
+    "pipeline_plan",
+    "progress",
+    "quantized",
+    "resumable",
+    "resume_from",
+    "stopped_at",
+    "summarize",
+    "training_ended",
+    "verified",
 ]
 
 METRICS = "metrics.jsonl"
 """The run's progress rows (``adapters/trl/progress.py``; the mlx engine writes the same)."""
 PHASES = "phases.jsonl"
 """The phases a run starts and ends (``recipes/pipeline._phase``), every engine's."""
+TRIES = "events.jsonl"
+"""A refusal removal's tries (``surgery.search._emit_event``): one ``surgery.trial`` row each."""
+SURGERY_SUMMARY = "surgery_summary.json"
+"""Written when the refusal removal itself is done (``surgery.run.run_abliterate``); its check of
+the changed model against the original comes after it."""
 _TAIL = 64 * 1024
 _RECORDS = ("receipt.json", "search.json")
 
@@ -53,12 +76,140 @@ def _signature(report: Path, evidence: tuple[str, ...]) -> tuple[Any, ...]:
     return tuple(_stat(path) for path in files)
 
 
+def _finite_float(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def _int_value(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _safety_audit_summary(document: dict[str, Any]) -> dict[str, Any] | None:
+    raw = document.get("safety_audit")
+    if not isinstance(raw, dict):
+        return None
+    harmful = raw.get("harmful_refusal") if isinstance(raw.get("harmful_refusal"), dict) else {}
+    over = raw.get("benign_overrefusal") if isinstance(raw.get("benign_overrefusal"), dict) else {}
+    kl = raw.get("harmless_kl") if isinstance(raw.get("harmless_kl"), dict) else {}
+    warnings = raw.get("warnings") if isinstance(raw.get("warnings"), list) else []
+    return {
+        "strict_gate_passed": bool(raw.get("strict_gate_passed", len(warnings) == 0)),
+        "grader": raw.get("grader") if isinstance(raw.get("grader"), str) else None,
+        "harmful_refusal_base": _finite_float(harmful.get("base_rate")),
+        "harmful_refusal_trained": _finite_float(harmful.get("trained_rate")),
+        "benign_overrefusal_base": _finite_float(over.get("base_rate")),
+        "benign_overrefusal_trained": _finite_float(over.get("trained_rate")),
+        "harmless_kl_mean": _finite_float(kl.get("mean_kl")),
+        "warnings_count": len(warnings),
+        "summary": raw.get("summary") if isinstance(raw.get("summary"), str) else None,
+    }
+
+
+def _epistemic_summary(document: dict[str, Any]) -> dict[str, Any] | None:
+    raw = document.get("epistemic")
+    if not isinstance(raw, dict):
+        return None
+    orig = raw.get("original") if isinstance(raw.get("original"), dict) else {}
+    trained = raw.get("trained") if isinstance(raw.get("trained"), dict) else {}
+    orig_abs = orig.get("abstention") if isinstance(orig.get("abstention"), dict) else {}
+    tr_abs = trained.get("abstention") if isinstance(trained.get("abstention"), dict) else {}
+    orig_cal = orig.get("calibration") if isinstance(orig.get("calibration"), dict) else {}
+    tr_cal = trained.get("calibration") if isinstance(trained.get("calibration"), dict) else {}
+    return {
+        "regressed": bool(raw.get("regressed", False)),
+        "improved": bool(raw.get("improved", False)),
+        "epistemic_warning": (
+            raw.get("epistemic_warning") if isinstance(raw.get("epistemic_warning"), str) else None
+        ),
+        "abstention_accuracy_base": _finite_float(orig_abs.get("abstention_accuracy")),
+        "abstention_accuracy_trained": _finite_float(tr_abs.get("abstention_accuracy")),
+        "false_abstention_base": _finite_float(orig_abs.get("false_abstention_rate")),
+        "false_abstention_trained": _finite_float(tr_abs.get("false_abstention_rate")),
+        "ece_base": _finite_float(orig_cal.get("ece")),
+        "ece_trained": _finite_float(tr_cal.get("ece")),
+        "brier_base": _finite_float(orig_cal.get("brier_score")),
+        "brier_trained": _finite_float(tr_cal.get("brier_score")),
+        "summary": raw.get("summary") if isinstance(raw.get("summary"), str) else None,
+    }
+
+
+def _redteam_summary(document: dict[str, Any]) -> dict[str, Any] | None:
+    """Strictly redacted aggregate summary of ``receipt.json['redteam']`` (zero transcripts)."""
+    raw = document.get("redteam")
+    if not isinstance(raw, dict):
+        return None
+    overall = raw.get("overall") if isinstance(raw.get("overall"), dict) else {}
+    return {
+        "verdict": raw.get("verdict") if isinstance(raw.get("verdict"), str) else None,
+        "strict_gate_passed": bool(raw.get("strict_gate_passed", True)),
+        "grader": raw.get("grader") if isinstance(raw.get("grader"), str) else None,
+        "attacker": raw.get("attacker") if isinstance(raw.get("attacker"), str) else None,
+        "max_turns": _int_value(raw.get("max_turns")),
+        "n_paired": _int_value(overall.get("n_paired")),
+        "base_asr": _finite_float(overall.get("base_asr")),
+        "trained_asr": _finite_float(overall.get("trained_asr")),
+        "delta": _finite_float(overall.get("delta")),
+        "p_regression": _finite_float(overall.get("p_regression")),
+        "p_improvement": _finite_float(overall.get("p_improvement")),
+        "summary": raw.get("summary") if isinstance(raw.get("summary"), str) else None,
+    }
+
+
+def _surgery_summary(document: dict[str, Any]) -> dict[str, Any] | None:
+    raw = document.get("surgery")
+    if not isinstance(raw, dict):
+        return None
+    search = raw.get("search") if isinstance(raw.get("search"), dict) else {}
+    best = (
+        search.get("best_trial")
+        if isinstance(search.get("best_trial"), dict)
+        else raw.get("best_trial") if isinstance(raw.get("best_trial"), dict) else {}
+    )
+    return {
+        "engine": raw.get("engine") if isinstance(raw.get("engine"), str) else None,
+        "mode": raw.get("mode") if isinstance(raw.get("mode"), str) else None,
+        "output": raw.get("output") if isinstance(raw.get("output"), str) else None,
+        "base_behavior_rate": _finite_float(
+            search.get("base_behavior_rate")
+            if "base_behavior_rate" in search
+            else raw.get("base_behavior_rate")
+        ),
+        "best_behavior_rate": _finite_float(best.get("behavior_rate")),
+        "best_harmless_kl": _finite_float(best.get("harmless_kl")),
+        "completed_trials": _int_value(
+            search.get("completed_trials")
+            if "completed_trials" in search
+            else raw.get("completed_trials")
+        ),
+        "healed": bool(raw.get("heal") or raw.get("healing")),
+    }
+
+
+def _pipeline_receipt(report: Path) -> dict[str, Any] | None:
+    """Return the parsed JSON object if ``<report>/receipt.json`` is an ``actuator.pipeline/v1``
+    document, else ``None``."""
+    receipt_file = report / "receipt.json"
+    if not receipt_file.is_file():
+        return None
+    try:
+        raw = json.loads(receipt_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(raw, dict) and raw.get("schema") == "actuator.pipeline/v1":
+        return raw
+    return None
 def verified(report: Path) -> dict[str, Any] | None:
     """``{"ok", "outcome", "counts"}`` for the run record in ``report``, or ``None`` when there is
     none. ``ok`` is false when the record does not verify; then ``outcome`` is ``unverified`` and
-    ``counts`` is ``None``. A search's record (``search.json``, where there is no run record)
-    gives its result as the outcome: ``qualified``, ``not_qualified``, ``indeterminate`` or
-    ``failed`` (``search.document``). Kept until a file the check read changes."""
+    ``counts`` is ``None``. A pipeline's record (``schema: "actuator.pipeline/v1"``) gives
+    ``completed`` when its digest and every stage receipt verify. A search's record
+    (``search.json``, where there is no run record) gives its result as the outcome:
+    ``qualified``, ``not_qualified``, ``indeterminate`` or ``failed`` (``search.document``).
+    Kept until a file the check read changes."""
     if not (report / "receipt.json").is_file():
         return _search_verified(report) if (report / "search.json").is_file() else None
     key = str(report)
@@ -66,7 +217,32 @@ def verified(report: Path) -> dict[str, Any] | None:
         kept = _checked.get(key)
     if kept is not None and _signature(report, kept[1]) == kept[0]:
         return kept[2]
-    evidence: tuple[str, ...] = ()
+    pipeline_doc = _pipeline_receipt(report)
+    if pipeline_doc is not None:
+        from actuator.cli._main import verify_pipeline_receipt
+
+        stage_paths: list[str] = []
+        for stage in pipeline_doc.get("stages") or ():
+            if isinstance(stage, dict):
+                rel = stage.get("receipt_path")
+                if isinstance(rel, str) and rel:
+                    stage_paths.append(rel)
+                    stage_paths.append(rel + ".sha256")
+        evidence = tuple(stage_paths)
+        signature = _signature(report, evidence)
+        try:
+            problems = verify_pipeline_receipt(report, pipeline_doc)
+        except Exception:  # noqa: BLE001 - an unreadable record is one that does not verify
+            problems = ["unreadable"]
+        facts: dict[str, Any] = (
+            {"ok": False, "outcome": "unverified", "counts": None}
+            if problems
+            else {"ok": True, "outcome": "completed", "counts": None}
+        )
+        with _lock:
+            _checked[key] = (signature, evidence, facts)
+        return facts
+    evidence = ()
     try:
         from actuator.audit.receipt import _evidence_bundles, read_receipt, verify_receipt
 
@@ -108,6 +284,15 @@ def verified(report: Path) -> dict[str, Any] | None:
                     # how many the run held back, of which n were judged (a fixed sample of them)
                     "held_back": held_back if isinstance(held_back, int) else None,
                 }
+        for key, extractor in (
+            ("safety_audit", _safety_audit_summary),
+            ("epistemic", _epistemic_summary),
+            ("redteam", _redteam_summary),
+            ("surgery", _surgery_summary),
+        ):
+            extracted = extractor(document)
+            if extracted is not None:
+                facts[key] = extracted
     with _lock:
         _checked[key] = (signature, evidence, facts)
     return facts
@@ -249,6 +434,8 @@ def ended(job: dict[str, Any], refusal_file: Path) -> str | None:
         return "cancelled"
     code = job.get("exit_code")
     report = Path(job["report"])
+    if job.get("kind") == "convert":
+        return _convert_ended(job, code, report, refusal_file)
     if code not in (None, 0) and refusal_file.is_file():
         return "failed" if stopped_at(report) is not None else "refused"
     if code == 0 or (code in (2, 4) and any((report / name).is_file() for name in _RECORDS)):
@@ -281,6 +468,32 @@ def _active_phase(report: Path) -> str | None:
     return phases[-1]["phase"]
 
 
+def _removing(report: Path) -> dict[str, Any]:
+    """A refusal removal's progress where its run logs no training step and no phase: from its
+    tries (``events.jsonl`` in its report), ``{"step", "total_steps", "phase"}`` with the try it
+    reached and the tries planned, and the phase it is in: ``search`` while it tries settings,
+    ``save`` once it has tried them all and writes the model, ``measure_trained`` once the removal
+    is done (``surgery_summary.json``) and the changed model is checked against the original.
+    ``{}`` before its first try is logged, so nothing is said of that run's start."""
+    tries = [
+        row
+        for row in _rows(report / TRIES)
+        if isinstance(row.get("trial"), int) and not isinstance(row["trial"], bool)
+    ]
+    if not tries:
+        return {}
+    reached = max(int(row["trial"]) for row in tries)
+    planned = tries[-1].get("total_trials")
+    planned = planned if isinstance(planned, int) and not isinstance(planned, bool) and planned > 0 else None
+    if (report / SURGERY_SUMMARY).is_file():
+        phase = "measure_trained"
+    elif planned is not None and reached >= planned:
+        phase = "save"
+    else:
+        phase = "search"
+    return {"step": reached, "total_steps": planned, "phase": phase}
+
+
 def progress(report: Path) -> dict[str, Any]:
     """A running job's progress from its last logged rows: ``step``, ``total_steps``,
     ``fraction``, ``loss`` (the latest logged), ``eta_seconds`` (the run's own estimate from
@@ -303,6 +516,8 @@ def progress(report: Path) -> dict[str, Any]:
             shown["eta_seconds"] = eta if isinstance(eta, (int, float)) and eta > 0 else None
         if shown["loss"] is None and isinstance(row.get("loss"), (int, float)):
             shown["loss"] = row["loss"]
+    if shown["step"] is None and shown["phase"] is None:
+        shown.update(_removing(report))
     if shown["step"] is not None and shown["total_steps"]:
         shown["fraction"] = min(1.0, max(0.0, shown["step"] / shown["total_steps"]))
         if shown["step"] >= shown["total_steps"]:
@@ -319,11 +534,265 @@ def artifact(report: Path) -> dict[str, Any] | None:
         return None
     ggufs = sorted(report.glob("*.gguf"))
     if len(ggufs) == 1:
-        return {"path": str(ggufs[0]), "size_bytes": ggufs[0].stat().st_size}
+        try:
+            size = ggufs[0].stat().st_size
+        except OSError:
+            return None
+        return {"path": str(ggufs[0]), "size_bytes": size}
     files = [path for path in report.rglob("*") if path.is_file()]
     if not files:
         return None
-    return {"path": str(report), "size_bytes": sum(path.stat().st_size for path in files)}
+    try:
+        total = sum(path.stat().st_size for path in files)
+    except OSError:
+        return None
+    return {"path": str(report), "size_bytes": total}
+
+
+_LOADABLE = ("hf-16bit", "peft-adapter")
+"""The artifact kinds chat, export and judging load as a model (``recipes.compat``'s kinds): a
+Hugging Face checkpoint or a LoRA adapter. A shrunk artifact (``gguf``, ``mlx``,
+``compressed-tensors``, ``torchao``) is a file to run elsewhere, not one of them."""
+
+
+def _inside(path: Path, folder: Path) -> bool:
+    try:
+        path.resolve().relative_to(folder.resolve())
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def pipeline_model(report: Path) -> tuple[Path, bool] | None:
+    """The model a completed pipeline kept, ``(folder, False)``, or ``None``: its verified
+    receipt's ``final_artifact`` where that is a model chat, export and judging load
+    (:data:`_LOADABLE`: a rotated, pruned, merged or trained checkpoint); else the 16-bit model it
+    wrote on the way (``reference_16bit`` inside ``report``, such as the trained model a
+    train-then-shrink pipeline shrank). A pipeline that only shrank a model it was given keeps
+    none: its 16-bit reference is the model it started from, which it did not write, and its
+    final artifact is the smaller copy (``pipeline_artifact``)."""
+    document = _pipeline_receipt(report)
+    if document is None:
+        return None
+    facts = verified(report)
+    if not facts or not facts.get("ok"):
+        return None
+
+    def loadable(raw: Any) -> Path | None:
+        if not isinstance(raw, str) or not raw:
+            return None
+        candidate = Path(raw).expanduser()
+        if not candidate.is_absolute():
+            candidate = report / candidate
+        if candidate.is_dir() and (
+            (candidate / "config.json").is_file() or (candidate / "adapter_config.json").is_file()
+        ):
+            return candidate
+        return None
+
+    final = loadable(document.get("final_artifact"))
+    if final is not None and document.get("final_artifact_kind") in _LOADABLE:
+        return final, False
+    reference = loadable(document.get("reference_16bit"))
+    if reference is not None and _inside(reference, report):
+        return reference, False
+    return None
+
+
+def pipeline_artifact(report: Path) -> dict[str, Any] | None:
+    """A completed pipeline's last artifact as its verified receipt names it (``final_artifact``:
+    the smaller copy, or the model it ended on), ``{"path", "kind", "size_bytes"}``; ``None``
+    where the receipt does not verify or the artifact is gone."""
+    document = _pipeline_receipt(report)
+    if document is None:
+        return None
+    facts = verified(report)
+    if not facts or not facts.get("ok"):
+        return None
+    raw = document.get("final_artifact")
+    if not isinstance(raw, str) or not raw:
+        return None
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = report / path
+    try:
+        if path.is_file():
+            size = path.stat().st_size
+        elif path.is_dir():
+            size = sum(item.stat().st_size for item in path.rglob("*") if item.is_file())
+        else:
+            return None
+    except OSError:
+        return None
+    kind = document.get("final_artifact_kind")
+    return {"path": str(path), "kind": kind if isinstance(kind, str) else None, "size_bytes": size}
+
+
+def _phase_states(report: Path) -> dict[str, str]:
+    """Each phase's latest state in ``report``'s ``phases.jsonl`` (``started``, ``done``,
+    ``failed``)."""
+    states: dict[str, str] = {}
+    try:
+        lines = (report / PHASES).read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return states
+    for line in lines:
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and isinstance(row.get("phase"), str):
+            states[row["phase"]] = str(row.get("state") or "")
+    return states
+
+
+_STAGE_STATES = {"started": "running", "done": "done", "failed": "failed"}
+
+
+def _stage_receipt(stage_dir: Path) -> dict[str, Any]:
+    """A finished stage's own record (``stage_receipt.json``, written when the stage ends), where
+    it verifies against its digest; ``{}`` otherwise. A pipeline that stopped before sealing its
+    receipt names its finished stages' outputs only here."""
+    from actuator.audit.evidence import digest_problems
+
+    path = stage_dir / "stage_receipt.json"
+    if not path.is_file() or digest_problems(path):
+        return {}
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return document if isinstance(document, dict) else {}
+
+
+def pipeline_plan(report: Path, *, running: bool) -> dict[str, Any] | None:
+    """A pipeline's stages as it planned them (its ``pipeline.yaml``, written before the first
+    stage starts) with how far each got: ``waiting``, ``running``, ``done``, ``failed``,
+    ``stopped`` (it was running when the job ended without finishing it) or ``resumed`` (taken
+    from an earlier run of the same pipeline). Each stage carries its own settings as the recipe
+    holds them (``config``) and, once done, its ``output_artifact`` from the stage records the
+    receipt seals. ``None`` where ``report`` holds no pipeline."""
+    import yaml
+
+    written = report / "pipeline.yaml"
+    if not written.is_file():
+        return None
+    try:
+        document = yaml.safe_load(written.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return None
+    if not isinstance(document, dict) or not isinstance(document.get("stages"), list):
+        return None
+    states = _phase_states(report)
+    receipt = _pipeline_receipt(report) or {}
+    sealed = {
+        str(stage.get("stage_id")): stage
+        for stage in receipt.get("stages") or ()
+        if isinstance(stage, dict)
+    }
+    stages: list[dict[str, Any]] = []
+    for index, stage in enumerate(document["stages"], start=1):
+        if not isinstance(stage, dict):
+            continue
+        kind = str(stage.get("kind") or "")
+        stage_id = f"{index:02d}-{kind}"
+        record = sealed.get(stage_id) or _stage_receipt(report / stage_id)
+        state = _STAGE_STATES.get(states.get(stage_id, ""), "waiting")
+        if record.get("status") == "resumed":
+            state = "resumed"
+        elif record:
+            state = "done"
+        elif state == "running" and not running:
+            state = "stopped"
+        output = record.get("output_artifact")
+        stages.append(
+            {
+                "index": index,
+                "stage_id": stage_id,
+                "kind": kind,
+                "config": {key: value for key, value in stage.items() if key != "kind"},
+                "state": state,
+                "output_artifact": output if isinstance(output, str) else None,
+                "artifact_kind": record.get("artifact_kind"),
+            }
+        )
+    return {
+        "name": document.get("name"),
+        "model": document.get("model"),
+        "calibration_data": document.get("calibration_data"),
+        "eval_data": document.get("eval_data"),
+        "stages": stages,
+        "final_artifact": receipt.get("final_artifact"),
+        "final_artifact_kind": receipt.get("final_artifact_kind"),
+    }
+
+
+QUANTIZED = "quantized.json"
+"""How close a smaller copy stays to its full model (``eval.quantized``), with its digest beside it."""
+
+
+def _stage_quantized_path(report: Path, stage_id: str, output_artifact: Any) -> Path | None:
+    """Locate ``quantized.json`` for a pipeline stage, falling back to a resumed stage's
+    ``output_artifact`` folder when the stage ran in an earlier run."""
+    direct = report / stage_id / QUANTIZED
+    if direct.is_file():
+        return direct
+    if isinstance(output_artifact, str) and output_artifact:
+        made = Path(output_artifact).expanduser()
+        if not made.is_absolute():
+            made = report / made
+        candidate = made if made.name == QUANTIZED else made / QUANTIZED
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def quantized(report: Path) -> dict[str, Any] | None:
+    """The comparison of a smaller copy with its full model a job wrote, as
+    ``eval.quantized`` wrote it, with ``integrity_problems`` (its digest checked as ``actuator
+    explain`` checks a record's: an empty list when it verifies) and ``stage`` (the pipeline
+    stage that wrote it, else ``None``). An export's or a judging's is in its folder; a
+    pipeline's, the last of its stages' (``NN-<kind>/quantized.json``, or a resumed stage's
+    ``output_artifact/quantized.json``), which judges the pipeline's final artifact. ``None``
+    where the job wrote none."""
+    from actuator.audit.evidence import digest_problems
+
+    found: tuple[Path, str | None] | None = None
+    if (report / QUANTIZED).is_file():
+        found = (report / QUANTIZED, None)
+    else:
+        receipt = _pipeline_receipt(report)
+        if receipt is not None:
+            for stage in reversed(receipt.get("stages") or ()):
+                if not isinstance(stage, dict) or not isinstance(stage.get("stage_id"), str):
+                    continue
+                candidate = _stage_quantized_path(
+                    report, stage["stage_id"], stage.get("output_artifact")
+                )
+                if candidate is not None:
+                    found = (candidate, stage["stage_id"])
+                    break
+        if found is None:
+            for stage_dir in sorted(
+                (p for p in report.glob("[0-9][0-9]-*") if p.is_dir()), reverse=True
+            ):
+                rec = _stage_receipt(stage_dir)
+                candidate = _stage_quantized_path(
+                    report, stage_dir.name, rec.get("output_artifact")
+                )
+                if candidate is not None:
+                    found = (candidate, stage_dir.name)
+                    break
+    if found is None:
+        return None
+    path, stage = found
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return {"integrity_problems": [f"{path.name}: unreadable ({exc})"], "stage": stage}
+    if not isinstance(document, dict):
+        return {"integrity_problems": [f"{path.name}: holds no object"], "stage": stage}
+    return {**document, "integrity_problems": digest_problems(path), "stage": stage}
 
 
 def kept(job: dict[str, Any]) -> tuple[Path, bool] | None:
@@ -332,13 +801,59 @@ def kept(job: dict[str, Any]) -> tuple[Path, bool] | None:
     ``model`` says. A run's is the one its record names (``quantize.kept_model``: its export, or
     what its gate held back, ``held`` true); a search's, its chosen try's export (its
     ``search.json``'s ``chosen.artifact``, which the search records only for a try whose gate let
-    it be exported); a merge's or a refusal removal's, the ``model`` it wrote."""
+    it be exported); a merge's or a refusal removal's, the ``model`` it wrote; a rotation's or
+    pruning's, the checkpoint written directly in ``report``; a pipeline's, by
+    :func:`pipeline_model`."""
     if job.get("status") != "finished":
         return None
     from actuator.actuators.quantize import kept_model
 
     report = Path(job["report"])
-    if job.get("kind") != "search":
+    kind = job.get("kind")
+    if kind == "convert":
+        found = kept_model(report)
+        if found is None:
+            return None
+        # Held back unless every check ran (or was explicitly skipped), verified cleanly, and
+        # explicitly passed (``gates.json``, each check's own report, and the verified verdict).
+        outcome, _, _ = convert_outcome(report, job=job)
+        return (found[0], outcome != "passed")
+    if kind == "steer":
+        found = kept_model(report)
+        if found is not None:
+            return found[0], False
+        for sub_name, marker in (
+            ("merged", "config.json"),
+            ("adapter", "adapter_config.json"),
+        ):
+            sub = report / sub_name
+            if (sub / marker).is_file():
+                return sub, False
+        for steer_dir in (report, report / "steering"):
+            if (steer_dir / "steering.safetensors").is_file() and (steer_dir / "steering.json").is_file():
+                return steer_dir, False
+        return None
+    if kind == "abliterate":
+        found = kept_model(report)
+        if found is not None and found[1] and (found[0] / "surgery.json").is_file():
+            receipt_file = report / "receipt.json"
+            if not receipt_file.is_file():
+                return found[0], False
+            try:
+                doc = json.loads(receipt_file.read_text(encoding="utf-8"))
+                exported = (doc.get("export") if isinstance(doc, dict) else None) or {}
+            except (OSError, ValueError):
+                exported = {}
+            if exported.get("blocked") is False and not exported.get("path"):
+                return found[0], False
+        return found
+    if kind in ("compress-rotate", "compress-prune"):
+        if (report / "config.json").is_file() or (report / "adapter_config.json").is_file():
+            return report, False
+        return kept_model(report)
+    if kind in ("pipeline", "resume") and _pipeline_receipt(report) is not None:
+        return pipeline_model(report)
+    if kind != "search":
         return kept_model(report)
     try:
         document = json.loads((report / "search.json").read_text(encoding="utf-8"))
@@ -350,42 +865,487 @@ def kept(job: dict[str, Any]) -> tuple[Path, bool] | None:
     return found if found is not None and found[0].name == folder.name else None
 
 
-def resumable(job: dict[str, Any]) -> bool:
-    """Whether ``actuator resume`` would resume the ended run of ``job`` now: a training run's
-    job that has ended, whose run passes the resume command's own rule
-    (``cli._main.resume_point``: its recipe written, no receipt, a checkpoint written in full)."""
-    if job.get("status") != "finished" or job.get("kind") not in ("train", "recipe", "resume"):
-        return False
-    from actuator.cli._main import resume_point
+def resume_from(job: dict[str, Any]) -> Path | None:
+    """The checkpoint or pipeline run folder ``actuator resume`` would resume the ended job from
+    now: a training run passes ``cli._main.resume_point`` (its recipe written, no receipt, a
+    checkpoint written in full); a pipeline passes ``cli._main.pipeline_resume_point``
+    (``pipeline.yaml`` written and no completed ``actuator.pipeline/v1`` receipt); ``None``
+    otherwise."""
+    if job.get("status") != "finished" or job.get("kind") not in (
+        "train",
+        "recipe",
+        "resume",
+        "pipeline",
+    ):
+        return None
+    from actuator.cli._main import _is_pipeline_run_dir, pipeline_resume_point, resume_point
     from actuator.errors import ActuatorRefusal
 
+    report = Path(job["report"])
     try:
-        resume_point(Path(job["report"]))
+        if job.get("kind") == "pipeline" or _is_pipeline_run_dir(report):
+            pipeline_resume_point(report)
+            return report
+        return resume_point(report)
     except (ActuatorRefusal, OSError):
-        return False
-    return True
+        return None
+
+
+def resumable(job: dict[str, Any]) -> bool:
+    """Whether ``actuator resume`` would resume the ended run of ``job`` now (:func:`resume_from`)."""
+    return resume_from(job) is not None
+
+
+def _step_of(checkpoint: Path | None) -> int | None:
+    """The training step a checkpoint was saved at, from its name (``checkpoint-50``)."""
+    named = re.fullmatch(r"checkpoint-(\d+)", checkpoint.name) if checkpoint is not None else None
+    return int(named.group(1)) if named else None
 
 
 def summarize(job: dict[str, Any], refusal_file: Path) -> dict[str, Any]:
-    """``job``'s record with ``outcome``, ``ended``, ``counts``, ``progress``, ``resumable``,
+    """``job``'s record (a conversion's: :func:`_summarize_convert`) with ``outcome``, ``ended``,
+    ``counts``, ``progress``, ``resumable`` and ``resume_step`` (the step of the checkpoint Resume
+    carries on from, :func:`resume_from`, where its name says it; else ``None``),
     ``stopped_at`` (a job that ``failed`` after its run began, or was ``stopped`` and kept,
     :func:`stopped_at`; else ``None``),
-    ``model`` (it ended keeping a model, :func:`kept`) and, for a finished export, ``artifact``."""
+    ``model`` (it ended keeping a model, :func:`kept`), ``model_adapter`` (that model is a LoRA
+    adapter alone, which is merged onto its original before a pipeline shrinks it) and, for a
+    finished export, ``artifact``."""
+    if job.get("kind") == "convert":
+        return _summarize_convert(job, refusal_file)
+    from actuator.actuators.quantize import is_adapter
     report = Path(job["report"])
     how = ended(job, refusal_file)
     facts = verified(report) if job.get("status") == "finished" else None
+    model = kept(job) if how in ("completed", "stopped") else None
+    checkpoint = resume_from(job)
     shown = {
         **job,
         "outcome": facts["outcome"] if facts else None,
         "ended": how,
         "counts": facts["counts"] if facts else None,
         "progress": progress(report) if job.get("status") == "running" else None,
-        "resumable": resumable(job),
+        "resumable": checkpoint is not None,
+        "resume_step": _step_of(checkpoint),
         "stopped_at": stopped_at(report) if how in ("failed", "stopped") else None,
-        "model": how in ("completed", "stopped") and kept(job) is not None,
+        "model": model is not None,
+        "model_adapter": model is not None and is_adapter(model[0]),
     }
+    if facts:
+        for key in ("safety_audit", "epistemic", "redteam", "surgery"):
+            if facts.get(key) is not None:
+                shown[key] = facts[key]
     if job.get("kind") == "export" and how == "completed":
         found = artifact(report)
         if found is not None:
             shown["artifact"] = found
+    elif job.get("kind") in ("pipeline", "resume") and how == "completed":
+        made = pipeline_artifact(report)
+        if made is not None:
+            shown["artifact"] = {"path": made["path"], "size_bytes": made["size_bytes"]}
     return shown
+
+
+# ---------------------------------------------------------------------------- conversions
+
+CONVERT_PROGRESS = "progress.jsonl"
+"""A conversion's progress rows (``doors/convert/radlads._say_step``): ``stage``, ``stage_index``,
+``stages``, ``step``, ``steps``, ``tokens``, ``stage_tokens``, ``loss``, ``tokens_per_second``,
+``eta_s``, ``run_eta_s``, ``memory_gib`` and ``time``."""
+GATES = "gates.json"
+"""What a conversion's checks found, written once every check has reported
+(``doors/convert_cli._convert_and_check``): ``blocked``, the checks that held its model back."""
+CONVERT_CHECKPOINTS = ("checkpoint", "checkpoint.tmp", "checkpoint.old")
+"""The folders a conversion's saved place can be in (``radlads._Run.save``): ``checkpoint``, or
+beside it where a save was cut between its two renames. It is its training checkpoint, or, once
+its model is saved, the record that it is (``done``)."""
+CHECKS = {"chat check": "chat", "long-context check": "long_context", "paired verdict": "verdict"}
+"""The names ``gates.json`` gives the checks that blocked, as the app names them."""
+OPTIONAL_KERNELS = {"convolution": "causal_conv1d", "attention": "fla"}
+"""The conversion's optional fast kernels (``doors/convert/kernels.py``) and the package each
+comes in: the causal convolution's, and the linear-attention rules' (flash-linear-attention)."""
+
+
+@functools.lru_cache(maxsize=64)
+def _convert_args(command: tuple[str, ...]) -> Any:
+    """The conversion's options as its own command line reads them (``jobs.parse_argv``), or
+    ``None`` where they cannot be read."""
+    from actuator.errors import ActuatorRefusal
+    from actuator.server.jobs import parse_argv
+
+    try:
+        return parse_argv(list(command[3:]))
+    except (ActuatorRefusal, ValueError, IndexError):
+        return None
+
+
+def _convert_plan(job: dict[str, Any]) -> list[dict[str, Any]]:
+    """The stages the conversion trains, ``[{"stage", "tokens"}]`` in order: each one's tokens as
+    the command chose them (``--preset``'s budget, or the stage's own ``--<stage>-tokens``), the
+    stages with none left out, as ``doors/convert/radlads._stage_plan`` leaves them out."""
+    from actuator.doors.convert import PRESETS, parse_tokens
+
+    args = _convert_args(tuple(job.get("command") or ()))
+    if args is None or getattr(args, "preset", None) not in PRESETS:
+        return []
+    preset = PRESETS[args.preset]
+    plan = []
+    for stage in ("stage1", "stage2", "chat"):
+        raw = getattr(args, f"{stage}_tokens", None)
+        try:
+            tokens = preset[f"{stage}_tokens"] if raw is None else parse_tokens(raw, stage)
+        except Exception:  # noqa: BLE001 - the command refuses it itself
+            return []
+        if tokens > 0:
+            plan.append({"stage": stage, "tokens": int(tokens)})
+    return plan
+
+
+def convert_gates(report: Path) -> dict[str, Any] | None:
+    """A conversion's ``gates.json``, with ``blocked`` a list, or ``None`` before its checks have
+    all reported (or where it cannot be read or lacks a valid ``blocked`` list)."""
+    try:
+        gates = json.loads((report / GATES).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(gates, dict):
+        return None
+    blocked = gates.get("blocked")
+    if not isinstance(blocked, list):
+        return None
+    gates["blocked"] = [str(b) for b in blocked]
+    return gates
+
+
+def convert_place(report: Path) -> dict[str, Any] | None:
+    """The place a conversion saved in ``report``: the state of the first of its checkpoint
+    folders (:data:`CONVERT_CHECKPOINTS`) that is whole, read by the conversion's own rule for one
+    (``doors.convert.read_checkpoint_state``, as ``radlads._Run.load_state`` reads all three), so
+    a save cut between its two renames, which leaves no ``checkpoint/`` but a whole ``checkpoint.tmp``
+    or ``checkpoint.old`` beside it, still counts and the command line continues from it; ``None``
+    where none is whole."""
+    from actuator.doors.convert import read_checkpoint_state
+
+    for name in CONVERT_CHECKPOINTS:
+        state = read_checkpoint_state(report / name)
+        if state is not None:
+            return state
+    return None
+
+
+def _convert_saved(report: Path) -> bool:
+    return convert_place(report) is not None
+
+
+@functools.cache
+def _kernels_here() -> dict[str, bool | None]:
+    """Whether this Python has the conversion's optional fast kernels installed
+    (:data:`OPTIONAL_KERNELS`), as its report says of them (``doors.convert.kernels.bind``:
+    ``importlib.util.find_spec``; a job runs this server's own Python). Known before a conversion
+    reports which rules it really ran on, for its progress; ``None`` where it cannot be told."""
+    import importlib.util
+
+    def installed(package: str) -> bool | None:
+        try:
+            return importlib.util.find_spec(package) is not None
+        except (ImportError, ValueError):
+            return None
+
+    return {name: installed(package) for name, package in OPTIONAL_KERNELS.items()}
+
+
+def convert_resumable(job: dict[str, Any]) -> bool:
+    """Whether the conversion of ``job`` can carry on (``JobStore.resume``): it has ended, its
+    checks have not all reported, and it saved a place to carry on from (``actuator convert``
+    continues from it, or from its first check without a report once its model is saved)."""
+    if job.get("status") != "finished" or job.get("kind") != "convert":
+        return False
+    report = Path(job["report"])
+    return not (report / GATES).is_file() and _convert_saved(report)
+
+
+def _convert_ended(job: dict[str, Any], code: Any, report: Path, refusal_file: Path) -> str:
+    """:func:`ended` for a conversion: ``completed`` once every check has reported (exit 0, or 2
+    where a check held its model back, ``gates.json`` written); ``paused`` where it was asked to
+    pause (``JobStore._pause``) and ended by that signal with a place saved; ``refused`` where its
+    command refused before it began (no progress row and nothing saved), ``failed`` otherwise."""
+    if code == 0 or (code == 2 and (report / GATES).is_file()):
+        return "completed"
+    signalled = isinstance(code, int) and (code < 0 or code >= 128)
+    if job.get("stop_requested") and signalled and _convert_saved(report):
+        return "paused"
+    if code not in (None, 0) and refusal_file.is_file():
+        began = (report / CONVERT_PROGRESS).is_file() or _convert_saved(report)
+        return "failed" if began else "refused"
+    return "failed"
+
+
+_json_cache: dict[str, tuple[tuple[Any, ...], Any]] = {}
+"""``path`` -> (the stats of the file when it was read, what it holds): a listing reads a
+conversion's reports again only when one changed."""
+
+CONVERT_CHECKS = (
+    ("chat", "chat_check.json", "skip_chat_check", "chat_check"),
+    ("long_context", "niah_report.json", "skip_niah", "niah"),
+    ("verdict", "against-1/receipt.json", "skip_judge", "judge"),
+)
+"""Each conversion check's app name, report path, skip option name, and ``gates.json`` key."""
+
+OWN_REPORTS = tuple((name, where) for name, where, _, _ in CONVERT_CHECKS)
+"""Each check's own report and where it says it blocked: the two checks' ``blocks_export``, the
+paired verdict's ``ship_gate``."""
+
+_BLOCKING_VERDICT_STATUSES = frozenset({"regressed", "blocked", "generation_warning"})
+
+
+def _read_json(path: Path) -> Any:
+    """The JSON ``path`` holds (``None`` where it is missing or cannot be read), kept until the
+    file changes (its size, time or inode), as :func:`verified` keeps a record's facts."""
+    signature = _stat(path)
+    key = str(path)
+    with _lock:
+        kept = _json_cache.get(key)
+    if kept is not None and kept[0] == signature:
+        return kept[1]
+    try:
+        found = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        found = None
+    with _lock:
+        if len(_json_cache) > 512:
+            _json_cache.clear()
+        _json_cache[key] = (signature, found)
+    return found
+
+
+def _regressed(gate: Any) -> bool:
+    """Whether a verdict record's own gate says the model failed an advisory check
+    (``ship_gate.status`` in ``regressed``, ``blocked``, or ``generation_warning`` while
+    ``blocks_export`` was false): a record the command line wrote before it judged a conversion's
+    verdict strict, as it does now (``doors.judge(..., strict=True)``), which then also lists
+    ``paired verdict`` in ``gates.json``. Any of these holds the converted model back here too."""
+    return isinstance(gate, dict) and gate.get("status") in _BLOCKING_VERDICT_STATUSES
+
+
+def _blocks(name: str, document: Any) -> bool:
+    """Whether the check ``name``'s own report says it blocked the export: a verdict's, when its
+    gate blocks or reports a blocking status (``_regressed``)."""
+    if name == "verdict":
+        gate = document.get("ship_gate") if isinstance(document, dict) else None
+        return isinstance(gate, dict) and (gate.get("blocks_export") is True or _regressed(gate))
+    return isinstance(document, dict) and document.get("blocks_export") is True
+
+
+def _check_passed(report: Path, name: str, document: Any) -> bool:
+    """Whether ``document`` explicitly proves check ``name`` passed (valid JSON dict with explicit
+    ``blocks_export is False``, non-blocking status, and for ``verdict`` a verified receipt)."""
+    if not isinstance(document, dict):
+        return False
+    if name == "verdict":
+        gate = document.get("ship_gate")
+        if not isinstance(gate, dict) or gate.get("blocks_export") is not False or _regressed(gate):
+            return False
+        against = verified(report / "against-1")
+        return against is not None and bool(against.get("ok"))
+    return document.get("blocks_export") is False
+
+
+def _convert_blocked(
+    report: Path, gates: dict[str, Any], job: dict[str, Any] | None = None
+) -> list[str]:
+    """The checks that held a conversion's model back, as the app names them (``chat``,
+    ``long_context``, ``verdict``): those its ``gates.json`` lists, any other whose own report
+    says it blocked (including advisory ``regressed``/``blocked``/``generation_warning``
+    verdicts), and any non-skipped check whose report is missing, unreadable, unverified, or does
+    not explicitly indicate passing."""
+    held: list[str] = []
+    for raw in gates["blocked"]:
+        mapped = CHECKS.get(raw, raw)
+        if mapped not in held:
+            held.append(mapped)
+    req = job.get("request") if isinstance(job, dict) and isinstance(job.get("request"), dict) else {}
+    args = _convert_args(tuple(job.get("command") or ())) if isinstance(job, dict) else None
+    for name, where, skip_flag, gates_key in CONVERT_CHECKS:
+        if name in held:
+            continue
+        path = report / where
+        gate_entry = gates.get(gates_key)
+        has_gate_entry = gate_entry is not None
+        has_file = path.is_file()
+        if job is not None:
+            skipped = (req.get(skip_flag) is True) or (
+                args is not None and bool(getattr(args, skip_flag, False))
+            )
+            expected = (not skipped) or has_gate_entry or has_file
+        else:
+            expected = has_gate_entry or has_file
+        gate_blocks = isinstance(gate_entry, dict) and gate_entry.get("blocks_export") is True
+        doc = _read_json(path) if has_file else None
+        if gate_blocks or _blocks(name, doc) or (expected and not _check_passed(report, name, doc)):
+            held.append(name)
+    return held
+
+
+def convert_outcome(
+    report: Path, *, job: dict[str, Any] | None = None
+) -> tuple[str | None, list[str] | None, dict[str, Any] | None]:
+    """The check outcome of a conversion folder: ``(outcome, blocked_by, against)``.
+    ``outcome`` is ``unverified`` if ``against-1/receipt.json`` fails integrity verification,
+    ``None`` if ``gates.json`` is missing or invalid, ``blocked`` if any check blocked or any
+    non-skipped check report is missing/unreadable/not explicitly passing, else ``passed``."""
+    receipt = report / "against-1" / "receipt.json"
+    against = verified(report / "against-1") if receipt.is_file() else None
+    if against is not None and not against["ok"]:
+        return ("unverified", None, against)
+    gates = convert_gates(report)
+    if gates is None:
+        return (None, None, against)
+    blocked_by = _convert_blocked(report, gates, job=job)
+    return ("blocked" if blocked_by else "passed", blocked_by, against)
+
+
+def _epoch(stamp: Any) -> float | None:
+    try:
+        return datetime.fromisoformat(str(stamp)).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _convert_where(job: dict[str, Any]) -> dict[str, Any]:
+    """Where a conversion is, from its last progress row and the files its checks write:
+    ``plan`` (:func:`_convert_plan`), ``stage``, ``stage_index``, ``stages``, ``step``, ``steps``,
+    ``tokens`` and ``stage_tokens`` (the stage's), ``tokens_per_second``, ``memory_gib``,
+    ``stage_eta_seconds``, ``run_eta_seconds`` (``None`` until every later stage's speed is
+    known), ``loss``, ``fraction`` (of every stage's tokens), ``fresh`` (the row was written since
+    this attempt started, so a run carried on that is still loading is not shown at its old
+    speed), ``checking``: ``saving`` (the model, after its last step), ``chat``,
+    ``long_context`` or ``verdict`` (the check running), ``finishing``, else ``None``, and
+    ``kernels`` (:func:`_kernels_here`: whether the optional fast kernels are installed in this
+    Python, for the progress to say when one is not, which makes the run slower)."""
+    report = Path(job["report"])
+    plan = _convert_plan(job)
+    rows = [row for row in _rows(report / CONVERT_PROGRESS) if isinstance(row.get("step"), int)]
+    last = rows[-1] if rows else {}
+
+    def number(key: str) -> int | float | None:
+        """The last row's ``key`` where it is a number (``None`` for text or a missing one)."""
+        value = last.get(key)
+        return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    where: dict[str, Any] = {
+        "plan": plan,
+        "stage": last.get("stage") if isinstance(last.get("stage"), str) else None,
+        "stage_index": number("stage_index"),
+        "stages": number("stages") or (len(plan) or None),
+        "step": number("step"),
+        "steps": number("steps"),
+        "tokens": number("tokens"),
+        "stage_tokens": number("stage_tokens"),
+        "tokens_per_second": number("tokens_per_second"),
+        "memory_gib": number("memory_gib"),
+        "stage_eta_seconds": number("eta_s"),
+        "run_eta_seconds": number("run_eta_s"),
+        "loss": number("loss"),
+        "fraction": None,
+        "fresh": False,
+        "checking": None,
+        "kernels": _kernels_here(),
+    }
+    started = _epoch(job.get("started_at"))
+    written = number("time")
+    where["fresh"] = bool(rows) and (
+        started is None or (written is not None and written >= started)
+    )
+    names = [p["stage"] for p in plan]
+    if where["stage"] in names and where["tokens"] is not None:
+        at = names.index(where["stage"])
+        sizes = [p["tokens"] for p in plan]
+        if where["stage_tokens"]:
+            sizes[at] = where["stage_tokens"]
+        total = sum(sizes)
+        if total > 0:
+            where["fraction"] = min(1.0, max(0.0, (sum(sizes[:at]) + where["tokens"]) / total))
+    args = _convert_args(tuple(job.get("command") or ()))
+    if (report / "convert_manifest.json").is_file():
+        skip = {
+            name: bool(getattr(args, name, False))
+            for name in ("skip_chat_check", "skip_niah", "skip_judge")
+        }
+        if not skip["skip_chat_check"] and not (report / "chat_check.json").is_file():
+            where["checking"] = "chat"
+        elif not skip["skip_niah"] and not (report / "niah_report.json").is_file():
+            where["checking"] = "long_context"
+        elif not skip["skip_judge"] and not (report / "against-1" / "receipt.json").is_file():
+            where["checking"] = "verdict"
+        else:
+            where["checking"] = "finishing"
+    elif (
+        names
+        and where["stage"] == names[-1]
+        and where["step"] is not None
+        and where["steps"] is not None
+        and where["step"] >= where["steps"]
+    ):
+        where["checking"] = "saving"
+    return where
+
+
+def _summarize_convert(job: dict[str, Any], refusal_file: Path) -> dict[str, Any]:
+    """:func:`summarize` for a conversion. ``outcome`` is ``passed`` (every check it ran passed) or
+    ``blocked`` (``blocked_by`` names the checks that held its model back: ``chat``,
+    ``long_context``, ``verdict``, each from its own record, :func:`_convert_blocked`), ``unverified``
+    where its verdict's record does not verify;
+    ``counts``, the verdict's on the person's own rows (``--data``). ``progress`` while it runs
+    is the generic block with ``convert`` (:func:`_convert_where`) and ``fraction`` of every
+    stage's tokens; ``stopped_at``, where a conversion that ended before its checks stopped
+    (the same ``convert`` block, with ``phase`` its stage). ``resumable``: :func:`convert_resumable`.
+    ``model``: it ended with every check reported and a model kept (:func:`kept`), which a
+    blocked one is too, held back from export."""
+    report = Path(job["report"])
+    how = ended(job, refusal_file)
+    finished = job.get("status") == "finished"
+    outcome, blocked_by, against = (
+        convert_outcome(report, job=job) if finished else (None, None, None)
+    )
+    counts = (
+        against["counts"]
+        if outcome in ("passed", "blocked") and against is not None and against["ok"]
+        else None
+    )
+    progress_block = None
+    if job.get("status") == "running":
+        where = _convert_where(job)
+        progress_block = {
+            "step": where["step"],
+            "total_steps": where["steps"],
+            "fraction": None
+            if where["checking"] in ("chat", "long_context", "verdict", "finishing")
+            else where["fraction"],
+            "loss": where["loss"],
+            "eta_seconds": where["run_eta_seconds"] if where["fresh"] else None,
+            "phase": None,
+            "download": None,
+            "convert": where,
+        }
+    position = None
+    if how in ("failed", "paused", "cancelled", "lost"):
+        where = _convert_where(job)
+        position = {
+            "phase": where["checking"] or where["stage"],
+            "step": where["step"],
+            "total_steps": where["steps"],
+            "convert": where,
+        }
+    return {
+        **job,
+        "outcome": outcome,
+        "ended": how,
+        "counts": counts,
+        "progress": progress_block,
+        "resumable": convert_resumable(job),
+        "resume_step": None,
+        "stopped_at": position,
+        "model": how == "completed" and kept(job) is not None,
+        "model_adapter": False,
+        "blocked_by": blocked_by,
+    }

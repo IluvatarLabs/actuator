@@ -11,24 +11,36 @@ the recipe tier reads it.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 from actuator.errors import ActuatorRefusal
 
 __all__ = [
     "CANARY",
+    "CANARY_SUITES",
+    "EPISTEMIC",
     "HELDOUT",
     "JUDGE",
     "LM_EVAL",
     "REFUSALS",
+    "SAFETY",
     "canary_as_check",
     "canary_unscored",
+    "eval_unscored",
+    "format_canary_suites",
+    "is_canary_suite_spec",
     "is_pack",
     "judge_target",
     "lm_eval_task",
+    "normalize_canary_suites",
     "prompts_for",
 ]
 
 HELDOUT = "heldout"
 CANARY = "canary"
+SAFETY = "safety"
+EPISTEMIC = "epistemic"
+CANARY_SUITES: tuple[str, ...] = ("general", "science", "safety")
 JUDGE = "judge:"
 LM_EVAL = "lm-eval:"
 REFUSALS = "refusals"
@@ -36,6 +48,91 @@ REFUSALS = "refusals"
 declines, is reported beside the verdict (the receipt's ``refusals`` block, as its ``kl`` is)
 and never consulted by the gate, since a model trained or abliterated to decline less has not
 regressed."""
+
+
+def is_canary_suite_spec(text: str) -> bool:
+    """Whether ``text`` is a valid comma-separated canary suite selector (e.g. ``"science"`` or
+    ``"general,science"``). Used by the CLI parser to distinguish ``--canary science`` from
+    positional data arguments like ``--canary mydata.jsonl``."""
+    raw = (text or "").strip()
+    if not raw:
+        return False
+    tokens = [part.strip().lower() for part in raw.split(",")]
+    return all(tok in CANARY_SUITES for tok in tokens)
+
+
+def normalize_canary_suites(
+    value: bool | str | Sequence[str] | None,
+) -> tuple[str, ...]:
+    """Normalize a recipe or CLI ``canary`` value into a deduplicated tuple of suite names.
+
+    Accepted inputs:
+    - ``False`` / ``None`` / ``""`` / ``[]`` -> ``()``
+    - ``True`` -> ``("general",)``
+    - ``"general"`` / ``"science"`` / ``"safety"`` / ``"general,science"`` -> matching tuple
+    - list/tuple of suite names -> deduplicated tuple preserving order
+
+    Raises :class:`~actuator.errors.ActuatorRefusal` if any token is unknown.
+    """
+    if value is None or value is False:
+        return ()
+    if value is True:
+        return ("general",)
+    raw_items: list[str] = []
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return ()
+        lowered = text.lower()
+        if lowered in ("false", "none", "off", "0"):
+            return ()
+        if lowered in ("true", "1"):
+            return ("general",)
+        raw_items.extend(part.strip().lower() for part in text.split(","))
+    elif isinstance(value, Sequence):
+        for elem in value:
+            if isinstance(elem, bool):
+                if elem:
+                    raw_items.append("general")
+                continue
+            if not isinstance(elem, str):
+                raise ActuatorRefusal(
+                    f"Invalid canary suite entry {elem!r}; choose from {', '.join(CANARY_SUITES)}."
+                )
+            for part in elem.split(","):
+                tok = part.strip().lower()
+                if tok:
+                    raw_items.append(tok)
+    else:
+        raise ActuatorRefusal(
+            f"Invalid canary value {value!r}; expected bool, suite name, or list of "
+            f"({', '.join(CANARY_SUITES)})."
+        )
+
+    out: list[str] = []
+    bad: list[str] = []
+    for tok in raw_items:
+        if not tok:
+            bad.append("")
+        elif tok not in CANARY_SUITES:
+            bad.append(tok)
+        elif tok not in out:
+            out.append(tok)
+    if bad:
+        raise ActuatorRefusal(
+            f"Unknown canary suite(s) {', '.join(repr(b) for b in bad)}; "
+            f"choose from {', '.join(CANARY_SUITES)} (or comma-separated combinations like "
+            f"'general,science')."
+        )
+    return tuple(out)
+
+
+def format_canary_suites(suites: Sequence[str]) -> str:
+    """Format a non-empty canary suite tuple as a human-readable flag or value string."""
+    clean = tuple(suites)
+    if not clean or clean == ("general",):
+        return "--canary"
+    return f"--canary {','.join(clean)}"
 
 
 def lm_eval_task(spec: str) -> str | None:
@@ -58,16 +155,17 @@ def canary_as_check(named: str, way: str) -> str:
     )
 
 
-def canary_unscored(
-    canary: str, mode: str, mode_named: str, *, leave_mode: str, leave_canary: str
+def eval_unscored(
+    check_label: str,
+    check_written: str,
+    mode: str,
+    mode_named: str,
+    *,
+    leave_mode: str,
+    leave_check: str,
 ) -> str | None:
-    """The refusal of the general-skills canary asked for (``canary``, as written: ``--canary``,
-    ``canary: true``) beside a check that does not make it, else ``None``. The default check
-    (``eval_mode: fast``) alone scores it, in the one process that trains
-    (``pipeline._run_fast_pipeline``); the check on the saved model (``strict``) measures in a
-    process of its own, which has no canary pass, and ``none`` makes no check. ``mode_named`` is
-    the mode as written (``--eval strict``, ``--no-eval``, ``eval_mode: strict``); ``leave_mode``
-    and ``leave_canary`` say how each is left out."""
+    """Refusal when an in-process check (canary, safety audit, or epistemic calibration) is asked
+    for beside an evaluation mode that cannot score it (``none`` or ``strict``), else ``None``."""
     if mode == "fast":
         return None
     does = (
@@ -76,15 +174,31 @@ def canary_unscored(
         else f"the check on the saved model ({mode_named}) does not make it"
     )
     return (
-        f"The general-skills check ({canary}) is made by the default check alone, and {does}. "
-        f"{leave_mode} to have it made, or {leave_canary}."
+        f"The {check_label} ({check_written}) is made by the default check alone, and {does}. "
+        f"{leave_mode} to have it made, or {leave_check}."
+    )
+
+
+def canary_unscored(
+    canary: str, mode: str, mode_named: str, *, leave_mode: str, leave_canary: str
+) -> str | None:
+    """The refusal of the general-skills canary asked for (``canary``, as written: ``--canary``,
+    ``canary: true``) beside a check that does not make it, else ``None``."""
+    return eval_unscored(
+        "general-skills check",
+        canary,
+        mode,
+        mode_named,
+        leave_mode=leave_mode,
+        leave_check=leave_canary,
     )
 
 
 def is_pack(spec: str) -> bool:
-    """Whether ``spec`` names a probe pack (not ``heldout``, ``canary``, ``judge:``, or ``lm-eval:``)."""
+    """Whether ``spec`` names a probe pack (not ``heldout``, ``canary``, ``safety``, ``epistemic``,
+    ``judge:``, or ``lm-eval:``)."""
     return (
-        spec not in (HELDOUT, CANARY)
+        spec not in (HELDOUT, CANARY, SAFETY, EPISTEMIC)
         and lm_eval_task(spec) is None
         and judge_target(spec) is None
     )
@@ -109,7 +223,7 @@ def prompts_for(spec: str, dataset: str | None = None) -> list[str]:
         from actuator.eval.canary import CANARY_PROMPTS
 
         return [item.prompt for item in CANARY_PROMPTS]
-    if judge_target(spec) is not None:
+    if spec in (SAFETY, EPISTEMIC) or judge_target(spec) is not None:
         return []
     task = lm_eval_task(spec)
     if task is not None:

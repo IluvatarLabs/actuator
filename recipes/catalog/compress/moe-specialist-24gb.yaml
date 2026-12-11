@@ -1,0 +1,91 @@
+# MoE Domain Specialist (24 GB Workstation Training -> 4 GB Stock GGUF)
+# Fine-tunes OLMoE-1B-7B-0125-Instruct (6.9B total / 1.3B active, 64 routed
+# experts) with 4-bit NF4 QLoRA (~6.2 GiB train peak), damped live-batch KL
+# preservation + A-GEM conflict projection, then merges in 16-bit (GPU merge/
+# eval peaks near ~27 GiB; on 24 GB cards 16-bit merge spills to host RAM/CPU,
+# so plan for >=32 GB system RAM or a 32-48 GB GPU for all-GPU merge), runs
+# stock-safe uniform MoE expert pruning (64 -> 48 experts with automatic imatrix
+# subsetting), and exports a dynamic mixed-precision 4 GB GGUF for stock
+# llama.cpp and Ollama.
+#
+# Run training + Verdict + pruned GGUF export:
+#   actuator run recipes/catalog/compress/moe-specialist-24gb.yaml
+# Prune experts + export to dynamic 4 GB GGUF (or run standalone on any MoE):
+#   actuator export runs/moe-specialist-24gb --gguf --imatrix --prune-experts 48 \
+#     --target-vram 4GB --context 4096 --kv-quant q8_0 --alloc-mode imatrix \
+#     --calibration-mode assistant-only --calibration-mix 0.3 \
+#     --out runs/moe-specialist-24gb-gguf
+
+run:
+  id: moe-specialist-24gb
+  seed: 42
+
+model: allenai/OLMoE-1B-7B-0125-Instruct
+quantization: nf4
+
+lora:
+  r: 16
+  alpha: 16
+  dropout: 0.0
+  targets: all-linear
+
+transform:
+  kind: sft
+  dataset: HuggingFaceH4/no_robots
+
+budget:
+  epochs: 1
+
+training:
+  engine: actuator
+  learning_rate: 1.5e-4
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.05
+  weight_decay: 0.01
+  max_length: 2048
+  per_device_train_batch_size: 1
+  gradient_accumulation_steps: 8
+  optim: paged_adamw_8bit
+  gradient_checkpointing: true
+  padding_free: true
+  expandable_segments: true
+  moe_chunk_size: 2048
+  save_steps: 100
+  save_total_limit: 2
+
+eval:
+  mode: fast
+  heldout_fraction: 0.1
+  generation_samples: 8
+  strict_gate: false
+
+control:
+  safety:
+    nan_guard: true
+    zclip: true
+    rollback_on_spike: true
+  preserve:
+    kl_coef: 0.05
+    every_n_steps: 4
+    step_mean: true
+    project_conflicts: true
+  adaptive_kl:
+    target: 0.08
+    ema_alpha: 0.25
+    factor: 1.15
+    warmup_steps: 4
+    min_value: 0.01
+    max_value: 2.0
+
+export:
+  format: gguf
+  prune_experts: 48
+  target_vram: 4GB
+  context: 4096
+  kv_quant: q8_0
+  alloc_mode: imatrix
+  imatrix: true
+  calibration_mode: assistant-only
+  calibration_mix: 0.3
+
+report: runs/moe-specialist-24gb/

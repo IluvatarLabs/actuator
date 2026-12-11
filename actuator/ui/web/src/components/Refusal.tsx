@@ -4,10 +4,11 @@
 import type { ReactNode } from "react";
 import { ApiError } from "../api";
 import { useApp } from "../context";
-import { emptyDraft, keyFlag, withRemedy } from "../draft";
+import { draftFromJob, emptyDraft, keyFlag, withRemedy } from "../draft";
 import { BIND, optionForFlag, optionLabel, optionMap, showValue } from "../settings";
 import { errorText, stripPaths } from "../strings";
 import type { AddonInfo, JobSummary, RefusalRecord, RemedyItem, TrainOption, ValidateResponse } from "../types";
+import { compatNotes, compatRefusal } from "../compat";
 import { installLabel } from "./AddonSheet";
 import { IconCheck } from "./Icons";
 
@@ -34,27 +35,64 @@ const CAUSES: Record<string, string> = {
   no_original_model: "the model it started from is not known",
   model_parts_unsupported: "on a Mac, Actuator trains text models only",
   abliteration_locked: "refusal removal is locked in Settings",
+  vocab_trim_locked: "vocabulary trimming is locked in Settings",
   addon_locked: "this add-on is locked in Settings",
+  budget_infeasible: "it will not fit in that memory budget",
+  kld_target_unmet: "no file in that memory is close enough",
+  calibration_eval_overlap: "the tuning and checking examples overlap",
+  compat_conflict: "two settings conflict",
+  order_violation: "the steps are out of order",
+  hardware_unsupported: "this computer's hardware cannot run it",
+  eval_data_missing: "no examples were given to check it on",
+  calibration_data_missing: "no examples were given to tune it on",
+  max_kld_unmet: "no smaller size stayed within the divergence limit",
+  imatrix_mapping_unsupported: "this model architecture does not support importance-matrix tuning",
+  addon_missing: "a required add-on is not installed",
+  runtime_failed: "the step failed while running",
+  in_use: "another run still uses its files",
 };
 
 /** The command the core names for signing in to Hugging Face; the app signs in from Settings. */
 const SIGN_IN = "hf auth login";
 
+/** A refusal for want of vLLM: the check of a copy made for a vLLM server, refused before it
+ * starts (`addon_missing`, the `vllm` add-on) or stopped where it ran (`engine_missing` with the
+ * vLLM runtime, which only vLLM's add-on answers, never the Training Engine). */
+function wantsVllm(record: RefusalRecord): boolean {
+  const facts = record.facts ?? {};
+  return (record.code === "engine_missing" && facts.runtime === "vllm") || (record.code === "addon_missing" && facts.addon === "vllm");
+}
+
+/** What went wrong, by the refusal's code, as the end of a sentence ("not enough memory"); null
+ * for a code with no cause of its own. */
+export function refusalCause(record: RefusalRecord): string | null {
+  return wantsVllm(record) ? "vLLM is not installed" : (CAUSES[record.code] ?? null);
+}
+
 export function refusalTitle(record: RefusalRecord, where: Where): string {
-  const cause = CAUSES[record.code];
+  const cause = wantsVllm(record) ? "vLLM is not installed" : CAUSES[record.code];
   if (where === "start") return cause ? `Can't start: ${cause}` : "Can't start as set up";
-  if (where === "stopped") return cause ? cause[0].toUpperCase() + cause.slice(1) : "Why it stopped";
+  // A cause that begins with a name keeps its spelling (vLLM).
+  if (where === "stopped") return cause ? (cause.startsWith("vLLM") ? cause : cause[0].toUpperCase() + cause.slice(1)) : "Why it stopped";
   return cause ? `${where.failed}: ${cause}` : where.failed;
 }
 
-/** The record's own sentence: `plain` where the server gives it, else `message`. */
+/** The record's own sentence: `plain` where the server gives it, else the screens' words for a
+ * compatibility finding (`compatRefusal`), else `message`. */
 function refusalSentence(record: RefusalRecord): string {
-  return stripPaths((record.plain || record.message || record.reason || "").trim());
+  const said = record.plain || compatRefusal(record)?.plain || record.message || record.reason || "";
+  return stripPaths(said.trim());
 }
 
 /** A remedy that changes what is being set up, in the design's words; null for one the screens
- * cannot apply (a setting the server does not list). */
+ * cannot apply (a setting the server does not list). A switch is turned on or off. */
 function remedyLabel(remedy: RemedyItem, options: TrainOption[] | null): string | null {
+  const entries = Object.entries(remedy.set || {});
+  if (entries.length === 1 && typeof entries[0][1] === "boolean") {
+    const [key, value] = entries[0];
+    const opt = optionForFlag(options, keyFlag(key)) ?? optionMap(options).get(key) ?? null;
+    if (opt?.type === "switch") return `Turn ${value ? "On" : "Off"} ${titleCase(optionLabel(opt))}`;
+  }
   if (remedy.choose === "model") return "Choose Another Model";
   if (remedy.choose === "data") return "Choose Other Examples";
   if (remedy.choose === "reward") return "Set How Answers Are Scored";
@@ -68,6 +106,11 @@ function remedyLabel(remedy: RemedyItem, options: TrainOption[] | null): string 
     return parts.length > 0 && parts.every(Boolean) ? `Set ${parts.join(", ")}` : null;
   }
   return null;
+}
+
+/** A button's words: each word's first letter capital ("Turn Off Protect What It Knew"). */
+function titleCase(text: string): string {
+  return text.replace(/(^|\s)(\p{L})/gu, (_, gap: string, letter: string) => gap + letter.toUpperCase());
 }
 
 /** An add-on a remedy names that answers it now: installed; or, for a refusal for want of the
@@ -88,6 +131,9 @@ interface RefusalProps {
   act?: (remedy: RemedyItem) => (() => void) | null;
   /** What retries the refused request, offered once the add-on a remedy names is installed. */
   retry?: { label: string; run: () => void };
+  /** A screen's own words for a remedy it applies to what it sets up (an export's choices, which
+   * are not training settings); null, or absent, for the box's own. */
+  labelFor?: (remedy: RemedyItem) => string | null;
   children?: ReactNode;
 }
 
@@ -97,12 +143,18 @@ interface RefusalProps {
  * never shown (signing in to Hugging Face is Settings' Sign In); an add-on the record names that
  * is installed now is said to be, with the action that tries again.
  */
-export function Refusal({ record, where, act, retry, children }: RefusalProps) {
+export function Refusal({ record, where, act, retry, labelFor, children }: RefusalProps) {
   const { addons, options, requestAddon, go } = useApp();
   const sentence = refusalSentence(record);
   const done: AddonInfo[] = [];
+  const unavailable: AddonInfo[] = [];
   const actions: ReactNode[] = [];
-  (record.remedies || []).forEach((remedy, i) => {
+  // A compatibility finding's remedies are the command line's hints; the screens' own stand in.
+  const compat = record.plain ? null : compatRefusal(record);
+  const remedies = compat ? compat.remedies : record.remedies || [];
+  // A check stopped for want of vLLM names its command alone; the add-on is what installs it here.
+  const offered = wantsVllm(record) && !remedies.some((r) => r.addon) ? [{ addon: "vllm" }, ...remedies] : remedies;
+  offered.forEach((remedy, i) => {
     if (remedy.addon) {
       const addon = addons.find((a) => a.name === remedy.addon);
       if (!addon) return; // not an add-on this server installs: nothing to press
@@ -112,6 +164,10 @@ export function Refusal({ record, where, act, retry, children }: RefusalProps) {
             Open Settings…
           </button>,
         );
+        return;
+      }
+      if (addon.available === false) {
+        unavailable.push(addon);
         return;
       }
       if (answered(addon, record)) done.push(addon);
@@ -132,7 +188,7 @@ export function Refusal({ record, where, act, retry, children }: RefusalProps) {
         );
       return;
     }
-    const label = remedyLabel(remedy, options);
+    const label = labelFor?.(remedy) ?? remedyLabel(remedy, options);
     const run = label && act ? act(remedy) : null;
     if (label && run)
       actions.push(
@@ -147,7 +203,7 @@ export function Refusal({ record, where, act, retry, children }: RefusalProps) {
         {retry.label}
       </button>,
     );
-  if ((record.code === "abliteration_locked" || record.code === "addon_locked") && actions.length === 0)
+  if ((record.code === "abliteration_locked" || record.code === "vocab_trim_locked" || record.code === "addon_locked") && actions.length === 0)
     actions.push(
       <button key="settings" type="button" className="btn btn-sm" onClick={() => go({ to: "library", page: "settings" })}>
         Open Settings…
@@ -163,6 +219,11 @@ export function Refusal({ record, where, act, retry, children }: RefusalProps) {
         <p key={a.name} className="refusal-done">
           <IconCheck size={14} />
           {`${addonName(a)[0].toUpperCase()}${addonName(a).slice(1)} is ${a.installed ? "installed" : "ready to train"} now.`}
+        </p>
+      ))}
+      {unavailable.map((a) => (
+        <p key={a.name} className="muted">
+          {a.unavailable_reason ? stripPaths(a.unavailable_reason) : `${a.title} is not available on this computer.`}
         </p>
       ))}
       {actions.length > 0 && <div className="refusal-actions">{actions}</div>}
@@ -185,7 +246,7 @@ export function focusWhenShown(id: string, within = 3000): void {
 }
 
 /** Kinds whose source the request may give as text, which the server keeps as the job's source file. */
-const TEXT_SOURCES = new Set(["search", "merge"]);
+const TEXT_SOURCES = new Set(["search", "merge", "pipeline"]);
 
 /** What tries a refused or stopped job again: Train Again (its setup, from the run) for a training
  * run or a recipe file's run; for any other job, the same request again. */
@@ -196,7 +257,7 @@ export function useTryAgain(job: JobSummary): { label: string; run: () => void }
     label: "Try Again",
     run: () => {
       const body: Record<string, unknown> = { ...(job.request || {}), kind: job.kind };
-      if (body.source_path === undefined && body.source_hub === undefined && TEXT_SOURCES.has(job.kind) && job.source) body.source_path = job.source;
+      if (body.recipe === undefined && body.source_path === undefined && body.source_hub === undefined && TEXT_SOURCES.has(job.kind) && job.source) body.source_path = job.source;
       if (job.project && body.project === undefined) body.project = job.project;
       client.createJob(body).then(
         (created) => {
@@ -222,7 +283,9 @@ export function useRunRemedies(job: JobSummary): (remedy: RemedyItem) => (() => 
     if (remedy.choose === "data") return () => trainAgain(job, (d) => ({ ...d, source: null }));
     if (remedy.choose === "reward")
       return listed.has(BIND.reward) ? () => (trainAgain(job), focusWhenShown("setup-reward")) : null;
-    if (Object.keys(withRemedy(emptyDraft(), remedy, options, null).values).length === 0) return null;
+    // Offered only where it changes the run's own setup (turning off a switch it had on counts).
+    const own = draftFromJob(job, options).values;
+    if (JSON.stringify(withRemedy({ ...emptyDraft(), values: own }, remedy, options, null).values) === JSON.stringify(own)) return null;
     return () => trainAgain(job, (d) => withRemedy(d, remedy, options, null));
   };
 }
@@ -243,13 +306,15 @@ export function Failure({ error, where, act, retry }: { error: unknown; where: W
  * other problem the check found listed under it. */
 export function RecipeCheck({ result }: { result: ValidateResponse }) {
   if (result.ok) {
+    // What its blocks' check found that does not stop it, in the screens' words, then the rest.
+    const notes = [...compatNotes(result.compatibility), ...result.warnings.map(stripPaths)];
     return (
       <div className="banner banner-good" role="status">
         The recipe is valid.
-        {result.warnings.length > 0 && (
+        {notes.length > 0 && (
           <ul>
-            {result.warnings.map((w) => (
-              <li key={w}>{stripPaths(w)}</li>
+            {notes.map((w) => (
+              <li key={w}>{w}</li>
             ))}
           </ul>
         )}

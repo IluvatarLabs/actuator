@@ -4,13 +4,16 @@
 import type {
   AddonInfo,
   CacheReport,
+  ConvertPlanResponse,
   DataPreviewResponse,
   DoctorReport,
   ExplainResponse,
   ExportOptions,
+  ExportQuality,
   JobDocuments,
   JobSummary,
   LocalModelsResponse,
+  ModelDiffReport,
   ModelsResponse,
   ProjectSummary,
   BuiltinEnvironment,
@@ -18,6 +21,7 @@ import type {
   RefusalRecord,
   ServerConnection,
   SettingsState,
+  SteeringChatInfo,
   TrainOption,
   TrainPreviewResponse,
   UploadRecord,
@@ -203,6 +207,14 @@ export class ActuatorClient {
   stopJob(id: string) {
     return this.post<JobSummary>(`/v0/jobs/${encodeURIComponent(id)}/stop`);
   }
+  /** Carry on a paused or interrupted conversion, in place: the same job, from its saved place. */
+  resumeJob(id: string) {
+    return this.post<JobSummary>(`/v0/jobs/${encodeURIComponent(id)}/resume`);
+  }
+  /** What a conversion would do on this computer, from its own dry run, or why it would not start. */
+  convertPlan(body: Record<string, unknown>, signal?: AbortSignal) {
+    return this.request<ConvertPlanResponse>("/v0/convert/plan", { method: "POST", body: JSON.stringify(body), signal });
+  }
   deleteJob(id: string) {
     return this.request<void>(`/v0/jobs/${encodeURIComponent(id)}`, { method: "DELETE" });
   }
@@ -212,6 +224,9 @@ export class ActuatorClient {
   jobExplain(id: string) {
     return this.request<ExplainResponse>(`/v0/jobs/${encodeURIComponent(id)}/explain`);
   }
+  jobDiff(id: string) {
+    return this.request<ModelDiffReport>(`/v0/jobs/${encodeURIComponent(id)}/diff`);
+  }
   jobMetrics(id: string) {
     return this.request<{ rows: Record<string, unknown>[] }>(`/v0/jobs/${encodeURIComponent(id)}/metrics?after=0`);
   }
@@ -220,6 +235,19 @@ export class ActuatorClient {
   }
   exportOptions(id: string) {
     return this.request<ExportOptions>(`/v0/jobs/${encodeURIComponent(id)}/export/options`);
+  }
+  /** How the GGUF files a finished job made compare with the full-size model. */
+  exportQuality(id: string) {
+    return this.request<ExportQuality>(`/v0/jobs/${encodeURIComponent(id)}/quality`);
+  }
+  /** A completed export's download, as a full address a browser can fetch, with a ticket the
+   * server makes for this download alone, used once within a minute, so the key never goes in an
+   * address. Asked for on every server, the page's own too: the server checks the download before
+   * it makes one, so a refusal (its files gone, a link among them) comes back here as an
+   * `ApiError` the app shows, never as a failed or wrong file in the browser's downloads. */
+  async artifactUrl(id: string): Promise<string> {
+    const made = await this.post<{ url: string }>(`/v0/jobs/${encodeURIComponent(id)}/artifact/ticket`);
+    return new URL(this.url(made.url), window.location.href).href;
   }
   models() {
     return this.request<ModelsResponse>("/v0/models");
@@ -245,6 +273,15 @@ export class ActuatorClient {
   }
   validateRecipe(sourceText: string) {
     return this.post<ValidateResponse>("/v0/validate", { source_text: sourceText });
+  }
+  /** A recipe file on the server (a catalog recipe), checked as `actuator run` checks it. */
+  validateRecipePath(path: string) {
+    return this.post<ValidateResponse>("/v0/validate", { source_path: path });
+  }
+  /** A pipeline checked as `actuator run` checks it before it starts, with the run's own
+   * overrides (`model`, `data`, `eval_data`); a catalog recipe is named by `recipe`. */
+  validatePipeline(body: Record<string, unknown>) {
+    return this.post<ValidateResponse>("/v0/validate", body);
   }
   hubModels(search: string) {
     return this.request<{
@@ -277,6 +314,7 @@ export class ActuatorClient {
       models_folder: string | null;
       runs_folder: string | null;
       allow_abliteration: boolean | null;
+      allow_vocab_trim: boolean | null;
     }>,
   ) {
     return this.post<SettingsState>("/v0/settings", changes);
@@ -300,6 +338,8 @@ export class ActuatorClient {
       base_model: string | null;
       images: boolean;
       thinking: { offered: boolean; trained: boolean | null };
+      steering?: SteeringChatInfo | null;
+      reversible_surgery?: boolean;
       warm: boolean;
     }>(`/v0/chat?${q.toString()}`);
   }

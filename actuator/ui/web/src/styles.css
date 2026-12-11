@@ -918,6 +918,12 @@ textarea {
   gap: var(--s-3);
   margin-top: var(--s-4);
 }
+/* The row's action keeps its own line beside a sentence that wraps (See Why, Restart Now). */
+.banner-row > .link,
+.banner-row > .btn {
+  flex: none;
+  white-space: nowrap;
+}
 .banner-strip {
   border-radius: 0;
   border-width: 1px 0;
@@ -972,6 +978,15 @@ textarea {
   font-family: var(--font-mono);
   font-size: var(--t-1);
   color: var(--ink-muted);
+}
+/* A long path cut at its start, so its end (the file or folder it names) stays readable. */
+.path-text.truncate {
+  direction: rtl;
+  text-align: left;
+}
+.path-text.truncate > bdi {
+  direction: ltr;
+  unicode-bidi: isolate;
 }
 
 .bootstrap-log {
@@ -1198,6 +1213,10 @@ textarea.input {
 }
 .switch:checked::after {
   transform: translateX(13px);
+}
+.switch:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .seg {
@@ -2439,7 +2458,7 @@ tr.is-chosen td {
   gap: var(--s-6);
   align-items: start;
 }
-.train-layout.is-charts-only {
+.train-layout.is-one {
   grid-template-columns: minmax(0, 1fr);
 }
 .train-charts {
@@ -3315,4 +3334,583 @@ line.chart-grid {
   .adv-grid {
     grid-template-columns: minmax(0, 1fr);
   }
+}
+
+/* Scoped audit cards, model diff visuals, and chat steering toolbar */
+.v3-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-3);
+}
+.v3-diff-trigger .panel-head {
+  align-items: center;
+  gap: var(--s-3);
+}
+.v3-diff-trigger .panel-head p {
+  margin: 2px 0 0;
+  font-size: var(--t-2);
+}
+.v3-subsection {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+  padding-top: var(--s-2);
+  border-top: 1px solid var(--border);
+}
+.v3-subsection:first-of-type {
+  padding-top: 0;
+  border-top: none;
+}
+.v3-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-2);
+  flex-wrap: wrap;
+}
+.v3-subhead h3 {
+  margin: 0;
+  font-size: var(--t-3);
+  font-weight: 600;
+}
+.v3-sub-inline {
+  font-size: var(--t-1);
+}
+.v3-summary {
+  margin: 0;
+  font-size: var(--t-2);
+}
+.v3-stats {
+  margin-top: 0;
+}
+.v3-badge-good {
+  background: var(--good-soft);
+  color: var(--good);
+}
+.v3-badge-warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+.v3-badge-bad {
+  background: var(--bad-soft);
+  color: var(--bad);
+}
+.v3-matrix .v3-cell-note {
+  font-family: var(--font-sans);
+  font-size: var(--t-1);
+  color: var(--ink-muted);
+}
+.v3-spark-wrap {
+  width: 100%;
+  overflow: hidden;
+}
+.v3-spark-bar {
+  fill: var(--ink-faint);
+  transition: fill 120ms ease;
+}
+.v3-spark-bar.is-hot,
+.v3-spark-bar:hover {
+  fill: var(--accent);
+}
+.v3-token-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-1);
+}
+.v3-token-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: var(--t-2);
+}
+.v3-concept-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.v3-concept-row {
+  display: grid;
+  grid-template-columns: minmax(110px, 160px) minmax(100px, 1fr) auto;
+  align-items: center;
+  gap: var(--s-3);
+  font-size: var(--t-2);
+}
+.v3-concept-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.v3-concept-track {
+  position: relative;
+  height: 10px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  overflow: hidden;
+}
+.v3-concept-zero {
+  position: absolute;
+  left: 50%;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--border-strong);
+}
+.v3-concept-bar {
+  position: absolute;
+  top: 1px;
+  bottom: 1px;
+  border-radius: 999px;
+  opacity: 0.45;
+}
+.v3-concept-bar.is-sig {
+  opacity: 0.95;
+}
+.v3-concept-bar.is-pos {
+  background: var(--accent);
+}
+.v3-concept-bar.is-neg {
+  background: var(--warn);
+}
+.v3-concept-val {
+  font-size: var(--t-1);
+  white-space: nowrap;
+}
+.v3-steer-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-2) var(--s-4);
+  padding: var(--s-2) var(--s-4);
+  background: var(--surface-card);
+  border-bottom: 1px solid var(--border);
+  font-size: var(--t-2);
+}
+.v3-steer-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s-3);
+}
+.v3-steer-label {
+  font-weight: 600;
+}
+.v3-steer-slider {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-2);
+}
+.v3-steer-slider input[type="range"] {
+  width: 150px;
+  accent-color: var(--accent);
+}
+.v3-steer-val {
+  min-width: 38px;
+  text-align: right;
+  font-weight: 600;
+}
+.v3-steer-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+}
+.v3-steer-err {
+  flex-basis: 100%;
+  font-size: var(--t-2);
+}
+
+/* ------------------------------------------------------------------ shrink a model */
+
+/* A row whose field is a choice with a field under it (a model: one of your runs, or a name). */
+.g-field-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+  min-width: 0;
+}
+
+/* The steps, in the order they run: numbered cards with their own simple controls. */
+.step-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-3);
+}
+.step-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  background: var(--surface-subtle);
+  padding: var(--s-4) var(--s-5);
+}
+.step-head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s-3);
+}
+.step-num {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: var(--t-2);
+  font-weight: 650;
+  margin-top: 1px;
+}
+.step-title {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: var(--t-3);
+  line-height: 1.45;
+}
+.step-title strong {
+  font-size: var(--t-4);
+}
+.step-tools {
+  flex: none;
+  display: flex;
+  gap: 2px;
+}
+.step-note {
+  margin: var(--s-3) 0 0 36px;
+  font-size: var(--t-3);
+}
+.step-addon {
+  display: flex;
+  align-items: center;
+  gap: var(--s-3);
+  flex-wrap: wrap;
+}
+.step-fields {
+  margin: var(--s-3) 0 0 36px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--s-3) var(--s-6);
+}
+.step-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-1);
+  min-width: 0;
+  font-size: var(--t-3);
+}
+.step-field .select {
+  min-width: 220px;
+}
+.step-field-label {
+  font-size: var(--t-2);
+  color: var(--ink-muted);
+}
+.step-hint {
+  display: block;
+  font-size: var(--t-2);
+  color: var(--ink-muted);
+}
+.step-switch {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: var(--s-2);
+  max-width: 320px;
+}
+.step-switch .switch {
+  margin-top: 1px;
+  flex: none;
+}
+.input-unit {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-2);
+}
+.input-unit .input {
+  width: 88px;
+}
+.step-card .step-more {
+  margin: var(--s-3) 0 0 36px;
+  background: var(--surface-input);
+}
+.make-body .step-more {
+  margin-top: var(--s-4);
+}
+.step-settings {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: var(--s-4) var(--s-5);
+}
+.step-setting {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-1);
+  min-width: 0;
+}
+.step-setting-label {
+  font-size: var(--t-3);
+  font-weight: 600;
+}
+.step-add {
+  margin-top: var(--s-3);
+  display: flex;
+  align-items: center;
+  gap: var(--s-3);
+  flex-wrap: wrap;
+  font-size: var(--t-2);
+}
+.step-add .btn svg {
+  margin-left: 4px;
+}
+
+/* A recipe to choose: the catalog's title, what it does, and the computer it is written for. */
+.recipe-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: var(--s-3);
+}
+.recipe-card,
+.target-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--s-1);
+  padding: var(--s-4);
+  border-radius: var(--radius-xl);
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: inherit;
+  font: inherit;
+  font-size: var(--t-3);
+  line-height: 1.45;
+  text-align: left;
+  cursor: pointer;
+}
+.recipe-card:hover:not(:disabled),
+.target-card:hover:not(:disabled) {
+  border-color: var(--border-strong);
+}
+.recipe-card.is-chosen,
+.target-card.is-chosen {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1px var(--accent-border);
+}
+.recipe-card.is-off {
+  opacity: 0.72;
+}
+.target-card:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+.recipe-card strong,
+.target-card strong {
+  font-size: var(--t-4);
+}
+.recipe-steps {
+  margin: var(--s-1) 0 0;
+  padding-left: 1.2em;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: var(--t-2);
+  line-height: 1.45;
+}
+.recipe-meta {
+  margin-top: auto;
+  padding-top: var(--s-2);
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s-1) var(--s-3);
+  font-size: var(--t-2);
+}
+
+/* The server's check of the steps, made before Start. */
+.compress-check {
+  margin-top: var(--s-5);
+}
+.check-ok {
+  font-size: var(--t-3);
+  line-height: 1.5;
+}
+.check-ok .plain-list {
+  margin-top: var(--s-1);
+}
+
+/* A pipeline's steps as they run. */
+.stage-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  background: var(--surface-subtle);
+  overflow: hidden;
+}
+.stage {
+  display: flex;
+  align-items: center;
+  gap: var(--s-3);
+  padding: var(--s-3) var(--s-4);
+  border-top: 1px solid var(--border);
+  font-size: var(--t-3);
+}
+.stage:first-child {
+  border-top: none;
+}
+.stage-mark {
+  flex: none;
+  width: 20px;
+  display: inline-flex;
+  justify-content: center;
+  color: var(--ink-faint);
+  font-weight: 700;
+}
+.stage.is-done .stage-mark {
+  color: var(--good);
+}
+.stage.is-failed .stage-mark {
+  color: var(--bad);
+}
+.stage-spin {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid var(--accent-soft);
+  border-top-color: var(--accent);
+  animation: stage-spin 0.9s linear infinite;
+}
+@keyframes stage-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .stage-spin {
+    animation: none;
+    background: var(--accent);
+    border-color: var(--accent);
+  }
+}
+.stage-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.stage-title {
+  font-weight: 600;
+}
+.stage-detail {
+  color: var(--ink-muted);
+  font-size: var(--t-2);
+  overflow-wrap: anywhere;
+}
+.stage-state {
+  flex: none;
+  font-size: var(--t-2);
+  color: var(--ink-muted);
+}
+.stage-state.is-now {
+  color: var(--accent-text);
+  font-weight: 600;
+}
+.stage-state.is-done {
+  color: var(--good);
+}
+.stage-state.is-failed {
+  color: var(--bad);
+  font-weight: 600;
+}
+
+/* How close a smaller copy stays: its table where several files were compared, its folded numbers. */
+.close-table {
+  margin: var(--s-4) 0 0 38px;
+  max-width: 760px;
+}
+.verdict .close-numbers {
+  margin: var(--s-5) 0 0 38px;
+  max-width: 720px;
+}
+@container canvas (max-width: 700px) {
+  .close-table,
+  .verdict .close-numbers {
+    margin-left: 0;
+  }
+}
+.verdict-prose p + p {
+  margin-top: var(--s-2);
+}
+.verdict-prose-flush {
+  margin-left: 0;
+}
+.run-it {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-1);
+  font-size: var(--t-3);
+}
+
+/* The Export page's Make a Smaller Copy: where it will run, then that runtime's few choices. */
+.make-smaller .target-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: var(--s-3);
+}
+.make-body {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  background: var(--surface-subtle);
+  padding: var(--s-4) var(--s-5);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-3);
+}
+.make-body .step-fields,
+.make-body .step-note {
+  margin-left: 0;
+  margin-top: 0;
+}
+.make-body .row-actions {
+  flex-wrap: wrap;
+  font-size: var(--t-2);
+}
+.make-body > .flag {
+  overflow-wrap: anywhere;
+}
+.train-charts > .panel:first-child {
+  margin-top: 0;
+}
+
+/* An export's comparison with the full-size model, under its name. */
+.list-main > .link-row {
+  align-self: flex-start;
+}
+.quality-line {
+  font-size: var(--t-2);
+}
+
+/* The recipe catalog, grouped by what its recipes do; a chosen recipe's check under its row. */
+.table tr.table-group th {
+  position: static;
+  padding-top: var(--s-4);
+  color: var(--ink);
+  font-size: var(--t-3);
+  background: transparent;
+}
+.table tr.table-check td {
+  padding-top: 0;
+}
+.table tr.table-check .banner,
+.table tr.table-check .refusal {
+  margin: 0;
 }

@@ -193,12 +193,13 @@ function DraftSettings({ draft, setDraft, preview, focus, onFocused }: Inspector
             {opts.map((o) => {
               const value = draft.values[o.name];
               const shownOpt = optionForMachine(o, doctor, catalog, value);
+              const mlxBlocksAgem = o.name === "agem" && draft.values.engine === "mlx" && value !== true;
               const plan = planned.get(o.flag);
               const cost = costs.get(o.flag);
               return (
                 <div key={o.name} id={`setting-${o.name}`} className={`setting ${value !== undefined ? "is-changed" : ""}`}>
                   <div className="setting-top">
-                    <label htmlFor={`insp-${o.name}`} title={optionHelp(o)}>
+                    <label htmlFor={`insp-${o.name}`} title={mlxBlocksAgem ? "Not available with the Mac (MLX) engine. Leave Training engine on Default or choose TRL." : optionHelp(o)}>
                       {optionLabel(o)}
                     </label>
                     {value !== undefined && (
@@ -207,7 +208,7 @@ function DraftSettings({ draft, setDraft, preview, focus, onFocused }: Inspector
                       </button>
                     )}
                   </div>
-                  <SettingControl id={`insp-${o.name}`} opt={shownOpt} value={value} onChange={(v) => set(o.name, v)} label={optionLabel(o)} />
+                  <SettingControl id={`insp-${o.name}`} opt={shownOpt} value={value} onChange={(v) => set(o.name, v)} label={optionLabel(o)} disabled={mlxBlocksAgem} />
                   <div className="setting-notes">
                     {everySetting && <code>{o.flag}</code>}
                     {o.default != null && o.type !== "switch" && <span>Default {showValue(o.default)}</span>}

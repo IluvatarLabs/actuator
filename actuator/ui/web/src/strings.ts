@@ -16,6 +16,7 @@ const PRODUCT_NAMES: Record<string, string> = {
   mlx: "MLX",
   vllm: "vLLM",
   ollama: "Ollama",
+  heretic: "Heretic",
   gguf: "GGUF",
 };
 
@@ -108,8 +109,28 @@ export function formatNumber(value: number): string {
   return value.toFixed(3);
 }
 
+/** A proportion in [0, 1] (or signed difference) as a percentage. */
+export function formatPct(rate: number | null | undefined, signed = false): string {
+  if (rate == null || !Number.isFinite(rate)) return "";
+  const pct = rate * 100;
+  const sign = signed && pct > 0 ? "+" : "";
+  return `${sign}${pct.toFixed(1)}%`;
+}
+
+/** A p-value formatted cleanly for audit tables. */
+export function formatPValue(p: number | null | undefined): string {
+  if (p == null || !Number.isFinite(p)) return "—";
+  if (p < 0.001) return "< 0.001";
+  return p.toFixed(3);
+}
+
 export function lastPart(path: string): string {
   return path.split(/[\\/]/).filter(Boolean).pop() || path;
+}
+
+/** A ratio as a person reads it: "4×", "1.9×", "1.25×" (two decimals at most, no trailing zeros). */
+export function formatFactor(value: number): string {
+  return `${Number(value.toFixed(2))}×`;
 }
 
 /** "Qwen/Qwen3-4B@abc" -> "Qwen3-4B" */
@@ -119,4 +140,15 @@ export function modelShort(id: string): string {
 
 export function plural(n: number, one: string, many = `${one}s`): string {
   return `${n.toLocaleString()} ${n === 1 ? one : many}`;
+}
+
+/** A count of tokens in words: "600 million", "1.2 billion", "64 thousand". */
+export function tokenWords(n: number): string {
+  for (const [size, unit] of [[1e9, "billion"], [1e6, "million"], [1e3, "thousand"]] as const) {
+    if (n >= size) {
+      const v = n / size;
+      return `${v >= 10 ? Math.round(v) : Number(v.toFixed(1))} ${unit}`;
+    }
+  }
+  return formatNumber(n);
 }

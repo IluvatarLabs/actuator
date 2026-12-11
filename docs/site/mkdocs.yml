@@ -31,6 +31,7 @@ nav:
   - Quickstart: docs/quickstart.md
   - Recipes: docs/recipes.md
   - Reinforcement Learning: docs/rl.md
+  - Modular Compression: docs/compress.md
   - Export & Transform: docs/export.md
   - Desktop & Web UI: docs/desktop.md
   - Python SDK & API: docs/python-sdk.md
@@ -48,6 +49,7 @@ exclude_docs: |
   !/docs/quickstart.md
   !/docs/recipes.md
   !/docs/rl.md
+  !/docs/compress.md
   !/docs/export.md
   !/docs/desktop.md
   !/docs/python-sdk.md

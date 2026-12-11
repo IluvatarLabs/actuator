@@ -115,13 +115,30 @@ buffers (``fused_nf4``) stand aside under FSDP2 while per-module parts stay acti
 
 
 def _needs_preservation_logits(recipe: Any) -> bool:
-    """Whether ML-native preservation KL control requires full-vocabulary logits from forward()."""
+    """Whether ML-native preservation KL control requires full-vocabulary logits from forward().
+
+    When ``control.preserve.fused`` is true (default), :mod:`.loss` computes chunked logitless
+    ``CE + beta * KL`` directly from policy and reference hidden states, so ``fused_loss`` stays
+    active. Only when preservation KL is active and ``control.preserve.fused`` is explicitly false
+    does ``fused_loss`` stand aside for the eager full-logits path.
+    """
     if not hasattr(recipe, "control_config"):
         return False
     ctrl = recipe.control_config()
     if not ctrl.enabled or ctrl.preserve is None:
         return False
-    return ctrl.preserve.kl_coef > 0.0 or ctrl.adaptive_kl is not None
+    kl_active = ctrl.preserve.kl_coef > 0.0 or ctrl.adaptive_kl is not None
+    return (kl_active and not bool(getattr(ctrl.preserve, "fused", True))) or bool(
+        getattr(ctrl.preserve, "project_conflicts", False)
+    )
+
+
+def _uses_agem_projection(recipe: Any) -> bool:
+    """Whether A-GEM orthogonal gradient projection requires two backward passes per microbatch."""
+    if not hasattr(recipe, "control_config"):
+        return False
+    ctrl = recipe.control_config()
+    return bool(ctrl.enabled and ctrl.preserve is not None and ctrl.preserve.project_conflicts)
 
 
 def _hub_kernels_active(model: Any) -> bool:
@@ -158,7 +175,14 @@ def _why_not(recipe: Any, part: str, *, model: Any = None) -> str | None:
     if not recipe.engine_args.get(part, True):
         return f"switched off (engine_args.{part}: false)"
     if part == "fused_loss" and _needs_preservation_logits(recipe):
-        return "disabled while preservation KL anchor computes logits"
+        if _uses_agem_projection(recipe):
+            return "disabled while A-GEM gradient conflict projection computes separable task/retain losses"
+        return (
+            "disabled while preservation KL anchor computes eager logits "
+            "(control.preserve.fused: false)"
+        )
+    if part in ("compile_layers", "fused_lora") and _uses_agem_projection(recipe):
+        return "disabled while A-GEM gradient conflict projection runs two backward passes"
     if part == "compile_layers" and getattr(
         getattr(recipe, "trainer_settings", None), "moe_chunk_size", 0
     ):

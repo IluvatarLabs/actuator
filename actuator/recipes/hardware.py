@@ -45,6 +45,7 @@ from typing import Any
 
 __all__ = [
     "Fit",
+    "GPU",
     "Machine",
     "colocated_share",
     "cuda_only_recipe_refusal",
@@ -95,6 +96,24 @@ def home() -> Path:
 
 
 @dataclass(frozen=True)
+class GPU:
+    """One visible NVIDIA GPU: its driver UUID (or MIG id), total memory in GiB when reported,
+    and CUDA compute capability ``(major, minor)`` when reported (e.g. ``(8, 6)`` for SM 86,
+    ``(12, 0)`` for SM 120)."""
+
+    id: str
+    memory_gib: float | None = None
+    compute_cap: tuple[int, int] | None = None
+
+    @property
+    def compute_cap_sm(self) -> int | None:
+        """Integer SM version (``major * 10 + minor``, e.g. ``86`` or ``120``), or ``None``."""
+        if self.compute_cap is None:
+            return None
+        return self.compute_cap[0] * 10 + self.compute_cap[1]
+
+
+@dataclass(frozen=True)
 class Machine:
     """``kind``: ``cuda``, ``mps`` or ``cpu``. ``gpu_memory_gib``: each visible NVIDIA GPU's total
     memory where the driver reports it, or an Apple Silicon Mac's unified memory; empty where
@@ -102,12 +121,64 @@ class Machine:
     (its ``GPU-`` UUID from nvidia-smi; a ``MIG-`` entry's own id), the first being the card a
     one-process run is pinned to (``cli/launch.pin_one_card``). ``card_memory_gib``: parallel to
     ``gpu_ids``, ``None`` where the driver does not report the card's memory (a MIG slice, an
-    ``[N/A]`` board). On Apple Silicon and the CPU both are empty."""
+    ``[N/A]`` board). ``card_compute_cap``: parallel to ``gpu_ids``, each card's ``(major, minor)``
+    compute capability or ``None`` when unreported. On Apple Silicon and the CPU these card tuples
+    are empty."""
 
     kind: str
     gpu_memory_gib: tuple[float, ...] = ()
     gpu_ids: tuple[str, ...] = ()
     card_memory_gib: tuple[float | None, ...] = ()
+    card_compute_cap: tuple[tuple[int, int] | None, ...] = ()
+
+    @property
+    def compute_caps(self) -> tuple[tuple[int, int], ...]:
+        """Reported ``(major, minor)`` compute capabilities across visible CUDA GPUs."""
+        return tuple(cap for cap in self.card_compute_cap if cap is not None)
+
+    @property
+    def compute_caps_sm(self) -> tuple[int, ...]:
+        """Reported integer SM versions (``major * 10 + minor``) across visible CUDA GPUs."""
+        return tuple(major * 10 + minor for major, minor in self.compute_caps)
+
+    @property
+    def has_unknown_compute_cap(self) -> bool:
+        """True on a CUDA machine when any visible GPU's compute capability was not reported."""
+        if self.kind != "cuda":
+            return False
+        if not self.card_compute_cap:
+            return True
+        if self.gpu_ids and len(self.card_compute_cap) < len(self.gpu_ids):
+            return True
+        return any(cap is None for cap in self.card_compute_cap)
+
+    @property
+    def min_compute_cap_sm(self) -> int | None:
+        """Lowest SM version across ALL visible CUDA GPUs, or ``None`` if any visible GPU's
+        compute capability is unknown (never silently drops unknown cards)."""
+        if self.has_unknown_compute_cap:
+            return None
+        caps = self.compute_caps_sm
+        return min(caps) if caps else None
+
+    @property
+    def max_compute_cap_sm(self) -> int | None:
+        """Highest reported SM version across visible CUDA GPUs, or ``None`` if unknown."""
+        caps = self.compute_caps_sm
+        return max(caps) if caps else None
+
+    @property
+    def gpus(self) -> tuple[GPU, ...]:
+        """Structured per-GPU view parallel to ``gpu_ids``."""
+        count = len(self.gpu_ids)
+        return tuple(
+            GPU(
+                id=self.gpu_ids[i],
+                memory_gib=self.card_memory_gib[i] if i < len(self.card_memory_gib) else None,
+                compute_cap=self.card_compute_cap[i] if i < len(self.card_compute_cap) else None,
+            )
+            for i in range(count)
+        )
 
 
 def host_memory() -> int | None:
@@ -237,39 +308,60 @@ def processor_bfloat16() -> bool:
     return False
 
 
+def _parse_compute_cap(raw: str) -> tuple[int, int] | None:
+    """Parse ``nvidia-smi``'s ``compute_cap`` field (for example ``8.6`` -> ``(8, 6)``,
+    ``12.0`` -> ``(12, 0)``); return ``None`` for ``[N/A]`` or malformed values."""
+    text = raw.strip()
+    match = re.fullmatch(r"(\d+)\.(\d+)", text)
+    if match is None:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
 @functools.cache
 def detect() -> Machine:
-    """This machine's device class and GPU memory (read once per process)."""
+    """This machine's device class, GPU memory, and CUDA compute capability (read once per process)."""
     if platform.system() == "Darwin" and platform.machine() == "arm64":
         total = host_memory()
         return Machine("mps", (round(total / _GIB, 1),) if total else ())
-    try:
-        listed = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index,uuid,memory.total", "--format=csv,noheader,nounits"],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=60,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):  # no NVIDIA driver here, or it did not answer
+    listed: str | None = None
+    for columns in ("index,uuid,memory.total,compute_cap", "index,uuid,memory.total"):
+        try:
+            listed = subprocess.run(
+                ["nvidia-smi", f"--query-gpu={columns}", "--format=csv,noheader,nounits"],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=60,
+            ).stdout
+            break
+        except subprocess.CalledProcessError:
+            if columns == "index,uuid,memory.total":
+                return Machine("cpu")
+            continue
+        except (OSError, subprocess.SubprocessError):  # no NVIDIA driver here, or it did not answer
+            return Machine("cpu")
+    if listed is None:
         return Machine("cpu")
-    cards = []  # (uuid, total memory in GiB) in the driver's order
+    cards: list[tuple[str, float | None, tuple[int, int] | None]] = []
     for line in listed.splitlines():
         fields = [field.strip() for field in line.split(",")]
-        if len(fields) == 3:
+        if len(fields) >= 3:
             # A card whose total memory the driver reports as [N/A] (unified-memory boards) is a
-            # GPU of unknown memory.
+            # GPU of unknown memory. Older drivers or 3-column outputs leave compute_cap as None.
             mib = fields[2]
             gib = round(float(mib) / 1024, 1) if mib.replace(".", "", 1).isdigit() else None
-            cards.append((fields[1], gib))
+            cap = _parse_compute_cap(fields[3]) if len(fields) >= 4 else None
+            cards.append((fields[1], gib, cap))
     visible = _visible(cards, os.environ.get("CUDA_VISIBLE_DEVICES"))
     if not visible:
         return Machine("cpu")
     return Machine(
         "cuda",
-        tuple(gib for _, gib in visible if gib is not None),
-        tuple(card for card, _ in visible),
-        tuple(gib for _, gib in visible),
+        tuple(gib for _, gib, _ in visible if gib is not None),
+        tuple(card for card, _, _ in visible),
+        tuple(gib for _, gib, _ in visible),
+        tuple(cap for _, _, cap in visible),
     )
 
 
@@ -337,21 +429,22 @@ def other_gpu_accelerator() -> str | None:
 
 
 def _visible(
-    cards: list[tuple[str, float | None]], declared: str | None
-) -> list[tuple[str, float | None]]:
-    """``(id, memory)`` of each card ``CUDA_VISIBLE_DEVICES`` leaves the run, by torch's rule:
-    unset, every card; ``GPU-``/``MIG-`` ids matched by a unique UUID prefix (a MIG slice's memory
-    is unknown here); otherwise each entry's leading integer is an ordinal; an empty, negative,
-    unmatched or out-of-range entry ends the list, and a repeated one leaves no device."""
+    cards: list[tuple[str, float | None, tuple[int, int] | None]], declared: str | None
+) -> list[tuple[str, float | None, tuple[int, int] | None]]:
+    """``(id, memory, compute_cap)`` of each card ``CUDA_VISIBLE_DEVICES`` leaves the run, by
+    torch's rule: unset, every card; ``GPU-``/``MIG-`` ids matched by a unique UUID prefix (a MIG
+    slice's memory and compute capability are unknown here); otherwise each entry's leading integer
+    is an ordinal; an empty, negative, unmatched or out-of-range entry ends the list, and a
+    repeated one leaves no device."""
     if declared is None:
         return list(cards)
     if declared.startswith("MIG-"):
         ids = declared.split(",")
-        return [] if len(set(ids)) < len(ids) else [(card, None) for card in ids]
+        return [] if len(set(ids)) < len(ids) else [(card, None, None) for card in ids]
     chosen: list[int] = []
     for part in declared.split(","):
         if declared.startswith("GPU-"):
-            matches = [i for i, (uuid, _) in enumerate(cards) if uuid.startswith(part)]
+            matches = [i for i, (uuid, _, _) in enumerate(cards) if uuid.startswith(part)]
             index = matches[0] if part.startswith("GPU-") and len(matches) == 1 else -1
         else:
             number = re.match(r"[+-]?\d+", part.strip())

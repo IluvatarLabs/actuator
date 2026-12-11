@@ -7,14 +7,14 @@ build-backend = "hatchling.build"
 
 [project]
 name = "actuator-studio"
-version = "0.2.5"
+version = "0.3.0"
 description = "Actuator Studio web interface and local FastAPI + SSE Job API server for actuator-train."
 readme = "README.md"
 license = "AGPL-3.0-only"
 license-files = ["COPYING", "NOTICE", "THIRD-PARTY-NOTICES.md"]
 requires-python = ">=3.11"
 dependencies = [
-  "actuator-train==0.2.5",
+  "actuator-train==0.3.0",
   "fastapi>=0.115",
   "uvicorn[standard]>=0.32",
   "python-multipart>=0.0.12",

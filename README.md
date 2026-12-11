@@ -1,13 +1,13 @@
 # Actuator
 
-**Fine-tune any language or vision model on your own data, on your own hardware, and know immediately whether it actually got better.**
+**Train, compress, verify, and ship any language or vision model on your own data and hardware — and know immediately whether it actually got better.**
 
 > *“The first principle is that you must not fool yourself—and you are the easiest person to fool.”*
 > — Richard Feynman
 
-| World's fastest end-to-end | World's best trained models | World's easiest — with full optionality |
+| World's fastest end-to-end | World's best trained & compressed models | Composable Lego blocks — or 1-click recipes |
 | --- | --- | --- |
-| Single-process training and evaluation with Actuator's model-agnostic Triton kernels, FSDP2 scaling, native Apple Silicon MLX, and vLLM RL — fitting 7B–8B QLoRA comfortably on 8–16 GB GPUs and free Colab GPUs. | Verified defaults across SFT (LoRA/QLoRA), DPO, GRPO, and Apple Silicon MLX — plus configurable recipes for Vision, KTO/ORPO, Distillation, and Reward training — backed by an honest **Before/After Verdict** (paired statistics + EOS/repetition checks + side-by-side replies) and optional ML-native preservation control. | Start with the **Desktop App** (Windows, macOS, Linux), **Web UI**, **1-click Colab notebooks**, **1-command CLI**, or **Python SDK** — and tune every lever underneath, including swapping `--engine actuator \| unsloth \| trl \| mlx`. |
+| Single-process training and evaluation with Actuator's model-agnostic Triton kernels, FSDP2 scaling, native Apple Silicon MLX, and vLLM RL — fitting 7B–8B QLoRA comfortably on 8–16 GB GPUs and free Colab GPUs. | Verified defaults across SFT, DPO, GRPO, and Apple Silicon MLX plus full-stack compression (Dynamic GGUF, vLLM `llm-compressor`, Apple Silicon MLX DWQ/GPTQ/AWQ) — backed by honest **Before/After** and **Quantized Verdicts**. | Snap together modular blocks (train, rotate, prune, quantize, judge) with automatic pre-load compatibility checks, or run a preconfigured recipe through the **Desktop App**, **Web UI**, **Colab notebooks**, **CLI**, or **Python SDK**. |
 
 ---
 
@@ -61,7 +61,7 @@ The `[cuda]` lines install PyTorch's CUDA 13 build, which needs an NVIDIA driver
 
 > **Two packages on PyPI:** The core package is `actuator-train` (**Apache-2.0**; CLI `actuator`, Python import `import actuator`). Actuator Studio (`actuator ui`, `actuator serve`) ships separately as `actuator-studio` (**AGPL-3.0-only**), pulled in automatically by `actuator-train[app]` or installed directly with `pip install actuator-studio`.
 
-Add optional capabilities anytime without reinstalling your environment (append extras inside `actuator-train[...]`): `[rl]` (vLLM + agentic RL), `[documents]` (PDF/DOCX to Q&A), `[unsloth]` (Unsloth engine), `[merge]` (mergekit), `[app]` (pulls in `actuator-studio` for `actuator ui` / `actuator serve`). Refusal removal (`actuator abliterate`) and vLLM export (`actuator export --vllm`) run heretic and llm-compressor from environments of their own beside Actuator: the desktop app installs them as add-ons, and the guided installer makes an Actuator environment that has them (`sh scripts/install.sh --source . --with-heretic --with-llmcompressor` from a clone), whose `actuator` you then run.
+Add optional capabilities anytime without reinstalling your environment (append extras inside `actuator-train[...]`): `[rl]` (vLLM + agentic RL), `[science]` (scientific math/chemistry/provenance verifiers), `[documents]` (PDF/DOCX to Q&A), `[unsloth]` (Unsloth engine), `[merge]` (mergekit), `[app]` (pulls in `actuator-studio` for `actuator ui` / `actuator serve`). Native refusal removal (`actuator abliterate`) runs directly inside Actuator (with optional `heretic` backend), and vLLM export (`actuator export --vllm`) runs `llm-compressor` from an environment of its own beside Actuator: the desktop app installs add-ons with one click, and the guided installer makes an Actuator environment that has them (`sh scripts/install.sh --source . --with-heretic --with-llmcompressor` from a clone), whose `actuator` you then run.
 
 ---
 
@@ -73,7 +73,7 @@ Add optional capabilities anytime without reinstalling your environment (append 
 actuator ui
 ```
 
-Opens Actuator's screens in your browser. Drop in JSONL, CSV, Parquet or text files, name a Hugging Face dataset, or have questions and answers written from your PDFs and documents; watch the run as it trains; read the Verdict; chat with your model beside the original; and export it to Ollama or Hugging Face. To train on a GPU computer from your laptop, see [Train on Another Computer](docs/desktop.md#5-train-on-another-computer).
+Opens Actuator's screens in your browser. Drop in JSONL, CSV, Parquet or text files, name a Hugging Face dataset, or have questions and answers written from your PDFs and documents; watch the run as it trains; read the Verdict; chat with your model beside the original; shrink any model to fit target memory in **Shrink a Model**; and export it to Ollama, vLLM, Apple Silicon MLX, or Hugging Face, or **Download** the exported files to the computer you are browsing from (on Colab, or from a GPU server). To train on a GPU computer from your laptop, see [Train on Another Computer](docs/desktop.md#5-train-on-another-computer).
 
 ### 2. One-Command CLI
 
@@ -84,9 +84,12 @@ actuator train my-data.jsonl --model Qwen/Qwen3-4B --out runs/my-data
 # Compare your trained model side-by-side against the original
 actuator chat runs/my-data --compare
 
-# Export to auto-judged GGUF (merges a LoRA adapter first; fetches llama.cpp's tools on first use,
-# on Linux, Apple Silicon Macs, or Windows)
-actuator export runs/my-data --gguf --out my-model-gguf
+# Export to auto-judged Dynamic GGUF sized for an 8 GB VRAM + KV-cache budget
+# (merges a LoRA adapter first; fetches llama.cpp's tools on first use)
+actuator export runs/my-data --gguf --target-vram 8GB --kv-quant q8_0 --imatrix --out my-model-gguf
+
+# Or shrink any Hugging Face or local model with a preconfigured pipeline recipe
+actuator run compress/local-agent-8gb --model Qwen/Qwen3-8B --data cal.jsonl --eval-data eval.jsonl --out runs/qwen3-8b-8gb
 
 # Have Ollama installed? Add --ollama <name> to add the model to it too:
 # actuator export runs/my-data --gguf --ollama my-model --out my-model-gguf
@@ -146,12 +149,13 @@ Measured head-to-head against **Unsloth `2026.11.9` + `xformers 0.0.35`** on the
 ## Everything in One Post-Training Stack
 
 - **Model-Agnostic Engine:** Discovers decoder layers, norms, and Gemma-style logit softcapping directly from module traits and `config.json`. Runs across Llama, Qwen3, Qwen3.5, Gemma 4, Mistral, MoE, and Vision architectures without family whitelists — and lets you swap `--engine unsloth`, `trl`, or `mlx` with one flag.
-- **Every Method:** SFT (LoRA, QLoRA, full weights), Vision-Language SFT, Preference Alignment (DPO, KTO, ORPO), Reinforcement Learning (1-GPU colocated QLoRA GRPO + multi-GPU decoupled Async GRPO), On-Policy & Off-Policy Distillation, Reward Models, Model Merging (`mergekit`), and Refusal Removal (`heretic`).
-- **Agentic RL & Environments:** Six built-in zero-config environments (`env:math-verify`, `env:python-exec`, `env:json-schema`, `env:tool-call`, `env:sql-exec`, `env:format-follow`), native Prime Intellect `verifiers` support (`vf:<env>`), Harbor Docker coding sandboxes (`harbor:<dataset>`), and first-class LLM-as-a-judge rewards (`--reward judge:<model>`).
-- **29 Production YAML Recipes:** Ready-to-run training configs from 3B to 70B FSDP2 in [recipes/catalog/](recipes/catalog/README.md), browseable with `actuator recipes list` and `actuator recipes fetch <id>`.
-- **Optional ML-Native Closed-Loop Control:** Strictly optional PyTorch/TRL hooks with zero calibration passes — gradient NaN/ZClip safety guard, live-batch KL preservation anchor (`--preserve-kl`), replay mixing (`--replay-mix`), adaptive KL steering (`--adaptive-kl`), and dev-set early stopping (`--early-stop`).
-  - *Honest note on catastrophic forgetting:* In our 2-seed `Qwen2.5-7B-Instruct` LoRA SFT study (541-prompt `ifeval`), Tight Adaptive KL prevents forgetting vs. default `lr=2e-4` (`+72` hits, `p = 1.76e-8`), but plain lower LR (`5e-5`) strictly dominates current Adaptive KL on short 64-step SFT (`-5.1 GiB` VRAM, `32%` faster) — see the full numbers and root cause in [docs/forgetting-study.md](docs/forgetting-study.md).
-- **Deploy Anywhere:** Auto-judged GGUF (`q4_k_m`, `q5_k_m`, `q8_0`, `--imatrix`) + Ollama, vLLM (`FP8_DYNAMIC`, `W4A16`), MLX, `torchao`, unmerged LoRA adapters, and Hugging Face Hub push with auto-generated model cards.
+- **Every Method:** SFT (LoRA, QLoRA, full weights), Vision-Language SFT, Preference Alignment (DPO, KTO, ORPO), Safety Alignment & Single-GPU Circuit Breakers (`--preserve-safety`, `--goal circuit-breaker`), Reinforcement Learning (1-GPU colocated QLoRA GRPO + multi-GPU decoupled Async GRPO), On-Policy & Off-Policy Distillation, Reward Models, Model Merging (`mergekit`), Model Diff (`actuator diff`), and Native Refusal Removal & Steering (`actuator abliterate`, `actuator steer`).
+- **Long-Context Conversion (`actuator convert`):** Rebuilds a dense model with linear-attention layers whose memory stays one fixed size however long a conversation grows (a 28-layer model keeps every fourth attention layer: about 4× less memory for a long conversation), on published recipes, then holds the result back from export unless it still chats like the original, remembers a number hidden in long texts as well as the original does, and does no measurably worse on your own examples. Practical with an NVIDIA GPU (tested on Linux); a Mac or a processor can only try the steps on a tiny budget.
+- **Agentic & Scientific RL Environments:** Ten built-in environments (`env:math-verify`, `env:python-exec`, `env:json-schema`, `env:tool-call`, `env:sql-exec`, `env:format-follow`, plus `[science]` verifiers `env:sci-math`, `env:sci-chem`, `env:sci-code`, `env:sci-provenance`), native Prime Intellect `verifiers` support (`vf:<env>`), Harbor Docker coding sandboxes (`harbor:<dataset>`), and first-class LLM-as-a-judge rewards (`--reward judge:<model>`).
+- **40 Production YAML Recipes:** 34 ready-to-run training & science configs (3B to 70B FSDP2) plus 6 modular compression & quantization recipes in [recipes/catalog/](recipes/catalog/README.md), browseable with `actuator recipes list` and `actuator recipes fetch <id>`.
+- **Optional ML-Native Closed-Loop Control:** Strictly optional PyTorch/TRL hooks with zero calibration passes — gradient NaN/ZClip safety guard, token-weighted step-mean live-batch KL preservation anchor (`--preserve-kl`, DDP/FSDP2 all-reduced), replay mixing (`--replay-mix`), damped adaptive KL steering (`--adaptive-kl`), opt-in A-GEM orthogonal gradient projection (`--agem`, single-GPU CUDA/PyTorch), and dev-set early stopping (`--early-stop`).
+  - *Honest note on catastrophic forgetting:* In our 2-seed `Qwen2.5-7B-Instruct` LoRA SFT study (541-prompt `ifeval`), Tight Adaptive KL prevents forgetting vs. default `lr=2e-4` (`+72` hits, `p = 1.76e-8`), but plain lower LR (`5e-5`) strictly dominates unsmoothed Adaptive KL on short 64-step SFT (`-5.1 GiB` VRAM, `32%` faster) — see the full numbers and root cause in [docs/forgetting-study.md](docs/forgetting-study.md); the updated damped defaults have not yet been re-benchmarked against that 2-seed baseline.
+- **Modular Compression & Cross-Runtime Quantized Verdict:** Compose standalone blocks or run linear YAML pipelines with automatic pre-load compatibility and ordering checks — **Open Dynamic GGUF** (convex rate-distortion water-filling + `llama.cpp` preset anchor comparison, `--target-vram`, `--max-kld`, `--alloc-mode`, portable `--allocation`, `--kv-quant`, `--cpu-moe`, `assistant-dense` / `assistant-masked` / `assistant-only` calibration) + Ollama, **zero-PyTorch Pure-GGUF Structural Compression** (`actuator compress prune-gguf|slice-mlp|trim-vocab` with mandatory KLD quality gate; trimmed vocabularies are byte-exact on kept rows and honestly report dropped tokens and reduced-vocab KLD scope), **vLLM `llm-compressor`** (`FP8_DYNAMIC`, `FP8_BLOCK`, `W4A16`, `NVFP4`, `MXFP4` with `AutoRound`, `GPTQ`, `AWQ`, `SpinQuant`, `SmoothQuant`, `QuIP`, plus `actuator compress rotate` and `actuator compress prune` for REAP MoE pruning), **Apple Silicon MLX** (`convert`, `mixed_4_6`, `mxfp4`, `dynamic-quant`, `gptq`, `dwq` with disk-cached teacher logits, `awq`), `torchao`, unmerged LoRA adapters, and **Cross-Runtime Quantized Verdict** (`actuator eval --eval quantized --against`) measuring KLD ± stderr, next-token agreement, greedy rollout divergence, EOS/loop/tool-leak sanity, and tok/s across GGUF, vLLM, MLX, and `torchao`.
 
 On an Apple Silicon Mac, the Mac engine cannot apply the closed-loop control flags, `--early-stop`, `--select-best`, `--canary` or a probe-pack check: a run that asks for one trains with the general engine instead and says so, and a run that names the Mac engine (`--engine mlx`) with one is refused before anything is downloaded.
 
@@ -164,14 +168,17 @@ Browse the documentation at **[iluvatarlabs.com/actuator/docs/quickstart](https:
 | Guide | What You'll Learn |
 | --- | --- |
 | [Quickstart](docs/quickstart.md) | Install, data formats, first training run, reading the Verdict, and resuming checkpoints |
-| [Recipes & YAML Catalog](docs/recipes.md) | Using the 29 production YAML configs, presets, engines, multi-GPU FSDP2, and ML-native control |
+| [Recipes & YAML Catalog](docs/recipes.md) | 40 YAML recipes (training, science, and modular compression), presets, engines, FSDP2, and ML-native control (`--agem`, KL) |
 | [Reinforcement Learning & Agents](docs/rl.md) | 1-GPU GRPO, multi-GPU Async RL, `vf:` verifiers, Harbor containers, and LLM-as-a-judge rewards |
-| [Export, Quantize & Transform](docs/export.md) | Auto-judged GGUF/Ollama, vLLM FP8/W4A16, MLX, `actuator merge`, `actuator abliterate`, and Hub push |
-| [Desktop App & Web UI](docs/desktop.md) | Cross-platform Tauri 2 desktop app, instant Compare Chat, PDF-to-model workflow, and remote GPU attach |
-| [Python SDK & Automation](docs/python-sdk.md) | `actuator.train()`, `actuator.run()`, FastAPI SSE API, exit codes, and `actuator agent-docs` |
+| [Modular Compression & Quantization](docs/compress.md) | Water-filling Dynamic GGUF, pure-GGUF `prune-gguf`/`slice-mlp`/`trim-vocab` + KLD gate, compatibility checks, and 6 compression recipes |
+| [Export, Quantize & Transform](docs/export.md) | Dynamic GGUF/Ollama, vLLM `llm-compressor`, Apple Silicon MLX, `actuator compress`, Quantized Verdict, `merge`, `abliterate`, `actuator convert` for long context, and Hub push |
+| [Desktop App & Web UI](docs/desktop.md) | Cross-platform Tauri 2 desktop app, Shrink a Model, instant Compare Chat, PDF-to-model workflow, and remote GPU attach |
+| [Python SDK & Automation](docs/python-sdk.md) | `actuator.train()`, `actuator.run_pipeline()`, `actuator.export()`, `actuator.compress()`, `check_compatibility()`, FastAPI SSE API, and `actuator agent-docs` |
 | [Catastrophic Forgetting Study](docs/forgetting-study.md) | 2-seed `Qwen2.5-7B-Instruct` `ifeval` preservation study (Adaptive KL vs. plain baselines) |
 | [Full Navigation Hub](docs/usage.md) | Complete CLI verb index and links to every reference page |
-| [Changelog](CHANGELOG.md) | Release history (`v0.2.0` through `v0.2.5`) and verified benchmarks |
+| [Changelog](CHANGELOG.md) | Release history (`v0.2.0` through `v0.3.0`) and verified benchmarks |
+
+**Using a coding agent?** Claude Code, Codex, Cursor and other agents can load [SKILL.md](SKILL.md) to install Actuator, check a run before it starts, train, read the Verdict, stop, resume and export.
 
 ---
 

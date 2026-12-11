@@ -2,8 +2,8 @@
 # Copyright 2026 Iluvatar Labs
 
 """The person's settings for ``actuator serve``: Offline, the folder downloaded models are kept
-in, the folder projects and runs are kept in, and whether refusal removal (abliteration) is
-enabled.
+in, the folder projects and runs are kept in, whether refusal removal (abliteration) is enabled,
+and whether vocabulary trimming is enabled.
 
 They are kept in ``settings.json`` beside the server's runtime folder (``cli.runtime_dir``).
 ``offline``, ``models_folder`` and ``runs_folder`` are read once, when the server starts
@@ -15,8 +15,9 @@ models; ``HF_HOME`` is left alone, so the saved Hugging Face sign-in stays where
 them). Jobs inherit the server's environment, so the server, chat and every run read one
 setting. A variable already set where the server was started, or ``--root``, decides instead of
 the file, and is named as what decided it. Changes to those three take effect when the server
-starts again. ``allow_abliteration`` (default ``False``) is read live on every check without a
-restart (overridden only if ``ACTUATOR_ALLOW_ABLITERATION`` is set in the environment). Nothing
+starts again. ``allow_abliteration`` and ``allow_vocab_trim`` (both default ``False``) are read
+live on every check without a restart (overridden only if ``ACTUATOR_ALLOW_ABLITERATION`` or
+``ACTUATOR_ALLOW_VOCAB_TRIM`` is set in the environment). Nothing
 is ever moved, copied or deleted: a folder left behind keeps what it holds, and is listed again
 when it is chosen again. A saved folder that is not there when the server starts (a drive not
 connected) is not used; the default is, and the setting says so (``missing``).
@@ -37,25 +38,33 @@ from actuator.errors import ActuatorRefusal
 
 __all__ = [
     "ABLITERATION_LOCKED_REASON",
+    "VOCAB_TRIM_LOCKED_REASON",
     "abliteration_allowed",
     "apply",
     "offline_now",
     "save",
     "state",
+    "vocab_trim_allowed",
 ]
 
-NAMES = ("offline", "models_folder", "runs_folder", "allow_abliteration")
+NAMES = ("offline", "models_folder", "runs_folder", "allow_abliteration", "allow_vocab_trim")
 VARIABLES: dict[str, tuple[str, ...]] = {
     "offline": ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"),
     "models_folder": ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME"),
     "runs_folder": ("ACTUATOR_HOME",),
     "allow_abliteration": ("ACTUATOR_ALLOW_ABLITERATION",),
+    "allow_vocab_trim": ("ACTUATOR_ALLOW_VOCAB_TRIM",),
 }
 """Per setting, the variables that decide it where the server is started (huggingface_hub's own,
 ``constants.py``; ``HF_HOME`` moves downloaded models with the rest of its folder)."""
 ABLITERATION_LOCKED_REASON = (
     "Refusal removal (abliteration) is locked by default. Enable Allow Refusal Removal in "
     "Settings -> For Experts to use it."
+)
+VOCAB_TRIM_LOCKED_REASON = (
+    "Vocabulary trimming is locked by default because it drops unused words from the model's "
+    "vocabulary, so the model can no longer output removed words on unrelated topics. Enable "
+    "Allow Vocabulary Trimming in Settings -> For Experts to use it."
 )
 _TRUE = {"1", "ON", "YES", "TRUE"}  # huggingface_hub's ENV_VARS_TRUE_VALUES
 _IGNORED = {".DS_Store"}
@@ -112,7 +121,7 @@ def apply(root: str | None) -> None:
                 os.environ["HF_HUB_OFFLINE"] = "1"
                 # So a refusal for want of a download names where it was turned on.
                 os.environ[errors.OFFLINE_SET_IN] = "Settings"
-        elif name == "allow_abliteration":
+        elif name in ("allow_abliteration", "allow_vocab_trim"):
             pass  # Read live without requiring a server restart.
         elif value is not None:
             if Path(value).is_dir():
@@ -144,6 +153,16 @@ def abliteration_allowed() -> bool:
     return bool(saved().get("allow_abliteration", False))
 
 
+def vocab_trim_allowed() -> bool:
+    """Whether vocabulary trimming (``--trim-vocab``) is enabled: ``ACTUATOR_ALLOW_VOCAB_TRIM`` if
+    set in the environment, else ``allow_vocab_trim`` saved in ``settings.json`` (default
+    ``False``). Takes effect immediately without a server restart."""
+    raw = os.environ.get("ACTUATOR_ALLOW_VOCAB_TRIM")
+    if raw:
+        return raw.strip().upper() in _TRUE
+    return bool(saved().get("allow_vocab_trim", False))
+
+
 def _models_now() -> str:
     try:
         from huggingface_hub import constants
@@ -166,8 +185,8 @@ def state(root: Path) -> dict[str, Any]:
     ``null`` for the default), ``set_by`` (the variable, or ``--root``, that decided it where the
     server was started, so the file is not read for it), ``missing`` (the saved folder was not
     there when the server started, so the default is in use) and ``pending`` (the saved choice
-    takes effect when the server starts again; always ``false`` for ``allow_abliteration``, which
-    takes effect immediately)."""
+    takes effect when the server starts again; always ``false`` for ``allow_abliteration`` and
+    ``allow_vocab_trim``, which take effect immediately)."""
     chosen = saved()
     started = _started or {
         name: {"set_by": _set_by(name), "missing": False, "applied": None} for name in NAMES
@@ -177,11 +196,12 @@ def state(root: Path) -> dict[str, Any]:
         "models_folder": _models_now(),
         "runs_folder": str(root),
         "allow_abliteration": abliteration_allowed(),
+        "allow_vocab_trim": vocab_trim_allowed(),
     }
     shown: dict[str, Any] = {}
     for name in NAMES:
         mine = chosen.get(name)
-        if name == "allow_abliteration":
+        if name in ("allow_abliteration", "allow_vocab_trim"):
             shown[name] = {
                 "value": now[name],
                 "saved": mine,
@@ -239,11 +259,11 @@ def _folder(name: str, raw: Any) -> str:
 
 
 def save(changes: dict[str, Any], root: Path) -> dict[str, Any]:
-    """Save ``changes`` (``offline``, ``allow_abliteration``: true or false; ``models_folder``,
-    ``runs_folder``: a folder's path; ``null`` returns a setting to its default) and return
-    :func:`state`. A setting a variable decides is refused, and so is a folder that is not there,
-    is not a folder, cannot be written in, or (for projects) already holds files that are not
-    Actuator's."""
+    """Save ``changes`` (``offline``, ``allow_abliteration``, ``allow_vocab_trim``: true or false;
+    ``models_folder``, ``runs_folder``: a folder's path; ``null`` returns a setting to its default)
+    and return :func:`state`. A setting a variable decides is refused, and so is a folder that is
+    not there, is not a folder, cannot be written in, or (for projects) already holds files that
+    are not Actuator's."""
     unknown = sorted(set(changes) - set(NAMES))
     if unknown:
         raise ActuatorRefusal(f"{', '.join(unknown)}: not a setting; the settings are {', '.join(NAMES)}.")
@@ -257,7 +277,7 @@ def save(changes: dict[str, Any], root: Path) -> dict[str, Any]:
             )
         if value is None:
             chosen.pop(name, None)
-        elif name in ("offline", "allow_abliteration"):
+        elif name in ("offline", "allow_abliteration", "allow_vocab_trim"):
             if not isinstance(value, bool):
                 raise ActuatorRefusal(f"{name} is true or false.")
             chosen[name] = value

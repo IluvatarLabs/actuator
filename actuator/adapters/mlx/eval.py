@@ -14,7 +14,9 @@ inside the child evaluation runner.
 from __future__ import annotations
 
 import json
+import math
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -27,6 +29,7 @@ from actuator.errors import ActuatorDefect, ActuatorRefusal
 __all__ = [
     "evaluate_heldout",
     "evaluate_pair",
+    "judge_quantized_mlx",
     "render_row_pairs",
     "score_plan_with_backend",
 ]
@@ -528,3 +531,804 @@ def evaluate_pair(
     baseline = evaluate_heldout(base_model, plan)
     trained = evaluate_heldout(trained_model, plan)
     return baseline, trained
+
+
+_QUANT_CHILD = """\
+import json
+import math
+import shutil
+import sys
+import time
+from pathlib import Path
+
+import mlx.core as mx
+import mlx.nn as nn
+import mlx_lm
+from mlx_lm.sample_utils import make_sampler
+
+from actuator.errors import ActuatorRefusal
+
+
+def _detect_dtype(model_path):
+    # mxfp4, nvfp4 and mxfp8 name their own bits; affine names each width its layers use, so
+    # a mixed model (mixed_4_6, dynamic-quant) reads affine4/6 rather than its default width.
+    cfg_path = Path(model_path) / "config.json"
+    if cfg_path.is_file():
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        q = cfg.get("quantization")
+        if not isinstance(q, dict):
+            qc = cfg.get("quantization_config")
+            q = qc if isinstance(qc, dict) and "bits" in qc else None
+        if isinstance(q, dict):
+            mode = str(q.get("mode", "affine"))
+            if mode != "affine":
+                return mode
+            widths = {int(q.get("bits", 4))}
+            widths.update(
+                int(v["bits"]) for v in q.values() if isinstance(v, dict) and isinstance(v.get("bits"), int)
+            )
+            return "affine" + "/".join(str(b) for b in sorted(widths))
+        return str(cfg.get("torch_dtype") or cfg.get("dtype") or "bfloat16")
+    return "bfloat16"
+
+
+def _context(model_path):
+    cfg_path = Path(model_path) / "config.json"
+    if not cfg_path.is_file():
+        return None
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg = cfg.get("text_config") or cfg
+    value = cfg.get("max_position_embeddings")
+    return value if isinstance(value, int) and value > 0 else None
+
+
+def _vocab_size(model_path, tokenizer):
+    cfg_path = Path(model_path) / "config.json"
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+            vs = text_cfg.get("vocab_size") or cfg.get("vocab_size")
+            if isinstance(vs, int) and vs > 0:
+                return vs
+        except (OSError, ValueError):
+            pass
+    vs = getattr(tokenizer, "vocab_size", None)
+    if isinstance(vs, int) and vs > 0:
+        return vs
+    try:
+        length = len(tokenizer)
+        if isinstance(length, int) and length > 0:
+            return length
+    except TypeError:
+        pass
+    return 131072
+
+
+def _preflight_disk(work_dir, total_tokens, vocab_size):
+    if total_tokens <= 0 or vocab_size <= 0:
+        return
+    need_bytes = int(total_tokens) * int(vocab_size) * 2
+    margin = max(need_bytes // 4, min(need_bytes, 64 << 20))
+    required = need_bytes + margin
+    try:
+        free_bytes = shutil.disk_usage(work_dir).free
+    except OSError:
+        return
+    if required > free_bytes:
+        need_gib = required / (1 << 30)
+        free_gib = free_bytes / (1 << 30)
+        raise ActuatorRefusal(
+            f"The MLX quantized comparison needs about {need_gib:.2f} GiB of temporary disk "
+            f"space in {work_dir} to cache float16 reference logits for {total_tokens:,} tokens "
+            f"(vocab {vocab_size:,}), but only {free_gib:.2f} GiB is free. Free disk space or "
+            f"lower --context and try again.",
+            code="disk_full",
+            facts={
+                "dir": str(work_dir),
+                "need_gib": round(need_gib, 2),
+                "free_gib": round(free_gib, 2),
+                "tokens": int(total_tokens),
+                "vocab_size": int(vocab_size),
+            },
+        )
+
+
+def _eos_ids(tokenizer):
+    eos = list(getattr(tokenizer, "eos_token_ids", None) or ())
+    if not eos:
+        single = getattr(tokenizer, "eos_token_id", None)
+        if isinstance(single, int):
+            eos = [single]
+    return eos
+
+
+def _resolve_template_kwargs(tokenizer, prompts, texts, template_kwargs):
+    if template_kwargs is not None:
+        return dict(template_kwargs)
+    if not any(isinstance(p, list) for p in prompts):
+        return None
+    tpl = getattr(tokenizer, "chat_template", None)
+    if isinstance(tpl, dict):
+        tpl = tpl.get("default")
+    if not tpl:
+        return None
+    supports_thinking = False
+    try:
+        from actuator.adapters.trl.appliance import reads_thinking
+
+        supports_thinking = reads_thinking(tpl)
+    except Exception:
+        supports_thinking = "enable_thinking" in str(tpl)
+    if not supports_thinking:
+        return None
+    has_think_tags = any("<think>" in str(t) for t in texts) or any(
+        isinstance(p, list) and any("<think>" in str(m.get("content", "")) for m in p if isinstance(m, dict))
+        for p in prompts
+    )
+    return {"enable_thinking": False} if not has_think_tags else None
+
+
+def _render_rollout_prompt(tokenizer, prompt, template_kwargs=None):
+    if isinstance(prompt, str):
+        return prompt, False
+    if isinstance(prompt, list):
+        if not prompt:
+            return "", False
+        if getattr(tokenizer, "chat_template", None) is not None and hasattr(
+            tokenizer, "apply_chat_template"
+        ):
+            kwargs = dict(template_kwargs or {})
+            try:
+                return (
+                    str(
+                        tokenizer.apply_chat_template(
+                            prompt,
+                            tokenize=False,
+                            add_generation_prompt=True,
+                            **kwargs,
+                        )
+                    ),
+                    True,
+                )
+            except TypeError:
+                return (
+                    str(
+                        tokenizer.apply_chat_template(
+                            prompt,
+                            tokenize=False,
+                            add_generation_prompt=True,
+                        )
+                    ),
+                    True,
+                )
+        return (
+            "\\n".join(
+                str(m.get("content", ""))
+                for m in prompt
+                if isinstance(m, dict) and str(m.get("content", "")).strip()
+            ),
+            False,
+        )
+    return str(prompt or ""), False
+
+
+def _rollout_mlx(
+    model,
+    tokenizer,
+    prompts,
+    rollout_tokens,
+    *,
+    kv_bits=None,
+    use_batch=True,
+    context=None,
+    speed=False,
+    template_kwargs=None,
+):
+    sampler = make_sampler(temp=0.0)
+    n = len(prompts)
+    token_seqs = [[] for _ in range(n)]
+    texts = [""] * n
+    stopped = [True] * n
+    active = []
+    bos = getattr(tokenizer, "bos_token", None)
+    for idx, prompt in enumerate(prompts):
+        text, templated = _render_rollout_prompt(tokenizer, prompt, template_kwargs=template_kwargs)
+        if not text:
+            continue
+        add_special = (not templated) and (bos is None or not text.startswith(bos))
+        ids = tokenizer.encode(text, add_special_tokens=add_special)
+        room = min(rollout_tokens, context - len(ids)) if context else rollout_tokens
+        if room <= 0:
+            stopped[idx] = False
+            continue
+        active.append((idx, text, ids, room))
+
+    prompt_tps_samples = []
+    gen_tps_samples = []
+
+    if use_batch and kv_bits is None and len(active) > 1:
+        try:
+            from mlx_lm.generate import BatchGenerator
+        except Exception:
+            BatchGenerator = None
+        if BatchGenerator is not None:
+            eos = _eos_ids(tokenizer)
+            batch_cap = min(8, len(active))
+            gen = BatchGenerator(
+                model,
+                stop_tokens=[[t] for t in eos],
+                sampler=sampler,
+                completion_batch_size=batch_cap,
+                prefill_batch_size=batch_cap,
+            )
+            try:
+                uids = gen.insert([item[2] for item in active], [item[3] for item in active])
+                tok_lists = {uid: [] for uid in uids}
+                reasons = {uid: None for uid in uids}
+                with gen.stats() as st:
+                    while responses := gen.next_generated():
+                        for resp in responses:
+                            if resp.finish_reason is not None:
+                                reasons[resp.uid] = resp.finish_reason
+                            if resp.finish_reason != "stop":
+                                tok_lists[resp.uid].append(int(resp.token))
+                if speed:
+                    if st.prompt_time > 0 and st.prompt_tokens > 0:
+                        prompt_tps_samples.append(float(st.prompt_tokens / st.prompt_time))
+                    if st.generation_tps > 0:
+                        gen_tps_samples.append(float(st.generation_tps))
+            finally:
+                gen.close()
+            for (idx, _pt, _ids, _room), uid in zip(active, uids):
+                seq = tok_lists[uid]
+                token_seqs[idx] = seq
+                texts[idx] = tokenizer.decode(seq)
+                stopped[idx] = reasons[uid] == "stop"
+            return (
+                token_seqs,
+                texts,
+                stopped,
+                (sum(prompt_tps_samples) / len(prompt_tps_samples)) if prompt_tps_samples else None,
+                (sum(gen_tps_samples) / len(gen_tps_samples)) if gen_tps_samples else None,
+            )
+
+    stream_kwargs = {"kv_bits": int(kv_bits), "quantized_kv_start": 0} if kv_bits is not None else {}
+    for idx, _prompt_text, ids, room in active:
+        seq = []
+        reason = None
+        last_resp = None
+        for resp in mlx_lm.stream_generate(
+            model,
+            tokenizer,
+            prompt=ids,
+            max_tokens=room,
+            sampler=sampler,
+            **stream_kwargs,
+        ):
+            last_resp = resp
+            reason = resp.finish_reason
+            if resp.finish_reason != "stop":
+                seq.append(int(resp.token))
+        token_seqs[idx] = seq
+        texts[idx] = tokenizer.decode(seq)
+        stopped[idx] = reason == "stop"
+        if speed and last_resp is not None:
+            if getattr(last_resp, "prompt_tps", 0.0) > 0:
+                prompt_tps_samples.append(float(last_resp.prompt_tps))
+            if getattr(last_resp, "generation_tps", 0.0) > 0:
+                gen_tps_samples.append(float(last_resp.generation_tps))
+
+    return (
+        token_seqs,
+        texts,
+        stopped,
+        (sum(prompt_tps_samples) / len(prompt_tps_samples)) if prompt_tps_samples else None,
+        (sum(gen_tps_samples) / len(gen_tps_samples)) if gen_tps_samples else None,
+    )
+
+
+def _run_reference(spec, work_dir):
+    model_path = spec["model"]
+    texts = spec["texts"]
+    prompts = spec["prompts"]
+    max_tokens = int(spec["max_tokens_per_row"])
+    rollout_tokens = int(spec["rollout_tokens"])
+    kv_bits = spec.get("kv_bits")
+    template_kwargs = spec.get("template_kwargs")
+
+    model, tokenizer = mlx_lm.load(model_path)
+    ctx = _context(model_path)
+    eff_max = min(max_tokens, ctx) if ctx else max_tokens
+    resolved_tkw = _resolve_template_kwargs(tokenizer, prompts, texts, template_kwargs)
+
+    tokenized_rows = []
+    for idx, text in enumerate(texts):
+        ids = list(tokenizer.encode(str(text)))
+        if eff_max and len(ids) > eff_max:
+            ids = ids[:eff_max]
+        if len(ids) < 2:
+            continue
+        tokenized_rows.append((idx, ids))
+
+    _preflight_disk(
+        work_dir,
+        sum(len(ids) - 1 for _, ids in tokenized_rows),
+        _vocab_size(model_path, tokenizer),
+    )
+
+    row_records = []
+    ref_nll_sum = 0.0
+    total_tokens = 0
+    for idx, ids in tokenized_rows:
+        inp = mx.array([ids[:-1]], dtype=mx.int32)
+        targets = mx.array(ids[1:], dtype=mx.int32)
+        logits = model(inp)[0].astype(mx.float32)
+        finite = mx.all(mx.isfinite(logits))
+        mx.eval(finite)
+        if not bool(finite.item()):
+            raise ActuatorRefusal(
+                f"The MLX quantized comparison stopped: 16-bit reference produced non-finite "
+                f"logits on evaluation row {idx}.",
+                code="runtime_failed",
+                facts={"runtime": "mlx", "stage": "reference", "row": idx},
+            )
+        # Compute reference NLL directly in float32 BEFORE rounding/saving shift-normalized
+        # logits to float16 on disk.
+        logp = nn.log_softmax(logits, axis=-1)
+        picked = mx.take_along_axis(logp, targets[:, None], axis=-1).squeeze(-1)
+        row_nll = float((-mx.sum(picked)).item())
+        if not math.isfinite(row_nll):
+            raise ActuatorRefusal(
+                f"The MLX quantized comparison stopped: 16-bit reference produced non-finite NLL "
+                f"on evaluation row {idx}.",
+                code="runtime_failed",
+                facts={"runtime": "mlx", "stage": "reference", "row": idx},
+            )
+        shifted = (logits - mx.max(logits, axis=-1, keepdims=True)).astype(mx.float16)
+        mx.eval(shifted)
+        npy_path = work_dir / f"ref_row_{idx:04d}.npy"
+        mx.save(str(npy_path), shifted)
+        n_tok = len(ids) - 1
+        ref_nll_sum += row_nll
+        total_tokens += n_tok
+        row_records.append({"file": npy_path.name, "ids": ids})
+        # Each row's logits (tokens x vocabulary, float32) differ in size from the last, so MLX's
+        # buffer cache keeps every one unless it is released: 36 GB for 32 rows of a 0.6B model.
+        del inp, targets, logits, finite, logp, picked, shifted
+        if hasattr(mx, "clear_cache"):
+            mx.clear_cache()
+
+    ref_seqs, ref_texts, ref_eos, _, _ = _rollout_mlx(
+        model,
+        tokenizer,
+        prompts,
+        rollout_tokens,
+        kv_bits=None,
+        use_batch=(kv_bits is None),
+        context=ctx,
+        speed=False,
+        template_kwargs=resolved_tkw,
+    )
+    if hasattr(mx, "clear_cache"):
+        mx.clear_cache()
+    return {
+        "dtype": _detect_dtype(model_path),
+        "rows": row_records,
+        "ref_nll_sum": ref_nll_sum,
+        "total_tokens": total_tokens,
+        "template_kwargs": resolved_tkw,
+        "rollout_tokens": ref_seqs,
+        "rollout_texts": ref_texts,
+        "rollout_eos": ref_eos,
+    }
+
+
+def _run_quantized(spec, work_dir):
+    model_path = spec["model"]
+    ref_meta = json.loads((work_dir / "ref_meta.json").read_text(encoding="utf-8"))
+    prompts = spec["prompts"]
+    rollout_tokens = int(spec["rollout_tokens"])
+    kv_bits = spec.get("kv_bits")
+    speed = bool(spec.get("speed", True))
+    resolved_tkw = ref_meta.get("template_kwargs", spec.get("template_kwargs"))
+
+    model, tokenizer = mlx_lm.load(model_path)
+    ctx = _context(model_path)
+
+    kld_sum = 0.0
+    q_nll_sum = 0.0
+    top1_matches = 0
+    total_tokens = 0
+    prefill_tokens = 0
+    prefill_seconds = 0.0
+
+    for row_idx, record in enumerate(ref_meta["rows"]):
+        ids = record["ids"]
+        npy_path = work_dir / record["file"]
+        inp = mx.array([ids[:-1]], dtype=mx.int32)
+        targets = mx.array(ids[1:], dtype=mx.int32)
+        t0 = time.perf_counter()
+        q_logits = model(inp)[0].astype(mx.float32)
+        mx.eval(q_logits)
+        t1 = time.perf_counter()
+        prefill_tokens += len(ids) - 1
+        prefill_seconds += max(0.0, t1 - t0)
+
+        ref_shifted = mx.load(str(npy_path)).astype(mx.float32)
+        q_fin = mx.all(mx.isfinite(q_logits))
+        r_fin = mx.all(mx.isfinite(ref_shifted))
+        mx.eval(q_fin, r_fin)
+        if not bool(q_fin.item()) or not bool(r_fin.item()):
+            raise ActuatorRefusal(
+                f"The MLX quantized comparison stopped: non-finite logits encountered on "
+                f"evaluation row {row_idx}.",
+                code="runtime_failed",
+                facts={"runtime": "mlx", "stage": "quantized", "row": row_idx},
+            )
+        ref_logp = nn.log_softmax(ref_shifted, axis=-1)
+        q_logp = nn.log_softmax(q_logits, axis=-1)
+        p_ref = mx.exp(ref_logp)
+        kld_tok = mx.sum(p_ref * (ref_logp - q_logp), axis=-1)
+        q_picked = mx.take_along_axis(q_logp, targets[:, None], axis=-1).squeeze(-1)
+        top_eq = mx.sum(mx.argmax(ref_logp, axis=-1) == mx.argmax(q_logp, axis=-1))
+        kld_val = mx.sum(kld_tok)
+        q_nll_val = -mx.sum(q_picked)
+        mx.eval(kld_val, q_nll_val, top_eq)
+
+        row_kld = float(kld_val.item())
+        row_q_nll = float(q_nll_val.item())
+        if not (math.isfinite(row_kld) and math.isfinite(row_q_nll)):
+            raise ActuatorRefusal(
+                f"The MLX quantized comparison stopped: non-finite KLD or NLL on evaluation "
+                f"row {row_idx}.",
+                code="runtime_failed",
+                facts={"runtime": "mlx", "stage": "quantized", "row": row_idx},
+            )
+        kld_sum += row_kld
+        q_nll_sum += row_q_nll
+        top1_matches += int(top_eq.item())
+        total_tokens += len(ids) - 1
+        try:
+            npy_path.unlink()
+        except OSError:
+            pass
+        del inp, targets, q_logits, ref_shifted, q_fin, r_fin, ref_logp, q_logp, p_ref, kld_tok, q_picked, top_eq, kld_val, q_nll_val
+        if hasattr(mx, "clear_cache"):
+            mx.clear_cache()
+
+    q_seqs, q_texts, q_eos, prompt_tps, gen_tps = _rollout_mlx(
+        model,
+        tokenizer,
+        prompts,
+        rollout_tokens,
+        kv_bits=kv_bits,
+        use_batch=(kv_bits is None),
+        context=ctx,
+        speed=speed,
+        template_kwargs=resolved_tkw,
+    )
+    if speed and prompt_tps is None and prefill_seconds > 0 and prefill_tokens > 0:
+        prompt_tps = float(prefill_tokens / prefill_seconds)
+    if hasattr(mx, "clear_cache"):
+        mx.clear_cache()
+
+    if total_tokens <= 0:
+        raise ActuatorRefusal(
+            "The MLX quantized comparison scored zero tokens.",
+            code="runtime_failed",
+            facts={"runtime": "mlx", "stage": "quantized"},
+        )
+    # Use the exact float32 reference NLL computed before float16 logit caching.
+    ref_nll_sum = float(ref_meta["ref_nll_sum"])
+    raw_kld_mean = kld_sum / total_tokens
+    mean_nll_ref = ref_nll_sum / total_tokens
+    mean_nll_q = q_nll_sum / total_tokens
+    top_agreement = top1_matches / total_tokens
+    if not all(
+        math.isfinite(v)
+        for v in (raw_kld_mean, mean_nll_ref, mean_nll_q, top_agreement)
+    ):
+        raise ActuatorRefusal(
+            "The MLX quantized comparison produced non-finite aggregate metrics.",
+            code="runtime_failed",
+            facts={"runtime": "mlx", "stage": "quantized"},
+        )
+    kld_mean = max(0.0, raw_kld_mean)
+    ppl_ref = math.exp(min(mean_nll_ref, 80.0))
+    ppl_q = math.exp(min(mean_nll_q, 80.0))
+    delta_ppl = ppl_q - ppl_ref
+    if not all(math.isfinite(v) for v in (kld_mean, ppl_ref, ppl_q, delta_ppl)):
+        raise ActuatorRefusal(
+            "The MLX quantized comparison produced non-finite perplexity metrics.",
+            code="runtime_failed",
+            facts={"runtime": "mlx", "stage": "quantized"},
+        )
+    return {
+        "dtype": _detect_dtype(model_path),
+        "kld_mean": kld_mean,
+        "delta_ppl": delta_ppl,
+        "ppl_ref": ppl_ref,
+        "ppl_quant": ppl_q,
+        "top_token_agreement": top_agreement,
+        "tokens_scored": total_tokens,
+        "rows_scored": len(ref_meta["rows"]),
+        "reference_logit_cache_dtype": "float16",
+        "template_kwargs": resolved_tkw,
+        "rollout_tokens": q_seqs,
+        "rollout_texts": q_texts,
+        "rollout_eos": q_eos,
+        "prompt_tokens_per_second": prompt_tps if speed else None,
+        "generated_tokens_per_second": gen_tps if speed else None,
+    }
+
+
+def main():
+    spec_path = Path(sys.argv[1])
+    out_path = Path(sys.argv[2])
+    work_dir = Path(sys.argv[3])
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    # MLX keeps freed buffers for reuse up to its memory limit (45.6 GiB on a 48 GB Mac);
+    # rows and replies of every length make each buffer a new size, so without a bound the
+    # cache, not the model, fills the Mac. 1 GiB keeps reuse and leaves the rest.
+    if hasattr(mx, "set_cache_limit"):
+        mx.set_cache_limit(1 << 30)
+    if spec["stage"] == "reference":
+        result = _run_reference(spec, work_dir)
+    else:
+        result = _run_quantized(spec, work_dir)
+    out_path.write_text(json.dumps(result, allow_nan=False), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        from actuator.errors import ActuatorRefusal, plain_error, refusal_record
+
+        if isinstance(exc, ActuatorRefusal):
+            print(
+                json.dumps({"refused": str(exc), "refusal": refusal_record(exc)}),
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        sentence = plain_error(exc)
+        if sentence is None:
+            raise
+        print(json.dumps({"refused": sentence, "refusal": refusal_record(exc)}), file=sys.stderr)
+        sys.exit(2)
+"""
+
+
+def _run_quant_child(spec: Mapping[str, Any], work_dir: Path) -> dict[str, Any]:
+    """Execute :data:`_QUANT_CHILD` in an isolated Python child process."""
+    env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
+    stage = str(spec["stage"])
+    spec_file = work_dir / f"{stage}_spec.json"
+    out_file = work_dir / f"{stage}_out.json"
+    spec_file.write_text(json.dumps(spec), encoding="utf-8")
+    done = subprocess.run(
+        [sys.executable, "-c", _QUANT_CHILD, str(spec_file), str(out_file), str(work_dir)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    if done.returncode != 0:
+        lines = done.stderr.strip().splitlines()
+        try:
+            payload = json.loads(lines[-1]) if lines else {}
+            sentence = payload["refused"]
+            record = payload.get("refusal") or {}
+        except (ValueError, TypeError, KeyError, AttributeError):
+            sentence, record = None, {}
+        if sentence is not None:
+            raise ActuatorRefusal(
+                sentence,
+                code=record.get("code"),
+                facts=record.get("facts"),
+                remedies=record.get("remedies", ()),
+            )
+        raise ActuatorDefect(
+            f"mlx-lm quantized comparison ({stage}) exited {done.returncode}; stderr ends: "
+            f"{done.stderr[-2000:]}"
+        )
+    return dict(json.loads(out_file.read_text(encoding="utf-8")))
+
+
+def _preflight_mlx_logit_cache(
+    work_dir: Path,
+    model_path: str | Path,
+    texts: Sequence[str],
+    max_tokens_per_row: int,
+) -> None:
+    """Fast disk-space preflight before spawning the MLX reference child process."""
+    vocab_size = 131072
+    cfg_path = Path(model_path) / "config.json"
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+            vs = text_cfg.get("vocab_size") or cfg.get("vocab_size")
+            if isinstance(vs, int) and vs > 0:
+                vocab_size = vs
+        except (OSError, ValueError):
+            pass
+    est_tokens = sum(min(int(max_tokens_per_row), max(1, len(t) // 4)) for t in texts)
+    if est_tokens <= 0:
+        return
+    need_bytes = est_tokens * vocab_size * 2
+    margin = max(need_bytes // 4, min(need_bytes, 64 << 20))
+    required = need_bytes + margin
+    try:
+        free_bytes = shutil.disk_usage(work_dir).free
+    except OSError:
+        return
+    if required > free_bytes:
+        need_gib = required / (1 << 30)
+        free_gib = free_bytes / (1 << 30)
+        raise ActuatorRefusal(
+            f"The MLX quantized comparison needs about {need_gib:.2f} GiB of temporary disk "
+            f"space in {work_dir} to cache float16 reference logits (vocab {vocab_size:,}), "
+            f"but only {free_gib:.2f} GiB is free. Free disk space or lower --context and try "
+            f"again.",
+            code="disk_full",
+            facts={
+                "dir": str(work_dir),
+                "need_gib": round(need_gib, 2),
+                "free_gib": round(free_gib, 2),
+                "vocab_size": vocab_size,
+            },
+        )
+
+
+def judge_quantized_mlx(
+    reference_path: str | Path,
+    quantized_path: str | Path,
+    texts: Sequence[str],
+    prompts: Sequence[str | Sequence[Mapping[str, Any]]],
+    *,
+    max_tokens_per_row: int = 512,
+    rollout_tokens: int = 32,
+    kv_bits: int | None = None,
+    speed: bool = True,
+    template_kwargs: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compare a quantized MLX model against a 16-bit reference on the same texts and prompts.
+
+    Runs the reference pass and the quantized pass in separate isolated child processes so
+    reference and quantized weights never coexist in Apple Silicon unified memory. Reference
+    NLL is computed directly in float32 before shift-normalized reference logits are cached to
+    disk in float16 (``reference_logit_cache_dtype: "float16"``) for float32 KLD and
+    ``top_token_agreement`` scoring, paired with greedy rollout divergence
+    (``divergence_at_32``), EOS/repetition-loop ``sanity``, and measured throughput.
+    """
+    import importlib.util
+
+    from actuator.errors import install_command
+    from actuator.eval.quantized import (
+        MAX_KLD_CONTEXT,
+        compute_rollout_divergence,
+        evaluate_rollout_sanity,
+    )
+
+    if importlib.util.find_spec("mlx") is None or importlib.util.find_spec("mlx_lm") is None:
+        raise ActuatorRefusal(
+            "The MLX quantized comparison needs mlx-lm on Apple Silicon: "
+            f"{install_command('mlx')}",
+            code="engine_missing",
+            facts={"runtime": "mlx"},
+            remedies=({"command": install_command("mlx")},),
+        )
+
+    if kv_bits is not None and (
+        not isinstance(kv_bits, int) or isinstance(kv_bits, bool) or kv_bits not in (4, 8)
+    ):
+        raise ActuatorRefusal(
+            f"MLX KV-cache quantization accepts 4 or 8 bits, not {kv_bits!r}.",
+            code="compat_conflict",
+            facts={"runtime": "mlx", "kv_bits": kv_bits},
+        )
+    if max_tokens_per_row < 2:
+        raise ActuatorRefusal(
+            f"max_tokens_per_row must be at least 2, got {max_tokens_per_row}."
+        )
+    if rollout_tokens < 1:
+        raise ActuatorRefusal(f"rollout_tokens must be at least 1, got {rollout_tokens}.")
+    text_list = [str(t) for t in texts if str(t).strip()]
+    if not text_list:
+        raise ActuatorRefusal("The MLX quantized comparison needs at least one non-empty text.")
+    prompt_list: list[str | list[dict[str, Any]]] = []
+    for p in prompts:
+        if isinstance(p, str):
+            if p.strip():
+                prompt_list.append(p)
+        elif isinstance(p, Sequence):
+            turns = [dict(turn) for turn in p if isinstance(turn, Mapping)]
+            if turns:
+                prompt_list.append(turns)
+    capped_tokens = min(int(max_tokens_per_row), MAX_KLD_CONTEXT)
+    tkw = dict(template_kwargs) if template_kwargs is not None else None
+
+    ref_resolved = _resolve_mlx_model(reference_path)
+    quant_resolved = _resolve_mlx_model(quantized_path)
+
+    with tempfile.TemporaryDirectory(prefix="actuator-mlx-quant-") as tmp:
+        work = Path(tmp)
+        _preflight_mlx_logit_cache(work, ref_resolved, text_list, capped_tokens)
+        ref_out = _run_quant_child(
+            {
+                "stage": "reference",
+                "model": ref_resolved,
+                "texts": text_list,
+                "prompts": prompt_list,
+                "max_tokens_per_row": capped_tokens,
+                "rollout_tokens": int(rollout_tokens),
+                "kv_bits": kv_bits,
+                "template_kwargs": tkw,
+            },
+            work,
+        )
+        if not ref_out.get("rows"):
+            raise ActuatorRefusal(
+                "The MLX quantized comparison found no text long enough to score (at least 2 tokens)."
+            )
+        (work / "ref_meta.json").write_text(
+            json.dumps(ref_out, allow_nan=False), encoding="utf-8"
+        )
+        quant_out = _run_quant_child(
+            {
+                "stage": "quantized",
+                "model": quant_resolved,
+                "prompts": prompt_list,
+                "rollout_tokens": int(rollout_tokens),
+                "kv_bits": kv_bits,
+                "speed": bool(speed),
+                "template_kwargs": ref_out.get("template_kwargs", tkw),
+            },
+            work,
+        )
+
+    kld_mean = float(quant_out["kld_mean"])
+    delta_ppl = float(quant_out["delta_ppl"])
+    ppl_ref = float(quant_out["ppl_ref"])
+    ppl_quant = float(quant_out["ppl_quant"])
+    top_agreement = float(quant_out["top_token_agreement"])
+    if not all(math.isfinite(v) for v in (kld_mean, delta_ppl, ppl_ref, ppl_quant, top_agreement)):
+        raise ActuatorRefusal(
+            "The MLX quantized comparison produced non-finite metrics.",
+            code="runtime_failed",
+            facts={"runtime": "mlx"},
+        )
+
+    divergence = compute_rollout_divergence(
+        ref_out.get("rollout_tokens") or (),
+        quant_out.get("rollout_tokens") or (),
+        rollout_tokens=int(rollout_tokens),
+    )
+    sanity = evaluate_rollout_sanity(
+        ref_out.get("rollout_texts") or (),
+        quant_out.get("rollout_texts") or (),
+        eos_ref=ref_out.get("rollout_eos"),
+        eos_quant=quant_out.get("rollout_eos"),
+        rollout_tokens=int(rollout_tokens),
+    )
+    return {
+        "runtime": "mlx",
+        "type": quant_out.get("dtype"),
+        "kld_mean": kld_mean,
+        "delta_ppl": delta_ppl,
+        "ppl_ref": ppl_ref,
+        "ppl_quant": ppl_quant,
+        "top_token_agreement": top_agreement,
+        "tokens_scored": int(quant_out["tokens_scored"]),
+        "rows": int(quant_out["rows_scored"]),
+        "max_tokens_per_row": capped_tokens,
+        "kv_bits": kv_bits,
+        "reference_logit_cache_dtype": "float16",
+        "template_kwargs": quant_out.get("template_kwargs", ref_out.get("template_kwargs", tkw)),
+        "divergence_at_32": divergence,
+        "sanity": sanity,
+        "prompt_tokens_per_second": quant_out.get("prompt_tokens_per_second"),
+        "generated_tokens_per_second": quant_out.get("generated_tokens_per_second"),
+    }

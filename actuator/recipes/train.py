@@ -52,7 +52,16 @@ from actuator.data.rows import (
 )
 from actuator.errors import ActuatorRefusal, install_command
 from actuator.eval.heldout import MIN_HELDOUT_ROWS, held_back, recommend_split
-from actuator.eval.spec import HELDOUT, is_pack, judge_target
+from actuator.eval.spec import (
+    EPISTEMIC,
+    HELDOUT,
+    SAFETY,
+    eval_unscored,
+    format_canary_suites,
+    is_pack,
+    judge_target,
+    normalize_canary_suites,
+)
 from actuator.recipes import hardware, named
 from actuator.recipes.pipeline import local_dataset_path, looks_like_local_dataset_path
 from actuator.recipes.schema import (
@@ -82,7 +91,10 @@ __all__ = [
     "settings",
 ]
 
-GOALS = ("auto", *GOAL_KINDS)  # --goal: auto, or a goal the data step's one table names
+_GOAL_MAP = {**GOAL_KINDS, "circuit-breaker": "circuit_breaker"}
+GOALS = ("auto", *GOAL_KINDS, "circuit-breaker")  # --goal: auto, or a goal the data step's one table names
+_CIRCUIT_BREAKER_STEPS = 80
+_CIRCUIT_BREAKER_STEPS_WHY = "80 optimizer steps for LoRA Circuit Breaker representation rerouting"
 _AUTO = {"preference": "dpo", "unpaired-preference": "kto", "prompt-only": "grpo", "tasks": "grpo"}
 """--goal auto: the data step's shape -> the method; every other shape trains SFT."""
 _RULE = (
@@ -173,6 +185,7 @@ _PLAIN_GOAL = {
     "preference": "learning from preference pairs",
     "distill": "learning from a teacher model",
     "reward": "learning to score answers (a reward model)",
+    "circuit-breaker": "hardening safety guardrails (circuit breaker)",
 }
 GOAL_WORDS = {"auto": "chosen from your examples", **_PLAIN_GOAL}
 """Each ``--goal`` in plain words, as the app lists them (``GET /v0/train/options``)."""
@@ -242,9 +255,19 @@ def compile_train(
     too, where the split is cut but not written; left empty where the run reads no rows of its
     own (a managed environment).
     """
-    if (args.goal == "distill") != bool(args.teacher):
+    raw_method = getattr(args, "method", None)
+    effective_goal = args.goal
+    if raw_method:
+        norm_method = str(raw_method).strip().lower()
+        if args.goal not in ("auto", norm_method):
+            raise ActuatorRefusal(
+                f"--goal {args.goal} conflicts with --method {raw_method}: pass one of them. "
+                f"Nothing was written."
+            )
+        effective_goal = norm_method
+    if (effective_goal == "distill") != bool(args.teacher):
         raise ActuatorRefusal(
-            f"--goal {args.goal} with{'' if args.teacher else 'out'} --teacher: --teacher is "
+            f"--goal {effective_goal} with{'' if args.teacher else 'out'} --teacher: --teacher is "
             f"required by --goal distill and used by nothing else. Distillation trains toward "
             f"a frozen teacher, and a flag accepted and then ignored is a setting its author "
             f"believes is on. Nothing was written."
@@ -283,14 +306,115 @@ def compile_train(
     strict_eval = eval_mode == "strict"
     strict_gate = bool(getattr(args, "strict_gate", False))
     export_mode = getattr(args, "export_mode", None) or "adapter"
-    canary = bool(getattr(args, "canary", False))
+    canary_suites = normalize_canary_suites(getattr(args, "canary", None))
+    canary = bool(canary_suites)
+    safety_canary = bool(getattr(args, "safety_canary", False))
+    preserve_safety = bool(getattr(args, "preserve_safety", False))
+    safety_data = getattr(args, "safety_data", None)
+    if safety_data is not None and not preserve_safety:
+        raise ActuatorRefusal(
+            "--safety-data requires --preserve-safety. Pass --preserve-safety or remove "
+            "--safety-data. Nothing was written."
+        )
+    if safety_data is not None and not Path(str(safety_data)).expanduser().is_file():
+        raise ActuatorRefusal(
+            f"--safety-data {safety_data}: file not found. Provide an existing JSONL or JSON file. "
+            "Nothing was written."
+        )
     raw_eval = getattr(args, "eval", DEFAULT_EVAL) or DEFAULT_EVAL
     judge = getattr(args, "judge", None)
+    safety_audit = (
+        bool(getattr(args, "safety_audit", False))
+        or safety_canary
+        or preserve_safety
+        or ("safety" in canary_suites)
+    )
+    epistemic_explicit = bool(getattr(args, "epistemic", False))
+    epistemic = epistemic_explicit
     if judge_target(raw_eval) is not None:
         judge = judge or raw_eval
         eval_spec = DEFAULT_EVAL
     else:
-        eval_spec = raw_eval
+        eval_tokens = [tok.strip().lower() for tok in str(raw_eval).split(",") if tok.strip()]
+        if eval_tokens and all(tok in (SAFETY, EPISTEMIC) for tok in eval_tokens):
+            if SAFETY in eval_tokens:
+                safety_audit = True
+            if EPISTEMIC in eval_tokens:
+                epistemic = True
+                epistemic_explicit = True
+            eval_spec = DEFAULT_EVAL
+        else:
+            eval_spec = raw_eval
+
+    # Circuit Breaker runs single-process 1x-VRAM representation rerouting via disable_adapter()
+    # and uses in-process --eval fast / --safety-canary (or --no-eval), never strict or multi-GPU.
+    if _GOAL_MAP.get(effective_goal) == "circuit_breaker":
+        if eval_mode == "strict":
+            mode_flag = "--verify-export" if getattr(args, "verify_export", False) else "--eval strict"
+            raise ActuatorRefusal(
+                f"--method circuit-breaker cannot combine with {mode_flag}: Circuit Breaker runs "
+                "single-process 1x-VRAM representation rerouting and uses in-process --eval fast "
+                "with --safety-canary (or --no-eval). Drop --eval strict / --verify-export. "
+                "Nothing was written."
+            )
+        if gpus > 1:
+            raise ActuatorRefusal(
+                f"--method circuit-breaker cannot combine with --gpus {gpus}: Circuit Breaker runs "
+                "in a single process (1x VRAM via disable_adapter()) with in-process --eval fast / "
+                "--safety-canary. Pass --gpus 1 (or omit --gpus). Nothing was written."
+            )
+
+    # Honesty contract: requested in-process checks (canary, safety audit, epistemic) must be
+    # scored or refused loudly before loading any model weights.
+    if eval_mode != "fast":
+        mode_flag = (
+            "--no-eval"
+            if getattr(args, "no_eval", False)
+            else "--verify-export"
+            if getattr(args, "verify_export", False)
+            else f"--eval {eval_mode}"
+        )
+        if canary_suites:
+            c_flag = format_canary_suites(canary_suites)
+            msg = eval_unscored(
+                "canary check",
+                c_flag,
+                eval_mode,
+                mode_flag,
+                leave_mode=f"Leave out {mode_flag}",
+                leave_check=f"leave out {c_flag}",
+            )
+            if msg is not None:
+                raise ActuatorRefusal(f"{msg} Nothing was written.", code="canary_unscored")
+        if safety_audit:
+            s_flag = (
+                "--safety-canary"
+                if safety_canary
+                else "--preserve-safety"
+                if preserve_safety
+                else "--eval safety"
+            )
+            msg = eval_unscored(
+                "safety calibration check",
+                s_flag,
+                eval_mode,
+                mode_flag,
+                leave_mode=f"Leave out {mode_flag}",
+                leave_check=f"leave out {s_flag}",
+            )
+            if msg is not None:
+                raise ActuatorRefusal(f"{msg} Nothing was written.", code="canary_unscored")
+        if epistemic:
+            msg = eval_unscored(
+                "epistemic calibration check",
+                "--eval epistemic",
+                eval_mode,
+                mode_flag,
+                leave_mode=f"Leave out {mode_flag}",
+                leave_check="leave out --eval epistemic",
+            )
+            if msg is not None:
+                raise ActuatorRefusal(f"{msg} Nothing was written.", code="canary_unscored")
 
     # What was asked that the general engine makes and the Mac engine cannot
     # (adapters.mlx.MLX_CANNOT), as mlx_refusal takes it: train chooses the general engine for it
@@ -304,11 +428,12 @@ def compile_train(
     mac_lacks = [
         (MLX_CANNOT[name], flag, "leave out", flag)
         for name, flag, asked in (
-            ("canary", "--canary", canary and eval_mode == "fast"),
+            ("canary", format_canary_suites(canary_suites), canary and eval_mode == "fast"),
             *(
                 (name, f"--{name.replace('_', '-')}", getattr(args, name, None) is not None)
                 for name in ("preserve_kl", "replay_mix", "adaptive_kl")
             ),
+            ("preserve", "--agem", bool(getattr(args, "agem", False))),
             ("early_stop", "--early-stop", bool(getattr(args, "early_stop", False))),
             *(
                 (key, named.flag(f"training.{key}"), typed.get(f"training.{key}") not in (None, False))
@@ -317,8 +442,25 @@ def compile_train(
         )
         if asked
     ]
+    if preserve_safety:
+        mac_lacks.append(
+            ("anchor safety guardrails during training", "--preserve-safety", "leave out", "--preserve-safety")
+        )
+    if safety_audit and eval_mode == "fast" and not preserve_safety:
+        s_flag = "--safety-canary" if safety_canary else "--eval safety"
+        mac_lacks.append(("run the safety calibration check", s_flag, "leave out", s_flag))
+    if eval_mode == "fast" and "science" in canary_suites:
+        # --canary science runs paired epistemic calibration alongside the science canary
+        # (reusing its abstention/grounding completions); reflect it consistently in the recipe.
+        epistemic = True
+
+    if epistemic_explicit and eval_mode == "fast":
+        mac_lacks.append(
+            ("run the epistemic calibration check", "--eval epistemic", "leave out", "--eval epistemic")
+        )
     if getattr(args, "control", None) and not any(
-        flag in ("--preserve-kl", "--replay-mix", "--adaptive-kl") for _, flag, _, _ in mac_lacks
+        flag in ("--preserve-kl", "--replay-mix", "--adaptive-kl", "--preserve-safety", "--agem")
+        for _, flag, _, _ in mac_lacks
     ):
         mac_lacks.append((MLX_CANNOT["control"], "control", "leave out", "control"))  # SDK control=
     if eval_mode == "fast" and is_pack(eval_spec):
@@ -339,15 +481,15 @@ def compile_train(
         raw_data = []
 
     data = [_example(spec) for spec in raw_data]
-    shown = " and ".join(raw_data) if raw_data else str(managed_env or "")
+    shown = " and ".join(raw_data) if raw_data else str(managed_env or "safety-calibration")
     weights = _mix_weights(getattr(args, "mix_weights", None), len(data))
     columns = parse_columns(args.columns) if getattr(args, "columns", None) else None
-    goal = GOAL_KINDS.get(args.goal)
+    goal = _GOAL_MAP.get(effective_goal)
     locals_ = [local_dataset_path(spec) for spec in data]
     sources = [
-        validate(local, columns=columns, prefer=goal)
+        validate(local, columns=columns, prefer=None if goal == "circuit_breaker" else goal)
         if local is not None
-        else hub_validated(spec, columns=columns, prefer=goal)
+        else hub_validated(spec, columns=columns, prefer=None if goal == "circuit_breaker" else goal)
         for spec, local in zip(data, locals_, strict=True)
     ]
     if managed_env is not None and not sources:
@@ -360,6 +502,16 @@ def compile_train(
         unused: tuple[str, ...] = ()
         kind = "grpo"
         on_policy = False
+    elif goal == "circuit_breaker" and not sources:
+        rows = Validated(path=Path("safety-calibration"), sha256="", shape="prompt-completion", rows=[])
+        tasks = False
+        images = False
+        trl_rows = "circuit-breaker training runs on Actuator's PyTorch representation-rerouting trainer"
+        unused = ()
+        kind = "circuit_breaker"
+        on_policy = False
+        if eval_mode == "fast":
+            safety_audit = True
     else:
         shapes = {src.shape for src in sources}
         if len(shapes) > 1:
@@ -413,14 +565,17 @@ def compile_train(
         )
     if (
         managed_env is None
+        and kind != "circuit_breaker"
         and kind not in rows.methods
         and not (on_policy and rows.shape in _ON_POLICY_SHAPES)
     ):
         raise ActuatorRefusal(
-            f"Your data ({shown}) holds {_PLAIN_SHAPE[rows.shape]}, which --goal {args.goal} "
+            f"Your data ({shown}) holds {_PLAIN_SHAPE[rows.shape]}, which --goal {effective_goal} "
             f"cannot train on.{mapping} Let Actuator pick the method (--goal auto), or provide "
             f"matching data. Nothing was written."
         )
+    if kind == "circuit_breaker" and eval_mode == "fast":
+        safety_audit = True
     if images and kind != "sft":
         chose = "" if args.goal in ("auto", "sft") else f", not --goal {args.goal}"
         raise ActuatorRefusal(
@@ -484,6 +639,12 @@ def compile_train(
                     raise ActuatorRefusal(f"In {spec}: {problem}. Nothing was written.")
 
     full = bool(getattr(args, "full_finetuning", False))
+    if full and kind == "circuit_breaker":
+        raise ActuatorRefusal(
+            "--full-finetuning cannot combine with --goal circuit-breaker: Circuit Breaker trains "
+            "a LoRA adapter in 1x VRAM using disable_adapter() as its reference. Leave out "
+            "--full-finetuning. Nothing was written."
+        )
     if full:
         # What cannot combine with full weights, refused before anything is written, naming the
         # switch: a 4-bit base or a LoRA setting, typed or composed by a named recipe (the
@@ -616,6 +777,7 @@ def compile_train(
     skip_split = (
         eval_mode == "none"
         or (managed_env is not None and not sources)
+        or (kind == "circuit_breaker" and not sources)
         or (split_rec is not None and not split_rec.should_split)
         or unjudged
     )
@@ -636,7 +798,7 @@ def compile_train(
         )
 
     def _preview_dataset_spec() -> str | None:
-        if managed_env is not None and not sources:
+        if (managed_env is not None or kind == "circuit_breaker") and not sources:
             return None
         if len(data) == 1:
             return str(locals_[0].resolve()) if locals_[0] is not None else data[0]
@@ -682,7 +844,11 @@ def compile_train(
         dataset_target = (
             _preview_dataset_spec()
             if (dry_run or (skip_split and len(sources) == 1 and locals_[0] is not None and not system_prompt and not columns))
-            else (None if (managed_env is not None and not sources) else str(train_rows.resolve()))
+            else (
+                None
+                if ((managed_env is not None or kind == "circuit_breaker") and not sources)
+                else str(train_rows.resolve())
+            )
         )
         transform_block: dict[str, Any] = {"kind": kind}
         if dataset_target is not None:
@@ -690,6 +856,9 @@ def compile_train(
         preserve_block: list[dict[str, Any]] = []
         if eval_mode != "none" and not (skip_split and eval_spec == DEFAULT_EVAL):
             preserve_block = [{"probe": eval_spec, "setpoint": "no-regression"}]
+        canary_value: bool | str = (
+            True if canary_suites == ("general",) else ",".join(canary_suites)
+        )
         document: dict[str, Any] = {
             "run": {},
             "model": model,
@@ -698,7 +867,9 @@ def compile_train(
             "eval_mode": eval_mode,
             **({"strict_gate": True} if strict_gate else {}),
             **({"export_mode": export_mode} if export_mode != "adapter" else {}),
-            **({"canary": True} if canary else {}),
+            **({"canary": canary_value} if canary_suites else {}),
+            **({"safety_audit": True} if safety_audit else {}),
+            **({"epistemic": True} if epistemic else {}),
             **({"judge": judge} if judge else {}),
             "preserve": preserve_block,
         }
@@ -745,8 +916,39 @@ def compile_train(
             if key == "control" and engine == "mlx":
                 comments.append("control: omitted on MLX engine")
                 continue
-            _put(document, key, value)
+            _put(document, key, dict(value) if isinstance(value, Mapping) else value)
             comments.append(f"{key}={value}: {why}")
+        if preserve_safety and engine != "mlx":
+            ctrl_doc = dict(document.get("control") or {})
+            ctrl_doc["enabled"] = True
+            pres_doc = dict(ctrl_doc.get("preserve") or {})
+            pres_doc["safety_anchor"] = True
+            if safety_data is not None:
+                pres_doc["safety_dataset"] = str(Path(str(safety_data)).expanduser().resolve())
+            ctrl_doc["preserve"] = pres_doc
+            document["control"] = ctrl_doc
+            comments.append(
+                "control.preserve.safety_anchor=True: interleaves Safe-SFT safety KL anchoring "
+                "(--preserve-safety) and enables the paired 2x2 safety calibration audit"
+            )
+        if getattr(args, "agem", False):
+            if engine == "mlx":
+                raise ActuatorRefusal(
+                    mlx_refusal(
+                        [(MLX_CANNOT["preserve"], "--agem", "leave out", "--agem")],
+                        engine="Leave out --engine mlx",
+                        ends="Nothing was written.",
+                    )
+                )
+            ctrl_doc = dict(document.get("control") or {})
+            ctrl_doc["enabled"] = True
+            preserve_doc = dict(ctrl_doc.get("preserve") or {})
+            preserve_doc["project_conflicts"] = True
+            ctrl_doc["preserve"] = preserve_doc
+            document["control"] = ctrl_doc
+            comments.append(
+                "control.preserve.project_conflicts=True: A-GEM gradient conflict projection requested via --agem"
+            )
         defaults = training_defaults(kind, lora=not full, on_policy=on_policy)
         for key, (value, why) in defaults.items():
             if key not in typed:
@@ -2019,6 +2221,13 @@ def _compile_epochs(
         comments[:] = [c for c in comments if not c.startswith(f"{named.EPOCHS}=")]
         comments.append(
             f"budget.steps={_TASK_SET_STEPS}: {_TASK_SET_STEPS_WHY}"
+        )
+    if kind == "circuit_breaker" and "epochs" in budget and train_rows == 0:
+        budget.pop("epochs")
+        budget["steps"] = _CIRCUIT_BREAKER_STEPS
+        comments[:] = [c for c in comments if not c.startswith(f"{named.EPOCHS}=")]
+        comments.append(
+            f"budget.steps={_CIRCUIT_BREAKER_STEPS}: {_CIRCUIT_BREAKER_STEPS_WHY}"
         )
     if "epochs" in budget:
         epochs = budget.pop("epochs")

@@ -2,6 +2,7 @@
 // Copyright 2026 Iluvatar Labs
 
 import { Failure, focusWhenShown, Refusal, refusalTitle } from "../components/Refusal";
+import { compatNotes } from "../compat";
 import { Fragment, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { usePrimary, useApp } from "../context";
 import { commandLine, type InspectorTab } from "../components/Inspector";
@@ -53,7 +54,9 @@ const depthRank = (name: string) => {
 /** A goal in the server's own words (its option's `choice_words`), first letter capital. */
 function goalWords(goal: TrainOption | undefined, value: string): string {
   const said = goal?.choice_words?.[value];
-  return said ? said[0].toUpperCase() + said.slice(1) : words(value);
+  if (said) return said[0].toUpperCase() + said.slice(1);
+  if (value === "circuit-breaker" || value === "circuit_breaker") return "Circuit breaker (safety guardrails)";
+  return words(value);
 }
 
 interface SetupViewProps {
@@ -555,8 +558,8 @@ function ObjectiveWell({ draft, set }: { draft: SetupDraft; set: (n: string, v: 
             onChange={(e) => set(BIND.goal, e.target.value === goal.default ? undefined : e.target.value)}
           >
             {goal.choices.map((c) => (
-              <option key={c} value={c}>
-                {goalWords(goal, c) + (c === goal.default ? " (default)" : "")}
+              <option key={String(c)} value={String(c)}>
+                {goalWords(goal, String(c)) + (c === goal.default ? " (default)" : "")}
               </option>
             ))}
           </select>
@@ -1154,6 +1157,27 @@ function DepthRow({ draft, setDraft, preview }: { draft: SetupDraft; setDraft: D
   );
 }
 
+function canarySuitesOf(value: unknown): string[] {
+  if (value === true) return ["general"];
+  if (typeof value !== "string") return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of value.split(",")) {
+    const suite = raw.trim().toLowerCase();
+    if (suite && !seen.has(suite)) {
+      seen.add(suite);
+      out.push(suite);
+    }
+  }
+  return out;
+}
+
+function toggleCanarySuite(current: unknown, suite: string, enabled: boolean): string | undefined {
+  const suites = canarySuitesOf(current).filter((s) => s !== suite);
+  if (enabled) suites.push(suite);
+  return suites.length > 0 ? suites.join(",") : undefined;
+}
+
 function AdvancedGrid({
   draft,
   set,
@@ -1174,6 +1198,15 @@ function AdvancedGrid({
   const quant4 = preview?.plan?.quant_4bit ?? null;
   const adaptation = draft.values[BIND.fullFinetuning] === true ? "full" : quantOpt && draft.values[quantOpt.name] !== undefined ? "4bit" : "lora";
   const fields = ADVANCED_NAMES.map((n) => listed.get(n)).filter((o): o is TrainOption => Boolean(o));
+  const safetyCanaryOpt = listed.get("safety_canary") ?? null;
+  const scienceCanaryOpt = listed.get("science_canary") ?? null;
+  const canaryOpt = listed.get("canary") ?? null;
+  const canarySupportsScience = Boolean(
+    canaryOpt &&
+      canaryOpt.type !== "switch" &&
+      (!canaryOpt.choices || canaryOpt.choices.includes("science")),
+  );
+  const preserveSafetyOpt = listed.get("preserve_safety") ?? null;
   const gpuCount = doctor?.gpus?.length ?? 0;
 
   return (
@@ -1221,14 +1254,72 @@ function AdvancedGrid({
       )}
       {fields.map((o) => {
         const shownOpt = optionForMachine(o, doctor, catalog, draft.values[o.name]);
+        // Protect what it knew (A-GEM) is unavailable on the Mac (MLX) engine: disable turning it
+        // on while MLX is explicitly selected (if already on, keep enabled so it can be turned off
+        // while Run Preview shows the refusal).
+        const mlxBlocksAgem = o.name === "agem" && draft.values[BIND.engine] === "mlx" && draft.values[o.name] !== true;
         return (
-          <label key={o.name} className="adv-field" title={optionHelp(o)}>
+          <label
+            key={o.name}
+            className="adv-field"
+            title={mlxBlocksAgem ? "Not available with the Mac (MLX) engine. Leave Training engine on Default or choose TRL." : optionHelp(o)}
+          >
             <span>{optionLabel(o)}</span>
-            <SettingControl opt={shownOpt} value={draft.values[o.name]} onChange={(v) => set(o.name, v)} label={optionLabel(o)} />
+            <SettingControl opt={shownOpt} value={draft.values[o.name]} onChange={(v) => set(o.name, v)} label={optionLabel(o)} disabled={mlxBlocksAgem} />
             {everySetting && <code className="flag">{o.flag}</code>}
           </label>
         );
       })}
+      {safetyCanaryOpt && (
+        <label className="adv-field" title={optionHelp(safetyCanaryOpt)}>
+          <span>Safety &amp; Over-Refusal Audit</span>
+          <input
+            type="checkbox"
+            role="switch"
+            className="switch"
+            checked={draft.values[safetyCanaryOpt.name] === true}
+            onChange={(e) => set(safetyCanaryOpt.name, e.target.checked ? true : undefined)}
+          />
+          {everySetting && <code className="flag">{safetyCanaryOpt.flag}</code>}
+        </label>
+      )}
+      {(scienceCanaryOpt || canarySupportsScience) && (
+        <label className="adv-field" title={optionHelp(scienceCanaryOpt ?? canaryOpt!)}>
+          <span>Scientific Retention Check</span>
+          <input
+            type="checkbox"
+            role="switch"
+            className="switch"
+            checked={
+              scienceCanaryOpt
+                ? draft.values[scienceCanaryOpt.name] === true
+                : canarySuitesOf(draft.values[canaryOpt!.name]).includes("science")
+            }
+            onChange={(e) =>
+              scienceCanaryOpt
+                ? set(scienceCanaryOpt.name, e.target.checked ? true : undefined)
+                : set(
+                    canaryOpt!.name,
+                    toggleCanarySuite(draft.values[canaryOpt!.name], "science", e.target.checked),
+                  )
+            }
+          />
+          {everySetting && <code className="flag">{(scienceCanaryOpt ?? canaryOpt!).flag}</code>}
+        </label>
+      )}
+      {preserveSafetyOpt && (
+        <label className="adv-field" title={optionHelp(preserveSafetyOpt)}>
+          <span>Preserve Safety Guardrails</span>
+          <input
+            type="checkbox"
+            role="switch"
+            className="switch"
+            checked={draft.values[preserveSafetyOpt.name] === true}
+            onChange={(e) => set(preserveSafetyOpt.name, e.target.checked ? true : undefined)}
+          />
+          {everySetting && <code className="flag">{preserveSafetyOpt.flag}</code>}
+        </label>
+      )}
       <div className="adv-more">
         <button type="button" className="link" onClick={onAll}>
           Every Setting…
@@ -1270,6 +1361,9 @@ function RunPreview(
   const method = preview?.settings?.find((s) => /(^|\.)method$/.test(s.key))?.value;
 
   const pendingPreview = Boolean(preview && !preview.plan && !preview.recipe && !preview.refused && preview.command);
+  // The plan's own notes, then what the blocks' check found that does not stop the run (a costlier
+  // way, an order kept), in plain words; what stops it is the refusal below.
+  const notes = [...(plan?.notes ?? []), ...compatNotes(preview?.compatibility)];
 
   return (
     <aside className="run-preview" aria-label="Run preview">
@@ -1359,9 +1453,9 @@ function RunPreview(
         </div>
       </dl>
 
-      {plan?.notes && plan.notes.length > 0 && (
+      {notes.length > 0 && (
         <ul className="rp-notes">
-          {plan.notes.map((n) => (
+          {notes.map((n) => (
             <li key={n}>{n}</li>
           ))}
         </ul>
@@ -1422,7 +1516,7 @@ export function RunPlan({ job }: { job: JobSummary }) {
       </header>
       <div className="group">
         <div className="g-row">
-          <span className="g-label">Examples</span>
+          <span className="g-label">{job.kind === "convert" ? "Model" : "Examples"}</span>
           <span className="g-val truncate">{source}</span>
         </div>
         {entries.map(([k, v]) => {

@@ -49,7 +49,10 @@ from actuator.audit.receipt import (
     render_receipt,
     write_receipt,
 )
-from actuator.audit.shipgate import GateVerdict, apply_canary, ship_gate
+from actuator.audit.shipgate import (
+    GateVerdict,
+    ship_gate,
+)
 from actuator.data.rows import SUFFIXES, split_parts
 from actuator.errors import (
     ActuatorDefect,
@@ -67,6 +70,7 @@ from actuator.eval.spec import (
     REFUSALS,
     canary_as_check,
     canary_unscored,
+    eval_unscored,
     is_pack,
     lm_eval_task,
 )
@@ -112,6 +116,7 @@ __all__ = [
     "after_training",
     "baseline",
     "baseline_cache_dir",
+    "checkpoint_problem",
     "claim_run_dir",
     "download",
     "download_phase",
@@ -121,17 +126,19 @@ __all__ = [
     "looks_like_local_dataset_path",
     "mac_cannot",
     "measure_reference",
+    "random_state_ranks",
     "reference_cache_dir",
     "reference_was_cached",
     "refuse_before_spending",
     "refuse_unavailable_engine",
-    "unmade_check",
     "refuse_unresumable",
     "refuse_unscorable_rows",
     "run_measurement",
     "run_pipeline",
     "run_recipe",
+    "safetensors_tensors",
     "save_model_and_tokenizer",
+    "unmade_check",
     "validate_document",
     "whole_checkpoint",
 ]
@@ -406,34 +413,324 @@ def local_dataset_path(spec: str) -> Path | None:
 
 
 def whole_checkpoint(checkpoint: Path) -> bool:
-    """Return True when *checkpoint* contains a complete, readable ``trainer_state.json`` (and for
-    Mac MLX checkpoints, its adapter weights and ``adapter_config.json``)."""
+    """Whether *checkpoint* can be resumed from: :func:`checkpoint_problem` finds nothing."""
+    return checkpoint_problem(checkpoint) is None
+
+
+_TORN = "is cut short or empty"
+_ZIP_START, _ZIP_END, _ZIP_CENTRAL = b"PK\x03\x04", b"PK\x05\x06", b"PK\x01\x02"
+_ZIP_LARGE_LOCATOR, _ZIP_LARGE_END = b"PK\x06\x07", b"PK\x06\x06"
+
+
+def checkpoint_problem(checkpoint: Path) -> str | None:
+    """What makes the ``checkpoint-<step>`` folder *checkpoint* unfit to resume from, naming the
+    file (``"its optimizer.pt is cut short or empty"``), or ``None`` when it is whole.
+
+    Only a file the resume reads is judged, and only a file that is there, by its own format's
+    end, read from its first and last bytes (a checkpoint of many GiB is judged in milliseconds):
+    a file a save left torn makes the resume fail, so the checkpoint before it is the one to
+    resume from. A file the resume does without when it is absent is never asked for, so no
+    checkpoint that resumes is turned away.
+
+    ``trainer_state.json``, JSON holding a whole-number ``global_step``, is read by every resume
+    (transformers 5.17.0 ``trainer.py:1509``, ``:1639``; the Mac engine's,
+    ``adapters/mlx._resolve_resume``). A Mac engine checkpoint (``engine: mlx``) is then its
+    adapter file, a safetensors file holding at least one tensor, and ``adapter_config.json``, as
+    that resume refuses them otherwise; its optimizer state it reads only when whole, so a torn
+    one is no reason to skip it. Every other checkpoint is transformers' (TRL's trainers, with
+    PEFT 0.22.0 and accelerate 1.16.0 under FSDP2), read as its ``Trainer`` reads one:
+    ``config.json`` where there is one; the model's weights (:func:`_weights_problem`); the
+    optimizer and ``scheduler.pt`` only where both are there (``_load_optimizer_and_scheduler``);
+    ``scaler.pt`` where it is there; and the random state (:func:`_random_states`).
+    ``training_args.bin`` and the tokenizer's files are never read back, so not judged."""
+    state_file = checkpoint / "trainer_state.json"
     try:
-        state = json.loads((checkpoint / "trainer_state.json").read_text(encoding="utf-8"))
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return "its trainer_state.json is missing"
     except (OSError, ValueError):
-        return False
+        return "its trainer_state.json is unreadable"
     if not isinstance(state, dict):
-        return False
+        return "its trainer_state.json is unreadable"
+    step = state.get("global_step")
+    if type(step) is not int or step < 0:
+        return f"its trainer_state.json records no valid global_step ({step!r})"
     if state.get("engine") == "mlx":
-        adapter_name = str(state.get("adapter_file") or "adapters.safetensors")
-        return (checkpoint / adapter_name).is_file() and (checkpoint / "adapter_config.json").is_file()
-    return True
+        adapter = str(state.get("adapter_file") or "adapters.safetensors")
+        if not (checkpoint / adapter).is_file():
+            return f"its {adapter} is missing"
+        if not safetensors_tensors(checkpoint / adapter, longest_header=None):
+            return f"its {adapter} {_TORN}"
+        return _json_problem(checkpoint / "adapter_config.json", required=True)
+    fsdp = (checkpoint / "pytorch_model_fsdp.bin").is_file() or any(
+        "pytorch_model_fsdp" in child.name for child in checkpoint.iterdir() if child.is_dir()
+    )
+    problem = _json_problem(checkpoint / "config.json") or _weights_problem(checkpoint, fsdp=fsdp)
+    if problem is not None:
+        return problem
+    scheduler = checkpoint / "scheduler.pt"
+    optimizers = [checkpoint / "optimizer.pt"] if not fsdp else [
+        checkpoint / "optimizer.bin",
+        *sorted(checkpoint.glob("optimizer_0_rank*.bin")),
+        checkpoint / "optimizer_0",
+    ]
+    if scheduler.is_file() and (
+        (checkpoint / "optimizer.pt").is_file()
+        or (checkpoint / "optimizer.bin").is_file()
+        or any("optimizer" in child.name for child in checkpoint.iterdir() if child.is_dir())
+    ):
+        for read in (*optimizers, scheduler):
+            problem = _saved_problem(read)
+            if problem is not None:
+                return problem
+    problem = _saved_problem(checkpoint / "scaler.pt")
+    if problem is not None:
+        return problem
+    return _random_states(checkpoint)
+
+
+def _weights_problem(checkpoint: Path, *, fsdp: bool) -> str | None:
+    """The model's weights in *checkpoint*, judged where transformers 5.17.0 reads them on resume
+    (``Trainer._load_from_checkpoint``, ``trainer.py:3462-3589``), first match wins: an FSDP
+    checkpoint's own files (accelerate's ``load_fsdp_model``: ``pytorch_model_fsdp.bin``, per-rank
+    ``pytorch_model_fsdp_rank<k>.bin``, or the ``pytorch_model_fsdp_0`` folder); then
+    ``model.safetensors``, then ``pytorch_model.bin``; then a LoRA adapter, as PEFT's
+    ``load_adapter`` reads it (``adapter_config.json`` and ``adapter_model.safetensors``, else
+    ``adapter_model.bin``, in each adapter's own sub-folder where there are any, else in the
+    folder itself); then a sharded
+    model, its index (``model.safetensors.index.json``, else ``pytorch_model.bin.index.json``)
+    and every shard it names (``load_sharded_checkpoint``)."""
+    if fsdp:
+        for read in (
+            checkpoint / "pytorch_model_fsdp.bin",
+            *sorted(checkpoint.glob("pytorch_model_fsdp*_rank*.bin")),
+            checkpoint / "pytorch_model_fsdp_0",
+        ):
+            problem = _saved_problem(read)
+            if problem is not None:
+                return problem
+        return None
+    for single in ("model.safetensors", "pytorch_model.bin"):
+        if (checkpoint / single).is_file():
+            return _saved_problem(checkpoint / single)
+
+    def adapter(folder: Path) -> bool:
+        return any(
+            (folder / name).is_file()
+            for name in ("adapter_model.safetensors", "adapter_model.bin")
+        )
+
+    adapters = [child for child in sorted(checkpoint.iterdir()) if child.is_dir() and adapter(child)]
+    adapters = adapters or ([checkpoint] if adapter(checkpoint) else [])
+    for folder in adapters:
+        weights = folder / "adapter_model.safetensors"
+        if not weights.is_file():
+            weights = folder / "adapter_model.bin"
+        problem = _json_problem(folder / "adapter_config.json") or _saved_problem(weights)
+        if problem is not None and folder != checkpoint:
+            return problem.replace("its ", f"its {folder.name}/", 1)
+        if problem is not None:
+            return problem
+    if adapters:
+        return None
+    for index_name in ("model.safetensors.index.json", "pytorch_model.bin.index.json"):
+        index = checkpoint / index_name
+        if not index.is_file():
+            continue
+        try:
+            shards = json.loads(index.read_text(encoding="utf-8"))["weight_map"].values()
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return f"its {index_name} is unreadable"
+        for shard in sorted({str(name) for name in shards}):
+            if not (checkpoint / shard).is_file():
+                return f"its {index_name} names {shard}, which is missing"
+            problem = _saved_problem(checkpoint / shard)
+            if problem is not None:
+                return problem
+        return None
+    return None
+
+
+def _random_states(checkpoint: Path) -> str | None:
+    """The random state the resume reads, each file judged where it is there: ``rng_state.pth``
+    from a one-process save; from a save by several processes, each its own ``rng_state_<k>.pth``
+    (transformers 5.17.0 ``_save_rng_state``, ``trainer.py:3367-3370``, run by every process). One
+    that is missing is no reason to pass a checkpoint over: that process resumes without it, as
+    ``_load_rng_state`` does (``:3703-3711``, "Didn't find an RNG file", and it goes on)."""
+    numbered = random_state_ranks(checkpoint)
+    for read in [checkpoint / f"rng_state_{k}.pth" for k in numbered] or [
+        checkpoint / "rng_state.pth"
+    ]:
+        problem = _saved_problem(read)
+        if problem is not None:
+            return problem
+    return None
+
+
+def random_state_ranks(checkpoint: Path) -> list[int]:
+    """The process numbers ``k`` of the ``rng_state_<k>.pth`` files in *checkpoint*, in order: a
+    save by several processes writes one per process (none of them on one process)."""
+    return sorted(
+        int(name[len("rng_state_") : -len(".pth")])
+        for name in (child.name for child in checkpoint.glob("rng_state_*.pth"))
+        if name[len("rng_state_") : -len(".pth")].isdigit()
+    )
+
+
+def _json_problem(path: Path, *, required: bool = False) -> str | None:
+    """A JSON file the resume reads: unreadable when it is there and is not a JSON object."""
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return f"its {path.name} is missing" if required else None
+    except (OSError, ValueError):
+        return f"its {path.name} is unreadable"
+    return None if isinstance(parsed, dict) else f"its {path.name} is unreadable"
+
+
+def _saved_problem(path: Path) -> str | None:
+    """A file the resume reads, judged by its format when it is there (``None`` when absent): a
+    safetensors file (:func:`safetensors_tensors`), a folder of PyTorch's distributed checkpoint
+    (:func:`_distributed_whole`), else a file of ``torch.save`` (:func:`_torch_saved_whole`)."""
+    if path.is_dir():
+        if _distributed_whole(path):
+            return None
+        return (
+            f"its {path.name} folder was not saved whole (its .metadata, written last, is "
+            f"missing or cut short)"
+        )
+    if not path.is_file():
+        return None
+    if path.suffix == ".safetensors":
+        whole = safetensors_tensors(path) is not None
+    else:
+        whole = _torch_saved_whole(path)
+    return None if whole else f"its {path.name} {_TORN}"
+
+
+def safetensors_tensors(path: Path, *, longest_header: int | None = 100_000_000) -> int | None:
+    """How many tensors the safetensors file *path* holds when it is whole, else ``None``. Whole is
+    the check the safetensors library makes as it opens one (0.8.0 ``safetensors/src/tensor.rs``,
+    ``read_metadata``): an 8-byte little-endian header length of at most ``longest_header`` (the
+    library's 100,000,000; ``None``, no limit, as the Mac engine's own checks of its files have
+    always read them, ``adapters/mlx._valid_safetensors``), a JSON object for header, and a file
+    of exactly 8 bytes, the header, and the data up to the end of the tensor that ends last.
+    Reads the header alone."""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as stream:
+            head = stream.read(8)
+            if len(head) < 8:
+                return None
+            length = int.from_bytes(head, "little")
+            if not 0 < length <= size - 8 or (
+                longest_header is not None and length > longest_header
+            ):
+                return None
+            header = json.loads(stream.read(length))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(header, dict):
+        return None
+    end = count = 0
+    for name, entry in header.items():
+        if name == "__metadata__":
+            continue
+        offsets = entry.get("data_offsets") if isinstance(entry, dict) else None
+        if not (
+            isinstance(offsets, list)
+            and len(offsets) == 2
+            and all(type(offset) is int for offset in offsets)
+            and 0 <= offsets[0] <= offsets[1]
+        ):
+            return None
+        end, count = max(end, offsets[1]), count + 1
+    return count if size == 8 + length + end else None
+
+
+def _torch_saved_whole(path: Path) -> bool:
+    """Whether the ``torch.save`` file *path* is whole. Its format since PyTorch 1.6 is a zip
+    archive, whose last record (end of central directory, with the zip64 locator before it in an
+    archive past 4 GiB) points back to its central directory: a file cut short has lost it, and
+    ``torch.load`` fails without it as zip readers do. The older format, a pickle (first byte
+    ``0x80``), keeps no record at its end, so it is taken as whole. Reads the first 4 bytes and
+    the last KiB (64 KiB more only where the archive carries a comment, which PyTorch's writer
+    does not), and the 4 bytes the record points to."""
+    try:
+        size = path.stat().st_size
+        with path.open("rb") as stream:
+            first = stream.read(4)
+            if first[:1] == b"\x80":
+                return True
+            if first != _ZIP_START:
+                return False
+            for back in (1024, 22 + 0xFFFF):
+                back = min(size, back)
+                stream.seek(size - back)
+                tail = stream.read(back)
+                at = tail.rfind(_ZIP_END)
+                while at >= 0 and at + 22 + int.from_bytes(tail[at + 20 : at + 22], "little") != back:
+                    at = tail.rfind(_ZIP_END, 0, at)
+                if at >= 0 or back == size:
+                    break
+            if at < 0:
+                return False
+            central = int.from_bytes(tail[at + 16 : at + 20], "little")
+            if central == 0xFFFFFFFF:
+                locator = tail[at - 20 : at] if at >= 20 else b""
+                if locator[:4] != _ZIP_LARGE_LOCATOR:
+                    return False
+                stream.seek(int.from_bytes(locator[8:16], "little"))
+                record = stream.read(56)
+                if record[:4] != _ZIP_LARGE_END:
+                    return False
+                central = int.from_bytes(record[48:56], "little")
+            stream.seek(central)
+            return stream.read(4) == _ZIP_CENTRAL
+    except OSError:
+        return False
+
+
+def _distributed_whole(folder: Path) -> bool:
+    """Whether a folder of PyTorch's distributed checkpoint (FSDP's sharded state, accelerate's
+    ``pytorch_model_fsdp_0`` and ``optimizer_0``) is whole: its ``.metadata`` (``__0.metadata``
+    where the ranks saved apart) is written last, by renaming it into place once every rank has
+    written its share, and is a pickle, which ends with its stop byte ``.`` (torch 2.14.1
+    ``distributed/checkpoint/filesystem.py``, ``FileSystemWriter.finish``); the resume reads it
+    first (``read_metadata``)."""
+    for name in (".metadata", "__0.metadata"):
+        metadata = folder / name
+        try:
+            size = metadata.stat().st_size
+            if size == 0:
+                return False
+            with metadata.open("rb") as stream:
+                stream.seek(size - 1)
+                return stream.read(1) == b"."
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return False
+    return False
 
 
 def refuse_unresumable(checkpoint: str) -> None:
-    """Refuse a ``training.resume_from_checkpoint`` path that cannot be resumed."""
+    """Refuse a ``training.resume_from_checkpoint`` path that cannot be resumed, naming the file
+    that makes it so (:func:`checkpoint_problem`)."""
     path = Path(checkpoint)
-    if not whole_checkpoint(path):
-        if not path.exists():
-            why = "does not exist"
-        elif not path.is_dir():
-            why = "is not a checkpoint folder"
-        else:
-            why = "is incomplete (missing or unreadable trainer_state.json or adapter files)"
-        raise FlowError(
-            f"training.resume_from_checkpoint: {path.absolute()} {why}; name a complete "
-            f"checkpoint-<step> folder or remove the key to start fresh. Nothing was run."
-        )
+    if not path.exists():
+        why = "does not exist"
+    elif not path.is_dir():
+        why = "is not a checkpoint folder"
+    else:
+        problem = checkpoint_problem(path)
+        if problem is None:
+            return
+        why = f"is incomplete: {problem}"
+    raise FlowError(
+        f"training.resume_from_checkpoint: {path.absolute()} {why}; name a complete "
+        f"checkpoint-<step> folder or remove the key to start fresh. Nothing was run."
+    )
 
 
 def _engine(recipe: ApplianceRecipe) -> str:
@@ -469,6 +766,7 @@ def validate_document(
         if is_pack(name):
             load_pack(name)
     warnings: list[str] = []
+    warnings.extend(_check_recipe_compat(recipe))
     if _engine(recipe) == "mlx":
         from actuator.adapters.mlx import mlx_key_notes
 
@@ -503,6 +801,7 @@ def refuse_before_spending(
     if hw_refusal is not None:
         raise hw_refusal
     _refuse_unrun_on_mac(recipe)
+    _check_recipe_compat(recipe)
 
     transform = recipe.transform
     path = None
@@ -522,6 +821,35 @@ def refuse_before_spending(
         local_dataset_path(ctrl.preserve.replay_dataset)
 
 
+def _check_recipe_compat(recipe: ApplianceRecipe) -> list[str]:
+    """Run declarative recipe compatibility validation and return warning strings."""
+    from actuator.recipes import compat, hardware
+
+    fn = getattr(compat, "validate_recipe_compatibility", None)
+    if fn is not None:
+        allow_custom = bool(getattr(recipe.export, "allow_custom_runtime", False))
+        compat_report = fn(
+            recipe,
+            host_kind=hardware.detect().kind,
+            allow_custom_runtime=allow_custom,
+        )
+        compat_report.raise_if_blocked()
+        return [finding.message for finding in compat_report.warnings]
+
+    # Standalone fallback when compat.validate_recipe_compatibility is not present:
+    ctrl = recipe.control_config()
+    if ctrl.enabled and ctrl.preserve is not None and ctrl.preserve.project_conflicts:
+        kl_active = ctrl.preserve.kl_coef > 0.0 or ctrl.adaptive_kl is not None
+        if not kl_active:
+            raise ActuatorRefusal(
+                "A-GEM gradient conflict projection (control.preserve.project_conflicts: true) "
+                "requires an active retain or KL anchor (kl_coef > 0 or adaptive_kl). "
+                "Enable --preserve-kl or --adaptive-kl, or set project_conflicts: false.",
+                code="incompatible_block",
+            )
+    return []
+
+
 def mac_cannot(recipe: ApplianceRecipe) -> list[tuple[str, str, str, str]]:
     """What ``recipe`` asks that the general engine makes and the Mac engine cannot
     (``adapters.mlx.MLX_CANNOT``), as ``adapters.mlx.mlx_refusal`` takes it, each named by its
@@ -532,8 +860,17 @@ def mac_cannot(recipe: ApplianceRecipe) -> list[tuple[str, str, str, str]]:
     from actuator.adapters.mlx import MLX_CANNOT, mlx_cannot_check
 
     asked: list[tuple[str, str, str, str]] = []
-    if recipe.canary and recipe.eval_mode == "fast":
-        asked.append((MLX_CANNOT["canary"], "canary: true", "remove", "canary"))
+    if recipe.canary_suites and recipe.eval_mode == "fast":
+        label = (
+            "canary: true"
+            if recipe.canary_suites == ("general",)
+            else f"canary: {','.join(recipe.canary_suites)}"
+        )
+        asked.append((MLX_CANNOT["canary"], label, "remove", "canary"))
+    if recipe.safety_audit and recipe.eval_mode == "fast":
+        asked.append(("run the safety calibration check", "safety_audit: true", "remove", "safety_audit"))
+    if recipe.epistemic and recipe.eval_mode == "fast":
+        asked.append(("run the epistemic calibration check", "epistemic: true", "remove", "epistemic"))
     control = recipe.control_config()
     for part in ("safety", "preserve", "adaptive_kl"):
         if control.enabled and getattr(control, part) is not None:
@@ -576,18 +913,23 @@ def _refuse_unrun_on_mac(recipe: ApplianceRecipe) -> None:
 
 
 def unmade_check(
-    recipe: ApplianceRecipe, *, canary_as: str | None = None, mode_as: str | None = None
+    recipe: ApplianceRecipe,
+    *,
+    canary_as: str | None = None,
+    mode_as: str | None = None,
+    safety_as: str | None = None,
+    epistemic_as: str | None = None,
 ) -> str | None:
     """What ``recipe`` asks of its check that the check it makes does not do, as the sentence
     that refuses it, else ``None``: a requested check is made or refused, never dropped. The
     general-skills canary named as a check, which no check scores (it is asked for by itself,
-    ``canary: true``); the canary beside a check that does not score it
-    (:func:`actuator.eval.spec.canary_unscored`); and an lm-eval task beside the default check,
-    which scores held-back examples and probe packs (:func:`_run_fast_pipeline`), where the check
-    on the saved model alone makes it (``adapters/trl/measure._lm_eval``). Each is named as the
-    recipe writes it, or as typed on ``actuator run`` (``canary_as``: ``--canary``; ``mode_as``:
-    ``--eval strict``, ``--no-eval``, ...: ``cli/_main._refuse_typed``), with how to leave it
-    out there."""
+    ``canary: true``); the canary, safety calibration audit, or epistemic calibration check beside
+    a mode that does not score it (:func:`actuator.eval.spec.eval_unscored`); and an lm-eval task
+    beside the default check, which scores held-back examples and probe packs
+    (:func:`_run_fast_pipeline`), where the check on the saved model alone makes it
+    (``adapters/trl/measure._lm_eval``). Each is named as the recipe writes it, or as typed on
+    ``actuator run`` (``canary_as``: ``--canary``; ``mode_as``: ``--eval strict``, ``--no-eval``,
+    ...: ``cli/_main._refuse_typed``), with how to leave it out there."""
     probes = list(dict.fromkeys(recipe.probes))
     checks = recipe.eval.checks if recipe.eval is not None else ()
     if CANARY in probes:
@@ -596,9 +938,14 @@ def unmade_check(
             where, "remove it, and set canary: true to have the default check make it"
         )
     mode = recipe.eval_mode
-    if recipe.canary:
+    if recipe.canary_suites:
+        c_written = canary_as or (
+            "canary: true"
+            if recipe.canary_suites == ("general",)
+            else f"canary: {','.join(recipe.canary_suites)}"
+        )
         refusal = canary_unscored(
-            canary_as or "canary: true",
+            c_written,
             mode,
             mode_as or f"eval_mode: {mode}",
             leave_mode=(
@@ -608,7 +955,43 @@ def unmade_check(
                 if canary_as
                 else "Set eval_mode: fast"
             ),
-            leave_canary="leave out --canary" if canary_as else "remove canary: true",
+            leave_canary="leave out --canary" if canary_as else f"remove {c_written}",
+        )
+        if refusal is not None:
+            return refusal
+    if recipe.safety_audit:
+        s_written = safety_as or "safety_audit: true"
+        refusal = eval_unscored(
+            "safety calibration check",
+            s_written,
+            mode,
+            mode_as or f"eval_mode: {mode}",
+            leave_mode=(
+                f"Pass --eval fast in place of {mode_as}"
+                if mode_as
+                else "Pass --eval fast"
+                if safety_as
+                else "Set eval_mode: fast"
+            ),
+            leave_check=f"leave out {safety_as}" if safety_as else "remove safety_audit: true",
+        )
+        if refusal is not None:
+            return refusal
+    if recipe.epistemic:
+        e_written = epistemic_as or "epistemic: true"
+        refusal = eval_unscored(
+            "epistemic calibration check",
+            e_written,
+            mode,
+            mode_as or f"eval_mode: {mode}",
+            leave_mode=(
+                f"Pass --eval fast in place of {mode_as}"
+                if mode_as
+                else "Pass --eval fast"
+                if epistemic_as
+                else "Set eval_mode: fast"
+            ),
+            leave_check=f"leave out {epistemic_as}" if epistemic_as else "remove epistemic: true",
         )
         if refusal is not None:
             return refusal
@@ -633,7 +1016,13 @@ def unmade_check(
 def _refuse_unmeasurable_checks(recipe: ApplianceRecipe) -> None:
     unmade = unmade_check(recipe)
     if unmade is not None:
-        raise FlowError(f"{unmade} Nothing was run.")
+        is_unscored = recipe.eval_mode != "fast" and (
+            bool(recipe.canary_suites) or recipe.safety_audit or recipe.epistemic
+        )
+        raise FlowError(
+            f"{unmade} Nothing was run.",
+            code="canary_unscored" if is_unscored else None,
+        )
     probes = set(recipe.probes)
     if recipe.transform.kind == "reward":
         others = sorted(probe for probe in probes if probe != HELDOUT)
@@ -664,10 +1053,15 @@ def _refuse_unmeasurable_checks(recipe: ApplianceRecipe) -> None:
 
     # A check on held-back examples is made wherever the run has examples to hold back: the
     # process that launches the run writes the split before anything is spent
-    # (plan_held_out, write_held_out), whatever kind of run it launches. A run that trains in
-    # an environment alone has none.
+    # (plan_held_out, write_held_out), whatever kind of run it launches. Built-in single-turn
+    # env:* environments hold their own task pool that can be split; other environments alone do not.
     asked = asked_check(recipe)
-    if asked is not None and recipe.transform.dataset is None:
+    if (
+        asked is not None
+        and recipe.transform.dataset is None
+        and recipe.transform.kind != "circuit_breaker"
+        and not _builtin_env_is_splittable(recipe)
+    ):
         raise FlowError(
             f"{asked} judges the trained model on examples held back from its data, and this "
             f"run trains in {recipe.transform.environment} with no examples of its own to hold "
@@ -702,10 +1096,26 @@ def _refuse_unrunnable_document(recipe: ApplianceRecipe, processes: int | None) 
 
     if recipe.transform.kind == "abliterate":
         raise FlowError(
-            f"transform.kind: abliterate removes a model's refusals with heretic, which "
-            f"`actuator abliterate {recipe.model} --out DIR` runs and judges; a recipe run trains, "
-            f"and has no step that removes refusals. Run that command instead. Nothing was run."
+            f"transform.kind: abliterate removes refusals or calibrates over-refusals via "
+            f"`actuator abliterate {recipe.model} --out DIR` (native --engine actuator by default, "
+            f"or --engine heretic); a recipe run trains, and has no step that runs refusal surgery. "
+            f"Run that command instead. Nothing was run."
         )
+    if recipe.transform.kind == "circuit_breaker":
+        if recipe.eval_mode == "strict":
+            raise FlowError(
+                "transform.kind: circuit_breaker cannot run with eval_mode: strict: Circuit "
+                "Breaker runs single-process 1x-VRAM representation rerouting and uses in-process "
+                "eval_mode: fast (with safety_audit: true / --safety-canary) or eval_mode: none. "
+                "Set eval_mode: fast (or eval_mode: none). Nothing was run."
+            )
+        count = processes if processes is not None else int(os.environ.get("WORLD_SIZE", "1"))
+        if count > 1:
+            raise FlowError(
+                f"transform.kind: circuit_breaker runs in a single process (1x VRAM via "
+                f"disable_adapter()) and cannot run across {count} GPUs. Run with --gpus 1 "
+                f"(or omit --gpus). Nothing was run."
+            )
     if recipe.trainer_settings.resume_from_checkpoint is not None:
         refuse_unresumable(recipe.trainer_settings.resume_from_checkpoint)
 
@@ -901,6 +1311,114 @@ class HeldOut:
         return {**counts, "rows": len(self.rows.rows), "copies_set_aside": len(self.rows.rows) - kept}
 
 
+def _effective_reward(recipe: ApplianceRecipe) -> str | None:
+    """Reward spec used for held-out GRPO evaluation.
+
+    For built-in ``env:<name>`` runs, combines the environment's own reward with any extra
+    ``transform.reward`` declared alongside it so held-out evaluation grades tasks with the
+    exact same verifier used during training.
+    """
+    env_spec = recipe.transform.environment
+    reward_spec = recipe.transform.reward
+    if env_spec and str(env_spec).strip().lower().startswith("env:"):
+        env_part = str(env_spec).strip()
+        if not reward_spec:
+            return env_part
+        entries = [entry.strip() for entry in str(reward_spec).split(",") if entry.strip()]
+        if any(entry == env_part or entry.startswith(f"{env_part}:") for entry in entries):
+            return str(reward_spec)
+        return f"{env_part},{reward_spec}"
+    return reward_spec
+
+
+def _builtin_env_is_splittable(recipe: ApplianceRecipe) -> bool:
+    """Whether ``recipe`` names a single-turn built-in ``env:*`` with enough tasks to split."""
+    env_spec = str(recipe.transform.environment or "").strip()
+    if not env_spec.lower().startswith("env:"):
+        return False
+    try:
+        from actuator.probes.envs import load_environment
+
+        env = load_environment(env_spec)
+    except (ActuatorRefusal, ImportError, KeyError, ValueError):
+        return False
+    if getattr(env, "multi_turn", False):
+        return False
+    rows = env.dataset_rows()
+    return len(rows) >= heldout_check.MIN_HELDOUT_ROWS * 2
+
+
+def _plan_builtin_env_heldout(recipe: ApplianceRecipe) -> HeldOut | None:
+    """Deterministic train/held-out split over a single-turn built-in ``env:*`` task pool."""
+    from actuator.data.cli import SPLIT_DEFAULTS
+    from actuator.data.rows import DataRefusal, Validated, distinct_examples, with_system_prompt
+    from actuator.data.rows import split as split_rows
+
+    env_spec = str(recipe.transform.environment or "").strip()
+    if not env_spec.lower().startswith("env:") or recipe.eval_mode == "none":
+        return None
+    try:
+        from actuator.probes.envs import load_environment
+
+        env = load_environment(env_spec)
+    except (ActuatorRefusal, ImportError, KeyError, ValueError):
+        return None
+    if getattr(env, "multi_turn", False):
+        return None
+    raw_rows = [dict(row) for row in env.dataset_rows()]
+    if not raw_rows:
+        return None
+    digest = hashlib.sha256(
+        json.dumps(raw_rows, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+    read = Validated(path=Path(env_spec), sha256=digest, shape="prompt-only", rows=raw_rows)
+    if recipe.transform.system_prompt:
+        read = with_system_prompt(read, recipe.transform.system_prompt)
+    distinct = distinct_examples(read.rows, read.shape)
+    declared = recipe.eval.heldout_fraction if recipe.eval is not None else None
+    held_n = heldout_check.held_back(distinct, declared)
+    floor_note: str | None = None
+    if declared is not None and held_n and held_n > round(distinct * declared):
+        raw_count = round(distinct * declared)
+        floor_note = (
+            f"eval.heldout_fraction ({declared:g}) is {raw_count} of {distinct:,} "
+            f"distinct tasks, below the {heldout_check.MIN_HELDOUT_ROWS} a verdict needs, "
+            f"so {held_n} are held back."
+        )
+    if held_n == 0 and declared is None and distinct >= heldout_check.MIN_HELDOUT_ROWS * 2:
+        held_n = heldout_check.MIN_HELDOUT_ROWS
+    if held_n <= 0 or held_n >= distinct:
+        return None
+    select_best = bool(recipe.trainer_settings.select_best)
+    if select_best and distinct >= SELECT_BEST_ROWS:
+        dev = SPLIT_DEFAULTS["dev"]
+        unseen = held_n / distinct
+        n_dev = round(distinct * dev)
+        most = (distinct - n_dev - 1) / distinct
+        if dev + unseen >= 1.0 or unseen > most:
+            unseen = most if most > 0 else SPLIT_DEFAULTS["unseen"]
+        fractions = {"dev": dev, "unseen": unseen}
+    else:
+        fractions = {"dev": 0.0, "unseen": held_n / distinct}
+    try:
+        cut = split_rows(
+            read.rows,
+            shape=read.shape,
+            seed=recipe.run.seed,
+            dev=fractions["dev"],
+            unseen=fractions["unseen"],
+        )
+    except DataRefusal:
+        return None
+    return HeldOut(
+        source=env_spec,
+        rows=read,
+        parts=cut,
+        fractions=fractions,
+        advisory=floor_note,
+    )
+
+
 def plan_held_out(recipe: ApplianceRecipe, *, read_hub: bool = True) -> HeldOut | None:
     """What this run holds back from its data, read and cut, with nothing written (``None``:
     the run trains on its dataset as it is named: a split already, no dataset, or a run that
@@ -925,7 +1443,7 @@ def plan_held_out(recipe: ApplianceRecipe, *, read_hub: bool = True) -> HeldOut 
 
     dataset = recipe.transform.dataset
     if dataset is None:
-        return None
+        return _plan_builtin_env_heldout(recipe)
     asked = asked_check(recipe)
     settings = recipe.trainer_settings
     select_best = bool(settings.select_best)
@@ -1165,7 +1683,7 @@ def check_summary(recipe: ApplianceRecipe, held: HeldOut | None) -> list[str]:
     dataset = recipe.transform.dataset
     if recipe.eval_mode == "none":
         return ["No check: the recipe turns checks off (eval_mode: none)."]
-    if dataset is None:
+    if dataset is None and held is None:
         return [
             (
                 f"No check: this run trains in {recipe.transform.environment}, which holds no "
@@ -1862,7 +2380,7 @@ def _reference(
     measured: dict[str, Any],
     **fields: Any,
 ) -> Reference:
-    scores, heldout = _scored(recipe.transform.reward, packs, scorers, measured)
+    scores, heldout = _scored(_effective_reward(recipe), packs, scorers, measured)
     broken = (
         0
         if heldout is None
@@ -2106,6 +2624,144 @@ def _keep_adapter(saved: Path, target: Path, tokenizer: Any) -> None:
     tokenizer.save_pretrained(target)
 
 
+def _maybe_export_recipe_gguf(
+    recipe: ApplianceRecipe,
+    gate: Any,
+    run_dir: Path,
+    export: dict[str, Any],
+) -> dict[str, Any]:
+    """Run configured post-training GGUF export when ``recipe.export.format == 'gguf'``.
+
+    Strictly respects ``gate.blocks_export`` and ``export['performed']``. Merges LoRA adapters
+    into a temporary 16-bit staging folder before invoking :func:`actuator.actuators.quantize.gguf`
+    and records the resulting GGUF files under ``export['gguf']``.
+    """
+    export_cfg = getattr(recipe, "export", None)
+    if export_cfg is None or str(getattr(export_cfg, "format", "")).strip().lower() != "gguf":
+        return export
+    if getattr(gate, "blocks_export", False) or not export.get("performed") or not export.get("path"):
+        return export
+    if export.get("gguf"):
+        return export
+
+    from actuator.actuators import quantize
+
+    model_path = Path(str(export["path"]))
+    gguf_out = run_dir / "export-gguf"
+
+    quant_spec = getattr(export_cfg, "quant", None)
+    types = (
+        [t.strip().lower() for t in str(quant_spec).split(",") if t.strip()]
+        if quant_spec
+        else [quantize.GGUF_DEFAULT]
+    )
+    target_vram = export_cfg.target_vram
+    max_kld = export_cfg.max_kld
+    alloc_mode = export_cfg.alloc_mode or "imatrix"
+    allocation = export_cfg.allocation
+    calibration_mode = export_cfg.calibration_mode or "full"
+    calibration_mix = 0.3 if export_cfg.calibration_mix is None else float(export_cfg.calibration_mix)
+    context = None if export_cfg.context is None else int(export_cfg.context)
+    kv_quant = export_cfg.kv_quant or "f16"
+    prune_experts = export_cfg.prune_experts
+    trim_vocab = export_cfg.trim_vocab
+    allow_custom_runtime = bool(export_cfg.allow_custom_runtime)
+
+    cal_mode_norm = str(calibration_mode).strip().lower()
+    explicit_imatrix = export_cfg.imatrix
+    wants_calibration = (
+        explicit_imatrix is True
+        or (
+            explicit_imatrix is not False
+            and (
+                cal_mode_norm in ("assistant-only", "assistant-dense", "assistant-masked")
+                or any(
+                    x is not None
+                    for x in (target_vram, max_kld, allocation, prune_experts, trim_vocab)
+                )
+            )
+        )
+    )
+
+    calibration: list[Any] | None = None
+    calibration_data: Path | None = None
+    if wants_calibration:
+        rows_file: Path | None = None
+        split_train = run_dir / "data" / "train.jsonl"
+        if split_train.is_file():
+            rows_file = split_train
+        elif recipe.transform.dataset:
+            cand = Path(str(recipe.transform.dataset)).expanduser()
+            if cand.is_file():
+                rows_file = cand
+        elif (run_dir / "receipt.json").is_file():
+            rows_file = quantize.training_rows(run_dir)
+
+        if rows_file is not None:
+            if cal_mode_norm == "assistant-only":
+                from actuator.data.rows import validate as validate_rows
+
+                calibration = list(validate_rows(rows_file).rows[: quantize.CALIBRATION_ROWS])
+            elif cal_mode_norm in ("assistant-dense", "assistant-masked"):
+                calibration_data = rows_file
+            else:
+                calibration = quantize.calibration_texts(
+                    model_path,
+                    rows_file,
+                    chat=quantize.trained_as_chat(run_dir, rows_file, recipe=recipe),
+                )
+
+    merged_staging: Path | None = None
+    whole = model_path
+    try:
+        if quantize.is_adapter(model_path):
+            merged_staging = run_dir / ".export-gguf.merged"
+            if merged_staging.exists():
+                shutil.rmtree(merged_staging)
+            whole = quantize.merged(run_dir, model_path, merged_staging, recipe=recipe)
+
+        written = quantize.gguf(
+            whole,
+            gguf_out,
+            types,
+            calibration=calibration,
+            calibration_data=calibration_data,
+            system=recipe.transform.system_prompt,
+            judge_run=(
+                run_dir
+                if (run_dir / "receipt.json").is_file()
+                or (run_dir / "data" / "train.jsonl").is_file()
+                else None
+            ),
+            target_vram=target_vram,
+            max_kld=max_kld,
+            alloc_mode=alloc_mode,
+            allocation=allocation,
+            calibration_mode=calibration_mode,
+            calibration_mix=calibration_mix,
+            context=context,
+            kv_quant=kv_quant,
+            prune_experts=prune_experts,
+            trim_vocab=trim_vocab,
+            allow_custom_runtime=allow_custom_runtime,
+        )
+    finally:
+        if merged_staging is not None:
+            shutil.rmtree(merged_staging, ignore_errors=True)
+
+    updated = dict(export)
+    updated["gguf"] = {
+        "path": str(gguf_out),
+        "files": [str(artifact.path) for _, artifact, _ in written],
+        "types": [kind for kind, _, _ in written],
+    }
+    formats = list(updated.get("formats") or [])
+    if "gguf" not in formats:
+        formats.append("gguf")
+    updated["formats"] = formats
+    return updated
+
+
 def export_stage(
     recipe: ApplianceRecipe, gate: Any, run_dir: Path, trainer: Any, staged: Any = None
 ) -> dict[str, Any]:
@@ -2168,7 +2824,7 @@ def export_stage(
         f"wrote {len(report.files)} backend-native file(s) at {report.path}; "
         f"artifact identity {report.digest}, exporter {report.exporter}."
     )
-    return base
+    return _maybe_export_recipe_gguf(recipe, gate, run_dir, base)
 
 
 # ---------------------------------------------------------------------------
@@ -2182,9 +2838,11 @@ def _apply_overrides(
     eval_mode: EvalMode | None,
     strict_gate: bool | None,
     export_mode: ExportMode | None,
-    canary: bool | None,
+    canary: bool | str | Sequence[str] | None,
     judge: str | None,
     control: dict[str, Any] | None = None,
+    safety_audit: bool | None = None,
+    epistemic: bool | None = None,
 ) -> ApplianceRecipe:
     updates: dict[str, Any] = {}
     if eval_mode is not None:
@@ -2195,6 +2853,10 @@ def _apply_overrides(
         updates["export_mode"] = export_mode
     if canary is not None:
         updates["canary"] = canary
+    if safety_audit is not None:
+        updates["safety_audit"] = safety_audit
+    if epistemic is not None:
+        updates["epistemic"] = epistemic
     if judge is not None:
         updates["judge"] = judge
     if control is not None:
@@ -2236,7 +2898,9 @@ def run_pipeline(
     eval_mode: EvalMode | None = None,
     strict_gate: bool | None = None,
     export_mode: ExportMode | None = None,
-    canary: bool | None = None,
+    canary: bool | str | Sequence[str] | None = None,
+    safety_audit: bool | None = None,
+    epistemic: bool | None = None,
     judge: str | None = None,
     verbose: bool = False,
     use_cache: bool = True,
@@ -2262,6 +2926,8 @@ def run_pipeline(
         strict_gate=strict_gate,
         export_mode=export_mode,
         canary=canary,
+        safety_audit=safety_audit,
+        epistemic=epistemic,
         judge=judge,
     )
     target_root = Path(out_dir) if out_dir is not None else Path(active.report)
@@ -2363,7 +3029,7 @@ def _run_no_eval_pipeline(
         _phase(run_dir, "train", "done")
         stages.extend(outcome["stages"])
         gate = outcome["gate"]
-        export = outcome["export"]
+        export = _maybe_export_recipe_gguf(recipe, gate, run_dir, dict(outcome["export"]))
         training = outcome["training"]
         control_summary = outcome.get("control_summary")
 
@@ -2466,8 +3132,8 @@ def _run_fast_mlx(
             recipe.model, heldout_plan, trained_model=staged.path
         )
         _phase(run_dir, "measure_trained", "done")
-        baseline_heldout = _mlx_heldout_score(recipe.transform.reward, heldout_plan, base_raw)
-        trained_heldout = _mlx_heldout_score(recipe.transform.reward, heldout_plan, trained_raw)
+        baseline_heldout = _mlx_heldout_score(_effective_reward(recipe), heldout_plan, base_raw)
+        trained_heldout = _mlx_heldout_score(_effective_reward(recipe), heldout_plan, trained_raw)
         pairs[HELDOUT] = (baseline_heldout, trained_heldout)
         numerics = dict(trained_raw.get("numerics") or numerics)
         stages.append(
@@ -2605,6 +3271,8 @@ def _run_fast_pipeline(
         export_mode=recipe.export_mode,
         strict_gate=recipe.strict_gate,
         canary=recipe.canary,
+        safety_audit=recipe.safety_audit,
+        epistemic=recipe.epistemic,
         judge=recipe.judge,
         heldout_plan=heldout_plan,
         packs=packs,
@@ -2616,22 +3284,25 @@ def _run_fast_pipeline(
     baseline_scores: dict[str, PackScore] = outcome.get("baseline_scores") or {}
     trained_scores: dict[str, PackScore] = outcome.get("trained_scores") or {}
     canary_cmp = outcome.get("canary_comparison")
+    science_canary_cmp = outcome.get("science_canary_comparison")
+    safety_audit_res = outcome.get("safety_audit")
+    epistemic_res = outcome.get("epistemic")
     judge_verdict = outcome.get("judge_verdict")
     gate: GateVerdict = outcome["gate"]
     export: dict[str, Any] = dict(outcome["export"])
     stages = list(outcome["stages"])
     numerics: dict[str, Any] = outcome.get("numerics") or {}
 
-    if canary_cmp is not None:
-        gate = apply_canary(gate, canary_cmp)
-        if gate.canary_regressed:
-            export["certified"] = False
-            stages = [
-                replace(stage, status=gate.status, detail=gate.reason)
-                if stage.name == "export + ship-gate"
-                else stage
-                for stage in stages
-            ]
+    if not gate.certified:
+        export["certified"] = False
+        stages = [
+            replace(stage, status=gate.status, detail=gate.reason)
+            if stage.name == "export + ship-gate"
+            else stage
+            for stage in stages
+        ]
+
+    export = _maybe_export_recipe_gguf(recipe, gate, run_dir, export)
 
     baseline_payload: dict[str, Any] = {
         "eval_mode": "fast",
@@ -2802,6 +3473,19 @@ def _run_fast_pipeline(
         refusals=_refusals_block(baseline_scores, trained_scores),
         control_summary=outcome.get("control_summary"),
         canary=canary_cmp.as_dict() if canary_cmp is not None else None,
+        science_canary=(
+            science_canary_cmp.as_dict() if science_canary_cmp is not None else None
+        ),
+        safety_audit=(
+            safety_audit_res.as_dict()
+            if hasattr(safety_audit_res, "as_dict")
+            else (dict(safety_audit_res) if isinstance(safety_audit_res, Mapping) else None)
+        ),
+        epistemic=(
+            epistemic_res.as_dict()
+            if hasattr(epistemic_res, "as_dict")
+            else (dict(epistemic_res) if isinstance(epistemic_res, Mapping) else None)
+        ),
         judge=judge_verdict.as_dict() if judge_verdict is not None else None,
         judged_precision=judged_precision,
         export_precision=export_precision,
@@ -2942,6 +3626,16 @@ def run_recipe(args: Any) -> int:
         strict_override = getattr(args, "strict_gate", None)
         export_override = getattr(args, "export_mode", None)
         canary_override = getattr(args, "canary", None)
+        safety_override = (
+            True
+            if (
+                getattr(args, "safety_canary", False)
+                or getattr(args, "safety_audit", False)
+                or getattr(args, "preserve_safety", False)
+            )
+            else None
+        )
+        epistemic_override = True if getattr(args, "epistemic", False) else None
         judge_override = getattr(args, "judge", None)
         if getattr(args, "verify_export", False):
             eval_override = "strict"
@@ -2954,6 +3648,8 @@ def run_recipe(args: Any) -> int:
             strict_gate=strict_override,
             export_mode=export_override,
             canary=canary_override,
+            safety_audit=safety_override,
+            epistemic=epistemic_override,
             judge=judge_override,
             control=getattr(args, "control", None),
         )
@@ -3150,7 +3846,29 @@ def _run_trl_training_only(
                 )
             )
 
-    control_session = attach_control(trainer, recipe.control_config())
+    ctrl_cfg = recipe.control_config()
+    control_session = attach_control(trainer, ctrl_cfg, transform_kind=recipe.transform.kind)
+    safety_anchor_obj = None
+    if ctrl_cfg.enabled and ctrl_cfg.preserve is not None and ctrl_cfg.preserve.safety_anchor:
+        from actuator.adapters.trl.appliance import thinking_setting
+        from actuator.adapters.trl.circuit_breaker import (
+            SafetyAnchorConfig,
+            wrap_trainer_safety_anchor,
+        )
+
+        text_tok = tokenizer.tokenizer if hasattr(tokenizer, "tokenizer") else tokenizer
+        safety_anchor_obj = wrap_trainer_safety_anchor(
+            trainer,
+            tokenizer=text_tok,
+            config=SafetyAnchorConfig(
+                kl_coef=ctrl_cfg.preserve.kl_coef if ctrl_cfg.preserve.kl_coef > 0.0 else 0.1,
+                safety_every_n_steps=ctrl_cfg.preserve.safety_every_n_steps,
+                safety_dataset=ctrl_cfg.preserve.safety_dataset,
+                direction=ctrl_cfg.preserve.direction,
+                seed=recipe.run.seed,
+                enable_thinking=bool(thinking_setting(recipe)),
+            ),
+        )
     try:
         trainer.train(**train_kwargs(recipe))
         training = {**read_back(trainer, recipe.transform.kind), **launch_read_back(trainer)}
@@ -3198,7 +3916,11 @@ def _run_trl_training_only(
     finally:
         discard_scratch(trainer)
 
-    control_summary = control_session.state_dict() if control_session.attached else None
+    control_summary = (
+        dict(control_session.state_dict()) if control_session.attached else None
+    )
+    if safety_anchor_obj is not None:
+        control_summary = {**(control_summary or {}), "safety_anchor": safety_anchor_obj.state_dict()}
     return training, staged, merge, control_summary, exported
 
 
@@ -3283,6 +4005,7 @@ def _after_training(
                     f"identity {report.digest}."
                 ),
             }
+            export = _maybe_export_recipe_gguf(recipe, gate, run_dir, export)
         else:
             if staged_record is None and (run_dir / ADAPTER_DIR).is_dir():
                 from actuator.adapters.trl.appliance import synced_to_vllm, template_source
@@ -3428,7 +4151,7 @@ def _after_training(
         )
     )
 
-    final_scores, final_heldout = _scored(recipe.transform.reward, packs, scorers, measured)
+    final_scores, final_heldout = _scored(_effective_reward(recipe), packs, scorers, measured)
     (run_dir / "final-completions.json").write_text(
         json.dumps(measured["completions"], indent=1), encoding="utf-8"
     )
@@ -3664,9 +4387,9 @@ def _writes_the_record(recipe: ApplianceRecipe) -> bool:
             f"DeepSpeed on {processes} processes is not handled by the merge/export path. "
             f"{HANDLED_LAUNCHES} Nothing was trained."
         )
-    kind, beta = recipe.transform.kind, recipe.trainer_settings.beta
+    kind, beta = recipe.transform.kind, recipe.effective_grpo_beta()
     if rank0_loading() and recipe.lora is None and (
-        kind in ("dpo", "kto") or (kind == "grpo" and beta is not None and beta > 0)
+        kind in ("dpo", "kto") or (kind == "grpo" and beta > 0.0)
     ):
         raise FlowError(
             f"Full-weight `{kind}` under FSDP rank-0 loading on {processes} processes leaves the "

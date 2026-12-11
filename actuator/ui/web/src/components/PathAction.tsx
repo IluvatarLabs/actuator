@@ -2,7 +2,8 @@
 // Copyright 2026 Iluvatar Labs
 
 import { useState } from "react";
-import { canReveal, REVEAL_LABEL, reveal } from "../desktop";
+import { useApp } from "../context";
+import { filesHere, REVEAL_LABEL, reveal } from "../desktop";
 import { errorText } from "../strings";
 
 interface PathActionProps {
@@ -12,10 +13,12 @@ interface PathActionProps {
   pathShown?: boolean;
 }
 
-/** Show in Finder inside the desktop app; in a browser, the path and Copy. */
+/** Show in Finder where the files are on this computer (the desktop app on its own server);
+ * elsewhere (a browser, or the desktop app attached to another computer) the path and Copy. */
 export function PathAction({ path, onError, pathShown = false }: PathActionProps) {
+  const { client } = useApp();
   const [copied, setCopied] = useState(false);
-  if (canReveal) {
+  if (filesHere(client.connection.mode)) {
     return (
       <button type="button" className="btn btn-sm" onClick={() => reveal(path).catch((err) => onError(errorText(err)))}>
         {REVEAL_LABEL}
@@ -34,7 +37,7 @@ export function PathAction({ path, onError, pathShown = false }: PathActionProps
     <span className="path-action">
       {!pathShown && (
         <code className="path-text truncate" title={path}>
-          {path}
+          <bdi>{path}</bdi>
         </code>
       )}
       <button type="button" className="btn btn-sm" onClick={copy}>

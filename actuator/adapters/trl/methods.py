@@ -91,7 +91,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from actuator.errors import ActuatorDefect, install_command
+from actuator.errors import ActuatorDefect, ActuatorRefusal, install_command
 from actuator.recipes.schema import ApplianceRecipe, hub_source
 
 logger = logging.getLogger(__name__)
@@ -1466,6 +1466,46 @@ def merge_lora(model: Any, dtype: Any = None) -> Any:
     return merged if dtype is None else merged.to(dtype)
 
 
+def _env_dataset(rows: Sequence[Mapping[str, Any]]) -> Any:
+    """Build an HF ``Dataset`` from heterogeneous environment rows without Arrow loss.
+
+    ``Dataset.from_list`` infers columns from row 0 alone, dropping optional keys that
+    appear only in later rows and padding absent keys with ``None``. In addition,
+    ``datasets.features.Json`` serializes floats via ``ujson`` at 10-digit precision,
+    truncating tiny scientific tolerances (e.g. ``1e-11`` -> ``0.0``). We build the
+    full union of columns across all rows and attach exact per-row metadata JSON in
+    :data:`~actuator.probes.envs.base.ROW_META_JSON_COL` via stdlib ``json.dumps``.
+    """
+    from datasets import Dataset
+
+    from actuator.probes.envs.base import ROW_META_JSON_COL
+
+    if not rows:
+        return Dataset.from_dict({})
+    enriched: list[dict[str, Any]] = []
+    for raw in rows:
+        item = dict(raw)
+        if ROW_META_JSON_COL not in item:
+            meta = {k: v for k, v in item.items() if k != "prompt"}
+            item[ROW_META_JSON_COL] = json.dumps(meta, default=str)
+        enriched.append(item)
+    columns = dict.fromkeys(key for row in enriched for key in row)
+    columnar = {key: [row.get(key) for row in enriched] for key in columns}
+    try:
+        return Dataset.from_dict(columnar, on_mixed_types="use_json")
+    except TypeError:
+        import pyarrow as pa
+
+        safe: dict[str, list[Any]] = {}
+        for key, vals in columnar.items():
+            try:
+                Dataset.from_dict({key: vals})
+                safe[key] = vals
+            except (TypeError, ValueError, pa.ArrowInvalid, pa.ArrowTypeError):
+                safe[key] = [None if v is None else json.dumps(v, default=str) for v in vals]
+        return Dataset.from_dict(safe)
+
+
 def build_method_trainer(
     recipe: ApplianceRecipe,
     model: Any,
@@ -1582,6 +1622,20 @@ def build_method_trainer(
             "max_completion_length": settings.max_length,
             **_vllm_arguments(recipe),
         }
+        ctrl_cfg = recipe.control_config()
+        if ctrl_cfg.enabled and ctrl_cfg.preserve is not None and ctrl_cfg.preserve.project_conflicts:
+            raise ActuatorRefusal(
+                "A-GEM gradient conflict projection (--agem / control.preserve.project_conflicts) "
+                "is not supported on GRPO because TRL's GRPOTrainer computes per-token KL natively "
+                "via `beta` without exposing separate logits. Remove --agem or use SFT/DPO.",
+                code="compat_conflict",
+            )
+        effective_beta = float(recipe.effective_grpo_beta())
+        arg_beta = float(arguments.get("beta") or 0.0)
+        if effective_beta > 0.0 and (
+            arg_beta <= 0.0 or (ctrl_cfg.enabled and ctrl_cfg.adaptive_kl is not None)
+        ):
+            arguments["beta"] = effective_beta
         extra = trainer_kwargs(recipe, tokenizer)
         rollout_env = None
         if trains_on_tasks(recipe):
@@ -1605,9 +1659,7 @@ def build_method_trainer(
                     disable_thinking=(settings.enable_thinking is False),
                 )
             if dataset is None or len(dataset) == 0:
-                from datasets import Dataset
-
-                dataset = Dataset.from_list(rollout_env.dataset_rows())
+                dataset = _env_dataset(rollout_env.dataset_rows())
             funcs = [rollout_env.reward_func()]
             if recipe.transform.reward:
                 extra_funcs, extra_weights = reward_functions(
@@ -1626,7 +1678,8 @@ def build_method_trainer(
             if weights is not None:
                 arguments["reward_weights"] = weights
         colocated = settings.use_vllm and settings.vllm_mode not in ("server", "async")
-        reference = recipe.lora is None and (settings.beta or 0.0) > 0
+        effective_beta = float(arguments.get("beta") or settings.beta or 0.0)
+        reference = recipe.lora is None and effective_beta > 0.0
         if settings.engine != "unsloth" and (colocated or reference):
             # TRL reloads the policy by name only here; Unsloth's own vLLM loads the pinned
             # snapshot itself (unsloth.load).
@@ -1635,7 +1688,7 @@ def build_method_trainer(
         if settings.vllm_mode == "async":
             # Decoupled async agentic RL orchestrator + off-policy clipped IS / IcePop / IPO trainer.
             from actuator.adapters.trl.async_grpo import AsyncAgenticGRPOTrainer as trainer_class
-            from actuator.recipes.schema import ASYNC_DEFAULT_LOSS, _TRL_GRPO_LOSSES
+            from actuator.recipes.schema import _TRL_GRPO_LOSSES, ASYNC_DEFAULT_LOSS
 
             if rollout_env is not None:
                 extra["rollout_environment"] = rollout_env

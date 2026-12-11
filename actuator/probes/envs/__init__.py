@@ -8,6 +8,10 @@ Exposes zero-setup built-in environments (``env:<name>``):
 4. ``tool-call`` — multi-turn calculator, search, and KV-store tool calling
 5. ``sql-exec`` — in-memory SQLite execution + result-set equivalence
 6. ``format-follow`` — verifiable instruction-following constraints (IFEval-style)
+7. ``sci-math`` — symbolic math, formula derivation, significant figures, and SI unit conversions
+8. ``sci-chem`` — SMILES canonicalization, RDKit molecular design, and reaction stoichiometry balancing
+9. ``sci-code`` — deterministic scientific computing, statistics, and numerical verification
+10. ``sci-provenance`` — grounded citation, numeric faithfulness, and abstention verification
 
 :func:`load_environment` also dispatches ``vf:<name>`` (Prime Intellect ``verifiers``)
 and ``harbor:<dataset>`` (Harbor Docker container task sets) through the TRL adapter so
@@ -33,6 +37,10 @@ from actuator.probes.envs.format_follow import FormatFollowEnvironment
 from actuator.probes.envs.json_schema import JsonSchemaEnvironment
 from actuator.probes.envs.math_verify import MathVerifyEnvironment
 from actuator.probes.envs.python_exec import PythonExecEnvironment
+from actuator.probes.envs.sci_chem import SciChemEnvironment
+from actuator.probes.envs.sci_code import SciCodeEnvironment
+from actuator.probes.envs.sci_math import SciMathEnvironment
+from actuator.probes.envs.sci_provenance import SciProvenanceEnvironment
 from actuator.probes.envs.sql_exec import SQLExecEnvironment
 from actuator.probes.envs.tool_call import ToolCallEnvironment
 
@@ -50,6 +58,10 @@ __all__ = [
     "PythonExecEnvironment",
     "RolloutEnvironment",
     "SQLExecEnvironment",
+    "SciChemEnvironment",
+    "SciCodeEnvironment",
+    "SciMathEnvironment",
+    "SciProvenanceEnvironment",
     "StepResult",
     "ToolCall",
     "ToolCallEnvironment",
@@ -68,6 +80,10 @@ _REGISTRY: dict[str, Callable[..., RolloutEnvironment]] = {
     "tool-call": ToolCallEnvironment,
     "sql-exec": SQLExecEnvironment,
     "format-follow": FormatFollowEnvironment,
+    "sci-math": SciMathEnvironment,
+    "sci-chem": SciChemEnvironment,
+    "sci-code": SciCodeEnvironment,
+    "sci-provenance": SciProvenanceEnvironment,
 }
 if ContextCompactionEnv is not None:
     _REGISTRY["context-compaction"] = ContextCompactionEnv

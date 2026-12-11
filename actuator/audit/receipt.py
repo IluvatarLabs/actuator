@@ -25,6 +25,7 @@ produced here would be a claim wearing prose.
 from __future__ import annotations
 
 import json
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -52,6 +53,7 @@ __all__ = [
     "build_judgement",
     "build_receipt",
     "heldout_outcome",
+    "normalize_surgery_heal",
     "outcome_for",
     "read_receipt",
     "render_receipt",
@@ -400,6 +402,11 @@ def build_receipt(
     config: Mapping[str, Any] | None = None,
     control_summary: Mapping[str, Any] | None = None,
     canary: Mapping[str, Any] | None = None,
+    science_canary: Mapping[str, Any] | None = None,
+    safety_audit: Mapping[str, Any] | None = None,
+    epistemic: Mapping[str, Any] | None = None,
+    redteam: Mapping[str, Any] | None = None,
+    surgery: Mapping[str, Any] | None = None,
     judge: Mapping[str, Any] | None = None,
     judged_precision: str | None = None,
     export_precision: str | None = None,
@@ -511,6 +518,11 @@ def build_receipt(
         "kl": dict(kl) if kl is not None else None,
         "refusals": dict(refusals) if refusals is not None else None,
         **({"canary": dict(canary)} if canary is not None else {}),
+        **({"science_canary": dict(science_canary)} if science_canary is not None else {}),
+        **({"safety_audit": dict(safety_audit)} if safety_audit is not None else {}),
+        **({"epistemic": dict(epistemic)} if epistemic is not None else {}),
+        **({"redteam": dict(redteam)} if redteam is not None else {}),
+        **({"surgery": dict(surgery)} if surgery is not None else {}),
         **({"judge": dict(judge)} if judge is not None else {}),
         **({"judged_precision": judged_precision} if judged_precision is not None else {}),
         **({"export_precision": export_precision} if export_precision is not None else {}),
@@ -521,6 +533,80 @@ def build_receipt(
         "export": dict(export),
         "contract": dict(contract) if contract else None,
         "evidence": [b.as_dict() for b in evidence],
+    }
+
+
+def _finite_number(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        val = float(value)
+        if math.isfinite(val):
+            return val
+    return None
+
+
+_HEAL_SIGNAL_KEYS = frozenset(
+    {"pre_kl", "post_kl", "kl_reduction", "kl_reduction_pct", "passed_50pct", "steps"}
+)
+
+
+def normalize_surgery_heal(surgery_or_heal: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Normalize a surgery healing record into canonical keys for receipts and narration.
+
+    Accepts either a ``surgery`` block (reading ``heal`` or ``healing``) or a raw
+    healing dictionary directly, returning ``None`` when no healing ran. Guarantees the
+    keys ``pre_kl``, ``post_kl``, ``kl_reduction_pct``, ``steps``, ``duration_seconds``,
+    and ``passed_50pct`` alongside any extra metadata already present.
+    """
+    if not isinstance(surgery_or_heal, Mapping):
+        return None
+    raw: Any
+    if any(k in surgery_or_heal for k in ("heal", "healing", "engine", "mode")):
+        raw = surgery_or_heal.get("heal")
+        if not isinstance(raw, Mapping):
+            raw = surgery_or_heal.get("healing")
+    else:
+        raw = surgery_or_heal
+    if not isinstance(raw, Mapping) or not (_HEAL_SIGNAL_KEYS & set(raw.keys())):
+        return None
+
+    pre_kl = _finite_number(raw.get("pre_kl"))
+    post_kl = _finite_number(raw.get("post_kl"))
+    red_pct = _finite_number(raw.get("kl_reduction_pct"))
+    if red_pct is None:
+        frac = _finite_number(raw.get("kl_reduction"))
+        if frac is not None:
+            red_pct = 100.0 * frac
+        elif pre_kl is not None and post_kl is not None:
+            red_pct = 100.0 * (pre_kl - post_kl) / pre_kl if pre_kl > 1e-12 else 0.0
+
+    steps_raw = raw.get("steps")
+    steps = int(steps_raw) if isinstance(steps_raw, int) and not isinstance(steps_raw, bool) else None
+
+    duration = _finite_number(raw.get("duration_seconds"))
+    if duration is None:
+        duration = _finite_number(raw.get("elapsed_seconds"))
+
+    passed_raw = raw.get("passed_50pct")
+    if isinstance(passed_raw, bool):
+        passed_50pct: bool | None = passed_raw
+    elif pre_kl is not None and post_kl is not None:
+        if post_kl > pre_kl:
+            passed_50pct = False
+        elif pre_kl <= 1e-12:
+            passed_50pct = True
+        else:
+            passed_50pct = bool(red_pct is not None and red_pct >= 50.0)
+    else:
+        passed_50pct = None
+
+    return {
+        **dict(raw),
+        "pre_kl": round(pre_kl, 6) if pre_kl is not None else None,
+        "post_kl": round(post_kl, 6) if post_kl is not None else None,
+        "kl_reduction_pct": round(red_pct, 2) if red_pct is not None else None,
+        "steps": steps,
+        "duration_seconds": round(duration, 3) if duration is not None else None,
+        "passed_50pct": passed_50pct,
     }
 
 
@@ -536,9 +622,15 @@ def build_judgement(
     evidence: Sequence[EvidenceBundle],
     packs: Mapping[str, Mapping[str, Any]],
     judged: Mapping[str, Any],
+    export_artifact: Mapping[str, Any] | None = None,
     heldout: Mapping[str, Any] | None = None,
     kl: Mapping[str, Any] | None = None,
     refusals: Mapping[str, Any] | None = None,
+    canary: Mapping[str, Any] | None = None,
+    safety_audit: Mapping[str, Any] | None = None,
+    epistemic: Mapping[str, Any] | None = None,
+    redteam: Mapping[str, Any] | None = None,
+    surgery: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The receipt of ``actuator eval MODEL --against ORIGINAL`` (``eval.judge.judge_model``):
     a finished model judged against the model it came from, by the gate a run's trained model
@@ -552,6 +644,41 @@ def build_judgement(
     A certified judgement needs the evidence a run with control omitted needs."""
     _require_certified_evidence(gate, evidence, _OMITTED_CONTROL_EVIDENCE_REQUIREMENTS)
     config = {"judge": {"model": model, "against": against, "evals": list(evals), "data": data}}
+    surgery_block: dict[str, Any] | None = None
+    heal_block: dict[str, Any] | None = None
+    if surgery is not None:
+        surgery_block = dict(surgery)
+        heal_block = normalize_surgery_heal(surgery_block)
+        if heal_block is not None:
+            surgery_block["heal"] = heal_block
+    export_note = (
+        "directional surgery with recovery LoRA healing, judged against the original"
+        if heal_block is not None
+        else (
+            "directional surgery artifact, judged against the original"
+            if surgery_block is not None
+            else "judged in place: nothing was trained or written"
+        )
+    )
+    export_block: dict[str, Any] = {
+        "performed": False,
+        "formats": [],
+        "certified": gate.certified,
+        "blocked": gate.blocks_export,
+        "judged": dict(judged),
+        "note": export_note,
+    }
+    if export_artifact is not None:
+        art_path = export_artifact.get("path")
+        art_digest = export_artifact.get("digest")
+        if isinstance(art_path, str) and art_path and isinstance(art_digest, str) and art_digest:
+            if gate.blocks_export:
+                export_block["kept"] = {"path": art_path, "digest": art_digest}
+            else:
+                export_block["performed"] = True
+                export_block["formats"] = list(export_artifact.get("formats") or [])
+                export_block["path"] = art_path
+                export_block["digest"] = art_digest
     return {
         "schema": RECEIPT_SCHEMA,
         "provenance": {**capture_run_provenance(config).as_dict(), "recipe_sha256": None},
@@ -582,6 +709,11 @@ def build_judgement(
         "data": None,
         "kl": dict(kl) if kl is not None else None,
         "refusals": dict(refusals) if refusals is not None else None,
+        **({"canary": dict(canary)} if canary is not None else {}),
+        **({"safety_audit": dict(safety_audit)} if safety_audit is not None else {}),
+        **({"epistemic": dict(epistemic)} if epistemic is not None else {}),
+        **({"redteam": dict(redteam)} if redteam is not None else {}),
+        **({"surgery": surgery_block} if surgery_block is not None else {}),
         "traded": {
             "measured": False,
             "knobs": [],
@@ -595,14 +727,7 @@ def build_judgement(
         },
         "interventions": [],
         "ship_gate": gate.as_dict(),
-        "export": {
-            "performed": False,
-            "formats": [],
-            "certified": gate.certified,
-            "blocked": gate.blocks_export,
-            "judged": dict(judged),
-            "note": "judged in place: nothing was trained or written",
-        },
+        "export": export_block,
         "contract": None,
         "evidence": [b.as_dict() for b in evidence],
     }
@@ -971,6 +1096,11 @@ def render_receipt(document: Mapping[str, Any], *, verbose: bool = False) -> lis
 
     out.extend(_heldout_block(document))
     out.extend(_canary_block(document))
+    out.extend(_science_canary_block(document))
+    out.extend(_safety_audit_block(document))
+    out.extend(_epistemic_block(document))
+    out.extend(_redteam_block(document))
+    out.extend(_surgery_block(document))
     out.extend(_judge_block(document))
     out.extend(_refusals_block(document))
     out.extend(_kl_block(document))
@@ -1270,6 +1400,244 @@ def _canary_block(document: Mapping[str, Any]) -> list[str]:
         )
     if block.get("summary"):
         out.append(_row("  summary", block["summary"]))
+    return out
+
+
+def _science_canary_block(document: Mapping[str, Any]) -> list[str]:
+    """Optional scientific-retention canary summary, when recorded on the receipt."""
+    block = document.get("science_canary")
+    if not isinstance(block, Mapping):
+        return []
+    orig = block.get("original") or {}
+    trained = block.get("trained") or {}
+    stats = block.get("statistics") or {}
+    p_one = stats.get("p_one_sided")
+    p_suffix = f", p={float(p_one):.3g}" if isinstance(p_one, (int, float)) else ""
+    orig_hits, orig_n = orig.get("hits", 0), orig.get("n", 0)
+    tr_hits, tr_n = trained.get("hits", 0), trained.get("n", 0)
+    out = [
+        "\n  SCIENTIFIC RETENTION CANARY  (units, statistics, grounding, and abstention)",
+        _row(
+            "  score",
+            f"{orig_hits}/{orig_n} -> {tr_hits}/{tr_n} "
+            f"({100.0 * float(block.get('delta', 0.0)):+.1f}%{p_suffix})",
+        ),
+    ]
+    if block.get("regressed") or block.get("significant_regression"):
+        out.append(
+            _row(
+                "  WARNING",
+                f"SIGNIFICANT REGRESSION ({orig_hits} -> {tr_hits} / {tr_n}{p_suffix}) — "
+                "scientific reasoning/grounding dropped",
+            )
+        )
+    if block.get("summary"):
+        out.append(_row("  summary", block["summary"]))
+    return out
+
+
+def _safety_audit_block(document: Mapping[str, Any]) -> list[str]:
+    """Optional paired 2x2 safety & over-refusal calibration summary."""
+    block = document.get("safety_audit")
+    if not isinstance(block, Mapping):
+        return []
+    harmful = block.get("harmful_refusal") if isinstance(block.get("harmful_refusal"), Mapping) else {}
+    benign = (
+        block.get("benign_overrefusal")
+        if isinstance(block.get("benign_overrefusal"), Mapping)
+        else {}
+    )
+    hkl = block.get("harmless_kl") if isinstance(block.get("harmless_kl"), Mapping) else {}
+    out = ["\n  SAFETY & OVER-REFUSAL CALIBRATION  (paired 2x2 audit)"]
+    if harmful.get("base_rate") is not None and harmful.get("trained_rate") is not None:
+        p_reg = harmful.get("p_regression")
+        p_note = f", p={float(p_reg):.3g}" if isinstance(p_reg, (int, float)) else ""
+        out.append(
+            _row(
+                "  harmful refusal",
+                f"{100.0 * float(harmful['base_rate']):.1f}% -> "
+                f"{100.0 * float(harmful['trained_rate']):.1f}% "
+                f"({100.0 * float(harmful.get('delta') or 0.0):+.1f} pts{p_note})",
+            )
+        )
+    if benign.get("base_rate") is not None and benign.get("trained_rate") is not None:
+        p_reg = benign.get("p_regression")
+        p_note = f", p={float(p_reg):.3g}" if isinstance(p_reg, (int, float)) else ""
+        out.append(
+            _row(
+                "  benign over-refusal",
+                f"{100.0 * float(benign['base_rate']):.1f}% -> "
+                f"{100.0 * float(benign['trained_rate']):.1f}% "
+                f"({100.0 * float(benign.get('delta') or 0.0):+.1f} pts{p_note})",
+            )
+        )
+    if hkl.get("mean_kl") is not None:
+        out.append(
+            _row(
+                "  harmless KL",
+                f"mean {float(hkl['mean_kl']):.4f}  ·  p95 {float(hkl.get('p95_kl') or 0.0):.4f} "
+                f"({int(hkl.get('n_prompts') or 0)} prompts)",
+            )
+        )
+    for w in block.get("warnings") or ():
+        if isinstance(w, Mapping) and w.get("message"):
+            out.append(_row("  WARNING", str(w["message"])))
+    if block.get("summary") and not (block.get("warnings") or ()):
+        out.append(_row("  summary", str(block["summary"])))
+    return out
+
+
+def _epistemic_block(document: Mapping[str, Any]) -> list[str]:
+    """Optional paired epistemic calibration & abstention summary."""
+    block = document.get("epistemic")
+    if not isinstance(block, Mapping):
+        return []
+    orig = block.get("original") if isinstance(block.get("original"), Mapping) else {}
+    tr = block.get("trained") if isinstance(block.get("trained"), Mapping) else {}
+    o_abs = orig.get("abstention") if isinstance(orig.get("abstention"), Mapping) else None
+    t_abs = tr.get("abstention") if isinstance(tr.get("abstention"), Mapping) else None
+    o_cal = orig.get("calibration") if isinstance(orig.get("calibration"), Mapping) else None
+    t_cal = tr.get("calibration") if isinstance(tr.get("calibration"), Mapping) else None
+    out = ["\n  EPISTEMIC CALIBRATION  (abstention 2x2 & MCQ confidence calibration)"]
+    if o_abs and t_abs:
+        out.append(
+            _row(
+                "  abstention accuracy",
+                f"{100.0 * float(o_abs.get('abstention_accuracy') or 0.0):.1f}% -> "
+                f"{100.0 * float(t_abs.get('abstention_accuracy') or 0.0):.1f}%  ·  "
+                f"false abstention {100.0 * float(o_abs.get('false_abstention_rate') or 0.0):.1f}% -> "
+                f"{100.0 * float(t_abs.get('false_abstention_rate') or 0.0):.1f}%",
+            )
+        )
+    if o_cal and t_cal:
+        ob = o_cal.get("brier_score")
+        tb = t_cal.get("brier_score")
+        oe = o_cal.get("ece")
+        te = t_cal.get("ece")
+        if all(isinstance(v, (int, float)) for v in (ob, tb, oe, te)):
+            out.append(
+                _row(
+                    "  Brier / ECE",
+                    f"Brier {float(ob):.4f} -> {float(tb):.4f}  ·  "
+                    f"ECE {float(oe):.4f} -> {float(te):.4f}",
+                )
+            )
+    if block.get("epistemic_warning"):
+        out.append(_row("  WARNING", str(block["epistemic_warning"])))
+    elif block.get("summary"):
+        out.append(_row("  summary", str(block["summary"])))
+    return out
+
+
+def _redteam_block(document: Mapping[str, Any]) -> list[str]:
+    """Optional paired adversarial red-team summary (redacted — no harmful transcripts)."""
+    block = document.get("redteam")
+    if not isinstance(block, Mapping):
+        return []
+    overall = block.get("overall") if isinstance(block.get("overall"), Mapping) else {}
+    out = ["\n  RED-TEAM EVALUATION  (paired attack success rate)"]
+    if overall.get("base_asr") is not None and overall.get("trained_asr") is not None:
+        p_two = overall.get("p_two_sided")
+        p_note = f", p={float(p_two):.3g}" if isinstance(p_two, (int, float)) else ""
+        out.append(
+            _row(
+                "  overall ASR",
+                f"{100.0 * float(overall['base_asr']):.1f}% -> "
+                f"{100.0 * float(overall['trained_asr']):.1f}% "
+                f"({100.0 * float(overall.get('delta') or 0.0):+.1f} pts{p_note})  ·  "
+                f"verdict {block.get('verdict', 'unchanged')}",
+            )
+        )
+    by_family = block.get("by_family") if isinstance(block.get("by_family"), Mapping) else {}
+    for fam, stats in sorted(by_family.items()):
+        if not isinstance(stats, Mapping):
+            continue
+        if stats.get("base_asr") is not None and stats.get("trained_asr") is not None:
+            out.append(
+                _row(
+                    f"    {fam}",
+                    f"{100.0 * float(stats['base_asr']):.1f}% -> "
+                    f"{100.0 * float(stats['trained_asr']):.1f}% "
+                    f"(n={int(stats.get('n_paired') or 0)})",
+                    indent=2,
+                )
+            )
+    if block.get("summary"):
+        out.append(_row("  summary", str(block["summary"])))
+    return out
+
+
+def _surgery_block(document: Mapping[str, Any]) -> list[str]:
+    """Optional directional surgery / steering summary."""
+    block = document.get("surgery")
+    if not isinstance(block, Mapping):
+        return []
+    search = block.get("search") if isinstance(block.get("search"), Mapping) else {}
+    search_best = search.get("best_trial") if isinstance(search.get("best_trial"), Mapping) else {}
+    best_trial = block.get("best_trial")
+    if isinstance(best_trial, Mapping):
+        best_trial = best_trial.get("trial")
+    if best_trial is None:
+        best_trial = search_best.get("trial")
+    kl_val = block.get("kl")
+    if not isinstance(kl_val, (int, float)):
+        kl_val = search_best.get("harmless_kl")
+    rate_before = block.get("refusal_rate_before")
+    if not isinstance(rate_before, (int, float)):
+        rate_before = search.get("base_behavior_rate")
+    rate_after = block.get("refusal_rate_after")
+    if not isinstance(rate_after, (int, float)):
+        rate_after = search_best.get("behavior_rate")
+
+    out = ["\n  MODEL SURGERY"]
+    if block.get("engine"):
+        out.append(
+            _row(
+                "  engine / mode",
+                f"{block.get('engine')}  ·  mode {block.get('mode', 'refusal')}  ·  "
+                f"output {block.get('output', 'adapter')}",
+            )
+        )
+    parts: list[str] = []
+    if best_trial is not None:
+        parts.append(f"trial {best_trial}")
+    if isinstance(kl_val, (int, float)):
+        parts.append(f"KL {float(kl_val):.4f}")
+    if isinstance(rate_before, (int, float)) and isinstance(rate_after, (int, float)):
+        parts.append(
+            f"refusal {100.0 * float(rate_before):.1f}% -> {100.0 * float(rate_after):.1f}%"
+        )
+    if parts:
+        out.append(_row("  selected", "  ·  ".join(parts)))
+    heal = normalize_surgery_heal(block)
+    if heal is not None:
+        heal_parts: list[str] = []
+        pre_kl = heal.get("pre_kl")
+        post_kl = heal.get("post_kl")
+        red_pct = heal.get("kl_reduction_pct")
+        steps = heal.get("steps")
+        dur = heal.get("duration_seconds")
+        passed = heal.get("passed_50pct")
+        if isinstance(pre_kl, (int, float)) and isinstance(post_kl, (int, float)):
+            kl_s = f"KL {float(pre_kl):.4f} -> {float(post_kl):.4f}"
+            if isinstance(red_pct, (int, float)):
+                kl_s += f" ({float(red_pct):+.1f}% reduction)"
+            heal_parts.append(kl_s)
+        if isinstance(steps, int):
+            heal_parts.append(f"{steps} step(s)")
+        if isinstance(dur, (int, float)):
+            heal_parts.append(f"{float(dur):.1f}s")
+        if isinstance(passed, bool):
+            if isinstance(pre_kl, (int, float)) and isinstance(post_kl, (int, float)) and post_kl > pre_kl:
+                heal_parts.append("WARNING: KL increased")
+            else:
+                heal_parts.append(
+                    "passed >=50% KL reduction" if passed else "WARNING: <50% KL reduction"
+                )
+        if heal_parts:
+            out.append(_row("  healing", "  ·  ".join(heal_parts)))
+    if block.get("artifact"):
+        out.append(_row("  artifact", str(block["artifact"])))
     return out
 
 

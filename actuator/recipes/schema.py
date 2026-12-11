@@ -13,11 +13,11 @@ import hashlib
 import math
 import os
 import re
+import tomllib
 from collections.abc import Mapping, Sequence
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Literal
 
-import tomllib
 import yaml
 from pydantic import (
     BaseModel,
@@ -34,6 +34,7 @@ from actuator.adapters.mlx import MLX_HARD_UNSUPPORTED
 from actuator.control import ControlConfig
 from actuator.errors import ActuatorRefusal
 from actuator.eval.runtime import RuntimeProfile
+from actuator.eval.spec import normalize_canary_suites
 
 __all__ = [
     "ASYNC_DEFAULT_LOSS",
@@ -61,7 +62,6 @@ __all__ = [
     "TOGGLE_KINDS",
     "VERIFIERS",
     "ApplianceRecipe",
-    "async_loss_problem",
     "BudgetSection",
     "EvalMode",
     "EvalSection",
@@ -76,8 +76,10 @@ __all__ = [
     "ProbeScores",
     "RecipeValidationError",
     "RunSection",
+    "SurgerySection",
     "TrainingSettings",
     "TransformSection",
+    "async_loss_problem",
     "default_save_steps",
     "hub_source",
     "load_recipe",
@@ -125,7 +127,7 @@ _TRL_GRPO_LOSSES = ("grpo", "bnpo", "dr_grpo", "dapo", "cispo", "sapo", "luspo",
 trains the other GRPO modes."""
 
 _BETA_KINDS = ("dpo", "kto", "orpo", "grpo")
-_LORA_KINDS = ("sft", "dpo", "kto", "orpo", "grpo", "reward", "distill")
+_LORA_KINDS = ("sft", "dpo", "kto", "orpo", "grpo", "reward", "distill", "circuit_breaker")
 
 DENSE_UNSCALED_MODEL_TYPES = frozenset({"llama", "mistral", "qwen2", "qwen3", "qwen3_5_text"})
 """Reference dense model types whose output logits equal ``lm_head(hidden_states)``."""
@@ -145,13 +147,17 @@ FAST_PATH_PARTS = (
 ENGINE_KINDS: dict[str, tuple[tuple[str, ...], str]] = {
     "unsloth": (
         ("sft", "dpo", "grpo", "kto", "orpo", "reward"),
-        "the unsloth engine trains SFT, DPO, GRPO, KTO, ORPO and reward models; "
-        "distillation trains on actuator or trl",
+        (
+            "the unsloth engine trains SFT, DPO, GRPO, KTO, ORPO and reward models; "
+            "distillation trains on actuator or trl"
+        ),
     ),
     "mlx": (
         ("sft", "dpo", "orpo", "grpo"),
-        "the mlx engine trains SFT with mlx-lm and DPO, ORPO and GRPO with mlx-lm-lora; "
-        "KTO, reward models and distillation train with PyTorch",
+        (
+            "the mlx engine trains SFT with mlx-lm and DPO, ORPO and GRPO with mlx-lm-lora; "
+            "KTO, reward models and distillation train with PyTorch"
+        ),
     ),
 }
 
@@ -323,6 +329,12 @@ def normalize_control_dict(raw: Mapping[str, Any] | None) -> dict[str, Any]:
                     mapped["replay_ratio"] = float(v)
                 elif k == "replay_dataset":
                     mapped["replay_dataset"] = str(v) if v is not None else None
+                elif k == "safety_dataset":
+                    mapped["safety_dataset"] = str(v) if v is not None else None
+                elif k in ("fused", "step_mean", "safety_anchor", "project_conflicts"):
+                    mapped[k] = bool(v)
+                elif k == "safety_every_n_steps":
+                    mapped[k] = int(v)
                 else:
                     mapped[k] = v
             out["preserve"] = mapped
@@ -424,9 +436,58 @@ class MergeBack(_Strict):
     """Blend share of the trained model in ``[0, 1]``."""
 
 
+class SurgerySection(_Strict):
+    """Optional ``transform.surgery`` parameters for ``transform.kind: abliterate``."""
+
+    engine: Literal["actuator", "heretic"] = "actuator"
+    mode: Literal["refusal", "overrefusal"] = "refusal"
+    output: Literal["adapter", "merged"] = "adapter"
+    trials: int = Field(default=40, ge=1)
+    rank: int = Field(default=1, ge=1)
+    biproject: bool = True
+    norm_preserve: bool = True
+    heal: bool = False
+    heal_steps: int = Field(default=30, ge=1)
+
+    @model_validator(mode="after")
+    def _validate_surgery(self) -> SurgerySection:
+        if self.engine == "heretic":
+            conflicts: list[str] = []
+            if self.mode == "overrefusal":
+                conflicts.append("mode: overrefusal")
+            if "output" in self.model_fields_set and self.output == "adapter":
+                conflicts.append("output: adapter")
+            if self.heal:
+                conflicts.append("heal: true")
+            if "trials" in self.model_fields_set:
+                conflicts.append("trials")
+            if "rank" in self.model_fields_set and self.rank != 1:
+                conflicts.append("rank")
+            if not self.biproject:
+                conflicts.append("biproject: false")
+            if not self.norm_preserve:
+                conflicts.append("norm_preserve: false")
+            if conflicts:
+                raise ValueError(
+                    f"transform.surgery.engine: heretic does not support {', '.join(conflicts)}; "
+                    "use engine: actuator"
+                )
+        return self
+
+
 class TransformSection(_Strict):
-    kind: Literal["sft", "dpo", "distill", "kto", "orpo", "grpo", "reward", "abliterate"]
-    """Post-training method: ``sft``, ``dpo``, ``kto``, ``orpo``, ``grpo``, ``reward``, ``distill``, or ``abliterate``."""
+    kind: Literal[
+        "sft",
+        "dpo",
+        "distill",
+        "kto",
+        "orpo",
+        "grpo",
+        "reward",
+        "abliterate",
+        "circuit_breaker",
+    ]
+    """Post-training method: ``sft``, ``dpo``, ``kto``, ``orpo``, ``grpo``, ``reward``, ``distill``, ``abliterate``, or ``circuit_breaker``."""
 
     dataset: str | None = Field(default=None, min_length=1)
     """Local file path (JSONL/JSON/CSV/Parquet/TXT) or Hugging Face Hub dataset id."""
@@ -455,6 +516,15 @@ class TransformSection(_Strict):
     tool: str | None = Field(default=None, min_length=1)
     """External transform tool (for example ``heretic`` for ``abliterate``)."""
 
+    circuit_breaker_layers: str | list[int] | None = None
+    """Target decoder layers for ``circuit_breaker``: ``"auto"``, ``"START:END"``, or list of non-negative ints."""
+
+    retain_dataset: str | None = Field(default=None, min_length=1)
+    """Optional retain dataset path for ``circuit_breaker`` (defaults to built-in benign safety anchors)."""
+
+    surgery: SurgerySection | None = None
+    """Optional directional surgery settings for ``transform.kind: abliterate``."""
+
     backend: Literal["trl"] = "trl"
     """Local training backend."""
 
@@ -465,12 +535,45 @@ class TransformSection(_Strict):
             raise ValueError("transform.teacher_model must be a non-empty model id or local path")
         return value
 
+    @field_validator("circuit_breaker_layers")
+    @classmethod
+    def _valid_cb_layers(cls, value: str | list[int] | None) -> str | list[int] | None:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            text = value.strip()
+            if text == "auto":
+                return "auto"
+            if ":" in text:
+                parts = text.split(":")
+                if len(parts) == 2 and all(p.strip().isdigit() for p in parts):
+                    start, end = int(parts[0].strip()), int(parts[1].strip())
+                    if start >= 0 and end >= start:
+                        return f"{start}:{end}"
+            raise ValueError(
+                f"transform.circuit_breaker_layers must be 'auto', 'START:END', or a list of "
+                f"non-negative ints, got {value!r}"
+            )
+        if not value or any(isinstance(i, bool) or not isinstance(i, int) or i < 0 for i in value):
+            raise ValueError(
+                "transform.circuit_breaker_layers list must contain non-empty non-negative ints"
+            )
+        return list(value)
+
     @model_validator(mode="after")
     def _validate_transform(self) -> TransformSection:
         managed_env = _is_managed_env(self.environment)
+        if self.kind != "abliterate" and self.surgery is not None:
+            raise ValueError(f"transform.surgery applies only to abliterate, not {self.kind!r}")
+        if self.kind != "circuit_breaker":
+            for cb_key in ("circuit_breaker_layers", "retain_dataset"):
+                if cb_key in self.model_fields_set and getattr(self, cb_key) is not None:
+                    raise ValueError(
+                        f"transform.{cb_key} applies only to circuit_breaker, not {self.kind!r}"
+                    )
         if self.kind == "abliterate":
             return self
-        if self.dataset is None and not managed_env:
+        if self.dataset is None and not managed_env and self.kind != "circuit_breaker":
             raise ValueError(
                 "transform.dataset is required unless transform.environment names a managed "
                 "environment (env:, vf:, or harbor:)"
@@ -611,7 +714,9 @@ class EvalSection(_Strict):
 
     heldout_fraction: float | None = Field(default=None, gt=0.0, lt=1.0)
     generation_samples: int | None = Field(default=None, ge=0)
-    canary: bool = False
+    canary: bool | str | tuple[str, ...] | list[str] = False
+    safety_audit: bool = False
+    epistemic: bool = False
     strict_gate: bool = False
     judge: str | None = Field(default=None, min_length=1)
     checks: tuple[str, ...] = ()
@@ -627,6 +732,17 @@ class EvalSection(_Strict):
             f"eval.mode must be 'fast', 'strict', 'none', or 'judge:<model>', got {value!r}"
         )
 
+    @field_validator("canary")
+    @classmethod
+    def _valid_canary(
+        cls, value: bool | str | tuple[str, ...] | list[str]
+    ) -> bool | str | tuple[str, ...] | list[str]:
+        try:
+            normalize_canary_suites(value)
+        except ActuatorRefusal as exc:
+            raise ValueError(str(exc)) from None
+        return value
+
 
 class ExportSection(BaseModel):
     """Optional ``export:`` YAML block synced onto ``export_mode``."""
@@ -634,6 +750,18 @@ class ExportSection(BaseModel):
     model_config = ConfigDict(extra="allow", frozen=True)
 
     format: str = "adapter"
+    imatrix: bool | None = None
+    target_vram: str | int | None = None
+    max_kld: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    alloc_mode: Literal["imatrix", "kl-surrogate"] | None = None
+    allocation: str | None = None
+    calibration_mode: Literal["full", "assistant-only", "assistant-dense", "assistant-masked"] | None = None
+    calibration_mix: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    context: int | None = Field(default=None, gt=0)
+    kv_quant: Literal["f16", "q8_0", "q4_0"] | None = None
+    prune_experts: int | None = Field(default=None, gt=0)
+    trim_vocab: str | int | None = None
+    allow_custom_runtime: bool = False
 
 
 class TrainingSettings(_Strict):
@@ -852,6 +980,11 @@ def training_defaults(
         batch, accum = 1, 8
         max_len = 2048
         warmup = 0.05
+    elif kind == "circuit_breaker":
+        lr = (1e-4, "LoRA Circuit Breaker representation-rerouting rate")
+        batch, accum = 4, 1
+        max_len = 512
+        warmup = 0.05
     else:  # abliterate or fallback
         lr = (2e-4, "default LoRA rate") if lora else (2e-5, "default full rate")
         batch, accum = 2, 4
@@ -958,8 +1091,14 @@ class ApplianceRecipe(_Strict):
     export_mode: Literal["adapter", "merged"] = "adapter"
     """Save LoRA adapter by default (``adapter``) or full 16-bit merged weights (``merged``)."""
 
-    canary: bool = False
-    """Run built-in general-capability canary to detect catastrophic forgetting."""
+    canary: bool | str | tuple[str, ...] | list[str] = False
+    """Run built-in retention canary suites (``true``/``general``, ``science``, ``safety``, or comma-separated)."""
+
+    safety_audit: bool = False
+    """Run paired 2x2 safety refusal + benign over-refusal + harmless KL calibration audit."""
+
+    epistemic: bool = False
+    """Run paired epistemic abstention 2x2 + MCQ confidence calibration (ECE/Brier) audit."""
 
     judge: str | None = None
     """Optional pairwise LLM-as-a-judge spec (for example ``judge:gpt-4o-mini``)."""
@@ -1003,6 +1142,22 @@ class ApplianceRecipe(_Strict):
         """Declared evaluation check names from ``preserve``."""
         return tuple(entry.probe for entry in self.preserve)
 
+    @property
+    def canary_suites(self) -> tuple[str, ...]:
+        """Normalized tuple of requested canary suites (``general``, ``science``, ``safety``)."""
+        return normalize_canary_suites(self.canary)
+
+    @field_validator("canary")
+    @classmethod
+    def _validate_canary(
+        cls, value: bool | str | tuple[str, ...] | list[str]
+    ) -> bool | str | tuple[str, ...] | list[str]:
+        try:
+            normalize_canary_suites(value)
+        except ActuatorRefusal as exc:
+            raise ValueError(str(exc)) from None
+        return value
+
     @field_validator("evaluation", mode="before")
     @classmethod
     def _evaluation_from_document(cls, value: Any) -> Any:
@@ -1021,7 +1176,7 @@ class ApplianceRecipe(_Strict):
         if isinstance(value, ControlConfig):
             return value.to_dict()
         if not isinstance(value, Mapping):
-            raise ValueError(f"control must be a mapping, got {type(value).__name__}")
+            raise ValueError(f"control must be a mapping, got {type(value).__name__}")  # noqa: TRY004
         normalized = normalize_control_dict(value)
         try:
             ControlConfig.from_dict(normalized)
@@ -1047,7 +1202,11 @@ class ApplianceRecipe(_Strict):
             if "strict_gate" in raw_eval and "strict_gate" not in payload:
                 payload["strict_gate"] = bool(raw_eval["strict_gate"])
             if "canary" in raw_eval and "canary" not in payload:
-                payload["canary"] = bool(raw_eval["canary"])
+                payload["canary"] = raw_eval["canary"]
+            if "safety_audit" in raw_eval and "safety_audit" not in payload:
+                payload["safety_audit"] = bool(raw_eval["safety_audit"])
+            if "epistemic" in raw_eval and "epistemic" not in payload:
+                payload["epistemic"] = bool(raw_eval["epistemic"])
             if raw_eval.get("judge") and "judge" not in payload:
                 payload["judge"] = raw_eval["judge"]
             checks = raw_eval.get("checks")
@@ -1288,6 +1447,33 @@ class ApplianceRecipe(_Strict):
         if not self.control:
             return ControlConfig.none()
         return ControlConfig.from_dict(self.control)
+
+    def effective_grpo_beta(self) -> float:
+        """Effective KL ``beta`` for GRPO incorporating ``control.preserve`` and
+        ``control.adaptive_kl`` upfront so trainer construction, memory estimation,
+        and FSDP reference guards all observe the exact same value."""
+        base_beta = float(self.trainer_settings.beta or 0.0)
+        if self.transform.kind != "grpo":
+            return base_beta
+        ctrl = self.control_config()
+        if not ctrl.enabled:
+            return base_beta
+        control_beta = 0.0
+        if ctrl.adaptive_kl is not None:
+            init = float(ctrl.adaptive_kl.init_value or 0.0)
+            max_val = float(ctrl.adaptive_kl.max_value or 0.0)
+            if init > 0.0:
+                control_beta = init
+            elif max_val > 0.0:
+                # Tiny strictly-positive floor <= max_value so TRL GRPOTrainer constructs its
+                # reference model and keeps logging `kl` during zero-init warmup without exceeding
+                # max_value or distorting the loss.
+                control_beta = min(1e-8, max_val)
+        elif ctrl.preserve is not None and float(ctrl.preserve.kl_coef or 0.0) > 0.0:
+            control_beta = float(ctrl.preserve.kl_coef)
+        if base_beta > 0.0:
+            return control_beta if (ctrl.adaptive_kl is not None and control_beta > 0.0) else base_beta
+        return control_beta
 
     @property
     def trainer_settings(self) -> TrainingSettings:

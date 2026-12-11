@@ -51,17 +51,26 @@ export function setWindowTheme(theme: "light" | "dark" | null): void {
   invoke("plugin:window|set_theme", { label: "main", value: theme }).catch((err) => console.warn("The window's appearance was not set:", err));
 }
 
-/** Show in Finder (Explorer, Files): only offered inside the desktop app. */
+/** Show in Finder (Explorer, Files) can be asked of the shell: inside the desktop app. It is
+ * offered only where the files are on this computer too (`filesHere`). */
 export const canReveal = canInvoke();
+
+/** Whether a server's files are on this computer as far as the page can tell: the desktop app
+ * using its own server. A browser cannot tell (its server may be across a tunnel or a proxy, as
+ * on Colab), and a server attached by address is taken to be another computer. */
+export function filesHere(mode: "local" | "remote"): boolean {
+  return canReveal && mode === "local";
+}
 export const REVEAL_LABEL = isMac ? "Show in Finder" : platform === "windows" ? "Show in Explorer" : "Show in Files";
 
 export function reveal(path: string): Promise<unknown> {
   return invoke("reveal_path", { path });
 }
 
-/** In the desktop app, show the file or folder in Finder; in a browser, copy its path and say which. */
-export function revealOrCopy(path: string, say: (text: string, tone?: "bad" | "neutral") => void): void {
-  if (canReveal) {
+/** Where the files are on this computer (`filesHere`), show the file or folder in Finder; elsewhere
+ * (a browser, or the desktop app attached to another computer), copy its path and say which. */
+export function revealOrCopy(path: string, here: boolean, say: (text: string, tone?: "bad" | "neutral") => void): void {
+  if (here) {
     reveal(path).catch((err) => say(err instanceof Error ? err.message : String(err)));
     return;
   }

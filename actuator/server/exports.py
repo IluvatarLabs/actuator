@@ -2,8 +2,9 @@
 # Copyright 2026 Iluvatar Labs
 
 """The ways a finished run's model can be exported here (``GET /v0/jobs/{id}/export/options``):
-whether it may be (``ready``; ``held`` by its gate; ``unverified`` when its record does not
-verify; ``no_model``), the design's three ways out first (Add to Ollama, Save the File small and
+whether it may be (``ready``; ``held`` by its gate; ``blocked``, a conversion whose checks held
+its model back, which offers no way out; ``unverified`` when its record does not verify;
+``no_model``), the design's three ways out first (Add to Ollama, Save the File small and
 full), then every other type ``actuator export`` writes on this machine, each with the request
 that starts it and its size worked out from the model.
 
@@ -13,6 +14,10 @@ A GGUF file's size is worked out tensor by tensor, by llama.cpp's own rules for 
 default, groups of 64 with a 16-bit scale and bias each (0.5 bits more per weight;
 ``mlx_lm/utils.py`` ``quantize_model``). torchao's and llm-compressor's schemes quantize only some
 layers, which the count alone cannot tell, so their size is ``None``.
+
+Once made, :func:`export_quality` reads how a GGUF export's files compare with the full-size model
+(``quantized.json``, which ``actuator export`` writes, with its digest) and, for a file sized to
+fit, the memory it was sized to (the allocation that record holds).
 """
 
 from __future__ import annotations
@@ -23,22 +28,57 @@ import math
 import platform
 import re
 import shutil
+import threading
 from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
-from actuator.adapters import llmcompressor
 from actuator.server.gguf_size import SAFETENSORS_BITS, gguf_bytes, tensors
 
-__all__ = ["export_command", "export_options", "parameters"]
+__all__ = ["export_command", "export_options", "export_quality", "parameters"]
+
+QUANTIZED_FILE = "quantized.json"
+"""What ``actuator export`` writes beside the GGUF files it judged (``eval.quantized.judge_export``),
+with ``quantized.json.sha256`` beside it."""
+QUANTIZED_SCHEMA = "actuator.quantized/v1"
+MASK_SCHEMA = "actuator.allocation/v1"
+RUN_GGUF = "export-gguf"
+"""Where a recipe's own GGUF export goes inside its run (``recipes.pipeline._maybe_export_recipe_gguf``)."""
+_SCORES = (
+    "type",
+    "kld_mean",
+    "delta_ppl",
+    "top_token_agreement",
+    "rows",
+    "prompt_tokens_per_second",
+    "generated_tokens_per_second",
+)
+"""Each judged file's figures, as ``quantized.json`` names them."""
+_digests: dict[tuple[Any, ...], str] = {}
+_digests_lock = threading.Lock()
 
 _ALIASES = ("q3_k", "q4_k", "q5_k")
 """Names ``llama-quantize`` takes for another listed type (``quantize.GGUF_NOTES``)."""
 _MLX_GROUP_BITS = 32 / 64
 """mlx-lm's affine quantization: a 16-bit scale and bias for each group of 64 weights."""
-VLLM_SCHEMES = ("W4A16", "W8A8", "FP8_DYNAMIC", "NVFP4")
+VLLM_SCHEMES = ("W4A16", "W8A8", "FP8_DYNAMIC", "FP8_BLOCK", "NVFP4")
 """The llm-compressor schemes ``actuator export --vllm``'s help names, offered where its
 environment is installed (``quantize.vllm`` runs its Python, ``llmcompressor.python``)."""
+
+
+def _dynamic_vram_target() -> str:
+    """Target VRAM budget offered for dynamic GGUF export (detected GPU memory, else ``8GB``)."""
+    from actuator.recipes import hardware
+
+    try:
+        machine = hardware.detect()
+    except Exception:  # noqa: BLE001
+        return "8GB"
+    if machine.gpu_memory_gib:
+        smallest = int(min(machine.gpu_memory_gib))
+        if smallest >= 4:
+            return f"{smallest}GB"
+    return "8GB"
 def parameters(model: Path) -> tuple[int, int] | None:
     """``(parameters, bytes)`` of the weights in ``model``'s safetensors files, read from their
     headers (``gguf_size.tensors``); ``None`` where there are none or one cannot be read."""
@@ -91,6 +131,24 @@ def _tools_not_fetched() -> str:
     )
 
 
+def _not_mlx(folder: Path | None) -> bool:
+    """Whether ``folder`` holds a model of the type ``actuator convert`` makes, which mlx-lm cannot
+    load (the conversion's own compatibility, ``CONVERT_BLOCK_SPEC``: MLX export and the Mac engine
+    are refused after it), so MLX is not offered for it."""
+    from actuator.doors.convert import CONVERT_BLOCK_SPEC
+
+    if folder is None:
+        return False
+    try:
+        config = json.loads((folder / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(config, dict)
+        and config.get("model_type") == CONVERT_BLOCK_SPEC["output_model_type"]
+    )
+
+
 def _gguf_here() -> bool:
     from actuator import engine
 
@@ -106,6 +164,181 @@ def export_command(request: dict[str, Any]) -> str:
 
     words = ["actuator", *command_words("export", request), str(request["artifact"])]
     return shlex.join([*words, *option_argv("export", request)])
+
+
+def _file_digest(path: Path) -> str | None:
+    """``path``'s name-and-byte identity as ``actuator export`` recorded it
+    (``actuators.export.inspect_artifact``), worked out once for each state of the file (its
+    size, time and inode); ``None`` where it cannot be read."""
+    try:
+        found = path.stat()
+    except OSError:
+        return None
+    key = (str(path), found.st_size, found.st_mtime_ns, found.st_ino)
+    with _digests_lock:
+        known = _digests.get(key)
+    if known is not None:
+        return known
+    from actuator.actuators.export import ExportRefused, inspect_artifact
+
+    try:
+        digest = inspect_artifact(path, format_name="gguf").digest
+    except (OSError, ExportRefused):  # gone, or unreadable, since it was listed
+        return None
+    with _digests_lock:
+        _digests[key] = digest
+    return digest
+
+
+def _fit_record(allocation: Any) -> dict[str, Any] | None:
+    """The memory a file sized to fit was made for, from its allocation: ``target_bytes`` (the
+    memory asked for), ``total_bytes`` (what the file, its conversations and llama.cpp's working
+    memory come to, as worked out before it was written), ``file_bytes``, ``kv_bytes`` (the
+    conversations'), ``context``, ``kv_quant``, ``alloc_mode``, ``calibration_mode`` and
+    ``measured_kld``; ``None`` where there is none."""
+    if not isinstance(allocation, dict):
+        return None
+    is_mask = allocation.get("schema") == MASK_SCHEMA
+    is_plan = "total_vram_bytes" in allocation or "total_model_bytes" in allocation
+    if not is_mask and not is_plan:
+        return None
+
+    def number(*keys: str) -> int | None:
+        for key in keys:
+            value = allocation.get(key)
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                return value
+        return None
+
+    def text(*keys: str) -> str | None:
+        for key in keys:
+            value = allocation.get(key)
+            if isinstance(value, str) and value:
+                return value
+        return None
+
+    measured: Any = allocation.get("measured_kld")
+    if not (isinstance(measured, (int, float)) and not isinstance(measured, bool)):
+        measured = allocation.get("selected_kld_mean")
+    if not (isinstance(measured, (int, float)) and not isinstance(measured, bool)):
+        measured = None
+
+    return {
+        "target_bytes": number("target_vram_bytes"),
+        "total_bytes": number("estimated_total_vram_bytes", "total_vram_bytes"),
+        "file_bytes": number("estimated_file_bytes", "total_model_bytes"),
+        "kv_bytes": number("estimated_kv_bytes", "kv_bytes"),
+        "context": number("context_length", "context"),
+        "kv_quant": text("kv_quant"),
+        "alloc_mode": text("alloc_mode"),
+        "calibration_mode": text("calibration_mode"),
+        "measured_kld": measured,
+    }
+
+
+def export_quality(folder: Path | None, *, trimmed: bool = False) -> dict[str, Any]:
+    """``GET /v0/jobs/{id}/quality`` for the GGUF files in ``folder`` (an export's own folder, or a
+    recipe run's ``export-gguf``): ``{"state", "reason", "files", "fit", "rows", "vocab_trimmed"}``.
+
+    ``state`` is ``judged`` (``quantized.json`` is there, its digest holds, and every file it
+    judged is there with the bytes it judged); ``not_judged`` (no comparison was written: the run
+    held back too little text, it was skipped, or the export was not of a run); ``unverified``
+    (the comparison's record, or a file it judged, changed after it was written: no figure is
+    given); ``none`` (no GGUF file here). ``files`` is each GGUF file, ``{"file", "path",
+    "size_bytes"}``, with the comparison's own figures where judged (``type``, ``kld_mean``,
+    ``delta_ppl``, ``top_token_agreement``, ``rows``, ``prompt_tokens_per_second``,
+    ``generated_tokens_per_second``, each ``null`` where it was not measured). ``fit`` is the
+    memory a file sized to fit was made for (:func:`_fit_record`), from the judged record's
+    allocation, which its digest seals; ``null`` for any other file, and wherever no comparison
+    was written (``allocation-mask.json`` beside the files carries no digest, so its figures are
+    not shown as the file's). ``rows`` is how many held-back examples it was compared on.
+    ``vocab_trimmed`` is ``true`` when vocabulary trimming (``--trim-vocab``) was applied, so
+    removed words cannot be generated on unrelated topics and any comparison covers only the kept
+    vocabulary."""
+    from actuator.audit.evidence import digest_problems
+
+    found = sorted(folder.glob("*.gguf")) if folder is not None and folder.is_dir() else []
+    listed = []
+    for path in found:
+        with contextlib.suppress(OSError):
+            listed.append({"file": path.name, "path": str(path), "size_bytes": path.stat().st_size})
+    if not listed:
+        return {
+            "state": "none",
+            "reason": None,
+            "files": [],
+            "fit": None,
+            "rows": None,
+            "vocab_trimmed": False,
+        }
+    assert folder is not None
+    judged = folder / QUANTIZED_FILE
+    document: dict[str, Any] | None = None
+    if judged.is_file():
+        unverified = {
+            "state": "unverified",
+            "reason": (
+                "The comparison with the full-size model no longer matches the files it was "
+                "made from, so none of its figures are shown."
+            ),
+            "files": listed,
+            "fit": None,
+            "rows": None,
+            "vocab_trimmed": bool(trimmed),
+        }
+        try:
+            problems = digest_problems(judged)
+            read = json.loads(judged.read_text(encoding="utf-8")) if not problems else None
+        except (OSError, ValueError):
+            return unverified
+        if not isinstance(read, dict) or read.get("schema") != QUANTIZED_SCHEMA:
+            return unverified
+        scores = {}
+        for entry in read.get("files") or []:
+            name = entry.get("file") if isinstance(entry, dict) else None
+            artifact = entry.get("artifact") if isinstance(entry, dict) else None
+            recorded = artifact.get("digest") if isinstance(artifact, dict) else None
+            # A file beside the record and nothing else: no folder, no "..", no other kind of file.
+            if (
+                not isinstance(name, str)
+                or Path(name).name != name
+                or not name.endswith(".gguf")
+                or not (folder / name).is_file()
+                or not isinstance(recorded, str)
+            ):
+                return unverified
+            if _file_digest(folder / name) != recorded:
+                return unverified
+            scores[name] = {key: entry.get(key) for key in _SCORES}
+        if not scores:
+            return unverified
+        document = read
+        for item in listed:
+            item.update(scores.get(item["file"], {}))
+    allocation = document.get("allocation") if document is not None else None
+    rows = document.get("rows") if document is not None else None
+    ref = document.get("reference") if document is not None else None
+    ref_made = ref.get("made") if isinstance(ref, dict) else None
+    vocab_trim_block = document.get("vocab_trim") if document is not None else None
+    top_reduced = document is not None and document.get("kld_scope") == "reduced_vocabulary_only"
+    files_trimmed = document is not None and any(
+        isinstance(entry, dict) and entry.get("kld_scope") == "reduced_vocabulary_only"
+        for entry in (document.get("files") or [])
+    )
+    doc_trimmed = bool(
+        vocab_trim_block
+        or top_reduced
+        or files_trimmed
+        or (isinstance(ref_made, str) and "trimmed" in ref_made.lower())
+    )
+    return {
+        "state": "judged" if document is not None else "not_judged",
+        "reason": None,
+        "files": listed,
+        "fit": _fit_record(allocation),
+        "rows": rows if isinstance(rows, int) and not isinstance(rows, bool) else None,
+        "vocab_trimmed": bool(trimmed or doc_trimmed),
+    }
 
 
 def _base_folder(adapter: Path) -> Path | None:
@@ -161,6 +394,30 @@ def export_options(
         )
     elif kept is None:
         state, reason = "no_model", "This run kept no model to export."
+    elif job.get("kind") == "convert" and job.get("outcome") == "unverified":
+        state = "unverified"
+        reason = (
+            "This conversion's record does not verify: files it rests on changed after the run "
+            "wrote them, so it is not exported."
+        )
+    elif job.get("kind") == "convert" and job.get("outcome") != "passed":
+        # A conversion's checks are the gate, and none can be passed over here. Its checks are
+        # named as its result page names them (the app's words for `blocked_by`).
+        names = {
+            "chat": "the chat check",
+            "long_context": "the long-text check",
+            "verdict": "the comparison with the original",
+        }
+        which = [names.get(b, b) for b in job.get("blocked_by") or []]
+        state = "blocked"
+        named = (
+            ", ".join(which[:-1]) + " and " + which[-1] if len(which) > 2 else " and ".join(which)
+        )
+        reason = (
+            f"{named[:1].upper()}{named[1:]} held this model back, so it is not exported."
+            if which
+            else "This conversion's checks did not all pass, so its model is not exported."
+        )
     else:
         model, held = kept
         receipt_path = model.parent / "receipt.json"
@@ -230,13 +487,31 @@ def export_options(
                 entry(f"gguf-{GGUF_DIRECT}", "Save the File, full", gguf_size(GGUF_DIRECT),
                       gguf=True, quant=GGUF_DIRECT),
             ]
+            target_vram = _dynamic_vram_target()
+            more.append(
+                entry(
+                    "gguf-dynamic",
+                    f"GGUF, sized to fit {target_vram}",
+                    None,
+                    gguf=True,
+                    target_vram=target_vram,
+                    imatrix=True,
+                    calibration_mode="assistant-dense",
+                )
+            )
             more += [
                 entry(f"gguf-{kind}", f"GGUF {kind.upper()}", gguf_size(kind), gguf=True,
                       quant=kind)
                 for kind in GGUF_TYPES
                 if kind not in (GGUF_DEFAULT, GGUF_DIRECT, *_ALIASES)
             ]
-        if mergeable and platform.system() == "Darwin" and platform.machine() == "arm64":
+        mlx_here = mergeable and platform.system() == "Darwin" and platform.machine() == "arm64"
+        if mlx_here and _not_mlx(folder):
+            why = (
+                "MLX is not offered for this model: Apple's MLX cannot load a converted model yet."
+            )
+            reason = why if reason is None else f"{reason} {why}"
+        elif mlx_here:
             more += [
                 entry("mlx", "MLX", weights, mlx=True),
                 entry("mlx-4bit", "MLX, 4-bit", _bytes(count, 4 + _MLX_GROUP_BITS), mlx=True,
@@ -244,6 +519,26 @@ def export_options(
                 entry("mlx-8bit", "MLX, 8-bit", _bytes(count, 8 + _MLX_GROUP_BITS), mlx=True,
                       q_bits=8),
             ]
+            if find_spec("mlx_lm") is not None:
+                more += [
+                    entry(
+                        "mlx-mixed-4-6",
+                        "MLX, Mixed 4/6-bit",
+                        _bytes(count, 4.5 + _MLX_GROUP_BITS),
+                        mlx=True,
+                        q_mode="affine",
+                        quant_predicate="mixed_4_6",
+                    ),
+                    entry(
+                        "mlx-mxfp4",
+                        "MLX, MXFP4",
+                        _bytes(count, 4 + 8 / 32),
+                        mlx=True,
+                        q_mode="mxfp4",
+                        q_bits=4,
+                        q_group_size=32,
+                    ),
+                ]
         if adapter_alone and mergeable:
             # A whole model kept is already the Hugging Face model; an adapter kept alone becomes
             # one merged onto its original, in the original's own precision.
@@ -257,11 +552,22 @@ def export_options(
                 entry(f"torchao-{scheme}", f"torchao {scheme}", None, torchao=scheme)
                 for scheme in TORCHAO_SCHEMES
             ]
-        if mergeable and llmcompressor.python().is_file():
+        from actuator.server.addons import ADDONS_BY_NAME, ready_beside
+
+        if mergeable and ready_beside(ADDONS_BY_NAME["vllm-export"]):
             more += [
                 entry(f"vllm-{scheme}", f"vLLM {scheme}", None, vllm=scheme)
                 for scheme in VLLM_SCHEMES
             ]
+            more.append(
+                entry(
+                    "vllm-autoround-w4a16",
+                    "vLLM AutoRound W4A16",
+                    None,
+                    vllm="W4A16",
+                    algorithm="autoround",
+                )
+            )
         if main and not ollama:
             why = (
                 "Ollama is not installed on this computer, so the model cannot be added to it "

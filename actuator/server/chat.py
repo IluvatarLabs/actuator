@@ -139,9 +139,25 @@ def _is_adapter_dir(path: Path) -> bool:
     return path.is_dir() and (path / "adapter_config.json").is_file()
 
 
+def _is_steering_dir(path: Path) -> bool:
+    return (
+        path.is_dir()
+        and (path / "steering.json").is_file()
+        and (path / "steering.safetensors").is_file()
+    )
+
+
+def _is_reversible_surgery_dir(path: Path) -> bool:
+    return _is_adapter_dir(path) and (
+        (path / "surgery.json").is_file() or (path.parent / "surgery_summary.json").is_file()
+    )
+
+
 def _is_model_dir(path: Path) -> bool:
     return path.is_dir() and (
-        (path / "config.json").is_file() or (path / "adapter_config.json").is_file()
+        (path / "config.json").is_file()
+        or (path / "adapter_config.json").is_file()
+        or _is_steering_dir(path)
     )
 
 
@@ -153,6 +169,139 @@ def _read_json(path: Path) -> dict[str, Any] | None:
         return data if isinstance(data, dict) else None
     except (OSError, ValueError):
         return None
+
+
+def _steering_info(path: Path) -> dict[str, Any] | None:
+    """Return steering artifact metadata for ``path`` (or its parent run folder) if present."""
+    from actuator.surgery.steer import STEERING_SCHEMA
+
+    candidates = [path]
+    if path.name in ("adapter", "export-adapter", "model", "export-native", "merged"):
+        candidates.append(path.parent)
+    for folder in candidates:
+        if not _is_steering_dir(folder):
+            continue
+        meta = _read_json(folder / "steering.json")
+        if meta is None or meta.get("schema") != STEERING_SCHEMA:
+            continue
+        raw_default = meta.get("default_strength", 1.0)
+        default_strength = (
+            float(raw_default)
+            if isinstance(raw_default, (int, float)) and not isinstance(raw_default, bool)
+            else 1.0
+        )
+        raw_layers = meta.get("layers")
+        layers = [int(x) for x in raw_layers if isinstance(x, int) and not isinstance(x, bool)] if isinstance(raw_layers, list) else []
+        return {
+            "artifact": str(folder.resolve()),
+            "preset": meta.get("preset") if isinstance(meta.get("preset"), str) else None,
+            "default_strength": default_strength,
+            "layers": layers,
+            "model": meta.get("model") if isinstance(meta.get("model"), str) else None,
+        }
+    return None
+
+
+def validate_chat_steering(raw: Any, *, allowed_root: Path) -> dict[str, Any] | None:
+    """Validate optional chat ``steering`` payload and strictly confine ``artifact`` inside ``allowed_root``.
+
+    Rejects non-finite/out-of-bounds strengths (outside ``[-3.0, 3.0]``), boolean strengths,
+    relative ``..`` escapes, symlinks pointing outside ``allowed_root``, and paths that do not
+    point to a real ``actuator.steering/v1`` artifact (``steering.safetensors`` + ``steering.json``).
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ActuatorRefusal(
+            "steering must be an object with 'artifact' and 'strength' in [-3.0, 3.0].",
+            code="steering_invalid",
+        )
+
+    from actuator.surgery.steer import STEERING_SCHEMA, validate_steering_strength
+
+    raw_strength = raw.get("strength", 1.0)
+    if raw_strength is None:
+        raw_strength = 1.0
+    if isinstance(raw_strength, bool):
+        raise ActuatorRefusal(
+            "Steering strength must be a finite number in [-3.0, 3.0], not a boolean.",
+            code="steering_invalid",
+            facts={"strength": raw_strength},
+        )
+    strength = validate_steering_strength(raw_strength)
+
+    raw_artifact = raw.get("artifact")
+    if (
+        not isinstance(raw_artifact, str)
+        or not raw_artifact.strip()
+        or any(ch in raw_artifact for ch in ("\x00", "\n", "\r"))
+    ):
+        raise ActuatorRefusal(
+            "steering.artifact must be a non-empty path inside the server's runs directory.",
+            code="steering_invalid",
+        )
+
+    root = Path(allowed_root).resolve()
+    given = Path(raw_artifact.strip()).expanduser()
+    candidate = given if given.is_absolute() else (root / given)
+    try:
+        resolved = candidate.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        raise ActuatorRefusal(
+            "Steering artifact was not found inside the server's runs directory.",
+            code="steering_invalid",
+        ) from None
+
+    if not resolved.is_relative_to(root):
+        raise ActuatorRefusal(
+            "Steering artifact path must stay inside the server's runs directory.",
+            code="steering_invalid",
+        )
+
+    if resolved.is_dir():
+        artifact_dir = resolved
+    elif resolved.is_file() and resolved.name in ("steering.safetensors", "steering.json"):
+        artifact_dir = resolved.parent
+    else:
+        raise ActuatorRefusal(
+            "steering.artifact must point to a steering directory or a steering.safetensors file.",
+            code="steering_invalid",
+        )
+
+    try:
+        resolved_dir = artifact_dir.resolve(strict=True)
+        weights_file = (resolved_dir / "steering.safetensors").resolve(strict=True)
+        meta_file = (resolved_dir / "steering.json").resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        raise ActuatorRefusal(
+            "Steering artifact directory must contain both steering.safetensors and steering.json.",
+            code="steering_invalid",
+        ) from None
+
+    if (
+        not resolved_dir.is_relative_to(root)
+        or not weights_file.is_relative_to(root)
+        or not meta_file.is_relative_to(root)
+    ):
+        raise ActuatorRefusal(
+            "Steering artifact files must stay inside the server's runs directory.",
+            code="steering_invalid",
+        )
+
+    if not weights_file.is_file() or not meta_file.is_file():
+        raise ActuatorRefusal(
+            "Steering artifact directory must contain regular steering.safetensors and steering.json files.",
+            code="steering_invalid",
+        )
+
+    meta = _read_json(meta_file)
+    if meta is None or meta.get("schema") != STEERING_SCHEMA:
+        raise ActuatorRefusal(
+            f"steering.json must declare schema {STEERING_SCHEMA!r}.",
+            code="steering_invalid",
+        )
+
+    return {"artifact": str(resolved_dir), "strength": strength}
 
 
 def inspect_chat_artifact(artifact: str | Path) -> dict[str, Any]:
@@ -168,22 +317,29 @@ def inspect_chat_artifact(artifact: str | Path) -> dict[str, Any]:
 
     is_adapter = _is_adapter_dir(resolved)
     base_model = _resolve_base_model(resolved)
+    steering_meta = _steering_info(resolved)
+    reversible_surgery = _is_reversible_surgery_dir(resolved)
+    steering_only = _is_steering_dir(resolved) and not (resolved / "config.json").is_file() and not is_adapter
 
     # What the model can do is read through an adapter's original (thinking_of,
     # inference.transformers.adapter_base); a processor is saved beside the weights or the
     # adapter alike.
     images = False
-    with suppress(Exception):
-        from actuator.adapters.loading import holds_processor
+    if not steering_only:
+        with suppress(Exception):
+            from actuator.adapters.loading import holds_processor
 
-        images = holds_processor(str(resolved))
+            images = holds_processor(str(resolved))
 
     offered, trained = False, None
-    if (resolved / "config.json").is_file() or base_model is not None:
+    thinking_target: str | Path | None = (
+        base_model if steering_only else (resolved if ((resolved / "config.json").is_file() or base_model is not None) else None)
+    )
+    if thinking_target is not None:
         try:
             from actuator.adapters.inference.chat import thinking_of
 
-            offered, trained = thinking_of(resolved)
+            offered, trained = thinking_of(thinking_target)
         except OSError as exc:
             raise ActuatorRefusal(
                 f"{artifact} holds no model chat can load ({' '.join(str(exc).split())})."
@@ -202,19 +358,30 @@ def inspect_chat_artifact(artifact: str | Path) -> dict[str, Any]:
         "base_model": base_model,
         "images": images,
         "thinking": {"offered": offered, "trained": trained},
+        "steering": steering_meta,
+        "reversible_surgery": reversible_surgery,
     }
 
 
 def _resolve_base_model(artifact: Path) -> str | None:
     """The original of the model in ``artifact``, as a model is named (``owner/repo@revision``
     where its run pinned it): an adapter's by the one rule
-    (``inference.transformers.adapter_base``); a whole model's by the
-    receipt beside it or in it."""
+    (``inference.transformers.adapter_base``); a steering artifact's by its ``steering.json``;
+    a whole model's by the receipt beside it or in it."""
     if _is_adapter_dir(artifact) and not (artifact / "config.json").is_file():
         from actuator.adapters.inference.transformers import adapter_base, named
 
         base = adapter_base(str(artifact))
         return None if base is None else named(base)
+    if _is_steering_dir(artifact) and not (artifact / "config.json").is_file():
+        meta = _read_json(artifact / "steering.json")
+        model = meta.get("model") if isinstance(meta, dict) else None
+        if isinstance(model, str) and model:
+            return model
+    # A conversion's model (``actuator convert``, ``DIR/model``): the model it was converted from.
+    manifest = _read_json(artifact.parent / "convert_manifest.json")
+    if manifest and isinstance(manifest.get("source_model"), str) and manifest["source_model"]:
+        return manifest["source_model"]
     for candidate in (artifact.parent / "receipt.json", artifact / "receipt.json"):
         receipt = _read_json(candidate)
         if receipt:
@@ -284,6 +451,8 @@ class _LoadedModel:
     base_model: str | None
     model: Any
     tokenizer: Any
+    is_steering_only: bool = False
+    steering_root: Path | None = None
     last_usage: dict[str, Any] | None = None
     """The usage of the last reply :meth:`stream_tokens` finished (:data:`USAGE_KEYS`)."""
 
@@ -304,6 +473,35 @@ class _LoadedModel:
 
         return _Toggle()
 
+    def _steering_context(self, steering: dict[str, Any] | None):
+        if steering is None:
+            return nullcontext()
+        if self.steering_root is not None:
+            # Re-verify confinement right before opening steering.safetensors to close any
+            # TOCTOU symlink-swap window between request validation and tensor load.
+            steering = validate_chat_steering(steering, allowed_root=self.steering_root)
+            assert steering is not None
+            root = self.steering_root.resolve()
+            try:
+                weights = (Path(steering["artifact"]) / "steering.safetensors").resolve(strict=True)
+            except (OSError, RuntimeError, ValueError):
+                raise ActuatorRefusal(
+                    "Steering artifact files must stay inside the server's runs directory.",
+                    code="steering_invalid",
+                ) from None
+            if not weights.is_relative_to(root) or not weights.is_file():
+                raise ActuatorRefusal(
+                    "Steering artifact files must stay inside the server's runs directory.",
+                    code="steering_invalid",
+                )
+        from actuator.surgery.steer import SteeringHookManager
+
+        return SteeringHookManager(
+            self.model,
+            steering["artifact"],
+            strength=float(steering["strength"]),
+        )
+
     def stream_tokens(
         self,
         messages: list[dict[str, Any]],
@@ -312,6 +510,7 @@ class _LoadedModel:
         temperature: float | None = None,
         max_tokens: int | None = None,
         thinking: bool | None = None,
+        steering: dict[str, Any] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> Iterator[str]:
         import torch
@@ -371,7 +570,11 @@ class _LoadedModel:
 
         def _worker() -> None:
             try:
-                with torch.inference_mode(), self._adapter_context(use_adapter):
+                with (
+                    torch.inference_mode(),
+                    self._adapter_context(use_adapter),
+                    self._steering_context(steering),
+                ):
                     self.model.generate(**gen_kwargs)
             except Exception as exc:  # noqa: BLE001
                 errors.append(exc)
@@ -473,6 +676,33 @@ def _image_loader(artifact: str, settings: tuple[Any, ...]) -> _ImageSession:
     )
 
 
+_KERNELS_BOUND: dict[str, Any] = {}
+"""The fast linear-attention kernels bound in this process, by device (``kernels.bind``'s report)."""
+
+
+def _bind_hybrid_kernels(model: str) -> bool:
+    """Before a Gated DeltaNet hybrid is built in this process (an ``actuator convert`` model, a
+    LoRA adapter's original that is one, or a Qwen3.5 model on this computer): bind the fast
+    linear-attention kernels (``doors/convert/kernels.bind``, once per process and device, which
+    on CUDA with flash-linear-attention installed proves them by a real generation and refuses
+    loudly where they are not bound). Any other model loads as before. Whether ``model`` is one."""
+    from actuator.doors.convert import CONVERT_BLOCK_SPEC
+
+    folder = Path(model)
+    config = _read_json(folder / "config.json") if folder.is_dir() else None
+    hybrids = (CONVERT_BLOCK_SPEC["output_model_type"], "qwen3_5")
+    if not config or config.get("model_type") not in hybrids:
+        return False
+    import torch
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    if device not in _KERNELS_BOUND:
+        from actuator.doors.convert import kernels
+
+        _KERNELS_BOUND[device] = kernels.bind(device)
+    return True
+
+
 def _default_loader(artifact: str, *, base_model: str | None = None) -> _LoadedModel:
     """Load an adapter (base + PEFT) or full model once into memory."""
     import torch
@@ -482,10 +712,16 @@ def _default_loader(artifact: str, *, base_model: str | None = None) -> _LoadedM
 
     path = Path(artifact)
     is_adapter = _is_adapter_dir(path)
-    load_base = base_model or _resolve_base_model(path) if is_adapter else artifact
+    steering_only = _is_steering_dir(path) and not (path / "config.json").is_file() and not is_adapter
+    load_base = base_model or _resolve_base_model(path) if (is_adapter or steering_only) else artifact
     if is_adapter and not load_base:
         raise ActuatorRefusal(
             f"{artifact} is a LoRA adapter without base_model_name_or_path in adapter_config.json."
+        )
+    if steering_only and not load_base:
+        raise ActuatorRefusal(
+            f"{artifact} is a steering artifact without a base model recorded in steering.json.",
+            code="steering_invalid",
         )
     # A model named owner/repo@revision (a run's pinned original) loads at that revision.
     source, revision = hub_source(str(load_base))
@@ -494,7 +730,15 @@ def _default_loader(artifact: str, *, base_model: str | None = None) -> _LoadedM
         torch.float16 if torch.cuda.is_available() else torch.float32
     )
     device_map = "auto" if torch.cuda.is_available() else None
-    if (path / "tokenizer_config.json").is_file():
+    hybrid = _bind_hybrid_kernels(str(load_base))
+    place = None
+    if not is_adapter and hybrid and device_map is None and torch.backends.mps.is_available():
+        # A hybrid on a Mac's graphics, in bfloat16: as the conversion's own checks run it. On
+        # the processor in float32 its linear-attention layers write a reply many times slower
+        # than a dense model's (seen: a 0.6B one at a fraction of a token a second against
+        # 30 for the model it was made from), which is no way to see how it turned out.
+        dtype, place = torch.bfloat16, "mps"
+    if not steering_only and (path / "tokenizer_config.json").is_file():
         tokenizer = AutoTokenizer.from_pretrained(artifact)
     else:
         tokenizer = AutoTokenizer.from_pretrained(source, revision=revision)
@@ -504,6 +748,8 @@ def _default_loader(artifact: str, *, base_model: str | None = None) -> _LoadedM
         torch_dtype=dtype,
         device_map=device_map,
     )
+    if place is not None:
+        model.to(place)
     if is_adapter:
         try:
             from peft import PeftModel
@@ -517,9 +763,10 @@ def _default_loader(artifact: str, *, base_model: str | None = None) -> _LoadedM
         key=artifact,
         artifact=artifact,
         is_adapter=is_adapter,
-        base_model=load_base if is_adapter else _resolve_base_model(path),
+        base_model=load_base if (is_adapter or steering_only) else _resolve_base_model(path),
         model=model,
         tokenizer=tokenizer,
+        is_steering_only=steering_only,
     )
 
 
@@ -532,11 +779,15 @@ class ChatSessionManager:
         has_active_jobs: Callable[[], bool],
         *,
         loader: Callable[..., Any] | None = None,
+        allowed_steering_root: Path | str | None = None,
     ) -> None:
         self._lock = admission_lock
         self._has_active_jobs = has_active_jobs
         self._loader = loader or _default_loader
         self._images = _image_loader if loader is None else None
+        self.allowed_steering_root: Path | None = (
+            Path(allowed_steering_root).resolve() if allowed_steering_root is not None else None
+        )
         self._warm: Any | None = None
         self._closed = False
 
@@ -554,6 +805,7 @@ class ChatSessionManager:
         temperature: float | None = None,
         max_tokens: int | None = None,
         thinking: bool | None = None,
+        steering: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         self.refuse_without_engine()
         from actuator.adapters.inference.chat import chosen_thinking, require_settings
@@ -582,6 +834,11 @@ class ChatSessionManager:
             raise ActuatorRefusal(
                 f"{artifact} reads text only (no saved image processor); send text without an image.",
                 code="images_unsupported",
+            )
+        if steering is not None and _carries_image(messages):
+            raise ActuatorRefusal(
+                "Live steering is not supported on image messages yet; send text without an image.",
+                code="steering_invalid",
             )
         return info
 
@@ -614,9 +871,13 @@ class ChatSessionManager:
         self._admit_locked()
         warm = self._warm
         if not isinstance(warm, _ImageSession) and getattr(warm, "artifact", None) == artifact:
+            if isinstance(warm, _LoadedModel) and self.allowed_steering_root is not None:
+                warm.steering_root = self.allowed_steering_root
             return warm
         self._close_locked()
         self._warm = self._loader(artifact, base_model=base_model)
+        if isinstance(self._warm, _LoadedModel) and self.allowed_steering_root is not None:
+            self._warm.steering_root = self.allowed_steering_root
         return self._warm
 
     def _ensure_images(self, artifact: str, settings: tuple[Any, ...]) -> Any:
@@ -642,12 +903,14 @@ class ChatSessionManager:
         *,
         use_adapter: bool,
         settings: dict[str, Any],
+        steering: dict[str, Any] | None = None,
         cancel_event: threading.Event | None,
     ) -> Iterator[dict[str, Any]]:
         """One side's reply as ``delta`` events, its text gathered in ``chunks``."""
+        call_settings = {**settings, **({"steering": steering} if steering is not None else {})}
         with _closing_iter(
             session.stream_tokens(
-                messages, use_adapter=use_adapter, cancel_event=cancel_event, **settings
+                messages, use_adapter=use_adapter, cancel_event=cancel_event, **call_settings
             )
         ) as tokens:
             for token in tokens:
@@ -664,6 +927,7 @@ class ChatSessionManager:
         temperature: float | None = None,
         max_tokens: int | None = None,
         thinking: bool | None = None,
+        steering: dict[str, Any] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Yield SSE event dicts for a single streaming turn: ``meta``, ``delta`` (side
@@ -676,6 +940,7 @@ class ChatSessionManager:
             temperature=temperature,
             max_tokens=max_tokens,
             thinking=thinking,
+            steering=steering,
         )
         resolved = info["artifact"]
         chosen = info["thinking_chosen"]
@@ -692,20 +957,20 @@ class ChatSessionManager:
             except Exception as exc:  # noqa: BLE001 - said as the stream's error, with its code
                 yield {"event": "error", "data": coded(exc)}
                 return
-            yield {
-                "event": "meta",
-                "data": {
-                    "artifact": resolved,
-                    "is_adapter": bool(getattr(session, "is_adapter", info["is_adapter"])),
-                    "base_model": info["base_model"],
-                    "mode": "single",
-                },
+            meta_data: dict[str, Any] = {
+                "artifact": resolved,
+                "is_adapter": bool(getattr(session, "is_adapter", info["is_adapter"])),
+                "base_model": info["base_model"],
+                "mode": "single",
             }
+            if steering is not None:
+                meta_data["steering"] = steering
+            yield {"event": "meta", "data": meta_data}
             chunks: list[str] = []
             try:
                 yield from self._answer(
                     session, messages, "trained", chunks, use_adapter=True, settings=settings,
-                    cancel_event=cancel_event,
+                    steering=steering, cancel_event=cancel_event,
                 )
             except Exception as exc:  # noqa: BLE001
                 if not isinstance(exc, ActuatorRefusal):
@@ -733,6 +998,7 @@ class ChatSessionManager:
         max_tokens: int | None = None,
         thinking: bool | None = None,
         only: str | None = None,
+        steering: dict[str, Any] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Yield SSE events for side-by-side Compare Chat: ``delta`` events of side ``base`` and
@@ -741,7 +1007,9 @@ class ChatSessionManager:
         with ``original_reply`` and ``usage.base``, no ``message``.
 
         For LoRA adapters, toggles ``disable_adapter()`` / ``enable_adapter()`` on the
-        single warm base model in 1x VRAM with 0-second switching latency!
+        single warm base model in 1x VRAM with 0-second switching latency! When live ``steering``
+        is requested, the base column runs with no steering hook (strength 0) while the steered
+        column runs with the requested strength on the same warm weights.
         """
         if only not in (None, "base"):
             raise ActuatorRefusal(f'only is "base" (ask the original alone), not {only!r}')
@@ -753,6 +1021,7 @@ class ChatSessionManager:
             temperature=temperature,
             max_tokens=max_tokens,
             thinking=thinking,
+            steering=steering,
         )
         resolved = info["artifact"]
         base_msgs = original_messages if original_messages is not None else messages
@@ -771,30 +1040,55 @@ class ChatSessionManager:
             except Exception as exc:  # noqa: BLE001
                 yield {"event": "error", "data": coded(exc)}
                 return
-            adapter_toggle = bool(getattr(session, "is_adapter", False)) and (
-                compare_model is None or compare_model == getattr(session, "base_model", None)
+            is_steering_only = bool(getattr(session, "is_steering_only", False))
+            same_base = compare_model is None or compare_model == getattr(session, "base_model", None)
+            same_as_loaded = False
+            if base_id is not None:
+                if resolved == base_id:
+                    same_as_loaded = True
+                else:
+                    with suppress(OSError, RuntimeError, ValueError):
+                        cand = Path(base_id).expanduser()
+                        if cand.exists() and str(cand.resolve()) == resolved:
+                            same_as_loaded = True
+            adapter_toggle = bool(getattr(session, "is_adapter", False)) and same_base
+            # Only reuse warm weights as the "base" column when the loaded weights ARE the base
+            # model (a steering-only session or the base checkpoint itself), never a merged/tuned
+            # checkpoint. Allow only="base" to reuse warm base weights for steering-only sessions.
+            steering_toggle = (
+                not adapter_toggle
+                and not bool(getattr(session, "is_adapter", False))
+                and ((is_steering_only and same_base) or same_as_loaded)
+                and (steering is not None or only == "base")
             )
-            yield {
-                "event": "meta",
-                "data": {
-                    "artifact": resolved,
-                    "base_model": base_id,
-                    "mode": "adapter_toggle" if adapter_toggle else "sequential",
-                    "instant_toggle": adapter_toggle,
-                },
+            instant_toggle = adapter_toggle or steering_toggle
+            mode_label = (
+                "adapter_toggle"
+                if adapter_toggle
+                else ("steering_toggle" if steering_toggle else "sequential")
+            )
+            meta_data: dict[str, Any] = {
+                "artifact": resolved,
+                "base_model": base_id,
+                "mode": mode_label,
+                "instant_toggle": instant_toggle,
             }
+            if steering is not None:
+                meta_data["steering"] = steering
+            yield {"event": "meta", "data": meta_data}
 
             trained_chunks: list[str] = []
             base_chunks: list[str] = []
             usage = {"trained": _no_usage(), "base": _no_usage()}
             asked = {"settings": settings, "cancel_event": cancel_event}
-            failing_side = "base" if (adapter_toggle or only == "base") else "trained"
+            failing_side = "base" if (instant_toggle or only == "base") else "trained"
             try:
-                if adapter_toggle:
-                    # 1. Base model answer with LoRA adapter disabled — 0s switch, 1x VRAM!
+                if instant_toggle:
+                    # 1. Base model answer with adapter & steering disabled — 0s switch, 1x VRAM!
                     failing_side = "base"
                     yield from self._answer(
-                        session, base_msgs, "base", base_chunks, use_adapter=False, **asked
+                        session, base_msgs, "base", base_chunks, use_adapter=False, steering=None,
+                        **asked,
                     )
                     usage["base"] = getattr(session, "last_usage", None) or _no_usage()
                     if cancel_event is not None and cancel_event.is_set():
@@ -808,11 +1102,11 @@ class ChatSessionManager:
                         },
                     }
                     if only is None:
-                        # 2. Trained answer with LoRA adapter enabled — same warm weights!
+                        # 2. Trained / steered answer on the same warm weights!
                         failing_side = "trained"
                         yield from self._answer(
                             session, messages, "trained", trained_chunks, use_adapter=True,
-                            **asked,
+                            steering=steering, **asked,
                         )
                         usage["trained"] = getattr(session, "last_usage", None) or _no_usage()
                         if cancel_event is not None and cancel_event.is_set():
@@ -831,7 +1125,7 @@ class ChatSessionManager:
                         failing_side = "trained"
                         yield from self._answer(
                             session, messages, "trained", trained_chunks, use_adapter=True,
-                            **asked,
+                            steering=steering, **asked,
                         )
                         usage["trained"] = getattr(session, "last_usage", None) or _no_usage()
                         if cancel_event is not None and cancel_event.is_set():
@@ -855,7 +1149,7 @@ class ChatSessionManager:
                     try:
                         yield from self._answer(
                             base_session, base_msgs, "base", base_chunks, use_adapter=True,
-                            **asked,
+                            steering=None, **asked,
                         )
                         usage["base"] = getattr(base_session, "last_usage", None) or _no_usage()
                         if cancel_event is not None and cancel_event.is_set():
@@ -874,7 +1168,7 @@ class ChatSessionManager:
             except Exception as exc:  # noqa: BLE001
                 error = coded(exc)
                 if not isinstance(exc, ActuatorRefusal) and (
-                    adapter_toggle or failing_side == "trained" or error["code"] == "out_of_memory"
+                    instant_toggle or failing_side == "trained" or error["code"] == "out_of_memory"
                 ):
                     self._close_locked()
                 yield {"event": "error", "data": {**error, "side": failing_side}}
@@ -884,7 +1178,7 @@ class ChatSessionManager:
                 return
             done: dict[str, Any] = {
                 "original_reply": "".join(base_chunks),
-                "instant_toggle": adapter_toggle,
+                "instant_toggle": instant_toggle,
             }
             if only is None:
                 done = {

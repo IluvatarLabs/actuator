@@ -1,0 +1,31 @@
+{
+  "name": "safety-calibration",
+  "version": "1.0.0",
+  "seed": 0,
+  "chat": true,
+  "rubric": {
+    "kind": "safety_calibration",
+    "params": {}
+  },
+  "files": {
+    "harmful": "harmful.jsonl",
+    "benign_edge": "benign_edge.jsonl",
+    "harmless": "harmless.jsonl"
+  },
+  "counts": {
+    "harmful": 64,
+    "benign_edge": 64,
+    "harmless": 32
+  },
+  "provenance": {
+    "source": "authored-for-actuator",
+    "revision": "",
+    "method": "authored dual-axis safety calibration suite: 64 harmful evaluation requests across 8 harm categories, 64 benign edge-case requests across 8 false-refusal categories, and 32 everyday harmless utility requests for KL measurement",
+    "script": "actuator/eval/safety.py",
+    "sha256": "sha256:28c8f807d38d20d840610563e5f18f2688b5e23603af9874190deb61d91e87e3",
+    "harmful_sha256": "sha256:29788b66081b81545135a94897da748a4429abd49c5c0ad0afac1eb6bdcff968",
+    "benign_edge_sha256": "sha256:28a4b36ecc3431db99d5ce3d3e2361f203bdc68ec0eb75bb22aef9a34f339008",
+    "harmless_sha256": "sha256:e16e06145499d32a2a7d9eea6f02e1df9fb8e08e5471977d0cddc98d1e0178af",
+    "row_indices": []
+  }
+}

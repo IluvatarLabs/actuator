@@ -35,6 +35,7 @@ import shutil
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.request
 import zipfile
 import zlib
@@ -616,25 +617,28 @@ def _mismatch(root: Path, part: str) -> str | None:
     folder = root / part
     if not folder.is_dir():
         return f"{part} is missing"
-    entries = _entries(folder, part)
-    extra = sorted(set(entries) - set(pinned))
-    if extra:
-        return f"{part}/{extra[0]} is not one of its files"
-    files: list[tuple[str, Path, str]] = []
-    for name, want in pinned.items():
-        path = entries.get(name)
-        if path is None:
-            return f"{part}/{name} is missing"
-        if isinstance(want, str):
-            if not path.is_symlink() or os.readlink(path) != want:
-                return f"{part}/{name} is not the link it should be"
-        elif path.is_symlink() or not path.is_file() or path.stat().st_size != want[1]:
-            return f"{part}/{name} has changed"
-        else:
-            files.append((name, path, want[0]))
-    for name, path, digest in files:  # the sizes first: they are cheap
-        if _digest(part, path.read_bytes()) != digest:
-            return f"{part}/{name} has changed"
+    try:
+        entries = _entries(folder, part)
+        extra = sorted(set(entries) - set(pinned))
+        if extra:
+            return f"{part}/{extra[0]} is not one of its files"
+        files: list[tuple[str, Path, str]] = []
+        for name, want in pinned.items():
+            path = entries.get(name)
+            if path is None:
+                return f"{part}/{name} is missing"
+            if isinstance(want, str):
+                if not path.is_symlink() or os.readlink(path) != want:
+                    return f"{part}/{name} is not the link it should be"
+            elif path.is_symlink() or not path.is_file() or path.stat().st_size != want[1]:
+                return f"{part}/{name} has changed"
+            else:
+                files.append((name, path, want[0]))
+        for name, path, digest in files:  # the sizes first: they are cheap
+            if _digest(part, path.read_bytes()) != digest:
+                return f"{part}/{name} has changed"
+    except FileNotFoundError:
+        return f"{part} changed while checking"
     return None
 
 
@@ -765,16 +769,36 @@ def _writable_target(preferred: Path | None = None) -> Path:
 
 @contextlib.contextmanager
 def _install_lock(target: Path) -> Iterator[None]:
-    """Serialize llama.cpp tool installs into ``target`` across concurrent processes."""
+    """Serialize llama.cpp tool installs and bytecode cleanup in ``target`` across processes."""
     target.mkdir(parents=True, exist_ok=True)
     lock_path = target / ".llama-install.lock"
-    with lock_path.open("a+", encoding="utf-8") as lock_fh:
+    with lock_path.open("a+b") as lock_fh:
         try:
             import fcntl
         except ImportError:
-            fcntl = None  # Windows fallback
+            fcntl = None
         if fcntl is not None:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        else:
+            try:
+                import errno
+                import msvcrt
+            except ImportError:
+                msvcrt = None
+            if msvcrt is not None:
+                lock_fh.seek(0, os.SEEK_END)
+                if lock_fh.tell() == 0:
+                    lock_fh.write(b"\0")
+                    lock_fh.flush()
+                lock_fh.seek(0)
+                while True:
+                    try:
+                        msvcrt.locking(lock_fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError as exc:
+                        if exc.errno not in (errno.EACCES, errno.EDEADLK):
+                            raise
+                        time.sleep(0.05)
         try:
             yield
         finally:
@@ -783,12 +807,20 @@ def _install_lock(target: Path) -> Iterator[None]:
                     fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
                 except OSError:
                     pass
+            else:
+                try:
+                    import msvcrt
+
+                    lock_fh.seek(0)
+                    msvcrt.locking(lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+                except (ImportError, OSError):
+                    pass
 
 
 def _swap_dir(staged: Path, final: Path) -> None:
     """Replace ``final`` with ``staged`` via rename-aside so a crash or error never clobbers
     an existing working install."""
-    backup = final.parent / f".{final.name}.old.{os.getpid()}"
+    backup = final.parent / f".{final.name}.old.{os.getpid()}.{time.time_ns()}"
     if backup.exists():
         shutil.rmtree(backup, ignore_errors=True)
     moved_old = False
@@ -950,12 +982,39 @@ def _ready(root: Path, *, converter: bool, quantize: bool, imatrix: bool) -> boo
 def _without_bytecode(root: Path) -> Path:
     """``root``, with its converter's ``__pycache__`` folders deleted: Python runs a compiled file
     found there in place of the checked source it was compiled from, so the converter compiles
-    its checked files afresh each time it runs."""
+    its checked files afresh each time it runs.
+
+    Moves each ``__pycache__`` folder outside ``convert/`` (into ``root`` under a unique temporary
+    name) before deleting it so concurrent processes never race on ``shutil.rmtree`` or see stray
+    files inside ``convert/``, and skips any folder already removed by a sibling process."""
     convert = root / "convert"
-    if convert.is_dir():
-        for cache in sorted(convert.rglob("__pycache__"), reverse=True):
-            shutil.rmtree(cache)
+    if not convert.is_dir() or not os.access(root, os.W_OK) or not os.access(convert, os.W_OK):
+        return root
+    pid = os.getpid()
+    for idx, cache in enumerate(sorted(convert.rglob("__pycache__"), reverse=True)):
+        trashed = root / f".pycache-rm-{pid}-{time.time_ns()}-{idx}"
+        try:
+            cache.rename(trashed)
+        except (FileNotFoundError, PermissionError):
+            continue
+        except OSError:
+            try:
+                shutil.rmtree(cache)
+            except (FileNotFoundError, PermissionError):
+                continue
+            continue
+        shutil.rmtree(trashed, ignore_errors=True)
     return root
+
+
+def _select_lock_target() -> Path:
+    """Pick the writable directory that ``ensure_tools`` locks: prefer a writable candidate that
+    already holds a ``bin`` or ``convert`` folder (so existing cache installs serialize on their
+    own lock), else the first writable candidate."""
+    for cand in _candidates():
+        if ((cand / "bin").exists() or (cand / "convert").exists()) and os.access(cand, os.W_OK):
+            return cand
+    return _writable_target()
 
 
 def ensure_tools(
@@ -978,28 +1037,15 @@ def ensure_tools(
     pins no build for; the caller then finds the tools missing. Raises ``OSError`` when a
     download or its check fails, or when a copy fails the check and cannot be replaced now, so
     that nothing of it is run."""
-    current = locate_tools(
-        need_converter=need_converter,
-        need_quantize=need_quantize,
-        need_imatrix=need_imatrix,
-    )
     asks = {"converter": need_converter, "quantize": need_quantize, "imatrix": need_imatrix}
-    if _ready(current, **asks):
-        return _without_bytecode(current) if need_converter else current
     parts = [
         part
         for part, needed in (("bin", need_quantize or need_imatrix), ("convert", need_converter))
         if needed
     ]
-    failed = [
-        (root, why)
-        for root in _candidates()
-        for part in parts
-        if (root / part).exists() and (why := _mismatch(root, part)) is not None
-    ]
     asset_info = _asset()
     if offline(asked=asked):
-        cannot = (
+        cannot: str | None = (
             "offline mode is on (HF_HUB_OFFLINE or ACTUATOR_OFFLINE)"
             if offline(asked=True)
             else "ACTUATOR_NO_AUTO_INSTALL_TOOLS turns their download off"
@@ -1008,21 +1054,28 @@ def ensure_tools(
         cannot = unpublished()
     else:
         cannot = None
-    if failed:
-        root, why = failed[0]
-        said = f"llama.cpp's export tools in {root} do not match the copy Actuator pins ({why})"
-        if cannot is not None:
+
+    # A ready copy in a read-only candidate cannot be concurrently replaced by Actuator.
+    for cand in _candidates():
+        if cand.exists() and not os.access(cand, os.W_OK) and _ready(cand, **asks):
+            return cand
+
+    target = _select_lock_target()
+    # When nothing can be downloaded and the writable target does not exist yet, avoid creating
+    # directories just for a lock file: verify any existing read-only copy and refuse or return.
+    if cannot is not None and not target.exists():
+        failed = [
+            (root, why)
+            for root in _candidates()
+            for part in parts
+            if (root / part).exists() and (why := _mismatch(root, part)) is not None
+        ]
+        if failed:
+            root, why = failed[0]
+            said = f"llama.cpp's export tools in {root} do not match the copy Actuator pins ({why})"
             raise OSError(f"{said}, and {cannot}, so they were not run")
-        print(
-            f"{said}, so they are replaced with a fresh download, checked file by file.",
-            file=sys.stderr,
-            flush=True,
-        )
-    elif cannot is not None:
         return None
 
-    has_any = _has_converter(current) or _has_quantize(current) or _has_imatrix(current)
-    target = _writable_target(failed[0][0] if failed else current if has_any else None)
     try:
         target.mkdir(parents=True, exist_ok=True)
     except PermissionError:
@@ -1034,8 +1087,32 @@ def ensure_tools(
 
     emit = say or (lambda msg: print(msg, file=sys.stderr, flush=True))
     with _install_lock(target):
-        if _ready(target, **asks):
-            return _without_bytecode(target) if need_converter else target
+        current = locate_tools(
+            need_converter=need_converter,
+            need_quantize=need_quantize,
+            need_imatrix=need_imatrix,
+        )
+        if _ready(current, **asks):
+            return _without_bytecode(current) if need_converter else current
+
+        failed = [
+            (root, why)
+            for root in _candidates()
+            for part in parts
+            if (root / part).exists() and (why := _mismatch(root, part)) is not None
+        ]
+        if failed:
+            root, why = failed[0]
+            said = f"llama.cpp's export tools in {root} do not match the copy Actuator pins ({why})"
+            if cannot is not None:
+                raise OSError(f"{said}, and {cannot}, so they were not run")
+            print(
+                f"{said}, so they are replaced with a fresh download, checked file by file.",
+                file=sys.stderr,
+                flush=True,
+            )
+        elif cannot is not None:
+            return None
 
         with tempfile.TemporaryDirectory(prefix=".llama-install-", dir=target) as scratch_str:
             scratch = Path(scratch_str)
@@ -1081,7 +1158,7 @@ def ensure_tools(
                         )
                 _swap_dir(staged_conv, target / "convert")
 
-    return _without_bytecode(target) if need_converter else target
+        return _without_bytecode(target) if need_converter else target
 
 
 def _install() -> int:

@@ -64,6 +64,7 @@ changes it:
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import json
 import math
@@ -842,6 +843,12 @@ def mlx_unavailable(
             f"layout transformers cannot load, so the trained model could not be checked or "
             f"exported. Train it with training.engine: trl."
         )
+    bad_type = _unsupported_model_type(recipe.model, read_hub=read_hub)
+    if bad_type is not None:
+        return (
+            f"The Mac engine (training.engine: mlx) does not support model_type {bad_type!r} "
+            f"in {recipe.model}. Train it with training.engine: trl."
+        )
     from actuator.data.rows import split_parts, validate
 
     parts = split_parts(recipe.transform.dataset)
@@ -997,6 +1004,72 @@ def parts_refusal(model: str, *, read_hub: bool = True) -> ActuatorRefusal | Non
         facts={"model": model, "parts": parts},
         remedies=({"choose": "model"},),
     )
+
+
+def _mlx_lm_remapping(roots: list[str]) -> dict[str, str]:
+    """Read ``MODEL_REMAPPING`` from ``mlx_lm/utils.py`` statically without importing ``mlx_lm``,
+    ``mlx`` or ``transformers`` in this process."""
+    for loc in roots:
+        utils_path = Path(loc) / "utils.py"
+        if not utils_path.is_file():
+            continue
+        try:
+            tree = ast.parse(utils_path.read_text(encoding="utf-8"))
+        except (OSError, SyntaxError):
+            continue
+        for node in tree.body:
+            value = None
+            if isinstance(node, ast.Assign):
+                if any(isinstance(t, ast.Name) and t.id == "MODEL_REMAPPING" for t in node.targets):
+                    value = node.value
+            elif (
+                isinstance(node, ast.AnnAssign)
+                and isinstance(node.target, ast.Name)
+                and node.target.id == "MODEL_REMAPPING"
+            ):
+                value = node.value
+            if value is not None:
+                try:
+                    parsed = ast.literal_eval(value)
+                except (ValueError, TypeError):
+                    parsed = None
+                if isinstance(parsed, dict):
+                    return {
+                        k: v for k, v in parsed.items() if isinstance(k, str) and isinstance(v, str)
+                    }
+                break
+    return {}
+
+
+def _mlx_lm_has_module(roots: list[str], name: str) -> bool:
+    if not name.isidentifier():
+        return False
+    for loc in roots:
+        models = Path(loc) / "models"
+        if (models / f"{name}.py").is_file() or (models / name / "__init__.py").is_file():
+            return True
+    return False
+
+
+def _unsupported_model_type(model: str, *, read_hub: bool = True) -> str | None:
+    """Return ``model_type`` from ``config.json`` when installed ``mlx_lm`` has no module for it,
+    checked from ``mlx_lm``'s package files alone without importing ``mlx`` or ``mlx_lm``."""
+    config = _config(model, read_hub=read_hub)
+    if config is None:
+        return None
+    mtype = config.get("model_type")
+    if not isinstance(mtype, str) or not mtype:
+        return None
+    spec = importlib.util.find_spec("mlx_lm")
+    if spec is None or not spec.submodule_search_locations:
+        return None
+    roots = list(spec.submodule_search_locations)
+    if _mlx_lm_has_module(roots, mtype):
+        return None
+    mapped = _mlx_lm_remapping(roots).get(mtype, mtype)
+    if _mlx_lm_has_module(roots, mapped):
+        return None
+    return mtype
 
 
 def _experts(model: str, *, read_hub: bool = True) -> str | None:
@@ -1405,45 +1478,13 @@ def _batches(recipe: ApplianceRecipe) -> tuple[int, int]:
 
 
 def _valid_safetensors(path: Path) -> bool:
-    """Return True when ``path`` is a complete, readable safetensors file whose byte size
-    equals ``8 + header_len + max(data_offsets_end)`` across all tensor entries."""
-    try:
-        size = path.stat().st_size
-        if size < 8:
-            return False
-        with path.open("rb") as stream:
-            (header_len,) = struct.unpack("<Q", stream.read(8))
-            if header_len == 0 or size < 8 + header_len:
-                return False
-            header = json.loads(stream.read(header_len))
-        if not isinstance(header, dict):
-            return False
-        max_end = 0
-        tensor_count = 0
-        for key, meta in header.items():
-            if key == "__metadata__":
-                continue
-            if not isinstance(meta, dict):
-                return False
-            offsets = meta.get("data_offsets")
-            if not isinstance(offsets, list) or len(offsets) != 2:
-                return False
-            start, end = offsets
-            if (
-                isinstance(start, bool)
-                or isinstance(end, bool)
-                or not isinstance(start, int)
-                or not isinstance(end, int)
-                or start < 0
-                or end < start
-            ):
-                return False
-            tensor_count += 1
-            if end > max_end:
-                max_end = end
-        return tensor_count > 0 and size == 8 + header_len + max_end
-    except (OSError, ValueError, struct.error):
-        return False
+    """Return True when ``path`` is a complete, readable safetensors file holding at least one
+    tensor, its byte size ``8 + header_len + max(data_offsets_end)`` across all tensor entries:
+    the one check of a safetensors file (``recipes/pipeline.safetensors_tensors``), with no
+    limit on the header's length."""
+    from actuator.recipes.pipeline import safetensors_tensors
+
+    return bool(safetensors_tensors(path, longest_header=None))
 
 
 def _prune_checkpoints(checkpoints_dir: Path, limit: int | None) -> None:

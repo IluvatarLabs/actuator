@@ -29,6 +29,7 @@ import json
 import math
 import re
 import struct
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -98,6 +99,9 @@ _ATTN_V = ("attn_v", "attn_qkv", "attn_kv_b")
 _TWO_BIT_IQ = ("iq2_xxs", "iq2_xs", "iq1_s", "iq2_s", "iq2_m", "iq1_m")
 
 
+_MAX_HEADER_BYTES = 100 * 1024 * 1024
+
+
 def tensors(folder: Path) -> list[tuple[str, tuple[int, ...], str]] | None:
     """``(name, shape, dtype)`` of each tensor in ``folder``'s safetensors files, read from each
     file's header (its 8-byte length, then its JSON); ``None`` where there are none or one cannot
@@ -109,7 +113,12 @@ def tensors(folder: Path) -> list[tuple[str, tuple[int, ...], str]] | None:
     try:
         for file in files:
             with file.open("rb") as stream:
-                (length,) = struct.unpack("<Q", stream.read(8))
+                raw_length = stream.read(8)
+                if len(raw_length) < 8:
+                    return None
+                (length,) = struct.unpack("<Q", raw_length)
+                if length > _MAX_HEADER_BYTES:
+                    return None
                 header = json.loads(stream.read(length))
             for name, tensor in header.items():
                 if name != "__metadata__":
@@ -266,7 +275,40 @@ def _string(text: str) -> int:
     return 8 + len(text.encode("utf-8"))
 
 
+_METADATA_FILES = ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "tokenizer.model")
+_metadata_kept: dict[tuple[Any, ...], int] = {}
+_metadata_lock = threading.Lock()
+
+
+def _stamp(path: Path) -> tuple[int, int] | None:
+    try:
+        found = path.stat()
+    except OSError:
+        return None
+    return found.st_mtime_ns, found.st_size
+
+
 def _metadata(folders: list[Path], vocab_size: int, listed: list[str]) -> int:
+    """:func:`_metadata_bytes`, kept for the files it read as they are now: the Export page asks
+    for every type's size at once, and the tokenizer is the same for each (reading and counting a
+    large one each time took seconds per type)."""
+    key = (
+        tuple((str(f), tuple(_stamp(f / name) for name in _METADATA_FILES)) for f in folders),
+        vocab_size,
+        tuple(listed),
+    )
+    with _metadata_lock:
+        kept = _metadata_kept.get(key)
+    if kept is None:
+        kept = _metadata_bytes(folders, vocab_size, listed)
+        with _metadata_lock:
+            if len(_metadata_kept) >= 16:
+                _metadata_kept.clear()
+            _metadata_kept[key] = kept
+    return kept
+
+
+def _metadata_bytes(folders: list[Path], vocab_size: int, listed: list[str]) -> int:
     """The file's bytes before its tensors: the tokenizer's tokens (one string each, padded with
     llama.cpp's ``[PAD<id>]`` up to the model's vocabulary size), their types and, for a
     SentencePiece tokenizer, their scores; its merges; its chat template; and one entry per

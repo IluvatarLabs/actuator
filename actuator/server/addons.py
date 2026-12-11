@@ -77,6 +77,20 @@ def _linux_x86_64_only(title: str) -> Callable[[], str | None]:
     return _check
 
 
+def _linux_only(title: str) -> Callable[[], str | None]:
+    """Return a platform guard restricting an add-on to Linux, where its packages install."""
+
+    def _check() -> str | None:
+        if platform.system() == "Linux":
+            return None
+        return (
+            f"{title} runs on Linux with an NVIDIA graphics card "
+            f"(this computer is {platform.system()} {platform.machine()})."
+        )
+
+    return _check
+
+
 def _abliteration_locked() -> str | None:
     """Lock ``heretic`` behind ``allow_abliteration`` in Settings."""
     from actuator.server import settings
@@ -125,6 +139,19 @@ ADDON_CATALOG: tuple[AddonSpec, ...] = (
         program=llmcompressor.python,
     ),
     AddonSpec(
+        name="vllm",
+        title="vLLM",
+        description=(
+            "Checks a copy made for a vLLM server in vLLM itself: how close it stays to the full "
+            "model, and how fast it answers."
+        ),
+        category="Export",
+        # Actuator's `vllm` extra, which the check of a vLLM copy names (eval/quantized.py).
+        modules=("vllm",),
+        packages=("vllm>=0.15; platform_system == 'Linux'",),
+        unavailable=_linux_only("vLLM"),
+    ),
+    AddonSpec(
         name="unsloth",
         title="Unsloth Engine",
         description="Optional alternative training engine for text and vision models (x86_64 Linux with NVIDIA GPU).",
@@ -144,6 +171,19 @@ ADDON_CATALOG: tuple[AddonSpec, ...] = (
             "vllm>=0.15; platform_system == 'Linux'",
             "math-verify>=0.5.2",
             "verifiers",
+        ),
+    ),
+    AddonSpec(
+        name="science",
+        title="Science Verifiers",
+        description="Symbolic math, unit conversion, chemistry, and scientific computation verifiers (SymPy, Pint, RDKit, SciPy).",
+        category="Training",
+        modules=("sympy", "pint", "rdkit", "scipy"),
+        packages=(
+            "sympy>=1.13,<2",
+            "pint>=0.24,<1",
+            "rdkit>=2024.9",
+            "scipy>=1.14,<2",
         ),
     ),
     AddonSpec(
@@ -373,10 +413,46 @@ def engine_missing() -> list[str] | None:
     return absent
 
 
+def _normal(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def ready_beside(spec: AddonSpec) -> bool:
+    """Whether an add-on in an environment of its own is installed: its program is there and,
+    where that program is the environment's Python (llm-compressor's), so are the distributions
+    the add-on installs. An environment made but never filled (an install that failed or was
+    stopped after making it) reads not installed, so it is installed again rather than taken as
+    done. Where what the add-on installs cannot be read (Actuator run from its source), the
+    program alone says."""
+    assert spec.program is not None
+    program = spec.program()
+    if not program.is_file():
+        return False
+    if program.stem.lower() not in ("python", "python3"):
+        return True
+    folder = program.parent.parent
+    sites = [
+        str(site)
+        for site in (*folder.glob("lib/python*/site-packages"), *folder.glob("Lib/site-packages"))
+    ]
+    wanted = list(spec.packages) if spec.packages else (engine.requirements(extra=spec.name) or [])
+    names = set()
+    for requirement in wanted:
+        match = _NAME.match(requirement)
+        if match and _applies(requirement) is not False and _normal(match.group(1)) != "torch":
+            names.add(_normal(match.group(1)))
+    if not names:
+        return True
+    found = {
+        _normal(dist.metadata["Name"] or "") for dist in importlib.metadata.distributions(path=sites)
+    }
+    return names <= found
+
+
 def _check_installed(spec: AddonSpec) -> tuple[bool, str | None]:
     """Return ``(installed, version_or_path)`` using fast metadata/spec checks."""
     if spec.program is not None:
-        return spec.program().is_file(), None
+        return ready_beside(spec), None
     required = spec.modules + (spec.linux_modules if platform.system() == "Linux" else ())
     found_versions: list[str] = []
     for mod in required:

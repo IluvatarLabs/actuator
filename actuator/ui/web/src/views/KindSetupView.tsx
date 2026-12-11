@@ -1,25 +1,26 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 Iluvatar Labs
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useApp, usePrimary } from "../context";
 import { projectRuns, readRun, runName } from "../run";
 import { KindOptionRows, useKindOptions } from "../components/KindOptions";
 import { processorNote } from "../components/Sidebar";
 import { Failure, RecipeCheck } from "../components/Refusal";
 import { listedValues, optionMap } from "../settings";
-import { formatBytes, lastPart } from "../strings";
+import { formatBytes, lastPart, words } from "../strings";
 import type { RunKind, ValidateResponse } from "../types";
 
 interface KindSetupViewProps {
-  kind: Exclude<RunKind, "train">;
+  /** Conversions and shrinking have their own setups (`ConvertSetupView`, `CompressView`). */
+  kind: Exclude<RunKind, "train" | "convert" | "compress">;
   project: string | null;
   /** The run it starts from: the one judged (Judge on Another Test), or the recipe file's run
    * run again (Train Again). */
   from: string | null;
 }
 
-const KINDS: Record<Exclude<RunKind, "train">, { title: string; about: string; start: string }> = {
+const KINDS: Record<Exclude<RunKind, "train" | "convert" | "compress">, { title: string; about: string; start: string }> = {
   search: {
     title: "Search",
     about: "Tries settings from a search file and keeps the best, judged on examples held back for it.",
@@ -32,8 +33,31 @@ const KINDS: Record<Exclude<RunKind, "train">, { title: string; about: string; s
   },
   merge: { title: "Merge Models", about: "Combines models as a merge file says, and judges the result.", start: "Merge" },
   abliterate: { title: "Remove Refusals", about: "Removes a model's tendency to refuse, then checks what else changed.", start: "Remove Refusals" },
+  steer: {
+    title: "Concept Steering",
+    about: "Extracts a steering vector from contrastive examples or a preset, with live chat strength control and optional baking.",
+    start: "Extract Steering Vector",
+  },
   recipe: { title: "Run a Recipe File", about: "Runs a recipe file as written, the same as `actuator run`.", start: "Run Recipe" },
 };
+
+/** What the catalog's recipes of each kind do (`recipes/catalog/index.json`'s categories). */
+const CATEGORY_WORDS: Record<string, string> = {
+  sft: "Learn from Examples",
+  vision: "Learn from Pictures and Text",
+  preference: "Learn from Better and Worse Answers",
+  rl: "Learn by Trying",
+  distill: "Learn from a Larger Model",
+  compress: "Shrink and Size to Fit",
+};
+
+/** A chosen recipe file's check: valid, with what its blocks' check notes; or why it can't run. */
+function RecipeFileCheck({ check }: { check: { result: ValidateResponse | null; error: unknown } | null }) {
+  if (!check) return null;
+  if (check.result) return <RecipeCheck result={check.result} />;
+  if (check.error !== null) return <Failure error={check.error} where={{ failed: "Can't check the recipe" }} />;
+  return <p className="muted note">Checking the recipe…</p>;
+}
 
 /** YAML read in the page (uploads take examples and documents, not recipe files). */
 function YamlSource({
@@ -113,7 +137,7 @@ function YamlSource({
 }
 
 /** A file of examples sent to the server, for the kinds that read one. */
-function ExamplesFile({ label, value, onValue }: { label: string; value: { path: string; name: string; size: number } | null; onValue: (v: { path: string; name: string; size: number } | null) => void }) {
+export function ExamplesFile({ label, value, onValue, note }: { label: string; value: { path: string; name: string; size: number } | null; onValue: (v: { path: string; name: string; size: number } | null) => void; note?: string }) {
   const { client } = useApp();
   const ref = useRef<HTMLInputElement | null>(null);
   const [sending, setSending] = useState<number | null>(null);
@@ -124,7 +148,7 @@ function ExamplesFile({ label, value, onValue }: { label: string; value: { path:
       <span className="g-label">{label}</span>
       <div>
         <div className="g-val">{sending !== null ? `Sending… ${Math.round(sending * 100)}%` : value ? value.name : "None chosen"}</div>
-        <div className="g-meta">{value ? formatBytes(value.size) : ""}</div>
+        <div className="g-meta">{value ? formatBytes(value.size) : note ?? ""}</div>
       </div>
       <div className="g-actions">
         {value && (
@@ -185,6 +209,22 @@ export function KindSetupView({ kind, project: initialProject, from }: KindSetup
   const [error, setError] = useState<unknown>(null);
   // A refusal for want of an add-on is over once it installs: Start is pressed again on a clean page.
   useEffect(() => setError(null), [usable]);
+  // The chosen recipe file (from the catalog, or the one a run ran) checked as `actuator run` checks
+  // it before anything downloads, so what keeps it from running, or how its blocks fit together, is
+  // said before Run Recipe.
+  const [check, setCheck] = useState<{ path: string; result: ValidateResponse | null; error: unknown } | null>(null);
+  useEffect(() => {
+    if (kind !== "recipe" || !recipePath) return;
+    let live = true;
+    setCheck({ path: recipePath, result: null, error: null });
+    client.validateRecipePath(recipePath).then(
+      (result) => live && setCheck({ path: recipePath, result, error: null }),
+      (failed) => live && setCheck({ path: recipePath, result: null, error: failed }),
+    );
+    return () => {
+      live = false;
+    };
+  }, [client, kind, recipePath, usable]);
 
   const modelRuns = useMemo(
     () => (initialProject ? projectRuns(jobs, initialProject) : jobs).filter((j) => readRun(j).hasModel),
@@ -204,15 +244,23 @@ export function KindSetupView({ kind, project: initialProject, from }: KindSetup
     if (recipePath) body = { ...base, source_path: recipePath };
     else if (!text.trim()) missing = "Open or paste a recipe file, or choose one from the catalog.";
     else body = { ...base, source_text: text };
-  } else if (kind === "abliterate") {
-    if (!model.trim()) missing = "Name the model to change.";
+  } else if (kind === "abliterate" || kind === "steer") {
+    if (!model.trim()) missing = kind === "steer" ? "Name the model to steer." : "Name the model to change.";
     else body = { ...base, ...settings, model: model.trim() };
   } else if (kind === "eval") {
     const named = (v: unknown) => (Array.isArray(v) ? v.length > 0 : typeof v === "string" ? v.trim() !== "" : v != null);
+    const hasEvalTarget =
+      named(settings.eval) ||
+      named(settings.pack) ||
+      settings.redteam === true ||
+      named(settings.redteam_pack);
     if (!runId) missing = "Choose the trained model to judge.";
-    else if (!named(settings.eval) && !named(settings.pack)) missing = "Say what to judge it on.";
+    else if (!hasEvalTarget) missing = "Say what to judge it on.";
     else body = { ...base, ...settings, job: runId };
   }
+  // The check is said, not enforced: the run checks the file again itself (as `actuator run`, which
+  // differs from this check in what it reads of this computer), and refuses at once where it can't.
+  const checked = check && check.path === recipePath ? check : null;
 
   const start = async () => {
     if (!body) return;
@@ -236,6 +284,12 @@ export function KindSetupView({ kind, project: initialProject, from }: KindSetup
     // Compatible catalog recipes first, preserving catalog order within each group.
     return [...raw.filter((c) => c.available !== false), ...raw.filter((c) => c.available === false)];
   }, [recipes]);
+  // The catalog by what its recipes do, in the catalog's own order of kinds.
+  const catalogGroups = useMemo(() => {
+    const groups = new Map<string, NonNullable<typeof catalogEntries>>();
+    for (const c of catalogEntries ?? []) groups.set(c.category ?? "", [...(groups.get(c.category ?? "") ?? []), c]);
+    return Array.from(groups.entries());
+  }, [catalogEntries]);
   const chosenCatalog = recipePath ? catalogEntries?.find((c) => c.path === recipePath) ?? null : null;
   const fromCatalog = Boolean(chosenCatalog);
 
@@ -304,7 +358,7 @@ export function KindSetupView({ kind, project: initialProject, from }: KindSetup
             </div>
           </>
         )}
-        {kind === "abliterate" && (
+        {(kind === "abliterate" || kind === "steer") && (
           <>
             <div className="g-row">
               <label className="g-label" htmlFor="abl-model">
@@ -322,6 +376,7 @@ export function KindSetupView({ kind, project: initialProject, from }: KindSetup
         {listed.has("data") && <ExamplesFile label={kind === "eval" ? "Test examples" : "Examples"} value={examples} onValue={setExamples} />}
         {options && (
           <KindOptionRows
+            kind={kind}
             options={options}
             values={values}
             onChange={(name, v) => setValues((x) => ({ ...x, [name]: v }))}
@@ -364,6 +419,8 @@ export function KindSetupView({ kind, project: initialProject, from }: KindSetup
           {chosenCatalog.title || chosenCatalog.id}: {chosenCatalog.hardware_note}.
         </div>
       )}
+      {/* A recipe file a run ran (Train Again) is checked here; a catalog recipe under its row. */}
+      {kind === "recipe" && recipePath && !fromCatalog && <RecipeFileCheck check={checked} />}
 
       {kind === "recipe" && catalogEntries && catalogEntries.length > 0 && (
         <section className="panel">
@@ -387,22 +444,42 @@ export function KindSetupView({ kind, project: initialProject, from }: KindSetup
                 </tr>
               </thead>
               <tbody>
-                {catalogEntries.map((c) => (
-                  <tr key={c.id} className={recipePath === c.path ? "is-chosen" : ""}>
-                    <td className="cell-text">
-                      <strong>{c.title || c.id}</strong>
-                      {c.available === false && c.hardware_note && <div className="tone-warn">{c.hardware_note}</div>}
-                      {c.description && <div className="muted">{c.description}</div>}
-                    </td>
-                    <td className="mono">{c.model}</td>
-                    <td>{c.method}</td>
-                    <td className="num">{c.min_vram_gb != null ? `${c.min_vram_gb} GiB` : ""}</td>
-                    <td>
-                      <button type="button" className="btn btn-sm" disabled={!c.path} onClick={() => c.path && setRecipePath(c.path)}>
-                        {recipePath === c.path ? "Chosen" : "Use"}
-                      </button>
-                    </td>
-                  </tr>
+                {catalogGroups.map(([category, entries]) => (
+                  <Fragment key={category || "other"}>
+                    {catalogGroups.length > 1 && (
+                      <tr className="table-group">
+                        <th colSpan={5} scope="colgroup">
+                          {CATEGORY_WORDS[category] ?? (category ? words(category) : "Other")}
+                        </th>
+                      </tr>
+                    )}
+                    {entries.map((c) => (
+                      <Fragment key={c.id}>
+                        <tr className={recipePath === c.path ? "is-chosen" : ""}>
+                          <td className="cell-text">
+                            <strong>{c.title || c.id}</strong>
+                            {c.available === false && c.hardware_note && <div className="tone-warn">{c.hardware_note}</div>}
+                            {c.description && <div className="muted">{c.description}</div>}
+                          </td>
+                          <td className="mono">{c.model}</td>
+                          <td>{c.method}</td>
+                          <td className="num">{c.min_vram_gb != null ? `${c.min_vram_gb} GiB` : ""}</td>
+                          <td>
+                            <button type="button" className="btn btn-sm" disabled={!c.path} onClick={() => c.path && setRecipePath(c.path)}>
+                              {recipePath === c.path ? "Chosen" : "Use"}
+                            </button>
+                          </td>
+                        </tr>
+                        {recipePath !== null && recipePath === c.path && (
+                          <tr className="table-check">
+                            <td colSpan={5}>
+                              <RecipeFileCheck check={checked} />
+                            </td>
+                          </tr>
+                        )}
+                      </Fragment>
+                    ))}
+                  </Fragment>
                 ))}
               </tbody>
             </table>

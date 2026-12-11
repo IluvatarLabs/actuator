@@ -50,6 +50,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import hashlib
 import os
 import shutil
@@ -82,9 +83,10 @@ def add_export_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "artifact",
         help=(
-            "a model directory or a run's: a run's folder (the model it kept), its export-native, "
-            "the LoRA adapter a run kept alone (export-adapter, merged onto the model it started "
-            "from for every format but --adapter), or any saved model or LoRA adapter"
+            "a model directory, run directory, or Hugging Face Hub ID (owner/repo[@rev]): a run's "
+            "folder (the model it kept), its export-native, its LoRA adapter (export-adapter, "
+            "merged onto the original for every format but --adapter), any local model or adapter, "
+            "or a Hub repo ID"
         ),
     )
     form = parser.add_mutually_exclusive_group(required=True)
@@ -143,9 +145,196 @@ def add_export_arguments(parser: argparse.ArgumentParser) -> None:
         "--imatrix",
         action="store_true",
         help=(
-            "with --gguf: quantize with an importance matrix built from the run's own training "
-            "rows (llama-imatrix), for better small types; ARTIFACT must be a run folder, its "
-            "export-adapter, or its export-native"
+            "with --gguf: quantize with an importance matrix built from the run's training rows "
+            "or --calibration-data (llama-imatrix), for better small types"
+        ),
+    )
+    parser.add_argument(
+        "--target-vram",
+        default=None,
+        metavar="SIZE",
+        help=(
+            "with --gguf: dynamic mixed-precision allocation targeting a VRAM budget "
+            "(for example 8GB or 12GiB), verified via llama-quantize --dry-run"
+        ),
+    )
+    parser.add_argument(
+        "--max-kld",
+        type=float,
+        default=None,
+        metavar="FLOAT",
+        help=(
+            "with --gguf: bracket-search dynamic tiers for the smallest profile achieving "
+            "mean KLD <= FLOAT"
+        ),
+    )
+    parser.add_argument(
+        "--alloc-mode",
+        choices=("imatrix", "kl-surrogate"),
+        default="imatrix",
+        help="with --gguf --target-vram: sensitivity allocator mode (default: imatrix)",
+    )
+    parser.add_argument(
+        "--allocation",
+        default=None,
+        metavar="MASK.json",
+        help="with --gguf: apply an existing portable allocation-mask.json instead of solving a new one",
+    )
+    parser.add_argument(
+        "--context",
+        type=int,
+        default=None,
+        metavar="TOKENS",
+        help="with --gguf: target context length for VRAM and KV-cache budgeting (default 4096)",
+    )
+    parser.add_argument(
+        "--kv-quant",
+        default=None,
+        metavar="DTYPE",
+        help=(
+            "KV-cache quantization: for --gguf (f16, q8_0, q4_0, q4_1, iq4_nl, q5_0, q5_1) "
+            "or for --vllm (fp8)"
+        ),
+    )
+    parser.add_argument(
+        "--cpu-moe",
+        default=None,
+        metavar="auto|N",
+        help=(
+            "with --gguf: offload MoE routed expert layers to CPU RAM ('auto' or non-negative "
+            "integer layer count)"
+        ),
+    )
+    parser.add_argument(
+        "--calibration-mode",
+        default="full",
+        choices=("full", "assistant-dense", "assistant-masked", "assistant-only"),
+        help=(
+            "calibration preparation mode: full (default), assistant-dense (compacts verbose "
+            "tool outputs and blends general anchors), assistant-masked (GGUF PyTorch hooks), or "
+            "assistant-only (GGUF assistant turns blended with general anchors)"
+        ),
+    )
+    parser.add_argument(
+        "--calibration-data",
+        default=None,
+        metavar="FILE",
+        help="rows file (JSONL, JSON, CSV, Parquet, or TXT) for --imatrix, --vllm, or --mlx",
+    )
+    parser.add_argument(
+        "--calibration-mix",
+        type=float,
+        default=0.3,
+        metavar="RATIO",
+        help="general-domain anchor blend ratio for assistant calibration modes (default 0.3)",
+    )
+    parser.add_argument(
+        "--eval-data",
+        default=None,
+        metavar="FILE",
+        help=(
+            "with --gguf: disjoint evaluation rows file for --max-kld or quantized verdict on "
+            "external models"
+        ),
+    )
+    parser.add_argument(
+        "--prune-experts",
+        type=int,
+        default=None,
+        metavar="INT",
+        help="with --gguf: physically prune MoE experts to INT per layer before quantization",
+    )
+    parser.add_argument(
+        "--trim-vocab",
+        default=None,
+        metavar="VAL",
+        help=(
+            "with --gguf: Rule-P BPE vocabulary trimming after quantization ('auto' or positive "
+            "integer); shrinks embedding/output tables by dropping unused tokens (dropped tokens "
+            "cannot be produced as single tokens on off-domain text)"
+        ),
+    )
+    parser.add_argument(
+        "--allow-unverified",
+        action="store_true",
+        help="with --gguf --prune-experts: skip the post-pruning structural KLD gate",
+    )
+    parser.add_argument(
+        "--allow-custom-runtime",
+        action="store_true",
+        help="with --gguf: allow transforms that require a patched non-stock runtime",
+    )
+    parser.add_argument(
+        "--no-nextn",
+        action="store_true",
+        help="with --gguf: omit built-in NextN/MTP layers where supported by the converter",
+    )
+    parser.add_argument(
+        "--mtp",
+        action="store_true",
+        help=(
+            "with --gguf: export built-in NextN/MTP layers and pass --nextn to llama-imatrix "
+            "where supported by the converter"
+        ),
+    )
+    parser.add_argument(
+        "--pre-transform",
+        default="none",
+        choices=("none", "spinquant", "smoothquant", "awq", "quip"),
+        help="with --vllm: optional pre-quantization transform (default none)",
+    )
+    parser.add_argument(
+        "--algorithm",
+        default="rtn",
+        choices=("rtn", "gptq", "autoround"),
+        help="with --vllm: quantization algorithm (default rtn)",
+    )
+    parser.add_argument(
+        "--block-size",
+        type=int,
+        default=None,
+        metavar="INT",
+        help="with --vllm: optional Hadamard block size for spinquant or quip transforms",
+    )
+    parser.add_argument(
+        "--mlx-method",
+        default="convert",
+        choices=("convert", "dynamic-quant", "gptq", "dwq", "awq"),
+        help="with --mlx: mlx-lm compression tool (default convert)",
+    )
+    parser.add_argument(
+        "--q-mode",
+        default="affine",
+        choices=("affine", "mxfp4", "nvfp4", "mxfp8"),
+        help="with --mlx: quantization mode (default affine)",
+    )
+    parser.add_argument(
+        "--q-group-size",
+        type=int,
+        default=None,
+        metavar="INT",
+        help="with --mlx: quantization group size (for example 16, 32, 64, 128)",
+    )
+    parser.add_argument(
+        "--quant-predicate",
+        default=None,
+        choices=("mixed_2_6", "mixed_3_4", "mixed_3_6", "mixed_4_6"),
+        help="with --mlx: affine mixed-bit quantization predicate preset",
+    )
+    parser.add_argument(
+        "--target-bpw",
+        type=float,
+        default=None,
+        metavar="FLOAT",
+        help="with --mlx --mlx-method dynamic-quant: target bits per weight (for example 4.5)",
+    )
+    parser.add_argument(
+        "--dwq-cache-targets",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "with --mlx --mlx-method dwq: cache teacher logits to disk before distillation "
+            "(enabled by default; pass --no-dwq-cache-targets to disable)"
         ),
     )
     parser.add_argument(
@@ -178,9 +367,9 @@ def add_export_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--q-bits",
         type=int,
-        choices=(4, 8),
+        choices=(2, 3, 4, 5, 6, 8),
         default=None,
-        help="with --mlx: quantize to 4 or 8 bits per weight (default: the weights' own type)",
+        help="with --mlx: quantize to 2, 3, 4, 5, 6, or 8 bits per weight (default: weights' own type)",
     )
     parser.add_argument(
         "--no-judge",
@@ -276,9 +465,124 @@ def _blended(run: Path) -> bool:
     """Whether the run's gate judged a blend of its trained model and the original
     (``transform.merge_back``): its receipt's flow holds the ``merge back`` stage
     (``recipes/pipeline.py`` ``after_training``), and ``_merge_back`` removed the adapter."""
+    if not (run / "receipt.json").is_file():
+        return False
     from actuator.audit.receipt import read_receipt
 
     return any(stage.get("name") == "merge back" for stage in read_receipt(run).get("flow", []))
+
+
+def _parse_cpu_moe(raw: Any) -> str | int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        if raw < 0:
+            raise ActuatorRefusal(
+                f"--cpu-moe must be 'auto' or a non-negative integer, got {raw}. Nothing was exported."
+            )
+        return raw
+    text = str(raw).strip().lower()
+    if not text:
+        return None
+    if text == "auto":
+        return "auto"
+    try:
+        value = int(text)
+    except ValueError as exc:
+        raise ActuatorRefusal(
+            f"--cpu-moe must be 'auto' or a non-negative integer, got {raw!r}. Nothing was exported."
+        ) from exc
+    if value < 0:
+        raise ActuatorRefusal(
+            f"--cpu-moe must be 'auto' or a non-negative integer, got {value}. Nothing was exported."
+        )
+    return value
+
+
+def _precheck_export_compat(args: Any, artifact_spec: str, *, cpu_moe: str | int | None) -> None:
+    """Run declarative pre-load compatibility checks before downloading Hub snapshots or merging."""
+    from actuator.recipes import compat
+
+    block_name: str | None = None
+    opts: dict[str, Any] = {}
+    cal_data = getattr(args, "calibration_data", None)
+    eval_data = getattr(args, "eval_data", None)
+
+    if args.gguf:
+        block_name = "export-gguf"
+        opts = {
+            "quant": getattr(args, "quant", None),
+            "target_vram": getattr(args, "target_vram", None),
+            "max_kld": getattr(args, "max_kld", None),
+            "alloc_mode": getattr(args, "alloc_mode", "imatrix"),
+            "allocation": getattr(args, "allocation", None),
+            "context": getattr(args, "context", None),
+            "kv_quant": getattr(args, "kv_quant", None),
+            "cpu_moe": cpu_moe,
+            "imatrix": bool(getattr(args, "imatrix", False)),
+            "calibration_mode": getattr(args, "calibration_mode", "full"),
+            "calibration_data": cal_data,
+            "eval_data": eval_data,
+            "no_nextn": bool(getattr(args, "no_nextn", False)),
+            "mtp": bool(getattr(args, "mtp", False)),
+            "prune_experts": getattr(args, "prune_experts", None),
+            "trim_vocab": getattr(args, "trim_vocab", None),
+            "allow_custom_runtime": bool(getattr(args, "allow_custom_runtime", False)),
+        }
+    elif args.vllm:
+        block_name = "export-vllm"
+        opts = {
+            "scheme": args.vllm,
+            "pre_transform": getattr(args, "pre_transform", "none"),
+            "algorithm": getattr(args, "algorithm", "rtn"),
+            "kv_quant": getattr(args, "kv_quant", None),
+            "block_size": getattr(args, "block_size", None),
+            "calibration_mode": getattr(args, "calibration_mode", "full"),
+            "calibration_data": cal_data,
+        }
+    elif args.mlx:
+        block_name = "export-mlx"
+        opts = {
+            "mlx_method": getattr(args, "mlx_method", "convert"),
+            "q_bits": getattr(args, "q_bits", None),
+            "q_mode": getattr(args, "q_mode", "affine"),
+            "q_group_size": getattr(args, "q_group_size", None),
+            "quant_predicate": getattr(args, "quant_predicate", None),
+            "target_bpw": getattr(args, "target_bpw", None),
+            "dwq_cache_targets": (
+                True
+                if getattr(args, "dwq_cache_targets", None) is None
+                else bool(args.dwq_cache_targets)
+            ),
+            "kv_quant": getattr(args, "kv_quant", None),
+            "calibration_data": cal_data,
+        }
+    elif args.torchao is not None:
+        # When --torchao is passed with an explicit scheme, pre-check before Hub download / merge.
+        if args.torchao:
+            block_name = "export-torchao"
+            opts = {"scheme": args.torchao}
+
+    if block_name is None:
+        return
+
+    traits = compat.inspect_model_traits(artifact_spec, allow_hub=True)
+    # `actuator export` automatically merges LoRA adapters before quantization, so compat checks
+    # run against the post-merge hf-16bit artifact kind.
+    if traits.artifact_kind == "peft-adapter":
+        traits = dataclasses.replace(traits, artifact_kind="hf-16bit")
+    report = compat.validate_block(
+        block_name,
+        traits,
+        options=opts,
+        export_anyway=bool(getattr(args, "export_anyway", False)),
+        calibration_data=cal_data,
+        eval_data=eval_data,
+    )
+    report.raise_if_incompatible()
+    for issue in report.issues:
+        if issue.state == "degraded":
+            print(f"  warning [{issue.block}]: {issue.message} ({issue.remedy})", file=sys.stderr)
 
 
 def export(args: Any) -> int:
@@ -288,32 +592,150 @@ def export(args: Any) -> int:
     copied for ``--adapter`` and, for every other format, merged onto the model it started from
     first (``quantize.merged``), into a folder beside ``--out`` that is removed once the export
     ends."""
+    from actuator.cli import launch
+
+    with launch.stops_on_sigterm():
+        return _export(args)
+
+
+def _export(args: Any) -> int:
     from actuator.actuators import quantize
 
-    candidate = Path(args.artifact)
-    if (candidate / "receipt.json").is_file():  # a run's folder: the model it kept
-        found = quantize.kept_model(candidate)
-        if found is None:
-            raise ActuatorRefusal(
-                f"The run in {candidate} kept no model to export (`actuator explain {candidate}` "
-                f"says how it ended). Nothing was exported."
-            )
-        candidate = found[0]
-    kept = quantize.run_adapter(candidate, export_anyway=args.export_anyway)
-    model = candidate if kept is not None else _model_dir(str(candidate), "the artifact")
-    given = {"--quant": args.quant, "--imatrix": args.imatrix, "--ollama": args.ollama}
-    given["--converter"] = args.converter
-    gguf_only = [flag for flag, value in given.items() if value]
+    raw_artifact = str(args.artifact)
+    target_vram = getattr(args, "target_vram", None)
+    max_kld = getattr(args, "max_kld", None)
+    alloc_mode = getattr(args, "alloc_mode", "imatrix") or "imatrix"
+    allocation = getattr(args, "allocation", None)
+    context = getattr(args, "context", None)
+    kv_quant = getattr(args, "kv_quant", None)
+    cpu_moe = _parse_cpu_moe(getattr(args, "cpu_moe", None))
+    eval_data = getattr(args, "eval_data", None)
+    no_nextn = bool(getattr(args, "no_nextn", False))
+    mtp = bool(getattr(args, "mtp", False))
+    prune_experts = getattr(args, "prune_experts", None)
+    trim_vocab = getattr(args, "trim_vocab", None)
+    allow_unverified = bool(getattr(args, "allow_unverified", False))
+    allow_custom_runtime = bool(getattr(args, "allow_custom_runtime", False))
+    pre_transform = getattr(args, "pre_transform", "none") or "none"
+    algorithm = getattr(args, "algorithm", "rtn") or "rtn"
+    block_size = getattr(args, "block_size", None)
+    mlx_method = getattr(args, "mlx_method", "convert") or "convert"
+    q_mode = getattr(args, "q_mode", "affine") or "affine"
+    q_group_size = getattr(args, "q_group_size", None)
+    quant_predicate = getattr(args, "quant_predicate", None)
+    target_bpw = getattr(args, "target_bpw", None)
+    dwq_cache_targets = getattr(args, "dwq_cache_targets", None)
+
+    given_gguf: dict[str, Any] = {
+        "--quant": args.quant,
+        "--imatrix": args.imatrix,
+        "--ollama": args.ollama,
+        "--converter": args.converter,
+        "--target-vram": target_vram,
+        "--max-kld": max_kld,
+        "--alloc-mode": alloc_mode if alloc_mode != "imatrix" else None,
+        "--allocation": allocation,
+        "--context": context,
+        "--cpu-moe": cpu_moe,
+        "--eval-data": eval_data,
+        "--no-nextn": no_nextn,
+        "--mtp": mtp,
+        "--prune-experts": prune_experts,
+        "--trim-vocab": trim_vocab,
+        "--allow-unverified": allow_unverified,
+        "--allow-custom-runtime": allow_custom_runtime,
+    }
+    if str(getattr(args, "calibration_mode", "full") or "full").strip().lower() == "assistant-only":
+        given_gguf["--calibration-mode assistant-only"] = True
+    gguf_only = [flag for flag, value in given_gguf.items() if value not in (None, False, "")]
     if gguf_only and not args.gguf:
         them = "it" if len(gguf_only) == 1 else "them"
         raise ActuatorRefusal(
             f"{', '.join(gguf_only)} go with --gguf, and this export is not a GGUF. Leave {them} "
             f"out, or export --gguf. Nothing was exported."
         )
-    if args.q_bits is not None and not args.mlx:
-        raise ActuatorRefusal(
-            "--q-bits goes with --mlx. Leave it out, or export --mlx. Nothing was exported."
+    vllm_only = [
+        flag
+        for flag, value in (
+            ("--pre-transform", pre_transform if pre_transform != "none" else None),
+            ("--algorithm", algorithm if algorithm != "rtn" else None),
+            ("--block-size", block_size),
         )
+        if value is not None
+    ]
+    if vllm_only and not args.vllm:
+        them = "it" if len(vllm_only) == 1 else "them"
+        raise ActuatorRefusal(
+            f"{', '.join(vllm_only)} go with --vllm, and this export is not for vLLM. Leave "
+            f"{them} out, or export --vllm SCHEME. Nothing was exported."
+        )
+    mlx_only = [
+        flag
+        for flag, value in (
+            ("--q-bits", args.q_bits),
+            ("--mlx-method", mlx_method if mlx_method != "convert" else None),
+            ("--q-mode", q_mode if q_mode != "affine" else None),
+            ("--q-group-size", q_group_size),
+            ("--quant-predicate", quant_predicate),
+            ("--target-bpw", target_bpw),
+            ("--dwq-cache-targets", dwq_cache_targets),
+        )
+        if value is not None
+    ]
+    if mlx_only and not args.mlx:
+        them = "it" if len(mlx_only) == 1 else "them"
+        raise ActuatorRefusal(
+            f"{', '.join(mlx_only)} go with --mlx. Leave {them} out, or export --mlx. "
+            f"Nothing was exported."
+        )
+    if kv_quant is not None and args.mlx:
+        raise ActuatorRefusal(
+            "--kv-quant is not supported on --mlx exports (MLX KV-cache quantization is applied "
+            "at inference or evaluation time via `actuator eval --eval quantized --kv-quant`). "
+            "Leave out --kv-quant for --mlx export. Nothing was exported.",
+            code="compat_conflict",
+            facts={"flag": "--kv-quant", "runtime": "mlx"},
+        )
+    if kv_quant is not None and not (args.gguf or args.vllm):
+        raise ActuatorRefusal(
+            "--kv-quant goes with --gguf or --vllm. Leave it out or pick a runtime. "
+            "Nothing was exported."
+        )
+    if args.gguf and args.quant and (target_vram is not None or max_kld is not None):
+        flags = [
+            flag
+            for flag, value in (("--target-vram", target_vram), ("--max-kld", max_kld))
+            if value is not None
+        ]
+        raise ActuatorRefusal(
+            f"--quant cannot be combined with {' and '.join(flags)}: dynamic GGUF sizing chooses "
+            f"the quantization profile automatically. Leave out --quant, or leave out "
+            f"{' and '.join(flags)}. Nothing was exported.",
+            code="compat_conflict",
+            facts={"flags": ["--quant", *flags]},
+        )
+    if args.gguf and max_kld is not None and bool(getattr(args, "no_judge", False)):
+        raise ActuatorRefusal(
+            "--max-kld selects the smallest GGUF profile meeting a KLD threshold, which requires "
+            "KLD judging and cannot be combined with --no-judge. Leave out --no-judge, or use "
+            "--target-vram / --quant instead. Nothing was exported.",
+            code="compat_conflict",
+            facts={"flags": ["--max-kld", "--no-judge"]},
+        )
+    if args.gguf and kv_quant is not None:
+        from actuator.recipes.compat import GGUF_KV_DTYPES
+
+        # A flag no model makes valid: refused before the model is looked up (a Hub model's
+        # configuration fetched) or anything is downloaded.
+        if str(kv_quant).strip().lower() not in GGUF_KV_DTYPES:
+            raise ActuatorRefusal(
+                f"--kv-quant {kv_quant} is not a KV-cache type llama.cpp runs a GGUF with; it "
+                f"runs {', '.join(sorted(GGUF_KV_DTYPES))}."
+                + (" An fp8 KV cache is vLLM's (--vllm)." if "fp8" in str(kv_quant).lower() else "")
+                + " Nothing was exported.",
+                code="compat_conflict",  # a code of errors.CODES, as the other conflicts here
+                facts={"runtime": "gguf", "kv_quant": kv_quant, "allowed": sorted(GGUF_KV_DTYPES)},
+            )
     if args.ollama_replace and not args.ollama:
         raise ActuatorRefusal(
             "--replace goes with --ollama NAME: it replaces the model of that name Ollama already "
@@ -327,6 +749,26 @@ def export(args: Any) -> int:
             f"--out {out} already exists and is not an empty directory; export writes a "
             f"new one and never replaces a model. Pass a new --out."
         )
+
+    is_hub = quantize.is_hub_repo_id(raw_artifact)
+    candidate = Path(raw_artifact)
+    if not is_hub and (candidate / "receipt.json").is_file():  # a run's folder: the model it kept
+        found = quantize.kept_model(candidate)
+        if found is None:
+            raise ActuatorRefusal(
+                f"The run in {candidate} kept no model to export (`actuator explain {candidate}` "
+                f"says how it ended). Nothing was exported."
+            )
+        candidate = found[0]
+
+    if is_hub or candidate.exists():
+        _precheck_export_compat(args, raw_artifact if is_hub else str(candidate), cpu_moe=cpu_moe)
+
+    if is_hub:
+        candidate = quantize.resolve_model_source(raw_artifact)
+
+    kept = quantize.run_adapter(candidate, export_anyway=args.export_anyway)
+    model = candidate if kept is not None else _model_dir(str(candidate), "the artifact")
     if kept is None and quantize.is_adapter(model):  # a LoRA adapter of no run's record
         kept = (None, model, False)
     if kept is not None:
@@ -428,23 +870,69 @@ def _write(
             what = f"your model, quantized to {scheme} by torchao"
             then = f"AutoModelForCausalLM.from_pretrained({str(out)!r}) loads it; so does vllm serve"
         elif args.vllm:
-            # The run's own rows calibrate a scheme with static activation scales; llm-compressor
-            # decides which schemes need them, and refuses one without them (runner.py).
-            rows = quantize.training_rows(run) if run is not None else None
-            calibration = (
-                quantize.calibration_texts(
-                    whole, rows, chat=quantize.trained_as_chat(run, rows)
-                )
-                if rows is not None
-                else None
+            # Calibration prefers explicit --calibration-data, else the run's own rows.
+            cal_data = getattr(args, "calibration_data", None)
+            cal_mode = getattr(args, "calibration_mode", "full") or "full"
+            cal_mix = float(getattr(args, "calibration_mix", 0.3))
+            rows = quantize.training_rows(run) if (cal_data is None and run is not None) else None
+            calibration = None
+            effective_cal_data = cal_data
+            if cal_data is None and rows is not None:
+                if cal_mode == "full":
+                    calibration = quantize.calibration_texts(
+                        whole, rows, chat=quantize.trained_as_chat(run, rows)
+                    )
+                else:
+                    effective_cal_data = rows
+            artifact = quantize.vllm(
+                whole,
+                out,
+                args.vllm,
+                calibration=calibration,
+                pre_transform=getattr(args, "pre_transform", "none") or "none",
+                algorithm=getattr(args, "algorithm", "rtn") or "rtn",
+                kv_quant=getattr(args, "kv_quant", None) or "none",
+                block_size=getattr(args, "block_size", None),
+                calibration_mode=cal_mode,
+                calibration_data=effective_cal_data,
+                calibration_mix=cal_mix,
             )
-            artifact = quantize.vllm(whole, out, args.vllm, calibration=calibration)
             what = f"your model, quantized to {args.vllm} for vLLM"
             then = f"vllm serve {out}"
         elif args.mlx:
-            artifact = quantize.mlx(whole, out, args.q_bits)
+            cal_data = getattr(args, "calibration_data", None)
+            cal_mode = getattr(args, "calibration_mode", "full") or "full"
+            cal_mix = float(getattr(args, "calibration_mix", 0.3))
+            rows = quantize.training_rows(run) if (cal_data is None and run is not None) else None
+            calibration = None
+            effective_cal_data = cal_data
+            if cal_data is None and rows is not None:
+                if cal_mode == "full":
+                    calibration = quantize.calibration_texts(
+                        whole, rows, chat=quantize.trained_as_chat(run, rows)
+                    )
+                else:
+                    effective_cal_data = rows
+            mlx_method = getattr(args, "mlx_method", "convert") or "convert"
+            dwq_cache = getattr(args, "dwq_cache_targets", None)
+            artifact = quantize.mlx(
+                whole,
+                out,
+                args.q_bits,
+                method=mlx_method,
+                q_mode=getattr(args, "q_mode", "affine") or "affine",
+                q_group_size=getattr(args, "q_group_size", None),
+                quant_predicate=getattr(args, "quant_predicate", None),
+                target_bpw=getattr(args, "target_bpw", None),
+                dwq_cache_targets=True if dwq_cache is None else bool(dwq_cache),
+                calibration=calibration,
+                calibration_data=effective_cal_data,
+                calibration_mode=cal_mode,
+                calibration_mix=cal_mix,
+            )
             bits = f", quantized to {args.q_bits} bits" if args.q_bits is not None else ""
-            what = f"your model for MLX{bits}"
+            method_note = f" ({mlx_method})" if mlx_method != "convert" else ""
+            what = f"your model for MLX{method_note}{bits}"
             then = f"mlx_lm.generate --model {out} --prompt 'Hello' (or open it in LM Studio)"
         else:
             artifact = quantize.adapter(run, out, adapter)
@@ -511,17 +999,25 @@ def _record_blocked(out: Path, run: Path | None, model: Path, blocked: bool) -> 
 
     from actuator.audit.receipt import read_receipt
 
-    kept = (read_receipt(run).get("export") or {}).get("kept") or {}
+    if (run / "receipt.json").is_file():
+        kept = (read_receipt(run).get("export") or {}).get("kept") or {}
+        note = (
+            f"The run's gate blocked this model's export; it was exported with "
+            f"`actuator export --export-anyway`. `actuator explain {run.resolve()}` says why the "
+            f"gate blocked it."
+        )
+    else:
+        kept = {}
+        note = (
+            f"The conversion in {run.resolve()} did not clear its export checks; this model was "
+            f"exported with `actuator export --export-anyway`. See `{(run / 'gates.json').resolve()}`."
+        )
     record = {
         "schema": "actuator.blocked-export/v1",
         "exported_anyway": True,
         "run": str(run.resolve()),
         "from": {"path": str(model.resolve()), "digest": kept.get("digest")},
-        "note": (
-            f"The run's gate blocked this model's export; it was exported with "
-            f"`actuator export --export-anyway`. `actuator explain {run.resolve()}` says why the "
-            f"gate blocked it."
-        ),
+        "note": note,
     }
     (out / BLOCKED_RECORD).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
 
@@ -537,6 +1033,43 @@ def _gguf(
 ) -> int:
     from actuator.actuators import quantize
 
+    target_vram = getattr(args, "target_vram", None)
+    max_kld = getattr(args, "max_kld", None)
+    alloc_mode = getattr(args, "alloc_mode", "imatrix") or "imatrix"
+    allocation = getattr(args, "allocation", None)
+    prune_experts = getattr(args, "prune_experts", None)
+    trim_vocab = getattr(args, "trim_vocab", None)
+    allow_unverified = bool(getattr(args, "allow_unverified", False))
+    allow_custom_runtime = bool(getattr(args, "allow_custom_runtime", False))
+    if args.quant and (target_vram is not None or max_kld is not None):
+        flags = [
+            flag
+            for flag, value in (("--target-vram", target_vram), ("--max-kld", max_kld))
+            if value is not None
+        ]
+        raise ActuatorRefusal(
+            f"--quant cannot be combined with {' and '.join(flags)}: dynamic GGUF sizing chooses "
+            f"the quantization profile automatically. Leave out --quant, or leave out "
+            f"{' and '.join(flags)}. Nothing was exported.",
+            code="compat_conflict",
+            facts={"flags": ["--quant", *flags]},
+        )
+    if allocation is not None and (target_vram is not None or max_kld is not None):
+        raise ActuatorRefusal(
+            "--allocation cannot be combined with --target-vram or --max-kld; pass either an "
+            "existing allocation mask or a target budget. Nothing was exported.",
+            code="compat_conflict",
+            facts={"flags": ["--allocation"]},
+        )
+    if max_kld is not None and bool(getattr(args, "no_judge", False)):
+        raise ActuatorRefusal(
+            "--max-kld selects the smallest GGUF profile meeting a KLD threshold, which requires "
+            "KLD judging and cannot be combined with --no-judge. Leave out --no-judge, or use "
+            "--target-vram / --quant instead. Nothing was exported.",
+            code="compat_conflict",
+            facts={"flags": ["--max-kld", "--no-judge"]},
+        )
+
     asked = [kind.strip().lower() for kind in (args.quant or GGUF_DEFAULT).split(",")]
     types = list(dict.fromkeys(kind for kind in asked if kind))
     unknown = [kind for kind in types if kind not in GGUF_TYPES]
@@ -548,8 +1081,23 @@ def _gguf(
         )
     names = quantize.ollama_names(args.ollama, types) if args.ollama else []
     quantize.refuse_taken_ollama(names, replace=args.ollama_replace)
-    calibration = None
-    if args.imatrix:
+    cal_data = getattr(args, "calibration_data", None)
+    cal_mode = getattr(args, "calibration_mode", "full") or "full"
+    cal_mix = float(getattr(args, "calibration_mix", 0.3))
+    context = getattr(args, "context", None)
+    kv_quant = getattr(args, "kv_quant", None)
+    cpu_moe = _parse_cpu_moe(getattr(args, "cpu_moe", None))
+    eval_data = getattr(args, "eval_data", None)
+    no_nextn = bool(getattr(args, "no_nextn", False))
+    mtp = bool(getattr(args, "mtp", False))
+
+    calibration: list[Any] | None = None
+    effective_cal_data: str | Path | None = cal_data
+    auto_calibrate = any(
+        x is not None for x in (target_vram, max_kld, allocation, prune_experts, trim_vocab)
+    )
+    need_imatrix = bool(args.imatrix or cal_data is not None or cal_mode != "full")
+    if args.imatrix and cal_data is None:
         rows = quantize.training_rows(run) if run is not None else None
         if rows is None:
             why = (
@@ -558,13 +1106,38 @@ def _gguf(
                 else f"{model} is not a run folder, export-adapter, or export-native"
             )
             raise ActuatorRefusal(
-                f"--imatrix builds the importance matrix from a run's own training rows, and "
-                f"{why}. Give a run folder (or its export-adapter or export-native) whose "
-                f"training rows are on this computer, or leave out --imatrix. Nothing was exported."
+                f"--imatrix builds the importance matrix from a run's training rows or "
+                f"--calibration-data, and {why}. Pass --calibration-data FILE, give a run folder "
+                f"with local training rows, or leave out --imatrix. Nothing was exported."
             )
-        calibration = quantize.calibration_texts(
-            model, rows, chat=quantize.trained_as_chat(run, rows)
-        )
+        if cal_mode == "full":
+            calibration = quantize.calibration_texts(
+                model, rows, chat=quantize.trained_as_chat(run, rows)
+            )
+        elif cal_mode == "assistant-only":
+            from actuator.data.rows import validate as validate_rows
+
+            calibration = list(validate_rows(rows).rows[: quantize.CALIBRATION_ROWS])
+        else:
+            effective_cal_data = rows
+    elif cal_mode == "assistant-only" and cal_data is None:
+        rows = quantize.training_rows(run) if run is not None else None
+        if rows is not None:
+            from actuator.data.rows import validate as validate_rows
+
+            calibration = list(validate_rows(rows).rows[: quantize.CALIBRATION_ROWS])
+    elif cal_mode != "full" and effective_cal_data is None and run is not None:
+        effective_cal_data = quantize.training_rows(run)
+    elif auto_calibrate and not args.imatrix and cal_data is None and run is not None:
+        # Dynamic sizing, allocation masks, and structural cuts calibrate from the run's training
+        # rows when available on disk so masks rebuild byte for byte.
+        rows = quantize.training_rows(run)
+        if rows is not None:
+            calibration = quantize.calibration_texts(
+                model, rows, chat=quantize.trained_as_chat(run, rows)
+            )
+            need_imatrix = True
+
     if kept_as is not None:
         # A LoRA adapter kept alone is merged first (_whole): every check that needs none of
         # its weights, llama.cpp's tools fetched included, comes before that work.
@@ -572,8 +1145,22 @@ def _gguf(
             model,
             types,
             converter=args.converter,
-            imatrix=calibration is not None,
+            imatrix=need_imatrix and cal_mode != "assistant-masked",
+            masked_imatrix=cal_mode == "assistant-masked",
+            dynamic=bool(target_vram is not None or max_kld is not None),
             verbose=args.verbose,
+            target_vram=target_vram,
+            max_kld=max_kld,
+            alloc_mode=alloc_mode,
+            allocation=allocation,
+            calibration_mode=cal_mode,
+            calibration_mix=cal_mix,
+            context=context,
+            kv_quant=kv_quant,
+            prune_experts=prune_experts,
+            trim_vocab=trim_vocab,
+            allow_unverified=allow_unverified,
+            allow_custom_runtime=allow_custom_runtime,
         )
     # By default the tools' own output goes to the file DIR.export.log beside --out, never into
     # it (--out is what push uploads), and each step is one plain line; -v streams it here, as
@@ -582,22 +1169,56 @@ def _gguf(
     log = None if args.verbose else where.with_name(where.name + EXPORT_LOG)
     making = None
     if log is not None:
-        files = "a GGUF file" if len(types) == 1 else f"{len(types)} GGUF files"
-        what = f"{files} of {model} ({', '.join(types)}), for Ollama and LM Studio, in {out}"
+        if target_vram is not None:
+            label_desc = f"dynamic GGUF ({target_vram})"
+            what = f"{label_desc} of {model}, for Ollama and LM Studio, in {out}"
+        elif max_kld is not None:
+            label_desc = f"dynamic GGUF (max-kld {max_kld:g})"
+            what = f"{label_desc} of {model}, for Ollama and LM Studio, in {out}"
+        elif allocation is not None:
+            what = f"dynamic GGUF (allocation mask) of {model}, for Ollama and LM Studio, in {out}"
+        else:
+            files = "a GGUF file" if len(types) == 1 else f"{len(types)} GGUF files"
+            what = f"{files} of {model} ({', '.join(types)}), for Ollama and LM Studio, in {out}"
         making = labelled("Making", [what])[0]
-    with _whole(run, kept_as, model, out) as whole:
-        written = quantize.gguf(
-            whole,
-            out,
-            types,
-            converter=args.converter,
-            calibration=calibration,
-            system=quantize.system_prompt(run) if run is not None else None,
-            judge_run=None if run is None or args.no_judge else run,
-            log=log,
-            making=making,
-        )
-    _record_blocked(out, run, kept_as or model, blocked)
+    try:
+        with _whole(run, kept_as, model, out) as whole:
+            written = quantize.gguf(
+                whole,
+                out,
+                types,
+                converter=args.converter,
+                calibration=calibration,
+                system=quantize.system_prompt(run) if run is not None else None,
+                judge_run=None
+                if run is None or args.no_judge or not (run / "receipt.json").is_file()
+                else run,
+                log=log,
+                making=making,
+                target_vram=target_vram,
+                max_kld=max_kld,
+                alloc_mode=alloc_mode,
+                allocation=allocation,
+                context=context,
+                kv_quant=kv_quant,
+                cpu_moe=cpu_moe,
+                calibration_mode=cal_mode,
+                calibration_data=effective_cal_data,
+                calibration_mix=cal_mix,
+                eval_data=None if args.no_judge else eval_data,
+                no_nextn=no_nextn,
+                mtp=mtp,
+                no_judge=bool(getattr(args, "no_judge", False)),
+                prune_experts=prune_experts,
+                trim_vocab=trim_vocab,
+                allow_unverified=allow_unverified,
+                allow_custom_runtime=allow_custom_runtime,
+            )
+    finally:
+        # Files an export wrote carry the record even when it then ended refused (a later type
+        # that failed, a comparison asked for that did not run).
+        if out.is_dir() and any(out.iterdir()):
+            _record_blocked(out, run, kept_as or model, blocked)
 
     ollama = shutil.which("ollama") if names else None
     # Asked again now, minutes after the first check: a model added to Ollama under one of these
@@ -664,9 +1285,17 @@ def _gguf(
         )
     judged = out / "quantized.json"  # written by the judgement alone, into a new --out
 
+    dynamic_label: str | None = None
+    if target_vram is not None:
+        dynamic_label = f"mixed-precision, <= {target_vram}"
+    elif max_kld is not None:
+        dynamic_label = f"mixed-precision, KLD <= {max_kld:g}"
+    elif allocation is not None:
+        dynamic_label = "mixed-precision, allocation mask"
+
     # Printed last, so a log's tail (the web app's) shows the files.
     if log is not None:
-        _gguf_account(written, judged, log, names, blocked=blocked)
+        _gguf_account(written, judged, log, names, blocked=blocked, kind_label=dynamic_label)
         return 0
     if blocked:
         print(f"  exported though the run's gate blocked it; {out / BLOCKED_RECORD} says so")
@@ -677,8 +1306,12 @@ def _gguf(
             file_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
         print(f"  wrote {artifact.path}")
         print(f"    sha256 of {Path(artifact.path).name}: {file_sha256}")
-        print(f"    GGUF v{meta['gguf_version']}, {meta['tensor_count']} tensors, {kind}")
+        shown_kind = dynamic_label or kind
+        print(f"    GGUF v{meta['gguf_version']}, {meta['tensor_count']} tensors, {shown_kind}")
         print(f"  wrote {modelfile}")
+    mask_file = out / "allocation-mask.json"
+    if mask_file.is_file():
+        print(f"  wrote {mask_file}: portable dynamic mixed-precision allocation mask")
     if judged.is_file():
         print(f"  wrote {judged}: each quantized file against the 16-bit model")
     if not names:
@@ -701,6 +1334,7 @@ def _gguf_account(
     names: list[str],
     *,
     blocked: bool = False,
+    kind_label: str | None = None,
 ) -> None:
     """A GGUF export's short account: the files written, the log of the tools' own output, and
     how to run the model, as the full lines in :func:`_gguf` say it; ``blocked``: that the run's
@@ -708,13 +1342,17 @@ def _gguf_account(
     anyway = "; exported though the run's gate blocked it" if blocked else ""
     saved = []
     for kind, artifact, modelfile in written:
+        shown_kind = kind_label or kind
         saved += [
-            f"{artifact.path} (your model, {kind}{anyway})",
+            f"{artifact.path} (your model, {shown_kind}{anyway})",
             f"{modelfile} (what Ollama reads to add it)",
         ]
     if blocked:
         record = Path(written[0][1].path).parent / BLOCKED_RECORD
         saved.append(f"{record} (the record that the run's gate blocked this model)")
+    mask_file = Path(written[0][1].path).parent / "allocation-mask.json"
+    if mask_file.is_file():
+        saved.append(f"{mask_file} (the portable dynamic mixed-precision allocation mask)")
     if judged.is_file():
         saved.append(f"{judged} (how each smaller file compares with the full-size model)")
     lines = labelled("Saved", [*saved, f"{log} (the tools' own output)"])

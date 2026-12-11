@@ -1,61 +1,95 @@
-"""Judge the quantized files a run exported against the 16-bit model they were made from, on
-the run's unseen rows (evaluate the exact artifact in its runtime).
+"""Judge quantized model artifacts against the 16-bit model they were made from, on unseen
+rows across GGUF, MLX, vLLM (compressed-tensors), and TorchAO runtimes.
 
-``actuator export RUN/export-native --gguf --quant ...`` converts the run's model to one 16-bit
-GGUF and quantizes it to each type asked for; then it calls :func:`judge_export` with the
-quantized files and that 16-bit file as ``base``, and deletes the 16-bit file after the
-judgement, so the model is converted once. Called without ``base``,
-the reference is made here, the way export makes it: llama.cpp's converter from the installer's
-toolchain (``<install>/llama.cpp/convert/convert_hf_to_gguf.py`` under this interpreter,
-``--outtype auto``, the weights' own 16-bit type), into a staging folder beside the files,
-deleted at the end. Each file is then scored against it with llama.cpp's own tool,
-``llama-perplexity`` from the same archive (``<install>/llama.cpp/bin``), in the two steps its
-README gives (``tools/perplexity/README.md``, b11669): the 16-bit file's logits saved with
-``--kl-divergence-base``, then each quantized file read against them with ``--kl-divergence``.
-It reports what that tool prints: the mean KL divergence, the perplexity change and how often
-both files rank the same token first. Then ``llama-bench``, from the same archive, measures each
-file's speed on this machine at its own defaults (512 prompt tokens, 128 generated, five
-repetitions; ``tools/llama-bench/README.md``).
+For GGUF exports, ``actuator export RUN/export-native --gguf --quant ...`` converts the run's
+model to one 16-bit GGUF and quantizes it to each requested type; then it calls
+:func:`judge_export` with the quantized files and that 16-bit file as ``base``, and deletes
+the 16-bit file after judging so the model is converted once. Called without ``base``, the
+reference is converted from ``run_dir/export-native`` (or ``reference_model``) using
+llama.cpp's converter (``convert_hf_to_gguf.py --outtype auto``) into a temporary staging
+folder beside the files and deleted afterward. Each file is scored with ``llama-perplexity``
+(saving the 16-bit logits via ``--kl-divergence-base`` at a safe short window capped at
+:data:`MAX_KLD_CONTEXT` tokens, then scoring each quantized file with ``--kl-divergence``),
+timed with ``llama-bench``, and optionally compared on greedy short-horizon rollouts
+(``divergence_at_32`` + EOS/repetition-loop ``sanity``) via loopback ``llama-server``.
 
-The text is the run's unseen rows (``heldout.unseen`` of the receipt's dataset, at most
-``heldout.MAX_ROWS``), each as its prompt and its own answer (``heldout.row_text``): the user's
-own task, which the run never trained on. ``llama-perplexity`` scores the second half of each
-512-token window, so the rows must hold at least 1,024 tokens.
+For cross-runtime evaluation, :func:`judge_artifact` auto-detects or dispatches across
+``gguf``, ``mlx``, ``vllm``, and ``torchao`` on the same unseen rows or an external
+``--data FILE`` (refusing any overlap with ``calibration_file``), keeping 16-bit reference
+and quantized weights strictly sequential in memory so they never coexist in VRAM or unified
+RAM.
 
-When the comparison cannot run, :func:`judge_export` refuses in one plain sentence; the tools'
-own output goes to the export's log (``log``), never into that sentence. Too little text is told
-apart from a tool's failure: ``llama-perplexity`` then says so and exits 0, leaving the logits
-file with its header alone (``perplexity.cpp:478-482``, b11669).
-
-The result is ``quantized.json`` beside the files, with its digest beside it
-(``write_with_digest``), the export's own record: the run's ``receipt.json`` is sealed and never
-rewritten. It names each file, the run and the reference by name, never by a folder of this
-computer, so the export's folder can be shared as it is. Stdlib: the tools run as programs.
+The result is written to ``quantized.json`` with its ``quantized.json.sha256`` digest beside
+it (:func:`~actuator.audit.evidence.write_with_digest`). Stdlib-only at import time: runtime
+ML libraries are loaded lazily only when their runtime is invoked.
 """
 
 from __future__ import annotations
 
+import gc
+import importlib.util
 import json
+import math
 import os
 import re
+import shutil
+import socket
 import subprocess
 import sys
 import tempfile
-from collections.abc import Sequence
+import time
+import urllib.error
+import urllib.request
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from actuator.actuators.export import inspect_artifact
 from actuator.actuators.quantize import refuse_dropped_output
-from actuator.audit.evidence import write_with_digest
-from actuator.errors import ActuatorRefusal
+from actuator.audit.evidence import digest_file, write_with_digest
+from actuator.errors import ActuatorRefusal, install_command
 
-__all__ = ["CONTEXT", "QUANTIZED_FILE", "SCHEMA", "judge_export"]
+__all__ = [
+    "CONTEXT",
+    "GGUF_KV_TYPES",
+    "MAX_KLD_CONTEXT",
+    "MLX_KV_BITS",
+    "QUANTIZED_FILE",
+    "RUNTIMES",
+    "SCHEMA",
+    "TORCHAO_KV_TYPES",
+    "VLLM_KV_TYPES",
+    "check_calibration_eval_overlap",
+    "compute_kld_metrics",
+    "compute_rollout_divergence",
+    "detect_runtime",
+    "evaluate_rollout_sanity",
+    "judge_artifact",
+    "judge_export",
+]
 
 SCHEMA = "actuator.quantized/v1"
 QUANTIZED_FILE = "quantized.json"
 CONTEXT = 512
-"""``llama-perplexity``'s own window (``params.n_ctx = 512``, ``perplexity.cpp:1992``)."""
+"""``llama-perplexity``'s default window (``params.n_ctx = 512``, ``perplexity.cpp:1992``)."""
+
+MAX_KLD_CONTEXT = 2048
+"""Hard safety ceiling on the per-window token length passed to ``llama-perplexity`` and
+short-window KLD scoring across all runtimes (prevents multi-gigabyte logit-dump blowups)."""
+
+RUNTIMES = ("gguf", "mlx", "vllm", "torchao")
+
+GGUF_KV_TYPES = frozenset({"f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"})
+"""KV-cache types accepted by ``llama-perplexity``, ``llama-bench``, and ``llama-server``."""
+
+VLLM_KV_TYPES = frozenset({"f16", "bf16", "fp8", "auto"})
+"""KV-cache types accepted for vLLM quantized evaluation."""
+
+TORCHAO_KV_TYPES = frozenset({"f16", "bf16"})
+"""KV-cache types accepted for TorchAO quantized evaluation."""
+
+MLX_KV_BITS = frozenset({4, 8})
+"""KV-cache bit depths accepted by ``mlx_lm``."""
 
 _SHORT = re.compile(r"you need at least (\d+) tokens.*?tokenizes to only (\d+) tokens", re.DOTALL)
 """What ``llama-perplexity`` logs, and then exits 0, when the text is shorter than two windows
@@ -67,18 +101,657 @@ it holds when the text was too short."""
 
 _NAMED = re.compile(r"^model-(.+)\.gguf$")
 """``actuator export``'s name for one of several types (``model-<type>.gguf``); a lone type is
-``model.gguf``, whose type llama.cpp reports as it loads the file (:data:`_FILE_TYPE`)."""
-
-_FILE_TYPE = re.compile(r"file type\s+=\s*(.+)")
-"""llama.cpp's own line for a loaded file's type (``print_info``, ``llama-model-loader.cpp:1870``)."""
+``model.gguf``, whose type is taken from ``llama-bench``'s own name for the file
+(:func:`_speed`)."""
 
 _STATISTICS = {
     "kld_mean": re.compile(r"Mean\s+KLD:\s*(-?[\d.]+)"),
+    "kld_stderr": re.compile(r"Mean\s+KLD:\s*-?[\d.]+\s*[^\w\s]\s*([\d.]+)"),
+    "kld_max": re.compile(r"Maximum KLD:\s*(-?[\d.]+)"),
     "delta_ppl": re.compile(r"Mean PPL\(Q\)-PPL\(base\)\s*:\s*(-?[\d.]+)"),
     "top_token_agreement": re.compile(r"Same top p:\s*(-?[\d.]+)"),
+    "top_token_agreement_stderr": re.compile(r"Same top p:\s*-?[\d.]+\s*[^\w\s]\s*([\d.]+)\s*%"),
 }
-"""The lines ``llama-perplexity --kl-divergence`` prints (``perplexity.cpp:1920``, ``:1926``,
-``:1984``); "Same top p" is a percentage."""
+"""The lines ``llama-perplexity --kl-divergence`` prints (``perplexity.cpp:1926``, ``:1938``,
+``:1920``, ``:1984``). "Same top p" and its ``±`` are percentages. The ``±`` of a mean is the
+standard error over the tokens scored (``mean_and_uncertainty``, ``perplexity.cpp``): on a few
+thousand tokens two files' KLD often differ by less than it, which a mean alone does not show.
+``[^\\w\\s]`` is that sign, whatever an output encoding makes of it."""
+
+_REQUIRED = ("kld_mean", "delta_ppl", "top_token_agreement")
+"""Without every one of these printed, no comparison was made."""
+
+_NOT_COMPARED = "The comparison with the full-size model did not run"
+"""How every refusal here begins: the step's own words in the export's account
+(``actuators/quantize.py``, "Comparing the smaller file with the full-size model")."""
+
+
+def _safe_eval_context(context: int) -> int:
+    """Clamp the KLD window strictly to ``[128, MAX_KLD_CONTEXT]`` so ``llama-perplexity`` never
+    receives a huge context (such as 32768)."""
+    if not isinstance(context, int) or isinstance(context, bool) or context <= 0:
+        raise ActuatorRefusal(f"{_NOT_COMPARED}: context must be a positive integer, got {context!r}.")
+    return max(128, min(context, MAX_KLD_CONTEXT))
+
+
+def _vllm_kv_cache_dtype(kv_quant: str | None) -> str:
+    """Normalize a user ``kv_quant`` value to vLLM's accepted ``kv_cache_dtype``.
+
+    vLLM accepts ``"auto"`` (model's native 16-bit KV cache) and ``"fp8"``; it rejects
+    ``"f16"`` and ``"bf16"`` directly, so those map to ``"auto"`` while unsupported values
+    are refused with ``code="compat_conflict"``.
+    """
+    if kv_quant is None:
+        return "auto"
+    val = str(kv_quant).strip().lower()
+    if val in {"auto", "f16", "bf16"}:
+        return "auto"
+    if val == "fp8":
+        return "fp8"
+    allowed = ", ".join(sorted(VLLM_KV_TYPES))
+    raise ActuatorRefusal(
+        f"{_NOT_COMPARED}: vLLM KV-cache quantization accepts {{{allowed}}}, not {kv_quant!r}.",
+        code="compat_conflict",
+        facts={"runtime": "vllm", "kv_quant": kv_quant},
+    )
+
+
+def _normalize_kv_quant(runtime: str, kv_quant: str | int | None) -> str | int | None:
+    """Validate and normalize ``kv_quant`` for ``runtime``."""
+    if kv_quant is None:
+        return None
+    if runtime == "gguf":
+        val = str(kv_quant).strip().lower()
+        if val not in GGUF_KV_TYPES:
+            allowed = ", ".join(sorted(GGUF_KV_TYPES))
+            raise ActuatorRefusal(
+                f"{_NOT_COMPARED}: GGUF KV-cache quantization accepts {{{allowed}}}, not {kv_quant!r}.",
+                code="compat_conflict",
+                facts={"runtime": "gguf", "kv_quant": kv_quant},
+            )
+        return val
+    if runtime == "mlx":
+        raw = str(kv_quant).strip().lower().removeprefix("kv")
+        try:
+            bits = int(raw)
+        except ValueError as exc:
+            raise ActuatorRefusal(
+                f"{_NOT_COMPARED}: MLX KV-cache quantization accepts 4 or 8 bits, not {kv_quant!r}.",
+                code="compat_conflict",
+                facts={"runtime": "mlx", "kv_quant": kv_quant},
+            ) from exc
+        if bits not in MLX_KV_BITS:
+            raise ActuatorRefusal(
+                f"{_NOT_COMPARED}: MLX KV-cache quantization accepts 4 or 8 bits, not {kv_quant!r}.",
+                code="compat_conflict",
+                facts={"runtime": "mlx", "kv_quant": kv_quant},
+            )
+        return bits
+    if runtime == "vllm":
+        return _vllm_kv_cache_dtype(str(kv_quant))
+    if runtime == "torchao":
+        val = str(kv_quant).strip().lower()
+        if val not in TORCHAO_KV_TYPES:
+            allowed = ", ".join(sorted(TORCHAO_KV_TYPES))
+            raise ActuatorRefusal(
+                f"{_NOT_COMPARED}: TorchAO KV-cache dtype accepts {{{allowed}}}, not {kv_quant!r}.",
+                code="compat_conflict",
+                facts={"runtime": "torchao", "kv_quant": kv_quant},
+            )
+        return val
+    raise ActuatorRefusal(f"{_NOT_COMPARED}: unknown runtime {runtime!r}.")
+
+
+def _write_quantized_json(out_dir: Path, document: Mapping[str, Any]) -> None:
+    """Serialize ``document`` strictly without NaN/Infinity and write ``quantized.json`` + digest."""
+    try:
+        encoded = json.dumps(document, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    except ValueError as exc:
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: quantized evaluation produced non-finite values that cannot be "
+            f"recorded in {QUANTIZED_FILE} ({exc}).",
+            code="runtime_failed",
+            facts={"runtime": document.get("runtime")},
+        ) from exc
+    write_with_digest(out_dir / QUANTIZED_FILE, encoded.encode("utf-8"))
+
+
+def compute_kld_metrics(
+    ref_logprobs: Sequence[Sequence[float]],
+    quant_logprobs: Sequence[Sequence[float]],
+    target_ids: Sequence[int],
+) -> dict[str, Any]:
+    """Compute exact ``kld_mean``, ``delta_ppl``, ``ppl_ref``, ``ppl_quant``, and
+    ``top_token_agreement`` from aligned per-token log-probability vectors.
+
+    Each row of ``ref_logprobs`` and ``quant_logprobs`` is a log-probability distribution over
+    the vocabulary (or unnormalized log-probabilities, which are re-normalized via log-sum-exp
+    in float64 so ``KLD(P || P) == 0.0`` exactly). Non-finite logits or metrics are refused
+    with ``code="runtime_failed"`` instead of clamping NaN to ``0.0``.
+    """
+    n = len(ref_logprobs)
+    if n == 0 or len(quant_logprobs) != n or len(target_ids) != n:
+        raise ValueError(
+            "ref_logprobs, quant_logprobs, and target_ids must be non-empty and equal length"
+        )
+    kld_terms: list[float] = []
+    nll_ref_terms: list[float] = []
+    nll_q_terms: list[float] = []
+    top_matches = 0
+    for idx, (r_vec, q_vec, target) in enumerate(
+        zip(ref_logprobs, quant_logprobs, target_ids, strict=True)
+    ):
+        if len(r_vec) != len(q_vec) or not r_vec:
+            raise ValueError("vocabulary dimension mismatch between reference and quantized logits")
+        if not all(math.isfinite(v) for v in r_vec):
+            raise ActuatorRefusal(
+                f"{_NOT_COMPARED}: non-finite reference logits at token position {idx}.",
+                code="runtime_failed",
+                facts={"stage": "reference", "token": idx},
+            )
+        if not all(math.isfinite(v) for v in q_vec):
+            raise ActuatorRefusal(
+                f"{_NOT_COMPARED}: non-finite quantized logits at token position {idx}.",
+                code="runtime_failed",
+                facts={"stage": "quantized", "token": idx},
+            )
+        r_max = max(r_vec)
+        r_lse = r_max + math.log(math.fsum(math.exp(v - r_max) for v in r_vec))
+        r_lp = [v - r_lse for v in r_vec]
+
+        q_max = max(q_vec)
+        q_lse = q_max + math.log(math.fsum(math.exp(v - q_max) for v in q_vec))
+        q_lp = [v - q_lse for v in q_vec]
+
+        tok_kld = math.fsum(math.exp(rp) * (rp - qp) for rp, qp in zip(r_lp, q_lp, strict=True))
+        if not math.isfinite(tok_kld):
+            raise ActuatorRefusal(
+                f"{_NOT_COMPARED}: non-finite token KLD at position {idx}.",
+                code="runtime_failed",
+                facts={"token": idx},
+            )
+        kld_terms.append(max(0.0, tok_kld))
+
+        tgt = int(target)
+        if not (0 <= tgt < len(r_lp)):
+            raise ValueError(f"target token id {tgt} out of range for vocab size {len(r_lp)}")
+        nll_ref_terms.append(-r_lp[tgt])
+        nll_q_terms.append(-q_lp[tgt])
+
+        r_top = max(range(len(r_lp)), key=r_lp.__getitem__)
+        q_top = max(range(len(q_lp)), key=q_lp.__getitem__)
+        if r_top == q_top:
+            top_matches += 1
+
+    raw_kld_mean = math.fsum(kld_terms) / n
+    mean_nll_ref = math.fsum(nll_ref_terms) / n
+    mean_nll_q = math.fsum(nll_q_terms) / n
+    top_token_agreement = top_matches / n
+    if not all(
+        math.isfinite(v)
+        for v in (raw_kld_mean, mean_nll_ref, mean_nll_q, top_token_agreement)
+    ):
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: non-finite aggregate metrics encountered during KLD scoring.",
+            code="runtime_failed",
+        )
+    kld_mean = max(0.0, raw_kld_mean)
+    ppl_ref = math.exp(min(mean_nll_ref, 80.0))
+    ppl_quant = math.exp(min(mean_nll_q, 80.0))
+    delta_ppl = ppl_quant - ppl_ref
+    if not all(math.isfinite(v) for v in (kld_mean, ppl_ref, ppl_quant, delta_ppl)):
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: non-finite perplexity encountered during KLD scoring.",
+            code="runtime_failed",
+        )
+    return {
+        "kld_mean": kld_mean,
+        "delta_ppl": delta_ppl,
+        "ppl_ref": ppl_ref,
+        "ppl_quant": ppl_quant,
+        "top_token_agreement": top_token_agreement,
+        "tokens_scored": n,
+    }
+
+
+def compute_rollout_divergence(
+    ref_token_seqs: Sequence[Sequence[int]],
+    quant_token_seqs: Sequence[Sequence[int]],
+    *,
+    rollout_tokens: int = 32,
+) -> dict[str, Any]:
+    """Compare greedy short-horizon rollouts (default 32 tokens) token-by-token between the
+    16-bit reference and the quantized model.
+
+    Returns ``exact_match_rate`` (fraction of prompts matching identically),
+    ``token_match_rate_32`` (mean matching-prefix share across prompts),
+    ``mean_first_divergent_token`` (mean 0-based first mismatch index over divergent prompts, or
+    ``None`` when all prompts match identically), ``mean_prefix_tokens``, and
+    ``divergent_prompts``.
+    """
+    n = min(len(ref_token_seqs), len(quant_token_seqs))
+    cap = max(1, int(rollout_tokens))
+    if n == 0:
+        return {
+            "n_prompts": 0,
+            "rollout_tokens": cap,
+            "exact_match_rate": None,
+            "token_match_rate_32": None,
+            "mean_first_divergent_token": None,
+            "mean_prefix_tokens": None,
+            "divergent_prompts": 0,
+        }
+    exact_matches = 0
+    prefix_rates: list[float] = []
+    prefix_lengths: list[int] = []
+    first_divs: list[int] = []
+    for ref_raw, quant_raw in zip(ref_token_seqs[:n], quant_token_seqs[:n], strict=True):
+        r_seq = [int(t) for t in ref_raw[:cap]]
+        q_seq = [int(t) for t in quant_raw[:cap]]
+        prefix = 0
+        limit = min(len(r_seq), len(q_seq))
+        while prefix < limit and r_seq[prefix] == q_seq[prefix]:
+            prefix += 1
+        prefix_lengths.append(prefix)
+        if r_seq == q_seq:
+            exact_matches += 1
+            prefix_rates.append(1.0)
+        else:
+            first_divs.append(prefix)
+            denom = max(len(r_seq), len(q_seq), 1)
+            prefix_rates.append(prefix / denom)
+    return {
+        "n_prompts": n,
+        "rollout_tokens": cap,
+        "exact_match_rate": exact_matches / n,
+        "token_match_rate_32": math.fsum(prefix_rates) / n,
+        "mean_first_divergent_token": (
+            (math.fsum(first_divs) / len(first_divs)) if first_divs else None
+        ),
+        "mean_prefix_tokens": math.fsum(prefix_lengths) / n,
+        "divergent_prompts": len(first_divs),
+    }
+
+
+def evaluate_rollout_sanity(
+    ref_texts: Sequence[str],
+    quant_texts: Sequence[str],
+    *,
+    eos_ref: Sequence[bool] | None = None,
+    eos_quant: Sequence[bool] | None = None,
+    rollout_tokens: int = 32,
+) -> dict[str, Any]:
+    """Check greedy rollout completions for repetition loops, empty/corrupted output, and EOS
+    regressions by delegating directly to :func:`actuator.eval.sanity.check_generation_sanity`.
+
+    Short prefix rollouts (``rollout_tokens < 128``) deliberately truncate replies before normal
+    completion, so hitting the token cap is only treated as an EOS failure when the full reply
+    horizon is checked (``rollout_tokens >= 128``) or when prompts that stopped cleanly on the
+    reference model systematically fail to stop on the quantized model.
+    """
+    from actuator.eval.sanity import check_generation_sanity
+
+    n = min(len(ref_texts), len(quant_texts))
+    if n == 0:
+        return {
+            "passed": True,
+            "warnings": [],
+            "n_examples": 0,
+            "eos_rate_ref": None,
+            "eos_rate_quant": None,
+            "ref_issues": {"empty": 0, "loop": 0, "garbage": 0, "failed": 0},
+            "quant_issues": {"empty": 0, "loop": 0, "garbage": 0, "failed": 0},
+            "p_value": 1.0,
+        }
+    eos_r = list(eos_ref[:n]) if eos_ref is not None and len(eos_ref) >= n else None
+    eos_q = list(eos_quant[:n]) if eos_quant is not None and len(eos_quant) >= n else None
+    full_eos = int(rollout_tokens) >= 128 or (eos_r is not None and all(eos_r))
+    report = check_generation_sanity(
+        ref_texts[:n],
+        quant_texts[:n],
+        eos_base=eos_r if full_eos else None,
+        eos_trained=eos_q if full_eos else None,
+    )
+    warnings = list(report.warnings)
+    if not full_eos and eos_r is not None and eos_q is not None:
+        ref_stops = sum(1 for flag in eos_r if flag)
+        dropped = sum(1 for r_flag, q_flag in zip(eos_r, eos_q, strict=True) if r_flag and not q_flag)
+        if ref_stops >= 3 and dropped >= max(2, math.ceil(0.5 * ref_stops)):
+            warnings.append(
+                f"quantized model failed to emit EOS on {dropped} of {ref_stops} prompts "
+                f"where the 16-bit reference stopped cleanly"
+            )
+    eos_rate_ref = (sum(1 for f in eos_r if f) / n) if eos_r is not None else report.eos_rate_base
+    eos_rate_quant = (
+        (sum(1 for f in eos_q if f) / n) if eos_q is not None else report.eos_rate_trained
+    )
+    return {
+        "passed": not warnings,
+        "warnings": warnings,
+        "n_examples": report.n_examples,
+        "eos_rate_ref": eos_rate_ref,
+        "eos_rate_quant": eos_rate_quant,
+        "ref_issues": {
+            "empty": report.empty_count_base,
+            "loop": report.loop_count_base,
+            "garbage": report.garbage_count_base,
+            "failed": report.failed_count_base,
+        },
+        "quant_issues": {
+            "empty": report.empty_count_trained,
+            "loop": report.loop_count_trained,
+            "garbage": report.garbage_count_trained,
+            "failed": report.failed_count_trained,
+        },
+        "p_value": report.p_value,
+    }
+
+
+def _normalized_row_texts(path: Path) -> set[str]:
+    """Normalized non-empty row texts from a dataset or plain-text calibration file."""
+    from actuator.data.rows import validate
+    from actuator.eval import heldout
+
+    try:
+        validated = validate(path)
+        return {
+            " ".join(heldout.row_text(row).split())
+            for row in validated.rows
+            if heldout.row_text(row).strip()
+        }
+    except ActuatorRefusal:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return {" ".join(line.split()) for line in lines if line.strip()}
+
+
+def check_calibration_eval_overlap(
+    calibration_file: str | Path | None,
+    data_file: str | Path | None = None,
+    *,
+    eval_rows: Sequence[Mapping[str, Any]] | None = None,
+) -> None:
+    """Refuse with ``code='calibration_eval_overlap'`` if calibration data and evaluation data
+    resolve to the same file, hold identical bytes, or share normalized examples; refuse with
+    ``code='calibration_data_missing'`` if an explicitly supplied ``calibration_file`` does not
+    exist or cannot be read."""
+    if calibration_file is None:
+        return
+    cal_path = Path(calibration_file).expanduser()
+    if data_file is not None:
+        eval_path = Path(data_file).expanduser()
+        if cal_path.resolve() == eval_path.resolve():
+            raise ActuatorRefusal(
+                f"{_NOT_COMPARED}: calibration_file and data_file point to the same file "
+                f"({eval_path}). Pass disjoint calibration and evaluation files.",
+                code="calibration_eval_overlap",
+                facts={"calibration_file": str(cal_path), "data_file": str(eval_path)},
+            )
+    if not cal_path.is_file():
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: calibration_file not found at {cal_path}. Provide a readable "
+            f"calibration file so overlap with evaluation data can be verified.",
+            code="calibration_data_missing",
+            facts={"calibration_file": str(cal_path)},
+        )
+    try:
+        with cal_path.open("rb"):
+            pass
+    except OSError as exc:
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: calibration_file at {cal_path} could not be read ({exc}).",
+            code="calibration_data_missing",
+            facts={"calibration_file": str(cal_path), "error": str(exc)},
+        ) from exc
+    if data_file is not None:
+        eval_path = Path(data_file).expanduser()
+        if eval_path.is_file():
+            try:
+                cal_digest = digest_file(cal_path)
+            except OSError as exc:
+                raise ActuatorRefusal(
+                    f"{_NOT_COMPARED}: calibration_file at {cal_path} could not be read ({exc}).",
+                    code="calibration_data_missing",
+                    facts={"calibration_file": str(cal_path), "error": str(exc)},
+                ) from exc
+            if cal_digest == digest_file(eval_path):
+                raise ActuatorRefusal(
+                    f"{_NOT_COMPARED}: calibration_file ({cal_path.name}) and data_file "
+                    f"({eval_path.name}) have identical contents. Pass disjoint evaluation data.",
+                    code="calibration_eval_overlap",
+                    facts={"calibration_file": str(cal_path), "data_file": str(eval_path)},
+                )
+    from actuator.eval import heldout
+
+    if eval_rows is not None:
+        eval_texts = {
+            " ".join(heldout.row_text(row).split())
+            for row in eval_rows
+            if heldout.row_text(row).strip()
+        }
+    elif data_file is not None and Path(data_file).expanduser().is_file():
+        eval_texts = _normalized_row_texts(Path(data_file).expanduser())
+    else:
+        return
+    if not eval_texts:
+        return
+    try:
+        cal_texts = _normalized_row_texts(cal_path)
+    except OSError as exc:
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: calibration_file at {cal_path} could not be read ({exc}).",
+            code="calibration_data_missing",
+            facts={"calibration_file": str(cal_path), "error": str(exc)},
+        ) from exc
+    overlap = cal_texts & eval_texts
+    if overlap:
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: calibration_file ({cal_path.name}) overlaps with evaluation data "
+            f"on {len(overlap)} example{'s' if len(overlap) != 1 else ''}. Pass a disjoint "
+            f"evaluation file so quantization quality is measured on unseen text.",
+            code="calibration_eval_overlap",
+            facts={
+                "calibration_file": str(cal_path),
+                "data_file": str(data_file) if data_file is not None else None,
+                "overlap_rows": len(overlap),
+            },
+        )
+
+
+def _prompt_from_row(row: Mapping[str, Any]) -> str:
+    """Derive a clean continuation/question prompt from any validated Actuator row."""
+    from actuator.eval import heldout
+
+    if "prompt" in row or "messages" in row:
+        text = heldout.prompt_text(row).strip()
+        if text:
+            return text
+    raw = heldout.row_text(row).strip()
+    if not raw:
+        return ""
+    words = raw.split()
+    if len(words) <= 8:
+        return raw
+    half = max(6, min(48, len(words) // 2))
+    return " ".join(words[:half])
+
+
+def _rollout_question(row: Mapping[str, Any]) -> str | list[dict[str, Any]]:
+    """What a greedy rollout asks for one row, in its own form: a conversation's turns before
+    its last answer, or a prompt given as turns (``heldout.question``), which the runtime lays
+    out with the model's own chat template, as the model is asked in use and as the run's
+    verdict asks it; otherwise text (:func:`_prompt_from_row`), continued as written."""
+    from actuator.eval import heldout
+
+    asked = heldout.question(row) if ("messages" in row or "prompt" in row) else None
+    if isinstance(asked, list) and asked:
+        return [dict(turn) for turn in asked]
+    return _prompt_from_row(row)
+
+
+def _rollout_thinking_for_tokenizer(
+    tokenizer: Any, rows: Sequence[Mapping[str, Any]]
+) -> bool | None:
+    """The thinking setting greedy rollouts of chat rows ask with for an already-loaded
+    ``tokenizer``: ``False`` where the chat template reads ``enable_thinking`` and no row's
+    answer holds reasoning; otherwise ``None``, the template's own default."""
+    try:
+        from actuator.adapters.trl.appliance import _scan_chat_reasoning, reads_thinking
+    except ImportError:
+        return None
+    if not reads_thinking(getattr(tokenizer, "chat_template", None)):
+        return None
+    has_chat, has_reasoning = _scan_chat_reasoning(tokenizer, rows)
+    return False if has_chat and not has_reasoning else None
+
+
+def _rollout_thinking(model_dir: Path | None, rows: Sequence[Mapping[str, Any]]) -> bool | None:
+    """The thinking setting greedy rollouts of chat rows ask with, by the rule the run's verdict
+    and ``actuator chat`` follow (``adapters/trl/appliance.thinking_setting``): off (``False``)
+    where the chat template reads ``enable_thinking`` and no row's answer holds reasoning;
+    otherwise ``None``, the template's own default. Read from the 16-bit model's tokenizer;
+    ``None`` where there is none to read (a GGUF judged against a GGUF) or transformers is not
+    installed."""
+    if model_dir is None or not (model_dir / "tokenizer_config.json").is_file():
+        return None
+    try:
+        from transformers import AutoTokenizer
+    except ImportError:
+        return None
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(str(model_dir))
+    except (OSError, ValueError):  # recorded as the template's default (quantized.json)
+        return None
+    return _rollout_thinking_for_tokenizer(tokenizer, rows)
+
+
+def _render_rollout_prompt(
+    tokenizer: Any,
+    prompt: str | Sequence[Mapping[str, Any]],
+    *,
+    template_kwargs: Mapping[str, Any] | None = None,
+) -> tuple[str, bool]:
+    """Render a rollout prompt for ``tokenizer``, returning ``(text, templated)``.
+
+    Message lists are laid out via ``tokenizer.apply_chat_template(..., tokenize=False,
+    add_generation_prompt=True)`` (forwarding ``template_kwargs`` such as ``enable_thinking``
+    when supported) so Torch, vLLM, MLX, and GGUF share the exact same chat framing; plain
+    strings are returned untouched with ``templated=False``.
+    """
+    if isinstance(prompt, str):
+        return prompt, False
+    turns = [dict(turn) for turn in prompt]
+    if not turns:
+        return "", False
+    if getattr(tokenizer, "chat_template", None) is not None and hasattr(
+        tokenizer, "apply_chat_template"
+    ):
+        kwargs = dict(template_kwargs or {})
+        try:
+            rendered = tokenizer.apply_chat_template(
+                turns,
+                tokenize=False,
+                add_generation_prompt=True,
+                **kwargs,
+            )
+        except TypeError:
+            rendered = tokenizer.apply_chat_template(
+                turns,
+                tokenize=False,
+                add_generation_prompt=True,
+            )
+        return str(rendered), True
+    return (
+        "\n".join(str(m.get("content", "")) for m in turns if str(m.get("content", "")).strip()),
+        False,
+    )
+
+
+def _load_eval_rows(
+    run_dir: Path | None,
+    data_file: str | Path | None,
+    calibration_file: str | Path | None = None,
+) -> tuple[list[dict[str, Any]], str, list[str], list[str | list[dict[str, Any]]]]:
+    """Load evaluation rows from ``data_file`` (preferred when passed) or ``run_dir``'s unseen
+    split, checking calibration/eval disjointness and preserving chat turn structure for
+    rollouts."""
+    from actuator.eval import heldout
+
+    if data_file is not None:
+        path = Path(data_file).expanduser()
+        check_calibration_eval_overlap(calibration_file, path)
+        if not path.is_file():
+            raise ActuatorRefusal(f"{_NOT_COMPARED}: evaluation data file not found at {path}.")
+        _, rows = heldout.rows_for(str(path))
+        check_calibration_eval_overlap(calibration_file, path, eval_rows=rows)
+    elif run_dir is not None:
+        from actuator.audit.receipt import read_receipt
+
+        if (run_dir / "receipt.json").is_file():
+            dataset: Any = read_receipt(run_dir)["run"].get("dataset")
+        else:
+            split_train = run_dir / "data" / "train.jsonl"
+            dataset = str(split_train) if split_train.is_file() else None
+        found = heldout.unseen(dataset)
+        if found is None:
+            raise ActuatorRefusal(
+                f"{_NOT_COMPARED}: it runs on the examples the run held back, and this "
+                f"run's data ({dataset}) was not split by Actuator. Runs Actuator trains always are."
+            )
+        rows = found[1]
+        check_calibration_eval_overlap(calibration_file, eval_rows=rows)
+    else:
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: pass either a training run directory with a held-out split or "
+            f"--data FILE with unseen evaluation examples."
+        )
+    row_texts = [heldout.row_text(row) for row in rows]
+    joined = "\n\n".join(row_texts) + "\n"
+    prompts: list[str | list[dict[str, Any]]] = [
+        q
+        for q in (_rollout_question(row) for row in rows)
+        if (q.strip() if isinstance(q, str) else bool(q))
+    ]
+    return rows, joined, row_texts, prompts
+
+
+def detect_runtime(quantized_path: str | Path) -> str:
+    """Auto-detect the serving runtime for ``quantized_path``: ``gguf``, ``mlx``, ``vllm``, or
+    ``torchao``."""
+    path = Path(quantized_path).expanduser()
+    if not path.exists():
+        raise ActuatorRefusal(f"{_NOT_COMPARED}: quantized artifact not found at {path}.")
+    if path.is_file():
+        if path.suffix.lower() == ".gguf":
+            return "gguf"
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: cannot detect runtime for file {path.name}; expected a .gguf file "
+            f"or a quantized model directory."
+        )
+    if list(path.glob("*.gguf")):
+        return "gguf"
+    cfg_path = path / "config.json"
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ActuatorRefusal(
+                f"{_NOT_COMPARED}: could not read {cfg_path}: {exc}"
+            ) from exc
+        qcfg = cfg.get("quantization_config")
+        if isinstance(qcfg, Mapping):
+            method = str(qcfg.get("quant_method") or "").strip().lower()
+            if method in {"compressed-tensors", "compressed_tensors"} or "config_groups" in qcfg:
+                return "vllm"
+            if method == "torchao" or "quant_type" in qcfg:
+                return "torchao"
+            if "bits" in qcfg and "group_size" in qcfg and not method:
+                return "mlx"
+        if isinstance(cfg.get("quantization"), Mapping):
+            return "mlx"
+    raise ActuatorRefusal(
+        f"{_NOT_COMPARED}: could not detect a quantized runtime (gguf, mlx, vllm, or torchao) "
+        f"from {path}. Pass runtime explicitly if the directory uses a custom layout."
+    )
 
 
 def _tool(name: str, *, tools_dir: Path | None = None) -> Path:
@@ -115,14 +788,14 @@ def _tool(name: str, *, tools_dir: Path | None = None) -> Path:
     return path
 
 
-_NOT_COMPARED = "The comparison with the full-size model did not run"
-"""How every refusal here begins: the step's own words in the export's account
-(``actuators/quantize.py``, "Comparing the smaller file with the full-size model")."""
-
-
 def _where(log: Path | None) -> str:
     """Where a tool's own output is: the export's log, or above it when it was printed here."""
     return f"its output is in {log}" if log is not None else "its output is above"
+
+
+def _recorded(match: re.Match[str] | None) -> float | None:
+    """The number a :data:`_STATISTICS` pattern found, or ``None`` where it printed none."""
+    return float(match.group(1)) if match else None
 
 
 def _run(command: list[str], log: Path | None, cwd: Path) -> tuple[str, str]:
@@ -154,41 +827,386 @@ def _run(command: list[str], log: Path | None, cwd: Path) -> tuple[str, str]:
 
 def _text(run_dir: Path) -> tuple[str, int]:
     """The run's unseen rows as one text, and how many rows it holds."""
-    from actuator.audit.receipt import read_receipt
-    from actuator.eval import heldout
-
-    dataset = read_receipt(run_dir)["run"].get("dataset")
-    found = heldout.unseen(dataset)
-    if found is None:
-        raise ActuatorRefusal(
-            f"{_NOT_COMPARED}: it runs on the examples the run held back, and this "
-            f"run's data ({dataset}) was not split by Actuator. Runs Actuator trains always are."
-        )
-    rows = found[1]
-    return "\n\n".join(heldout.row_text(row) for row in rows) + "\n", len(rows)
+    rows, joined, _, _ = _load_eval_rows(run_dir, None)
+    return joined, len(rows)
 
 
-def _identity(path: Path) -> dict[str, Any]:
-    """A GGUF file's name-and-byte identity (``inspect_artifact``), its path given as the file's
-    name: the digest covers only the name and the bytes, so it is unchanged."""
-    return {**inspect_artifact(path, format_name="gguf").as_dict(), "path": path.name}
+def _identity(path: Path, *, format_name: str = "gguf") -> dict[str, Any]:
+    """An artifact's name-and-byte identity (``inspect_artifact``), its path given as the
+    artifact's basename so folders remain portable."""
+    return {**inspect_artifact(path, format_name=format_name).as_dict(), "path": path.name}
 
 
-def _speed(bench: Path, file: Path, log: Path | None, cwd: Path) -> dict[str, float | None]:
-    """``llama-bench``'s mean tokens per second for the prompt and for generation."""
-    results = json.loads(_run([str(bench), "-m", str(file), "-o", "json"], log, cwd)[0] or "[]")
-    speed: dict[str, float | None] = {
+def _gguf_kv_and_moe_flags(kv_quant: str | None, cpu_moe: int | None) -> list[str]:
+    """Extra CLI flags for ``llama-perplexity``, ``llama-bench``, and ``llama-server``."""
+    flags: list[str] = []
+    if kv_quant is not None:
+        flags += ["-ctk", kv_quant, "-ctv", kv_quant, "-fa", "on"]
+    if cpu_moe is not None and cpu_moe > 0:
+        flags += ["-ncmoe", str(cpu_moe)]
+    return flags
+
+
+def _speed(
+    bench: Path,
+    file: Path,
+    log: Path | None,
+    cwd: Path,
+    *,
+    kv_quant: str | None = None,
+    cpu_moe: int | None = None,
+) -> dict[str, Any]:
+    """``llama-bench``'s mean tokens per second for the prompt and for generation, and what it
+    measured them on: ``measured_on`` (``backends``, the processor or graphics card it names,
+    its threads), so a speed read on a processor is never taken for a graphics card's, and
+    ``type``, its own name for the file after the architecture and size that name starts with
+    (the architecture, the size in billions, then the type), for a file whose name does not say
+    its type."""
+    cmd = [str(bench), "-m", str(file), "-o", "json", *_gguf_kv_and_moe_flags(kv_quant, cpu_moe)]
+    results = json.loads(_run(cmd, log, cwd)[0] or "[]")
+    speed: dict[str, Any] = {
         "prompt_tokens_per_second": None,
         "generated_tokens_per_second": None,
+        "measured_on": None,
+        "type": None,
     }
     for result in results:
         key = "generated_tokens_per_second" if result.get("n_gen") else "prompt_tokens_per_second"
         speed[key] = float(result["avg_ts"])
+        backends = str(result.get("backends") or "").strip()
+        named = str(result.get("model_type") or "").split(" ")[2:]
+        if backends and speed["measured_on"] is None:
+            # Its graphics card's name where it used one, else its processor's.
+            named_device = "gpu_info" if backends.upper() != "CPU" else "cpu_info"
+            speed["measured_on"] = {
+                "backends": backends,
+                "device": str(result.get(named_device) or "").strip() or None,
+                "threads": result.get("n_threads"),
+            }
+        if named and speed["type"] is None:
+            speed["type"] = " ".join(named)
     return speed
 
 
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _http_json(url: str, payload: Mapping[str, Any], *, timeout: float = 120.0) -> dict[str, Any]:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=data, headers={"Content-Type": "application/json"}, method="POST"
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return dict(json.loads(resp.read().decode("utf-8")))
+
+
+_COMPLETION_WAIT = 1800.0
+"""Seconds one greedy rollout may take: a 16-bit model on a processor reads a 2,048-token prompt
+for minutes, and on a busy machine llama.cpp's threads slow many times over. A server that dies
+ends the request at once; this bounds only one that hangs."""
+
+
+def _server_json(
+    url: str,
+    payload: Mapping[str, Any],
+    model_file: Path,
+    log: Path | None,
+    *,
+    timeout: float = 120.0,
+) -> dict[str, Any]:
+    """:func:`_http_json` against the judging ``llama-server``, its failure refused in one plain
+    sentence with the server's own answer (an HTTP error's body names the reason)."""
+    try:
+        return _http_json(url, payload, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace").strip()[:300]
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: llama.cpp's llama-server answered HTTP {exc.code} for "
+            f"{model_file.name} ({body or exc.reason}); {_where(log)}."
+        ) from exc
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: llama.cpp's llama-server stopped answering for {model_file.name} "
+            f"({exc}); {_where(log)}."
+        ) from exc
+
+
+def _gguf_rollouts(
+    server_bin: Path,
+    model_file: Path,
+    prompts: Sequence[str | Sequence[Mapping[str, Any]]],
+    *,
+    rollout_tokens: int,
+    eval_context: int,
+    kv_quant: str | None,
+    cpu_moe: int | None,
+    log: Path | None,
+    cwd: Path,
+    template_kwargs: Mapping[str, Any] | None = None,
+    startup_timeout: float = 900.0,
+) -> tuple[list[list[int]], list[str], list[bool]]:
+    """Run greedy ``rollout_tokens``-token completions for ``prompts`` using a temporary loopback
+    ``llama-server`` process with one slot (``-np 1``, so the whole ``-c`` is that slot's),
+    terminating it before returning. A prompt given as chat turns is laid out by the file's own
+    chat template, as llama-server lays out a chat (``/apply-template``, its chat completion
+    without the generation; ``template_kwargs`` such as ``enable_thinking``); text is continued
+    as written. Each prompt is then tokenized as the server's completion tokenizes it
+    (``add_special`` and ``parse_special``, server-context.cpp) and sent as those token ids; a
+    prompt longer than the window less the rollout keeps its last tokens (and a leading BOS), so
+    the 16-bit and the quantized runs read the same ids and none is refused for its length. The
+    returned ids are the generated ones without a final end-of-generation token, which
+    llama-server appends to them (``process_token``), as the PyTorch rollouts drop it."""
+    import shlex
+
+    port = _free_port()
+    ctx = max(eval_context, rollout_tokens + 256)
+    cmd = [
+        str(server_bin),
+        "-m",
+        str(model_file),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "-c",
+        str(ctx),
+        "-np",
+        "1",
+        "--no-webui",
+        *_gguf_kv_and_moe_flags(kv_quant, cpu_moe),
+    ]
+    srv_log = cwd / f"llama-server-{port}.log"
+    with srv_log.open("w", encoding="utf-8") as sink:
+        proc = subprocess.Popen(
+            cmd, stdout=sink, stderr=subprocess.STDOUT, cwd=cwd
+        )
+    base_url = f"http://127.0.0.1:{port}"
+    try:
+        # Waits while the server loads its file (a large 16-bit file read from disk takes
+        # minutes); a server that exits ends the wait at once.
+        deadline = time.monotonic() + startup_timeout
+        ready = False
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            try:
+                with urllib.request.urlopen(f"{base_url}/health", timeout=2.0) as resp:
+                    if resp.status == 200:
+                        ready = True
+                        break
+            except (urllib.error.URLError, OSError, TimeoutError):
+                time.sleep(0.15)
+        if not ready:
+            raise ActuatorRefusal(
+                f"{_NOT_COMPARED}: llama.cpp's llama-server did not become ready for "
+                f"{model_file.name}; {_where(log)}."
+            )
+        tokenize = f"{base_url}/tokenize"
+        special = {"add_special": True, "parse_special": True}
+        bos = [
+            int(t)
+            for t in _server_json(tokenize, {"content": "", **special}, model_file, log).get(
+                "tokens"
+            )
+            or ()
+        ]
+        room = max(1, ctx - int(rollout_tokens) - 1)
+        token_seqs: list[list[int]] = []
+        texts: list[str] = []
+        stopped: list[bool] = []
+        for prompt in prompts:
+            if isinstance(prompt, str):
+                text = prompt
+            else:
+                laid_out = {"messages": [dict(turn) for turn in prompt]}
+                if template_kwargs:
+                    laid_out["chat_template_kwargs"] = dict(template_kwargs)
+                text = str(
+                    _server_json(f"{base_url}/apply-template", laid_out, model_file, log).get(
+                        "prompt"
+                    )
+                    or ""
+                )
+            ids = [
+                int(t)
+                for t in _server_json(tokenize, {"content": text, **special}, model_file, log).get(
+                    "tokens"
+                )
+                or ()
+            ]
+            if len(ids) > room:
+                head = bos if bos and ids[: len(bos)] == bos else []
+                ids = head + ids[len(ids) - (room - len(head)) :]
+            resp = _server_json(
+                f"{base_url}/completion",
+                {
+                    "prompt": ids,
+                    "n_predict": int(rollout_tokens),
+                    "temperature": 0.0,
+                    "top_k": 1,
+                    "repeat_penalty": 1.0,
+                    "return_tokens": True,
+                    "cache_prompt": False,
+                },
+                model_file,
+                log,
+                timeout=_COMPLETION_WAIT,
+            )
+            content = str(resp.get("content") or "")
+            raw_tokens = resp.get("tokens")
+            if not isinstance(raw_tokens, list):
+                raise ActuatorRefusal(
+                    f"{_NOT_COMPARED}: llama.cpp's llama-server returned no generated token ids "
+                    f"for {model_file.name}; {_where(log)}."
+                )
+            seq = [int(t) for t in raw_tokens]
+            eos_flag = resp.get("stop_type") == "eos"
+            if eos_flag and seq:
+                seq = seq[:-1]
+            token_seqs.append(seq[:rollout_tokens])
+            texts.append(content)
+            stopped.append(eos_flag)
+        return token_seqs, texts, stopped
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5.0)
+        if srv_log.is_file():
+            captured = srv_log.read_text(encoding="utf-8", errors="replace")
+            if log is not None:
+                with log.open("a", encoding="utf-8") as stream:
+                    stream.write(f"$ {shlex.join(cmd)}\n{captured}")
+            else:  # as _run prints a tool's output without a log
+                print(captured, file=sys.stderr, flush=True)
+            try:
+                srv_log.unlink()
+            except OSError:
+                pass
+
+
+def _tokenize_ids(
+    tokenizer_bin: Path, model: Path, corpus: Path, log: Path | None, cwd: Path
+) -> list[int] | None:
+    """Tokenize ``corpus`` with ``llama-tokenize --ids --no-bos`` and return token IDs."""
+    import shlex
+
+    cmd = [str(tokenizer_bin), "-m", str(model), "-f", str(corpus), "--ids", "--no-bos"]
+    done = subprocess.run(
+        cmd, capture_output=True, text=True, errors="replace", check=False, cwd=cwd
+    )
+    if log is not None:
+        with log.open("a", encoding="utf-8") as stream:
+            stream.write(f"$ {shlex.join(cmd)}\n{done.stderr}")
+    if done.returncode != 0:
+        return None
+    raw = done.stdout.strip()
+    start, end = raw.rfind("["), raw.rfind("]")
+    if start == -1 or end <= start:
+        return None
+    try:
+        parsed = json.loads(raw[start : end + 1])
+    except ValueError:
+        return None
+    if not isinstance(parsed, list) or not all(
+        isinstance(item, int) and not isinstance(item, bool) for item in parsed
+    ):
+        return None
+    return parsed
+
+
+def _short_chunks(text: str, max_chars: int = 512) -> list[str]:
+    """Split ``text`` into short line-aligned chunks so pure-Python BPE fallback stays fast."""
+    chunks: list[str] = []
+    for line in text.splitlines():
+        if not line:
+            continue
+        if len(line) <= max_chars:
+            chunks.append(line)
+            continue
+        for pos in range(0, len(line), max_chars):
+            chunks.append(line[pos : pos + max_chars])
+    return chunks
+
+
+def _vocab_trim_coverage(
+    *,
+    untrimmed_base: Path,
+    trimmed_base: Path,
+    corpus: Path,
+    text: str,
+    kept_token_ids: Sequence[int],
+    tools_dir: Path | None,
+    log: Path | None,
+    cwd: Path,
+) -> dict[str, Any]:
+    """Measure unseen-row token coverage, dropped-token rate, and token inflation from trimming."""
+    keep_set = {int(tid) for tid in kept_token_ids}
+    exe = ".exe" if os.name == "nt" else ""
+    tokenize_bin: Path | None = None
+    if tools_dir is not None:
+        cand = tools_dir / "bin" / f"llama-tokenize{exe}"
+        if cand.is_file():
+            tokenize_bin = cand
+    if tokenize_bin is None:
+        from actuator.actuators._gguf_tools import locate_tools
+
+        cand = (locate_tools(need_perplexity=True) / "bin" / f"llama-tokenize{exe}").absolute()
+        if cand.is_file():
+            tokenize_bin = cand
+
+    if tokenize_bin is not None:
+        orig_ids = _tokenize_ids(tokenize_bin, untrimmed_base, corpus, log, cwd)
+        trimmed_ids = _tokenize_ids(tokenize_bin, trimmed_base, corpus, log, cwd)
+        if orig_ids and trimmed_ids is not None:
+            before = len(orig_ids)
+            after = len(trimmed_ids)
+            dropped_occ = sum(1 for tid in orig_ids if tid not in keep_set)
+            unique_before = set(orig_ids)
+            unique_dropped = sum(1 for tid in unique_before if tid not in keep_set)
+            return {
+                "unseen_tokens_before": before,
+                "unseen_tokens_after": after,
+                "unseen_dropped_tokens": dropped_occ,
+                "unseen_dropped_token_rate": round(dropped_occ / before, 6),
+                "unseen_token_coverage": round((before - dropped_occ) / before, 6),
+                "unseen_token_inflation": round(after / before, 6),
+                "unseen_unique_tokens_before": len(unique_before),
+                "unseen_unique_tokens_dropped": unique_dropped,
+                "coverage_method": "llama-tokenize",
+            }
+
+    from actuator.compress import vocab_trim
+
+    chunks = _short_chunks(text)
+    orig_counts = vocab_trim.count_tokens_from_texts(untrimmed_base, chunks)
+    trimmed_counts = vocab_trim.count_tokens_from_texts(trimmed_base, chunks)
+    before = sum(orig_counts.values())
+    if before <= 0:
+        return {}
+    after = sum(trimmed_counts.values())
+    dropped_occ = sum(count for tid, count in orig_counts.items() if tid not in keep_set)
+    unique_dropped = sum(1 for tid in orig_counts if tid not in keep_set)
+    return {
+        "unseen_tokens_before": before,
+        "unseen_tokens_after": after,
+        "unseen_dropped_tokens": dropped_occ,
+        "unseen_dropped_token_rate": round(dropped_occ / before, 6),
+        "unseen_token_coverage": round((before - dropped_occ) / before, 6),
+        "unseen_token_inflation": round(after / before, 6),
+        "unseen_unique_tokens_before": len(orig_counts),
+        "unseen_unique_tokens_dropped": unique_dropped,
+        "coverage_method": "vocab_trim_bpe",
+    }
+
+
 def judge_export(
-    run_dir: str | Path,
+    run_dir: str | Path | None,
     files: Sequence[str | Path],
     *,
     base: Path | None = None,
@@ -196,54 +1214,105 @@ def judge_export(
     verbose: bool = True,
     tools_dir: Path | None = None,
     log: Path | None = None,
+    data_file: str | Path | None = None,
+    calibration_file: str | Path | None = None,
+    kv_quant: str | None = None,
+    context: int = CONTEXT,
+    cpu_moe: int | None = None,
+    rollout_prompts: Sequence[str] | None = None,
+    rollout_tokens: int = 32,
+    max_rollout_prompts: int = 16,
+    rollout_check: bool = False,
+    allocation: Mapping[str, Any] | None = None,
+    reference_model: str | Path | None = None,
+    out_dir: str | Path | None = None,
+    base_given: bool = False,
+    vocab_trim: Mapping[str, Any] | None = None,
+    untrimmed_base: Path | None = None,
+    kept_token_ids: Sequence[int] | None = None,
+    prune_experts: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Judge each quantized GGUF in ``files`` against the 16-bit conversion of ``run_dir``'s
-    ``export-native`` on the run's unseen rows, and write the result beside the files.
+    """Judge each quantized GGUF in ``files`` against the 16-bit reference on unseen rows, and
+    write ``quantized.json`` (with its ``.sha256`` digest) beside the files or into ``out_dir``.
 
-    ``files`` are the quantized files of one export, all in its ``--out`` directory; ``run_dir``
-    is the run whose ``export-native`` was exported (that directory's parent). ``base`` is the
-    16-bit GGUF export already made from it, judged against as it is and left for the caller
-    to delete; ``None`` converts ``export-native`` here. ``speed`` (default on) also times each
-    file with ``llama-bench``. ``verbose`` (default on) prints a line naming each step's tool as
-    it starts; off, the caller has said in its own words what is happening. ``log``: the
-    export's log, where each tool's own output is appended (printed here without one).
-
-    Returns the document written to ``quantized.json`` in the files' directory: ``schema``,
-    ``run`` (the run folder's name), ``reference`` (how the 16-bit file was made), ``rows``,
-    ``context`` and ``files``, one entry per file with ``file`` (its name, beside the document),
-    ``artifact`` (its exact byte identity), ``type`` (from the file's
-    name, ``model-<type>.gguf``, else as llama.cpp names it), ``kld_mean``, ``delta_ppl`` (its
-    perplexity minus the reference's), ``top_token_agreement`` (a fraction), ``rows``, and with
-    ``speed`` its
-    ``prompt_tokens_per_second`` and ``generated_tokens_per_second``. Refuses in one plain
-    sentence when it cannot judge; the exported files are left as they are either way."""
+    Preserves the original ``judge_export(run_dir, files, *, base, speed, verbose, tools_dir,
+    log)`` contract while adding optional external ``data_file``, ``calibration_file`` overlap
+    refusal, ``kv_quant`` / ``cpu_moe`` flags, safe ``context`` capping (``<= 2048`` for
+    ``llama-perplexity``), optional greedy rollout ``divergence_at_32`` + EOS/loop ``sanity``,
+    and ``allocation`` metadata recording.
+    """
     from actuator.actuators._gguf_tools import locate_tools
 
     # Absolute, since the tools run in a folder of their own (_run).
-    run_dir, quantized = Path(run_dir).absolute(), [Path(file).absolute() for file in files]
+    run_path = None if run_dir is None else Path(run_dir).absolute()
+    quantized = [Path(file).absolute() for file in files]
     base = None if base is None else Path(base).absolute()
+    untrimmed_base = None if untrimmed_base is None else Path(untrimmed_base).absolute()
     tools_dir = None if tools_dir is None else Path(tools_dir).absolute()
     if not quantized:
         raise ActuatorRefusal(f"{_NOT_COMPARED}: no file was given.")
-    out = quantized[0].parent
-    model = run_dir / "export-native"
-    run_name = run_dir.resolve().name
-    conv_root = (
-        tools_dir
-        if tools_dir is not None and (tools_dir / "convert" / "convert_hf_to_gguf.py").is_file()
-        else locate_tools(need_converter=True)
-    )
-    converter = (conv_root / "convert" / "convert_hf_to_gguf.py").absolute()
-    if base is None and not converter.is_file():
+    eval_context = _safe_eval_context(context)
+    norm_kv = _normalize_kv_quant("gguf", kv_quant)
+    kv_str = str(norm_kv) if norm_kv is not None else None
+    if cpu_moe is not None and (not isinstance(cpu_moe, int) or isinstance(cpu_moe, bool) or cpu_moe < 0):
+        raise ActuatorRefusal(f"{_NOT_COMPARED}: cpu_moe must be a non-negative integer, got {cpu_moe!r}.")
+
+    out = Path(out_dir).absolute() if out_dir is not None else quantized[0].parent
+    out.mkdir(parents=True, exist_ok=True)
+    if reference_model is not None:
+        model = Path(reference_model).absolute()
+    elif run_path is not None:
+        model = run_path / "export-native"
+    else:
+        model = None
+    run_name = run_path.resolve().name if run_path is not None else None
+
+    if base is None and model is None:
         raise ActuatorRefusal(
-            f"{_NOT_COMPARED}: llama.cpp's GGUF converter, which makes the full-size model to "
-            f"compare with, is not installed beside this Actuator (looked for {converter})."
+            f"{_NOT_COMPARED}: pass either base (a 16-bit GGUF), reference_model (a 16-bit HF "
+            f"directory), or run_dir."
         )
+    converter: Path | None = None
     if base is None:
-        refuse_dropped_output(model, f"{_NOT_COMPARED}.")
+        conv_root = (
+            tools_dir
+            if tools_dir is not None and (tools_dir / "convert" / "convert_hf_to_gguf.py").is_file()
+            else locate_tools(need_converter=True)
+        )
+        converter = (conv_root / "convert" / "convert_hf_to_gguf.py").absolute()
+        if not converter.is_file():
+            raise ActuatorRefusal(
+                f"{_NOT_COMPARED}: llama.cpp's GGUF converter, which makes the full-size model to "
+                f"compare with, is not installed beside this Actuator (looked for {converter})."
+            )
+        if model is not None:
+            refuse_dropped_output(model, f"{_NOT_COMPARED}.")
     perplexity = _tool("llama-perplexity", tools_dir=tools_dir)
     bench = _tool("llama-bench", tools_dir=tools_dir) if speed else None
-    text, rows = _text(run_dir)
+    server_bin = _tool("llama-server", tools_dir=tools_dir) if rollout_check else None
+
+    row_objs: list[dict[str, Any]] = []
+    if data_file is None and calibration_file is None and not rollout_check and run_path is not None:
+        text, rows = _text(run_path)
+    else:
+        row_objs, text, _, _ = _load_eval_rows(run_path, data_file, calibration_file)
+        rows = len(row_objs)
+
+    active_prompts: list[str | list[dict[str, Any]]] = []
+    template_kwargs: dict[str, Any] | None = None
+    if rollout_check:
+        chosen: list[str | list[dict[str, Any]]] = (
+            [str(p) for p in rollout_prompts]
+            if rollout_prompts is not None
+            else [_rollout_question(row) for row in row_objs]
+        )
+        active_prompts = [p for p in chosen if (p.strip() if isinstance(p, str) else p)][
+            : max(1, int(max_rollout_prompts))
+        ]
+        if any(not isinstance(p, str) for p in active_prompts):
+            thinking = _rollout_thinking(model, row_objs)
+            template_kwargs = {"enable_thinking": thinking} if thinking is not None else None
+
     judged = []
     # Beside the files, on their disk: a 16-bit file made here is as large as the model.
     with tempfile.TemporaryDirectory(prefix=".actuator-judge-", dir=out) as work:
@@ -251,6 +1320,7 @@ def judge_export(
         started = Path(work) / "tools"  # where every tool starts: empty, and only this one's
         started.mkdir()
         if base is None:
+            assert model is not None and converter is not None
             base = Path(work) / "16-bit.gguf"
             made = f"{converter.name} --outtype auto (deleted after judging)"
             if verbose:
@@ -258,6 +1328,7 @@ def judge_export(
             _run(
                 [
                     sys.executable,
+                    "-B",
                     str(converter),
                     str(model),
                     "--outfile",
@@ -268,15 +1339,80 @@ def judge_export(
                 log,
                 started,
             )
+        elif vocab_trim is not None:
+            orig_v = vocab_trim.get("original_vocab_size")
+            new_v = vocab_trim.get("trimmed_vocab_size")
+            base_kind = (
+                "vocabulary-trimmed unpruned 16-bit GGUF"
+                if prune_experts is not None
+                else "vocabulary-trimmed 16-bit GGUF"
+            )
+            scope_note = (
+                "KLD measures combined expert-pruning and quantization error within the reduced "
+                "vocabulary only"
+                if prune_experts is not None
+                else "KLD measures quantization error within the reduced vocabulary only"
+            )
+            if isinstance(orig_v, int) and isinstance(new_v, int):
+                made = f"{base.name}, the {base_kind} ({new_v:,} of {orig_v:,} tokens; {scope_note})"
+            else:
+                made = f"{base.name}, the {base_kind} ({scope_note})"
+        elif prune_experts is not None:
+            made = (
+                f"{base.name}, the unpruned 16-bit GGUF actuator export converted "
+                "(KLD measures combined MoE expert-pruning and quantization error)"
+            )
         else:
-            made = f"{base.name}, the 16-bit GGUF actuator export converted"
+            # The export's own conversion, or a file a person gave as the
+            # reference (``base_given``, judge_artifact) is named as that.
+            made = (
+                f"{base.name}, the 16-bit GGUF reference"
+                if base_given
+                else f"{base.name}, the 16-bit GGUF actuator export converted"
+            )
         corpus.write_text(text, encoding="utf-8")
-        # Bind every observation to the existing export identity (relative name plus bytes). The
-        # reference may be deleted after judging and candidate paths may later be renamed or
-        # replaced; their recorded identities keep those different bytes from inheriting scores.
-        reference = _identity(base)
-        # The reference's logits, saved once (large: about 2 bytes per vocabulary entry for
-        # every scored token), then each quantized file read against them.
+        vocab_trim_doc: dict[str, Any] | None = None
+        if vocab_trim is not None:
+            vocab_trim_doc = dict(vocab_trim)
+            vocab_trim_doc["kld_scope"] = "reduced_vocabulary_only"
+            vocab_trim_doc["caveat"] = (
+                "KLD and top-token agreement are measured against a vocabulary-trimmed 16-bit "
+                "reference over the reduced vocabulary only. They capture quantization error on "
+                "kept tokens, not the quality loss from dropping vocabulary tokens: removed "
+                "tokens cannot be produced on off-domain text and are split into subwords or bytes."
+            )
+            if untrimmed_base is not None and kept_token_ids is not None:
+                vocab_trim_doc.update(
+                    _vocab_trim_coverage(
+                        untrimmed_base=untrimmed_base,
+                        trimmed_base=base,
+                        corpus=corpus,
+                        text=text,
+                        kept_token_ids=kept_token_ids,
+                        tools_dir=tools_dir,
+                        log=log,
+                        cwd=started,
+                    )
+                )
+        prune_experts_doc: dict[str, Any] | None = None
+        if prune_experts is not None:
+            prune_experts_doc = dict(prune_experts)
+            prune_experts_doc["kld_scope"] = (
+                "reduced_vocabulary_only_against_unpruned_16bit"
+                if vocab_trim_doc is not None
+                else "combined_pruning_and_quantization_against_unpruned_16bit"
+            )
+            prune_experts_doc["caveat"] = (
+                "File KLD and top-token agreement are measured against the unpruned 16-bit "
+                "reference, so they include both MoE expert-pruning loss and quantization loss"
+                + (
+                    " (within the reduced vocabulary only)."
+                    if vocab_trim_doc is not None
+                    else "."
+                )
+                + " structural_verdict records the standalone 16-bit expert-pruning KLD."
+            )
+        reference = _identity(base, format_name="gguf")
         saved = "\n".join(
             _run(
                 [
@@ -286,7 +1422,7 @@ def judge_export(
                     "-f",
                     str(corpus),
                     "-c",
-                    str(CONTEXT),
+                    str(eval_context),
                     "--kl-divergence-base",
                     str(logits),
                 ],
@@ -296,62 +1432,1634 @@ def judge_export(
         )
         short = _SHORT.search(saved)
         if short or not logits.is_file() or logits.stat().st_size <= _HEADER:
-            need, have = (int(short.group(1)), int(short.group(2))) if short else (2 * CONTEXT, 0)
+            need, have = (int(short.group(1)), int(short.group(2))) if short else (2 * eval_context, 0)
             held = f"{rows} example{'s' if rows != 1 else ''}"
+            # A run's held-back examples are named as such; rows given by file by that file.
+            source, holders = (
+                ("the examples the run held back", f"its {held}")
+                if data_file is None
+                else ("evaluation examples", f"the {held} in {Path(data_file).name}")
+            )
             raise ActuatorRefusal(
-                f"{_NOT_COMPARED}: that needs at least {need:,} tokens of the examples the run "
-                f"held back, and its {held} hold "
+                f"{_NOT_COMPARED}: that needs at least {need:,} tokens of {source}, and "
+                f"{holders} hold "
                 + (f"only {have:,}." if short else f"fewer; {_where(log)}."),
                 facts={"rows": rows, "tokens": have if short else None, "needed": need},
             )
+
+        ref_rollout_seqs: list[list[int]] = []
+        ref_rollout_texts: list[str] = []
+        ref_rollout_eos: list[bool] = []
+        if rollout_check and active_prompts and server_bin is not None:
+            if verbose:
+                print(
+                    f"  running {len(active_prompts)} greedy rollout(s) on 16-bit reference (llama-server)",
+                    flush=True,
+                )
+            ref_rollout_seqs, ref_rollout_texts, ref_rollout_eos = _gguf_rollouts(
+                server_bin,
+                base,
+                active_prompts,
+                rollout_tokens=rollout_tokens,
+                eval_context=eval_context,
+                kv_quant=None,
+                cpu_moe=None,
+                log=log,
+                cwd=started,
+                template_kwargs=template_kwargs,
+            )
+
+        quant_extra = _gguf_kv_and_moe_flags(kv_str, cpu_moe)
         for path in quantized:
-            artifact = _identity(path)
+            artifact = _identity(path, format_name="gguf")
             if verbose:
                 print(f"  judging {path.name} (llama-perplexity)", flush=True)
+            # The same -c as the pass that saved the logits: without it llama-perplexity keeps its
+            # default 512-token window, splits its 2048-token context into 4 sequences of 512
+            # (perplexity.cpp:2011-2015), and then decodes a saved window longer than 512 into
+            # one of them, which fails ("failed to find a memory slot", kl_divergence,
+            # perplexity.cpp:1722-1731).
             output = "\n".join(
                 _run(
                     [
                         str(perplexity),
                         "-m",
                         str(path),
+                        "-c",
+                        str(eval_context),
                         "--kl-divergence-base",
                         str(logits),
                         "--kl-divergence",
+                        *quant_extra,
                     ],
                     log,
                     started,
                 )
             )
             found = {key: pattern.search(output) for key, pattern in _STATISTICS.items()}
-            if not all(found.values()):
+            if not all(found[key] for key in _REQUIRED):
                 raise ActuatorRefusal(
                     f"{_NOT_COMPARED}: llama.cpp's llama-perplexity printed no comparison for "
                     f"{path.name}; {_where(log)}."
                 )
-            named, reported = _NAMED.match(path.name), _FILE_TYPE.search(output)
+            named = _NAMED.match(path.name)
+            agreement_spread = _recorded(found["top_token_agreement_stderr"])
+            kld_mean_val = float(found["kld_mean"].group(1))
+            delta_ppl_val = float(found["delta_ppl"].group(1))
+            top_agr_val = float(found["top_token_agreement"].group(1)) / 100.0
+            kld_stderr_val = _recorded(found["kld_stderr"])
+            kld_max_val = _recorded(found["kld_max"])
+            top_agr_stderr_val = agreement_spread / 100.0 if agreement_spread is not None else None
+            required_vals = (kld_mean_val, delta_ppl_val, top_agr_val)
+            optional_vals = tuple(
+                v for v in (kld_stderr_val, kld_max_val, top_agr_stderr_val) if v is not None
+            )
+            if not all(math.isfinite(v) for v in (*required_vals, *optional_vals)):
+                raise ActuatorRefusal(
+                    f"{_NOT_COMPARED}: llama.cpp's llama-perplexity produced non-finite metrics "
+                    f"for {path.name}; {_where(log)}.",
+                    code="runtime_failed",
+                    facts={"runtime": "gguf", "file": path.name},
+                )
             entry: dict[str, Any] = {
                 "file": path.name,
                 "artifact": artifact,
-                "type": named.group(1)
-                if named
-                else (reported.group(1).strip() if reported else None),
-                "kld_mean": float(found["kld_mean"].group(1)),
-                "delta_ppl": float(found["delta_ppl"].group(1)),
-                "top_token_agreement": float(found["top_token_agreement"].group(1)) / 100.0,
+                "type": named.group(1) if named else None,
+                "kld_mean": kld_mean_val,
+                "kld_stderr": kld_stderr_val,
+                "kld_max": kld_max_val,
+                "delta_ppl": delta_ppl_val,
+                "top_token_agreement": top_agr_val,
+                "top_token_agreement_stderr": top_agr_stderr_val,
                 "rows": rows,
             }
+            if vocab_trim_doc is not None:
+                entry["kld_scope"] = "reduced_vocabulary_only"
+            elif prune_experts_doc is not None:
+                entry["kld_scope"] = "combined_pruning_and_quantization_against_unpruned_16bit"
             if bench is not None:
-                entry.update(_speed(bench, path, log, started))
+                measured = _speed(bench, path, log, started, kv_quant=kv_str, cpu_moe=cpu_moe)
+                entry.update(
+                    {
+                        "prompt_tokens_per_second": measured["prompt_tokens_per_second"],
+                        "generated_tokens_per_second": measured["generated_tokens_per_second"],
+                    }
+                )
+                if measured["measured_on"] is not None:
+                    entry["measured_on"] = measured["measured_on"]
+                if entry["type"] is None and measured["type"]:
+                    entry["type"] = measured["type"]
+            if rollout_check and active_prompts and server_bin is not None:
+                if verbose:
+                    print(
+                        f"  running {len(active_prompts)} greedy rollout(s) on {path.name} (llama-server)",
+                        flush=True,
+                    )
+                q_seqs, q_texts, q_eos = _gguf_rollouts(
+                    server_bin,
+                    path,
+                    active_prompts,
+                    rollout_tokens=rollout_tokens,
+                    eval_context=eval_context,
+                    kv_quant=kv_str,
+                    cpu_moe=cpu_moe,
+                    log=log,
+                    cwd=started,
+                    template_kwargs=template_kwargs,
+                )
+                entry["divergence_at_32"] = compute_rollout_divergence(
+                    ref_rollout_seqs, q_seqs, rollout_tokens=rollout_tokens
+                )
+                entry["sanity"] = evaluate_rollout_sanity(
+                    ref_rollout_texts,
+                    q_texts,
+                    eos_ref=ref_rollout_eos,
+                    eos_quant=q_eos,
+                    rollout_tokens=rollout_tokens,
+                )
             judged.append(entry)
-    document = {
+
+    ref_label = (
+        f"{run_name}/{model.name}"
+        if run_name is not None and model is not None
+        else (model.name if model is not None else base.name)
+    )
+    document: dict[str, Any] = {
         "schema": SCHEMA,
+        "runtime": "gguf",
         "run": run_name,
-        "reference": {"model": f"{run_name}/{model.name}", "made": made, "artifact": reference},
+        "reference": {"model": ref_label, "made": made, "artifact": reference},
         "rows": rows,
-        "context": CONTEXT,
+        "context": eval_context,
+        "eval_context": eval_context,
         "files": judged,
     }
-    write_with_digest(
-        out / QUANTIZED_FILE, (json.dumps(document, indent=2, sort_keys=True) + "\n").encode()
-    )
+    if int(context) != eval_context:
+        document["requested_context"] = int(context)
+    if kv_str is not None:
+        document["kv_quant"] = kv_str
+    if cpu_moe is not None:
+        document["cpu_moe"] = cpu_moe
+    if allocation is not None:
+        document["allocation"] = dict(allocation)
+    if vocab_trim_doc is not None:
+        document["vocab_trim"] = vocab_trim_doc
+    if prune_experts_doc is not None:
+        document["prune_experts"] = prune_experts_doc
+    if active_prompts and server_bin is not None:
+        chats = sum(1 for p in active_prompts if not isinstance(p, str))
+        document["rollouts"] = {
+            "prompts": len(active_prompts),
+            "chat_template": chats,
+            "text": len(active_prompts) - chats,
+            "template_kwargs": template_kwargs,
+        }
+
+    _write_quantized_json(out, document)
     return document
+
+
+def _detect_hf_quant_type(model_dir: Path, runtime: str) -> str:
+    """Best-effort short label describing a quantized HF directory's scheme."""
+    cfg_path = model_dir / "config.json"
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cfg = {}
+        qcfg = cfg.get("quantization_config")
+        if isinstance(qcfg, Mapping):
+            groups = qcfg.get("config_groups")
+            if isinstance(groups, Mapping) and groups:
+                first = next(iter(groups.values()))
+                if isinstance(first, Mapping):
+                    weights = first.get("weights") or {}
+                    acts = first.get("input_activations") or {}
+                    w_bits = weights.get("num_bits")
+                    w_type = weights.get("type")
+                    a_bits = acts.get("num_bits") if isinstance(acts, Mapping) else None
+                    if w_bits and a_bits:
+                        return f"{w_type or 'q'}{w_bits}a{a_bits}"
+                    if w_bits:
+                        return f"{w_type or 'q'}{w_bits}"
+            qtype = qcfg.get("quant_type")
+            if isinstance(qtype, Mapping) and qtype.get("_type"):
+                return str(qtype["_type"])
+            if isinstance(qtype, Mapping):
+                # torchao's per-module form: {"default": {"_type": "Int4WeightOnlyConfig", ...}}.
+                names = sorted(
+                    {str(v["_type"]) for v in qtype.values() if isinstance(v, Mapping) and v.get("_type")}
+                )
+                if names:
+                    return "+".join(names)
+            if qtype:
+                return str(qtype)
+            method = qcfg.get("quant_method")
+            if method:
+                return str(method)
+        elif qcfg is None:
+            # No quantization at all (a rotated or pruned 16-bit checkpoint): its dtype.
+            dtype = cfg.get("dtype") or cfg.get("torch_dtype")
+            text_cfg = cfg.get("text_config")
+            if dtype is None and isinstance(text_cfg, Mapping):
+                dtype = text_cfg.get("dtype") or text_cfg.get("torch_dtype")
+            if isinstance(dtype, str) and dtype:
+                return dtype
+    return runtime
+
+
+def _require_torch_stack(runtime: str, *, kv_quant: str | None = None) -> None:
+    """Fail loudly with exact install instructions if required Python packages are absent."""
+    missing = [pkg for pkg in ("torch", "transformers") if importlib.util.find_spec(pkg) is None]
+    if missing:
+        extra = "cuda" if runtime == "torchao" else "trl"
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: {runtime} quantized evaluation needs {', '.join(missing)}: "
+            f"{install_command(extra)}",
+            code="engine_missing",
+            facts={"runtime": runtime, "missing": missing},
+            remedies=({"command": install_command(extra)},),
+        )
+    if runtime == "torchao" and importlib.util.find_spec("torchao") is None:
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: TorchAO quantized evaluation needs torchao: "
+            f"{install_command('cuda')}",
+            code="engine_missing",
+            facts={"runtime": "torchao", "missing": ["torchao"]},
+            remedies=({"command": install_command("cuda")},),
+        )
+    if runtime == "vllm":
+        has_ct = importlib.util.find_spec("compressed_tensors") is not None
+        has_vllm = importlib.util.find_spec("vllm") is not None
+        if kv_quant == "fp8" and not has_vllm:
+            raise ActuatorRefusal(
+                f"{_NOT_COMPARED}: an FP8 KV cache is measured in vLLM itself, which is not "
+                f"installed here: {install_command('vllm')}",
+                code="engine_missing",
+                facts={"runtime": "vllm", "kv_quant": "fp8", "missing": ["vllm"]},
+                remedies=({"command": install_command("vllm")},),
+            )
+        if not has_ct and not has_vllm:
+            raise ActuatorRefusal(
+                f"{_NOT_COMPARED}: a vLLM checkpoint is judged with vLLM and the "
+                f"compressed-tensors package it brings, and neither is installed here: "
+                f"{install_command('vllm')}",
+                code="engine_missing",
+                facts={"runtime": "vllm", "missing": ["compressed_tensors", "vllm"]},
+                remedies=({"command": install_command("vllm")},),
+            )
+
+
+def _load_hf_causal_lm(model_path: Path, torch_mod: Any, transformers_mod: Any) -> Any:
+    """Load a causal LM on CUDA if available (otherwise CPU) cleanly across transformers builds."""
+    from actuator.adapters.loading import _original_kernels
+
+    _original_kernels()
+    kwargs: dict[str, Any] = {"low_cpu_mem_usage": True}
+    if torch_mod.cuda.is_available():
+        kwargs["device_map"] = "auto"
+    try:
+        model = transformers_mod.AutoModelForCausalLM.from_pretrained(
+            str(model_path), dtype="auto", use_kernels=False, **kwargs
+        )
+    except TypeError:
+        try:
+            model = transformers_mod.AutoModelForCausalLM.from_pretrained(
+                str(model_path), dtype="auto", **kwargs
+            )
+        except TypeError:
+            model = transformers_mod.AutoModelForCausalLM.from_pretrained(
+                str(model_path), torch_dtype="auto", **kwargs
+            )
+    model.eval()
+    return model
+
+
+def _attach_online_transforms(model: Any, model_path: Path) -> str | None:
+    """Attach the rotations a compressed-tensors checkpoint applies to activations while it runs
+    (QuIP's input rotations, ``quantization_config.transform_config``), and say so.
+
+    Their weight side is already in the saved weights; the activation side is not, and
+    transformers loads such a checkpoint without it (its compressed-tensors loader reads no
+    transform config), so its logits are another model's: QuIP W4A16 on Qwen3-0.6B read KLD 15.9
+    and top-1 agreement 0.000 that way, KLD 0.083 and 0.855 with them attached, while vLLM,
+    which applies them itself, replied normally. They are attached as llm-compressor attaches
+    them while it quantizes (compressed-tensors' ``apply_transform_config``, the online part
+    only), with the checkpoint's own rotation matrices loaded in, so a random rotation is the
+    one the weights were quantized with. ``None`` when the checkpoint has none."""
+    try:
+        cfg = json.loads((model_path / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    raw = (cfg.get("quantization_config") or {}).get("transform_config")
+    if not isinstance(raw, Mapping) or not raw.get("config_groups"):
+        return None
+    try:
+        from compressed_tensors.transform import TransformConfig, apply_transform_config
+        from safetensors import safe_open
+    except ImportError as exc:
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: {model_path.name} rotates its layers' inputs while it runs, and "
+            f"the compressed-tensors here cannot attach those rotations ({exc}), so its "
+            f"logits would not be the model's: {install_command('vllm')}",
+            code="engine_missing",
+            facts={"runtime": "vllm", "missing": ["compressed_tensors.transform"]},
+            remedies=({"command": install_command("vllm")},),
+        ) from exc
+    config = TransformConfig.model_validate(dict(raw))
+    attached: set[str] = set()
+    for group, scheme in config.config_groups.items():
+        scheme.apply = [arg for arg in scheme.apply if arg.is_online()]
+        attached.update(
+            f"{group}_{getattr(arg.location, 'value', arg.location)}" for arg in scheme.apply
+        )
+    if not attached:
+        return None
+    apply_transform_config(model, config)
+    state = model.state_dict()
+    for file in sorted(model_path.glob("*.safetensors")):
+        with safe_open(str(file), framework="pt") as stream:
+            for key in stream.keys():
+                parts = key.rsplit(".", 2)
+                if key in state and len(parts) == 3 and parts[1] in attached:
+                    state[key].copy_(stream.get_tensor(key).to(state[key].dtype))
+    return (
+        f"{model_path.name} rotates its layers' inputs while it runs "
+        f"({', '.join(sorted(attached))}); transformers does not apply that itself, so the "
+        f"judge attached them with compressed-tensors, as vLLM serves it"
+    )
+
+
+def _model_input_device(model: Any, torch_mod: Any) -> Any:
+    try:
+        return next(model.parameters()).device
+    except StopIteration:
+        return torch_mod.device("cuda" if torch_mod.cuda.is_available() else "cpu")
+
+
+def _torch_greedy_rollouts(
+    model: Any,
+    tokenizer: Any,
+    prompts: Sequence[str | Sequence[Mapping[str, Any]]],
+    rollout_tokens: int,
+    torch_mod: Any,
+    *,
+    speed: bool = False,
+    template_kwargs: Mapping[str, Any] | None = None,
+) -> tuple[list[list[int]], list[str], list[bool], float | None]:
+    """Greedy ``rollout_tokens`` generation on ``prompts`` with EOS tracking and optional tok/s.
+
+    Chat turn prompts are rendered via ``tokenizer.apply_chat_template(..., tokenize=False,
+    add_generation_prompt=True)`` (forwarding ``template_kwargs`` such as ``enable_thinking``)
+    and encoded without duplicate special tokens. A reply ends at any of the ids ``generate``
+    stops on: the tokenizer's end token and the model's ``generation_config.eos_token_id``
+    (Qwen3 stops on two), so a reply that ended on either counts as stopped and its end token
+    is never part of the compared tokens. Per-prompt CUDA tensors are released in ``finally``
+    so none survive into subsequent model loads or child processes."""
+    device = _model_input_device(model, torch_mod)
+    eos_ids: set[int] = set()
+    generation_config = getattr(model, "generation_config", None)
+    for raw_eos in (
+        getattr(tokenizer, "eos_token_id", None),
+        getattr(generation_config, "eos_token_id", None),
+    ):
+        if isinstance(raw_eos, int):
+            eos_ids.add(raw_eos)
+        elif isinstance(raw_eos, (list, tuple, set)):
+            eos_ids.update(int(x) for x in raw_eos if isinstance(x, int))
+    pad_id = getattr(tokenizer, "pad_token_id", None)
+    if pad_id is None and eos_ids:
+        pad_id = next(iter(eos_ids))
+
+    token_seqs: list[list[int]] = []
+    texts: list[str] = []
+    stopped: list[bool] = []
+    gen_tokens_total = 0
+    gen_seconds_total = 0.0
+
+    for prompt in prompts:
+        rendered, templated = _render_rollout_prompt(
+            tokenizer, prompt, template_kwargs=template_kwargs
+        )
+        encoded = None
+        input_ids = None
+        attention_mask = None
+        gen_out = None
+        try:
+            encoded = tokenizer(
+                rendered, return_tensors="pt", add_special_tokens=not templated
+            )
+            input_ids = encoded["input_ids"].to(device)
+            attention_mask = encoded.get("attention_mask")
+            if attention_mask is not None:
+                attention_mask = attention_mask.to(device)
+            prompt_len = int(input_ids.shape[1])
+
+            if speed and torch_mod.cuda.is_available():
+                torch_mod.cuda.synchronize()
+            t0 = time.perf_counter()
+            with torch_mod.inference_mode():
+                gen_out = model.generate(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    max_new_tokens=int(rollout_tokens),
+                    do_sample=False,
+                    use_cache=True,
+                    pad_token_id=pad_id,
+                )
+            if speed and torch_mod.cuda.is_available():
+                torch_mod.cuda.synchronize()
+            t1 = time.perf_counter()
+
+            raw_new = [int(t) for t in gen_out[0][prompt_len:].tolist()]
+        finally:
+            del encoded, input_ids, attention_mask, gen_out
+        gen_tokens_total += len(raw_new)
+        gen_seconds_total += max(0.0, t1 - t0)
+
+        eos_hit = False
+        trimmed: list[int] = []
+        for tok in raw_new:
+            if tok in eos_ids:
+                eos_hit = True
+                break
+            trimmed.append(tok)
+        token_seqs.append(trimmed[:rollout_tokens])
+        texts.append(tokenizer.decode(trimmed, skip_special_tokens=True))
+        stopped.append(eos_hit)
+
+    gen_tps = (
+        float(gen_tokens_total / gen_seconds_total)
+        if speed and gen_seconds_total > 0 and gen_tokens_total > 0
+        else None
+    )
+    return token_seqs, texts, stopped, gen_tps
+
+
+_VLLM_ROLLOUTS = "vllm-rollouts"
+"""The argument that makes ``python -m actuator.eval.quantized`` the vLLM rollout child
+(:func:`_vllm_rollouts_child`)."""
+
+
+def _end_ids(tokenizer: Any, model_path: Path) -> list[int]:
+    """The ids a reply ends on: the tokenizer's end token and ``generation_config.json``'s
+    ``eos_token_id`` (one id or a list), as ``generate`` and vLLM both stop on them."""
+    ids: set[int] = set()
+    raw = [getattr(tokenizer, "eos_token_id", None)]
+    gen_cfg = model_path / "generation_config.json"
+    if gen_cfg.is_file():
+        try:
+            raw.append(json.loads(gen_cfg.read_text(encoding="utf-8")).get("eos_token_id"))
+        except (OSError, ValueError, AttributeError):
+            pass
+    for value in raw:
+        if isinstance(value, int):
+            ids.add(value)
+        elif isinstance(value, (list, tuple)):
+            ids.update(int(x) for x in value if isinstance(x, int))
+    return sorted(ids)
+
+
+def _vllm_greedy_rollouts(
+    model_path: Path,
+    prompts: Sequence[str],
+    rollout_tokens: int,
+    *,
+    end_ids: Sequence[int],
+    max_model_len: int,
+    log_path: Path,
+    kv_quant: str | None = None,
+    speed: bool = False,
+    disabled_kernels: Sequence[str] = (),
+    prompt_token_ids: Sequence[Sequence[int]] | None = None,
+) -> tuple[list[list[int]], list[str], list[bool], float | None, float | None]:
+    """Greedy ``rollout_tokens`` rollouts of ``model_path`` in vLLM itself (with its FP8 KV
+    cache when ``kv_quant == 'fp8'``): ``(token_seqs, texts, stopped, prompt_tps, gen_tps)``.
+
+    vLLM runs in a child process (``python -m actuator.eval.quantized``), so the GPU memory its
+    engine holds is the operating system's again when the child ends and the next model loads
+    into a free card; one engine per process is also the only way vLLM releases it reliably.
+    Its replies are cut at ``end_ids`` as :func:`_torch_greedy_rollouts` cuts them, so a reply
+    that ended counts the same in both engines. With ``speed``, the child also times a one-token
+    pass over the prompts (prefill) and the whole rollout, both batched as vLLM serves them.
+
+    ``disabled_kernels`` are added to vLLM's ``VLLM_DISABLED_KERNELS`` for this run.
+    ``prompt_token_ids``, when provided, passes exact pre-rendered chat-templated token IDs to
+    vLLM so chat prompts are never double-BOS'd.
+
+    vLLM's own output goes to ``log_path``; it is kept only when vLLM fails, and the refusal
+    names its error lines (the root cause is printed by vLLM's engine process well above the
+    last traceback) and the file."""
+    kv_cache_dtype = _vllm_kv_cache_dtype(kv_quant)
+    with tempfile.TemporaryDirectory(prefix="actuator-vllm-") as work_str:
+        work = Path(work_str)
+        spec_file = work / "spec.json"
+        out_file = work / "out.json"
+        spec_payload: dict[str, Any] = {
+            "model": str(model_path),
+            "prompts": list(prompts),
+            "rollout_tokens": int(rollout_tokens),
+            "end_ids": [int(i) for i in end_ids],
+            "max_model_len": int(max_model_len),
+            "kv_quant": kv_cache_dtype,
+            "speed": bool(speed),
+        }
+        if prompt_token_ids is not None:
+            spec_payload["prompt_token_ids"] = [[int(t) for t in ids] for ids in prompt_token_ids]
+        spec_file.write_text(json.dumps(spec_payload), encoding="utf-8")
+        env = dict(os.environ)
+        if disabled_kernels:
+            named = [k for k in env.get("VLLM_DISABLED_KERNELS", "").split(",") if k]
+            env["VLLM_DISABLED_KERNELS"] = ",".join(dict.fromkeys([*named, *disabled_kernels]))
+        with log_path.open("w", encoding="utf-8") as sink:
+            done = subprocess.run(
+                [sys.executable, "-m", "actuator.eval.quantized", _VLLM_ROLLOUTS, str(spec_file),
+                 str(out_file)],
+                stdout=sink,
+                stderr=subprocess.STDOUT,
+                check=False,
+                env=env,
+            )
+        if done.returncode != 0 or not out_file.is_file():
+            errors = _vllm_error_lines(log_path.read_text(encoding="utf-8", errors="replace"))
+            raise ActuatorRefusal(
+                f"{_NOT_COMPARED}: vLLM stopped with an error (exit {done.returncode}) while "
+                f"generating with {model_path.name}:\n"
+                + ("\n".join(f"  {line}" for line in errors) or "  (it printed no error line)")
+                + f"\nIts whole output: {log_path}",
+                code="runtime_failed",
+                facts={
+                    "runtime": "vllm",
+                    "model": model_path.name,
+                    "exit": done.returncode,
+                    "log": str(log_path),
+                },
+            )
+        result = json.loads(out_file.read_text(encoding="utf-8"))
+    log_path.unlink(missing_ok=True)
+    return (
+        [list(seq) for seq in result["token_seqs"]],
+        list(result["texts"]),
+        list(result["stopped"]),
+        result.get("prompt_tps"),
+        result.get("gen_tps"),
+    )
+
+
+_ERROR_LINE = re.compile(r"[A-Za-z_][\w.]*(?:Error|Exception): .+")
+_LOG_PREFIX = re.compile(r"^\(\w+ pid=\d+\)\s+(?:\w+\s+\S+\s+\S+\s+\[[^\]]*\]\s+)?")
+
+
+def _vllm_error_lines(log: str, limit: int = 4) -> list[str]:
+    """The distinct ``SomeError: message`` lines of a vLLM log in the order printed (the
+    engine process's ``(EngineCore pid=N) ERROR ... [file:line]`` prefix removed), the last
+    ``limit`` of them: the root cause comes before vLLM's own "initialization failed"."""
+    found: list[str] = []
+    for raw in log.splitlines():
+        line = _LOG_PREFIX.sub("", raw).strip()
+        if _ERROR_LINE.fullmatch(line) and line not in found:
+            found.append(line)
+    return found[-limit:]
+
+
+_VLLM_KV_FLOOR = 2 << 30
+"""The least KV cache the judge gives vLLM (:func:`_vllm_kv_cache_bytes`)."""
+
+_VLLM_OVERHEAD = 3 << 30
+"""What a vLLM engine holds besides its weights and KV cache: activations, CUDA graphs, its
+CUDA context."""
+
+
+def _weights_bytes(model_path: Path) -> int:
+    """The size of a checkpoint's weight files, which is what its weights take on the card
+    (its ``.bin`` files only where it has no ``.safetensors``, as some repositories ship both)."""
+    files = list(model_path.glob("*.safetensors")) or list(model_path.glob("*.bin"))
+    return sum(p.stat().st_size for p in files)
+
+
+_CUTLASS_INT8 = "CutlassInt8ScaledMMLinearKernel"
+"""vLLM 0.33's first INT8 W8A8 kernel on CUDA. It calls itself supported on every card but is
+not built for compute capability 10 and above ("Int8 not supported on SM120. Use FP8
+quantization instead, or run on older arch (SM < 100)"), where vLLM stops at startup; with it
+named in ``VLLM_DISABLED_KERNELS`` vLLM takes its next one, ``TritonInt8ScaledMMLinearKernel``
+(seen working on an RTX PRO 6000, compute capability 12.0)."""
+
+
+def _int8_activations(model_path: Path) -> bool:
+    """Whether a compressed-tensors checkpoint quantizes activations to INT8 (W8A8, SmoothQuant)."""
+    try:
+        cfg = json.loads((model_path / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    groups = (cfg.get("quantization_config") or {}).get("config_groups") or {}
+    for group in groups.values() if isinstance(groups, dict) else ():
+        acts = group.get("input_activations") if isinstance(group, dict) else None
+        if isinstance(acts, dict) and acts.get("type") == "int" and acts.get("num_bits") == 8:
+            return True
+    return False
+
+
+def _fits_in_vllm(model_path: Path, free: int) -> bool:
+    """Whether vLLM can hold ``model_path`` with the judge's least cache in ``free`` bytes."""
+    return _weights_bytes(model_path) + _VLLM_KV_FLOOR + _VLLM_OVERHEAD <= free
+
+
+def _vllm_kv_cache_bytes(
+    model_path: Path, *, sequences: int, max_model_len: int, kv_quant: str | None, room: int
+) -> int | None:
+    """The KV cache the judge's batch needs in vLLM: every prompt at full length at once, from
+    ``config.json``'s attention shape, with a quarter on top and at least
+    :data:`_VLLM_KV_FLOOR` (a model with recurrent layers also keeps a state per sequence
+    there). ``None``, so vLLM sizes it from its share of the card as it does by default, where
+    the config does not give the shape or the need is more than ``room``."""
+    try:
+        cfg = json.loads((model_path / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    text = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    layers = text.get("num_hidden_layers")
+    heads = text.get("num_attention_heads")
+    kv_heads = text.get("num_key_value_heads") or heads
+    head_dim = text.get("head_dim")
+    if not head_dim and isinstance(heads, int) and heads > 0:
+        head_dim = int(text.get("hidden_size") or 0) // heads
+    if not all(isinstance(v, int) and v > 0 for v in (layers, kv_heads, head_dim)):
+        return None
+    dtype = str(text.get("torch_dtype") or text.get("dtype") or cfg.get("torch_dtype") or "")
+    width = 1 if kv_quant == "fp8" else 4 if dtype == "float32" else 2
+    per_token = 2 * layers * kv_heads * head_dim * width
+    need = max(_VLLM_KV_FLOOR, int(1.25 * per_token * sequences * (max_model_len + 16)))
+    return need if need <= room else None
+
+
+def _vllm_rollouts_child(spec_path: Path, out_path: Path) -> None:
+    """The vLLM side of :func:`_vllm_greedy_rollouts`, run in its own process."""
+    import torch
+    import vllm
+
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    prompts = list(spec["prompts"])
+    raw_token_ids = spec.get("prompt_token_ids")
+    vllm_inputs: Any = (
+        [{"prompt_token_ids": [int(t) for t in ids]} for ids in raw_token_ids]
+        if isinstance(raw_token_ids, list) and len(raw_token_ids) == len(prompts)
+        else prompts
+    )
+    model_path = Path(spec["model"])
+    kv_cache_dtype = _vllm_kv_cache_dtype(spec.get("kv_quant"))
+    free, total = torch.cuda.mem_get_info()
+    # vLLM refuses to start when its share is more than the card has free (another process,
+    # or a desktop, may hold some): take what is free, less a margin, up to its own default.
+    share = min(0.9, free / total - 0.04)
+    kwargs: dict[str, Any] = {
+        "model": str(model_path),
+        "max_model_len": int(spec["max_model_len"]),
+        "gpu_memory_utilization": share,
+        "enable_prefix_caching": False,
+        "seed": 0,
+        "kv_cache_dtype": kv_cache_dtype,
+    }
+    # The cache vLLM would fill from that share by default is most of the card, for a batch
+    # of a few prompts; anything else on the card (a model loaded for chat, another job) then
+    # has nothing left to grow into. Size it to the batch where the shape is known; vLLM then
+    # also skips its memory profiling, which fails when another process frees memory meanwhile.
+    weights = _weights_bytes(model_path)
+    kv_bytes = _vllm_kv_cache_bytes(
+        model_path,
+        sequences=len(prompts),
+        max_model_len=int(spec["max_model_len"]),
+        kv_quant=kv_cache_dtype,
+        room=int(share * total) - weights - _VLLM_OVERHEAD,
+    )
+    if kv_bytes is not None:
+        kwargs["kv_cache_memory_bytes"] = kv_bytes
+        # With its cache given, vLLM uses the share only to check that much is free when it
+        # starts: ask for what it will hold (weights, cache, 3 GiB for activations and CUDA
+        # graphs), not all that was free a moment ago, which another process may have taken.
+        kwargs["gpu_memory_utilization"] = (weights + kv_bytes + _VLLM_OVERHEAD) / total
+    llm = vllm.LLM(**kwargs)
+    end_ids = {int(i) for i in spec["end_ids"]}
+    rollout_tokens = int(spec["rollout_tokens"])
+    prompt_tps = None
+    if spec.get("speed"):
+        t0 = time.perf_counter()
+        first = llm.generate(vllm_inputs, vllm.SamplingParams(temperature=0.0, max_tokens=1))
+        elapsed = time.perf_counter() - t0
+        prompt_tokens = sum(len(item.prompt_token_ids or ()) for item in first)
+        prompt_tps = float(prompt_tokens / elapsed) if elapsed > 0 and prompt_tokens else None
+    t0 = time.perf_counter()
+    outputs = llm.generate(
+        vllm_inputs, vllm.SamplingParams(temperature=0.0, max_tokens=rollout_tokens)
+    )
+    elapsed = time.perf_counter() - t0
+    token_seqs: list[list[int]] = []
+    texts: list[str] = []
+    stopped: list[bool] = []
+    generated = 0
+    for item in outputs:
+        completion = item.outputs[0]
+        raw = [int(t) for t in completion.token_ids]
+        generated += len(raw)
+        seq: list[int] = []
+        ended = False
+        for token in raw:
+            if token in end_ids:
+                ended = True
+                break
+            seq.append(token)
+        token_seqs.append(seq[:rollout_tokens])
+        texts.append(str(completion.text or ""))
+        stopped.append(ended or (completion.finish_reason == "stop" and completion.stop_reason is None))
+    gen_tps = float(generated / elapsed) if spec.get("speed") and elapsed > 0 and generated else None
+    out_path.write_text(
+        json.dumps(
+            {
+                "token_seqs": token_seqs,
+                "texts": texts,
+                "stopped": stopped,
+                "prompt_tps": prompt_tps,
+                "gen_tps": gen_tps,
+            },
+            allow_nan=False,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _vocab_size_for_model(model_path: Path, tokenizer: Any = None) -> int:
+    """Vocabulary size for temp-storage preflight (config.json first, then tokenizer)."""
+    cfg_path = model_path / "config.json"
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+            vs = text_cfg.get("vocab_size") or cfg.get("vocab_size")
+            if isinstance(vs, int) and vs > 0:
+                return vs
+        except (OSError, ValueError):
+            pass
+    if tokenizer is not None:
+        vs = getattr(tokenizer, "vocab_size", None)
+        if isinstance(vs, int) and vs > 0:
+            return vs
+        try:
+            length = len(tokenizer)
+            if isinstance(length, int) and length > 0:
+                return length
+        except TypeError:
+            pass
+    return 131072
+
+
+def _preflight_logit_cache_disk(
+    work_dir: Path,
+    *,
+    total_tokens: int,
+    vocab_size: int,
+) -> None:
+    """Refuse with ``code='disk_full'`` before writing float16 reference logits if the temp
+    directory lacks enough free disk space (float16 byte estimate plus safety margin)."""
+    if total_tokens <= 0 or vocab_size <= 0:
+        return
+    need_bytes = int(total_tokens) * int(vocab_size) * 2
+    margin = max(need_bytes // 4, min(need_bytes, 64 << 20))
+    required = need_bytes + margin
+    try:
+        free_bytes = shutil.disk_usage(work_dir).free
+    except OSError:
+        return
+    if required > free_bytes:
+        need_gib = required / (1 << 30)
+        free_gib = free_bytes / (1 << 30)
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: caching float16 reference logits for {total_tokens:,} tokens "
+            f"(vocab {vocab_size:,}) needs about {need_gib:.2f} GiB in {work_dir}, but only "
+            f"{free_gib:.2f} GiB is free. Free disk space or lower --context and try again.",
+            code="disk_full",
+            facts={
+                "dir": str(work_dir),
+                "need_gib": round(need_gib, 2),
+                "free_gib": round(free_gib, 2),
+                "tokens": int(total_tokens),
+                "vocab_size": int(vocab_size),
+            },
+        )
+
+
+def _release_torch_cuda(torch_mod: Any) -> None:
+    """Reclaim Python references and CUDA allocator cache cleanly between model loads."""
+    gc.collect()
+    if torch_mod.cuda.is_available():
+        torch_mod.cuda.empty_cache()
+        if hasattr(torch_mod.cuda, "ipc_collect"):
+            torch_mod.cuda.ipc_collect()
+
+
+def _run_torch_reference_pass(
+    reference_path: Path,
+    tokenized_rows: Sequence[tuple[int, list[int]]],
+    work: Path,
+    *,
+    runtime: str,
+    tokenizer: Any,
+    active_prompts: Sequence[str | Sequence[Mapping[str, Any]]],
+    rollout_tokens: int,
+    in_vllm: bool,
+    template_kwargs: Mapping[str, Any] | None,
+    torch_mod: Any,
+    f_mod: Any,
+    transformers_mod: Any,
+) -> tuple[list[tuple[Path, list[int]]], float, list[list[int]], list[str], list[bool]]:
+    """Isolated Pass 1 helper: score the 16-bit reference in float32, cache shift-normalized
+    float16 logits to disk, and release every CUDA tensor and the model before returning."""
+    ref_model = _load_hf_causal_lm(reference_path, torch_mod, transformers_mod)
+    ref_device = _model_input_device(ref_model, torch_mod)
+    saved_rows: list[tuple[Path, list[int]]] = []
+    nll_ref_sum = 0.0
+    ref_seqs: list[list[int]] = []
+    ref_texts: list[str] = []
+    ref_eos: list[bool] = []
+    try:
+        for idx, ids in tokenized_rows:
+            ids_tensor = None
+            outputs = None
+            logits = None
+            ref_logp_f32 = None
+            targets_ref = None
+            shifted = None
+            try:
+                ids_tensor = torch_mod.tensor([ids], dtype=torch_mod.long, device=ref_device)
+                with torch_mod.inference_mode():
+                    outputs = ref_model(input_ids=ids_tensor[:, :-1])
+                    logits = outputs.logits[0].float()
+                    if not bool(torch_mod.isfinite(logits).all().item()):
+                        raise ActuatorRefusal(
+                            f"{_NOT_COMPARED}: 16-bit reference produced non-finite logits on "
+                            f"evaluation row {idx}.",
+                            code="runtime_failed",
+                            facts={"runtime": runtime, "stage": "reference", "row": idx},
+                        )
+                    # Compute exact float32 reference NLL BEFORE rounding logits to float16 on disk.
+                    ref_logp_f32 = f_mod.log_softmax(logits, dim=-1)
+                    targets_ref = ids_tensor[0, 1:].to(logits.device)
+                    row_nll_ref = float(
+                        (-ref_logp_f32.gather(-1, targets_ref[:, None]).squeeze(-1)).sum().item()
+                    )
+                    if not math.isfinite(row_nll_ref):
+                        raise ActuatorRefusal(
+                            f"{_NOT_COMPARED}: 16-bit reference produced non-finite NLL on "
+                            f"evaluation row {idx}.",
+                            code="runtime_failed",
+                            facts={"runtime": runtime, "stage": "reference", "row": idx},
+                        )
+                    shifted = (
+                        logits - logits.max(dim=-1, keepdim=True).values
+                    ).to(torch_mod.float16).cpu()
+                row_file = work / f"ref_row_{idx:04d}.pt"
+                torch_mod.save(shifted, row_file)
+                nll_ref_sum += row_nll_ref
+                saved_rows.append((row_file, list(ids)))
+            finally:
+                del ids_tensor, outputs, logits, ref_logp_f32, targets_ref, shifted
+        if not in_vllm and active_prompts:
+            ref_seqs, ref_texts, ref_eos, _ = _torch_greedy_rollouts(
+                ref_model,
+                tokenizer,
+                active_prompts,
+                rollout_tokens,
+                torch_mod,
+                speed=False,
+                template_kwargs=template_kwargs,
+            )
+    finally:
+        del ref_model
+        _release_torch_cuda(torch_mod)
+    return saved_rows, nll_ref_sum, ref_seqs, ref_texts, ref_eos
+
+
+def _run_torch_quantized_pass(
+    quantized_path: Path,
+    saved_rows: Sequence[tuple[Path, list[int]]],
+    *,
+    runtime: str,
+    tokenizer: Any,
+    active_prompts: Sequence[str | Sequence[Mapping[str, Any]]],
+    rollout_tokens: int,
+    in_vllm: bool,
+    speed: bool,
+    template_kwargs: Mapping[str, Any] | None,
+    torch_mod: Any,
+    f_mod: Any,
+    transformers_mod: Any,
+) -> tuple[
+    float,
+    float,
+    int,
+    int,
+    int,
+    float,
+    list[list[int]],
+    list[str],
+    list[bool],
+    float | None,
+    str | None,
+]:
+    """Isolated Pass 2 helper: score the quantized artifact against cached float16 reference
+    logits in float32, run Transformers rollouts if vLLM is not used, and release every CUDA
+    tensor and ``q_model`` BEFORE returning (and before any vLLM child process launches)."""
+    q_model = _load_hf_causal_lm(quantized_path, torch_mod, transformers_mod)
+    rotated: str | None = None
+    kld_sum = 0.0
+    nll_q_sum = 0.0
+    top1_matches = 0
+    total_tokens = 0
+    prefill_tokens = 0
+    prefill_seconds = 0.0
+    q_seqs: list[list[int]] = []
+    q_texts: list[str] = []
+    q_eos: list[bool] = []
+    gen_tps: float | None = None
+    try:
+        if runtime == "vllm":
+            rotated = _attach_online_transforms(q_model, quantized_path)
+        q_device = _model_input_device(q_model, torch_mod)
+        for row_idx, (row_file, ids) in enumerate(saved_rows):
+            ids_tensor = None
+            outputs = None
+            q_logits = None
+            targets = None
+            ref_shifted = None
+            ref_logp = None
+            q_logp = None
+            p_ref = None
+            kld_tok = None
+            try:
+                ids_tensor = torch_mod.tensor([ids], dtype=torch_mod.long, device=q_device)
+                if speed and torch_mod.cuda.is_available():
+                    torch_mod.cuda.synchronize()
+                t0 = time.perf_counter()
+                with torch_mod.inference_mode():
+                    outputs = q_model(input_ids=ids_tensor[:, :-1])
+                    q_logits = outputs.logits[0].float()
+                if speed and torch_mod.cuda.is_available():
+                    torch_mod.cuda.synchronize()
+                t1 = time.perf_counter()
+                prefill_tokens += len(ids) - 1
+                prefill_seconds += max(0.0, t1 - t0)
+
+                if not bool(torch_mod.isfinite(q_logits).all().item()):
+                    raise ActuatorRefusal(
+                        f"{_NOT_COMPARED}: quantized artifact {quantized_path.name} produced "
+                        f"non-finite logits on evaluation row {row_idx}.",
+                        code="runtime_failed",
+                        facts={
+                            "runtime": runtime,
+                            "stage": "quantized",
+                            "model": quantized_path.name,
+                            "row": row_idx,
+                        },
+                    )
+                logits_device = q_logits.device
+                targets = ids_tensor[0, 1:].to(logits_device)
+                ref_shifted = torch_mod.load(row_file, map_location="cpu", weights_only=True).to(
+                    device=logits_device, dtype=torch_mod.float32
+                )
+                if not bool(torch_mod.isfinite(ref_shifted).all().item()):
+                    raise ActuatorRefusal(
+                        f"{_NOT_COMPARED}: cached reference logits were non-finite on evaluation "
+                        f"row {row_idx}.",
+                        code="runtime_failed",
+                        facts={"runtime": runtime, "stage": "reference", "row": row_idx},
+                    )
+                with torch_mod.inference_mode():
+                    ref_logp = f_mod.log_softmax(ref_shifted, dim=-1)
+                    q_logp = f_mod.log_softmax(q_logits, dim=-1)
+                    p_ref = ref_logp.exp()
+                    kld_tok = (p_ref * (ref_logp - q_logp)).sum(dim=-1)
+                    row_kld = float(kld_tok.sum().item())
+                    row_nll_q = float(
+                        (-q_logp.gather(-1, targets[:, None]).squeeze(-1)).sum().item()
+                    )
+                    row_top1 = int((ref_logp.argmax(dim=-1) == q_logp.argmax(dim=-1)).sum().item())
+                if not (math.isfinite(row_kld) and math.isfinite(row_nll_q)):
+                    raise ActuatorRefusal(
+                        f"{_NOT_COMPARED}: quantized artifact {quantized_path.name} produced "
+                        f"non-finite KLD or NLL on evaluation row {row_idx}.",
+                        code="runtime_failed",
+                        facts={
+                            "runtime": runtime,
+                            "stage": "quantized",
+                            "model": quantized_path.name,
+                            "row": row_idx,
+                        },
+                    )
+                kld_sum += row_kld
+                nll_q_sum += row_nll_q
+                top1_matches += row_top1
+                total_tokens += len(ids) - 1
+            finally:
+                del (
+                    ids_tensor,
+                    outputs,
+                    q_logits,
+                    targets,
+                    ref_shifted,
+                    ref_logp,
+                    q_logp,
+                    p_ref,
+                    kld_tok,
+                )
+                try:
+                    row_file.unlink()
+                except OSError:
+                    pass
+
+        if not in_vllm and active_prompts:
+            q_seqs, q_texts, q_eos, gen_tps = _torch_greedy_rollouts(
+                q_model,
+                tokenizer,
+                active_prompts,
+                rollout_tokens,
+                torch_mod,
+                speed=speed and runtime != "vllm",
+                template_kwargs=template_kwargs,
+            )
+    finally:
+        del q_model
+        _release_torch_cuda(torch_mod)
+    return (
+        kld_sum,
+        nll_q_sum,
+        top1_matches,
+        total_tokens,
+        prefill_tokens,
+        prefill_seconds,
+        q_seqs,
+        q_texts,
+        q_eos,
+        gen_tps,
+        rotated,
+    )
+
+
+def _judge_torch_or_vllm(
+    quantized_path: Path,
+    reference_path: Path,
+    out_dir: Path,
+    *,
+    runtime: str,
+    run_name: str | None,
+    row_texts: Sequence[str],
+    prompts: Sequence[str | Sequence[Mapping[str, Any]]],
+    eval_context: int,
+    requested_context: int,
+    kv_quant: str | None,
+    rollout_tokens: int,
+    max_rollout_prompts: int,
+    max_kld_rows: int,
+    speed: bool,
+    verbose: bool,
+    allocation: dict[str, Any] | None,
+    rows: Sequence[Mapping[str, Any]] = (),
+) -> dict[str, Any]:
+    """Sequential memory-safe paired KLD, ``divergence_at_32``, EOS sanity, and throughput for
+    TorchAO and vLLM (compressed-tensors) artifacts.
+
+    Reference NLL is computed directly in float32 before shift-normalized reference logits are
+    cached to temporary disk in float16 (recorded as ``reference_logit_cache_dtype: "float16"``)
+    for float32 KLD and top-1 agreement scoring against the quantized pass.
+    """
+    _require_torch_stack(runtime, kv_quant=kv_quant)
+    import torch
+    import torch.nn.functional as F
+    import transformers
+
+    kld_texts = [t for t in row_texts if t.strip()][: max(1, int(max_kld_rows))]
+    if not kld_texts:
+        raise ActuatorRefusal(f"{_NOT_COMPARED}: no non-empty evaluation text was found.")
+    active_prompts: list[str | list[dict[str, Any]]] = [
+        [dict(t) for t in p] if isinstance(p, Sequence) and not isinstance(p, str) else str(p)
+        for p in prompts
+        if (p.strip() if isinstance(p, str) else bool(p))
+    ][: max(1, int(max_rollout_prompts))]
+
+    tokenizer = transformers.AutoTokenizer.from_pretrained(str(reference_path))
+    template_kwargs: dict[str, Any] | None = None
+    if any(not isinstance(p, str) for p in active_prompts):
+        thinking = _rollout_thinking_for_tokenizer(tokenizer, rows)
+        template_kwargs = {"enable_thinking": thinking} if thinking is not None else None
+
+    ref_identity = _identity(reference_path, format_name="backend-native")
+    quant_identity = _identity(quantized_path, format_name=runtime)
+    # A vLLM checkpoint's replies and speed are measured in vLLM itself when it is installed,
+    # for both models, so the two replies come from one engine; its logits for the divergence
+    # of the whole distribution come from transformers, where compressed-tensors runs the same
+    # quantized weights and activations. When kv_quant == "fp8" is explicitly requested, BOTH
+    # reference and quantized rollouts MUST run in vLLM so the FP8 KV-cache effect is actually
+    # measured; otherwise falling back to transformers with explicit notes remains allowed.
+    installed = (
+        runtime == "vllm" and bool(active_prompts) and importlib.util.find_spec("vllm") is not None
+    )
+    has_vllm = installed and torch.cuda.is_available()
+    free = torch.cuda.mem_get_info()[0] if has_vllm else 0
+    q_in_vllm = has_vllm and _fits_in_vllm(quantized_path, free)
+    in_vllm = q_in_vllm and _fits_in_vllm(reference_path, free)
+
+    if runtime == "vllm" and kv_quant == "fp8":
+        if not active_prompts:
+            raise ActuatorRefusal(
+                f"{_NOT_COMPARED}: --kv-quant fp8 requires rollout prompts so vLLM's FP8 KV "
+                f"cache is actually exercised.",
+                code="eval_data_missing",
+                facts={"runtime": "vllm", "kv_quant": "fp8"},
+            )
+        if not has_vllm:
+            raise ActuatorRefusal(
+                f"{_NOT_COMPARED}: --kv-quant fp8 requires vLLM on an NVIDIA CUDA GPU so the "
+                f"FP8 KV cache is measured, and no CUDA GPU is available here.",
+                code="hardware_unsupported",
+                facts={"runtime": "vllm", "kv_quant": "fp8"},
+            )
+        if not q_in_vllm:
+            need_gib = (_weights_bytes(quantized_path) + _VLLM_KV_FLOOR + _VLLM_OVERHEAD) / (1 << 30)
+            free_gib = free / (1 << 30)
+            raise ActuatorRefusal(
+                f"{_NOT_COMPARED}: --kv-quant fp8 requires paired rollouts in vLLM so the FP8 "
+                f"KV cache is measured, but {quantized_path.name} needs about {need_gib:.1f} GiB "
+                f"and only {free_gib:.1f} GiB is free on this card.",
+                code="out_of_memory",
+                facts={
+                    "runtime": "vllm",
+                    "kv_quant": "fp8",
+                    "device": "cuda",
+                    "need_gib": round(need_gib, 2),
+                    "gpu_gib": round(free_gib, 2),
+                },
+            )
+        if not in_vllm:
+            need_gib = (_weights_bytes(reference_path) + _VLLM_KV_FLOOR + _VLLM_OVERHEAD) / (1 << 30)
+            free_gib = free / (1 << 30)
+            raise ActuatorRefusal(
+                f"{_NOT_COMPARED}: --kv-quant fp8 requires both the 16-bit reference "
+                f"({reference_path.name}) and quantized artifact ({quantized_path.name}) to run "
+                f"paired rollouts in vLLM so the FP8 KV-cache effect is actually measured, but "
+                f"{reference_path.name} needs about {need_gib:.1f} GiB and only {free_gib:.1f} "
+                f"GiB is free on this card.",
+                code="out_of_memory",
+                facts={
+                    "runtime": "vllm",
+                    "kv_quant": "fp8",
+                    "device": "cuda",
+                    "need_gib": round(need_gib, 2),
+                    "gpu_gib": round(free_gib, 2),
+                },
+            )
+
+    notes: list[str] = []
+    note = None
+    if runtime == "vllm" and active_prompts and not installed:
+        note = (
+            f"vLLM is not installed here, so the replies are compared in transformers and no "
+            f"vLLM speed is measured ({install_command('vllm')} adds it)"
+        )
+    elif installed and not has_vllm:
+        note = (
+            "vLLM runs on an NVIDIA graphics card and none is visible here, so the replies are "
+            "compared in transformers and no vLLM speed is measured"
+        )
+    elif has_vllm and not q_in_vllm:
+        note = (
+            f"{quantized_path.name} does not fit in vLLM on this card ({free / 2**30:.1f} GiB "
+            f"free), so the replies are compared in transformers and no vLLM speed is measured"
+        )
+    elif q_in_vllm and not in_vllm:
+        note = (
+            f"the 16-bit reference does not fit in vLLM on this card ({free / 2**30:.1f} GiB "
+            f"free), so both models' replies are compared in transformers; the speed is "
+            f"{quantized_path.name}'s in vLLM"
+        )
+    if note:
+        notes.append(note)
+    disabled_kernels: tuple[str, ...] = ()
+    if q_in_vllm and torch.cuda.get_device_capability()[0] >= 10 and _int8_activations(quantized_path):
+        major, minor = torch.cuda.get_device_capability()
+        disabled_kernels = (_CUTLASS_INT8,)
+        notes.append(
+            f"vLLM's CUTLASS INT8 kernel is not built for this card (compute capability "
+            f"{major}.{minor}), so vLLM runs its Triton INT8 kernel here, as it serves "
+            f"{quantized_path.name} with VLLM_DISABLED_KERNELS={_CUTLASS_INT8}; without that, "
+            f"vLLM stops at startup on this card"
+        )
+    for line in notes:
+        print(f"  note: {line}", file=sys.stderr, flush=True)
+    end_ids = _end_ids(tokenizer, reference_path)
+
+    rendered_prompts: list[str] = []
+    prompt_id_lists: list[list[int]] = []
+    max_model_len = 0
+    if q_in_vllm:
+        for p in active_prompts:
+            text, templated = _render_rollout_prompt(
+                tokenizer, p, template_kwargs=template_kwargs
+            )
+            rendered_prompts.append(text)
+            prompt_id_lists.append(
+                [int(t) for t in tokenizer(text, add_special_tokens=not templated)["input_ids"]]
+            )
+        longest = max(len(ids) for ids in prompt_id_lists)
+        max_model_len = longest + int(rollout_tokens) + 8
+
+    # Tokenize KLD rows up front and preflight temp disk space BEFORE loading 16-bit weights.
+    tokenized_rows: list[tuple[int, list[int]]] = []
+    for idx, text in enumerate(kld_texts):
+        enc = tokenizer(
+            text,
+            truncation=True,
+            max_length=eval_context,
+            add_special_tokens=True,
+        )
+        ids = [int(t) for t in enc["input_ids"]]
+        if len(ids) >= 2:
+            tokenized_rows.append((idx, ids))
+    if not tokenized_rows:
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: evaluation rows held fewer than 2 tokens each."
+        )
+    vocab_size = _vocab_size_for_model(reference_path, tokenizer)
+
+    with tempfile.TemporaryDirectory(prefix=".actuator-judge-", dir=out_dir) as work_str:
+        work = Path(work_str)
+        _preflight_logit_cache_disk(
+            work,
+            total_tokens=sum(len(ids) - 1 for _, ids in tokenized_rows),
+            vocab_size=vocab_size,
+        )
+
+        # Pass 1: 16-bit reference only (exact float32 reference NLL + compact shift-normalized
+        # float16 logits cached to disk; all CUDA tensors & model released before returning).
+        if verbose:
+            print(f"  scoring 16-bit reference {reference_path.name} ({runtime})", flush=True)
+        saved_rows, nll_ref_sum, ref_seqs, ref_texts, ref_eos = _run_torch_reference_pass(
+            reference_path,
+            tokenized_rows,
+            work,
+            runtime=runtime,
+            tokenizer=tokenizer,
+            active_prompts=active_prompts,
+            rollout_tokens=rollout_tokens,
+            in_vllm=in_vllm,
+            template_kwargs=template_kwargs,
+            torch_mod=torch,
+            f_mod=F,
+            transformers_mod=transformers,
+        )
+        if in_vllm:
+            if verbose:
+                print(f"  greedy replies of {reference_path.name} in vLLM", flush=True)
+            ref_seqs, ref_texts, ref_eos, _, _ = _vllm_greedy_rollouts(
+                reference_path,
+                rendered_prompts,
+                rollout_tokens,
+                end_ids=end_ids,
+                max_model_len=max_model_len,
+                log_path=out_dir / "vllm-reference.log",
+                prompt_token_ids=prompt_id_lists,
+            )
+
+        # Pass 2: quantized artifact only (all CUDA tensors & q_model freed BEFORE vLLM launches).
+        if verbose:
+            print(f"  judging {quantized_path.name} ({runtime})", flush=True)
+        (
+            kld_sum,
+            nll_q_sum,
+            top1_matches,
+            total_tokens,
+            prefill_tokens,
+            prefill_seconds,
+            q_seqs,
+            q_texts,
+            q_eos,
+            gen_tps,
+            rotated,
+        ) = _run_torch_quantized_pass(
+            quantized_path,
+            saved_rows,
+            runtime=runtime,
+            tokenizer=tokenizer,
+            active_prompts=active_prompts,
+            rollout_tokens=rollout_tokens,
+            in_vllm=in_vllm,
+            speed=speed,
+            template_kwargs=template_kwargs,
+            torch_mod=torch,
+            f_mod=F,
+            transformers_mod=transformers,
+        )
+        if rotated is not None:
+            notes.append(rotated)
+            print(f"  note: {rotated}", file=sys.stderr, flush=True)
+
+        vllm_prompt_tps: float | None = None
+        if q_in_vllm and (in_vllm or speed):
+            if verbose:
+                what = "greedy replies" if in_vllm else "speed"
+                print(f"  {what} of {quantized_path.name} in vLLM", flush=True)
+            v_seqs, v_texts, v_eos, vllm_prompt_tps, gen_tps = _vllm_greedy_rollouts(
+                quantized_path,
+                rendered_prompts,
+                rollout_tokens,
+                end_ids=end_ids,
+                max_model_len=max_model_len,
+                log_path=out_dir / "vllm-quantized.log",
+                kv_quant=kv_quant,
+                speed=speed,
+                disabled_kernels=disabled_kernels,
+                prompt_token_ids=prompt_id_lists,
+            )
+            if in_vllm:
+                q_seqs, q_texts, q_eos = v_seqs, v_texts, v_eos
+
+    if total_tokens <= 0:
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: zero tokens were scored for {quantized_path.name}.",
+            code="runtime_failed",
+            facts={"runtime": runtime, "model": quantized_path.name},
+        )
+    raw_kld_mean = kld_sum / total_tokens
+    mean_nll_ref = nll_ref_sum / total_tokens
+    mean_nll_q = nll_q_sum / total_tokens
+    top_token_agreement = top1_matches / total_tokens
+    if not all(
+        math.isfinite(v)
+        for v in (raw_kld_mean, mean_nll_ref, mean_nll_q, top_token_agreement)
+    ):
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: non-finite aggregate metrics encountered for {quantized_path.name}.",
+            code="runtime_failed",
+            facts={"runtime": runtime, "model": quantized_path.name},
+        )
+    kld_mean = max(0.0, raw_kld_mean)
+    ppl_ref = math.exp(min(mean_nll_ref, 80.0))
+    ppl_q = math.exp(min(mean_nll_q, 80.0))
+    delta_ppl = ppl_q - ppl_ref
+    if not all(math.isfinite(v) for v in (kld_mean, ppl_ref, ppl_q, delta_ppl)):
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: non-finite perplexity metrics encountered for {quantized_path.name}.",
+            code="runtime_failed",
+            facts={"runtime": runtime, "model": quantized_path.name},
+        )
+    prompt_tps = (
+        float(prefill_tokens / prefill_seconds)
+        if speed and prefill_seconds > 0 and prefill_tokens > 0
+        else None
+    )
+    if q_in_vllm:
+        prompt_tps = vllm_prompt_tps
+    elif runtime == "vllm":
+        prompt_tps = gen_tps = None
+    entry: dict[str, Any] = {
+        "file": quantized_path.name,
+        "artifact": quant_identity,
+        "type": _detect_hf_quant_type(quantized_path, runtime),
+        "kld_mean": kld_mean,
+        "delta_ppl": delta_ppl,
+        "top_token_agreement": top_token_agreement,
+        "rows": len(saved_rows),
+        "tokens_scored": total_tokens,
+        "divergence_at_32": compute_rollout_divergence(
+            ref_seqs, q_seqs, rollout_tokens=rollout_tokens
+        ),
+        "sanity": evaluate_rollout_sanity(
+            ref_texts, q_texts, eos_ref=ref_eos, eos_quant=q_eos, rollout_tokens=rollout_tokens
+        ),
+    }
+    entry["kld_engine"] = "transformers"
+    entry["rollout_engine"] = "vllm" if in_vllm else "transformers"
+    if speed:
+        entry["prompt_tokens_per_second"] = prompt_tps
+        entry["generated_tokens_per_second"] = gen_tps
+        if q_in_vllm:
+            entry["speed_note"] = (
+                f"vLLM, all {len(active_prompts)} prompts in one batch: prefill of the prompts, "
+                f"and the whole greedy reply including its prefill"
+            )
+        elif runtime == "vllm":
+            entry["speed_note"] = f"not measured: {note}" if note else "not measured"
+    if notes:
+        entry["notes"] = notes
+
+    document: dict[str, Any] = {
+        "schema": SCHEMA,
+        "runtime": runtime,
+        "run": run_name,
+        "reference": {
+            "model": reference_path.name,
+            "made": f"16-bit reference ({reference_path.name})",
+            "artifact": ref_identity,
+        },
+        "reference_logit_cache_dtype": "float16",
+        "rows": len(saved_rows),
+        "context": eval_context,
+        "eval_context": eval_context,
+        "files": [entry],
+    }
+    if requested_context != eval_context:
+        document["requested_context"] = requested_context
+    if kv_quant is not None:
+        document["kv_quant"] = kv_quant
+    if allocation is not None:
+        document["allocation"] = dict(allocation)
+    if active_prompts:
+        chats = sum(1 for p in active_prompts if not isinstance(p, str))
+        document["rollouts"] = {
+            "prompts": len(active_prompts),
+            "chat_template": chats,
+            "text": len(active_prompts) - chats,
+            "template_kwargs": template_kwargs,
+        }
+
+    _write_quantized_json(out_dir, document)
+    return document
+
+
+def judge_artifact(
+    quantized_path: str | Path,
+    *,
+    reference_path: str | Path,
+    out_dir: str | Path,
+    runtime: str = "auto",
+    run_dir: str | Path | None = None,
+    data_file: str | Path | None = None,
+    calibration_file: str | Path | None = None,
+    kv_quant: str | int | None = None,
+    context: int = CONTEXT,
+    cpu_moe: int | None = None,
+    rollout_tokens: int = 32,
+    max_rollout_prompts: int = 16,
+    max_kld_rows: int = 32,
+    speed: bool = True,
+    verbose: bool = True,
+    tools_dir: Path | None = None,
+    log: Path | None = None,
+    allocation: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Unified cross-runtime quantized verdict across ``gguf``, ``mlx``, ``vllm``, and ``torchao``.
+
+    Auto-detects ``runtime`` when ``runtime="auto"``, validates calibration/eval disjointness,
+    caps the KLD window at :data:`MAX_KLD_CONTEXT` (2048), measures short-window KLD +
+    ``delta_ppl`` + ``top_token_agreement`` + greedy ``divergence_at_32`` + EOS/repetition-loop
+    ``sanity`` + throughput, and writes a digest-verified ``quantized.json`` into ``out_dir``.
+    """
+    q_path = Path(quantized_path).expanduser().absolute()
+    ref_path = Path(reference_path).expanduser().absolute()
+    out = Path(out_dir).expanduser().absolute()
+    out.mkdir(parents=True, exist_ok=True)
+    run_path = None if run_dir is None else Path(run_dir).expanduser().absolute()
+    run_name = run_path.resolve().name if run_path is not None else None
+
+    if not q_path.exists():
+        raise ActuatorRefusal(f"{_NOT_COMPARED}: quantized artifact not found at {q_path}.")
+    if not ref_path.exists():
+        raise ActuatorRefusal(f"{_NOT_COMPARED}: reference model not found at {ref_path}.")
+
+    chosen_runtime = str(runtime).strip().lower()
+    if chosen_runtime == "auto":
+        chosen_runtime = detect_runtime(q_path)
+    elif chosen_runtime not in RUNTIMES:
+        allowed = ", ".join(("auto", *RUNTIMES))
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: unknown runtime {runtime!r}; expected one of {{{allowed}}}."
+        )
+
+    eval_context = _safe_eval_context(context)
+    norm_kv = _normalize_kv_quant(chosen_runtime, kv_quant)
+
+    if chosen_runtime == "gguf":
+        files = [q_path] if q_path.is_file() else sorted(q_path.glob("*.gguf"))
+        if not files:
+            raise ActuatorRefusal(f"{_NOT_COMPARED}: no .gguf files found in {q_path}.")
+        base_gguf = ref_path if ref_path.is_file() and ref_path.suffix.lower() == ".gguf" else None
+        ref_hf = None if base_gguf is not None else ref_path
+        return judge_export(
+            run_path,
+            files,
+            base=base_gguf,
+            reference_model=ref_hf,
+            speed=speed,
+            verbose=verbose,
+            tools_dir=tools_dir,
+            log=log,
+            data_file=data_file,
+            calibration_file=calibration_file,
+            kv_quant=str(norm_kv) if norm_kv is not None else None,
+            context=context,
+            cpu_moe=cpu_moe,
+            rollout_tokens=rollout_tokens,
+            max_rollout_prompts=max_rollout_prompts,
+            rollout_check=True,
+            allocation=allocation,
+            out_dir=out,
+            base_given=base_gguf is not None,
+        )
+
+    row_objs, _, row_texts, prompts = _load_eval_rows(run_path, data_file, calibration_file)
+
+    if chosen_runtime == "mlx":
+        from actuator.adapters.mlx.eval import judge_quantized_mlx
+
+        kld_texts = [t for t in row_texts if t.strip()][: max(1, int(max_kld_rows))]
+        active_prompts: list[str | list[dict[str, Any]]] = [
+            p
+            for p in prompts
+            if (p.strip() if isinstance(p, str) else bool(p))
+        ][: max(1, int(max_rollout_prompts))]
+        template_kwargs: dict[str, Any] | None = None
+        if any(not isinstance(p, str) for p in active_prompts):
+            thinking = _rollout_thinking(ref_path, row_objs)
+            template_kwargs = {"enable_thinking": thinking} if thinking is not None else None
+        kv_bits = int(norm_kv) if norm_kv is not None else None
+        result = judge_quantized_mlx(
+            ref_path,
+            q_path,
+            kld_texts,
+            active_prompts,
+            max_tokens_per_row=eval_context,
+            rollout_tokens=rollout_tokens,
+            kv_bits=kv_bits,
+            speed=speed,
+            template_kwargs=template_kwargs,
+        )
+        entry: dict[str, Any] = {
+            "file": q_path.name,
+            "artifact": _identity(q_path, format_name="mlx"),
+            "type": result.get("type"),
+            "kld_mean": result["kld_mean"],
+            "delta_ppl": result["delta_ppl"],
+            "top_token_agreement": result["top_token_agreement"],
+            "rows": result["rows"],
+            "tokens_scored": result["tokens_scored"],
+            "divergence_at_32": result["divergence_at_32"],
+            "sanity": result["sanity"],
+        }
+        if speed:
+            entry["prompt_tokens_per_second"] = result.get("prompt_tokens_per_second")
+            entry["generated_tokens_per_second"] = result.get("generated_tokens_per_second")
+        document: dict[str, Any] = {
+            "schema": SCHEMA,
+            "runtime": "mlx",
+            "run": run_name,
+            "reference": {
+                "model": ref_path.name,
+                "made": f"16-bit MLX/HF reference ({ref_path.name})",
+                "artifact": _identity(ref_path, format_name="backend-native"),
+            },
+            "reference_logit_cache_dtype": result.get("reference_logit_cache_dtype", "float16"),
+            "rows": result["rows"],
+            "context": eval_context,
+            "eval_context": eval_context,
+            "files": [entry],
+        }
+        if int(context) != eval_context:
+            document["requested_context"] = int(context)
+        if kv_bits is not None:
+            document["kv_quant"] = kv_bits
+        if allocation is not None:
+            document["allocation"] = dict(allocation)
+        if active_prompts:
+            chats = sum(1 for p in active_prompts if not isinstance(p, str))
+            document["rollouts"] = {
+                "prompts": len(active_prompts),
+                "chat_template": chats,
+                "text": len(active_prompts) - chats,
+                "template_kwargs": result.get("template_kwargs", template_kwargs),
+            }
+        _write_quantized_json(out, document)
+        return document
+
+    return _judge_torch_or_vllm(
+        q_path,
+        ref_path,
+        out,
+        runtime=chosen_runtime,
+        run_name=run_name,
+        row_texts=row_texts,
+        prompts=prompts,
+        eval_context=eval_context,
+        requested_context=int(context),
+        kv_quant=str(norm_kv) if norm_kv is not None else None,
+        rollout_tokens=rollout_tokens,
+        max_rollout_prompts=max_rollout_prompts,
+        max_kld_rows=max_kld_rows,
+        speed=speed,
+        verbose=verbose,
+        allocation=allocation,
+        rows=row_objs,
+    )
+
+
+if __name__ == "__main__":
+    # ``python -m actuator.eval.quantized vllm-rollouts REQUEST.json RESULT.json``: the vLLM child of
+    # :func:`_vllm_greedy_rollouts`, nothing else.
+    if len(sys.argv) != 4 or sys.argv[1] != _VLLM_ROLLOUTS:
+        raise SystemExit(f"usage: python -m actuator.eval.quantized {_VLLM_ROLLOUTS} REQUEST.json RESULT.json")
+    _vllm_rollouts_child(Path(sys.argv[2]), Path(sys.argv[3]))

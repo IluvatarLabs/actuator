@@ -31,6 +31,7 @@ export function usePopover() {
 const KIND_LABEL: Record<string, string> = {
   merge: "Merged model",
   abliterate: "Refusals removed",
+  convert: "Converted for long context",
   search: "Search",
 };
 

@@ -28,10 +28,11 @@ class AdaptiveControllerConfig:
     init_value: float
     min_value: float = 0.0
     max_value: float = 10.0
-    factor: float = 1.5
+    factor: float = 1.15
     deadband: float = 0.2
-    ema_alpha: float = 1.0
+    ema_alpha: float = 0.25
     zero_step: float = 1e-4
+    warmup_steps: int = 4
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.target) or self.target < 0.0:
@@ -53,6 +54,12 @@ class AdaptiveControllerConfig:
             raise ValueError(f"ema_alpha must be in (0, 1], got {self.ema_alpha}")
         if not math.isfinite(self.zero_step) or self.zero_step <= 0.0:
             raise ValueError(f"zero_step must be finite and > 0.0, got {self.zero_step}")
+        if (
+            isinstance(self.warmup_steps, bool)
+            or not isinstance(self.warmup_steps, int)
+            or self.warmup_steps < 0
+        ):
+            raise ValueError(f"warmup_steps must be an int >= 0, got {self.warmup_steps!r}")
 
     @property
     def lower_bound(self) -> float:
@@ -118,7 +125,10 @@ class MultiplicativeDualController:
         need_inc = smoothed > upper if self.direct_acting else smoothed < lower
         need_dec = smoothed < lower if self.direct_acting else smoothed > upper
 
-        if need_inc:
+        if need_inc and current_step < self.config.warmup_steps:
+            self.holds += 1
+            action = "warmup_hold"
+        elif need_inc:
             cand = self.config.zero_step if self.value <= 0.0 else self.value * self.config.factor
             self.value = self._clamp(cand)
             self.increases += 1
@@ -163,14 +173,22 @@ class AdaptiveKLController(MultiplicativeDualController):
         init_value: float = 0.05,
         min_value: float = 1e-4,
         max_value: float = 10.0,
-        factor: float = 1.5,
+        factor: float = 1.15,
         deadband: float = 0.2,
-        ema_alpha: float = 1.0,
+        ema_alpha: float = 0.25,
         zero_step: float = 1e-4,
+        warmup_steps: int = 4,
     ) -> None:
         cfg = config or AdaptiveControllerConfig(
-            target=target, init_value=init_value, min_value=min_value, max_value=max_value,
-            factor=factor, deadband=deadband, ema_alpha=ema_alpha, zero_step=zero_step,
+            target=target,
+            init_value=init_value,
+            min_value=min_value,
+            max_value=max_value,
+            factor=factor,
+            deadband=deadband,
+            ema_alpha=ema_alpha,
+            zero_step=zero_step,
+            warmup_steps=warmup_steps,
         )
         super().__init__(cfg, direct_acting=True)
 

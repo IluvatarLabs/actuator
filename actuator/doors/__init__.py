@@ -72,28 +72,79 @@ def _reported(document: Mapping[str, Any]) -> list[str]:
 
 
 def judge(
-    model: Path, inputs: Sequence[str], out: Path, *, evals: list[str], data: str | None
+    model: Path,
+    inputs: Sequence[str],
+    out: Path,
+    *,
+    evals: list[str],
+    data: str | None,
+    blocked_by: Sequence[str] = (),
+    strict_gate: bool = False,
+    strict: bool = False,
 ) -> int:
     """Judge ``model`` against each of ``inputs`` in turn, the receipt of input ``n`` in
-    ``out/against-<n>``, and print each verdict in plain words, with what the judgement reports
-    beside it (:func:`_reported`). Exit 2 when any verdict blocks the export (the rule
-    ``actuator explain`` exits by, ``ship_gate.blocks_export``), else name the next steps and
-    exit 0."""
-    from actuator.audit.narrate import render_receipt_plain
+    ``out/against-<n>`` (a receipt already there, from a run that stopped after writing it, is
+    read, not redone), and print each verdict in plain words, with what the judgement reports
+    beside it (:func:`_reported`). A model that did worse is reported either way; only under
+    ``strict_gate`` (``--strict-gate``) or ``strict`` does that verdict block the export
+    (``ship_gate.blocks_export``, the rule ``actuator explain`` exits by) and this exit 2. Else
+    name the next steps and exit 0.
+
+    ``blocked_by`` names checks outside the judgement that already blocked the export (a
+    conversion's long-context and chat checks): the verdict's own sentence about exporting is
+    left out, no next step is named, and the exit is 2, so nothing says to export a model
+    another check stopped.
+
+    ``strict`` / ``strict_gate`` makes the verdict itself block: a model that measurably
+    regressed is held back even where the gate was advisory (the default for a training run,
+    which keeps its warning).
+    """
+    from actuator.audit.narrate import plain_gate, render_receipt_plain
     from actuator.audit.receipt import read_receipt
     from actuator.cli._main import EXIT_BLOCKED, EXIT_OK
     from actuator.eval.judge import judge_model
 
+    effective_strict = bool(strict_gate or strict)
     worse = []
     for number, against in enumerate(inputs, 1):
         record = out / f"against-{number}"
-        document = read_receipt(judge_model(model, against, evals=evals, data=data, out=record))
+        if not (record / "receipt.json").is_file():
+            judge_model(
+                model,
+                against,
+                evals=evals,
+                data=data,
+                out=record,
+                strict_gate=effective_strict,
+            )
+        document = read_receipt(record)
         print(f"\n  against {against}:")
-        for line in [*render_receipt_plain(document), *_reported(document)]:
+        lines = render_receipt_plain(document)
+        gate = dict(document.get("ship_gate") or {})
+        # A strict verdict also holds back a record that says the model regressed while its gate
+        # was advisory: one written before this run, or by a command without the strict gate.
+        did_worse = bool(gate.get("blocks_export")) or (
+            effective_strict
+            and gate.get("status") in ("regressed", "blocked", "generation_warning")
+        )
+        if blocked_by:
+            lines = [line for line in lines if line != plain_gate(document)]
+            lines.append(
+                "On these checks it did measurably worse than the original."
+                if did_worse
+                else "On these checks it did not do measurably worse than the original."
+            )
+        for line in [*lines, *_reported(document)]:
             print(f"    {line}")
         print(f"    the whole record: actuator explain {record}")
-        if dict(document.get("ship_gate") or {}).get("blocks_export"):
+        if did_worse:
             worse.append(against)
+    if blocked_by:
+        print(
+            f"\n  The export is blocked by the {' and the '.join(blocked_by)}. The model is kept "
+            f"in {model}; nothing was exported."
+        )
+        return EXIT_BLOCKED
     if worse:
         print(
             f"\n  The verdict blocks the export: {model} did worse than {', '.join(worse)}. "

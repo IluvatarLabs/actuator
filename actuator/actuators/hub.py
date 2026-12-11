@@ -97,8 +97,21 @@ def _card(run_dir: Path, repo_id: str, *, adapter: bool = False, held: bool = Fa
     from actuator.audit.receipt import read_receipt, verify_receipt
     from actuator.recipes.schema import hub_source
 
-    document = read_receipt(run_dir)
-    _, problems = verify_receipt(run_dir, document)
+    receipt_dir = run_dir
+    if not (receipt_dir / "receipt.json").is_file() and (
+        receipt_dir / "against-1" / "receipt.json"
+    ).is_file():
+        receipt_dir = receipt_dir / "against-1"
+    if not (receipt_dir / "receipt.json").is_file():
+        data = ModelCardData(
+            library_name="peft" if adapter else "transformers",
+            tags=["actuator", *(["lora"] if adapter else []), "convert"],
+        )
+        body = _HELD if held else "Converted with Actuator."
+        return f"---\n{data.to_yaml()}\n---\n\n# {repo_id.split('/')[-1]}\n\n{body}\n"
+
+    document = read_receipt(receipt_dir)
+    _, problems = verify_receipt(receipt_dir, document)
     run = document.get("run") or {}
     name, revision = hub_source(str(run.get("model", "")))
     base = None if not name or Path(name).expanduser().is_dir() else name  # TRL's rule

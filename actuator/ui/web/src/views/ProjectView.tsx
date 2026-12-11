@@ -4,14 +4,20 @@
 import { useMemo, useState } from "react";
 import { IconChevronDown, IconMore } from "../components/Icons";
 import { Menu, useMenu, type MenuEntry } from "../components/Menu";
+import { judgesCopy, pipelineRoot } from "../compress";
 import { useApp, usePrimary } from "../context";
 import { PathAction } from "../components/PathAction";
-import { canReveal, REVEAL_LABEL, revealOrCopy } from "../desktop";
+import { DownloadButton } from "../components/Download";
+import { filesHere, REVEAL_LABEL, revealOrCopy } from "../desktop";
 import { emptyDraft } from "../draft";
 import { busyForRemoval, isLeftover, KIND_WORDS, projectRuns, readRun, runName } from "../run";
 import { formatBytes, formatWhen, modelShort, took } from "../strings";
 import type { JobSummary, RunKind } from "../types";
 import { exportLabel } from "./ExportView";
+import { CONVERT_TITLE } from "./ConvertSetupView";
+
+/** The kind of a comparison of a smaller copy with its full model. */
+const CHECKED_COPY = "Smaller copy checked";
 
 type SortKey = "run" | "result" | "better" | "started" | "took";
 
@@ -27,13 +33,18 @@ const NEW_RUN_KINDS: [RunKind, string][] = [
   ["search", "Search"],
   ["eval", "Judge on Another Test"],
   ["merge", "Merge Models"],
+  ["steer", "Concept Steering"],
   ["abliterate", "Remove Refusals"],
+  ["convert", CONVERT_TITLE],
   ["recipe", "Run a Recipe File"],
+  ["compress", "Shrink a Model"],
 ];
 
 /** Project overview: best run summary and a sortable table of all runs. */
 export function ProjectView({ project }: { project: string }) {
-  const { jobs, projects, go, openRun, trainAgain, removeRun, startDraft, everySetting, say, settings } = useApp();
+  const { client, jobs, projects, go, openRun, trainAgain, removeRun, startDraft, everySetting, say, settings } = useApp();
+  // Show in Finder where the run's folder is on this computer; else Copy Folder Path.
+  const here = filesHere(client.connection.mode);
   const allowAbliteration = settings?.allow_abliteration?.value === true;
   const summary = projects.find((p) => p.name === project) ?? null;
   const runs = useMemo(() => projectRuns(jobs, project), [jobs, project]);
@@ -95,9 +106,9 @@ export function ProjectView({ project }: { project: string }) {
     return [
       { label: "Open", run: () => openRun(job) },
       { label: "Chat", disabled: !r.hasModel, run: () => go({ to: "run", jobId: job.id, stage: "chat" }) },
-      { label: "Export…", disabled: !r.hasModel, run: () => go({ to: "run", jobId: job.id, stage: "export" }) },
+      { label: "Export…", disabled: !r.canExport, run: () => go({ to: "run", jobId: job.id, stage: "export" }) },
       { label: "Train Again", disabled: !(["train", "recipe"].includes(job.kind) && r.phase === "ended"), run: () => trainAgain(job) },
-      { label: canReveal ? REVEAL_LABEL : "Copy Folder Path", run: () => revealOrCopy(job.report, say) },
+      { label: here ? REVEAL_LABEL : "Copy Folder Path", run: () => revealOrCopy(job.report, here, say) },
       "separator",
       {
         label: "Remove…",
@@ -190,7 +201,14 @@ export function ProjectView({ project }: { project: string }) {
             <tbody>
               {sorted.map((job) => {
                 const r = readRun(job);
-                const req = (job.request || {}) as Record<string, unknown>;
+                // A resumed pipeline started from its first run's model; a check, from the full model it compared with.
+                const req = ((pipelineRoot(job, jobs) ?? job).request || {}) as Record<string, unknown>;
+                const startedFrom = typeof req.model === "string" ? req.model : judgesCopy(job) && typeof req.against === "string" ? req.against : null;
+                // A model one of this project's runs kept reads as that run.
+                const fromRun = (path: string) => {
+                  const maker = jobs.find((j) => j.report === path);
+                  return maker ? runName(maker) : null;
+                };
                 const isChecked = checked.includes(job.id);
                 return (
                   <tr
@@ -221,8 +239,14 @@ export function ProjectView({ project }: { project: string }) {
                     <td className="num mono">{r.counts && r.outcome !== "generation_warning" ? r.counts.better : ""}</td>
                     <td className="num mono">{r.counts && r.outcome !== "generation_warning" ? r.counts.same : ""}</td>
                     <td className="num mono">{r.counts && r.outcome !== "generation_warning" ? r.counts.worse : ""}</td>
-                    <td className="truncate">{typeof req.model === "string" ? modelShort(req.model) : ""}</td>
-                    <td>{KIND_WORDS[job.kind] ?? job.kind}</td>
+                    <td className="truncate">{startedFrom ? (fromRun(startedFrom) ?? modelShort(startedFrom)) : ""}</td>
+                    <td>
+                      {judgesCopy(job)
+                        ? CHECKED_COPY
+                        : job.kind === "resume" && pipelineRoot(job, jobs)
+                          ? `${KIND_WORDS.pipeline}, resumed`
+                          : KIND_WORDS[job.kind] ?? job.kind}
+                    </td>
                     <td>{formatWhen(job.created_at)}</td>
                     <td>{took(job.started_at, job.finished_at)}</td>
                     <td className="col-menu" onClick={(e) => e.stopPropagation()}>
@@ -253,7 +277,7 @@ export function ProjectView({ project }: { project: string }) {
           <div className="list">
             {leftovers.map((j) => {
               const r = readRun(j);
-              const what = j.kind === "eval" ? KIND_WORDS.eval : exportLabel(j, []);
+              const what = judgesCopy(j) ? CHECKED_COPY : j.kind === "eval" ? KIND_WORDS.eval : exportLabel(j, []);
               return (
                 <div key={j.id} className="list-row">
                   <button type="button" className="list-main link-row" onClick={() => openRun(j)}>
@@ -264,6 +288,7 @@ export function ProjectView({ project }: { project: string }) {
                     {[j.artifact?.size_bytes != null ? formatBytes(j.artifact.size_bytes) : null, formatWhen(j.created_at)].filter(Boolean).join(" · ")}
                   </span>
                   {j.artifact?.path && <PathAction path={j.artifact.path} onError={(text) => say(text)} />}
+                  <DownloadButton job={j} />
                   <button
                     type="button"
                     className="btn btn-sm"

@@ -4,8 +4,9 @@ build-backend = "hatchling.build"
 
 [project]
 name = "actuator-train"
-version = "0.2.5"
+version = "0.3.0"
 description = "Fine-tune a language model on your own data, on your own machine, and find out whether it got better."
+readme = "README.md"
 # Pure Apache-2.0 core package. Actuator Studio and its server (actuator/server/,
 # actuator/ui/static/) ship separately in `actuator-studio` (AGPL-3.0-only), pulled in by `[app]`.
 license = "Apache-2.0"
@@ -31,7 +32,7 @@ dev = [
 ]
 # Actuator Studio web UI and local Job API server (`actuator ui`, `actuator serve`; AGPL-3.0-only).
 app = [
-  "actuator-studio==0.2.5",
+  "actuator-studio==0.3.0",
 ]
 # Core PyTorch + Transformers + TRL training and chat stack.
 trl = [
@@ -103,11 +104,18 @@ merge = [
 ]
 # Quantized vLLM serving export (`actuator export --vllm` via llm-compressor).
 vllm-export = [
-  "llmcompressor>=0.14",
+  "llmcompressor>=0.15,<0.16",
 ]
 # PDF, Word, and office document extraction (`actuator data generate --documents`).
 documents = [
   "markitdown[docx,pdf]>=0.1.9,<0.2",
+]
+# Scientific RL verifiers (SymPy symbolic math, Pint SI units, RDKit chemistry, SciPy).
+science = [
+  "sympy>=1.13,<2",
+  "pint>=0.24,<1",
+  "rdkit>=2024.9",
+  "scipy>=1.14,<2",
 ]
 
 [project.scripts]

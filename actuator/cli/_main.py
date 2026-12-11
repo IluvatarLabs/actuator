@@ -26,13 +26,15 @@ import sys
 import tempfile
 import time
 import traceback
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any, NoReturn
 
 from actuator.cli import agent_docs as agent_docs_cli
 from actuator.cli import artifact as artifact_cli
 from actuator.cli import chat as chat_cli
+from actuator.cli import compress as compress_cli
+from actuator.cli import diff_cli, steer_cli
 from actuator.cli._render import (
     explain_plain,
     labelled,
@@ -43,9 +45,11 @@ from actuator.cli._render import (
 )
 from actuator.data import cli as data_cli
 from actuator.data import rows
-from actuator.doors import abliterate_cli, merge_cli
+from actuator.doors import abliterate_cli, convert_cli, merge_cli
 from actuator.errors import (
+    OUT_OF_MEMORY,
     ActuatorRefusal,
+    as_refusal,
     install_command,
     own_refusal_file,
     plain_error,
@@ -53,6 +57,7 @@ from actuator.errors import (
     relay_refusal,
     write_refusal,
 )
+
 
 def _load_optional_cli(
     module_name: str,
@@ -174,7 +179,11 @@ PRIMARY_COMMANDS: tuple[tuple[str, str], ...] = (
 """The 10 primary CLI verbs shown up front in ``actuator --help``."""
 
 MORE_COMMANDS: tuple[tuple[str, str], ...] = (
+    (convert_cli.COMMAND, convert_cli.HELP),
     (abliterate_cli.COMMAND, abliterate_cli.HELP),
+    (steer_cli.COMMAND, steer_cli.HELP),
+    (diff_cli.COMMAND, diff_cli.HELP),
+    (compress_cli.COMMAND, compress_cli.HELP),
     (data_cli.COMMAND, data_cli.HELP),
     (serve_cli.COMMAND, serve_cli.HELP),
     ("stop", "ask a running job to stop after the current step, keep its model, and judge it"),
@@ -210,8 +219,146 @@ class _GroupedHelpFormatter(argparse.HelpFormatter):
         return super()._format_action(action)
 
 
+_CANARY_ZERO_ARG_FLAGS: frozenset[str] = frozenset(
+    {
+        "-h",
+        "--help",
+        "-V",
+        "--version",
+        "-v",
+        "--verbose",
+        "--dry-run",
+        "--json",
+        "--no-eval",
+        "--verify-export",
+        "--strict-gate",
+        "--safety-canary",
+        "--overwrite",
+        "--preserve-safety",
+        "--early-stop",
+        "--full-finetuning",
+        "--no-cache",
+    }
+)
+
+
+def _looks_like_data_spec(token: str) -> bool:
+    """Whether ``token`` looks like a local path, Hub repo id, or prefixed data/env spec."""
+    if any(ch in token for ch in ("/", "\\", ".", ":")):
+        return True
+    try:
+        return Path(token).expanduser().exists()
+    except OSError:
+        return False
+
+
+def preprocess_canary_argv(
+    argv: Sequence[str] | None,
+    *,
+    zero_arg_flags: frozenset[str] | None = None,
+) -> list[str] | None:
+    """Guard positional ``DATA`` / ``RECIPE`` arguments after ``--canary``.
+
+    Only rewrites ``['--canary', tok]`` to ``['--canary=general', tok]`` when:
+    1. No positional ``DATA``/``RECIPE`` argument has been seen yet for ``train``/``run``;
+    2. ``tok`` is NOT a valid comma-separated canary suite spec (``general``, ``science``,
+       ``safety``); and
+    3. ``tok`` looks like a file/path/Hub/env spec (exists on disk or contains ``/``, ``\\``,
+       ``.``, or ``:``).
+
+    Otherwise ``tok`` remains attached to ``--canary`` so typos like
+    ``actuator train data.jsonl --canary scince`` are refused loudly by
+    :func:`actuator.eval.spec.normalize_canary_suites`.
+    """
+    if argv is None:
+        return None
+    from actuator.eval.spec import is_canary_suite_spec
+
+    items = list(argv)
+    if "--canary" not in items:
+        return items
+    first_pos_idx = next((idx for idx, tok in enumerate(items) if not tok.startswith("-")), None)
+    if first_pos_idx is None or items[first_pos_idx] not in ("train", "run"):
+        return items
+
+    flag_zero = zero_arg_flags if zero_arg_flags is not None else _CANARY_ZERO_ARG_FLAGS
+    out: list[str] = []
+    i = 0
+    end_of_opts = False
+    seen_positional = False
+    while i < len(items):
+        tok = items[i]
+        if i <= first_pos_idx:
+            out.append(tok)
+            i += 1
+            continue
+        if tok == "--":
+            end_of_opts = True
+            out.append(tok)
+            i += 1
+            continue
+        if not end_of_opts and tok == "--canary":
+            nxt = items[i + 1] if i + 1 < len(items) else None
+            if (
+                not seen_positional
+                and nxt is not None
+                and not nxt.startswith("-")
+                and not is_canary_suite_spec(nxt)
+                and _looks_like_data_spec(nxt)
+            ):
+                out.append("--canary=general")
+                i += 1
+                continue
+            out.append(tok)
+            if nxt is not None and not nxt.startswith("-"):
+                out.append(nxt)
+                i += 2
+                continue
+            i += 1
+            continue
+        if not end_of_opts and tok.startswith("-"):
+            out.append(tok)
+            if (
+                "=" not in tok
+                and tok not in flag_zero
+                and i + 1 < len(items)
+                and not items[i + 1].startswith("-")
+            ):
+                # Consume this option's value token so it is not mistaken for positional DATA.
+                out.append(items[i + 1])
+                i += 2
+                continue
+            i += 1
+            continue
+        seen_positional = True
+        out.append(tok)
+        i += 1
+    return out
+
+
 class _Parser(argparse.ArgumentParser):
-    """argparse subclass that records usage refusals alongside every other exit-2 refusal."""
+    """argparse subclass that records usage refusals and guards positional args after ``--canary``."""
+
+    def _zero_arg_flags_for(self, subcommand: str | None) -> frozenset[str]:
+        if subcommand is None or self._subparsers is None:
+            return _CANARY_ZERO_ARG_FLAGS
+        for action in self._subparsers._group_actions:
+            choices = getattr(action, "choices", None)
+            if isinstance(choices, Mapping) and subcommand in choices:
+                sub = choices[subcommand]
+                flags = {
+                    opt
+                    for opt, act in getattr(sub, "_option_string_actions", {}).items()
+                    if act.nargs == 0
+                }
+                return _CANARY_ZERO_ARG_FLAGS | frozenset(flags)
+        return _CANARY_ZERO_ARG_FLAGS
+
+    def parse_known_args(self, args: Sequence[str] | None = None, namespace: Any = None) -> Any:
+        raw = sys.argv[1:] if args is None else args
+        subcmd = next((tok for tok in raw if not tok.startswith("-")), None) if raw else None
+        guarded = preprocess_canary_argv(raw, zero_arg_flags=self._zero_arg_flags_for(subcmd))
+        return super().parse_known_args(guarded, namespace)
 
     def error(self, message: str) -> NoReturn:
         _record(ActuatorRefusal(f"{self.prog}: error: {message}"))
@@ -225,12 +372,13 @@ def _add_v2_execution_flags(parser: argparse.ArgumentParser, *, is_train: bool) 
         "--eval",
         dest="eval",
         default=DEFAULT_EVAL_MODE if is_train else None,
-        metavar="{fast,strict,none}",
+        metavar="{fast,strict,none,safety,epistemic}",
         help=(
             "evaluation mode: fast (default: 1-process in-memory adapter-toggled scoring + "
             "greedy EOS/loop check), strict (fresh-process verification of serialized export "
-            "bytes), none (skip eval, train on 100%% of rows), or judge:<model> (blind A/B "
-            "pairwise LLM judge)"
+            "bytes), none (skip eval, train on 100%% of rows), safety (paired 2x2 refusal + "
+            "over-refusal calibration), epistemic (abstention + MCQ calibration), or "
+            "judge:<model> (blind A/B pairwise LLM judge)"
             + (
                 "; train also accepts heldout or a probe pack, or lm-eval:<task>, which only the "
                 "strict check scores, so it runs that check"
@@ -266,11 +414,20 @@ def _add_v2_execution_flags(parser: argparse.ArgumentParser, *, is_train: bool) 
     )
     eval_group.add_argument(
         "--canary",
-        action="store_true",
+        nargs="?",
+        const="general",
+        default=None,
+        metavar="{general,science,safety}",
         help=(
-            "run the 48-prompt general-capability forgetting canary alongside held-out eval "
-            "(the default check, --eval fast, alone scores it)"
+            "run built-in forgetting canary suite(s) alongside held-out eval: general (default "
+            "when bare --canary), science, safety, or comma-separated (e.g. general,science); "
+            "the default check (--eval fast) alone scores it"
         ),
+    )
+    eval_group.add_argument(
+        "--safety-canary",
+        action="store_true",
+        help="run the paired 2x2 safety refusal + benign over-refusal + harmless KL calibration audit",
     )
     eval_group.add_argument(
         "--judge",
@@ -307,6 +464,37 @@ def _add_v2_execution_flags(parser: argparse.ArgumentParser, *, is_train: bool) 
         default=None,
         metavar="FLOAT",
         help="multiplicative dual controller steering KL divergence toward TARGET",
+    )
+    ctrl.add_argument(
+        "--adaptive-kl-ema",
+        type=float,
+        default=None,
+        metavar="FLOAT",
+        help="EMA smoothing alpha for --adaptive-kl (default: 0.25)",
+    )
+    ctrl.add_argument(
+        "--adaptive-kl-factor",
+        type=float,
+        default=None,
+        metavar="FLOAT",
+        help="multiplicative damping factor (> 1.0) for --adaptive-kl (default: 1.15)",
+    )
+    ctrl.add_argument(
+        "--preserve-safety",
+        action="store_true",
+        help="interleave Safe-SFT safety KL anchoring during training and run the paired safety audit",
+    )
+    ctrl.add_argument(
+        "--safety-data",
+        type=str,
+        default=None,
+        metavar="FILE",
+        help="custom safety anchor JSONL/JSON dataset for --preserve-safety",
+    )
+    ctrl.add_argument(
+        "--agem",
+        action="store_true",
+        help="project conflicting task gradients orthogonal to the KL/retain anchor (A-GEM)",
     )
     ctrl.add_argument(
         "--early-stop",
@@ -409,7 +597,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--goal",
         choices=goals,
         default="auto",
-        help="auto (default) detects method from data: preference -> DPO, labels -> KTO, prompts -> GRPO, else SFT",
+        help="auto (default) detects method from data: preference -> DPO, labels -> KTO, prompts -> GRPO, else SFT; circuit-breaker hardens safety guardrails",
+    )
+    train.add_argument(
+        "--method",
+        choices=goals,
+        default=None,
+        help="ergonomic alias for --goal (e.g. --method circuit-breaker)",
     )
     train.add_argument(
         "--recipe",
@@ -478,6 +672,29 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="NAME",
         help="branch this run into <report>/NAME instead of reusing the directory",
     )
+    run.add_argument(
+        "--model",
+        default=None,
+        metavar="MODEL",
+        help="for pipeline recipes: override the recipe's input model directory or Hub ID",
+    )
+    run.add_argument(
+        "--data",
+        default=None,
+        metavar="FILE",
+        help="for pipeline recipes: override calibration_data",
+    )
+    run.add_argument(
+        "--eval-data",
+        default=None,
+        metavar="FILE",
+        help="for pipeline recipes: override eval_data",
+    )
+    run.add_argument(
+        "--export-anyway",
+        action="store_true",
+        help="for pipeline recipes: allow consuming a model whose run gate blocked export",
+    )
     _add_v2_execution_flags(run, is_train=False)
 
     chat_cli.add_arguments(sub.add_parser(chat_cli.COMMAND, help=help_of[chat_cli.COMMAND]))
@@ -494,9 +711,11 @@ def build_parser() -> argparse.ArgumentParser:
     recipes_list = recipes_sub.add_parser("list", help="list production YAML recipes in the catalog")
     recipes_list.add_argument(
         "--category",
+        "--tag",
+        dest="category",
         default=None,
         metavar="CAT",
-        help="filter by category (sft, vision, preference, rl, distill)",
+        help="filter by category (sft, vision, preference, rl, distill, science, compress)",
     )
     recipes_list.add_argument("--json", dest="as_json", action="store_true", help="emit JSON")
     recipes_fetch = recipes_sub.add_parser("fetch", help="print or copy a catalog YAML recipe")
@@ -510,8 +729,16 @@ def build_parser() -> argparse.ArgumentParser:
     doctor.add_argument("--json", dest="as_json", action="store_true", help="emit JSON")
 
     # ------------------------------------------------------------------ More Commands
+    convert = sub.add_parser(convert_cli.COMMAND, help=help_of[convert_cli.COMMAND])
+    convert_cli.add_arguments(convert)
     abliterate = sub.add_parser(abliterate_cli.COMMAND, help=help_of[abliterate_cli.COMMAND])
     abliterate_cli.add_arguments(abliterate)
+    steer = sub.add_parser(steer_cli.COMMAND, help=help_of[steer_cli.COMMAND])
+    steer_cli.add_arguments(steer)
+    diff = sub.add_parser(diff_cli.COMMAND, help=help_of[diff_cli.COMMAND])
+    diff_cli.add_arguments(diff)
+    compress = sub.add_parser(compress_cli.COMMAND, help=help_of[compress_cli.COMMAND])
+    compress_cli.add_arguments(compress)
     data = sub.add_parser(data_cli.COMMAND, help=help_of[data_cli.COMMAND])
     data_cli.add_arguments(data)
     serve = sub.add_parser(serve_cli.COMMAND, help=help_of[serve_cli.COMMAND])
@@ -532,6 +759,11 @@ def build_parser() -> argparse.ArgumentParser:
     resume.add_argument("run", metavar="RUN", help="directory of an interrupted run")
     resume.add_argument("--out", default=None, metavar="DIR", help="output directory (default: RUN-resumed)")
     resume.add_argument("--overwrite", action="store_true", help="reuse/replace existing --out directory")
+    resume.add_argument(
+        "--export-anyway",
+        action="store_true",
+        help="continue a pipeline past a train stage whose Ship-Gate held back export",
+    )
     resume.add_argument("--gpus", type=int, default=None, metavar="N", help="train on N GPUs")
 
     explain = sub.add_parser("explain", help=help_of["explain"])
@@ -545,6 +777,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     validate = sub.add_parser("validate", help=help_of["validate"])
     validate.add_argument("recipe", help="path to a recipe YAML")
+    validate.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="emit JSON (ok, valid, errors, warnings, summary, refused), the shape of the app "
+        "server's POST /v0/validate; a refusal is JSON too, with exit code 2",
+    )
 
     search_cli = _search_cli()
     search = sub.add_parser("search", help=help_of["search"])
@@ -572,7 +811,7 @@ def build_parser() -> argparse.ArgumentParser:
         (train, f"print every detail instead of the short account: {every}"),
         (run, f"print every detail instead of the short account: {every}"),
         (resume, f"print every detail instead of the short account: {every}"),
-        (validate, "also print the parsed recipe document"),
+        (validate, "also print the parsed recipe document (with --json: as its parsed key)"),
         (explain, "also print each evidence bundle's comparison details"),
     ):
         p.add_argument("-v", "--verbose", action="store_true", help=effect)
@@ -587,7 +826,7 @@ def resolve_eval_flags(args: Any) -> tuple[str, str | None, str | None]:
     (``adapters/trl/measure._lm_eval``); ``canary`` is refused, being asked for by itself
     (``--canary``).
     """
-    from actuator.eval.spec import CANARY, canary_as_check, lm_eval_task
+    from actuator.eval.spec import CANARY, EPISTEMIC, SAFETY, canary_as_check, lm_eval_task
 
     on_run = getattr(args, "command", None) == "run"
     ends = "Nothing was run." if on_run else "Nothing was written."
@@ -643,6 +882,13 @@ def resolve_eval_flags(args: Any) -> tuple[str, str | None, str | None]:
         return "fast", judge_model, "heldout"
     if text == "heldout":
         return "fast", explicit_judge, "heldout"
+    eval_tokens = [tok.strip().lower() for tok in text.split(",") if tok.strip()]
+    if eval_tokens and all(tok in (SAFETY, EPISTEMIC) for tok in eval_tokens):
+        if SAFETY in eval_tokens:
+            args.safety_audit = True
+        if EPISTEMIC in eval_tokens:
+            args.epistemic = True
+        return "fast", explicit_judge, "heldout"
     if text == CANARY:
         raise ActuatorRefusal(
             f"{canary_as_check('--eval', 'pass --canary instead, and the default check makes it')} "
@@ -652,7 +898,8 @@ def resolve_eval_flags(args: Any) -> tuple[str, str | None, str | None]:
         return "strict", explicit_judge, text
     if on_run:
         raise ActuatorRefusal(
-            f"--eval {text!r} is not supported by `actuator run`; use fast, strict, none, or judge:<model>."
+            f"--eval {text!r} is not supported by `actuator run`; use fast, strict, none, safety, "
+            f"epistemic, or judge:<model>."
         )
     # A probe pack on `train`
     return "fast", explicit_judge, text
@@ -677,22 +924,62 @@ def _typed_mode(args: Any) -> str | None:
 
 
 def _refuse_unscored_canary(args: Any, eval_mode: str) -> None:
-    """``train``'s ``--canary`` beside a check that does not score it, refused as typed before
-    anything is read (:func:`actuator.eval.spec.canary_unscored`)."""
-    from actuator.eval.spec import canary_unscored
-
-    if not getattr(args, "canary", False):
-        return
-    typed = _typed_mode(args) or f"--eval {eval_mode}"
-    refusal = canary_unscored(
-        "--canary",
-        eval_mode,
-        typed,
-        leave_mode=f"Leave out {typed}",
-        leave_canary="leave out --canary",
+    """``train``'s ``--canary`` / ``--safety-canary`` / ``--preserve-safety`` / ``--eval safety|epistemic``
+    beside a check that does not score it, refused as typed before anything is read."""
+    from actuator.eval.spec import (
+        eval_unscored,
+        format_canary_suites,
+        normalize_canary_suites,
     )
-    if refusal is not None:
-        raise ActuatorRefusal(f"{refusal} Nothing was written.")
+
+    suites = normalize_canary_suites(getattr(args, "canary", None))
+    typed = _typed_mode(args) or f"--eval {eval_mode}"
+    if suites:
+        c_flag = format_canary_suites(suites)
+        refusal = eval_unscored(
+            "canary check",
+            c_flag,
+            eval_mode,
+            typed,
+            leave_mode=f"Leave out {typed}",
+            leave_check=f"leave out {c_flag}",
+        )
+        if refusal is not None:
+            raise ActuatorRefusal(f"{refusal} Nothing was written.", code="canary_unscored")
+    safety_asked = (
+        bool(getattr(args, "safety_canary", False))
+        or bool(getattr(args, "preserve_safety", False))
+        or bool(getattr(args, "safety_audit", False))
+    )
+    if safety_asked:
+        s_flag = (
+            "--safety-canary"
+            if getattr(args, "safety_canary", False)
+            else "--preserve-safety"
+            if getattr(args, "preserve_safety", False)
+            else "--eval safety"
+        )
+        refusal = eval_unscored(
+            "safety calibration check",
+            s_flag,
+            eval_mode,
+            typed,
+            leave_mode=f"Leave out {typed}",
+            leave_check=f"leave out {s_flag}",
+        )
+        if refusal is not None:
+            raise ActuatorRefusal(f"{refusal} Nothing was written.", code="canary_unscored")
+    if getattr(args, "epistemic", False):
+        refusal = eval_unscored(
+            "epistemic calibration check",
+            "--eval epistemic",
+            eval_mode,
+            typed,
+            leave_mode=f"Leave out {typed}",
+            leave_check="leave out --eval epistemic",
+        )
+        if refusal is not None:
+            raise ActuatorRefusal(f"{refusal} Nothing was written.", code="canary_unscored")
 
 
 def parse_control_flags(
@@ -710,8 +997,25 @@ def parse_control_flags(
     preserve_kl = getattr(args, "preserve_kl", None)
     replay_mix = getattr(args, "replay_mix", None)
     adaptive_kl = getattr(args, "adaptive_kl", None)
+    adaptive_kl_ema = getattr(args, "adaptive_kl_ema", None)
+    adaptive_kl_factor = getattr(args, "adaptive_kl_factor", None)
+    preserve_safety = bool(getattr(args, "preserve_safety", False))
+    safety_data = getattr(args, "safety_data", None)
+    agem = bool(getattr(args, "agem", False))
 
-    if preserve_kl is None and replay_mix is None and adaptive_kl is None:
+    if safety_data is not None and not preserve_safety:
+        raise ActuatorRefusal(
+            "--safety-data requires --preserve-safety. Pass --preserve-safety or leave out --safety-data."
+        )
+    if (
+        preserve_kl is None
+        and replay_mix is None
+        and adaptive_kl is None
+        and adaptive_kl_ema is None
+        and adaptive_kl_factor is None
+        and not preserve_safety
+        and not agem
+    ):
         return None
     recipe_control: dict[str, Any] = {}
     if base:
@@ -729,6 +1033,16 @@ def parse_control_flags(
                 f"--preserve-kl must be a finite number >= 0, got {preserve_kl!r}."
             )
         preserve["kl_coef"] = float(preserve_kl)
+
+    if preserve_safety:
+        preserve["safety_anchor"] = True
+        if safety_data is not None:
+            s_path = Path(str(safety_data)).expanduser()
+            if not s_path.is_file():
+                raise ActuatorRefusal(
+                    f"--safety-data {safety_data}: file not found. Provide an existing JSONL or JSON file."
+                )
+            preserve["safety_dataset"] = str(s_path.resolve())
 
     if replay_mix is not None:
         raw = str(replay_mix).strip()
@@ -757,6 +1071,9 @@ def parse_control_flags(
         preserve["replay_dataset"] = replay_path
         cfg["replay_dataset"] = replay_path
 
+    if agem:
+        preserve["project_conflicts"] = True
+
     if preserve:
         cfg["preserve"] = preserve
 
@@ -766,6 +1083,22 @@ def parse_control_flags(
                 f"--adaptive-kl must be a finite number >= 0, got {adaptive_kl!r}."
             )
         cfg["adaptive_kl"] = {"target": float(adaptive_kl)}
+    if adaptive_kl_ema is not None:
+        if not math.isfinite(adaptive_kl_ema) or not (0.0 < adaptive_kl_ema <= 1.0):
+            raise ActuatorRefusal(
+                f"--adaptive-kl-ema must be in (0, 1], got {adaptive_kl_ema!r}."
+            )
+        if adaptive_kl is None and not isinstance(recipe_control.get("adaptive_kl"), Mapping):
+            raise ActuatorRefusal("--adaptive-kl-ema requires --adaptive-kl TARGET.")
+        cfg.setdefault("adaptive_kl", {})["ema_alpha"] = float(adaptive_kl_ema)
+    if adaptive_kl_factor is not None:
+        if not math.isfinite(adaptive_kl_factor) or adaptive_kl_factor <= 1.0:
+            raise ActuatorRefusal(
+                f"--adaptive-kl-factor must be a finite number > 1.0, got {adaptive_kl_factor!r}."
+            )
+        if adaptive_kl is None and not isinstance(recipe_control.get("adaptive_kl"), Mapping):
+            raise ActuatorRefusal("--adaptive-kl-factor requires --adaptive-kl TARGET.")
+        cfg.setdefault("adaptive_kl", {})["factor"] = float(adaptive_kl_factor)
     # An adaptive controller starts the KL weight it steers (control.attach_control): from
     # --preserve-kl where that is typed, else from the recipe's own start, else from the
     # recipe's KL weight, else 0.05.
@@ -870,7 +1203,11 @@ def _command(argv: list[str] | None) -> int:
         merge_cli.COMMAND: merge_cli.run,
         "recipes": _cmd_recipes,
         "doctor": _cmd_doctor,
+        convert_cli.COMMAND: convert_cli.run,
         abliterate_cli.COMMAND: abliterate_cli.run,
+        steer_cli.COMMAND: steer_cli.run,
+        diff_cli.COMMAND: diff_cli.run,
+        compress_cli.COMMAND: compress_cli.run,
         "data": data_cli.run,
         "serve": serve_cli.run,
         "stop": _cmd_stop,
@@ -887,6 +1224,7 @@ def _command(argv: list[str] | None) -> int:
             for line in render_refusal(exc, verbose=verbose):
                 print(line, file=sys.stderr)
             _record(exc)
+            _kept_after_out_of_memory(args, exc)
             return EXIT_REFUSED
         except (KeyboardInterrupt, SystemExit):
             raise
@@ -899,6 +1237,7 @@ def _command(argv: list[str] | None) -> int:
                     traceback.print_exc()
                 print(f"error: {plain}", file=sys.stderr)
                 _record(exc)
+                _kept_after_out_of_memory(args, exc)
                 return EXIT_REFUSED
             traceback.print_exc()
             print(
@@ -915,6 +1254,8 @@ def _command(argv: list[str] | None) -> int:
                 file=sys.stderr,
             )
             return EXIT_CRASH
+        if code == EXIT_REFUSED:
+            _kept_after_out_of_memory(args, None)
         return code
     except KeyboardInterrupt:
         if args.command not in _STOPPED_BY_CTRL_C:
@@ -990,22 +1331,9 @@ def _stopped(args: Any) -> list[str]:
         what = "before training's first steps were counted; no model was saved"
     else:
         what = "before training began; no model was saved"
-    origin = (
-        _last_checkpoint(Path(args.run) / launch.CHECKPOINTS_DIR)
-        if args.command == "resume"
-        else None
-    )
-    if checkpoint is not None:
-        at = checkpoint.name.split("-")[-1]
-        kept = f"{folder}, and its checkpoint at step {at}"
-        if (folder / _RECIPE_FILENAME).is_file():
-            then = f"actuator resume {folder}   (trains on from step {at})"
-        else:
-            then = f"{_resume_by_recipe(args.recipe, checkpoint.resolve())} (it trains on from step {at})"
-    elif origin is not None:
-        at = origin.name.split("-")[-1]
-        kept = f"{folder}, with no checkpoint of its own; {args.run} keeps its checkpoint at step {at}"
-        then = f"actuator resume {args.run}   (trains on from step {at})"
+    carried = _carries_on(args, folder, checkpoint)
+    if carried is not None:
+        kept, then = carried
     else:
         written = folder / _RECIPE_FILENAME
         if not written.is_file() and args.command == "run":
@@ -1030,6 +1358,103 @@ def _stopped(args: Any) -> list[str]:
             else "start over: the same command, with --overwrite or a new --out"
         )
     return [*labelled("Stopped", [what]), *labelled("Kept", [kept]), *labelled("Next", [then])]
+
+
+def _carries_on(args: Any, folder: Path, checkpoint: Path | None) -> tuple[str, str] | None:
+    """``(kept, next)`` where the run in ``folder`` can be trained on: from ``checkpoint``, its
+    own newest whole one (:func:`_resumes_from`); else, for ``resume``, from the run it resumed,
+    which keeps its own; ``None`` where neither has one."""
+    from actuator.cli import launch
+
+    if checkpoint is not None:
+        return _resumes_from(args, folder, checkpoint)
+    if args.command != "resume":
+        return None
+    origin = _last_checkpoint(Path(args.run) / launch.CHECKPOINTS_DIR)
+    if origin is None:
+        return None
+    at = origin.name.split("-")[-1]
+    return (
+        f"{folder}, with no checkpoint of its own; {args.run} keeps its checkpoint at step {at}",
+        f"actuator resume {args.run}{_offloaded(args)}   (trains on from step {at})",
+    )
+
+
+def _resumes_from(args: Any, folder: Path, checkpoint: Path) -> tuple[str, str]:
+    """``(kept, next)`` for the run in ``folder`` that holds the whole ``checkpoint``: what is
+    kept, and the command that trains on from it (``actuator resume`` where the run wrote its
+    recipe, else the recipe's own key to set), with ``--fsdp-offload`` where this command had
+    it (:func:`_offloaded`)."""
+    at = checkpoint.name.split("-")[-1]
+    kept = f"{folder}, and its checkpoint at step {at}"
+    offload = _offloaded(args)
+    if (folder / _RECIPE_FILENAME).is_file():
+        return kept, f"actuator resume {folder}{offload}   (trains on from step {at})"
+    then = _resume_by_recipe(args.recipe, checkpoint.resolve())
+    return kept, f"{then}{' and' if offload else ''}{offload} (it trains on from step {at})"
+
+
+def _offloaded(args: Any) -> str:
+    """``" --fsdp-offload"`` where this command had it, else ``""``: the recipe a run writes does
+    not hold it (the launch reads it from the command line, ``launch._accelerate_config``), and
+    its FSDP checkpoint resumes only under FSDP (transformers 5.17.0 refuses one otherwise,
+    ``Trainer._load_from_checkpoint``), so the command that trains on from it gives it again."""
+    return " --fsdp-offload" if getattr(args, "fsdp_offload", False) else ""
+
+
+def _kept_after_out_of_memory(args: Any, exc: BaseException | None) -> None:
+    """Where ``train``, ``run`` or ``resume`` ended out of memory with no receipt and a checkpoint
+    saved in full (its own; for ``resume`` without one, the run it resumed), what is kept and the
+    command that trains on from it, on stderr under the refusal: the lines Ctrl-C gives
+    (:func:`_carries_on`). That command resumes with the run's own settings and data order, so it
+    carries on where the memory ran short only once more is free (something else was using it);
+    the second line says what to do where it runs out again: train again with less, which starts
+    over. ``exc`` is the failure this process raised (one process, or the Mac engine's); ``None``
+    after a launched training stage refused (``code`` 2), whose sentence it recorded in the run's
+    folder (``pipeline.REFUSED_FILE``). Said by the command the person ran, never by a launched
+    process, so once."""
+    from actuator.cli import launch
+
+    folder = getattr(args, "claimed", None)
+    if (
+        args.command not in _STOPPED_BY_CTRL_C
+        or launch.inside_launch()
+        or not isinstance(folder, Path)
+        or not folder.is_dir()
+        or (folder / "receipt.json").is_file()
+    ):
+        return
+    if exc is not None:
+        refusal = as_refusal(exc)
+        if refusal is None or refusal.code != "out_of_memory":
+            return
+        mac = refusal.facts.get("device") == "mps"
+    else:
+        from actuator.recipes.pipeline import REFUSED_FILE
+
+        try:
+            said = (folder / REFUSED_FILE).read_text(encoding="utf-8").strip()
+        except OSError:
+            return
+        if said not in OUT_OF_MEMORY:
+            return
+        mac = said == OUT_OF_MEMORY[1]
+    carried = _carries_on(args, folder, _last_checkpoint(folder / launch.CHECKPOINTS_DIR))
+    if carried is None:
+        return
+    kept, then = carried
+    if mac:
+        free = "of this Mac's memory is free (if other apps were using it)"
+        less = "a smaller model (--model)"
+    else:
+        free = "GPU memory is free (if something else was using it)"
+        less = "the low-memory recipe (--low-memory) or a smaller model (--model)"
+    nexts = [
+        f"{then}, once more {free}",
+        f"if it runs out of memory again: train again with {less}, which starts over",
+    ]
+    for line in [*labelled("Kept", [kept]), *labelled("Next", nexts)]:
+        print(line, file=sys.stderr)
 
 
 def _training_began(phases: Path) -> bool:
@@ -1099,8 +1524,8 @@ def _cmd_recipes(args: Any) -> int:
             vram = entry.get("min_vram_gb")
             vram_s = f"{vram:>2} GB" if vram is not None else "  n/a"
             print(
-                f"  {str(entry.get('id', '')):<{id_w}}  "
-                f"{str(entry.get('method', '')):<{method_w}}  "
+                f"  {entry.get('id', '')!s:<{id_w}}  "
+                f"{entry.get('method', '')!s:<{method_w}}  "
                 f"{vram_s}  {entry.get('title', entry.get('model', ''))}"
             )
         print("\nFetch any recipe: actuator recipes fetch <id> [--out my-recipe.yaml]")
@@ -1135,7 +1560,7 @@ def _cmd_recipes(args: Any) -> int:
             f"{key}={named_mod.as_yaml(value)}" for key, value in named_mod.read(name).items()
         )
         print(f"    {name:<{width}}  {named_mod.about(name)}  [{keys}]")
-    print("  production catalog: actuator recipes list [--category sft|vision|preference|rl|distill]")
+    print("  production catalog: actuator recipes list [--category sft|vision|preference|rl|distill|science|compress]")
     print("  fetch a recipe:     actuator recipes fetch <id> [--out recipe.yaml]")
     return EXIT_OK
 
@@ -1175,11 +1600,16 @@ def _is_mergekit(text: str) -> bool:
     return isinstance(parsed, dict) and "merge_method" in parsed
 
 
-def _validate_mergekit(parsed: Mapping[str, Any], path: Path) -> int:
+def _validate_mergekit(
+    parsed: Mapping[str, Any], path: Path, result: dict[str, Any] | None = None
+) -> int:
     """``actuator validate`` on a mergekit configuration: read by mergekit's own model where
     mergekit is installed (as ``actuator merge`` reads it, ``doors.mergekit.merge``), else its
     shape (a method, and models or slices that name each model); each model it names that is a
-    path not on this computer yet is said, with the command that reads the file."""
+    path not on this computer yet is said, with the command that reads the file. With ``result``
+    (``--json``), the same is filled in there instead of printed: ``summary`` names the method,
+    the base model and every model merged, and ``warnings`` what was not checked or is not here
+    yet."""
     import importlib.util
 
     models: list[str] = []
@@ -1212,6 +1642,30 @@ def _validate_mergekit(parsed: Mapping[str, Any], path: Path) -> int:
     base = parsed.get("base_model")
     named = list(dict.fromkeys([*models, *([str(base)] if base else [])]))
     missing = [m for m in named if m.startswith(("runs/", "./", "/", "~")) and not Path(m).expanduser().exists()]
+    if result is not None:
+        warnings = [] if how == "read by mergekit" else [
+            "mergekit (the merge extra) is not installed here, so only the configuration's shape "
+            "was checked"
+        ]
+        if missing:
+            warnings.append(
+                f"not on this computer yet: {', '.join(missing)} (export each run as a merged "
+                f"model first: actuator export RUN --merged --out RUN/merged)"
+            )
+        result.update(
+            ok=True,
+            valid=True,
+            errors=[],
+            warnings=warnings,
+            summary={
+                "model": str(base) if base else None,
+                "method": parsed["merge_method"],
+                "keys": sorted(map(str, parsed)),
+                "models": named,
+            },
+            refused=None,
+        )
+        return EXIT_OK
     print(f"  {path}: a mergekit configuration for actuator merge, {how}")
     print(f"  method {parsed['merge_method']}; models: {', '.join(named)}")
     if missing:
@@ -1223,11 +1677,115 @@ def _validate_mergekit(parsed: Mapping[str, Any], path: Path) -> int:
     return EXIT_OK
 
 
+def _validate_pipeline(
+    parsed: Mapping[str, Any],
+    path: Path,
+    *,
+    verbose: bool = False,
+    result: dict[str, Any] | None = None,
+) -> int:
+    """``actuator validate`` on a linear ``PipelineRecipe`` YAML."""
+    import yaml
+
+    from actuator.recipes import compat, sequence
+
+    recipe = sequence.load_pipeline_recipe(path)
+    report = compat.validate_sequence(recipe, allow_hub=False)
+    stage_labels = []
+    for st in recipe.stages:
+        if st.kind == "export":
+            stage_labels.append(f"export:{st.runtime}")
+        else:
+            stage_labels.append(st.kind)
+    if result is not None:
+        warnings = [
+            f"[{issue.state}] {issue.block}: {issue.message}"
+            for issue in report.issues
+            if issue.state != "incompatible"
+        ]
+        result["warnings"] = warnings
+        if not report.ok:
+            report.raise_if_incompatible()
+        result.update(
+            ok=True,
+            valid=True,
+            errors=[],
+            warnings=warnings,
+            summary={
+                "model": recipe.model,
+                "method": "pipeline",
+                "stages": stage_labels,
+                "compatibility": report.state,
+                "keys": sorted(map(str, parsed)),
+            },
+            refused=None,
+        )
+        return EXIT_OK
+    print(f"  {path}: pipeline recipe ({recipe.name or path.stem}), {len(recipe.stages)} stage(s)")
+    print(f"  model: {recipe.model}")
+    print(f"  stages: {' -> '.join(stage_labels)}")
+    print(f"  compatibility: {report.state}")
+    for issue in report.issues:
+        print(f"  [{issue.state}] {issue.block}: {issue.message}")
+        if issue.remedy:
+            print(f"    remedy: {issue.remedy}")
+    if verbose:
+        print("\n  PARSED PIPELINE RECIPE")
+        print(yaml.safe_dump(dict(parsed), sort_keys=False))
+    if not report.ok:
+        try:
+            report.raise_if_incompatible()
+        except ActuatorRefusal as exc:
+            _record(exc)
+        return EXIT_REFUSED
+    print(f"  next: actuator run {path} --dry-run")
+    return EXIT_OK
+
+
 def _cmd_validate(args: Any) -> int:
     """``actuator validate RECIPE.yaml`` — read-only recipe check without loading torch. A
     mergekit configuration (the catalog's merge files) is checked as ``actuator merge`` reads
-    it."""
+    it, and a linear ``PipelineRecipe`` is checked via ``compat.validate_sequence``.
+
+    ``--json`` prints one JSON object on stdout in the shape of the app server's
+    ``POST /v0/validate`` (``server/api._validate_in_process``): ``ok`` and ``valid`` (the same),
+    ``errors``, ``warnings`` (the check's own, then the notes the screen gives, such as training
+    on the processor), ``summary`` (``model``, ``method``, the recipe's top-level ``keys``; ``null``
+    when it did not pass) and ``refused`` (the refusal's record, ``errors.refusal_record``, or
+    ``null``); with ``--verbose``, ``parsed`` too, the YAML document as read. A refusal is that
+    object as well, recorded as every refusal is, exit 2; what the check prints otherwise goes to
+    stderr, so stdout holds the JSON alone."""
+    if not getattr(args, "as_json", False):
+        return _validate(args)
+    keys = ("ok", "valid", "errors", "warnings", "summary", "refused")
+    result: dict[str, Any] = dict.fromkeys(keys)
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            code = _validate(args, result)
+    except Exception as exc:
+        if not isinstance(exc, ActuatorRefusal) and plain_error(exc) is None:
+            raise
+        record = refusal_record(exc)
+        result.update(
+            ok=False,
+            valid=False,
+            errors=[record["message"]],
+            warnings=result["warnings"] or [],
+            summary=None,
+            refused=record,
+        )
+        _record(exc)
+        code = EXIT_REFUSED
+    print(json.dumps(result, indent=2, default=str))
+    return code
+
+
+def _validate(args: Any, result: dict[str, Any] | None = None) -> int:
+    """``actuator validate``'s check; with ``result`` (``--json``, :func:`_cmd_validate`) its
+    outcome is filled in there instead of printed."""
     import yaml
+
+    from actuator.recipes import sequence
 
     recipe_path = Path(args.recipe)
     if not recipe_path.is_file():
@@ -1239,8 +1797,17 @@ def _cmd_validate(args: Any) -> int:
         raise ActuatorRefusal(f"{recipe_path}: invalid YAML syntax: {exc}") from None
     if not isinstance(parsed, dict):
         raise ActuatorRefusal(f"{recipe_path}: recipe YAML must be a mapping at the top level.")
+    if result is not None and getattr(args, "verbose", False):
+        result["parsed"] = parsed
     if "merge_method" in parsed:
-        return _validate_mergekit(parsed, recipe_path)
+        return _validate_mergekit(parsed, recipe_path, result)
+    if sequence.is_pipeline_document(parsed):
+        return _validate_pipeline(
+            parsed,
+            recipe_path,
+            verbose=bool(getattr(args, "verbose", False)),
+            result=result,
+        )
 
     from actuator.recipes.hardware import hardware_recipe_refusal
     from actuator.recipes.pipeline import validate_document
@@ -1254,6 +1821,28 @@ def _cmd_validate(args: Any) -> int:
 
     ok = getattr(report, "ok", True) if report is not None else True
     notes = _processor_note(recipe) if ok else []  # no note under a failed check
+    if result is not None:
+        errors = [str(error) for error in getattr(report, "errors", ())] or (
+            [] if ok else ["Validation failed."]
+        )
+        refusal = None if ok else ActuatorRefusal(errors[0])
+        result.update(
+            ok=ok,
+            valid=ok,
+            errors=errors,
+            warnings=[*(str(w) for w in getattr(report, "warnings", ())), *notes],
+            summary={
+                "model": recipe.model,
+                "method": recipe.transform.kind,
+                "keys": sorted(map(str, parsed)),
+            }
+            if ok
+            else None,
+            refused=None if refusal is None else refusal_record(refusal),
+        )
+        if refusal is not None:
+            _record(refusal)
+        return EXIT_OK if ok else EXIT_REFUSED
     for line in render_validation(recipe, report=report, notes=notes):
         print(line)
     if getattr(args, "verbose", False):
@@ -1300,19 +1889,28 @@ def _inject_v2_document_fields(
     eval_mode: str,
     strict_gate: bool,
     export_mode: str,
-    canary: bool,
+    canary: bool | str | Sequence[str] | None,
     judge: str | None,
     control: dict[str, Any] | None,
+    safety_audit: bool = False,
+    epistemic: bool = False,
 ) -> dict[str, Any]:
     """Attach v2 evaluation, export, and optional control settings onto a compiled recipe dict:
     the typed controls written over the block train chose (its always-on guard against broken
     gradients is kept beside them, :func:`actuator.recipes.schema.merge_control`)."""
+    from actuator.eval.spec import normalize_canary_suites
+
     doc = dict(document)
     doc["eval_mode"] = eval_mode
     doc["strict_gate"] = strict_gate
     doc["export_mode"] = export_mode
-    if canary:
-        doc["canary"] = True
+    suites = normalize_canary_suites(canary)
+    if suites:
+        doc["canary"] = True if suites == ("general",) else ",".join(suites)
+    if safety_audit or "safety" in suites:
+        doc["safety_audit"] = True
+    if epistemic:
+        doc["epistemic"] = True
     if judge:
         doc["judge"] = judge
     if control is not None:
@@ -1327,6 +1925,7 @@ def _inject_v2_document_fields(
 def _train(args: Any, preview: dict[str, Any] | None = None) -> int:
     """Compile and run ``actuator train`` (strictly read-only when ``--dry-run`` is set)."""
     from actuator.cli import launch
+    from actuator.eval.spec import normalize_canary_suites
 
     given, flagged = list(args.data or []), list(args.data_flag or [])
     if given and flagged and given != flagged:
@@ -1335,7 +1934,8 @@ def _train(args: Any, preview: dict[str, Any] | None = None) -> int:
             f"{' --data '.join(flagged)}; give it one way. Nothing was written."
         )
     args.data = given or flagged
-    if not args.data:
+    effective_goal = getattr(args, "method", None) or getattr(args, "goal", "auto")
+    if not args.data and effective_goal != "circuit-breaker":
         raise ActuatorRefusal(
             f"Name the data to train on: actuator train DATA, where DATA is a {_FILES} file, "
             f"example:tiny-sft, a Hub dataset id, or an RL environment (env:/vf:/harbor:). "
@@ -1346,7 +1946,19 @@ def _train(args: Any, preview: dict[str, Any] | None = None) -> int:
     _refuse_unscored_canary(args, eval_mode)
     strict_gate = bool(getattr(args, "strict_gate", False))
     export_mode = getattr(args, "export_mode", None) or DEFAULT_EXPORT_MODE
-    canary = bool(getattr(args, "canary", False))
+    canary_suites = normalize_canary_suites(getattr(args, "canary", None))
+    canary: bool | str = (
+        False
+        if not canary_suites
+        else (True if canary_suites == ("general",) else ",".join(canary_suites))
+    )
+    safety_audit = (
+        bool(getattr(args, "safety_audit", False))
+        or bool(getattr(args, "safety_canary", False))
+        or bool(getattr(args, "preserve_safety", False))
+        or ("safety" in canary_suites)
+    )
+    epistemic = bool(getattr(args, "epistemic", False))
     overwrite = bool(getattr(args, "overwrite", False))
     control = getattr(args, "control", None) or parse_control_flags(args)
 
@@ -1356,9 +1968,11 @@ def _train(args: Any, preview: dict[str, Any] | None = None) -> int:
     args.export_mode = export_mode
     args.control = control
     args.eval = eval_spec or "heldout"
+    args.safety_audit = safety_audit
+    args.epistemic = epistemic
 
     chosen_out = args.out is None
-    out = _default_out(args.data[0]) if chosen_out else Path(args.out)
+    out = _default_out(args.data[0] if args.data else "circuit-breaker") if chosen_out else Path(args.out)
 
     # Check overwrite policy only when actually writing (never mutate disk on --dry-run!)
     if not args.dry_run and not chosen_out and out.exists():
@@ -1373,7 +1987,9 @@ def _train(args: Any, preview: dict[str, Any] | None = None) -> int:
                 f"or pass --overwrite to replace it. Nothing was written."
             )
 
-    from actuator.recipes import memory, named as named_mod, pipeline as _pipe_mod
+    from actuator.recipes import memory
+    from actuator.recipes import named as named_mod
+    from actuator.recipes import pipeline as _pipe_mod
     from actuator.recipes.schema import parse_recipe
     from actuator.recipes.train import (
         FULL_FINETUNING_WHY,
@@ -1456,6 +2072,8 @@ def _train(args: Any, preview: dict[str, Any] | None = None) -> int:
                 canary=canary,
                 judge=judge,
                 control=control,
+                safety_audit=safety_audit,
+                epistemic=epistemic,
             )
             parsed_transform = dict(document["transform"])
             if parsed_transform.get("dataset") is not None or (
@@ -1530,6 +2148,8 @@ def _train(args: Any, preview: dict[str, Any] | None = None) -> int:
             strict_gate=strict_gate,
             export_mode=export_mode,
             canary=canary,
+            safety_audit=safety_audit,
+            epistemic=epistemic,
             judge=judge,
             control=None,  # written into the recipe with the block train chose
             overwrite=overwrite,
@@ -1593,6 +2213,8 @@ def _train_dry_run(
                     canary=canary,
                     judge=judge,
                     control=control,
+                    safety_audit=bool(getattr(args, "safety_audit", False)),
+                    epistemic=bool(getattr(args, "epistemic", False)),
                 )
                 # Point the runnable YAML at the user's real dataset & requested report dir
                 runnable_transform = dict(document["transform"])
@@ -1614,7 +2236,9 @@ def _train_dry_run(
                     source=str(out / recipe_filename),
                 )
                 if validate_document is not None:
-                    validate_document(recipe, processes=args.gpus)
+                    _, val_report = validate_document(recipe, processes=args.gpus)
+                    for warning in getattr(val_report, "warnings", ()) or ():
+                        notices.append((warning, warning))
                 _refuse_unavailable(recipe, runs=False)
                 fit = None
                 try:
@@ -1778,19 +2402,48 @@ _CHECKPOINT = re.compile(r"^checkpoint-(\d+)$")
 
 
 def _last_checkpoint(folder: Path) -> Path | None:
-    from actuator.recipes.pipeline import whole_checkpoint
+    """The newest ``checkpoint-<step>`` folder in ``folder`` that is whole
+    (``pipeline.checkpoint_problem``): a newer one a save left torn is passed over."""
+    return next((child for child, problem in _checkpoints(folder) if problem is None), None)
+
+
+def _checkpoints(folder: Path) -> Iterator[tuple[Path, str | None]]:
+    """Each ``checkpoint-<step>`` folder in ``folder``, newest first, with what makes it unfit to
+    resume from (``None`` when whole), judged only as it is reached."""
+    from actuator.recipes.pipeline import checkpoint_problem
 
     found = [
         (int(match.group(1)), child)
         for child in (folder.iterdir() if folder.is_dir() else ())
         if (match := _CHECKPOINT.match(child.name)) and child.is_dir()
     ]
-    whole = (child for _, child in sorted(found, reverse=True) if whole_checkpoint(child))
-    return next(whole, None)
+    for _, child in sorted(found, reverse=True):
+        yield child, checkpoint_problem(child)
+
+
+def _passed_over(folder: Path, kept: Path | None) -> list[str]:
+    """``checkpoint-<step>: <what is wrong>`` for each checkpoint in ``folder`` newer than
+    ``kept`` (every one, where ``kept`` is ``None``), which resume passes over."""
+    passed = []
+    for child, problem in _checkpoints(folder):
+        if child == kept:
+            break
+        if problem is not None:
+            passed.append(f"{child.name}: {problem}")
+    return passed
 
 
 def _processes_of(checkpoint: Path) -> int:
-    return len(list(checkpoint.glob("rng_state_*.pth"))) or 1
+    """How many processes saved ``checkpoint``, which ``actuator resume`` starts again where no
+    ``--gpus`` is given: a save by several processes writes one ``rng_state_<k>.pth`` for each
+    process ``k`` (``pipeline.random_state_ranks``), a save by one writes none of them. The run's
+    folder records the count nowhere else, so it is the highest ``k`` plus one, and at least 2
+    where there are any: one of those files lost (its process ended first) does not resume the
+    run on fewer GPUs, except where it was the highest of a save by 3 or more."""
+    from actuator.recipes.pipeline import random_state_ranks
+
+    ranks = random_state_ranks(checkpoint)
+    return max(ranks[-1] + 1, 2) if ranks else 1
 
 
 def resume_point(run: Path) -> Path:
@@ -1820,11 +2473,88 @@ def resume_point(run: Path) -> Path:
     saved = run / launch.CHECKPOINTS_DIR
     checkpoint = _last_checkpoint(saved)
     if checkpoint is None:
+        torn = _passed_over(saved, None)
         raise ActuatorRefusal(
-            f"{run} holds no checkpoint to resume from (none in {saved} was written in full). "
-            f"Nothing was run."
+            f"{run} holds no checkpoint to resume from (none in {saved} was written in full"
+            + (f": {'; '.join(torn)}" if torn else "")
+            + "). Nothing was run."
         )
     return checkpoint
+
+
+def _is_pipeline_run_dir(run: Path) -> bool:
+    """Return True when ``run`` holds a linear pipeline run (``pipeline.yaml``, pipeline receipt,
+    or stage receipts)."""
+    from actuator.recipes import sequence
+
+    if (run / sequence.PIPELINE_RECIPE_FILE).is_file():
+        return True
+    receipt_file = run / "receipt.json"
+    if receipt_file.is_file():
+        try:
+            doc = json.loads(receipt_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            doc = {}
+        if isinstance(doc, dict) and doc.get("schema") == sequence.PIPELINE_SCHEMA:
+            return True
+    return any(run.glob("0*-*/stage_receipt.json"))
+
+
+def pipeline_resume_point(run: Path) -> Path:
+    """The ``pipeline.yaml`` ``actuator resume RUN`` resumes an interrupted pipeline from:
+    present and without a completed ``actuator.pipeline/v1`` receipt. Refused, saying why,
+    otherwise. The server's ``resumable`` reads this same rule."""
+    from actuator.recipes import sequence
+
+    receipt_file = run / "receipt.json"
+    if receipt_file.is_file():
+        try:
+            doc = json.loads(receipt_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            doc = {}
+        if (
+            isinstance(doc, dict)
+            and doc.get("schema") == sequence.PIPELINE_SCHEMA
+            and doc.get("completed_at")
+        ):
+            raise ActuatorRefusal(
+                f"The pipeline in {run} already finished ({receipt_file} is written), so there "
+                f"is nothing to resume. Nothing was run."
+            )
+    pipeline_file = run / sequence.PIPELINE_RECIPE_FILE
+    if not pipeline_file.is_file():
+        raise ActuatorRefusal(
+            f"{run} holds no {sequence.PIPELINE_RECIPE_FILE}, so it cannot be resumed "
+            f"automatically. Re-run the pipeline recipe with --out {run}."
+        )
+    return pipeline_file
+
+
+def _resume_pipeline(run: Path, *, out: Path | None = None, export_anyway: bool = False) -> int:
+    from actuator.cli import launch
+    from actuator.recipes import sequence
+
+    pipeline_file = pipeline_resume_point(run)
+    target = out if out is not None else run
+    with launch.stops_on_sigterm():
+        result = sequence.run_pipeline_recipe(
+            pipeline_file,
+            out=target,
+            resume=True,
+            resume_from=run,
+            export_anyway=export_anyway,
+            allow_hub=True,
+        )
+    resumed = result.get("resumed_stages") or []
+    print(
+        f"  resumed pipeline {result.get('name') or run.name} in {result['out']} "
+        f"(skipped {len(resumed)} verified stage(s))"
+    )
+    print(f"  final artifact: {result['final_artifact']} ({result['final_artifact_kind']})")
+    for item in pipeline_verdicts(Path(result["out"]), result.get("stages") or ()):
+        print(f"  {_verdict_line(item)}")
+    print(f"  receipt: {result['receipt_path']}")
+    return EXIT_OK
 
 
 def _cmd_resume(args: Any) -> int:
@@ -1833,6 +2563,30 @@ def _cmd_resume(args: Any) -> int:
     from actuator.cli import launch
 
     run = Path(args.run)
+    if _is_pipeline_run_dir(run):
+        unsupported_resume = [
+            flag
+            for flag, val in (
+                ("--gpus", getattr(args, "gpus", None) is not None),
+                ("--fsdp-offload", bool(getattr(args, "fsdp_offload", False))),
+            )
+            if val
+        ]
+        if unsupported_resume:
+            raise ActuatorRefusal(
+                f"{', '.join(unsupported_resume)} {'is' if len(unsupported_resume) == 1 else 'are'} "
+                f"not accepted when resuming a multi-stage pipeline run. Remove "
+                f"{', '.join(unsupported_resume)} and run `actuator resume {run}` again. "
+                f"Nothing was run.",
+                code="compat_conflict",
+                facts={"unsupported_flags": unsupported_resume, "run": str(run)},
+            )
+        out_arg = getattr(args, "out", None)
+        return _resume_pipeline(
+            run,
+            out=Path(out_arg) if out_arg else None,
+            export_anyway=bool(getattr(args, "export_anyway", False)),
+        )
     written = run / _RECIPE_FILENAME
     checkpoint = resume_point(run)
     gpus = _processes_of(checkpoint) if args.gpus is None else args.gpus
@@ -1875,11 +2629,19 @@ def _cmd_resume(args: Any) -> int:
         _discard(out, created=created)
         raise
     step = checkpoint.name.split("-")[-1]
+    passed = [
+        f"{torn}, so the step before it is resumed"
+        for torn in _passed_over(checkpoint.parent, checkpoint)
+    ]
     if args.verbose:
         print(text, end="")
         print(f"\n  wrote {path}, resuming from step {step} on {gpus} GPU{'s' if gpus > 1 else ''}")
+        for line in passed:
+            print(f"  skipped {line}")
     else:
         print(labelled("Resuming", [f"{run} from step {step}; {run} is left as it was"])[0])
+        for line in labelled("Skipped", passed):
+            print(line)
     return _cmd_run(
         argparse.Namespace(
             recipe=str(path),
@@ -2001,12 +2763,16 @@ def _apply_cli_overrides_to_recipe(
     eval_mode: str | None,
     strict_gate: bool,
     export_mode: str | None,
-    canary: bool,
+    canary: bool | str | Sequence[str] | None,
     judge: str | None,
     control: dict[str, Any] | None,
     early_stop: bool = False,
+    safety_audit: bool = False,
+    epistemic: bool = False,
 ) -> Any:
     """Return recipe updated with explicit CLI v2 flags when supported."""
+    from actuator.eval.spec import normalize_canary_suites
+
     updates: dict[str, Any] = {}
     if eval_mode is not None:
         updates["eval_mode"] = eval_mode
@@ -2014,8 +2780,13 @@ def _apply_cli_overrides_to_recipe(
         updates["strict_gate"] = True
     if export_mode is not None:
         updates["export_mode"] = export_mode
-    if canary:
-        updates["canary"] = True
+    suites = normalize_canary_suites(canary)
+    if suites:
+        updates["canary"] = True if suites == ("general",) else ",".join(suites)
+    if safety_audit or "safety" in suites:
+        updates["safety_audit"] = True
+    if epistemic:
+        updates["epistemic"] = True
     if judge is not None:
         updates["judge"] = judge
     if control is not None:
@@ -2091,14 +2862,163 @@ def _recipe_control(path: str) -> Mapping[str, Any] | None:
     return block if isinstance(block, Mapping) else None
 
 
-_CONTROL_FLAGS = ("preserve_kl", "replay_mix", "adaptive_kl")
+_CONTROL_FLAGS = (
+    "preserve_kl",
+    "replay_mix",
+    "adaptive_kl",
+    "adaptive_kl_ema",
+    "adaptive_kl_factor",
+    "preserve_safety",
+    "safety_data",
+)
+
+
+def _read_yaml_mapping(path: str) -> dict[str, Any] | None:
+    import yaml
+
+    try:
+        raw = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _run_pipeline_cli(args: Any) -> int:
+    from actuator.recipes import compat, sequence
+
+    recipe_path = Path(args.recipe)
+    unsupported: list[str] = [
+        flag
+        for flag, val in (
+            ("--eval", getattr(args, "eval", None)),
+            ("--no-eval", getattr(args, "no_eval", False)),
+            ("--verify-export", getattr(args, "verify_export", False)),
+            ("--strict-gate", getattr(args, "strict_gate", False)),
+            ("--export", getattr(args, "export_mode", None)),
+            ("--canary", getattr(args, "canary", None)),
+            ("--safety-canary", getattr(args, "safety_canary", False)),
+            ("--preserve-safety", getattr(args, "preserve_safety", False)),
+            ("--safety-data", getattr(args, "safety_data", None)),
+            ("--judge", getattr(args, "judge", None)),
+            ("--preserve-kl", getattr(args, "preserve_kl", None)),
+            ("--replay-mix", getattr(args, "replay_mix", None)),
+            ("--adaptive-kl", getattr(args, "adaptive_kl", None)),
+            ("--adaptive-kl-ema", getattr(args, "adaptive_kl_ema", None)),
+            ("--adaptive-kl-factor", getattr(args, "adaptive_kl_factor", None)),
+            ("--agem", getattr(args, "agem", False)),
+            ("--early-stop", getattr(args, "early_stop", False)),
+            ("--no-cache", getattr(args, "no_cache", False)),
+            ("--new-run-id", getattr(args, "new_run_id", None)),
+            ("--fsdp-offload", getattr(args, "fsdp_offload", False)),
+        )
+        if val is not None and val is not False
+    ]
+    raw_gpus = getattr(args, "gpus", 1)
+    if raw_gpus is not None and raw_gpus != 1:
+        unsupported.append("--gpus")
+    if unsupported:
+        raise ActuatorRefusal(
+            f"{', '.join(unsupported)} {'is' if len(unsupported) == 1 else 'are'} not accepted "
+            f"on multi-stage pipeline recipes (`actuator run` applies those flags only to "
+            f"single-stage training recipes). Set stage-level fields inside {recipe_path} instead "
+            f"(for example `eval_mode`, `strict_gate`, `canary`, or `export_mode` on a `train` "
+            f"stage, or `strict_gate` on an `eval` stage). Nothing was run.",
+            code="compat_conflict",
+            facts={"unsupported_flags": unsupported, "recipe": str(recipe_path)},
+        )
+
+    dry_run = bool(getattr(args, "dry_run", False))
+    out_raw = getattr(args, "out", None)
+    out_dir = Path(out_raw) if out_raw else Path("runs") / recipe_path.stem
+    overwrite = bool(getattr(args, "overwrite", False))
+    model_override = getattr(args, "model", None)
+    calibration_override = getattr(args, "data", None)
+    eval_override = getattr(args, "eval_data", None)
+    export_anyway = bool(getattr(args, "export_anyway", False))
+
+    # Validate the pipeline schema, stage compatibility, and input/output overlap BEFORE
+    # --overwrite deletes --out.
+    loaded = sequence.load_pipeline_recipe(recipe_path)
+    updates: dict[str, Any] = {}
+    if model_override is not None:
+        updates["model"] = model_override
+    if calibration_override is not None:
+        updates["calibration_data"] = calibration_override
+    if eval_override is not None:
+        updates["eval_data"] = eval_override
+    effective = loaded.model_copy(update=updates) if updates else loaded
+    effective._source = loaded._source
+    effective._source_sha256 = loaded._source_sha256
+    compat.validate_sequence(
+        effective,
+        allow_hub=not dry_run,
+        export_anyway=export_anyway,
+        require_data=not dry_run,
+    ).raise_if_incompatible()
+
+    if not dry_run and overwrite:
+        sequence.refuse_overwrite_input_overlap(out_dir, effective, recipe_path=recipe_path)
+        if out_dir.is_dir():
+            _discard(out_dir, created=False)
+
+    result = sequence.run_pipeline_recipe(
+        effective,
+        out=out_dir,
+        export_anyway=export_anyway,
+        dry_run=dry_run,
+        overwrite=overwrite,
+        allow_hub=not dry_run,
+    )
+    args.claimed = Path(result["out"])
+    if dry_run:
+        compat_report = result["compat"]
+        print(f"  pipeline plan ({result.get('name') or recipe_path.stem}) [dry-run]")
+        print(f"  model: {result['model']}")
+        print(f"  out:   {result['out']}")
+        print(f"  compatibility: {compat_report.state}")
+        for st in result["stages"]:
+            print(
+                f"  {st['stage_id']}: {st['input_kind']} -> {st['expected_output_kind']} "
+                f"(ref16={st['reference_16bit']})"
+            )
+        return EXIT_OK
+
+    print(f"  completed pipeline ({result.get('name') or recipe_path.stem}) in {result['out']}")
+    print(f"  final artifact: {result['final_artifact']} ({result['final_artifact_kind']})")
+    for item in pipeline_verdicts(Path(result["out"]), result.get("stages") or ()):
+        print(f"  {_verdict_line(item)}")
+    print(f"  receipt: {result['receipt_path']}")
+    return EXIT_OK
 
 
 def _cmd_run(args: Any) -> int:
     if not getattr(args, "by_train", False):
+        from actuator.recipes import sequence
+
         spec = str(args.recipe)
         args.recipe = _recipe_file(spec)
         _refuse_merge_configuration(spec, args.recipe)
+        parsed_doc = _read_yaml_mapping(args.recipe)
+        if parsed_doc is not None and sequence.is_pipeline_document(parsed_doc):
+            from actuator.cli import launch
+
+            with launch.stops_on_sigterm():
+                return _run_pipeline_cli(args)
+        pipeline_only = [
+            flag
+            for flag, val in (
+                ("--model", getattr(args, "model", None)),
+                ("--data", getattr(args, "data", None)),
+                ("--eval-data", getattr(args, "eval_data", None)),
+                ("--export-anyway", getattr(args, "export_anyway", False)),
+            )
+            if val
+        ]
+        if pipeline_only:
+            raise ActuatorRefusal(
+                f"{', '.join(pipeline_only)} apply to multi-stage pipeline recipes, not single-stage "
+                f"training recipes. Use `actuator train` or edit {args.recipe}. Nothing was run."
+            )
     # Resolve v2 flags upfront (validates flag conflicts even on --dry-run)
     has_explicit_eval = (
         bool(getattr(args, "no_eval", False))
@@ -2121,20 +3041,48 @@ def _cmd_run(args: Any) -> int:
         if judge is not None:
             args.judge = judge
 
+    from actuator.eval.spec import normalize_canary_suites
+
     strict_gate = bool(getattr(args, "strict_gate", False))
     export_mode = getattr(args, "export_mode", None)
-    canary = bool(getattr(args, "canary", False))
+    canary_suites = normalize_canary_suites(getattr(args, "canary", None))
+    canary: bool | str = (
+        False
+        if not canary_suites
+        else (True if canary_suites == ("general",) else ",".join(canary_suites))
+    )
+    safety_audit = (
+        bool(getattr(args, "safety_audit", False))
+        or bool(getattr(args, "safety_canary", False))
+        or bool(getattr(args, "preserve_safety", False))
+        or ("safety" in canary_suites)
+    )
+    epistemic = bool(getattr(args, "epistemic", False))
     early_stop = bool(getattr(args, "early_stop", False))
     control = getattr(args, "control", None)
-    if control is None and any(getattr(args, name, None) is not None for name in _CONTROL_FLAGS):
+    if control is None and (
+        any(getattr(args, name, None) not in (None, False) for name in _CONTROL_FLAGS)
+        or bool(getattr(args, "agem", False))
+    ):
         # Each flag changes the key it names in the recipe's own block and keeps the rest.
         control = parse_control_flags(args, base=_recipe_control(args.recipe))
     args.control = control
     if not getattr(args, "by_train", False):
         _refuse_typed_checks(
-            args, eval_mode=eval_mode if has_explicit_eval else None, canary=canary
+            args,
+            eval_mode=eval_mode if has_explicit_eval else None,
+            canary=canary,
+            safety_audit=safety_audit,
+            epistemic=epistemic,
         )
-        _refuse_typed_on_mac(args, eval_mode=eval_mode, canary=canary, early_stop=early_stop)
+        _refuse_typed_on_mac(
+            args,
+            eval_mode=eval_mode,
+            canary=canary,
+            early_stop=early_stop,
+            safety_audit=safety_audit,
+            epistemic=epistemic,
+        )
 
     if getattr(args, "dry_run", False):
         return _cmd_run_dry_run(
@@ -2146,6 +3094,8 @@ def _cmd_run(args: Any) -> int:
             judge=judge,
             control=control,
             early_stop=early_stop,
+            safety_audit=safety_audit,
+            epistemic=epistemic,
         )
 
     from actuator.cli import launch
@@ -2166,6 +3116,8 @@ def _cmd_run(args: Any) -> int:
         judge=judge,
         control=control,
         early_stop=early_stop,
+        safety_audit=safety_audit,
+        epistemic=epistemic,
     )
     owned = getattr(args, "owned", None)
     plain = not (getattr(args, "verbose", False) or launch.inside_launch())
@@ -2218,54 +3170,91 @@ def _cmd_run(args: Any) -> int:
     return code
 
 
-def _refuse_typed_checks(args: Any, *, eval_mode: str | None, canary: bool) -> None:
-    """``actuator run``'s own ``--canary`` and check flags, refused as typed where the check the
-    run would make does not do what is asked (``pipeline.unmade_check``: the canary beside a
-    check that does not score it, an lm-eval task the recipe names beside the default check),
-    before anything is read or downloaded: the recipe's own check would name the keys these
-    flags write, which the recipe file does not hold. ``eval_mode`` is the typed mode's, else
-    ``None``."""
+def _refuse_typed_checks(
+    args: Any,
+    *,
+    eval_mode: str | None,
+    canary: bool | str,
+    safety_audit: bool = False,
+    epistemic: bool = False,
+) -> None:
+    """``actuator run``'s own ``--canary`` / ``--safety-canary`` / ``--eval`` flags, refused as
+    typed where the check the run would make does not do what is asked."""
+    from actuator.eval.spec import format_canary_suites, normalize_canary_suites
+
     mode_as = _typed_mode(args) if eval_mode is not None else None
-    if not canary and mode_as is None:
+    suites = normalize_canary_suites(canary)
+    if not suites and not safety_audit and not epistemic and mode_as is None:
         return
     from actuator.recipes import pipeline
     from actuator.recipes.schema import load_recipe
 
     update: dict[str, Any] = {"eval_mode": eval_mode} if eval_mode is not None else {}
-    if canary:
-        update["canary"] = True
+    if suites:
+        update["canary"] = True if suites == ("general",) else ",".join(suites)
+    if safety_audit:
+        update["safety_audit"] = True
+    if epistemic:
+        update["epistemic"] = True
     refusal = pipeline.unmade_check(
         load_recipe(args.recipe).model_copy(update=update),
-        canary_as="--canary" if canary else None,
+        canary_as=format_canary_suites(suites) if suites else None,
         mode_as=mode_as,
+        safety_as=(
+            "--safety-canary"
+            if getattr(args, "safety_canary", False)
+            else "--preserve-safety"
+            if getattr(args, "preserve_safety", False)
+            else "--eval safety"
+            if safety_audit
+            else None
+        ),
+        epistemic_as="--eval epistemic" if epistemic else None,
     )
     if refusal is not None:
-        raise ActuatorRefusal(f"{refusal} Nothing was run.")
+        raise ActuatorRefusal(f"{refusal} Nothing was run.", code="canary_unscored")
 
 
 def _refuse_typed_on_mac(
-    args: Any, *, eval_mode: str | None, canary: bool, early_stop: bool
+    args: Any,
+    *,
+    eval_mode: str | None,
+    canary: bool | str,
+    early_stop: bool,
+    safety_audit: bool = False,
+    epistemic: bool = False,
 ) -> None:
     """``actuator run``'s own flags that ask what the general engine makes and the Mac engine
-    cannot (``adapters.mlx.MLX_CANNOT``), refused as typed where the recipe names the Mac
-    engine, before anything is read or downloaded, beside what the recipe itself asks
-    (``pipeline.mac_cannot``): the recipe's own check would name the keys these flags write,
-    which the recipe file does not hold. A control flag changes the key it names in the recipe's
-    ``control`` and keeps the rest (:func:`parse_control_flags`), so the recipe's own controls
-    count beside it; the canary counts in the one-process check alone, as the recipe's does."""
-    flags = [
+    cannot, refused as typed where the recipe names the Mac engine."""
+    from actuator.eval.spec import format_canary_suites, normalize_canary_suites
+
+    suites = normalize_canary_suites(canary)
+    flags: list[tuple[str, str]] = [
         (name, flag)
         for name, flag, asked in (
-            ("canary", "--canary", canary),
+            ("canary", format_canary_suites(suites), bool(suites)),
             *(
                 (name, f"--{name.replace('_', '-')}", getattr(args, name, None) is not None)
                 for name in ("preserve_kl", "replay_mix", "adaptive_kl")
             ),
+            ("preserve", "--agem", bool(getattr(args, "agem", False))),
             ("early_stop", "--early-stop", early_stop),
         )
         if asked
     ]
-    if not flags:
+    extra_typed: list[tuple[str, str, str, str]] = []
+    if getattr(args, "preserve_safety", False):
+        extra_typed.append(
+            ("anchor safety guardrails during training", "--preserve-safety", "leave out", "--preserve-safety")
+        )
+    if safety_audit and not getattr(args, "preserve_safety", False):
+        s_flag = "--safety-canary" if getattr(args, "safety_canary", False) else "--eval safety"
+        extra_typed.append(("run the safety calibration check", s_flag, "leave out", s_flag))
+    if epistemic:
+        extra_typed.append(
+            ("run the epistemic calibration check", "--eval epistemic", "leave out", "--eval epistemic")
+        )
+    if not flags and not extra_typed:
         return
     from actuator.adapters.mlx import MLX_CANNOT, mlx_refusal
     from actuator.recipes import pipeline
@@ -2280,6 +3269,9 @@ def _refuse_typed_on_mac(
         for name, flag in flags
         if name != "canary" or mode == "fast"
     ]
+    for item in extra_typed:
+        if mode == "fast" or item[1] == "--preserve-safety":
+            typed.append(item)
     if not typed:
         return
     own = pipeline.mac_cannot(recipe.model_copy(update={"eval_mode": mode}))
@@ -2311,13 +3303,17 @@ def _cmd_run_dry_run(
     eval_mode: str | None,
     strict_gate: bool,
     export_mode: str | None,
-    canary: bool,
+    canary: bool | str,
     judge: str | None,
     control: dict[str, Any] | None,
     early_stop: bool = False,
+    safety_audit: bool = False,
+    epistemic: bool = False,
 ) -> int:
     """Strictly read-only ``actuator run RECIPE.yaml --dry-run`` (zero disk mutation)."""
     import yaml
+
+    from actuator.eval.spec import normalize_canary_suites
 
     recipe_path = Path(args.recipe)
     if not recipe_path.is_file():
@@ -2331,8 +3327,13 @@ def _cmd_run_dry_run(
         raw["strict_gate"] = True
     if export_mode is not None:
         raw["export_mode"] = export_mode
-    if canary:
-        raw["canary"] = True
+    suites = normalize_canary_suites(canary)
+    if suites:
+        raw["canary"] = True if suites == ("general",) else ",".join(suites)
+    if safety_audit or "safety" in suites:
+        raw["safety_audit"] = True
+    if epistemic:
+        raw["epistemic"] = True
     if judge is not None:
         raw["judge"] = judge
     if control is not None:
@@ -2375,7 +3376,7 @@ def _cmd_run_dry_run(
             launch.check(recipe, gpus, fsdp_offload=offload, read_hub=False)
         except ActuatorRefusal as exc:
             raise _written(exc) from None
-        pipeline.validate_document(recipe, processes=gpus)
+        _, val_report = pipeline.validate_document(recipe, processes=gpus)
         _refuse_unavailable(recipe, runs=False, read_hub=False)
     # What the run will judge: the rows of a file here are read and cut as the run cuts
     # them (a check asked for and impossible is refused now); a Hub dataset is read when
@@ -2384,6 +3385,7 @@ def _cmd_run_dry_run(
     said = [
         *pipeline.check_summary(recipe, held),
         *pipeline.outside_calls(recipe, held),
+        *(f"warning: {w}" for w in (getattr(val_report, "warnings", ()) or ())),
         *_processor_note(recipe),
     ]
 
@@ -2689,11 +3691,11 @@ def _doctor_models(machine: Any) -> dict[str, Any]:
 
     try:
         entry, why = hardware.default_model(machine)
-    except Exception:
+    except Exception:  # noqa: BLE001 - doctor reports hardware fit best-effort
         entry, why = None, "model fit check unavailable"
     try:
         model_fits = hardware.fits(machine)
-    except Exception:
+    except Exception:  # noqa: BLE001 - doctor reports hardware fit best-effort
         model_fits = []
     return {
         "models": model_fits,
@@ -2846,6 +3848,303 @@ def _cmd_doctor(args: Any) -> int:
     return EXIT_OK
 
 
+def _read_pipeline_receipt(run_dir: Path) -> dict[str, Any] | None:
+    """Return the parsed JSON object if ``<run_dir>/receipt.json`` is an ``actuator.pipeline/v1``
+    document, else ``None``."""
+    receipt_file = run_dir / "receipt.json"
+    if not receipt_file.is_file():
+        return None
+    try:
+        raw = json.loads(receipt_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(raw, dict) and raw.get("schema") == "actuator.pipeline/v1":
+        return raw
+    return None
+
+
+def verify_pipeline_receipt(run_dir: Path, document: Mapping[str, Any]) -> list[str]:
+    """Verify an ``actuator.pipeline/v1`` receipt, every sealed stage receipt, and every eval
+    stage's ``quantized.json`` verdict against its recorded SHA-256 digest and ``.sha256`` file."""
+    from actuator.audit.evidence import digest_file, digest_problems
+    from actuator.recipes import sequence
+
+    problems = list(digest_problems(run_dir / "receipt.json"))
+    root = run_dir.resolve()
+    for stage in document.get("stages") or ():
+        if not isinstance(stage, Mapping):
+            continue
+        stage_id = str(stage.get("stage_id") or "")
+        rel = stage.get("receipt_path")
+        expected = stage.get("receipt_sha256")
+        stage_doc: Mapping[str, Any] | None = None
+        stage_path: Path | None = None
+        if isinstance(rel, str) and rel:
+            stage_path = (run_dir / rel).resolve()
+            if not stage_path.is_relative_to(root) or not stage_path.is_file():
+                problems.append(f"{rel}: missing stage receipt")
+                stage_path = None
+            else:
+                problems.extend(digest_problems(stage_path))
+                if isinstance(expected, str) and expected:
+                    actual = digest_file(stage_path)
+                    if actual != expected:
+                        problems.append(
+                            f"{rel}: digest mismatch (expected {expected}, got {actual})"
+                        )
+                try:
+                    parsed_stage = json.loads(stage_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    parsed_stage = None
+                if isinstance(parsed_stage, Mapping):
+                    stage_doc = parsed_stage
+                else:
+                    problems.append(f"{rel}: malformed stage receipt JSON")
+
+        if stage.get("kind") == "eval":
+            q_path = run_dir / stage_id / "quantized.json"
+            made = stage.get("output_artifact")
+            if not q_path.is_file() and isinstance(made, str) and made:
+                q_path = Path(made) / "quantized.json"
+
+            expected_q_sha = stage.get("quantized_sha256")
+            if not expected_q_sha and stage_doc is not None:
+                expected_q_sha = stage_doc.get("quantized_sha256")
+            stage_meta = stage_doc.get("metadata") if isinstance(stage_doc, Mapping) else None
+            expects_quantized = bool(expected_q_sha) or (
+                isinstance(stage_meta, Mapping) and bool(stage_meta.get("quantized_file"))
+            )
+
+            if q_path.is_file() or expects_quantized:
+                if not q_path.is_file():
+                    problems.append(f"{stage_id}/quantized.json: missing quantized verdict")
+                else:
+                    for q_prob in digest_problems(q_path):
+                        problems.append(f"{stage_id}/{q_prob}")
+                    if isinstance(expected_q_sha, str) and expected_q_sha:
+                        actual_q = digest_file(q_path)
+                        if actual_q != expected_q_sha:
+                            problems.append(
+                                f"{stage_id}/quantized.json: digest mismatch "
+                                f"(expected {expected_q_sha}, got {actual_q})"
+                            )
+                    try:
+                        q_doc = json.loads(q_path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        q_doc = None
+                    if not isinstance(q_doc, Mapping) or not isinstance(q_doc.get("files"), list):
+                        problems.append(
+                            f"{stage_id}/quantized.json: malformed quantized verdict JSON"
+                        )
+
+            if stage_doc is not None and stage_path is not None:
+                recorded_art_digest = stage_doc.get("artifact_digest")
+                out_art = stage_doc.get("output_artifact")
+                if (
+                    isinstance(recorded_art_digest, str)
+                    and recorded_art_digest
+                    and isinstance(out_art, str)
+                    and out_art
+                ):
+                    current_art_digest = sequence._compute_artifact_digest(
+                        out_art, stage_path.parent
+                    )
+                    if current_art_digest != recorded_art_digest:
+                        problems.append(
+                            f"{stage_id}: stage artifact digest mismatch "
+                            f"(expected {recorded_art_digest}, got {current_art_digest})"
+                        )
+    return problems
+
+
+def pipeline_verdicts(run_dir: Path, stages: Sequence[Any]) -> list[dict[str, Any]]:
+    """Each eval stage's comparison, as its ``quantized.json`` (``eval/quantized.py``) records
+    it: one entry per judged file with its numbers (:func:`verdict_item`), or the stage and
+    ``missing`` where the file cannot be read (never a number it does not hold)."""
+    found: list[dict[str, Any]] = []
+    for stage in stages:
+        if not isinstance(stage, Mapping) or stage.get("kind") != "eval":
+            continue
+        stage_id = str(stage.get("stage_id"))
+        path = run_dir / stage_id / "quantized.json"
+        made = stage.get("output_artifact")  # a stage resumed from another folder judged there
+        if not path.is_file() and isinstance(made, str) and made:
+            path = Path(made) / "quantized.json"
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            doc = None
+        if not isinstance(doc, Mapping) or not isinstance(doc.get("files"), list):
+            found.append({"stage_id": stage_id, "missing": str(path)})
+            continue
+        for entry in doc.get("files") or ():
+            if isinstance(entry, Mapping):
+                found.append({"stage_id": stage_id, **verdict_item(doc, entry)})
+    return found
+
+
+def verdict_item(document: Mapping[str, Any], entry: Mapping[str, Any]) -> dict[str, Any]:
+    """One judged file's numbers, flat, as its ``quantized.json`` (``eval/quantized.py``) holds
+    them: the comparison's window as judged and as asked for, the spread ``llama-perplexity``
+    prints with its means, and where the speed was measured. Every one is ``None`` where the
+    record does not hold it, and :func:`comparison_line` then says nothing of it."""
+    div = entry.get("divergence_at_32") or {}
+    sanity = entry.get("sanity") or {}
+    measured = entry.get("measured_on") or {}
+    return {
+        "file": entry.get("file"),
+        "type": entry.get("type"),
+        "kld_mean": entry.get("kld_mean"),
+        "kld_stderr": entry.get("kld_stderr"),
+        "top_token_agreement": entry.get("top_token_agreement"),
+        "exact_match_rate": div.get("exact_match_rate"),
+        "token_match_rate": div.get("token_match_rate_32"),
+        "n_prompts": div.get("n_prompts"),
+        "rollout_tokens": div.get("rollout_tokens"),
+        "sanity_passed": sanity.get("passed") if sanity else None,
+        "generated_tokens_per_second": entry.get("generated_tokens_per_second"),
+        "measured_on": measured.get("backends"),
+        "context": document.get("context"),
+        "requested_context": document.get("requested_context"),
+    }
+
+
+def _number(value: Any) -> str:
+    """A recorded spread with four decimals, or its one significant digit where four decimals
+    would print it as zero."""
+    text = f"{value:.4f}"
+    return text if float(text) > 0 else f"{value:.1g}"
+
+
+def comparison_line(item: Mapping[str, Any]) -> str:
+    """What one file's comparison holds, in plain words and nothing more: the KLD with its
+    spread and the window it was read at, the share of tokens whose top choice is the 16-bit
+    model's, how many of the greedy replies match it token for token, whether they are sane,
+    and the speed with what it was measured on."""
+    parts: list[str] = []
+    kld = item.get("kld_mean")
+    if isinstance(kld, (int, float)):
+        text = f"KLD {kld:.4f}"
+        spread = item.get("kld_stderr")
+        if isinstance(spread, (int, float)):
+            text += f" ± {_number(spread)}"
+        window, asked = item.get("context"), item.get("requested_context")
+        if isinstance(window, int):
+            text += f" ({window:,}-token windows"
+            if isinstance(asked, int) and asked != window:
+                text += (
+                    f"; {asked:,} was asked for, {window:,} is the most the comparison reads"
+                )
+            text += ")"
+        parts.append(text)
+    top = item.get("top_token_agreement")
+    if isinstance(top, (int, float)):
+        parts.append(f"same top token {top:.1%}")
+    rate, count = item.get("exact_match_rate"), item.get("n_prompts")
+    if isinstance(rate, (int, float)) and isinstance(count, int) and count:
+        length = item.get("rollout_tokens")
+        first = f"first {length} tokens" if isinstance(length, int) and length > 0 else "replies"
+        parts.append(
+            f"{first} identical to the 16-bit model's on {round(rate * count)} of {count} prompts"
+        )
+    match = item.get("token_match_rate")
+    if isinstance(match, (int, float)):
+        parts.append(f"{match:.0%} of those tokens the same")
+    if item.get("sanity_passed") is not None:
+        # Sane as far as the rollouts reach: a reply cut at the token cap is not one that ended.
+        length = item.get("rollout_tokens")
+        replies = f"{length}-token replies" if isinstance(length, int) and length > 0 else "replies"
+        parts.append(
+            f"{replies} sane" if item["sanity_passed"] else "reply warnings (see quantized.json)"
+        )
+    speed = item.get("generated_tokens_per_second")
+    if isinstance(speed, (int, float)):
+        on = item.get("measured_on")
+        parts.append(f"{speed:.1f} tok/s generated" + (f" on {on}" if on else ""))
+    return ", ".join(parts)
+
+
+def _verdict_line(item: Mapping[str, Any]) -> str:
+    """One eval stage's comparison of one file in a line: what it holds, nothing more."""
+    if item.get("missing"):
+        return f"verdict {item['stage_id']}: no comparison could be read ({item['missing']})"
+    parts = [f"verdict {item['stage_id']}: {item.get('file')}", comparison_line(item)]
+    return ", ".join(part for part in parts if part)
+
+
+def _render_pipeline_plain(document: Mapping[str, Any]) -> list[str]:
+    name = document.get("name") or "pipeline"
+    stages = [s for s in (document.get("stages") or ()) if isinstance(s, Mapping)]
+    lines = [
+        f"Pipeline: {name}",
+        f"Model: {document.get('model')}",
+        f"Stages: {len(stages)}",
+        f"Final artifact: {document.get('final_artifact')}",
+    ]
+    for st in stages:
+        lines.append(
+            f"Stage {st.get('stage_id')} ({st.get('kind')}): {st.get('status')} -> "
+            f"{st.get('output_artifact')}"
+        )
+    lines.extend(_verdict_line(item) for item in document.get("verdicts") or ())
+    return lines
+
+
+def _render_pipeline_lines(document: Mapping[str, Any], *, markdown: bool = False) -> list[str]:
+    name = document.get("name") or "pipeline"
+    stages = [s for s in (document.get("stages") or ()) if isinstance(s, Mapping)]
+    if markdown:
+        lines = [
+            f"# Pipeline: {name}",
+            "",
+            f"- **Model:** `{document.get('model')}`",
+            f"- **Stages:** {len(stages)}",
+            f"- **Final artifact:** `{document.get('final_artifact')}` "
+            f"({document.get('final_artifact_kind')})",
+        ]
+        if document.get("reference_16bit"):
+            lines.append(f"- **16-bit reference:** `{document.get('reference_16bit')}`")
+        if stages:
+            lines.append("")
+            lines.append("## Stages")
+            for st in stages:
+                lines.append(
+                    f"- `{st.get('stage_id')}` ({st.get('kind')}): {st.get('status')} -> "
+                    f"`{st.get('output_artifact')}` ({st.get('artifact_kind')})"
+                )
+        verdicts = document.get("verdicts") or []
+        if verdicts:
+            lines.append("")
+            lines.append("## Verdict")
+            lines.extend(f"- {_verdict_line(item)}" for item in verdicts)
+        problems = document.get("integrity_problems") or []
+        if problems:
+            lines.append("")
+            lines.append("## Evidence integrity")
+            for problem in problems:
+                lines.append(f"- MISMATCH: {problem}")
+        return lines
+    lines = [
+        f"Pipeline: {name}",
+        f"Model: {document.get('model')}",
+        f"Stages: {len(stages)}",
+    ]
+    for st in stages:
+        lines.append(
+            f"  - {st.get('stage_id')} ({st.get('kind')}): {st.get('status')} -> "
+            f"{st.get('output_artifact')} ({st.get('artifact_kind')})"
+        )
+    lines.append(
+        f"Final artifact: {document.get('final_artifact')} ({document.get('final_artifact_kind')})"
+    )
+    if document.get("reference_16bit"):
+        lines.append(f"16-bit reference: {document.get('reference_16bit')}")
+    lines.extend(_verdict_line(item) for item in document.get("verdicts") or ())
+    for problem in document.get("integrity_problems") or ():
+        lines.append(f"  MISMATCH: {problem}")
+    return lines
+
+
 def _cmd_explain(args: Any) -> int:
     """``actuator explain RUN [--plain|--md|--json]`` — deterministic Verdict & integrity check."""
     as_json, as_md, as_plain = (
@@ -2862,7 +4161,18 @@ def _cmd_explain(args: Any) -> int:
     run_dir = Path(args.run_dir)
     has_receipt = (run_dir / "receipt.json").is_file()
     where_json = "integrity_problems in the emitted document"
-    if not has_receipt and (run_dir / "search.json").is_file():
+    pipeline_doc = _read_pipeline_receipt(run_dir) if has_receipt else None
+    if pipeline_doc is not None:
+        problems = verify_pipeline_receipt(run_dir, pipeline_doc)
+        document = {
+            **pipeline_doc,
+            "integrity_problems": problems,
+            "verdicts": pipeline_verdicts(run_dir, pipeline_doc.get("stages") or ()),
+        }
+        subject, code = "the pipeline", EXIT_OK
+        payload, plainly = document, _render_pipeline_plain
+        lines = _render_pipeline_lines(document, markdown=as_md)
+    elif not has_receipt and (run_dir / "search.json").is_file():
         from actuator.search.document import explain_search_dir, render_search_plain
 
         lines, document = explain_search_dir(run_dir)
@@ -2907,7 +4217,7 @@ def _cmd_explain(args: Any) -> int:
         print("\n".join(lines))
         where = (
             "the Evidence integrity section above"
-            if as_md and subject == "the run"
+            if as_md and subject in ("the run", "the pipeline")
             else "the MISMATCH lines above"
         )
     if document.get("integrity_problems"):

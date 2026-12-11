@@ -105,6 +105,7 @@ export function AddonSheet({ addon, onClose, onReady, onRemote }: AddonSheetProp
       ? formatBytes(addon.download_bytes)
       : "";
   const last = lines[lines.length - 1];
+  const unavailable = addon.available === false;
 
   return (
     <Sheet
@@ -148,7 +149,7 @@ export function AddonSheet({ addon, onClose, onReady, onRemote }: AddonSheetProp
               <button type="button" className="btn" onClick={onClose}>
                 {state === "installing" ? "Close" : "Cancel"}
               </button>
-              <button type="button" className="btn btn-primary" disabled={state === "installing"} onClick={install}>
+              <button type="button" className="btn btn-primary" disabled={state === "installing" || unavailable} onClick={install}>
                 {state === "failed" ? "Try Again" : state === "installing" ? "Installing…" : "Install"}
               </button>
             </>
@@ -182,6 +183,11 @@ export function AddonSheet({ addon, onClose, onReady, onRemote }: AddonSheetProp
       {addon.locked && (
         <div className="banner banner-warn">
           {addon.locked_reason || "This add-on is locked by default. Enable Allow Refusal Removal in Settings → For Experts to use it."}
+        </div>
+      )}
+      {unavailable && (
+        <div className="banner banner-warn">
+          {addon.unavailable_reason ? stripPaths(addon.unavailable_reason) : `${addon.title} is not available on this computer.`}
         </div>
       )}
       {state === "installing" && (

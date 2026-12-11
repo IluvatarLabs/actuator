@@ -125,7 +125,7 @@ export const ReplyView = memo(function ReplyView({
     <div className="cv-reply" aria-busy={live}>
       {label && <div className="cv-reply-label">{label}</div>}
       {thought !== null && <Thought text={thought} live={thinking && live} duration={thoughtSeconds} />}
-      {answer ? (
+      {answer.trim() ? (
         <Prose text={answer} />
       ) : reply.status === "waiting" || (live && !thinking) ? (
         <div className="cv-waiting">
@@ -136,6 +136,9 @@ export const ReplyView = memo(function ReplyView({
           </span>
           {reply.status === "waiting" && waitingNote && <span>{waitingNote}</span>}
         </div>
+      ) : reply.status !== "failed" ? (
+        // It finished (or was stopped) without writing an answer: said, never left blank.
+        <p className="cv-not-asked">{thought !== null ? "It thought, but wrote no answer." : "It wrote nothing."}</p>
       ) : null}
       {reply.status === "failed" && reply.error && (
         <ErrorNote

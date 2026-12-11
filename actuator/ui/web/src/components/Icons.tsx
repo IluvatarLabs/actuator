@@ -269,3 +269,20 @@ export function IconFile({ size = 13, ...rest }: IconProps) {
     </svg>
   );
 }
+
+/** Shrink a Model: four corners drawn in toward the middle. */
+export function IconShrink({ size = 16, ...rest }: IconProps) {
+  return (
+    <svg {...base(size)} {...rest}>
+      <path d="M 3.5 7.5 H 7.5 V 3.5 M 12.5 3.5 V 7.5 H 16.5 M 16.5 12.5 H 12.5 V 16.5 M 7.5 16.5 V 12.5 H 3.5" />
+    </svg>
+  );
+}
+
+export function IconArrowDown({ size = 15, ...rest }: IconProps) {
+  return (
+    <svg {...base(size)} {...rest}>
+      <path d="M 10 4.5 V 15.5 M 5.5 11 L 10 15.5 L 14.5 11" />
+    </svg>
+  );
+}

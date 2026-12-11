@@ -1,0 +1,5274 @@
+"""Per-block declarative compatibility and stage-ordering validator.
+
+Every transformation, compression, export, recovery, speculative-draft, and
+evaluation block declares a small :class:`BlockContract`. :func:`validate_block`
+and :func:`validate_sequence` evaluate a single block or a linear
+:class:`~actuator.recipes.sequence.PipelineRecipe` before downloading or loading
+model weights, returning one of four explicit states:
+
+- ``compatible``: snaps together cleanly with no order caveats.
+- ``ordered``: valid in the declared stage sequence (order matters).
+- ``degraded``: runnable with an explicit pre-run caveat.
+- ``incompatible``: refused before loading weights with concrete remedies.
+
+Zero ``torch`` imports and zero ``actuator.server`` imports (Apache-2.0 core).
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import platform
+import re
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+
+from actuator.errors import CODES, ActuatorRefusal
+from actuator.recipes.hardware import Machine, detect
+
+if TYPE_CHECKING:
+    from actuator.recipes.sequence import PipelineRecipe, StageSpec
+
+__all__ = [
+    "BLOCKS",
+    "BLOCK_SPECS",
+    "CANONICAL_STAGE_ORDER",
+    "GGUF_DROPS_OUTPUT",
+    "GGUF_KV_DTYPES",
+    "MLX_AWQ_MODEL_TYPES",
+    "MLX_FIXED_MODES",
+    "MLX_KV_DTYPES",
+    "MLX_QUANT_PREDICATES",
+    "STAGE_DESCRIPTIONS",
+    "STOCK_ARRAY_FFN_ARCHS",
+    "TORCHAO_SCHEMES",
+    "TORCHAO_UNSUPPORTED",
+    "VLLM_KV_DTYPES",
+    "ArtifactKind",
+    "BlockContract",
+    "BlockSpec",
+    "CompatIssue",
+    "CompatReport",
+    "CompatState",
+    "CompatibilityFinding",
+    "CompatibilityReport",
+    "CompatibilityState",
+    "ModelTraits",
+    "inspect_model_traits",
+    "validate_block",
+    "validate_export_compatibility",
+    "validate_recipe_compatibility",
+    "validate_sequence",
+    "validate_transform_chain",
+]
+
+ArtifactKind = Literal[
+    "hf-16bit",
+    "peft-adapter",
+    "gguf",
+    "compressed-tensors",
+    "mlx",
+    "torchao",
+    "draft-head",
+]
+
+CompatState = Literal["compatible", "ordered", "degraded", "incompatible"]
+
+_STATE_RANK: dict[CompatState, int] = {
+    "compatible": 0,
+    "ordered": 1,
+    "degraded": 2,
+    "incompatible": 3,
+}
+
+_TRUE_ENV = frozenset({"1", "ON", "YES", "TRUE"})
+
+GGUF_DROPS_OUTPUT: frozenset[str] = frozenset(
+    {"GemmaForCausalLM", "Gemma2ForCausalLM", "GraniteSwitchForCausalLM"}
+)
+"""Architectures whose separate ``lm_head.weight`` is dropped by llama.cpp's GGUF converter."""
+
+GGUF_KV_DTYPES: frozenset[str] = frozenset(
+    {"f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"}
+)
+_GGUF_UNQUANTIZED_KV: frozenset[str] = frozenset({"f32", "f16", "bf16"})
+_GGUF_K_QUANT_RE = re.compile(r"^q[2-6]_k(?:_[sml])?$", re.IGNORECASE)
+
+VLLM_KV_DTYPES: frozenset[str] = frozenset({"f16", "bf16", "fp8"})
+MLX_KV_DTYPES: frozenset[str] = frozenset({"4", "8"})
+
+MLX_AWQ_MODEL_TYPES: frozenset[str] = frozenset(
+    {
+        "llama",
+        "mistral",
+        "ministral3",
+        "mistral3",
+        "llava",
+        "qwen2",
+        "qwen3",
+        "gemma3_text",
+        "gemma3",
+        "deepseek_v2",
+    }
+)
+"""Ten model types whitelisted in mlx-lm's AWQ configuration table."""
+
+MLX_FIXED_MODES: dict[str, tuple[int, int]] = {
+    "mxfp4": (32, 4),
+    "nvfp4": (16, 4),
+    "mxfp8": (32, 8),
+}
+"""Fixed ``(q_group_size, q_bits)`` pairs enforced by mlx-lm for microscaling formats."""
+
+MLX_QUANT_PREDICATES: frozenset[str] = frozenset(
+    {"mixed_2_6", "mixed_3_4", "mixed_3_6", "mixed_4_6"}
+)
+_MLX_AFFINE_BITS: frozenset[int] = frozenset({2, 3, 4, 5, 6, 8})
+_MLX_AFFINE_GROUP_SIZES: frozenset[int] = frozenset({32, 64, 128})
+_MLX_METHODS: frozenset[str] = frozenset({"convert", "dynamic-quant", "gptq", "dwq", "awq"})
+
+TORCHAO_SCHEMES: frozenset[str] = frozenset(
+    {"int4", "int8", "fp8-fp8", "nvfp4", "mxfp4", "mxfp8", "cactus"}
+)
+TORCHAO_UNSUPPORTED: frozenset[str] = frozenset({"fp8-int4", "int8-int4", "phone-deployment"})
+
+_VLLM_VERIFIED_PAIRS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("none", "rtn"),
+        ("none", "gptq"),
+        ("none", "autoround"),
+        ("spinquant", "rtn"),
+        ("smoothquant", "rtn"),
+        ("awq", "rtn"),
+        ("awq", "gptq"),
+        ("quip", "gptq"),
+    }
+)
+_VLLM_FP4_AMBIGUOUS: frozenset[str] = frozenset({"FP4", "W4A4_FP4", "W4A4-FP4", "INT4_FP4"})
+_VLLM_KNOWN_SCHEMES: frozenset[str] = frozenset(
+    {
+        "W4A16",
+        "W4A16_ASYM",
+        "W4A16_SYM",
+        "W8A16",
+        "W8A8",
+        "W4A4",
+        "FP8",
+        "FP8_DYNAMIC",
+        "FP8_BLOCK",
+        "NVFP4",
+        "MXFP4",
+    }
+)
+
+_PROCESSOR_FILES: tuple[str, ...] = (
+    "preprocessor_config.json",
+    "processor_config.json",
+    "video_preprocessor_config.json",
+)
+_EXPERT_COUNT_KEYS: tuple[str, ...] = (
+    "num_local_experts",
+    "n_routed_experts",
+    "num_experts",
+    "moe_num_experts",
+)
+_FUSED_QKV_MODEL_TYPES: frozenset[str] = frozenset(
+    {
+        "phi3",
+        "phi3_v",
+        "phi4mm",
+        "baichuan",
+        "chatglm",
+        "glm",
+        "gpt2",
+        "gpt_bigcode",
+        "falcon",
+        "bloom",
+        "mpt",
+        "internlm2",
+        "persimmon",
+    }
+)
+_MLA_MODEL_TYPES: frozenset[str] = frozenset({"deepseek_v2", "deepseek_v3", "glm4_moe_lite"})
+_KEPT_MODEL_SUBDIRS: tuple[str, ...] = (
+    "export-native",
+    "export-adapter",
+    "export-native.scoring",
+    "adapter",
+    "model",
+)
+_ALL_HOSTS: frozenset[str] = frozenset({"linux", "darwin", "windows"})
+UNAVAILABLE_STAGE_KINDS: frozenset[str] = frozenset({"recover", "draft_head"})
+UNAVAILABLE_BLOCKS: frozenset[str] = frozenset({"recover-eora", "draft-head"})
+_HERETIC_RESERVED_PARAMS: frozenset[str] = frozenset(
+    {"model", "model_commit", "save_directory", "model_action", "export_strategy", "checkpoint_action"}
+)
+_ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+@dataclass(frozen=True)
+class BlockContract:
+    """Declarative compatibility contract for a single modular Actuator block."""
+
+    name: str
+    accepts: frozenset[ArtifactKind]
+    emits: ArtifactKind
+    invalidates_basis: bool = False
+    changes_expert_count: bool = False
+    requires_unblocked_gate: bool = True
+    allowed_hosts: frozenset[str] = _ALL_HOSTS
+    min_sm: int | None = None
+    allowed_kv_dtypes: frozenset[str] = frozenset()
+    offline_safe: bool = True
+
+
+BLOCKS: dict[str, BlockContract] = {
+    "train": BlockContract(
+        name="train",
+        accepts=frozenset({"hf-16bit", "peft-adapter"}),
+        emits="peft-adapter",
+        invalidates_basis=False,
+        changes_expert_count=False,
+        requires_unblocked_gate=False,
+        allowed_hosts=_ALL_HOSTS,
+        min_sm=None,
+        allowed_kv_dtypes=frozenset(),
+        offline_safe=True,
+    ),
+    "merge": BlockContract(
+        name="merge",
+        accepts=frozenset({"hf-16bit", "peft-adapter"}),
+        emits="hf-16bit",
+        invalidates_basis=False,
+        changes_expert_count=False,
+        requires_unblocked_gate=True,
+        allowed_hosts=_ALL_HOSTS,
+        min_sm=None,
+        allowed_kv_dtypes=frozenset(),
+        offline_safe=True,
+    ),
+    "surgery": BlockContract(
+        name="surgery",
+        accepts=frozenset({"hf-16bit"}),
+        emits="hf-16bit",
+        invalidates_basis=False,
+        changes_expert_count=False,
+        requires_unblocked_gate=True,
+        allowed_hosts=_ALL_HOSTS,
+        min_sm=None,
+        allowed_kv_dtypes=frozenset(),
+        offline_safe=True,
+    ),
+    "rotate": BlockContract(
+        name="rotate",
+        accepts=frozenset({"hf-16bit"}),
+        emits="hf-16bit",
+        invalidates_basis=True,
+        changes_expert_count=False,
+        requires_unblocked_gate=True,
+        allowed_hosts=_ALL_HOSTS,
+        min_sm=None,
+        allowed_kv_dtypes=frozenset(),
+        offline_safe=True,
+    ),
+    "prune": BlockContract(
+        name="prune",
+        accepts=frozenset({"hf-16bit"}),
+        emits="hf-16bit",
+        invalidates_basis=False,
+        changes_expert_count=True,
+        requires_unblocked_gate=True,
+        allowed_hosts=_ALL_HOSTS,
+        min_sm=None,
+        allowed_kv_dtypes=frozenset(),
+        offline_safe=True,
+    ),
+    "prune_gguf": BlockContract(
+        name="prune_gguf",
+        accepts=frozenset({"gguf"}),
+        emits="gguf",
+        invalidates_basis=False,
+        changes_expert_count=True,
+        requires_unblocked_gate=True,
+        allowed_hosts=_ALL_HOSTS,
+        min_sm=None,
+        allowed_kv_dtypes=frozenset(),
+        offline_safe=True,
+    ),
+    "slice_mlp": BlockContract(
+        name="slice_mlp",
+        accepts=frozenset({"gguf"}),
+        emits="gguf",
+        invalidates_basis=False,
+        changes_expert_count=False,
+        requires_unblocked_gate=True,
+        allowed_hosts=_ALL_HOSTS,
+        min_sm=None,
+        allowed_kv_dtypes=frozenset(),
+        offline_safe=True,
+    ),
+    "trim_vocab": BlockContract(
+        name="trim_vocab",
+        accepts=frozenset({"gguf"}),
+        emits="gguf",
+        invalidates_basis=False,
+        changes_expert_count=False,
+        requires_unblocked_gate=True,
+        allowed_hosts=_ALL_HOSTS,
+        min_sm=None,
+        allowed_kv_dtypes=frozenset(),
+        offline_safe=True,
+    ),
+    "export-gguf": BlockContract(
+        name="export-gguf",
+        accepts=frozenset({"hf-16bit"}),
+        emits="gguf",
+        invalidates_basis=False,
+        changes_expert_count=False,
+        requires_unblocked_gate=True,
+        allowed_hosts=_ALL_HOSTS,
+        min_sm=None,
+        allowed_kv_dtypes=GGUF_KV_DTYPES,
+        offline_safe=True,
+    ),
+    "export-vllm": BlockContract(
+        name="export-vllm",
+        accepts=frozenset({"hf-16bit"}),
+        emits="compressed-tensors",
+        invalidates_basis=False,
+        changes_expert_count=False,
+        requires_unblocked_gate=True,
+        allowed_hosts=_ALL_HOSTS,
+        min_sm=None,
+        allowed_kv_dtypes=VLLM_KV_DTYPES,
+        offline_safe=True,
+    ),
+    "export-mlx": BlockContract(
+        name="export-mlx",
+        accepts=frozenset({"hf-16bit"}),
+        emits="mlx",
+        invalidates_basis=False,
+        changes_expert_count=False,
+        requires_unblocked_gate=True,
+        allowed_hosts=frozenset({"darwin-arm64"}),
+        min_sm=None,
+        allowed_kv_dtypes=MLX_KV_DTYPES,
+        offline_safe=True,
+    ),
+    "export-torchao": BlockContract(
+        name="export-torchao",
+        accepts=frozenset({"hf-16bit"}),
+        emits="torchao",
+        invalidates_basis=False,
+        changes_expert_count=False,
+        requires_unblocked_gate=True,
+        allowed_hosts=frozenset({"linux-x86_64"}),
+        min_sm=None,
+        allowed_kv_dtypes=frozenset(),
+        offline_safe=True,
+    ),
+    "recover-eora": BlockContract(
+        name="recover-eora",
+        accepts=frozenset({"compressed-tensors"}),
+        emits="peft-adapter",
+        invalidates_basis=False,
+        changes_expert_count=False,
+        requires_unblocked_gate=True,
+        allowed_hosts=_ALL_HOSTS,
+        min_sm=None,
+        allowed_kv_dtypes=frozenset(),
+        offline_safe=True,
+    ),
+    "draft-head": BlockContract(
+        name="draft-head",
+        accepts=frozenset({"hf-16bit"}),
+        emits="draft-head",
+        invalidates_basis=False,
+        changes_expert_count=False,
+        requires_unblocked_gate=True,
+        allowed_hosts=frozenset({"linux-cuda"}),
+        min_sm=None,
+        allowed_kv_dtypes=frozenset(),
+        offline_safe=True,
+    ),
+    "eval-quantized": BlockContract(
+        name="eval-quantized",
+        accepts=frozenset(
+            {"gguf", "compressed-tensors", "mlx", "torchao", "hf-16bit", "draft-head", "peft-adapter"}
+        ),
+        emits="hf-16bit",
+        invalidates_basis=False,
+        changes_expert_count=False,
+        requires_unblocked_gate=False,
+        allowed_hosts=_ALL_HOSTS,
+        min_sm=None,
+        allowed_kv_dtypes=GGUF_KV_DTYPES | VLLM_KV_DTYPES | MLX_KV_DTYPES,
+        offline_safe=True,
+    ),
+}
+
+
+@dataclass(frozen=True)
+class CompatIssue:
+    """One compatibility finding produced before loading weights."""
+
+    state: CompatState
+    code: str
+    block: str
+    message: str
+    remedy: str
+    facts: dict[str, Any] = field(default_factory=dict)
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "state": self.state,
+            "code": self.code,
+            "block": self.block,
+            "message": self.message,
+            "remedy": self.remedy,
+            "facts": dict(self.facts),
+        }
+
+
+@dataclass(frozen=True)
+class CompatReport:
+    """Aggregate compatibility verdict across one block or an entire pipeline."""
+
+    state: CompatState
+    issues: tuple[CompatIssue, ...] = ()
+
+    @property
+    def ok(self) -> bool:
+        return self.state != "incompatible"
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "state": self.state,
+            "ok": self.ok,
+            "issues": [issue.as_dict() for issue in self.issues],
+        }
+
+    def raise_if_incompatible(self) -> None:
+        if self.ok:
+            return
+        blocking = [issue for issue in self.issues if issue.state == "incompatible"]
+        primary = blocking[0]
+        code = primary.code if primary.code in CODES else "refused"
+        lines = [
+            f"[{issue.block}] {issue.message} Remedy: {issue.remedy}"
+            for issue in blocking
+        ]
+        remedies = [
+            {"command": issue.remedy}
+            for issue in blocking
+            if issue.remedy
+        ]
+        facts: dict[str, Any] = {
+            "compat_state": self.state,
+            "primary_code": primary.code,
+            "block": primary.block,
+            **primary.facts,
+            "issues": [issue.as_dict() for issue in blocking],
+        }
+        raise ActuatorRefusal(
+            "\n".join(lines) + "\nNothing was run.",
+            code=code,
+            facts=facts,
+            remedies=remedies,
+        )
+
+
+@dataclass(frozen=True)
+class ModelTraits:
+    """Lightweight pre-load metadata inspected from disk or Hub ``config.json`` (zero torch)."""
+
+    source: str
+    artifact_kind: ArtifactKind = "hf-16bit"
+    architectures: tuple[str, ...] = ()
+    model_type: str | None = None
+    hidden_size: int | None = None
+    head_dim: int | None = None
+    num_attention_heads: int | None = None
+    num_key_value_heads: int | None = None
+    tie_word_embeddings: bool | None = None
+    quantization_config: dict[str, Any] | None = None
+    is_moe: bool = False
+    num_nextn_predict_layers: int = 0
+    has_processor: bool = False
+    is_reward_model: bool = False
+    is_fused_qkv: bool = False
+    is_mla: bool = False
+    gguf_drops_output: bool = False
+    blocked_run_dir: str | None = None
+    vocab_size: int | None = None
+    base_model: str | None = None
+    adapter_task_type: str | None = None
+    offline_missing: bool = False
+    offline_reason: str | None = None
+    config_loaded: bool = False
+
+
+def _is_offline() -> bool:
+    for var in ("HF_HUB_OFFLINE", "ACTUATOR_OFFLINE"):
+        if os.environ.get(var, "").strip().upper() in _TRUE_ENV:
+            return True
+    return False
+
+
+def _split_hub_source(spec: str) -> tuple[str, str | None]:
+    name, at, revision = spec.rpartition("@")
+    if at and name and revision and "@" not in name:
+        return name, revision
+    return spec, None
+
+
+def _looks_local_path(spec: str) -> bool:
+    return (
+        spec.startswith(("/", "./", "../", "~"))
+        or spec.endswith(".gguf")
+        or Path(spec).expanduser().exists()
+    )
+
+
+def _find_blocked_run_dir(path: Path) -> str | None:
+    """Return the nearest run or conversion directory (self or parent) whose checks block export."""
+    resolved = path.expanduser().absolute()
+    for folder in (resolved, *resolved.parents):
+        receipt = folder / "receipt.json"
+        if receipt.is_file():
+            try:
+                doc = json.loads(receipt.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return None
+            exported = (doc.get("export") if isinstance(doc, dict) else None) or {}
+            if isinstance(exported, dict) and exported.get("blocked"):
+                return str(folder)
+            return None
+        if (folder / "convert_manifest.json").is_file() or (folder / "gates.json").is_file():
+            from actuator.actuators.quantize import _conversion_blocked
+
+            return str(folder) if _conversion_blocked(folder) else None
+    return None
+
+
+def _resolve_local_model_dir(path: Path) -> Path:
+    """Resolve an Actuator run directory to its kept model directory when present."""
+    if not path.is_dir():
+        return path
+    if (path / "config.json").is_file() or (path / "adapter_config.json").is_file():
+        return path
+    receipt = path / "receipt.json"
+    candidates: list[str] = []
+    if receipt.is_file():
+        try:
+            doc = json.loads(receipt.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            doc = {}
+        exported = (doc.get("export") if isinstance(doc, dict) else None) or {}
+        if isinstance(exported, dict):
+            if exported.get("performed") and exported.get("path"):
+                candidates.append(Path(str(exported["path"])).name)
+            kept = exported.get("kept") or {}
+            if exported.get("blocked") and isinstance(kept, dict) and kept.get("path"):
+                candidates.append(Path(str(kept["path"])).name)
+    for name in (*candidates, *_KEPT_MODEL_SUBDIRS):
+        sub = path / name
+        if (sub / "config.json").is_file() or (sub / "adapter_config.json").is_file():
+            return sub
+    return path
+
+
+def _read_json_dict(path: Path) -> dict[str, Any] | None:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return raw if isinstance(raw, dict) else None
+
+
+def _dir_has_processor(folder: Path | None) -> bool:
+    if folder is None or not folder.is_dir():
+        return False
+    return any((folder / name).is_file() for name in _PROCESSOR_FILES)
+
+
+def _traits_from_config(
+    source: str,
+    config: Mapping[str, Any],
+    *,
+    model_dir: Path | None = None,
+    blocked_run_dir: str | None = None,
+) -> ModelTraits:
+    text_sub = (
+        config.get("text_config")
+        if isinstance(config.get("text_config"), Mapping)
+        else config.get("decoder")
+        if isinstance(config.get("decoder"), Mapping)
+        else {}
+    )
+    text: dict[str, Any] = {**config, **text_sub}
+
+    raw_archs = config.get("architectures")
+    architectures = (
+        tuple(str(a) for a in raw_archs if isinstance(a, str))
+        if isinstance(raw_archs, Sequence) and not isinstance(raw_archs, str)
+        else ()
+    )
+    model_type_raw = text.get("model_type") or config.get("model_type")
+    model_type = str(model_type_raw) if isinstance(model_type_raw, str) else None
+
+    hidden_size = text.get("hidden_size")
+    hidden_size = int(hidden_size) if isinstance(hidden_size, int) and hidden_size > 0 else None
+    num_heads = text.get("num_attention_heads")
+    num_heads = int(num_heads) if isinstance(num_heads, int) and num_heads > 0 else None
+    num_kv_heads = text.get("num_key_value_heads")
+    num_kv_heads = int(num_kv_heads) if isinstance(num_kv_heads, int) and num_kv_heads > 0 else None
+    raw_head_dim = text.get("head_dim")
+    if isinstance(raw_head_dim, int) and raw_head_dim > 0:
+        head_dim: int | None = raw_head_dim
+    elif hidden_size and num_heads and hidden_size % num_heads == 0:
+        head_dim = hidden_size // num_heads
+    else:
+        head_dim = None
+
+    vocab_size = text.get("vocab_size")
+    vocab_size = int(vocab_size) if isinstance(vocab_size, int) and vocab_size > 0 else None
+
+    tie_raw = text.get("tie_word_embeddings")
+    tie_word_embeddings = tie_raw if isinstance(tie_raw, bool) else None
+
+    qcfg_raw = config.get("quantization_config")
+    quantization_config = dict(qcfg_raw) if isinstance(qcfg_raw, Mapping) else None
+    mlx_quant_raw = config.get("quantization")
+    has_mlx_quant = isinstance(mlx_quant_raw, Mapping) and (
+        "bits" in mlx_quant_raw or "group_size" in mlx_quant_raw
+    )
+
+    # Determine ArtifactKind from config metadata.
+    artifact_kind: ArtifactKind = "hf-16bit"
+    q_method = (
+        str(quantization_config.get("quant_method") or "").lower()
+        if quantization_config is not None
+        else ""
+    )
+    if q_method == "compressed-tensors":
+        artifact_kind = "compressed-tensors"
+    elif q_method == "torchao":
+        artifact_kind = "torchao"
+    elif q_method == "mlx" or (has_mlx_quant and quantization_config is None):
+        artifact_kind = "mlx"
+        if quantization_config is None and isinstance(mlx_quant_raw, Mapping):
+            quantization_config = {"quant_method": "mlx", **mlx_quant_raw}
+    elif any("eagle" in a.lower() or "draft" in a.lower() for a in architectures):
+        artifact_kind = "draft-head"
+
+    expert_count = 0
+    for key in _EXPERT_COUNT_KEYS:
+        val = text.get(key)
+        if isinstance(val, int) and val > expert_count:
+            expert_count = val
+    is_moe = expert_count > 1 or (model_type is not None and "moe" in model_type.lower())
+
+    raw_nextn = text.get("num_nextn_predict_layers")
+    num_nextn = int(raw_nextn) if isinstance(raw_nextn, int) and raw_nextn > 0 else 0
+
+    has_processor = _dir_has_processor(model_dir)
+    if not has_processor and model_dir is None:
+        has_processor = any(
+            isinstance(config.get(k), Mapping) for k in ("vision_config", "visual_config")
+        )
+
+    is_reward_model = any(a.endswith("ForSequenceClassification") for a in architectures)
+
+    model_type_low = (model_type or "").lower()
+    is_mla = (
+        (isinstance(text.get("kv_lora_rank"), int) and text["kv_lora_rank"] > 0)
+        or (isinstance(text.get("qk_nope_head_dim"), int) and text["qk_nope_head_dim"] > 0)
+        or (isinstance(text.get("qk_rope_head_dim"), int) and text["qk_rope_head_dim"] > 0)
+        or model_type_low in _MLA_MODEL_TYPES
+    )
+    is_fused_qkv = (
+        model_type_low in _FUSED_QKV_MODEL_TYPES
+        or bool(text.get("fused_qkv"))
+        or bool(text.get("multi_query"))
+    )
+
+    gguf_drops_output = (
+        any(a in GGUF_DROPS_OUTPUT for a in architectures) and tie_word_embeddings is False
+    )
+
+    return ModelTraits(
+        source=source,
+        artifact_kind=artifact_kind,
+        architectures=architectures,
+        model_type=model_type,
+        hidden_size=hidden_size,
+        head_dim=head_dim,
+        num_attention_heads=num_heads,
+        num_key_value_heads=num_kv_heads,
+        tie_word_embeddings=tie_word_embeddings,
+        quantization_config=quantization_config,
+        is_moe=is_moe,
+        num_nextn_predict_layers=num_nextn,
+        has_processor=has_processor,
+        is_reward_model=is_reward_model,
+        is_fused_qkv=is_fused_qkv,
+        is_mla=is_mla,
+        gguf_drops_output=gguf_drops_output,
+        blocked_run_dir=blocked_run_dir,
+        vocab_size=vocab_size,
+        config_loaded=True,
+    )
+
+
+def inspect_model_traits(source: str | Path, *, allow_hub: bool = False) -> ModelTraits:
+    """Inspect model metadata from local disk or Hub ``config.json`` without importing torch."""
+    raw = str(source)
+    path = Path(raw).expanduser()
+
+    # 1. Single .gguf file (existing or by extension).
+    if path.suffix.lower() == ".gguf":
+        blocked = _find_blocked_run_dir(path.parent) if path.parent.exists() else None
+        return ModelTraits(
+            source=raw,
+            artifact_kind="gguf",
+            blocked_run_dir=blocked,
+            config_loaded=path.is_file(),
+        )
+
+    # 2. Existing local directory (model folder, adapter folder, or Actuator run folder).
+    if path.is_dir():
+        blocked = _find_blocked_run_dir(path)
+        resolved = _resolve_local_model_dir(path)
+        if blocked is None:
+            blocked = _find_blocked_run_dir(resolved)
+
+        # Directory holding .gguf files with no config.json.
+        if not (resolved / "config.json").is_file() and not (
+            resolved / "adapter_config.json"
+        ).is_file():
+            if any(p.suffix.lower() == ".gguf" for p in resolved.iterdir() if p.is_file()):
+                return ModelTraits(
+                    source=raw,
+                    artifact_kind="gguf",
+                    blocked_run_dir=blocked,
+                    config_loaded=True,
+                )
+
+        # Unmerged PEFT adapter directory (adapter_config.json without config.json).
+        if (resolved / "adapter_config.json").is_file() and not (resolved / "config.json").is_file():
+            adp = _read_json_dict(resolved / "adapter_config.json") or {}
+            base = adp.get("base_model_name_or_path")
+            base_str = str(base) if isinstance(base, str) and base else None
+            task_type = str(adp.get("task_type") or "").upper() or None
+            is_reward = task_type == "SEQ_CLS"
+            has_proc = _dir_has_processor(resolved)
+            base_traits: ModelTraits | None = None
+            if base_str:
+                base_path = Path(base_str).expanduser()
+                same_dir = False
+                if base_path.is_dir():
+                    try:
+                        same_dir = base_path.resolve() == resolved.resolve()
+                    except OSError:
+                        same_dir = False
+                if not same_dir:
+                    base_traits = inspect_model_traits(base_str, allow_hub=allow_hub)
+                    has_proc = has_proc or base_traits.has_processor
+                    is_reward = is_reward or base_traits.is_reward_model
+            return ModelTraits(
+                source=raw,
+                artifact_kind="peft-adapter",
+                architectures=base_traits.architectures if base_traits else (),
+                model_type=base_traits.model_type if base_traits else None,
+                hidden_size=base_traits.hidden_size if base_traits else None,
+                head_dim=base_traits.head_dim if base_traits else None,
+                num_attention_heads=base_traits.num_attention_heads if base_traits else None,
+                num_key_value_heads=base_traits.num_key_value_heads if base_traits else None,
+                tie_word_embeddings=base_traits.tie_word_embeddings if base_traits else None,
+                quantization_config=base_traits.quantization_config if base_traits else None,
+                is_moe=base_traits.is_moe if base_traits else False,
+                num_nextn_predict_layers=base_traits.num_nextn_predict_layers if base_traits else 0,
+                has_processor=has_proc,
+                is_reward_model=is_reward,
+                is_fused_qkv=base_traits.is_fused_qkv if base_traits else False,
+                is_mla=base_traits.is_mla if base_traits else False,
+                gguf_drops_output=base_traits.gguf_drops_output if base_traits else False,
+                blocked_run_dir=blocked,
+                vocab_size=base_traits.vocab_size if base_traits else None,
+                base_model=base_str,
+                adapter_task_type=task_type,
+                config_loaded=bool(base_traits and base_traits.config_loaded),
+            )
+
+        cfg = _read_json_dict(resolved / "config.json")
+        if cfg is not None:
+            return _traits_from_config(raw, cfg, model_dir=resolved, blocked_run_dir=blocked)
+
+        return ModelTraits(source=raw, artifact_kind="hf-16bit", blocked_run_dir=blocked)
+
+    # 3. Non-existent local path: do not treat as a Hub repo.
+    if _looks_local_path(raw):
+        return ModelTraits(source=raw, artifact_kind="hf-16bit", config_loaded=False)
+
+    # 4. External Hugging Face Hub ID (check local cache first; fetch only config.json if allow_hub).
+    repo, revision = _split_hub_source(raw)
+    try:
+        from huggingface_hub import hf_hub_download, try_to_load_from_cache
+    except ImportError:
+        if _is_offline():
+            return ModelTraits(
+                source=raw,
+                artifact_kind="hf-16bit",
+                offline_missing=True,
+                offline_reason=(
+                    f"Offline mode is enabled and {repo}'s config.json cannot be checked "
+                    "without huggingface_hub."
+                ),
+            )
+        return ModelTraits(source=raw, artifact_kind="hf-16bit", config_loaded=False)
+
+    cached: Any = None
+    try:
+        cached = try_to_load_from_cache(repo, "config.json", revision=revision)
+    except Exception:
+        cached = None
+
+    if isinstance(cached, str) and Path(cached).is_file():
+        cfg_path = Path(cached)
+        cfg = _read_json_dict(cfg_path)
+        if cfg is not None:
+            return _traits_from_config(raw, cfg, model_dir=cfg_path.parent)
+
+    if _is_offline():
+        return ModelTraits(
+            source=raw,
+            artifact_kind="hf-16bit",
+            offline_missing=True,
+            offline_reason=(
+                f"Offline mode is active (HF_HUB_OFFLINE/ACTUATOR_OFFLINE) and {repo}'s "
+                "config.json is not in the local Hugging Face cache."
+            ),
+        )
+
+    if not allow_hub:
+        return ModelTraits(source=raw, artifact_kind="hf-16bit", config_loaded=False)
+
+    try:
+        downloaded = hf_hub_download(repo, "config.json", revision=revision)
+    except Exception as exc:
+        return ModelTraits(
+            source=raw,
+            artifact_kind="hf-16bit",
+            offline_missing=True,
+            offline_reason=f"Could not fetch {repo}'s config.json from Hugging Face Hub ({exc}).",
+        )
+
+    cfg_path = Path(downloaded)
+    cfg = _read_json_dict(cfg_path)
+    if cfg is not None:
+        return _traits_from_config(raw, cfg, model_dir=cfg_path.parent)
+    return ModelTraits(source=raw, artifact_kind="hf-16bit", config_loaded=False)
+
+
+def _worst_state(issues: Sequence[CompatIssue]) -> CompatState:
+    best: CompatState = "compatible"
+    for issue in issues:
+        if _STATE_RANK[issue.state] > _STATE_RANK[best]:
+            best = issue.state
+    return best
+
+
+def _canonical_data_ref(ref: str | None) -> str | None:
+    if ref is None:
+        return None
+    text = str(ref).strip()
+    if not text:
+        return None
+    p = Path(text).expanduser()
+    if p.exists() or text.startswith(("/", "./", "../", "~")):
+        try:
+            return str(p.resolve())
+        except OSError:
+            return str(p.absolute())
+    return text
+
+
+def _find_local_run_dir(source: str | None) -> Path | None:
+    if not source:
+        return None
+    p = Path(source).expanduser()
+    if not p.exists():
+        return None
+    try:
+        resolved = p.absolute()
+    except OSError:
+        return None
+    for folder in (resolved, resolved.parent):
+        if (folder / "receipt.json").is_file():
+            return folder
+    return None
+
+
+def _local_run_has_train_rows(source: str | None) -> bool:
+    run_dir = _find_local_run_dir(source)
+    if run_dir is None:
+        return False
+    doc = _read_json_dict(run_dir / "receipt.json") or {}
+    dataset = (doc.get("run") or {}).get("dataset") if isinstance(doc.get("run"), Mapping) else None
+    if not dataset:
+        return False
+    return Path(str(dataset)).expanduser().is_file()
+
+
+def _local_run_has_unseen_split(source: str | None) -> bool:
+    run_dir = _find_local_run_dir(source)
+    if run_dir is None:
+        return False
+    doc = _read_json_dict(run_dir / "receipt.json") or {}
+    dataset = (doc.get("run") or {}).get("dataset") if isinstance(doc.get("run"), Mapping) else None
+    if not dataset:
+        return False
+    try:
+        from actuator.eval import heldout
+
+        return heldout.unseen(str(dataset)) is not None
+    except Exception:
+        return False
+
+
+def _check_data_overlap(
+    cal_raw: str | None,
+    eval_raw: str | None,
+    *,
+    block: str,
+    cal_label: str | None = None,
+    eval_label: str | None = None,
+) -> CompatIssue | None:
+    cal_ref = _canonical_data_ref(cal_raw)
+    eval_ref = _canonical_data_ref(eval_raw)
+    if not cal_ref or not eval_ref:
+        return None
+    if cal_ref == eval_ref:
+        if cal_label and eval_label:
+            msg = (
+                f"{cal_label} and {eval_label} both resolve to {cal_ref}; "
+                "calibration data must be strictly disjoint from evaluation data."
+            )
+            facts: dict[str, Any] = {
+                "calibration_source": cal_label,
+                "eval_source": eval_label,
+                "path": cal_ref,
+            }
+        else:
+            msg = (
+                f"Calibration data ({cal_ref}) and evaluation data ({eval_ref}) resolve to "
+                "the exact same dataset; calibration must be strictly disjoint from verdict data."
+            )
+            facts = {"calibration_data": cal_ref, "eval_data": eval_ref}
+        return CompatIssue(
+            state="incompatible",
+            code="calibration_eval_overlap",
+            block=block,
+            message=msg,
+            remedy="Provide a separate held-out file for eval_data / --eval-data.",
+            facts=facts,
+        )
+    cal_path = Path(cal_ref)
+    eval_path = Path(eval_ref)
+    if cal_path.is_file() and eval_path.is_file():
+        from actuator.actuators._calibration import assert_disjoint_files
+
+        try:
+            assert_disjoint_files(cal_path, eval_path)
+        except ActuatorRefusal as exc:
+            return CompatIssue(
+                state="incompatible",
+                code="calibration_eval_overlap",
+                block=block,
+                message=str(exc),
+                remedy="Provide a separate held-out file for eval_data / --eval-data.",
+                facts=dict(exc.facts),
+            )
+    return None
+
+
+def _is_power_of_two(value: int) -> bool:
+    return value > 0 and (value & (value - 1)) == 0
+
+
+def _resolve_host(
+    machine: Machine | None,
+    host_os: str | None,
+    host_arch: str | None,
+) -> tuple[Machine, str, str]:
+    resolved_machine = machine if machine is not None else detect()
+    os_name = (host_os or platform.system()).lower()
+    arch_name = (host_arch or platform.machine()).lower()
+    if resolved_machine.kind == "mps" and host_os is None and host_arch is None:
+        os_name, arch_name = "darwin", "arm64"
+    return resolved_machine, os_name, arch_name
+
+
+def _normalize_kv(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    return text or None
+
+
+def _gguf_uses_k_quants(quant_spec: Any, target_vram: Any, max_kld: Any) -> bool:
+    if target_vram is not None or max_kld is not None:
+        return True
+    if quant_spec is None:
+        return True  # default GGUF export is q4_k_m
+    if isinstance(quant_spec, str):
+        items = [part.strip() for part in quant_spec.split(",") if part.strip()]
+    elif isinstance(quant_spec, Sequence):
+        items = [str(part).strip() for part in quant_spec if str(part).strip()]
+    else:
+        return False
+    return any(_GGUF_K_QUANT_RE.match(item) for item in items)
+
+
+def validate_block(
+    block: str,
+    traits: ModelTraits,
+    *,
+    options: Mapping[str, Any] | None = None,
+    machine: Machine | None = None,
+    export_anyway: bool = False,
+    calibration_data: str | None = None,
+    eval_data: str | None = None,
+    host_os: str | None = None,
+    host_arch: str | None = None,
+    has_reference_16bit: bool = False,
+    basis_rotated: bool = False,
+    embeddings_untied: bool = False,
+    experts_pruned: bool = False,
+    last_export_runtime: str | None = None,
+    last_export_kv_quant: str | None = None,
+    require_data: bool = True,
+    has_prior_train: bool = False,
+    allow_unavailable: bool = False,
+) -> CompatReport:
+    """Validate one block against model traits, options, hardware, and pipeline state."""
+    if block not in BLOCKS:
+        issue = CompatIssue(
+            state="incompatible",
+            code="unknown_block",
+            block=block,
+            message=f"Unknown block {block!r}.",
+            remedy=f"Use one of the registered blocks: {', '.join(sorted(BLOCKS))}.",
+            facts={"block": block, "known_blocks": sorted(BLOCKS)},
+        )
+        return CompatReport(state="incompatible", issues=(issue,))
+
+    contract = BLOCKS[block]
+    opts = dict(options or {})
+    resolved_machine, os_name, arch_name = _resolve_host(machine, host_os, host_arch)
+    issues: list[CompatIssue] = []
+
+    if block in UNAVAILABLE_BLOCKS and not allow_unavailable:
+        issues.append(
+            CompatIssue(
+                state="incompatible",
+                code="unsupported_stage",
+                block=block,
+                message=f"Stage `{block}` is not yet available in this release.",
+                remedy=f"Remove `{block}` from the pipeline recipe or supply a custom stage executor.",
+                facts={"block": block},
+            )
+        )
+
+    # 0. Offline missing Hub config check.
+    if traits.offline_missing:
+        issues.append(
+            CompatIssue(
+                state="incompatible",
+                code="offline_missing",
+                block=block,
+                message=traits.offline_reason or f"{traits.source} is unavailable offline.",
+                remedy="Connect to the network and disable HF_HUB_OFFLINE/ACTUATOR_OFFLINE, "
+                "or point to a locally cached model directory.",
+                facts={"source": traits.source},
+            )
+        )
+
+    # 1. Ship-Gate blocked check.
+    if traits.blocked_run_dir and contract.requires_unblocked_gate and not export_anyway:
+        issues.append(
+            CompatIssue(
+                state="incompatible",
+                code="ship_gate_blocked",
+                block=block,
+                message=(
+                    f"The Ship-Gate of run {traits.blocked_run_dir} blocked its export, so "
+                    f"{block} refuses to consume {traits.source}."
+                ),
+                remedy=(
+                    f"Inspect the verdict with `actuator explain {traits.blocked_run_dir}` or "
+                    "pass --export-anyway / export_anyway=True."
+                ),
+                facts={"blocked_run_dir": traits.blocked_run_dir, "source": traits.source},
+            )
+        )
+
+    # 2. Calibration vs eval disjointness check (path equality + row-level overlap on disk).
+    overlap_issue = _check_data_overlap(
+        calibration_data or opts.get("calibration_data"),
+        eval_data or opts.get("eval_data") or opts.get("data"),
+        block=block,
+    )
+    if overlap_issue is not None:
+        issues.append(overlap_issue)
+
+    # 3. Artifact handoff check.
+    if traits.artifact_kind not in contract.accepts:
+        if traits.artifact_kind == "peft-adapter" and "hf-16bit" in contract.accepts:
+            remedy = (
+                "Insert a `merge` stage (or run `actuator export <adapter> --merged`) to fold the "
+                f"LoRA adapter into 16-bit weights before `{block}`."
+            )
+            code = "unmerged_adapter"
+        elif block == "recover-eora":
+            remedy = (
+                "Run `export` with `runtime: vllm` first so `recover-eora` receives a "
+                "compressed-tensors checkpoint paired with a 16-bit HF reference."
+            )
+            code = "artifact_kind_mismatch"
+        elif block == "draft-head":
+            remedy = (
+                "Provide a 16-bit Hugging Face model directory (not a .gguf file) as the "
+                "reference model for `draft-head`."
+            )
+            code = "artifact_kind_mismatch"
+        else:
+            remedy = (
+                f"`{block}` accepts {sorted(contract.accepts)}; run it on a 16-bit HF checkpoint "
+                f"before converting to {traits.artifact_kind}."
+            )
+            code = "artifact_kind_mismatch"
+        issues.append(
+            CompatIssue(
+                state="incompatible",
+                code=code,
+                block=block,
+                message=(
+                    f"`{block}` accepts {sorted(contract.accepts)} artifacts, but received "
+                    f"{traits.artifact_kind!r}."
+                ),
+                remedy=remedy,
+                facts={
+                    "received": traits.artifact_kind,
+                    "accepted": sorted(contract.accepts),
+                },
+            )
+        )
+
+    # 4. Reward model & vision-processor guards on text-only exporters & transforms.
+    text_only_blocks = {
+        "export-gguf",
+        "export-vllm",
+        "export-mlx",
+        "export-torchao",
+        "rotate",
+        "prune",
+        "draft-head",
+    }
+    if traits.is_reward_model and block in text_only_blocks:
+        issues.append(
+            CompatIssue(
+                state="incompatible",
+                code="model_unsupported",
+                block=block,
+                message=(
+                    f"{traits.source} is a sequence-classification reward model, which is not "
+                    f"supported by `{block}`."
+                ),
+                remedy="Use the reward model directly with GRPO (`rm:<path>`) or export its adapter.",
+                facts={"architectures": list(traits.architectures), "task_type": traits.adapter_task_type},
+            )
+        )
+
+    if traits.has_processor and block in {
+        "export-gguf",
+        "export-vllm",
+        "export-mlx",
+        "export-torchao",
+    }:
+        issues.append(
+            CompatIssue(
+                state="incompatible",
+                code="images_unsupported",
+                block=block,
+                message=(
+                    f"{traits.source} holds a vision/multimodal processor, and `{block}` exports "
+                    "text-only weights without the image processor."
+                ),
+                remedy="Serve the merged multimodal checkpoint in transformers or export its adapter.",
+                facts={"source": traits.source},
+            )
+        )
+
+    # 5. Hardware OS / architecture / SM host gates.
+    if "darwin-arm64" in contract.allowed_hosts and not (
+        resolved_machine.kind == "mps" or (os_name == "darwin" and arch_name == "arm64")
+    ):
+        issues.append(
+            CompatIssue(
+                state="incompatible",
+                code="engine_unavailable",
+                block=block,
+                message=(
+                    f"`{block}` requires an Apple Silicon Mac (Darwin arm64 / MPS), "
+                    f"not {os_name}/{arch_name} ({resolved_machine.kind})."
+                ),
+                remedy="Run on an Apple Silicon Mac, or use `export-gguf` or `export-vllm` instead.",
+                facts={"host_os": os_name, "host_arch": arch_name, "machine_kind": resolved_machine.kind},
+            )
+        )
+
+    if "linux-x86_64" in contract.allowed_hosts and not (
+        os_name == "linux" and arch_name in {"x86_64", "amd64"}
+    ):
+        issues.append(
+            CompatIssue(
+                state="incompatible",
+                code="engine_unavailable",
+                block=block,
+                message=(
+                    f"`{block}` requires Linux x86_64, not {os_name}/{arch_name}."
+                ),
+                remedy="Run on a Linux x86_64 machine, or export to `gguf` or `mlx` on this host.",
+                facts={"host_os": os_name, "host_arch": arch_name},
+            )
+        )
+
+    if "linux-cuda" in contract.allowed_hosts and not (
+        os_name == "linux" and resolved_machine.kind == "cuda"
+    ):
+        issues.append(
+            CompatIssue(
+                state="incompatible",
+                code="engine_unavailable",
+                block=block,
+                message=(
+                    f"`{block}` (SpecForge) requires Linux with an NVIDIA CUDA GPU, "
+                    f"not {os_name}/{resolved_machine.kind}."
+                ),
+                remedy="Run `draft-head` on a Linux host with an NVIDIA CUDA GPU.",
+                facts={"host_os": os_name, "machine_kind": resolved_machine.kind},
+            )
+        )
+
+    # 6. Per-block specialized rules.
+    sm = resolved_machine.min_compute_cap_sm
+
+    if block == "train":
+        quant = opts.get("quantization")
+        qat = opts.get("qat_scheme")
+        engine = opts.get("engine")
+        if opts.get("qat_warmup_steps") is not None:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="unsupported_stage",
+                    block=block,
+                    message="`train.qat_warmup_steps` is not yet supported in this release.",
+                    remedy="Remove `qat_warmup_steps` from the `train` stage.",
+                    facts={"field": "qat_warmup_steps", "value": opts.get("qat_warmup_steps")},
+                )
+            )
+        if opts.get("fp8_training") is not None:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="unsupported_stage",
+                    block=block,
+                    message="`train.fp8_training` is not yet supported in this release.",
+                    remedy="Remove `fp8_training` from the `train` stage.",
+                    facts={"field": "fp8_training", "value": opts.get("fp8_training")},
+                )
+            )
+        if quant is not None and qat is not None:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="qlora_qat_conflict",
+                    block=block,
+                    message=(
+                        f"QLoRA (`quantization: {quant}`) cannot be combined with fake-quant QAT "
+                        f"(`qat_scheme: {qat}`)."
+                    ),
+                    remedy="Remove `quantization` to run QAT on 16-bit weights, or remove `qat_scheme` to run QLoRA.",
+                    facts={"quantization": quant, "qat_scheme": qat},
+                )
+            )
+        if engine == "mlx" or quant == "affine4":
+            if resolved_machine.kind != "mps" and not (
+                os_name == "darwin" and arch_name == "arm64"
+            ):
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="engine_unavailable",
+                        block=block,
+                        message=(
+                            "MLX training (`engine: mlx` / `quantization: affine4`) requires an "
+                            f"Apple Silicon Mac, not {os_name}/{resolved_machine.kind}."
+                        ),
+                        remedy="Use `engine: actuator` on CUDA/CPU or run on Apple Silicon.",
+                        facts={"engine": engine, "quantization": quant},
+                    )
+                )
+        if qat is not None:
+            _check_torchao_scheme_and_hw(
+                issues,
+                block=block,
+                scheme=str(qat),
+                machine=resolved_machine,
+                os_name=os_name,
+                arch_name=arch_name,
+                is_qat=True,
+            )
+
+    elif block == "merge":
+        merge_mode = str(opts.get("mode") or "adapter").strip().lower()
+        if merge_mode == "mergekit" and traits.artifact_kind == "peft-adapter":
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="unmerged_adapter",
+                    block=block,
+                    message=(
+                        "`merge` with `mode: mergekit` requires 16-bit HF weights, not an "
+                        "unmerged LoRA adapter."
+                    ),
+                    remedy=(
+                        "Insert a `merge` stage with `mode: adapter` first to fold the LoRA "
+                        "adapter into 16-bit weights, then run `mode: mergekit`."
+                    ),
+                    facts={"mode": merge_mode, "artifact_kind": traits.artifact_kind},
+                )
+            )
+        elif merge_mode == "adapter":
+            ignored = [
+                field
+                for field in ("method", "weight", "config", "base_model")
+                if opts.get(field) is not None
+            ]
+            if ignored:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            f"`merge` with `mode: adapter` does not accept mergekit option(s): "
+                            f"{', '.join(ignored)}."
+                        ),
+                        remedy="Set `mode: mergekit` or remove those mergekit options.",
+                        facts={"mode": merge_mode, "ignored_fields": ignored},
+                    )
+                )
+
+    elif block == "surgery":
+        surgery_method = str(opts.get("method") or "heretic").strip().lower()
+        if surgery_method != "heretic":
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="unsupported_stage",
+                    block=block,
+                    message=f"Unsupported surgery method {surgery_method!r}; supported method is 'heretic'.",
+                    remedy="Set `method: heretic`.",
+                    facts={"method": surgery_method},
+                )
+            )
+        raw_params = opts.get("params") or {}
+        if isinstance(raw_params, Mapping):
+            for key in raw_params:
+                k_str = str(key)
+                if not _ENV_KEY_RE.fullmatch(k_str):
+                    issues.append(
+                        CompatIssue(
+                            state="incompatible",
+                            code="compat_conflict",
+                            block=block,
+                            message=f"Invalid surgery param name {k_str!r}: must be a valid identifier.",
+                            remedy="Use valid heretic setting names (letters, digits, underscores).",
+                            facts={"param": k_str},
+                        )
+                    )
+                elif k_str.lower() in _HERETIC_RESERVED_PARAMS:
+                    issues.append(
+                        CompatIssue(
+                            state="incompatible",
+                            code="compat_conflict",
+                            block=block,
+                            message=(
+                                f"Surgery param {k_str!r} cannot be overridden because Actuator "
+                                "manages headless model/save settings automatically."
+                            ),
+                            remedy=f"Remove `{k_str}` from `surgery.params`.",
+                            facts={"param": k_str},
+                        )
+                    )
+
+    elif block == "rotate":
+        rotations = tuple(str(r).lower() for r in (opts.get("rotations") or ("r1", "r2")))
+        transform_type = str(opts.get("transform_type") or "hadamard").lower()
+        block_size = opts.get("block_size", "auto")
+        if opts.get("strip_quantization_config") is False:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="compat_conflict",
+                    block=block,
+                    message=(
+                        "`rotate.strip_quantization_config: false` is not supported: offline "
+                        "SpinQuant rotation always writes unquantized 16-bit HF weights with "
+                        "`quantization_config` stripped."
+                    ),
+                    remedy="Remove `strip_quantization_config: false` (or set it to `true`).",
+                    facts={"strip_quantization_config": False},
+                )
+            )
+        if transform_type == "random-hadamard":
+            pow2_block = block_size == "auto" or (
+                isinstance(block_size, int) and _is_power_of_two(block_size)
+            )
+            pow2_head = (
+                "r2" not in rotations
+                or traits.head_dim is None
+                or _is_power_of_two(traits.head_dim)
+            )
+            if pow2_block and pow2_head:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            "`rotate.transform_type: random-hadamard` is only selected by "
+                            "llm-compressor when `block_size` (or `head_dim` with R2) is not a "
+                            "power of 2."
+                        ),
+                        remedy="Use `transform_type: hadamard` or pass a non-power-of-2 `block_size`.",
+                        facts={"transform_type": transform_type, "block_size": block_size},
+                    )
+                )
+        if traits.is_mla and "r2" in rotations:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="rotate_mla_r2_unsupported",
+                    block=block,
+                    message=(
+                        "Multi-head Latent Attention (MLA) architectures do not support R2 "
+                        "per-head rotation; only R1 residual-stream rotation is valid."
+                    ),
+                    remedy="Set `rotations: [r1]` when rotating an MLA model.",
+                    facts={"model_type": traits.model_type, "rotations": list(rotations)},
+                )
+            )
+        if isinstance(block_size, int) and transform_type != "random-hadamard":
+            if not _is_power_of_two(block_size):
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="rotate_invalid_block_size",
+                        block=block,
+                        message=(
+                            f"Deterministic Hadamard rotation requires a power-of-2 block size, "
+                            f"got {block_size}."
+                        ),
+                        remedy="Choose a power-of-2 `block_size` (e.g. 64 or 128), `auto`, or `random-hadamard`.",
+                        facts={"block_size": block_size},
+                    )
+                )
+            else:
+                dims = [d for d in (traits.hidden_size, traits.head_dim) if d is not None]
+                if dims:
+                    divisor = dims[0] if len(dims) == 1 else math.gcd(dims[0], dims[1])
+                    if divisor % block_size != 0:
+                        issues.append(
+                            CompatIssue(
+                                state="incompatible",
+                                code="rotate_block_size_indivisible",
+                                block=block,
+                                message=(
+                                    f"Deterministic Hadamard `block_size={block_size}` does not "
+                                    f"divide gcd(hidden_size={traits.hidden_size}, "
+                                    f"head_dim={traits.head_dim}) = {divisor}."
+                                ),
+                                remedy=(
+                                    f"Choose a power-of-2 `block_size` dividing {divisor} "
+                                    "or set `transform_type: random-hadamard`."
+                                ),
+                                facts={
+                                    "block_size": block_size,
+                                    "hidden_size": traits.hidden_size,
+                                    "head_dim": traits.head_dim,
+                                    "gcd": divisor,
+                                },
+                            )
+                        )
+        if traits.num_nextn_predict_layers > 0:
+            issues.append(
+                CompatIssue(
+                    state="degraded",
+                    code="rotate_invalidates_mtp",
+                    block=block,
+                    message=(
+                        f"{traits.source} declares {traits.num_nextn_predict_layers} built-in MTP "
+                        "layer(s); offline weight rotation invalidates built-in MTP heads."
+                    ),
+                    remedy="Export downstream GGUF with `--no-nextn` or retrain draft heads after rotation.",
+                    facts={"num_nextn_predict_layers": traits.num_nextn_predict_layers},
+                )
+            )
+
+    elif block == "prune":
+        if traits.config_loaded and not traits.is_moe:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="prune_requires_moe",
+                    block=block,
+                    message=(
+                        f"REAP expert pruning requires a Mixture-of-Experts model, but "
+                        f"{traits.source} ({traits.model_type or 'dense'}) is dense."
+                    ),
+                    remedy="Remove the `prune` stage for dense models.",
+                    facts={"model_type": traits.model_type, "is_moe": traits.is_moe},
+                )
+            )
+        keep_ratio = opts.get("keep_ratio")
+        if keep_ratio is not None and (not isinstance(keep_ratio, (int, float)) or not (0.0 < float(keep_ratio) < 1.0)):
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="prune_invalid_keep_ratio",
+                    block=block,
+                    message=f"`prune.keep_ratio` must be strictly between 0 and 1, got {keep_ratio!r}.",
+                    remedy="Set `keep_ratio` between 0.0 and 1.0 (for example 0.75).",
+                    facts={"keep_ratio": keep_ratio},
+                )
+            )
+        effective_cal = calibration_data or opts.get("calibration_data")
+        if (
+            effective_cal is None
+            and not has_prior_train
+            and not _local_run_has_train_rows(traits.source)
+        ):
+            issues.append(
+                CompatIssue(
+                    state="incompatible" if require_data else "degraded",
+                    code="calibration_data_missing",
+                    block=block,
+                    message=(
+                        "REAP MoE expert pruning requires calibration rows when targeting an "
+                        "external model without local training data."
+                    ),
+                    remedy="Pass `--calibration-data FILE` (or set `calibration_data` in the pipeline recipe).",
+                    facts={"method": opts.get("method", "reap")},
+                )
+            )
+
+    elif block == "prune_gguf":
+        traits_map: dict[str, Any] = {}
+        if traits.model_type:
+            traits_map["arch"] = traits.model_type
+        if traits.artifact_kind == "gguf":
+            gguf_src: Path | None = None
+            src_path = Path(traits.source).expanduser()
+            if src_path.is_file() and src_path.suffix.lower() == ".gguf":
+                gguf_src = src_path
+            elif src_path.is_dir():
+                ggufs = sorted(p for p in src_path.iterdir() if p.is_file() and p.suffix.lower() == ".gguf")
+                if ggufs:
+                    gguf_src = ggufs[0]
+            header_loaded = False
+            if gguf_src is not None:
+                try:
+                    from actuator.compress._gguf_io import kv_get, read_gguf_header
+
+                    header = read_gguf_header(gguf_src)
+                    arch = str(kv_get(header, "general.architecture", "") or "").strip().lower()
+                    if arch:
+                        traits_map["arch"] = arch
+                    exp_count = kv_get(header, f"{arch}.expert_count") if arch else None
+                    has_exps = any(t.name.endswith("ffn_down_exps.weight") for t in header.tensors)
+                    if isinstance(exp_count, int) and not isinstance(exp_count, bool):
+                        traits_map["expert_count"] = exp_count
+                        traits_map["is_moe"] = exp_count > 0
+                    else:
+                        traits_map["is_moe"] = has_exps
+                    used = kv_get(header, f"{arch}.expert_used_count") if arch else None
+                    if isinstance(used, int) and not isinstance(used, bool):
+                        traits_map["expert_used_count"] = used
+                    header_loaded = True
+                except Exception:
+                    header_loaded = False
+            if not header_loaded and traits.config_loaded and not traits.offline_missing and traits.model_type is not None:
+                traits_map["is_moe"] = traits.is_moe
+        elif traits.config_loaded and not traits.offline_missing:
+            traits_map["is_moe"] = traits.is_moe
+        if opts.get("is_moe") is not None:
+            traits_map["is_moe"] = bool(opts.get("is_moe"))
+        if opts.get("expert_count") is not None:
+            traits_map["expert_count"] = opts.get("expert_count")
+        if opts.get("expert_used_count") is not None:
+            traits_map["expert_used_count"] = opts.get("expert_used_count")
+        sub_findings: list[CompatibilityFinding] = []
+        _check_moe_pruning(
+            opts.get("prune_experts", opts.get("keep_experts")),
+            traits_map,
+            allow_custom_runtime=bool(opts.get("allow_custom_runtime", False)),
+            findings=sub_findings,
+        )
+        for sf in sub_findings:
+            issues.append(
+                CompatIssue(
+                    state=sf.state,
+                    code=sf.code,
+                    block=block,
+                    message=sf.message,
+                    remedy=sf.remedy,
+                )
+            )
+
+    elif block == "slice_mlp":
+        traits_map = {"arch": traits.model_type}
+        sub_findings = []
+        _check_mlp_slicing(
+            traits_map,
+            allow_custom_runtime=bool(opts.get("allow_custom_runtime", False)),
+            findings=sub_findings,
+        )
+        for sf in sub_findings:
+            issues.append(
+                CompatIssue(
+                    state=sf.state,
+                    code=sf.code,
+                    block=block,
+                    message=sf.message,
+                    remedy=sf.remedy,
+                )
+            )
+
+    elif block == "trim_vocab":
+        traits_map = {"arch": traits.model_type}
+        if opts.get("has_hashed_ple"):
+            traits_map["has_hashed_ple"] = True
+        if opts.get("ple_ngram_size") is not None:
+            traits_map["ple_ngram_size"] = opts.get("ple_ngram_size")
+        sub_findings = []
+        _check_vocab_trim(traits_map, findings=sub_findings)
+        for sf in sub_findings:
+            issues.append(
+                CompatIssue(
+                    state=sf.state,
+                    code=sf.code,
+                    block=block,
+                    message=sf.message,
+                    remedy=sf.remedy,
+                )
+            )
+
+    elif block == "export-gguf":
+        raw_quant = opts.get("quant")
+        if raw_quant is not None and (
+            opts.get("target_vram") is not None or opts.get("max_kld") is not None
+        ):
+            if isinstance(raw_quant, str):
+                q_items = [p.strip().lower() for p in raw_quant.split(",") if p.strip()]
+            elif isinstance(raw_quant, Sequence):
+                q_items = [str(p).strip().lower() for p in raw_quant if str(p).strip()]
+            else:
+                q_items = [str(raw_quant).strip().lower()]
+            if q_items and q_items != ["q4_k_m"]:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            f"Explicit `--quant {raw_quant}` cannot be combined with "
+                            "`--target-vram` or `--max-kld`, which choose dynamic quantization tiers."
+                        ),
+                        remedy="Omit `--quant` for dynamic allocation, or omit `--target-vram`/`--max-kld` for a fixed quant type.",
+                        facts={
+                            "quant": raw_quant,
+                            "target_vram": opts.get("target_vram"),
+                            "max_kld": opts.get("max_kld"),
+                        },
+                    )
+                )
+        if opts.get("allocation") is not None and (
+            opts.get("target_vram") is not None or opts.get("max_kld") is not None
+        ):
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="compat_conflict",
+                    block=block,
+                    message=(
+                        "`--allocation` cannot be combined with `--target-vram` or `--max-kld`; "
+                        "pass either a saved allocation mask or a dynamic target."
+                    ),
+                    remedy="Omit `--allocation`, or omit `--target-vram` and `--max-kld`.",
+                    facts={
+                        "allocation": str(opts.get("allocation")),
+                        "target_vram": opts.get("target_vram"),
+                        "max_kld": opts.get("max_kld"),
+                    },
+                )
+            )
+        if opts.get("prune_experts") is not None:
+            traits_map = {"arch": traits.model_type}
+            if traits.config_loaded and not traits.offline_missing and traits.artifact_kind != "gguf":
+                traits_map["is_moe"] = traits.is_moe
+            prune_findings: list[CompatibilityFinding] = []
+            _check_moe_pruning(
+                opts.get("prune_experts"),
+                traits_map,
+                allow_custom_runtime=bool(opts.get("allow_custom_runtime", False)),
+                findings=prune_findings,
+            )
+            for pf in prune_findings:
+                issues.append(
+                    CompatIssue(
+                        state=pf.state,
+                        code=pf.code,
+                        block=block,
+                        message=pf.message,
+                        remedy=pf.remedy,
+                        facts={"prune_experts": opts.get("prune_experts")},
+                    )
+                )
+        if opts.get("trim_vocab") is not None:
+            raw_q = opts.get("quant")
+            q_list = _normalize_quant_list(raw_q)
+            if (
+                q_list
+                and opts.get("target_vram") is None
+                and opts.get("max_kld") is None
+                and opts.get("allocation") is None
+                and all(q in _UNQUANTIZED_GGUF_TYPES for q in q_list)
+            ):
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="vocab_trim_after_quantization",
+                        block=block,
+                        message=(
+                            "Rule-P BPE vocabulary trimming must run on a quantized GGUF so kept "
+                            "quantized tensor rows are copied without requantizing."
+                        ),
+                        remedy="Quantize the GGUF (for example q4_k_m or --target-vram) before applying --trim-vocab.",
+                        facts={"quant": raw_q, "trim_vocab": opts.get("trim_vocab")},
+                    )
+                )
+        if opts.get("max_kld") is not None and bool(opts.get("no_judge")):
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="compat_conflict",
+                    block=block,
+                    message=(
+                        "`--max-kld` requires judging quantized tiers against the 16-bit "
+                        "reference and cannot be combined with `--no-judge`."
+                    ),
+                    remedy="Remove `--no-judge` or omit `--max-kld`.",
+                    facts={"max_kld": opts.get("max_kld"), "no_judge": True},
+                )
+            )
+        gguf_cal_mode = str(opts.get("calibration_mode") or "full").strip().lower()
+        effective_gguf_cal = calibration_data or opts.get("calibration_data")
+        has_imatrix_path = bool(opts.get("imatrix_path"))
+        if (
+            (bool(opts.get("imatrix")) or gguf_cal_mode in {"assistant-dense", "assistant-masked"})
+            and not has_imatrix_path
+            and effective_gguf_cal is None
+            and not has_prior_train
+            and not _local_run_has_train_rows(traits.source)
+        ):
+            issues.append(
+                CompatIssue(
+                    state="incompatible" if require_data else "degraded",
+                    code="calibration_data_missing",
+                    block=block,
+                    message=(
+                        "GGUF importance-matrix calibration (`--imatrix` / "
+                        f"`calibration_mode={gguf_cal_mode}`) requires calibration rows when "
+                        "targeting an external model without local training data."
+                    ),
+                    remedy="Pass `--calibration-data FILE` / `--data FILE` (or omit `--imatrix`).",
+                    facts={
+                        "imatrix": bool(opts.get("imatrix")),
+                        "calibration_mode": gguf_cal_mode,
+                    },
+                )
+            )
+        untied_output = traits.gguf_drops_output or (
+            embeddings_untied and any(a in GGUF_DROPS_OUTPUT for a in traits.architectures)
+        )
+        if untied_output:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="gguf_drops_output",
+                    block=block,
+                    message=(
+                        f"llama.cpp's GGUF converter drops untied `lm_head.weight` on "
+                        f"{list(traits.architectures)}; exporting this model to GGUF would "
+                        "corrupt outputs."
+                    ),
+                    remedy="Skip `rotate` before GGUF on this family, or export to `vllm` / `torchao`.",
+                    facts={
+                        "architectures": list(traits.architectures),
+                        "embeddings_untied": embeddings_untied,
+                    },
+                )
+            )
+
+        if basis_rotated and opts.get("imatrix_path"):
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="stale_imatrix_after_rotate",
+                    block=block,
+                    message=(
+                        "Offline weight rotation changes the activation basis and invalidates any "
+                        "pre-computed `imatrix_path`."
+                    ),
+                    remedy="Recompute the importance matrix after `rotate` (`imatrix: true`, no pre-rotation `imatrix_path`).",
+                    facts={"imatrix_path": opts.get("imatrix_path")},
+                )
+            )
+
+        if basis_rotated and _gguf_uses_k_quants(
+            opts.get("quant"), opts.get("target_vram"), opts.get("max_kld")
+        ):
+            issues.append(
+                CompatIssue(
+                    state="degraded",
+                    code="rotate_gguf_kquant_unproven",
+                    block=block,
+                    message=(
+                        "Feeding rotated weights into GGUF K-quants is opt-in and not generally "
+                        "proven to improve quality over unrotated imatrix K-quants."
+                    ),
+                    remedy="Verify quality with downstream quantized evaluation or remove `rotate` for K-quant GGUF.",
+                    facts={"quant": opts.get("quant")},
+                )
+            )
+
+        kv = _normalize_kv(opts.get("kv_quant"))
+        kv_v = _normalize_kv(opts.get("kv_quant_v"))
+        for kv_label, kv_val in (("kv_quant", kv), ("kv_quant_v", kv_v)):
+            if kv_val is not None and kv_val not in GGUF_KV_DTYPES:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="kv_quant_unsupported_runtime",
+                        block=block,
+                        message=(
+                            f"GGUF / llama.cpp does not support `{kv_label}={kv_val!r}`."
+                        ),
+                        remedy=f"Use one of GGUF's supported KV cache types: {sorted(GGUF_KV_DTYPES)}.",
+                        facts={"runtime": "gguf", "kv_quant": kv_val, "allowed": sorted(GGUF_KV_DTYPES)},
+                    )
+                )
+        effective_kv_v = kv_v or kv
+        if effective_kv_v is not None and effective_kv_v in GGUF_KV_DTYPES - _GGUF_UNQUANTIZED_KV:
+            if traits.head_dim is not None and traits.head_dim % 32 != 0:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="gguf_vcache_head_dim",
+                        block=block,
+                        message=(
+                            f"Quantized GGUF V-cache (`{effective_kv_v}`) requires `head_dim` "
+                            f"divisible by 32, but this model has `head_dim={traits.head_dim}`."
+                        ),
+                        remedy="Use `kv_quant: f16` (or `bf16`) for models whose head_dim is not a multiple of 32.",
+                        facts={"head_dim": traits.head_dim, "kv_quant": effective_kv_v},
+                    )
+                )
+        if traits.is_mla and kv is not None and kv_v is not None and kv != kv_v:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="gguf_mla_asymmetric_kv",
+                    block=block,
+                    message=(
+                        f"MLA models require symmetric K and V cache quantization in llama.cpp, "
+                        f"got K={kv!r} and V={kv_v!r}."
+                    ),
+                    remedy="Set matching K and V cache types (omit `kv_quant_v` or match `kv_quant`).",
+                    facts={"kv_quant": kv, "kv_quant_v": kv_v},
+                )
+            )
+
+    elif block == "export-vllm":
+        pre = str(opts.get("pre_transform") or "none").strip().lower()
+        algo = str(opts.get("algorithm") or "rtn").strip().lower()
+        scheme = str(opts.get("scheme") or "FP8_DYNAMIC").strip().upper()
+        fp4_flag = bool(opts.get("fp4"))
+
+        if pre in {"quarot", "sparsegpt", "2:4"}:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="vllm_modifier_unavailable",
+                    block=block,
+                    message=(
+                        f"llm-compressor 0.15.0 does not ship `{pre}` (QuaRot and SparseGPT are "
+                        "absent / unsupported in vLLM)."
+                    ),
+                    remedy="Use one of `none`, `spinquant`, `smoothquant`, `awq`, or `quip`.",
+                    facts={"pre_transform": pre},
+                )
+            )
+        elif pre == "awq" and algo in {"", "none"}:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="vllm_awq_requires_quantizer",
+                    block=block,
+                    message="`awq` is a scaling pre-transform only and must be paired with `rtn` or `gptq`.",
+                    remedy="Set `algorithm: rtn` or `algorithm: gptq` alongside `pre_transform: awq`.",
+                    facts={"pre_transform": pre, "algorithm": algo},
+                )
+            )
+        elif (pre, algo) not in _VLLM_VERIFIED_PAIRS:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="vllm_unverified_modifier_pair",
+                    block=block,
+                    message=(
+                        f"Unsupported llm-compressor modifier combination "
+                        f"`pre_transform={pre!r}` + `algorithm={algo!r}`."
+                    ),
+                    remedy=(
+                        "Use an upstream-verified pair: (none + rtn/gptq/autoround), "
+                        "(spinquant + rtn), (smoothquant + rtn on W8A8/FP8), "
+                        "(awq + rtn/gptq), or (quip + gptq)."
+                    ),
+                    facts={"pre_transform": pre, "algorithm": algo},
+                )
+            )
+        elif pre == "smoothquant" and not (scheme == "W8A8" or scheme.startswith("FP8")):
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="vllm_smoothquant_scheme_mismatch",
+                    block=block,
+                    message=(
+                        f"`smoothquant` is verified only with W8A8 or FP8 schemes, got {scheme!r}."
+                    ),
+                    remedy="Use `scheme: W8A8`, `FP8_DYNAMIC`, or `FP8_BLOCK` with `smoothquant`, or switch to `awq`/`none`.",
+                    facts={"pre_transform": pre, "scheme": scheme},
+                )
+            )
+
+        if scheme in _VLLM_FP4_AMBIGUOUS or (scheme == "W4A4" and fp4_flag):
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="vllm_w4a4_fp4_conflation",
+                    block=block,
+                    message=(
+                        f"Scheme {scheme!r} conflates integer W4A4 with floating-point FP4; "
+                        "in llm-compressor `W4A4` is integer 4-bit, not FP4."
+                    ),
+                    remedy="Use `NVFP4` or `MXFP4` for 4-bit floating-point, or `W4A4` without FP4 for integer 4-bit.",
+                    facts={"scheme": scheme, "fp4": fp4_flag},
+                )
+            )
+        elif scheme not in _VLLM_KNOWN_SCHEMES:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="vllm_unknown_scheme",
+                    block=block,
+                    message=f"Unknown llm-compressor scheme {scheme!r}.",
+                    remedy=f"Use a supported scheme: {sorted(_VLLM_KNOWN_SCHEMES)}.",
+                    facts={"scheme": scheme},
+                )
+            )
+
+        kv = _normalize_kv(opts.get("kv_quant"))
+        if kv is not None:
+            if kv not in VLLM_KV_DTYPES:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="kv_quant_unsupported_runtime",
+                        block=block,
+                        message=f"vLLM does not support `kv_quant={kv!r}`.",
+                        remedy=f"Use one of vLLM's supported KV cache types: {sorted(VLLM_KV_DTYPES)}.",
+                        facts={"runtime": "vllm", "kv_quant": kv, "allowed": sorted(VLLM_KV_DTYPES)},
+                    )
+                )
+            elif kv == "fp8" and (traits.is_fused_qkv or traits.is_mla):
+                reason = "MLA" if traits.is_mla else "fused QKV"
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="vllm_kv_fp8_requires_separate_kv",
+                        block=block,
+                        message=(
+                            f"vLLM FP8 KV-cache quantization requires separate `k_proj`/`v_proj` "
+                            f"layers, which this {reason} model ({traits.model_type}) does not have."
+                        ),
+                        remedy="Remove `kv_quant: fp8` (use `f16` or `bf16` KV cache).",
+                        facts={
+                            "model_type": traits.model_type,
+                            "is_fused_qkv": traits.is_fused_qkv,
+                            "is_mla": traits.is_mla,
+                        },
+                    )
+                )
+
+        gguf_only = [
+            f
+            for f in ("ollama", "kv_quant_v", "imatrix_path")
+            if opts.get(f) is not None
+        ]
+        if gguf_only:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="compat_conflict",
+                    block=block,
+                    message=f"`export-vllm` does not support GGUF-only option(s): {', '.join(gguf_only)}.",
+                    remedy="Remove those options or switch `runtime: gguf`.",
+                    facts={"runtime": "vllm", "unsupported_fields": gguf_only},
+                )
+            )
+        if fp4_flag and scheme not in {"NVFP4", "MXFP4", "W4A4"} and scheme not in _VLLM_FP4_AMBIGUOUS:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="compat_conflict",
+                    block=block,
+                    message=f"`fp4: true` conflicts with non-FP4 scheme {scheme!r}.",
+                    remedy="Use `scheme: NVFP4` or `MXFP4`, or remove `fp4: true`.",
+                    facts={"scheme": scheme, "fp4": True},
+                )
+            )
+
+        known_min_sm = (
+            min(resolved_machine.compute_caps_sm) if resolved_machine.compute_caps_sm else None
+        )
+        if scheme == "NVFP4" and resolved_machine.kind == "cuda":
+            if known_min_sm is not None and known_min_sm < 75:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="sm_unsupported",
+                        block=block,
+                        message=f"vLLM NVFP4 requires at least SM 75, found SM {known_min_sm}.",
+                        remedy="Use a Turing (SM 75) or newer NVIDIA GPU, or export to GGUF.",
+                        facts={"sm": known_min_sm, "min_sm": 75, "scheme": scheme},
+                    )
+                )
+            elif known_min_sm is not None and known_min_sm < 100:
+                issues.append(
+                    CompatIssue(
+                        state="degraded",
+                        code="vllm_nvfp4_below_sm100",
+                        block=block,
+                        message=(
+                            f"NVFP4 on SM {known_min_sm} (below Blackwell SM 100) runs in degraded "
+                            "weight-only fallback mode without native FP4 tensor cores."
+                        ),
+                        remedy="Use Blackwell (SM 100+) for native NVFP4 speed, or `W4A16`/`FP8_DYNAMIC` on Ada/Ampere.",
+                        facts={"sm": known_min_sm, "recommended_sm": 100, "scheme": scheme},
+                    )
+                )
+            elif sm is None:
+                issues.append(
+                    CompatIssue(
+                        state="degraded",
+                        code="sm_unknown",
+                        block=block,
+                        message=(
+                            "vLLM `NVFP4` is hardware-sensitive (requires SM 75+, native FP4 on "
+                            "Blackwell SM 100+), but GPU compute capability could not be verified "
+                            "on this host."
+                        ),
+                        remedy=(
+                            "Verify every visible NVIDIA GPU's compute capability supports NVFP4, "
+                            "or choose a portable scheme such as `W4A16`."
+                        ),
+                        facts={
+                            "scheme": scheme,
+                            "recommended_sm": 100,
+                            "known_sm": list(resolved_machine.compute_caps_sm),
+                        },
+                    )
+                )
+        elif resolved_machine.kind == "cuda" and sm is None and (
+            scheme in {"FP8", "FP8_DYNAMIC", "FP8_BLOCK", "MXFP4"} or kv == "fp8"
+        ):
+            rec_sm = 100 if scheme == "MXFP4" else 89
+            issues.append(
+                CompatIssue(
+                    state="degraded",
+                    code="sm_unknown",
+                    block=block,
+                    message=(
+                        f"vLLM `{scheme}`"
+                        + (" with FP8 KV cache" if kv == "fp8" and not scheme.startswith("FP8") else "")
+                        + f" is hardware-sensitive (native support on SM {rec_sm}+), but GPU "
+                        "compute capability could not be verified on this host."
+                    ),
+                    remedy=(
+                        f"Verify every visible NVIDIA GPU supports SM {rec_sm}+, or choose a "
+                        "portable scheme such as `W4A16`."
+                    ),
+                    facts={
+                        "scheme": scheme,
+                        "kv_quant": kv,
+                        "recommended_sm": rec_sm,
+                        "known_sm": list(resolved_machine.compute_caps_sm),
+                    },
+                )
+            )
+
+        vllm_needs_cal = (
+            algo in {"gptq", "autoround"}
+            or pre in {"smoothquant", "awq"}
+            or kv == "fp8"
+        )
+        effective_vllm_cal = calibration_data or opts.get("calibration_data")
+        if (
+            vllm_needs_cal
+            and effective_vllm_cal is None
+            and not has_prior_train
+            and not _local_run_has_train_rows(traits.source)
+        ):
+            issues.append(
+                CompatIssue(
+                    state="incompatible" if require_data else "degraded",
+                    code="calibration_data_missing",
+                    block=block,
+                    message=(
+                        f"`export-vllm` ({scheme}, pre_transform={pre}, algorithm={algo}, "
+                        f"kv_quant={kv or 'none'}) requires calibration rows when targeting an "
+                        "external model without local training data."
+                    ),
+                    remedy="Pass `--calibration-data FILE` (or set `calibration_data` in the pipeline recipe).",
+                    facts={
+                        "scheme": scheme,
+                        "pre_transform": pre,
+                        "algorithm": algo,
+                        "kv_quant": kv,
+                    },
+                )
+            )
+
+    elif block == "export-mlx":
+        mlx_method = str(opts.get("mlx_method") or "convert").strip().lower()
+        q_mode = str(opts.get("q_mode") or "affine").strip().lower()
+        q_bits = opts.get("q_bits")
+        q_group_size = opts.get("q_group_size")
+        quant_predicate = opts.get("quant_predicate")
+
+        if mlx_method not in _MLX_METHODS:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="mlx_unknown_method",
+                    block=block,
+                    message=f"Unknown MLX compression method {mlx_method!r}.",
+                    remedy=f"Choose one of {sorted(_MLX_METHODS)}.",
+                    facts={"mlx_method": mlx_method},
+                )
+            )
+
+        if q_mode in MLX_FIXED_MODES:
+            if mlx_method not in {"convert", "dwq"}:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            f"MLX `{mlx_method}` only supports `q_mode: affine`, got {q_mode!r}."
+                        ),
+                        remedy=f"Use `mlx_method: convert` for `{q_mode}` or set `q_mode: affine`.",
+                        facts={"mlx_method": mlx_method, "q_mode": q_mode},
+                    )
+                )
+            req_group, req_bits = MLX_FIXED_MODES[q_mode]
+            if (q_bits is not None and int(q_bits) != req_bits) or (
+                q_group_size is not None and int(q_group_size) != req_group
+            ):
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="mlx_mode_fixed_params",
+                        block=block,
+                        message=(
+                            f"MLX `q_mode={q_mode!r}` requires fixed "
+                            f"`q_group_size={req_group}` and `q_bits={req_bits}`, got "
+                            f"q_group_size={q_group_size!r}, q_bits={q_bits!r}."
+                        ),
+                        remedy=f"Set `q_group_size: {req_group}` and `q_bits: {req_bits}` (or omit both).",
+                        facts={
+                            "q_mode": q_mode,
+                            "required_group_size": req_group,
+                            "required_bits": req_bits,
+                            "q_group_size": q_group_size,
+                            "q_bits": q_bits,
+                        },
+                    )
+                )
+        elif q_mode == "affine":
+            if q_bits is not None and int(q_bits) not in _MLX_AFFINE_BITS:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="mlx_invalid_q_bits",
+                        block=block,
+                        message=f"MLX affine quantization supports bits {sorted(_MLX_AFFINE_BITS)}, got {q_bits!r}.",
+                        remedy="Choose `q_bits` in {2, 3, 4, 5, 6, 8}.",
+                        facts={"q_bits": q_bits},
+                    )
+                )
+            if q_group_size is not None and int(q_group_size) not in _MLX_AFFINE_GROUP_SIZES:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="mlx_invalid_group_size",
+                        block=block,
+                        message=(
+                            f"MLX affine quantization supports group sizes "
+                            f"{sorted(_MLX_AFFINE_GROUP_SIZES)}, got {q_group_size!r}."
+                        ),
+                        remedy="Choose `q_group_size` in {32, 64, 128}.",
+                        facts={"q_group_size": q_group_size},
+                    )
+                )
+        else:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="mlx_unknown_mode",
+                    block=block,
+                    message=f"Unknown MLX quantization mode {q_mode!r}.",
+                    remedy="Choose `q_mode` in {affine, mxfp4, nvfp4, mxfp8}.",
+                    facts={"q_mode": q_mode},
+                )
+            )
+
+        if quant_predicate is not None:
+            pred = str(quant_predicate).strip()
+            if q_mode != "affine":
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="mlx_predicate_requires_affine",
+                        block=block,
+                        message=(
+                            f"`--quant-predicate` ({pred}) requires `q_mode: affine`, "
+                            f"not {q_mode!r}."
+                        ),
+                        remedy="Set `q_mode: affine` or remove `quant_predicate`.",
+                        facts={"quant_predicate": pred, "q_mode": q_mode},
+                    )
+                )
+            elif pred not in MLX_QUANT_PREDICATES:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="mlx_unknown_predicate",
+                        block=block,
+                        message=f"Unknown MLX quant predicate {pred!r}.",
+                        remedy=f"Use one of {sorted(MLX_QUANT_PREDICATES)}.",
+                        facts={"quant_predicate": pred},
+                    )
+                )
+
+        if mlx_method == "dwq":
+            if q_mode != "affine":
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="mlx_dwq_requires_affine",
+                        block=block,
+                        message=f"MLX `dwq` requires `q_mode: affine`, got {q_mode!r}.",
+                        remedy="Set `q_mode: affine` with `q_bits < 8` for DWQ.",
+                        facts={"mlx_method": mlx_method, "q_mode": q_mode},
+                    )
+                )
+            if q_bits is not None and int(q_bits) >= 8:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="mlx_dwq_requires_lt8",
+                        block=block,
+                        message=f"MLX `dwq` requires `q_bits < 8`, got `q_bits={q_bits}`.",
+                        remedy="Use `q_bits: 4` (or 2, 3, 5, 6) for DWQ, or `mlx_method: convert` for 8-bit.",
+                        facts={"mlx_method": mlx_method, "q_bits": q_bits},
+                    )
+                )
+
+        if mlx_method == "awq":
+            if traits.config_loaded and (traits.model_type or "").lower() not in MLX_AWQ_MODEL_TYPES:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="mlx_awq_unsupported_model",
+                        block=block,
+                        message=(
+                            f"mlx-lm AWQ does not support model type {traits.model_type!r}; "
+                            f"supported types: {sorted(MLX_AWQ_MODEL_TYPES)}."
+                        ),
+                        remedy="Use `mlx_method: gptq`, `dwq`, or `convert` for this model family.",
+                        facts={
+                            "model_type": traits.model_type,
+                            "supported": sorted(MLX_AWQ_MODEL_TYPES),
+                        },
+                    )
+                )
+            if _is_offline() and not bool(opts.get("awq_cached")):
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="offline_missing",
+                        block=block,
+                        message=(
+                            "mlx-lm AWQ fetches calibration/config data online and cannot run "
+                            "offline unless cached."
+                        ),
+                        remedy="Disable offline mode or use `mlx_method: gptq` / `dwq` with local data.",
+                        facts={"mlx_method": mlx_method},
+                    )
+                )
+
+        if mlx_method == "dynamic-quant":
+            from actuator.actuators import _mlx_compress
+
+            target_bpw = opts.get("target_bpw")
+            eff_group = int(q_group_size) if q_group_size is not None else 64
+            min_bpw, max_bpw = _mlx_compress.dynamic_quant_bpw_bounds(eff_group)
+            if target_bpw is None:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message="MLX `dynamic-quant` requires `--target-bpw` (for example 4.5).",
+                        remedy=(
+                            f"Set `target_bpw` between {min_bpw:.2f} and {max_bpw:.2f} "
+                            "(for example `--target-bpw 4.5`)."
+                        ),
+                        facts={"mlx_method": mlx_method},
+                    )
+                )
+            elif not (min_bpw - 1e-9 <= float(target_bpw) <= max_bpw + 1e-9):
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="budget_infeasible",
+                        block=block,
+                        message=(
+                            f"MLX `dynamic-quant` `target_bpw={target_bpw!r}` is outside the "
+                            f"achievable affine range [{min_bpw:.2f}, {max_bpw:.2f}] at "
+                            f"`q_group_size={eff_group}`."
+                        ),
+                        remedy=(
+                            f"Set `target_bpw` between {min_bpw:.2f} and {max_bpw:.2f}, or adjust "
+                            "`q_group_size`."
+                        ),
+                        facts={
+                            "mlx_method": mlx_method,
+                            "target_bpw": target_bpw,
+                            "min_bpw": min_bpw,
+                            "max_bpw": max_bpw,
+                            "q_group_size": eff_group,
+                        },
+                    )
+                )
+            elif q_bits is not None:
+                low_eff = _mlx_compress.affine_effective_bpw(int(q_bits), eff_group)
+                if low_eff > float(target_bpw) + 1e-9 or int(q_bits) >= 8:
+                    issues.append(
+                        CompatIssue(
+                            state="incompatible",
+                            code="compat_conflict",
+                            block=block,
+                            message=(
+                                f"Explicit `q_bits={q_bits}` (effective {low_eff:.2f} bpw at "
+                                f"q_group_size={eff_group}) conflicts with `target_bpw={target_bpw}`."
+                            ),
+                            remedy="Omit `q_bits` for `dynamic-quant`, or choose a compatible `q_bits` / `target_bpw`.",
+                            facts={
+                                "mlx_method": mlx_method,
+                                "q_bits": q_bits,
+                                "q_group_size": eff_group,
+                                "effective_bpw": low_eff,
+                                "target_bpw": target_bpw,
+                            },
+                        )
+                    )
+
+        if mlx_method == "gptq":
+            if q_bits is not None and int(q_bits) not in {2, 4, 8}:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            f"MLX `gptq` only supports `q_bits` in {{2, 4, 8}}, "
+                            f"got `q_bits={q_bits}`."
+                        ),
+                        remedy="Choose `q_bits` in {2, 4, 8} for MLX GPTQ.",
+                        facts={"mlx_method": mlx_method, "q_bits": q_bits},
+                    )
+                )
+
+        effective_mlx_cal = calibration_data or opts.get("calibration_data")
+        if mlx_method in {"gptq", "awq", "dynamic-quant"} and effective_mlx_cal is not None:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="compat_conflict",
+                    block=block,
+                    message=(
+                        f"MLX `{mlx_method}` uses mlx-lm's built-in calibration corpus and does "
+                        f"not accept `--calibration-data` ({effective_mlx_cal})."
+                    ),
+                    remedy="Omit `--calibration-data`, or use `mlx_method: dwq` for local calibration data.",
+                    facts={"mlx_method": mlx_method, "calibration_data": str(effective_mlx_cal)},
+                )
+            )
+
+        kv = _normalize_kv(opts.get("kv_quant"))
+        if kv is not None:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="compat_conflict",
+                    block=block,
+                    message=(
+                        f"`--kv-quant {kv}` is not supported on `export-mlx` because mlx-lm "
+                        "export does not write KV-cache quantization into the exported model."
+                    ),
+                    remedy="Omit `--kv-quant` during `export-mlx` and pass `--kv-quant 4` or `8` to `actuator eval` or your MLX server instead.",
+                    facts={"runtime": "mlx", "kv_quant": kv},
+                )
+            )
+
+        mlx_gguf_only = [
+            f
+            for f in ("ollama", "kv_quant_v", "imatrix_path")
+            if opts.get(f) is not None
+        ]
+        if mlx_gguf_only:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="compat_conflict",
+                    block=block,
+                    message=f"`export-mlx` does not support GGUF-only option(s): {', '.join(mlx_gguf_only)}.",
+                    remedy="Remove those options or switch `runtime: gguf`.",
+                    facts={"runtime": "mlx", "unsupported_fields": mlx_gguf_only},
+                )
+            )
+
+    elif block == "export-torchao":
+        tao_gguf_only = [
+            f
+            for f in ("ollama", "kv_quant_v", "imatrix_path")
+            if opts.get(f) is not None
+        ]
+        if tao_gguf_only:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="compat_conflict",
+                    block=block,
+                    message=f"`export-torchao` does not support GGUF-only option(s): {', '.join(tao_gguf_only)}.",
+                    remedy="Remove those options or switch `runtime: gguf`.",
+                    facts={"runtime": "torchao", "unsupported_fields": tao_gguf_only},
+                )
+            )
+        scheme = str(opts.get("scheme") or "int4").strip().lower()
+        _check_torchao_scheme_and_hw(
+            issues,
+            block=block,
+            scheme=scheme,
+            machine=resolved_machine,
+            os_name=os_name,
+            arch_name=arch_name,
+            is_qat=False,
+        )
+
+    elif block == "recover-eora":
+        if not has_reference_16bit:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="eora_missing_reference_16bit",
+                    block=block,
+                    message=(
+                        "`recover-eora` requires both the quantized `compressed-tensors` "
+                        "checkpoint and its paired 16-bit HF reference model."
+                    ),
+                    remedy="Run `recover` after a 16-bit -> `export` (`runtime: vllm`) pipeline stage or pass `--against <base_16bit>`.",
+                    facts={"has_reference_16bit": has_reference_16bit},
+                )
+            )
+
+    elif block == "draft-head":
+        if not has_reference_16bit and traits.artifact_kind != "hf-16bit":
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="draft_head_missing_reference_16bit",
+                    block=block,
+                    message="`draft-head` requires a 16-bit Hugging Face target model directory.",
+                    remedy="Provide a 16-bit HF checkpoint (not a .gguf file) as the pipeline model or reference.",
+                    facts={"artifact_kind": traits.artifact_kind},
+                )
+            )
+
+    elif block == "eval-quantized":
+        raw_eval = opts.get("eval", "quantized")
+        if isinstance(raw_eval, str):
+            eval_specs = tuple(p.strip() for p in raw_eval.split(",") if p.strip())
+        elif isinstance(raw_eval, Sequence):
+            eval_specs = tuple(str(p).strip() for p in raw_eval if str(p).strip())
+        else:
+            eval_specs = ()
+        if not eval_specs:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="compat_conflict",
+                    block=block,
+                    message="`eval` stage must name at least one evaluation spec (for example `quantized`).",
+                    remedy="Set `eval: quantized` or a benchmark name.",
+                    facts={"eval": raw_eval},
+                )
+            )
+        elif "quantized" in eval_specs and any(s != "quantized" for s in eval_specs):
+            others = [s for s in eval_specs if s != "quantized"]
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="compat_conflict",
+                    block=block,
+                    message=(
+                        f"`eval: quantized` runs on its own and cannot be mixed with "
+                        f"{', '.join(others)} in a single `eval` stage."
+                    ),
+                    remedy="Split `quantized` and non-quantized benchmarks into separate `eval` stages.",
+                    facts={"eval": list(eval_specs), "others": others},
+                )
+            )
+        elif traits.artifact_kind in {"gguf", "compressed-tensors", "mlx", "torchao"} and (
+            "quantized" not in eval_specs
+        ):
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="compat_conflict",
+                    block=block,
+                    message=(
+                        f"Quantized artifact kind {traits.artifact_kind!r} only supports "
+                        f"`eval: quantized` in a pipeline stage, got {', '.join(eval_specs)}."
+                    ),
+                    remedy="Set `eval: quantized` on this `eval` stage.",
+                    facts={"artifact_kind": traits.artifact_kind, "eval": list(eval_specs)},
+                )
+            )
+
+        runtime = str(opts.get("runtime") or "auto").strip().lower()
+        if runtime == "auto":
+            runtime = last_export_runtime or {
+                "gguf": "gguf",
+                "compressed-tensors": "vllm",
+                "mlx": "mlx",
+                "torchao": "torchao",
+            }.get(traits.artifact_kind, "auto")
+        kv = _normalize_kv(opts.get("kv_quant"))
+        if kv is not None:
+            allowed_map = {
+                "gguf": GGUF_KV_DTYPES,
+                "vllm": VLLM_KV_DTYPES,
+                "mlx": MLX_KV_DTYPES,
+            }
+            if runtime in allowed_map and kv not in allowed_map[runtime]:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="kv_quant_unsupported_runtime",
+                        block=block,
+                        message=(
+                            f"Evaluation runtime {runtime!r} does not support `kv_quant={kv!r}`."
+                        ),
+                        remedy=f"Use a KV dtype supported by {runtime}: {sorted(allowed_map[runtime])}.",
+                        facts={
+                            "runtime": runtime,
+                            "kv_quant": kv,
+                            "allowed": sorted(allowed_map[runtime]),
+                        },
+                    )
+                )
+        export_kv = _normalize_kv(last_export_kv_quant)
+        if export_kv is not None and kv != export_kv:
+            issues.append(
+                CompatIssue(
+                    state="degraded",
+                    code="kv_quant_eval_mismatch",
+                    block=block,
+                    message=(
+                        f"Upstream export configured `kv_quant={export_kv!r}`, but `eval` runs "
+                        f"with `kv_quant={kv!r}`; verdict scores may not match serving numerics."
+                    ),
+                    remedy=f"Set `kv_quant: {export_kv}` on the `eval` stage to match the export.",
+                    facts={"export_kv_quant": export_kv, "eval_kv_quant": kv},
+                )
+            )
+
+    if experts_pruned and block in {"export-gguf", "export-vllm", "export-mlx", "export-torchao"}:
+        issues.append(
+            CompatIssue(
+                state="ordered",
+                code="ordered_prune_before_export",
+                block=block,
+                message="MoE expert pruning runs on 16-bit weights before quantization/export.",
+                remedy="Keep `prune` strictly before `export`.",
+                facts={},
+            )
+        )
+
+    return CompatReport(state=_worst_state(issues), issues=tuple(issues))
+
+
+def _check_torchao_scheme_and_hw(
+    issues: list[CompatIssue],
+    *,
+    block: str,
+    scheme: str,
+    machine: Machine,
+    os_name: str,
+    arch_name: str,
+    is_qat: bool,
+) -> None:
+    low = scheme.strip().lower()
+    if low in TORCHAO_UNSUPPORTED:
+        issues.append(
+            CompatIssue(
+                state="incompatible",
+                code="torchao_scheme_unsupported",
+                block=block,
+                message=f"TorchAO scheme {low!r} cannot be written cleanly on this install.",
+                remedy=f"Choose one of {sorted(TORCHAO_SCHEMES)} instead.",
+                facts={"scheme": low},
+            )
+        )
+        return
+    if low not in TORCHAO_SCHEMES:
+        issues.append(
+            CompatIssue(
+                state="incompatible",
+                code="torchao_scheme_unknown",
+                block=block,
+                message=f"Unknown TorchAO scheme {low!r}.",
+                remedy=f"Choose one of {sorted(TORCHAO_SCHEMES)}.",
+                facts={"scheme": low},
+            )
+        )
+        return
+
+    if is_qat and not (os_name == "linux" and arch_name in {"x86_64", "amd64"}):
+        issues.append(
+            CompatIssue(
+                state="incompatible",
+                code="engine_unavailable",
+                block=block,
+                message=f"TorchAO QAT ({low}) requires Linux x86_64, not {os_name}/{arch_name}.",
+                remedy="Run TorchAO QAT on a Linux x86_64 NVIDIA host.",
+                facts={"scheme": low, "host_os": os_name, "host_arch": arch_name},
+            )
+        )
+
+    min_sm: int | None = None
+    if low in {"nvfp4", "mxfp4", "mxfp8"}:
+        min_sm = 100
+    elif low == "fp8-fp8":
+        min_sm = 89
+    elif low == "int4":
+        min_sm = 80
+
+    if min_sm is not None:
+        sm = machine.min_compute_cap_sm
+        known_min = min(machine.compute_caps_sm) if machine.compute_caps_sm else None
+        if machine.kind != "cuda":
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="sm_unsupported",
+                    block=block,
+                    message=(
+                        f"TorchAO `{low}` requires an NVIDIA CUDA GPU with SM {min_sm}+, "
+                        f"not {machine.kind}."
+                    ),
+                    remedy=f"Run on an NVIDIA SM {min_sm}+ GPU or choose a portable format like GGUF.",
+                    facts={"scheme": low, "min_sm": min_sm, "machine_kind": machine.kind},
+                )
+            )
+        elif known_min is not None and known_min < min_sm:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="sm_unsupported",
+                    block=block,
+                    message=(
+                        f"TorchAO `{low}` requires NVIDIA SM {min_sm}+, "
+                        f"but detected GPU compute capability is SM {known_min}."
+                    ),
+                    remedy=f"Run on SM {min_sm}+ hardware or select a lower-SM scheme.",
+                    facts={"scheme": low, "min_sm": min_sm, "sm": known_min},
+                )
+            )
+        elif sm is None:
+            issues.append(
+                CompatIssue(
+                    state="degraded",
+                    code="sm_unknown",
+                    block=block,
+                    message=(
+                        f"TorchAO `{low}` requires NVIDIA SM {min_sm}+, but GPU compute "
+                        "capability could not be verified on this host."
+                    ),
+                    remedy=(
+                        f"Verify every visible NVIDIA GPU supports SM {min_sm}+ before running "
+                        f"`{low}`, or choose a portable format like GGUF."
+                    ),
+                    facts={
+                        "scheme": low,
+                        "min_sm": min_sm,
+                        "known_sm": list(machine.compute_caps_sm),
+                    },
+                )
+            )
+
+
+def _stage_to_block_name(stage: StageSpec) -> str:
+    kind = stage.kind
+    if kind == "export":
+        return f"export-{stage.runtime}"
+    if kind == "recover":
+        return "recover-eora"
+    if kind == "draft_head":
+        return "draft-head"
+    if kind == "eval":
+        return "eval-quantized"
+    return kind
+
+
+def _stage_options(stage: StageSpec) -> dict[str, Any]:
+    data = stage.model_dump(mode="python")
+    if stage.kind == "train":
+        training = data.get("training") or {}
+        if isinstance(training, Mapping):
+            if data.get("qat_scheme") is None and training.get("qat_scheme") is not None:
+                data["qat_scheme"] = training.get("qat_scheme")
+            if data.get("engine") is None and training.get("engine") is not None:
+                data["engine"] = training.get("engine")
+    return data
+
+
+def _train_emits_kind(stage: StageSpec) -> ArtifactKind:
+    export_mode = getattr(stage, "export_mode", "adapter")
+    lora = getattr(stage, "lora", None)
+    engine = getattr(stage, "engine", None)
+    training = getattr(stage, "training", None)
+    if engine is None and isinstance(training, Mapping):
+        engine = training.get("engine")
+    if export_mode == "merged" or engine == "mlx":
+        return "hf-16bit"
+    if lora is False:
+        return "hf-16bit"
+    return "peft-adapter"
+
+
+def validate_sequence(
+    recipe: PipelineRecipe,
+    *,
+    machine: Machine | None = None,
+    allow_hub: bool = False,
+    export_anyway: bool = False,
+    host_os: str | None = None,
+    host_arch: str | None = None,
+    require_data: bool = False,
+    available_stages: Collection[str] | None = None,
+) -> CompatReport:
+    """Validate an entire linear ``PipelineRecipe`` before loading weights or touching disk."""
+    resolved_machine, os_name, arch_name = _resolve_host(machine, host_os, host_arch)
+    initial_traits = inspect_model_traits(recipe.model, allow_hub=allow_hub)
+
+    all_issues: list[CompatIssue] = []
+
+    # Check global calibration vs eval disjointness (path + row-level overlap) across recipe + all stages.
+    cal_refs: list[tuple[str, str]] = []
+    eval_refs: list[tuple[str, str]] = []
+    top_cal = _canonical_data_ref(recipe.calibration_data)
+    top_eval = _canonical_data_ref(recipe.eval_data)
+    if top_cal:
+        cal_refs.append(("recipe.calibration_data", top_cal))
+    if top_eval:
+        eval_refs.append(("recipe.eval_data", top_eval))
+    for idx, stage in enumerate(recipe.stages, start=1):
+        s_cal = _canonical_data_ref(getattr(stage, "calibration_data", None))
+        if s_cal:
+            cal_refs.append((f"stages[{idx - 1}].calibration_data", s_cal))
+        s_eval = _canonical_data_ref(
+            getattr(stage, "eval_data", None) or (getattr(stage, "data", None) if stage.kind == "eval" else None)
+        )
+        if s_eval:
+            eval_refs.append((f"stages[{idx - 1}].eval_data", s_eval))
+
+    overlap_reported: set[tuple[str, str]] = set()
+    for cal_src, cal_val in cal_refs:
+        for eval_src, eval_val in eval_refs:
+            pair_key = (cal_val, eval_val)
+            if pair_key in overlap_reported:
+                continue
+            ov_issue = _check_data_overlap(
+                cal_val,
+                eval_val,
+                block="pipeline",
+                cal_label=cal_src,
+                eval_label=eval_src,
+            )
+            if ov_issue is not None:
+                overlap_reported.add(pair_key)
+                all_issues.append(ov_issue)
+
+    current_traits = initial_traits
+    has_reference_16bit = initial_traits.artifact_kind == "hf-16bit"
+    has_prior_train = False
+    has_initial_unseen = _local_run_has_unseen_split(recipe.model)
+    active_calibration_data: str | None = recipe.calibration_data
+    basis_rotated = False
+    embeddings_untied = initial_traits.tie_word_embeddings is False
+    experts_pruned = False
+    has_draft_head = False
+    has_eora_adapter = False
+    last_export_runtime: str | None = None
+    last_export_kv_quant: str | None = None
+    weight_mutating_kinds = {"train", "merge", "surgery", "rotate", "prune", "export"}
+
+    for idx, stage in enumerate(recipe.stages, start=1):
+        block = _stage_to_block_name(stage)
+        opts = _stage_options(stage)
+
+        # Enforce ordering invariants after draft_head and recover-eora.
+        if has_draft_head and stage.kind in weight_mutating_kinds:
+            all_issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="mutation_after_draft_head",
+                    block=block,
+                    message=(
+                        f"Stage {idx} (`{block}`) mutates weights after `draft-head`; "
+                        "draft heads must run last after all weight mutations."
+                    ),
+                    remedy=f"Move `{block}` before `draft_head` (only `eval` may follow `draft_head`).",
+                    facts={"stage_index": idx, "block": block},
+                )
+            )
+        if has_eora_adapter and stage.kind in weight_mutating_kinds:
+            all_issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="mutation_after_eora",
+                    block=block,
+                    message=(
+                        f"Stage {idx} (`{block}`) mutates or requantizes weights after `recover-eora`, "
+                        "which invalidates the EoRA recovery adapter bound to the quantized checkpoint."
+                    ),
+                    remedy="Keep `recover` after final quantization; only `eval` or `draft_head` may follow.",
+                    facts={"stage_index": idx, "block": block},
+                )
+            )
+
+        # Draft head consumes reference_16bit even after an export stage!
+        stage_traits = current_traits
+        if stage.kind == "draft_head" and has_reference_16bit:
+            stage_traits = ModelTraits(
+                **{
+                    **current_traits.__dict__,
+                    "artifact_kind": "hf-16bit",
+                }
+            )
+            if current_traits.artifact_kind != "hf-16bit":
+                all_issues.append(
+                    CompatIssue(
+                        state="ordered",
+                        code="ordered_draft_head_after_export",
+                        block=block,
+                        message=(
+                            "`draft-head` runs after weight quantization using the preserved "
+                            "16-bit HF reference checkpoint."
+                        ),
+                        remedy="Keep `draft_head` after all weight mutations.",
+                        facts={"stage_index": idx},
+                    )
+                )
+
+        # Record valid ordering contracts when stages compose in required sequence.
+        if stage.kind == "merge" and current_traits.artifact_kind == "peft-adapter":
+            all_issues.append(
+                CompatIssue(
+                    state="ordered",
+                    code="ordered_merge_adapter",
+                    block=block,
+                    message="LoRA adapter is merged into 16-bit weights before downstream stages.",
+                    remedy="Keep `merge` before `rotate`, `prune`, or `export`.",
+                    facts={"stage_index": idx},
+                )
+            )
+        if stage.kind == "export" and basis_rotated:
+            all_issues.append(
+                CompatIssue(
+                    state="ordered",
+                    code="ordered_rotate_before_export",
+                    block=block,
+                    message="Offline weight rotation precedes quantization/export.",
+                    remedy="Keep `rotate` strictly before `export`.",
+                    facts={"stage_index": idx},
+                )
+            )
+        if stage.kind == "recover" and current_traits.artifact_kind == "compressed-tensors" and has_reference_16bit:
+            all_issues.append(
+                CompatIssue(
+                    state="ordered",
+                    code="ordered_eora_after_vllm_export",
+                    block=block,
+                    message="`recover-eora` runs on the quantized compressed-tensors checkpoint paired with the 16-bit reference.",
+                    remedy="Do not requantize after `recover`.",
+                    facts={"stage_index": idx},
+                )
+            )
+
+        stage_cal = opts.get("calibration_data")
+        effective_stage_cal = stage_cal or active_calibration_data
+        stage_eval = (
+            opts.get("eval_data")
+            or (opts.get("data") if stage.kind == "eval" else None)
+            or recipe.eval_data
+        )
+        stage_report = validate_block(
+            block,
+            stage_traits,
+            options=opts,
+            machine=resolved_machine,
+            export_anyway=export_anyway,
+            calibration_data=effective_stage_cal,
+            eval_data=stage_eval,
+            host_os=os_name,
+            host_arch=arch_name,
+            has_reference_16bit=has_reference_16bit,
+            basis_rotated=basis_rotated,
+            embeddings_untied=embeddings_untied,
+            experts_pruned=experts_pruned,
+            last_export_runtime=last_export_runtime,
+            last_export_kv_quant=last_export_kv_quant,
+            require_data=require_data,
+            has_prior_train=has_prior_train,
+            allow_unavailable=(available_stages is not None and stage.kind in available_stages),
+        )
+        # Avoid duplicating offline_missing or calibration_eval_overlap across every stage.
+        for issue in stage_report.issues:
+            if issue.code == "calibration_eval_overlap" and overlap_reported:
+                continue
+            if issue.code == "offline_missing" and any(
+                existing.code == "offline_missing" for existing in all_issues
+            ):
+                continue
+            all_issues.append(issue)
+
+        if stage.kind == "eval":
+            eval_specs = (
+                tuple(p.strip() for p in stage.eval.split(",") if p.strip())
+                if isinstance(stage.eval, str)
+                else tuple(stage.eval)
+            )
+            is_quantized_eval = "quantized" in eval_specs or current_traits.artifact_kind in {
+                "gguf",
+                "compressed-tensors",
+                "mlx",
+                "torchao",
+            }
+            if is_quantized_eval and not has_prior_train and not has_initial_unseen and not stage_eval:
+                all_issues.append(
+                    CompatIssue(
+                        state="incompatible" if require_data else "degraded",
+                        code="eval_data_missing",
+                        block="eval-quantized",
+                        message=(
+                            "Quantized evaluation stage requires unseen evaluation rows, but "
+                            "this pipeline has no prior `train` stage, no local run with a "
+                            "held-out split, and no `eval_data`."
+                        ),
+                        remedy="Pass `--eval-data FILE` (or set `eval_data` in the pipeline recipe).",
+                        facts={"stage_index": idx},
+                    )
+                )
+
+        if stage_cal:
+            active_calibration_data = str(stage_cal)
+
+        # Advance virtual pipeline state for the next stage.
+        contract = BLOCKS[block]
+        if stage.kind == "train":
+            has_prior_train = True
+            emitted = _train_emits_kind(stage)
+            current_traits = ModelTraits(**{**current_traits.__dict__, "artifact_kind": emitted})
+            if emitted == "hf-16bit":
+                has_reference_16bit = True
+        elif stage.kind == "merge":
+            current_traits = ModelTraits(**{**current_traits.__dict__, "artifact_kind": "hf-16bit"})
+            has_reference_16bit = True
+        elif stage.kind == "rotate":
+            basis_rotated = True
+            embeddings_untied = True
+            current_traits = ModelTraits(
+                **{
+                    **current_traits.__dict__,
+                    "artifact_kind": "hf-16bit",
+                    "tie_word_embeddings": False,
+                    "gguf_drops_output": any(
+                        a in GGUF_DROPS_OUTPUT for a in current_traits.architectures
+                    ),
+                }
+            )
+            has_reference_16bit = True
+        elif stage.kind == "prune":
+            experts_pruned = True
+            current_traits = ModelTraits(**{**current_traits.__dict__, "artifact_kind": "hf-16bit"})
+            has_reference_16bit = True
+        elif stage.kind == "surgery":
+            current_traits = ModelTraits(**{**current_traits.__dict__, "artifact_kind": "hf-16bit"})
+            has_reference_16bit = True
+        elif stage.kind == "export":
+            last_export_runtime = stage.runtime
+            last_export_kv_quant = _normalize_kv(opts.get("kv_quant"))
+            current_traits = ModelTraits(
+                **{**current_traits.__dict__, "artifact_kind": contract.emits}
+            )
+        elif stage.kind == "recover":
+            has_eora_adapter = True
+            current_traits = ModelTraits(
+                **{**current_traits.__dict__, "artifact_kind": "peft-adapter"}
+            )
+        elif stage.kind == "draft_head":
+            has_draft_head = True
+            current_traits = ModelTraits(
+                **{**current_traits.__dict__, "artifact_kind": "draft-head"}
+            )
+        elif stage.kind == "eval":
+            # Evaluation does not mutate the active artifact.
+            pass
+
+    return CompatReport(state=_worst_state(all_issues), issues=tuple(all_issues))
+
+# ---------------------------------------------------------------------------
+# 8-stage recipe & GGUF structural compatibility validator
+# ---------------------------------------------------------------------------
+
+CompatibilityState = Literal["compatible", "ordered", "degraded", "incompatible"]
+
+CANONICAL_STAGE_ORDER: tuple[str, ...] = (
+    "train",
+    "surgery_or_condition",
+    "merge_adapter",
+    "pre_ptq_structural",
+    "quantize_and_package",
+    "post_quant_patch",
+    "draft_head",
+    "verify",
+)
+"""Exact 8-stage order for composing model-transformation blocks."""
+
+STAGE_DESCRIPTIONS: dict[str, str] = {
+    "train": (
+        "Fine-tune, RL, safe SFT, circuit breaker, or QAT "
+        "(optional hooks: zclip, fused KL, A-GEM, safety anchor, rubric replay)"
+    ),
+    "surgery_or_condition": (
+        "KL circuit conditioning followed by directional surgery, over-refusal "
+        "calibration, or steer bake plus optional post-surgery healing"
+    ),
+    "merge_adapter": "Merge a LoRA adapter onto its 16-bit base checkpoint",
+    "pre_ptq_structural": (
+        "Pre-PTQ transforms in strict sub-order: offline weight rotation, "
+        "16-bit GGUF conversion and imatrix calibration, then MoE expert pruning "
+        "or stock-safe MLP width slicing with imatrix subsetting"
+    ),
+    "quantize_and_package": (
+        "Post-training quantization (GGUF, vLLM, TorchAO, or MLX) and KV-cache "
+        "calibration, followed by Rule-P BPE vocabulary trimming"
+    ),
+    "post_quant_patch": (
+        "In-place +0 B GGUF zero_rows or on-grid level patching gated by "
+        "four-control anti-placebo verification"
+    ),
+    "draft_head": (
+        "Speculative draft-head training (EAGLE-3 or MTP) against the final "
+        "frozen target weights and final vocabulary"
+    ),
+    "verify": (
+        "Paired Verdict, behavioral diff, safety/science checks, and "
+        "quantized/agent verification on the actual final artifact"
+    ),
+}
+
+STOCK_ARRAY_FFN_ARCHS: frozenset[str] = frozenset(
+    {
+        "llama",
+        "llama4",
+        "deci",
+        "gemma3n",
+        "hunyuan_dense",
+    }
+)
+"""GGUF architectures whose stock pinned ``llama.cpp`` natively reads per-layer
+array ``feed_forward_length`` metadata. Per-layer Wanda MLP width slicing on
+architectures outside this set requires a patched runtime
+(``allow_custom_runtime=True``)."""
+
+_STAGE_INDEX: dict[str, int] = {name: idx for idx, name in enumerate(CANONICAL_STAGE_ORDER)}
+
+
+@dataclass(frozen=True)
+class BlockSpec:
+    """Declarative metadata for a composable model-transformation block."""
+
+    name: str
+    stage: str
+    sub_stage: str
+    input_format: str
+    output_format: str
+    stock_runtime_safe: bool
+    summary: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "stage": self.stage,
+            "sub_stage": self.sub_stage,
+            "input_format": self.input_format,
+            "output_format": self.output_format,
+            "stock_runtime_safe": self.stock_runtime_safe,
+            "summary": self.summary,
+        }
+
+
+def _spec(
+    name: str,
+    stage: str,
+    sub_stage: str,
+    input_format: str,
+    output_format: str,
+    stock_runtime_safe: bool,
+    summary: str,
+) -> BlockSpec:
+    return BlockSpec(
+        name=name,
+        stage=stage,
+        sub_stage=sub_stage,
+        input_format=input_format,
+        output_format=output_format,
+        stock_runtime_safe=stock_runtime_safe,
+        summary=summary,
+    )
+
+
+BLOCK_SPECS: dict[str, BlockSpec] = {
+    # Stage 1: train (methods + in-loop hooks share the training stage)
+    "sft": _spec(
+        "sft",
+        "train",
+        "1",
+        "hf_16bit_or_4bit",
+        "adapter_or_hf",
+        True,
+        "Supervised fine-tuning (LoRA, QLoRA, or full-weight).",
+    ),
+    "dpo": _spec(
+        "dpo",
+        "train",
+        "1",
+        "hf_16bit_or_4bit",
+        "adapter_or_hf",
+        True,
+        "Direct Preference Optimization.",
+    ),
+    "orpo": _spec(
+        "orpo",
+        "train",
+        "1",
+        "hf_16bit_or_4bit",
+        "adapter_or_hf",
+        True,
+        "Odds Ratio Preference Optimization.",
+    ),
+    "kto": _spec(
+        "kto",
+        "train",
+        "1",
+        "hf_16bit_or_4bit",
+        "adapter_or_hf",
+        True,
+        "Kahneman-Tversky Optimization on unpaired feedback.",
+    ),
+    "grpo": _spec(
+        "grpo",
+        "train",
+        "1",
+        "hf_16bit_or_4bit",
+        "adapter_or_hf",
+        True,
+        "Group Relative Policy Optimization with verifiable rewards or environments.",
+    ),
+    "distill": _spec(
+        "distill",
+        "train",
+        "1",
+        "hf_16bit_or_4bit",
+        "adapter_or_hf",
+        True,
+        "Off-policy or on-policy knowledge distillation from a teacher model.",
+    ),
+    "reward": _spec(
+        "reward",
+        "train",
+        "1",
+        "hf_16bit_or_4bit",
+        "adapter_or_hf",
+        True,
+        "Sequence-classification reward model training.",
+    ),
+    "safe_sft": _spec(
+        "safe_sft",
+        "train",
+        "1",
+        "hf_16bit_or_4bit",
+        "adapter_or_hf",
+        True,
+        "Domain SFT paired with a safety-boundary KL preservation anchor.",
+    ),
+    "circuit_breaker": _spec(
+        "circuit_breaker",
+        "train",
+        "1",
+        "hf_16bit_or_4bit",
+        "adapter_or_hf",
+        True,
+        "Representation rerouting (circuit breakers) with capability-preserving retain loss.",
+    ),
+    "qat": _spec(
+        "qat",
+        "train",
+        "1",
+        "hf_16bit",
+        "adapter_or_hf",
+        True,
+        "Quantization-aware training on full-precision base weights.",
+    ),
+    "recovery_qat": _spec(
+        "recovery_qat",
+        "train",
+        "1",
+        "hf_16bit",
+        "hf_16bit",
+        True,
+        "Sub-4-bit (1.58-bit / 2-bit) straight-through recovery QAT with KL self-distillation.",
+    ),
+    "zclip": _spec(
+        "zclip",
+        "train",
+        "1",
+        "training_loop",
+        "training_loop",
+        True,
+        "Adaptive gradient spike clipping hook during training.",
+    ),
+    "fused_kl": _spec(
+        "fused_kl",
+        "train",
+        "1",
+        "training_loop",
+        "training_loop",
+        True,
+        "Chunked logitless fused CE + KL preservation anchor during training.",
+    ),
+    "agem": _spec(
+        "agem",
+        "train",
+        "1",
+        "training_loop",
+        "training_loop",
+        True,
+        "A-GEM orthogonal gradient projection against an active retain/KL anchor.",
+    ),
+    "safety_anchor": _spec(
+        "safety_anchor",
+        "train",
+        "1",
+        "training_loop",
+        "training_loop",
+        True,
+        "Interleaved safety-boundary KL retain anchor during SFT.",
+    ),
+    "rubric_replay": _spec(
+        "rubric_replay",
+        "train",
+        "1",
+        "training_loop",
+        "training_loop",
+        True,
+        "Rubric-driven prioritized replay curriculum hook during RL training.",
+    ),
+    # Stage 2: surgery_or_condition (2a conditioning -> 2b surgery/steer -> 2c heal)
+    "kl_condition": _spec(
+        "kl_condition",
+        "surgery_or_condition",
+        "2a",
+        "hf_16bit",
+        "hf_16bit",
+        True,
+        "Low-rank KL circuit conditioning to concentrate task activity before extraction.",
+    ),
+    "abliterate": _spec(
+        "abliterate",
+        "surgery_or_condition",
+        "2b",
+        "hf_16bit",
+        "adapter_or_hf",
+        True,
+        "Directional weight orthogonalization for refusal removal.",
+    ),
+    "overrefusal": _spec(
+        "overrefusal",
+        "surgery_or_condition",
+        "2b",
+        "hf_16bit",
+        "adapter_or_hf",
+        True,
+        "Gram-Schmidt over-refusal calibration orthogonal to genuine harm directions.",
+    ),
+    "steer_bake": _spec(
+        "steer_bake",
+        "surgery_or_condition",
+        "2b",
+        "hf_16bit",
+        "adapter_or_hf",
+        True,
+        "Permanent baking of a steering vector into weights or a LoRA adapter.",
+    ),
+    "steer_live": _spec(
+        "steer_live",
+        "surgery_or_condition",
+        "2b",
+        "hf_16bit",
+        "runtime_hook",
+        True,
+        "Interactive forward-hook steering on a warm PyTorch chat model.",
+    ),
+    "heal": _spec(
+        "heal",
+        "surgery_or_condition",
+        "2c",
+        "hf_16bit",
+        "adapter_or_hf",
+        True,
+        "Short post-surgery adaptive-KL healing pass on harmless prompts.",
+    ),
+    # Stage 3: merge_adapter
+    "merge_adapter": _spec(
+        "merge_adapter",
+        "merge_adapter",
+        "3",
+        "adapter_or_hf",
+        "hf_16bit",
+        True,
+        "Merge a LoRA adapter into a standalone 16-bit Hugging Face checkpoint.",
+    ),
+    # Stage 4: pre_ptq_structural (4a rotate -> 4b gguf_convert/imatrix -> 4c prune/slice)
+    "rotate": _spec(
+        "rotate",
+        "pre_ptq_structural",
+        "4a",
+        "hf_16bit",
+        "hf_16bit",
+        True,
+        "Offline orthogonal weight rotation (SpinQuant/Hadamard) before calibration and PTQ.",
+    ),
+    "gguf_convert": _spec(
+        "gguf_convert",
+        "pre_ptq_structural",
+        "4b",
+        "hf_16bit",
+        "gguf_16bit",
+        True,
+        "Convert a 16-bit Hugging Face checkpoint into an unquantized 16-bit GGUF file.",
+    ),
+    "imatrix": _spec(
+        "imatrix",
+        "pre_ptq_structural",
+        "4b",
+        "gguf_16bit",
+        "gguf_16bit",
+        True,
+        "Compute activation importance matrix (imatrix) statistics on 16-bit weights.",
+    ),
+    "prune_experts": _spec(
+        "prune_experts",
+        "pre_ptq_structural",
+        "4c",
+        "gguf_16bit",
+        "gguf_16bit",
+        True,
+        "Physical MoE expert pruning with uniform expert count and automatic imatrix subsetting.",
+    ),
+    "slice_mlp": _spec(
+        "slice_mlp",
+        "pre_ptq_structural",
+        "4c",
+        "gguf_16bit",
+        "gguf_16bit",
+        False,
+        "Wanda per-layer MLP width slicing (stock-safe only on array-FFN GGUF architectures).",
+    ),
+    "drop_subblocks": _spec(
+        "drop_subblocks",
+        "pre_ptq_structural",
+        "4c",
+        "gguf_16bit",
+        "gguf_16bit",
+        False,
+        "Attention or MLP sub-block dropping (requires a custom/patched runtime).",
+    ),
+    # Stage 5: quantize_and_package (5a PTQ + KV calib -> 5b vocab trim)
+    "quantize_gguf": _spec(
+        "quantize_gguf",
+        "quantize_and_package",
+        "5a",
+        "gguf_16bit",
+        "gguf_quantized",
+        True,
+        "Uniform GGUF post-training quantization via pinned llama-quantize.",
+    ),
+    "dynamic_gguf": _spec(
+        "dynamic_gguf",
+        "quantize_and_package",
+        "5a",
+        "gguf_16bit",
+        "gguf_quantized",
+        True,
+        "Dynamic mixed-precision GGUF PTQ targeting a VRAM or KLD budget.",
+    ),
+    "quantize_vllm": _spec(
+        "quantize_vllm",
+        "quantize_and_package",
+        "5a",
+        "hf_16bit",
+        "vllm_quantized",
+        True,
+        "vLLM compressed-tensors post-training quantization via llm-compressor.",
+    ),
+    "quantize_torchao": _spec(
+        "quantize_torchao",
+        "quantize_and_package",
+        "5a",
+        "hf_16bit",
+        "torchao_quantized",
+        True,
+        "TorchAO post-training quantization for PyTorch and vLLM.",
+    ),
+    "quantize_mlx": _spec(
+        "quantize_mlx",
+        "quantize_and_package",
+        "5a",
+        "hf_16bit",
+        "mlx_quantized",
+        True,
+        "Apple Silicon MLX post-training quantization via mlx-lm.",
+    ),
+    "kv_calib": _spec(
+        "kv_calib",
+        "quantize_and_package",
+        "5a",
+        "any_model",
+        "quantized_artifact",
+        True,
+        "Long-context KV-cache quantization calibration.",
+    ),
+    "trim_vocab": _spec(
+        "trim_vocab",
+        "quantize_and_package",
+        "5b",
+        "gguf_quantized",
+        "gguf_quantized",
+        True,
+        "Rule-P BPE vocabulary trimming via byte-for-byte quantized row copy (drops unused vocab entries).",
+    ),
+    # Stage 6: post_quant_patch
+    "patch_zero_rows": _spec(
+        "patch_zero_rows",
+        "post_quant_patch",
+        "6",
+        "gguf_quantized",
+        "gguf_quantized",
+        True,
+        "In-place +0 B GGUF zero_rows or on-grid level patching with 4-control gate.",
+    ),
+    # Stage 7: draft_head
+    "draft_head": _spec(
+        "draft_head",
+        "draft_head",
+        "7",
+        "any_artifact",
+        "draft_head",
+        True,
+        "Speculative draft-head training (EAGLE-3 or MTP) against frozen final weights.",
+    ),
+    # Stage 8: verify
+    "verify": _spec(
+        "verify",
+        "verify",
+        "8",
+        "any_artifact",
+        "receipt",
+        True,
+        "End-to-end verification on the final artifact.",
+    ),
+    "eval_verdict": _spec(
+        "eval_verdict",
+        "verify",
+        "8",
+        "any_artifact",
+        "receipt",
+        True,
+        "Paired statistical held-out Verdict against the original model.",
+    ),
+    "eval_diff": _spec(
+        "eval_diff",
+        "verify",
+        "8",
+        "any_artifact",
+        "receipt",
+        True,
+        "Behavioral token KL, layer drift, spectral, and concept diff inspector.",
+    ),
+    "eval_safety": _spec(
+        "eval_safety",
+        "verify",
+        "8",
+        "any_artifact",
+        "receipt",
+        True,
+        "Dual-axis safety refusal and benign over-refusal calibration audit.",
+    ),
+    "eval_science": _spec(
+        "eval_science",
+        "verify",
+        "8",
+        "any_artifact",
+        "receipt",
+        True,
+        "Scientific retention canary and epistemic calibration check.",
+    ),
+    "eval_quantized": _spec(
+        "eval_quantized",
+        "verify",
+        "8",
+        "any_artifact",
+        "receipt",
+        True,
+        "Quantized artifact logit parity, perplexity, and speed judgement.",
+    ),
+    "eval_agent": _spec(
+        "eval_agent",
+        "verify",
+        "8",
+        "any_artifact",
+        "receipt",
+        True,
+        "Multi-turn tool-calling and agent episode sanity evaluation.",
+    ),
+}
+
+_BLOCK_ALIASES: dict[str, str] = {
+    "safe-sft": "safe_sft",
+    "circuit-breaker": "circuit_breaker",
+    "recovery-qat": "recovery_qat",
+    "fused-kl": "fused_kl",
+    "safety-anchor": "safety_anchor",
+    "rubric-replay": "rubric_replay",
+    "condition": "kl_condition",
+    "conditioning": "kl_condition",
+    "kl-condition": "kl_condition",
+    "surgery": "abliterate",
+    "steer": "steer_live",
+    "steer-live": "steer_live",
+    "steer-bake": "steer_bake",
+    "merge": "merge_adapter",
+    "merge-adapter": "merge_adapter",
+    "gguf-convert": "gguf_convert",
+    "moe_prune": "prune_experts",
+    "moe-prune": "prune_experts",
+    "prune-experts": "prune_experts",
+    "prune_gguf": "prune_experts",
+    "prune-gguf": "prune_experts",
+    "slice-mlp": "slice_mlp",
+    "drop-subblocks": "drop_subblocks",
+    "gguf": "quantize_gguf",
+    "quantize-gguf": "quantize_gguf",
+    "dynamic-gguf": "dynamic_gguf",
+    "vllm": "quantize_vllm",
+    "quantize-vllm": "quantize_vllm",
+    "torchao": "quantize_torchao",
+    "quantize-torchao": "quantize_torchao",
+    "mlx": "quantize_mlx",
+    "quantize-mlx": "quantize_mlx",
+    "kv-calib": "kv_calib",
+    "vocab_trim": "trim_vocab",
+    "vocab-trim": "trim_vocab",
+    "trim-vocab": "trim_vocab",
+    "patch": "patch_zero_rows",
+    "patch-zero-rows": "patch_zero_rows",
+    "draft-head": "draft_head",
+    "verdict": "eval_verdict",
+    "diff": "eval_diff",
+    "safety": "eval_safety",
+    "science": "eval_science",
+    "quantized": "eval_quantized",
+    "agent": "eval_agent",
+}
+
+_SUB_STAGE_RANK: dict[str, int] = {
+    "1": 0,
+    "2a": 0,
+    "2b": 1,
+    "2c": 2,
+    "3": 0,
+    "4a": 0,
+    "4b": 1,
+    "4c": 2,
+    "5a": 0,
+    "5b": 1,
+    "6": 0,
+    "7": 0,
+    "8": 0,
+}
+
+# Within sub-stage 4c, MoE expert pruning precedes MLP width slicing / sub-block dropping.
+_FINE_RANK: dict[str, int] = {
+    "prune_experts": 0,
+    "slice_mlp": 1,
+    "drop_subblocks": 2,
+    "gguf_convert": 0,
+    "imatrix": 1,
+}
+
+_SURGERY_BLOCKS = frozenset({"abliterate", "overrefusal", "steer_bake"})
+_PTQ_BLOCKS = frozenset(
+    {"quantize_gguf", "dynamic_gguf", "quantize_vllm", "quantize_torchao", "quantize_mlx"}
+)
+_TEXT_ONLY_EXPORT_FORMATS = frozenset({"gguf", "torchao", "vllm", "mlx"})
+_UNQUANTIZED_GGUF_TYPES = frozenset({"f16", "bf16", "f32"})
+_SUB3BIT_PREFIXES = ("iq1_", "iq2_", "tq1_", "tq2_", "q1_", "q2_")
+_RECOVERY_QAT_MATCHING_QUANTS = frozenset({"tq1_0", "tq2_0", "mlx_2bit", "2bit", "q2_0"})
+_RETAIN_ANCHOR_BLOCKS = frozenset({"fused_kl", "safety_anchor", "safe_sft", "heal", "circuit_breaker"})
+
+_BLACKWELL_SCHEMES = frozenset({"nvfp4", "mxfp4", "mxfp4_moe"})
+_ADA_PLUS_SCHEMES = frozenset({"fp8", "fp8-fp8", "fp8-int4"})
+_OLDER_CUDA_HOSTS = frozenset(
+    {"cuda_volta", "volta", "cuda_turing", "turing", "cuda_ampere", "ampere"}
+)
+_ADA_HOPPER_HOSTS = frozenset({"cuda_ada", "ada", "cuda_hopper", "hopper"})
+_APPLE_HOSTS = frozenset({"mps", "apple", "apple_silicon", "mlx"})
+
+
+@dataclass(frozen=True)
+class CompatibilityFinding:
+    """One compatibility, ordering, or degradation finding from validation."""
+
+    state: CompatibilityState
+    blocks: tuple[str, ...]
+    code: str
+    message: str
+    remedy: str
+    stage_order: tuple[str, ...] | None = None
+    enforced_blocking: bool | None = None
+
+    @property
+    def is_blocking(self) -> bool:
+        if self.enforced_blocking is not None:
+            return self.enforced_blocking
+        return self.state in ("incompatible", "ordered")
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "state": self.state,
+            "blocks": list(self.blocks),
+            "code": self.code,
+            "message": self.message,
+            "remedy": self.remedy,
+            "stage_order": list(self.stage_order) if self.stage_order is not None else None,
+            "blocking": self.is_blocking,
+        }
+
+
+@dataclass(frozen=True)
+class CompatibilityReport:
+    """Structured compatibility validation outcome."""
+
+    findings: tuple[CompatibilityFinding, ...]
+    canonical_order: tuple[str, ...]
+    ok: bool
+    blocking: tuple[CompatibilityFinding, ...]
+    warnings: tuple[CompatibilityFinding, ...]
+
+    @property
+    def state(self) -> CompatibilityState:
+        """Aggregate compatibility state across all findings."""
+        if any(f.state == "incompatible" for f in self.blocking):
+            return "incompatible"
+        if any(f.state == "ordered" for f in self.findings):
+            return "ordered"
+        if self.warnings or any(f.state == "degraded" for f in self.findings):
+            return "degraded"
+        return "compatible"
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "state": self.state,
+            "canonical_order": list(self.canonical_order),
+            "findings": [f.as_dict() for f in self.findings],
+            "blocking": [f.as_dict() for f in self.blocking],
+            "warnings": [f.as_dict() for f in self.warnings],
+        }
+
+    def raise_if_blocked(self) -> None:
+        """Raise :class:`ActuatorRefusal` if any blocking finding is present."""
+        if not self.blocking:
+            return
+        lines = [f"{item.message} Remedy: {item.remedy}" if item.remedy else item.message for item in self.blocking]
+        message = (
+            lines[0]
+            if len(lines) == 1
+            else f"{len(lines)} compatibility problems:\n" + "\n".join(f"- {line}" for line in lines)
+        )
+        facts: dict[str, Any] = {
+            "codes": [item.code for item in self.blocking],
+            "canonical_order": list(self.canonical_order),
+            "findings": [item.as_dict() for item in self.blocking],
+        }
+        remedies = tuple(
+            {"hint": item.remedy, "code": item.code}
+            for item in self.blocking
+            if item.remedy
+        )
+        raise ActuatorRefusal(message, code="refused", facts=facts, remedies=remedies)
+
+
+def _build_report(
+    findings: list[CompatibilityFinding],
+    canonical_order: tuple[str, ...],
+    *,
+    clean_blocks: tuple[str, ...] = (),
+) -> CompatibilityReport:
+    blocking = tuple(item for item in findings if item.is_blocking)
+    warnings = tuple(item for item in findings if item.state == "degraded")
+    all_findings = list(findings)
+    if not all_findings:
+        all_findings.append(
+            CompatibilityFinding(
+                state="compatible",
+                blocks=clean_blocks or canonical_order,
+                code="compatible",
+                message="All requested blocks and settings are compatible in canonical stage order.",
+                remedy="",
+                stage_order=canonical_order if canonical_order else None,
+                enforced_blocking=False,
+            )
+        )
+    return CompatibilityReport(
+        findings=tuple(all_findings),
+        canonical_order=canonical_order,
+        ok=len(blocking) == 0,
+        blocking=blocking,
+        warnings=warnings,
+    )
+
+
+def _normalize_block(name: str) -> str | None:
+    key = str(name).strip().lower().replace(" ", "_")
+    if key in BLOCK_SPECS:
+        return key
+    if key in _BLOCK_ALIASES:
+        return _BLOCK_ALIASES[key]
+    underscored = key.replace("-", "_")
+    if underscored in BLOCK_SPECS:
+        return underscored
+    if underscored in _BLOCK_ALIASES:
+        return _BLOCK_ALIASES[underscored]
+    return None
+
+
+def _block_rank(block_name: str) -> tuple[int, int, int]:
+    spec = BLOCK_SPECS[block_name]
+    return (
+        _STAGE_INDEX[spec.stage],
+        _SUB_STAGE_RANK[spec.sub_stage],
+        _FINE_RANK.get(block_name, 0),
+    )
+
+
+def _canonicalize_blocks(blocks: Sequence[str]) -> tuple[str, ...]:
+    indexed = list(enumerate(blocks))
+    indexed.sort(key=lambda pair: (_block_rank(pair[1]), pair[0]))
+    return tuple(name for _, name in indexed)
+
+
+def _normalize_host(host_kind: Any) -> str | None:
+    if host_kind is None:
+        return None
+    if hasattr(host_kind, "kind"):
+        host_kind = host_kind.kind
+    text = str(host_kind).strip().lower().replace("-", "_")
+    return text or None
+
+
+def _compute_capability(
+    model_traits: Mapping[str, Any] | None,
+    context: Mapping[str, Any] | None,
+) -> tuple[int, int] | None:
+    for source in (context, model_traits):
+        if not isinstance(source, Mapping):
+            continue
+        raw = source.get("compute_capability")
+        if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)) and len(raw) >= 2:
+            try:
+                return int(raw[0]), int(raw[1])
+            except (TypeError, ValueError):
+                return None
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            major = int(raw)
+            minor = round((float(raw) - major) * 10)
+            return major, minor
+        if isinstance(raw, str) and "." in raw:
+            parts = raw.strip().split(".", 1)
+            try:
+                return int(parts[0]), int(parts[1])
+            except ValueError:
+                return None
+    return None
+
+
+def _arch_of(traits: Mapping[str, Any]) -> str | None:
+    for key in ("arch", "architecture", "gguf_arch", "model_type"):
+        val = traits.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip().lower()
+    return None
+
+
+def _is_vlm(traits: Mapping[str, Any]) -> bool:
+    return bool(
+        traits.get("is_vlm")
+        or traits.get("has_vision_processor")
+        or traits.get("has_processor")
+        or traits.get("vision")
+        or traits.get("has_vision_tower")
+    )
+
+
+def _is_sub3bit_quant(name: str) -> bool:
+    low = name.strip().lower()
+    return low.startswith(_SUB3BIT_PREFIXES)
+
+
+def _normalize_quant_list(raw: Any) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        return tuple(part.strip().lower() for part in raw.split(",") if part.strip())
+    if isinstance(raw, Sequence) and not isinstance(raw, (bytes, bytearray)):
+        return tuple(str(part).strip().lower() for part in raw if str(part).strip())
+    return ()
+
+
+def _check_hardware_scheme(
+    scheme: str,
+    *,
+    host: str | None,
+    cc: tuple[int, int] | None,
+    blocks: tuple[str, ...],
+    findings: list[CompatibilityFinding],
+) -> None:
+    low = scheme.strip().lower()
+    if low in _BLACKWELL_SCHEMES:
+        unsupported = False
+        if host is not None and host in ("cpu", *_APPLE_HOSTS, *_OLDER_CUDA_HOSTS, *_ADA_HOPPER_HOSTS):
+            unsupported = True
+        if cc is not None and cc < (10, 0):
+            unsupported = True
+        if unsupported:
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=blocks,
+                    code="hardware_blackwell_required",
+                    message=(
+                        f"{low} requires a Blackwell-generation NVIDIA CUDA GPU; "
+                        f"current host ({host or cc}) cannot execute it."
+                    ),
+                    remedy=(
+                        "Use a portable quantization format such as GGUF, int4, "
+                        "or fp8-fp8 (on Ada/Hopper GPUs), or run on a Blackwell GPU."
+                    ),
+                )
+            )
+    elif low in _ADA_PLUS_SCHEMES:
+        unsupported = False
+        if host is not None and host in ("cpu", *_APPLE_HOSTS, *_OLDER_CUDA_HOSTS):
+            unsupported = True
+        if cc is not None and cc < (8, 9):
+            unsupported = True
+        if unsupported:
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=blocks,
+                    code="hardware_ada_required",
+                    message=(
+                        f"{low} requires an Ada or newer NVIDIA CUDA GPU; "
+                        f"current host ({host or cc}) cannot execute it."
+                    ),
+                    remedy="Use int4, nf4, GGUF, or MLX (on Apple Silicon) instead.",
+                )
+            )
+
+
+def _check_moe_pruning(
+    prune_experts: Any,
+    traits: Mapping[str, Any],
+    *,
+    allow_custom_runtime: bool,
+    findings: list[CompatibilityFinding],
+) -> None:
+    expert_count = traits.get("expert_count")
+    if traits.get("is_moe") is False or (
+        "expert_count" in traits and (expert_count is None or int(expert_count) <= 0)
+    ):
+        findings.append(
+            CompatibilityFinding(
+                state="incompatible",
+                blocks=("prune_experts",),
+                code="moe_prune_dense_model",
+                message="Physical MoE expert pruning requires a Mixture-of-Experts model; this model is dense.",
+                remedy="Drop --prune-experts for dense models, or use dynamic GGUF quantization instead.",
+            )
+        )
+        return
+
+    counts: list[int] = []
+    non_uniform = False
+    if isinstance(prune_experts, bool):
+        pass
+    elif isinstance(prune_experts, int):
+        counts = [prune_experts]
+    elif isinstance(prune_experts, Mapping):
+        vals = [int(v) for v in prune_experts.values()]
+        counts = vals
+        non_uniform = len(set(vals)) > 1
+    elif isinstance(prune_experts, Sequence) and not isinstance(prune_experts, (str, bytes)):
+        vals = [int(v) for v in prune_experts]
+        counts = vals
+        non_uniform = len(set(vals)) > 1
+
+    if non_uniform and not allow_custom_runtime:
+        findings.append(
+            CompatibilityFinding(
+                state="incompatible",
+                blocks=("prune_experts",),
+                code="moe_prune_non_uniform",
+                message=(
+                    "Non-uniform per-layer expert counts are not supported by stock llama.cpp "
+                    "or Ollama, which require a single uniform expert_count across layers."
+                ),
+                remedy=(
+                    "Pass a single uniform integer to --prune-experts, or pass "
+                    "--allow-custom-runtime if targeting a patched runtime."
+                ),
+            )
+        )
+
+    if counts:
+        min_kept = min(counts)
+        max_kept = max(counts)
+        used = traits.get("expert_used_count")
+        if min_kept <= 0 or (used is not None and min_kept < int(used)):
+            active_note = (
+                f"active expert_used_count ({int(used)})" if used is not None else "1"
+            )
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("prune_experts",),
+                    code="moe_prune_below_active",
+                    message=(
+                        f"Requested kept expert count ({min_kept}) is below {active_note}; "
+                        "the router cannot select more active experts than remain in the model."
+                    ),
+                    remedy=f"Set --prune-experts to at least {int(used) if used is not None else 1}.",
+                )
+            )
+        if expert_count is not None and int(expert_count) > 0 and max_kept > int(expert_count):
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("prune_experts",),
+                    code="moe_prune_exceeds_total",
+                    message=(
+                        f"Requested kept expert count ({max_kept}) exceeds the model's total "
+                        f"expert_count ({int(expert_count)})."
+                    ),
+                    remedy=f"Choose a kept expert count strictly below {int(expert_count)}.",
+                )
+            )
+
+
+def _check_mlp_slicing(
+    traits: Mapping[str, Any],
+    *,
+    allow_custom_runtime: bool,
+    findings: list[CompatibilityFinding],
+) -> None:
+    if allow_custom_runtime:
+        return
+    arch = _arch_of(traits)
+    if arch not in STOCK_ARRAY_FFN_ARCHS:
+        supported = ", ".join(sorted(STOCK_ARRAY_FFN_ARCHS))
+        which = f"architecture {arch!r}" if arch else "an unspecified architecture"
+        findings.append(
+            CompatibilityFinding(
+                state="incompatible",
+                blocks=("slice_mlp",),
+                code="mlp_slice_unsupported_arch",
+                message=(
+                    f"Wanda per-layer MLP width slicing on {which} is not natively supported "
+                    f"by stock llama.cpp (array feed_forward_length is stock-safe only on: "
+                    f"{supported})."
+                ),
+                remedy=(
+                    "Omit --slice-mlp to preserve stock llama.cpp/Ollama compatibility, "
+                    "use dynamic GGUF quantization, or opt in with --allow-custom-runtime."
+                ),
+            )
+        )
+
+
+def _check_drop_subblocks(
+    *,
+    allow_custom_runtime: bool,
+    findings: list[CompatibilityFinding],
+) -> None:
+    if not allow_custom_runtime:
+        findings.append(
+            CompatibilityFinding(
+                state="incompatible",
+                blocks=("drop_subblocks",),
+                code="custom_runtime_required",
+                message=(
+                    "Sub-block dropping requires runtime skip metadata not supported by "
+                    "stock llama.cpp, Ollama, vLLM, or MLX."
+                ),
+                remedy=(
+                    "Drop the drop_subblocks block for stock runtimes, or explicitly opt in with "
+                    "--allow-custom-runtime."
+                ),
+            )
+        )
+
+
+def _check_vocab_trim(
+    traits: Mapping[str, Any],
+    *,
+    findings: list[CompatibilityFinding],
+) -> None:
+    ple_ngram = traits.get("ple_ngram_size")
+    has_hashed_ple = bool(traits.get("has_hashed_ple")) or (
+        isinstance(ple_ngram, (int, float)) and not isinstance(ple_ngram, bool) and ple_ngram > 0
+    )
+    if has_hashed_ple:
+        findings.append(
+            CompatibilityFinding(
+                state="incompatible",
+                blocks=("trim_vocab",),
+                code="vocab_trim_hashed_ple",
+                message=(
+                    "Rule-P BPE vocabulary trimming is incompatible with hashed "
+                    "n-gram per-layer embedding architectures because renumbering token IDs "
+                    "invalidates the n-gram hash table."
+                ),
+                remedy="Omit --trim-vocab for models with hashed n-gram per-layer embeddings.",
+            )
+        )
+
+
+def _check_patch_zero_rows(
+    traits: Mapping[str, Any],
+    *,
+    findings: list[CompatibilityFinding],
+) -> None:
+    if traits.get("gated_mlp") is False:
+        findings.append(
+            CompatibilityFinding(
+                state="incompatible",
+                blocks=("patch_zero_rows",),
+                code="patch_requires_gated_mlp",
+                message=(
+                    "+0 B GGUF zero_rows patching requires a gated MLP architecture "
+                    "(such as SwiGLU or GeGLU)."
+                ),
+                remedy="Omit zero_rows patching on non-gated MLP models.",
+            )
+        )
+    n_embd = traits.get("n_embd", traits.get("hidden_size"))
+    block_size = traits.get("quant_block_size", traits.get("block_size"))
+    if (
+        isinstance(n_embd, int)
+        and isinstance(block_size, int)
+        and not isinstance(n_embd, bool)
+        and not isinstance(block_size, bool)
+        and block_size > 0
+        and n_embd % block_size != 0
+    ):
+        findings.append(
+            CompatibilityFinding(
+                state="incompatible",
+                blocks=("patch_zero_rows",),
+                code="patch_unaligned_block_size",
+                message=(
+                    f"+0 B GGUF zero_rows patching requires hidden dimension n_embd ({n_embd}) "
+                    f"to be divisible by the quantization block size ({block_size})."
+                ),
+                remedy=(
+                    "Choose a quantization grid whose block size divides n_embd, "
+                    "or omit zero_rows patching."
+                ),
+            )
+        )
+
+
+def _check_chain_ordering(
+    known_blocks: Sequence[str],
+    canonical: tuple[str, ...],
+    findings: list[CompatibilityFinding],
+) -> None:
+    if tuple(known_blocks) == canonical:
+        return
+    pos: dict[str, list[int]] = {}
+    for idx, name in enumerate(known_blocks):
+        pos.setdefault(name, []).append(idx)
+
+    specific_hit = False
+
+    def _appears_after(first: str, second: str) -> bool:
+        """True if any occurrence of ``first`` comes after any occurrence of ``second``."""
+        return first in pos and second in pos and max(pos[first]) > min(pos[second])
+
+    # Specific high-signal ordering diagnostics
+    if _appears_after("kl_condition", "abliterate") or _appears_after("kl_condition", "overrefusal") or _appears_after("kl_condition", "steer_bake"):
+        specific_hit = True
+        findings.append(
+            CompatibilityFinding(
+                state="ordered",
+                blocks=("kl_condition", "abliterate"),
+                code="condition_before_surgery",
+                message=(
+                    "KL circuit conditioning must precede directional surgery so "
+                    "conditioning updates do not overwrite orthogonalized directions."
+                ),
+                remedy=f"Run blocks in canonical order: {' -> '.join(canonical)}.",
+                stage_order=canonical,
+                enforced_blocking=True,
+            )
+        )
+
+    for surg in sorted(_SURGERY_BLOCKS):
+        if _appears_after(surg, "heal"):
+            specific_hit = True
+            findings.append(
+                CompatibilityFinding(
+                    state="ordered",
+                    blocks=(surg, "heal"),
+                    code="surgery_before_heal",
+                    message=f"Post-surgery healing must run after {surg}, not before it.",
+                    remedy=f"Run blocks in canonical order: {' -> '.join(canonical)}.",
+                    stage_order=canonical,
+                    enforced_blocking=True,
+                )
+            )
+        for ptq in sorted(_PTQ_BLOCKS):
+            if _appears_after(surg, ptq):
+                specific_hit = True
+                findings.append(
+                    CompatibilityFinding(
+                        state="ordered",
+                        blocks=(surg, ptq),
+                        code="surgery_before_ptq",
+                        message=(
+                            f"Directional surgery ({surg}) must run on 16-bit weights before "
+                            f"post-training quantization ({ptq})."
+                        ),
+                        remedy=f"Run blocks in canonical order: {' -> '.join(canonical)}.",
+                        stage_order=canonical,
+                        enforced_blocking=True,
+                    )
+                )
+
+    for target in ("imatrix", "gguf_convert", "prune_experts", "slice_mlp", "drop_subblocks", *sorted(_PTQ_BLOCKS)):
+        if _appears_after("rotate", target):
+            specific_hit = True
+            findings.append(
+                CompatibilityFinding(
+                    state="ordered",
+                    blocks=("rotate", target),
+                    code="rotate_before_calibration_and_ptq",
+                    message=(
+                        f"Offline weight rotation must run on 16-bit weights before {target} "
+                        "so calibration statistics and pruning match the rotated basis."
+                    ),
+                    remedy=f"Run blocks in canonical order: {' -> '.join(canonical)}.",
+                    stage_order=canonical,
+                    enforced_blocking=True,
+                )
+            )
+            break
+
+    if _appears_after("imatrix", "prune_experts") or _appears_after("imatrix", "slice_mlp"):
+        specific_hit = True
+        findings.append(
+            CompatibilityFinding(
+                state="ordered",
+                blocks=("imatrix", "prune_experts"),
+                code="imatrix_before_structural_slicing",
+                message=(
+                    "16-bit imatrix calibration must precede MoE expert pruning and MLP "
+                    "slicing so importance statistics guide slicing and subset cleanly."
+                ),
+                remedy=f"Run blocks in canonical order: {' -> '.join(canonical)}.",
+                stage_order=canonical,
+                enforced_blocking=True,
+            )
+        )
+
+    for ptq in sorted(_PTQ_BLOCKS):
+        if _appears_after(ptq, "trim_vocab"):
+            specific_hit = True
+            findings.append(
+                CompatibilityFinding(
+                    state="ordered",
+                    blocks=(ptq, "trim_vocab"),
+                    code="vocab_trim_after_quantization",
+                    message=(
+                        "Rule-P BPE vocabulary trimming copies kept quantized rows "
+                        f"byte-for-byte and must run after {ptq}."
+                    ),
+                    remedy=f"Run blocks in canonical order: {' -> '.join(canonical)}.",
+                    stage_order=canonical,
+                    enforced_blocking=True,
+                )
+            )
+            break
+
+    for pre_patch in (*sorted(_PTQ_BLOCKS), "trim_vocab"):
+        if _appears_after(pre_patch, "patch_zero_rows"):
+            specific_hit = True
+            findings.append(
+                CompatibilityFinding(
+                    state="ordered",
+                    blocks=(pre_patch, "patch_zero_rows"),
+                    code="patch_after_quantization",
+                    message=(
+                        f"+0 B GGUF zero_rows patching must run after {pre_patch} on the "
+                        "quantized GGUF artifact."
+                    ),
+                    remedy=f"Run blocks in canonical order: {' -> '.join(canonical)}.",
+                    stage_order=canonical,
+                    enforced_blocking=True,
+                )
+            )
+            break
+
+    if "draft_head" in pos:
+        earliest_draft = min(pos["draft_head"])
+        later_mutators = [
+            name
+            for name, idxs in pos.items()
+            if name != "draft_head"
+            and BLOCK_SPECS[name].stage != "verify"
+            and max(idxs) > earliest_draft
+        ]
+        if later_mutators:
+            specific_hit = True
+            findings.append(
+                CompatibilityFinding(
+                    state="ordered",
+                    blocks=("draft_head", *tuple(sorted(later_mutators))),
+                    code="draft_head_after_mutations",
+                    message=(
+                        "Speculative draft-head training must run against the final frozen "
+                        f"target weights and vocabulary, after {', '.join(sorted(later_mutators))}."
+                    ),
+                    remedy=f"Run blocks in canonical order: {' -> '.join(canonical)}.",
+                    stage_order=canonical,
+                    enforced_blocking=True,
+                )
+            )
+
+    if not specific_hit:
+        findings.append(
+            CompatibilityFinding(
+                state="ordered",
+                blocks=tuple(known_blocks),
+                code="out_of_order",
+                message=(
+                    f"Requested block order ({' -> '.join(known_blocks)}) violates the "
+                    f"canonical 8-stage pipeline order ({' -> '.join(canonical)})."
+                ),
+                remedy=f"Reorder blocks to: {' -> '.join(canonical)}.",
+                stage_order=canonical,
+                enforced_blocking=True,
+            )
+        )
+
+
+def validate_transform_chain(
+    blocks: Sequence[str],
+    *,
+    model_traits: Mapping[str, Any] | None = None,
+    host_kind: str | None = None,
+    allow_custom_runtime: bool = False,
+    context: Mapping[str, Any] | None = None,
+) -> CompatibilityReport:
+    """Validate pairwise compatibility, traits, hardware, and stage ordering of a block chain."""
+    traits = dict(model_traits or {})
+    ctx = dict(context or {})
+    host = _normalize_host(host_kind)
+    cc = _compute_capability(traits, ctx)
+    findings: list[CompatibilityFinding] = []
+
+    known: list[str] = []
+    for raw in blocks:
+        norm = _normalize_block(raw)
+        if norm is None:
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=(str(raw),),
+                    code="unknown_block",
+                    message=f"Unknown transformation block {raw!r}.",
+                    remedy=(
+                        "Use a known block from BLOCK_SPECS such as sft, abliterate, "
+                        "merge_adapter, rotate, imatrix, dynamic_gguf, trim_vocab, or verify."
+                    ),
+                )
+            )
+        else:
+            known.append(norm)
+
+    canonical = _canonicalize_blocks(known) if known else CANONICAL_STAGE_ORDER
+    block_set = set(known)
+
+    # 1. Stage-order checks
+    if known:
+        _check_chain_ordering(known, canonical, findings)
+
+    # 2. QLoRA + QAT conflict
+    quant_mode = str(ctx.get("quantization") or "").strip().lower()
+    qat_scheme = str(ctx.get("qat_scheme") or "").strip().lower()
+    if quant_mode in ("nf4", "affine4") and (
+        "qat" in block_set or "recovery_qat" in block_set or bool(qat_scheme)
+    ):
+        findings.append(
+            CompatibilityFinding(
+                state="incompatible",
+                blocks=("qlora", "qat"),
+                code="qlora_qat_incompatible",
+                message=(
+                    f"QLoRA ({quant_mode}) cannot be combined with quantization-aware training "
+                    "because fake-quant QAT requires 16-bit base weights."
+                ),
+                remedy="Remove 4-bit QLoRA quantization to run QAT on 16-bit weights, or drop QAT and use PTQ export.",
+            )
+        )
+
+    # 3. A-GEM without active retain/KL anchor
+    if "agem" in block_set:
+        has_anchor = bool(
+            (block_set & _RETAIN_ANCHOR_BLOCKS)
+            or float(ctx.get("kl_coef") or 0.0) > 0.0
+            or bool(ctx.get("adaptive_kl"))
+            or bool(ctx.get("safety_anchor"))
+        )
+        if not has_anchor:
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("agem",),
+                    code="agem_without_retain_anchor",
+                    message="A-GEM orthogonal gradient projection requires an active retain or KL anchor.",
+                    remedy=(
+                        "Enable --preserve-kl or --adaptive-kl (or the fused_kl, safety_anchor, "
+                        "or heal block) alongside A-GEM."
+                    ),
+                )
+            )
+
+    # 4. Directional surgery / conditioning / rotation / structural pre-PTQ cuts on pre-quantized input
+    is_quantized_input = bool(ctx.get("is_quantized_input") or traits.get("is_quantized"))
+    if is_quantized_input:
+        for blk in sorted(
+            block_set & (_SURGERY_BLOCKS | {"kl_condition", "rotate", "prune_experts", "slice_mlp"})
+        ):
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=(blk,),
+                    code=f"{blk}_on_quantized_weights",
+                    message=(
+                        f"Block {blk!r} cannot run in place on already-quantized 4-bit/8-bit "
+                        "or GGUF weights without severe distortion."
+                    ),
+                    remedy=f"Run {blk} on the 16-bit base or merged checkpoint first, then quantize afterward.",
+                )
+            )
+
+    # 5. Unbaked live steering paired with quantized export
+    if "steer_live" in block_set and (block_set & _PTQ_BLOCKS) and "steer_bake" not in block_set:
+        findings.append(
+            CompatibilityFinding(
+                state="incompatible",
+                blocks=("steer_live", *tuple(sorted(block_set & _PTQ_BLOCKS))),
+                code="unbaked_steering_export",
+                message=(
+                    "Live steering hooks apply only to a warm PyTorch session and are not "
+                    "carried into GGUF, vLLM, TorchAO, or MLX exports."
+                ),
+                remedy="Bake the steering vector with the steer_bake block before running PTQ export.",
+            )
+        )
+
+    # 6. Offline weight rotation absorbability trait check
+    if "rotate" in block_set and traits.get("absorbable_rotation") is False:
+        findings.append(
+            CompatibilityFinding(
+                state="incompatible",
+                blocks=("rotate",),
+                code="rotation_non_absorbable_arch",
+                message=(
+                    "Offline orthogonal weight rotation cannot be absorbed cleanly into this "
+                    "architecture's normalization and residual structure."
+                ),
+                remedy="Skip offline weight rotation and use imatrix-guided dynamic GGUF quantization instead.",
+            )
+        )
+
+    # 7. Recovery QAT + mismatched export quant format
+    export_quants = _normalize_quant_list(ctx.get("quant_types") or ctx.get("export_quant"))
+    if "recovery_qat" in block_set and export_quants:
+        mismatched = [q for q in export_quants if q not in _RECOVERY_QAT_MATCHING_QUANTS]
+        if mismatched:
+            findings.append(
+                CompatibilityFinding(
+                    state="degraded",
+                    blocks=("recovery_qat", *tuple(sorted(block_set & _PTQ_BLOCKS))),
+                    code="recovery_qat_grid_mismatch",
+                    message=(
+                        f"Sub-4-bit recovery QAT aligns weights to tq2_0/tq1_0 or 2-bit MLX grids, "
+                        f"which does not match export quant(s) {', '.join(mismatched)}."
+                    ),
+                    remedy="Export to tq2_0, tq1_0, or 2-bit MLX to match the recovery QAT grid.",
+                )
+            )
+
+    # 8. Vision model + text-only quantized exports
+    if _is_vlm(traits) and (block_set & _PTQ_BLOCKS):
+        findings.append(
+            CompatibilityFinding(
+                state="incompatible",
+                blocks=tuple(sorted(block_set & _PTQ_BLOCKS)),
+                code="vlm_text_only_export",
+                message=(
+                    "Text-only quantized exporters (GGUF, TorchAO, vLLM, MLX) cannot export "
+                    "a vision-language model with its vision processor intact."
+                ),
+                remedy="Export the LoRA adapter or merged 16-bit checkpoint instead.",
+            )
+        )
+
+    # 9. Structural & stock-runtime guards
+    if "prune_experts" in block_set:
+        _check_moe_pruning(
+            ctx.get("prune_experts"),
+            traits,
+            allow_custom_runtime=allow_custom_runtime,
+            findings=findings,
+        )
+    if "slice_mlp" in block_set:
+        _check_mlp_slicing(traits, allow_custom_runtime=allow_custom_runtime, findings=findings)
+    if "drop_subblocks" in block_set:
+        _check_drop_subblocks(allow_custom_runtime=allow_custom_runtime, findings=findings)
+    if "trim_vocab" in block_set:
+        _check_vocab_trim(traits, findings=findings)
+    if "patch_zero_rows" in block_set:
+        _check_patch_zero_rows(traits, findings=findings)
+        if not is_quantized_input and not (block_set & {"quantize_gguf", "dynamic_gguf"}):
+            findings.append(
+                CompatibilityFinding(
+                    state="ordered",
+                    blocks=("patch_zero_rows",),
+                    code="patch_requires_quantized_gguf",
+                    message="+0 B GGUF zero_rows patching requires a quantized GGUF input or preceding GGUF quantization stage.",
+                    remedy="Run GGUF quantization (Stage 5a) before applying zero_rows patching (Stage 6).",
+                    stage_order=canonical,
+                    enforced_blocking=True,
+                )
+            )
+
+    # 10. Hardware-specific checks
+    if "quantize_mlx" in block_set and host is not None and host not in _APPLE_HOSTS:
+        findings.append(
+            CompatibilityFinding(
+                state="incompatible",
+                blocks=("quantize_mlx",),
+                code="hardware_mlx_requires_apple_silicon",
+                message=f"MLX quantization requires Apple Silicon (mps); current host is {host!r}.",
+                remedy="Export with GGUF, TorchAO, or vLLM on this host instead.",
+            )
+        )
+    if qat_scheme:
+        _check_hardware_scheme(qat_scheme, host=host, cc=cc, blocks=("qat",), findings=findings)
+    for q_name in export_quants:
+        _check_hardware_scheme(
+            q_name,
+            host=host,
+            cc=cc,
+            blocks=tuple(sorted(block_set & _PTQ_BLOCKS)) or ("quantize_gguf",),
+            findings=findings,
+        )
+
+    # 11. Fused KL eager fallback caveat
+    if "fused_kl" in block_set:
+        reasons: list[str] = []
+        if host in ("cpu", *_APPLE_HOSTS):
+            reasons.append(f"host device {host!r} has no CUDA Triton fused kernel")
+        if str(ctx.get("dtype") or "").strip().lower() == "float16":
+            reasons.append("float16 GradScaler disables the fused kernel")
+        if ctx.get("trainable_lm_head") is True or traits.get("trainable_lm_head") is True or ctx.get("full_finetune") is True:
+            reasons.append("trainable lm_head requires eager logits")
+        if reasons:
+            findings.append(
+                CompatibilityFinding(
+                    state="degraded",
+                    blocks=("fused_kl",),
+                    code="fused_kl_eager_fallback",
+                    message=(
+                        "Chunked fused KL will fall back safely to eager PreservationAnchor "
+                        f"with higher memory usage ({'; '.join(reasons)})."
+                    ),
+                    remedy=(
+                        "Use a CUDA GPU with bfloat16 and a frozen lm_head (LoRA/QLoRA) "
+                        "to run the low-VRAM fused KL kernel."
+                    ),
+                )
+            )
+
+    # 12. Sub-3-bit uniform PTQ without imatrix caveat
+    if (
+        "quantize_gguf" in block_set
+        and "imatrix" not in block_set
+        and "dynamic_gguf" not in block_set
+        and "recovery_qat" not in block_set
+        and not ctx.get("imatrix")
+        and any(_is_sub3bit_quant(q) for q in export_quants)
+    ):
+        low_quants = [q for q in export_quants if _is_sub3bit_quant(q)]
+        findings.append(
+            CompatibilityFinding(
+                state="degraded",
+                blocks=("quantize_gguf",),
+                code="sub3bit_without_imatrix",
+                message=(
+                    f"Sub-3-bit uniform GGUF quantization ({', '.join(low_quants)}) without "
+                    "imatrix calibration risks severe quality and multi-turn agent degradation."
+                ),
+                remedy=(
+                    "Pass --imatrix --calibration-mode assistant-only, or use "
+                    "--target-vram for sensitivity-weighted dynamic mixed-precision GGUF."
+                ),
+            )
+        )
+
+    return _build_report(findings, canonical, clean_blocks=tuple(known))
+
+
+def _get_attr_or_key(obj: Any, key: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, Mapping):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def _as_mapping(obj: Any) -> dict[str, Any]:
+    if obj is None:
+        return {}
+    if isinstance(obj, Mapping):
+        return dict(obj)
+    if hasattr(obj, "model_dump"):
+        return dict(obj.model_dump())
+    return {k: getattr(obj, k) for k in dir(obj) if not k.startswith("_")}
+
+
+def validate_recipe_compatibility(
+    recipe: Any,
+    *,
+    host_kind: str | None = None,
+    model_traits: Mapping[str, Any] | None = None,
+    allow_custom_runtime: bool = False,
+) -> CompatibilityReport:
+    """Validate an :class:`ApplianceRecipe` or plain recipe dict before loading weights."""
+    traits = dict(model_traits or {})
+    host = _normalize_host(host_kind)
+    cc = _compute_capability(traits, None)
+    findings: list[CompatibilityFinding] = []
+
+    quantization = _get_attr_or_key(recipe, "quantization")
+    lora = _get_attr_or_key(recipe, "lora")
+    training_raw = _get_attr_or_key(recipe, "training")
+    # If ApplianceRecipe, trainer_settings resolves defaults, while training holds explicit values.
+    training = _as_mapping(training_raw)
+    transform = _as_mapping(_get_attr_or_key(recipe, "transform"))
+    control = _as_mapping(_get_attr_or_key(recipe, "control"))
+    export = _as_mapping(_get_attr_or_key(recipe, "export"))
+
+    kind = str(transform.get("kind") or "sft").strip().lower().replace("-", "_")
+    qat_scheme = training.get("qat_scheme")
+    engine = training.get("engine")
+    declared_device = _normalize_host(training.get("device"))
+    effective_host = declared_device or host
+    dtype = str(training.get("dtype") or "").strip().lower()
+    export_format = str(
+        export.get("format") or _get_attr_or_key(recipe, "export_mode") or "adapter"
+    ).strip().lower()
+
+    control_enabled = bool(control) and bool(control.get("enabled", True))
+    preserve = _as_mapping(control.get("preserve") or control.get("preserve_kl")) if control_enabled else {}
+    adaptive_kl = control.get("adaptive_kl") if control_enabled else None
+    kl_coef = float(preserve.get("kl_coef", preserve.get("beta", 0.0)) or 0.0)
+    project_conflicts = bool(preserve.get("project_conflicts", False))
+    safety_anchor = bool(preserve.get("safety_anchor", False))
+    fused_kl_requested = preserve.get("fused", True)
+    kl_active = control_enabled and (kl_coef > 0.0 or bool(adaptive_kl) or safety_anchor)
+
+    active_blocks: list[str] = []
+    norm_kind = _normalize_block(kind)
+    if norm_kind is not None:
+        active_blocks.append(norm_kind)
+    if qat_scheme:
+        active_blocks.append("qat")
+    if kl_active and fused_kl_requested is not False:
+        active_blocks.append("fused_kl")
+    if project_conflicts:
+        active_blocks.append("agem")
+    if safety_anchor:
+        active_blocks.append("safety_anchor")
+    if export_format in _TEXT_ONLY_EXPORT_FORMATS:
+        exp_block = _normalize_block(f"quantize_{export_format}")
+        if exp_block is not None:
+            active_blocks.append(exp_block)
+
+    canonical = _canonicalize_blocks(active_blocks) if active_blocks else CANONICAL_STAGE_ORDER
+
+    # 1. QLoRA (4-bit quantization) + QAT -> incompatible
+    if quantization in ("nf4", "affine4") and qat_scheme:
+        findings.append(
+            CompatibilityFinding(
+                state="incompatible",
+                blocks=("qlora", "qat"),
+                code="qlora_qat_incompatible",
+                message=(
+                    f"Recipe combines 4-bit QLoRA (quantization={quantization!r}) with "
+                    f"quantization-aware training (training.qat_scheme={qat_scheme!r}), "
+                    "which requires full-precision 16-bit base weights."
+                ),
+                remedy=(
+                    "Drop quantization to train QAT on 16-bit weights, or remove "
+                    "training.qat_scheme and quantize after training via export."
+                ),
+            )
+        )
+
+    # 2. A-GEM (project_conflicts=True) without active retain/KL anchor or on MLX -> incompatible
+    if project_conflicts and not kl_active:
+        findings.append(
+            CompatibilityFinding(
+                state="incompatible",
+                blocks=("agem",),
+                code="agem_without_retain_anchor",
+                message=(
+                    "A-GEM gradient conflict projection (control.preserve.project_conflicts: true) "
+                    "requires an active retain or KL anchor (kl_coef > 0, adaptive_kl, or safety_anchor)."
+                ),
+                remedy=(
+                    "Enable --preserve-kl or --adaptive-kl (or safety_anchor), "
+                    "or set project_conflicts: false."
+                ),
+            )
+        )
+    if project_conflicts and engine == "mlx":
+        findings.append(
+            CompatibilityFinding(
+                state="incompatible",
+                blocks=("agem", "mlx"),
+                code="agem_unsupported_on_mlx",
+                message=(
+                    "A-GEM gradient conflict projection (control.preserve.project_conflicts: true) "
+                    "is not supported by the Apple Silicon MLX engine (mlx-lm)."
+                ),
+                remedy=(
+                    "Use the PyTorch/TRL engine (leave out --engine mlx / training.engine: mlx), "
+                    "or disable --agem / project_conflicts."
+                ),
+            )
+        )
+    if project_conflicts and kind == "grpo":
+        findings.append(
+            CompatibilityFinding(
+                state="incompatible",
+                blocks=("agem", "grpo"),
+                code="agem_unsupported_on_grpo",
+                message=(
+                    "A-GEM gradient conflict projection (control.preserve.project_conflicts: true) "
+                    "is not supported on GRPO because TRL's GRPOTrainer computes KL natively via "
+                    "`beta` without exposing separate logits from compute_loss."
+                ),
+                remedy="Disable --agem / project_conflicts on GRPO, or use SFT/DPO.",
+            )
+        )
+
+    # 3. Vision model (VLM w/ processor) + text-only quantized export -> incompatible
+    if _is_vlm(traits) and export_format in _TEXT_ONLY_EXPORT_FORMATS:
+        findings.append(
+            CompatibilityFinding(
+                state="incompatible",
+                blocks=(f"quantize_{export_format}",),
+                code="vlm_text_only_export",
+                message=(
+                    f"Export format {export_format!r} is text-only and cannot export a "
+                    "vision-language model with its processor intact."
+                ),
+                remedy="Set export.format to 'adapter' or 'merged' for vision-language models.",
+            )
+        )
+
+    # 4. Hardware-specific kernels on unsupported host_kind -> incompatible
+    if qat_scheme:
+        _check_hardware_scheme(
+            str(qat_scheme),
+            host=effective_host,
+            cc=cc,
+            blocks=("qat",),
+            findings=findings,
+        )
+    export_scheme = export.get("scheme")
+    if export_scheme:
+        _check_hardware_scheme(
+            str(export_scheme),
+            host=effective_host,
+            cc=cc,
+            blocks=(f"quantize_{export_format}" if export_format in _TEXT_ONLY_EXPORT_FORMATS else "export",),
+            findings=findings,
+        )
+    if (engine == "mlx" or quantization == "affine4" or export_format == "mlx") and (
+        effective_host is not None and effective_host not in _APPLE_HOSTS
+    ):
+        findings.append(
+            CompatibilityFinding(
+                state="incompatible",
+                blocks=("mlx",),
+                code="hardware_mlx_requires_apple_silicon",
+                message=(
+                    f"MLX training/export requires Apple Silicon (mps); "
+                    f"target host is {effective_host!r}."
+                ),
+                remedy="Use training.engine: actuator or trl (and quantization: nf4 on CUDA) on this host.",
+            )
+        )
+    if quantization == "nf4" and effective_host is not None and effective_host in ("cpu", *_APPLE_HOSTS):
+        findings.append(
+            CompatibilityFinding(
+                state="incompatible",
+                blocks=("qlora",),
+                code="hardware_nf4_requires_cuda",
+                message=f"4-bit NF4 QLoRA requires an NVIDIA CUDA GPU; target host is {effective_host!r}.",
+                remedy=(
+                    "Use quantization: affine4 with training.engine: mlx on Apple Silicon, "
+                    "or train without 4-bit NF4 on CPU."
+                ),
+            )
+        )
+
+    # 5. Fused KL on cpu/mps, float16, or trainable lm_head -> degraded
+    if kl_active and fused_kl_requested is not False:
+        fallback_reasons: list[str] = []
+        if effective_host in ("cpu", *_APPLE_HOSTS):
+            fallback_reasons.append(f"device {effective_host!r} has no CUDA Triton kernel")
+        if dtype == "float16":
+            fallback_reasons.append("float16 GradScaler disables the fused kernel")
+        if lora is None or traits.get("trainable_lm_head") is True:
+            fallback_reasons.append("trainable lm_head (full-weight fine-tuning) requires eager logits")
+        if fallback_reasons:
+            findings.append(
+                CompatibilityFinding(
+                    state="degraded",
+                    blocks=("fused_kl",),
+                    code="fused_kl_eager_fallback",
+                    message=(
+                        "Fused chunked KL will automatically fall back to eager PreservationAnchor "
+                        f"with higher VRAM usage ({'; '.join(fallback_reasons)})."
+                    ),
+                    remedy=(
+                        "Run LoRA/QLoRA in bfloat16 on CUDA to use the low-VRAM fused KL kernel, "
+                        "or keep the safe eager fallback."
+                    ),
+                )
+            )
+
+    # 6. Sub-3-bit uniform PTQ without imatrix/calibration -> degraded
+    raw_quants = export.get("quant_types", export.get("quant"))
+    quant_list = _normalize_quant_list(raw_quants)
+    has_imatrix = bool(export.get("imatrix") or export.get("calibration_mode") or export.get("calibration"))
+    has_target_vram = export.get("target_vram") is not None or export.get("max_kld") is not None
+    if quant_list and not has_imatrix and not has_target_vram:
+        sub3 = [q for q in quant_list if _is_sub3bit_quant(q)]
+        if sub3:
+            findings.append(
+                CompatibilityFinding(
+                    state="degraded",
+                    blocks=("quantize_gguf",),
+                    code="sub3bit_without_imatrix",
+                    message=(
+                        f"Sub-3-bit uniform quantization ({', '.join(sub3)}) without imatrix "
+                        "calibration risks severe degradation on reasoning and multi-turn agents."
+                    ),
+                    remedy=(
+                        "Enable --imatrix --calibration-mode assistant-only, or use "
+                        "--target-vram for dynamic mixed-precision allocation."
+                    ),
+                )
+            )
+
+    # Forward optional structural export fields if declared on export section
+    if export.get("drop_subblocks"):
+        _check_drop_subblocks(allow_custom_runtime=allow_custom_runtime, findings=findings)
+    if export.get("slice_mlp"):
+        _check_mlp_slicing(traits, allow_custom_runtime=allow_custom_runtime, findings=findings)
+    if export.get("prune_experts") is not None:
+        _check_moe_pruning(
+            export.get("prune_experts"),
+            traits,
+            allow_custom_runtime=allow_custom_runtime,
+            findings=findings,
+        )
+    if export.get("trim_vocab") is not None:
+        _check_vocab_trim(traits, findings=findings)
+    if export.get("patch_zero_rows"):
+        _check_patch_zero_rows(traits, findings=findings)
+
+    return _build_report(findings, canonical, clean_blocks=tuple(active_blocks))
+
+
+def validate_export_compatibility(
+    *,
+    format: str,
+    model_traits: Mapping[str, Any] | None = None,
+    quant_types: Sequence[str] = (),
+    target_vram: str | float | None = None,
+    max_kld: float | None = None,
+    imatrix: bool = False,
+    prune_experts: int | Sequence[int] | Mapping[Any, int] | None = None,
+    slice_mlp: bool = False,
+    drop_subblocks: bool = False,
+    trim_vocab: str | int | None = None,
+    patch_zero_rows: bool = False,
+    allow_custom_runtime: bool = False,
+    is_quantized_input: bool = False,
+    draft_head: bool = False,
+    rotate: bool = False,
+    condition: bool = False,
+    surgery: bool = False,
+    host_kind: str | None = None,
+) -> CompatibilityReport:
+    """Validate an export or compression pipeline request before running external tools."""
+    fmt = str(format).strip().lower()
+    traits = dict(model_traits or {})
+    quants = _normalize_quant_list(quant_types)
+    host = _normalize_host(host_kind)
+    cc = _compute_capability(traits, None)
+    findings: list[CompatibilityFinding] = []
+
+    # Build the implied block sequence in canonical order
+    active: list[str] = []
+    if condition:
+        active.append("kl_condition")
+    if surgery:
+        active.append("abliterate")
+    if rotate:
+        active.append("rotate")
+    if imatrix:
+        active.append("imatrix")
+    if prune_experts is not None:
+        active.append("prune_experts")
+    if slice_mlp:
+        active.append("slice_mlp")
+    if drop_subblocks:
+        active.append("drop_subblocks")
+
+    is_dynamic_gguf = fmt == "gguf" and (target_vram is not None or max_kld is not None)
+    export_block = (
+        "dynamic_gguf"
+        if is_dynamic_gguf
+        else (_normalize_block(f"quantize_{fmt}") if fmt in _TEXT_ONLY_EXPORT_FORMATS else None)
+    )
+    if export_block is not None:
+        active.append(export_block)
+    if trim_vocab is not None:
+        active.append("trim_vocab")
+    if patch_zero_rows:
+        active.append("patch_zero_rows")
+    if draft_head:
+        active.append("draft_head")
+
+    canonical = _canonicalize_blocks(active) if active else CANONICAL_STAGE_ORDER
+
+    # 1. VLM + text-only quantized export
+    if _is_vlm(traits) and fmt in _TEXT_ONLY_EXPORT_FORMATS:
+        findings.append(
+            CompatibilityFinding(
+                state="incompatible",
+                blocks=(export_block or fmt,),
+                code="vlm_text_only_export",
+                message=(
+                    f"Text-only quantized export format {fmt!r} cannot export a "
+                    "vision-language model with its vision processor intact."
+                ),
+                remedy="Export the LoRA adapter or merged 16-bit checkpoint instead.",
+            )
+        )
+
+    # 2. Hardware checks
+    if fmt == "mlx" and host is not None and host not in _APPLE_HOSTS:
+        findings.append(
+            CompatibilityFinding(
+                state="incompatible",
+                blocks=("quantize_mlx",),
+                code="hardware_mlx_requires_apple_silicon",
+                message=f"MLX export requires Apple Silicon (mps); current host is {host!r}.",
+                remedy="Export to GGUF, TorchAO, or vLLM on this host instead.",
+            )
+        )
+    for q_name in quants:
+        _check_hardware_scheme(
+            q_name,
+            host=host,
+            cc=cc,
+            blocks=(export_block or fmt,),
+            findings=findings,
+        )
+
+    # 3. Pre-quantized input incompatible with 16-bit transforms
+    if is_quantized_input:
+        if surgery:
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("abliterate",),
+                    code="surgery_on_quantized_weights",
+                    message=(
+                        "Directional surgery cannot run cleanly in place on already-quantized "
+                        "4-bit/8-bit or GGUF weights."
+                    ),
+                    remedy="Run surgery on the 16-bit base or merged checkpoint first, then quantize afterward.",
+                )
+            )
+        if condition:
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("kl_condition",),
+                    code="condition_on_quantized_weights",
+                    message="KL circuit conditioning requires 16-bit weights before quantization.",
+                    remedy="Run conditioning on the 16-bit checkpoint prior to quantization.",
+                )
+            )
+        if rotate:
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("rotate",),
+                    code="rotate_on_quantized_weights",
+                    message="Offline weight rotation requires 16-bit weights prior to quantization.",
+                    remedy="Apply rotation to the 16-bit checkpoint before quantizing.",
+                )
+            )
+        if prune_experts is not None:
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("prune_experts",),
+                    code="prune_experts_on_quantized_weights",
+                    message=(
+                        "Physical MoE expert pruning requires an unquantized 16-bit GGUF file; "
+                        "this input GGUF is already quantized."
+                    ),
+                    remedy="Run --prune-experts on the 16-bit base or merged checkpoint before quantizing.",
+                )
+            )
+        if slice_mlp:
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("slice_mlp",),
+                    code="slice_mlp_on_quantized_weights",
+                    message=(
+                        "Wanda per-layer MLP width slicing requires an unquantized 16-bit GGUF file; "
+                        "this input GGUF is already quantized."
+                    ),
+                    remedy="Run --slice-mlp on the 16-bit base or merged checkpoint before quantizing.",
+                )
+            )
+
+    if rotate and traits.get("absorbable_rotation") is False:
+        findings.append(
+            CompatibilityFinding(
+                state="incompatible",
+                blocks=("rotate",),
+                code="rotation_non_absorbable_arch",
+                message=(
+                    "Offline orthogonal weight rotation cannot be absorbed cleanly into this "
+                    "architecture's normalization layers."
+                ),
+                remedy="Skip the rotate block and calibrate with --imatrix or --target-vram instead.",
+            )
+        )
+
+    # 4. Dynamic budget (--target-vram / --max-kld) conflicts
+    if target_vram is not None or max_kld is not None:
+        if fmt != "gguf":
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=(fmt,),
+                    code="dynamic_budget_requires_gguf",
+                    message="--target-vram and --max-kld mixed-precision allocation apply only to --gguf exports.",
+                    remedy="Pass --gguf alongside --target-vram or --max-kld.",
+                )
+            )
+        if len(quants) > 1:
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("dynamic_gguf",),
+                    code="multi_quant_with_dynamic_budget",
+                    message=(
+                        f"Cannot combine multiple explicit --quant types ({', '.join(quants)}) "
+                        "with --target-vram or --max-kld auto-allocation."
+                    ),
+                    remedy="Omit --quant (or pass at most one floor type) when using --target-vram or --max-kld.",
+                )
+            )
+
+    # 5. MoE pruning, MLP slicing, sub-block dropping
+    if prune_experts is not None:
+        _check_moe_pruning(
+            prune_experts,
+            traits,
+            allow_custom_runtime=allow_custom_runtime,
+            findings=findings,
+        )
+    if slice_mlp:
+        _check_mlp_slicing(traits, allow_custom_runtime=allow_custom_runtime, findings=findings)
+    if drop_subblocks:
+        _check_drop_subblocks(allow_custom_runtime=allow_custom_runtime, findings=findings)
+
+    # 6. Rule-P BPE vocabulary trimming
+    unquantized_only = (
+        not is_quantized_input
+        and not is_dynamic_gguf
+        and all(q in _UNQUANTIZED_GGUF_TYPES for q in quants)
+    )
+    if trim_vocab is not None:
+        if fmt != "gguf":
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("trim_vocab", fmt),
+                    code="vocab_trim_requires_gguf",
+                    message="Rule-P BPE vocabulary trimming operates on quantized GGUF files.",
+                    remedy="Use --gguf with --trim-vocab.",
+                )
+            )
+        elif unquantized_only:
+            findings.append(
+                CompatibilityFinding(
+                    state="ordered",
+                    blocks=("trim_vocab", "quantize_gguf"),
+                    code="vocab_trim_after_quantization",
+                    message=(
+                        "Rule-P BPE vocabulary trimming must run after quantization "
+                        "so kept quantized tensor rows are copied byte-for-byte without requantizing."
+                    ),
+                    remedy="Quantize the GGUF (for example q4_k_m or --target-vram) before applying --trim-vocab.",
+                    stage_order=canonical,
+                    enforced_blocking=True,
+                )
+            )
+        _check_vocab_trim(traits, findings=findings)
+
+    # 7. +0 B GGUF zero_rows patching
+    if patch_zero_rows:
+        if fmt != "gguf":
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("patch_zero_rows", fmt),
+                    code="patch_requires_gguf",
+                    message="+0 B zero_rows patching operates only on quantized GGUF files.",
+                    remedy="Export to a quantized GGUF file before applying zero_rows patching.",
+                )
+            )
+        elif unquantized_only:
+            findings.append(
+                CompatibilityFinding(
+                    state="ordered",
+                    blocks=("patch_zero_rows", "quantize_gguf"),
+                    code="patch_after_quantization",
+                    message=(
+                        "+0 B GGUF zero_rows patching must run after Stage 5 quantization "
+                        "(and any vocabulary trimming), not pre-quant."
+                    ),
+                    remedy="Run GGUF quantization first, then apply zero_rows patching on the quantized GGUF.",
+                    stage_order=canonical,
+                    enforced_blocking=True,
+                )
+            )
+        _check_patch_zero_rows(traits, findings=findings)
+
+    # 8. Explicit canonical ordering constraints (non-blocking when unordered kwargs can execute in order)
+    if condition and surgery and not is_quantized_input:
+        findings.append(
+            CompatibilityFinding(
+                state="ordered",
+                blocks=("kl_condition", "abliterate"),
+                code="condition_before_surgery",
+                message="KL circuit conditioning must execute before directional surgery.",
+                remedy=f"Execute in canonical order: {' -> '.join(canonical)}.",
+                stage_order=canonical,
+                enforced_blocking=False,
+            )
+        )
+    if rotate and not is_quantized_input and (imatrix or prune_experts is not None or slice_mlp):
+        downstream = tuple(
+            name
+            for name, active_flag in (
+                ("imatrix", imatrix),
+                ("prune_experts", prune_experts is not None),
+                ("slice_mlp", slice_mlp),
+            )
+            if active_flag
+        )
+        findings.append(
+            CompatibilityFinding(
+                state="ordered",
+                blocks=("rotate", *downstream),
+                code="rotate_before_calibration_and_slicing",
+                message=(
+                    "Offline weight rotation must precede imatrix calibration and "
+                    "MoE/MLP structural slicing so activation statistics match the rotated basis."
+                ),
+                remedy=f"Execute in canonical order: {' -> '.join(canonical)}.",
+                stage_order=canonical,
+                enforced_blocking=False,
+            )
+        )
+    if trim_vocab is not None and draft_head and fmt == "gguf" and not unquantized_only:
+        findings.append(
+            CompatibilityFinding(
+                state="ordered",
+                blocks=("trim_vocab", "draft_head"),
+                code="vocab_trim_before_draft_head",
+                message=(
+                    "Rule-P BPE vocabulary trimming must run after quantization "
+                    "and before draft-head training so the draft head matches the final vocabulary."
+                ),
+                remedy=f"Execute in canonical order: {' -> '.join(canonical)}.",
+                stage_order=canonical,
+                enforced_blocking=False,
+            )
+        )
+
+    # 9. Sub-3-bit uniform PTQ without imatrix caveat
+    if (
+        fmt == "gguf"
+        and not imatrix
+        and not is_dynamic_gguf
+        and any(_is_sub3bit_quant(q) for q in quants)
+    ):
+        low_quants = [q for q in quants if _is_sub3bit_quant(q)]
+        findings.append(
+            CompatibilityFinding(
+                state="degraded",
+                blocks=("quantize_gguf",),
+                code="sub3bit_without_imatrix",
+                message=(
+                    f"Sub-3-bit uniform GGUF quantization ({', '.join(low_quants)}) without "
+                    "imatrix calibration risks severe quality and multi-turn agent degradation."
+                ),
+                remedy=(
+                    "Pass --imatrix --calibration-mode assistant-only, or use "
+                    "--target-vram for sensitivity-weighted dynamic mixed-precision GGUF."
+                ),
+            )
+        )
+
+    return _build_report(findings, canonical, clean_blocks=tuple(active))

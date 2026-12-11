@@ -19,6 +19,7 @@ run = actuator.train(
     eval_mode="fast",         # "fast" | "strict" | "judge:<model>" | "none"
     # engine="unsloth",      # optional; by default the one for this computer (actuator on NVIDIA, mlx on a Mac)
     # preserve_kl=0.05,      # optional KL anchor to the original model (NVIDIA GPU; not applied on a Mac yet)
+    # agem=True,             # opt-in A-GEM orthogonal gradient projection (single-GPU CUDA; requires preserve_kl or adaptive_kl)
     out="runs/support-bot",
     overwrite=True,
 )
@@ -63,6 +64,89 @@ merged = actuator.merge("examples/merge/merge-slerp-qwen3-8b.yaml", out="runs/me
 ablit = actuator.abliterate("Qwen/Qwen3-8B", out="runs/abliterated")
 ```
 
+### Modular Compression & Multi-Stage Pipelines from Python
+
+All compression exports, standalone 16-bit transforms, and linear multi-stage pipelines are exported directly from `actuator` (lazy, zero-torch at import time):
+
+```python
+import actuator
+
+# Open Dynamic GGUF sized to an 8 GB VRAM + 8192-token q8_0 KV budget
+gguf = actuator.export(
+    "Qwen/Qwen3-8B",
+    out="runs/qwen3-8b-8gb",
+    gguf=True,
+    target_vram="8GB",
+    context=8192,
+    kv_quant="q8_0",
+    imatrix=True,
+    calibration_mode="assistant-dense",
+    calibration_data="cal.jsonl",
+    eval_data="eval.jsonl",
+)
+
+# vLLM compressed-tensors (AutoRound, GPTQ, AWQ, SpinQuant, SmoothQuant, QuIP)
+vllm_out = actuator.export(
+    "Qwen/Qwen3-8B",
+    out="runs/qwen3-8b-vllm",
+    vllm="W4A16",
+    pre_transform="none",       # "none" | "spinquant" | "smoothquant" | "awq" | "quip"
+    algorithm="autoround",      # "rtn" | "gptq" | "autoround"
+    calibration_mode="assistant-dense",
+    calibration_data="cal.jsonl",
+)
+
+# Apple Silicon MLX (convert, dynamic-quant, gptq, dwq, awq)
+mlx_out = actuator.export(
+    "Qwen/Qwen3-4B",
+    out="runs/qwen3-4b-dwq",
+    mlx=True,
+    mlx_method="dwq",           # "convert" | "dynamic-quant" | "gptq" | "dwq" | "awq"
+    q_bits=4,
+    q_mode="affine",            # "affine" | "mxfp4" | "nvfp4" | "mxfp8"
+    quant_predicate="mixed_4_6",
+    dwq_cache_targets=True,
+    calibration_data="cal.jsonl",
+)
+
+# Standalone 16-bit SpinQuant rotation and REAP MoE expert pruning
+rotated = actuator.compress_rotate("Qwen/Qwen3-8B", out="runs/qwen3-8b-rot", rotations=("r1", "r2"))
+pruned = actuator.compress_prune(
+    "ibm-granite/granite-3.1-1b-a400m-instruct",
+    out="runs/granite-pruned",
+    method="reap",
+    keep_ratio=0.75,
+    calibration_data="cal.jsonl",
+)
+
+# Pure-GGUF structural compression (zero PyTorch; mandatory KLD quality gate on prune/slice)
+pruned_gguf = actuator.compress(
+    "runs/moe-f16.gguf",
+    out="runs/moe-pruned",
+    prune_experts=28,           # or slice_mlp=2944, or trim_vocab=32768 (on quantized GGUF)
+    imatrix="runs/imatrix.gguf",
+    max_kld=0.05,
+)  # alias: actuator.compress_gguf(...)
+
+# Pre-load compatibility check (zero-torch, before downloading or loading weights)
+compat = actuator.check_compatibility(
+    "compress/local-agent-8gb",  # accepts block name list, pipeline/recipe dict, or format="gguf" kwargs
+)
+
+# Run (or dry-run / resume) a linear PipelineRecipe by path, catalog ID, or dict
+result = actuator.run_pipeline(
+    "compress/local-agent-8gb",
+    out="runs/qwen3-8b-pipeline",
+    model="Qwen/Qwen3-8B",
+    calibration_data="cal.jsonl",
+    eval_data="eval.jsonl",
+    dry_run=False,
+    resume=False,
+)
+```
+
+`actuator.export(...)` and `RunResult.export(...)` also accept `max_kld`, `alloc_mode`, `allocation`, `cpu_moe`, `calibration_mix`, `prune_experts`, `trim_vocab`, `allow_unverified`, `allow_custom_runtime`, `no_nextn`, `mtp`, `block_size`, `q_group_size`, and `target_bpw`. See [Modular Compression & Quantization](compress.md) for the full flag guide.
+
 ---
 
 ## 2. Local FastAPI + SSE Server (`actuator serve`)
@@ -75,20 +159,25 @@ actuator serve --host 127.0.0.1 --port 8765
 
 Key endpoints (full OpenAPI specification in [docs/api/job-api-v0.yaml](api/job-api-v0.yaml)):
 
-- `POST /v0/train/preview` — In-process recipe & memory-fit preview, without training
+- `POST /v0/train/preview` — In-process recipe, memory-fit, and block-compatibility preview, without training
+- `POST /v0/validate` — Validate a training recipe or multi-stage compression pipeline (compatibility, stage order, and hardware checks) in-process
 - `POST /v0/uploads` — Binary `multipart/form-data` file upload (JSONL, CSV, Parquet, PDF, DOCX)
-- `POST /v0/jobs` — Start an isolated GPU training, export, or strict-eval job
+- `POST /v0/jobs` — Start an isolated GPU training, compression pipeline (`pipeline`), transform (`compress-rotate`, `compress-prune`), export, or eval job
 - `GET /v0/events` & `GET /v0/jobs/{id}/stream` — Real-time SSE stream of metrics, logs, and status
-- `GET /v0/jobs/{id}/explain` — Structured Verdict and receipt JSON
+- `GET /v0/jobs/{id}/documents` & `GET /v0/jobs/{id}/explain` — Digest-verified receipts (`quantized.json`, pipeline receipts) and structured Verdict JSON
+- `GET /v0/jobs/{id}/quality` — Digest-verified GGUF comparison metrics (`kld_mean`, `delta_ppl`, `top_token_agreement`, `fit`, `vocab_trimmed`) for any finished export or recipe GGUF
+- `GET /v0/jobs/{id}/artifact` — Download a finished export: its one GGUF file as it is, or its folder as one `.zip` streamed as it is made; sent whole, with no `Range` requests
+- `POST /v0/jobs/{id}/artifact/ticket` — A single-use link to that download, good for 60 seconds, for a browser that cannot send the server's key (the key never goes into an address)
+- `GET /v0/settings` & `POST /v0/settings` — Read or update server settings (`offline`, `models_folder`, `runs_folder`, `allow_abliteration`, `allow_vocab_trim`)
 - `POST /v0/chat/stream` and `POST /v0/chat/compare/stream` — Streaming SSE chat, and Compare Chat (trained beside original)
-- `POST /v0/addons/{name}/install` — Install an add-on (the Training Engine, Model Merging, Refusal Removal, vLLM Quantization, ...) with live SSE progress
+- `POST /v0/addons/{name}/install` — Install an add-on (the Training Engine, Model Merging, Refusal Removal, vLLM Quantization, vLLM, ...) with live SSE progress
 - `GET /v0/doctor` — Hardware, VRAM, and installed extras report
 
 ---
 
 ## 3. Scripts, CI Gates & Exit Codes
 
-`actuator explain`, `doctor`, `chat`, `eval`, `recipes list` and `train --dry-run` print JSON with `--json`, and every command exits with one of these codes:
+`actuator explain`, `doctor`, `chat`, `eval`, `validate`, `recipes list` and `train --dry-run` print JSON with `--json`, and every command exits with one of these codes. `explain --json` adds the run's `export`, its pairwise LLM `judge`, and what the optional control did (`control_summary`, `interventions`) where the run has them; `validate --json` prints `ok`, `valid`, `errors`, `warnings`, `summary` and `refused`, the same fields as the server's `POST /v0/validate`, a refusal included (exit `2`).
 
 | Exit code | Meaning |
 | --- | --- |
@@ -118,6 +207,8 @@ Working with Claude Code, Codex, Cursor, or another coding agent? Print a compac
 ```bash
 actuator agent-docs
 ```
+
+Agents that load skills can start from [SKILL.md](../SKILL.md) at the repository's root: the install, the checks before a run, training, reading the Verdict, stopping, resuming and exporting, each with its JSON form and exit code, pointing to `actuator agent-docs` for everything else.
 
 ---
 

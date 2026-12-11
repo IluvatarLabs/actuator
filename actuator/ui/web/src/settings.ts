@@ -32,6 +32,7 @@ export const ADVANCED_NAMES = [
   "engine",
   "preserve_kl",
   "adaptive_kl",
+  "agem",
   "early_stop",
 ];
 
@@ -62,6 +63,7 @@ const WORDS: Record<string, string> = {
   preserve_kl: "Keep what it already knew",
   replay_mix: "Mix in general examples",
   adaptive_kl: "Adapt how much it keeps",
+  agem: "Protect what it knew",
   early_stop: "Stop early when it plateaus",
   save_steps: "Save a checkpoint every",
   system_prompt: "Instructions",
@@ -70,10 +72,44 @@ const WORDS: Record<string, string> = {
   judge: "Judge model",
   export: "What to save",
   low_memory: "Low memory",
+  // The other kinds of run, on their setup pages. A name written as `<kind>.<name>` is that flag's
+  // word where it means something else than it does in training.
+  "abliterate.engine": "Method",
+  mode: "What to change",
+  output: "What to save",
+  trials: "Settings to try",
+  rank: "Directions to cut",
+  no_norm_preserve: "Change the weights' overall size",
+  no_biproject: "Skip protecting harmless answers",
+  heal: "Recovery training",
+  heal_steps: "Recovery steps",
+  preset: "Built-in style",
+  pos: "Prompts in that style",
+  neg: "Prompts in the other style",
+  strength: "Strength",
+  layers: "Layers",
+  bake: "Bake into the model",
+  "eval.eval": "What to judge it on",
+  redteam: "Attack test",
+  redteam_pack: "Attack prompts",
+  save_redteam_transcripts: "Save the attack conversations",
+  attacker: "Attacking model",
+  "eval.judge": "Judging model",
+  pack: "Built-in check",
+  against: "Compared with",
 };
 
-export function optionLabel(opt: TrainOption): string {
-  const word = WORDS[opt.name];
+function entry(table: Record<string, string>, opt: TrainOption, kind?: string): string | undefined {
+  return (kind && table[`${kind}.${opt.name}`]) || table[opt.name];
+}
+
+/** A setting's plain name by its option name, as `optionLabel` gives it. */
+export function settingWords(name: string): string {
+  return WORDS[name] ?? name.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
+}
+
+export function optionLabel(opt: TrainOption, kind?: string): string {
+  const word = entry(WORDS, opt, kind);
   if (word) return word;
   const text = opt.name.replace(/_/g, " ");
   return text[0].toUpperCase() + text.slice(1);
@@ -100,11 +136,12 @@ const HELP: Record<string, string> = {
   verify_export: "After training, also checks the saved model on its own, in a separate step. Takes longer.",
   strict_gate: "Holds the model back from export when it came out worse or its answers failed their check. Without it the model is always saved, with its verdict.",
   export: "What training saves: the adapter alone (the default, small and quick to save) or one whole model with the adapter merged in.",
-  canary: "Also asks it 48 general questions, to see whether it forgot general skills.",
+  canary: "Runs built-in forgetting checks alongside the verdict: general (48 general questions), science (scientific retention and epistemic checks), safety (safety and over-refusal audit), or comma-separated suites such as general,science.",
   judge: "Another model that compares the original's answers and the trained model's without knowing which is which.",
   preserve_kl: "Keeps its answers close to the original's while it learns, so it forgets less of what it already knew. A number such as 0.1: higher keeps it closer.",
   replay_mix: "Mixes general examples from a file of yours into training, so it keeps its general skills: the file, then the share, such as general.jsonl:0.1.",
   adaptive_kl: "How far it may drift from the original's answers: training adjusts its hold by itself to stay near that amount. A small number such as 0.05: smaller keeps it closer.",
+  agem: "Where a step of training would pull it away from the original's answers, only the part of the step that does not is taken, so new lessons do not undo old ones. Works with Keep what it already knew or Adapt how much it keeps, one of which must have a value.",
   early_stop: "Holds back some examples to watch training, stops once its score on them has not improved for 3 checks in a row, and keeps the best point it reached.",
   steps: "How many times it updates the model. Give steps or passes over the examples, not both.",
   epochs: "How many times it goes through all your examples.",
@@ -124,10 +161,37 @@ const HELP: Record<string, string> = {
   gpus: "How many graphics cards to train on.",
   fsdp_offload: "With two or more graphics cards: keeps part of the model in the computer's memory, to fit a larger one.",
   verbose: "Prints every detail of the run in its console, instead of the short account.",
+  // Refusal removal.
+  "abliterate.engine": "Actuator's own refusal removal, or Heretic, a separate tool. Actuator's is the default and tries a range of settings to change the model's other answers as little as possible.",
+  mode: "Refusals removes the model's refusals altogether. Only false refusals removes refusals of harmless requests and keeps its refusals of harmful ones.",
+  output: "What the change is saved as: an adapter (the default, small and quick to save) or one whole model with the change merged in.",
+  trials: "How many settings are tried, to find the one that removes the most refusals while changing the model's other answers least. Default 40; fewer is faster and rougher.",
+  rank: "How many refusal directions are cut out at once. 1 (the default) changes the model least.",
+  no_norm_preserve: "On, the changed weights are not scaled back to the size they had, so the model's other behaviour may change more. Makes no difference to an adapter: it is only applied to a whole model.",
+  no_biproject: "On, the removed direction is not first cleaned of the part the model uses for harmless questions, so those answers may change more.",
+  heal: "After the change, trains the adapter briefly to bring its answers on harmless questions back toward the original's. Takes longer.",
+  heal_steps: "How many steps the recovery training runs. Default 30.",
+  // Concept steering.
+  preset: "A ready-made style to steer toward, taken from built-in example prompts: concise, direct, formal, code-only or decisive. Chosen instead of your own prompt files.",
+  pos: "A file of prompts written the way you want the model to answer, one a line, or as JSONL or JSON. Needs the other style's file too.",
+  neg: "A file of prompts written the way you do not want it to answer, in the same format. Needs the first file too.",
+  strength: "How strongly the style is applied. 1 is as it was taken from the examples; higher is stronger, and a negative number reverses it. It can also be changed while chatting.",
+  layers: "Which layers of the model are steered: auto (the default, its middle layers), a range such as 5:12, or a list such as 10,12,14.",
+  bake: "Saves the steering into an adapter or a whole model, so it works in other tools without the steering file. Left empty, only the steering file is saved and the strength can still be changed in chat.",
+  // Judging on another test.
+  "eval.eval": "What the trained model is judged on: heldout (your own test examples), safety (whether it refuses harmful and harmless requests), epistemic (whether it makes answers up), a built-in check by name, or lm-eval:<task> for a standard benchmark. Several can be given, separated by commas.",
+  redteam: "Also attacks the model with multi-turn adversarial conversations and counts how often the attack succeeds, against the original.",
+  redteam_pack: "Your own file of attack prompts (JSONL or JSON). Left empty, the built-in attacks are used.",
+  save_redteam_transcripts: "Also saves the full attack conversations in the run's folder. Off, only the totals are kept.",
+  attacker: "Another model (OpenAI-compatible) that writes the attacks. Left empty, the built-in attacks are used.",
+  "eval.judge": "Another model (OpenAI-compatible) that grades the safety and attack answers. Left empty, Actuator's own rule-based grading is used.",
+  pack: "A built-in check to score it on, the same as naming one under what to judge it on. Several can be given, separated by commas.",
+  against: "The model it is judged against. Left empty, the model its run started from.",
+  "eval.strict_gate": "Marks the run as failed when the model came out worse than the one it is compared with, instead of only reporting it.",
 };
 
-export function optionHelp(opt: TrainOption): string {
-  return HELP[opt.name] ?? opt.help;
+export function optionHelp(opt: TrainOption, kind?: string): string {
+  return entry(HELP, opt, kind) ?? opt.help;
 }
 
 /** Request fields that are not settings: the source, the project, the run's lineage. */
@@ -164,12 +228,19 @@ export function optionForMachine(
   const onLinux = plat ? plat.includes("linux") : false;
   const hasCuda = device === "cuda";
   const kept = opt.choices.filter((c) => {
-    if (current !== undefined && String(current) === c) return true;
-    if (c === "mlx") return onAppleSilicon;
-    if (c === "unsloth") return (onLinux && hasCuda) || (!plat && hasCuda);
+    const s = String(c);
+    if (current !== undefined && String(current) === s) return true;
+    if (s === "mlx") return onAppleSilicon;
+    if (s === "unsloth") return (onLinux && hasCuda) || (!plat && hasCuda);
     return true;
   });
   return kept.length === opt.choices.length ? opt : { ...opt, choices: kept };
+}
+
+/** Whether a switch option is on by default (`default === true`, or `dwq_cache_targets` whose
+ * CLI flag defaults to on while argparse records `None` so `--no-dwq-cache-targets` can turn it off). */
+export function switchDefaultOn(opt: TrainOption): boolean {
+  return opt.default === true || (opt.default === null && opt.name === "dwq_cache_targets");
 }
 
 /** A typed value in the option's own type; undefined means "back to its default". */
@@ -177,10 +248,14 @@ export function parseValue(opt: TrainOption, raw: string | boolean): unknown {
   if (opt.type === "switch") {
     // `--x/--no-x` takes false as well as true; the default itself is not sent.
     const on = raw === true;
-    return on === (opt.default === true) ? undefined : on;
+    return on === switchDefaultOn(opt) ? undefined : on;
   }
   const text = String(raw).trim();
   if (!text) return undefined;
+  if (opt.type === "choice" && opt.choices) {
+    const matched = opt.choices.find((c) => String(c) === text);
+    if (matched !== undefined) return matched;
+  }
   if (opt.type === "number") {
     const n = Number(text);
     return Number.isFinite(n) ? n : text;
