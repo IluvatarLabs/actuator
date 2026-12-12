@@ -281,10 +281,18 @@ export function TrainingView({ job, onStopKeep, onPause, onCancel, onResume }: T
 
   // The bar: the summary's progress while it runs; full only for a completed run; else the last logged step.
   const lastStep = typeof last?.step === "number" ? last.step : null;
-  const lastTotal = typeof last?.max_steps === "number" ? last.max_steps : null;
+  const lastTotal =
+    typeof last?.max_steps === "number"
+      ? last.max_steps
+      : typeof last?.total_steps === "number"
+        ? last.total_steps
+        : null;
   const loggedFraction = lastStep !== null && lastTotal ? Math.min(1, lastStep / lastTotal) : null;
   const p = reading.progress;
   const step = p?.step ?? lastStep;
+  const hasLoss = series.has("loss") || series.has("eval_loss");
+  const hasRewardMean = series.has("reward_mean") || series.has("eval_reward");
+  const isEsRun = (job.request as Record<string, unknown> | null)?.goal === "es" || (!hasLoss && hasRewardMean);
   // Before its first step, a run getting its model shows the download: its words, and the bar at its fraction.
   const getting = reading.phase === "running" && step === null ? gettingModel(p) : null;
   const lastSurgery = surgeryTrials[surgeryTrials.length - 1] ?? null;
@@ -327,7 +335,7 @@ export function TrainingView({ job, onStopKeep, onPause, onCancel, onResume }: T
       : reading.phase === "running"
         ? [
             step !== null
-              ? `${p?.phase === "search" ? "Trial" : "Step"} ${step}${total ? ` of ${total}` : ""}`
+              ? `${p?.phase === "search" ? "Trial" : isEsRun ? "Iteration" : "Step"} ${step}${total ? ` of ${total}` : ""}`
               : lastSurgery
                 ? `Trial ${lastSurgery.trial}${lastSurgery.total_trials ? ` of ${lastSurgery.total_trials}` : ""}`
                 : getting
@@ -374,21 +382,76 @@ export function TrainingView({ job, onStopKeep, onPause, onCancel, onResume }: T
           : [null, () => {}];
   usePrimary(primary[0], primary[1]);
 
-  const kpis = [
-    ["loss", "Training loss", ""],
-    ["eval_loss", "Dev loss", ""],
-    ["tokens_per_second", "Speed", "tokens a second"],
-    ["memory_gib", "Memory", "GiB"],
-    ["learning_rate", "Learning rate", ""],
-  ].flatMap(([key, label, unit]) => {
+  const zeroVarianceSteps = useMemo(() => {
+    const cumulative = series.get("zero_variance_steps");
+    if (cumulative && cumulative.length > 0) return cumulative[cumulative.length - 1].value;
+    if (typeof p?.zero_variance_steps === "number") return p.zero_variance_steps;
+    let sawFallback = false;
+    let count = 0;
+    let maxInt = 0;
+    for (const row of rows) {
+      const raw = row.zero_var_skipped;
+      if (typeof raw === "boolean") {
+        sawFallback = true;
+        if (raw) count += 1;
+      } else if (typeof raw === "number" && Number.isFinite(raw)) {
+        sawFallback = true;
+        if (raw > 1) maxInt = Math.max(maxInt, raw);
+        else if (raw > 0) count += 1;
+      }
+    }
+    if (sawFallback) return maxInt > 1 ? maxInt : count;
+    return typeof p?.zero_var_skipped === "number" ? p.zero_var_skipped : null;
+  }, [series, rows, p?.zero_variance_steps, p?.zero_var_skipped]);
+
+  const latestMetric = (key: string, fallback?: number | null): number | null => {
     const pts = series.get(key);
-    return pts && pts.length ? [{ key, label, unit, value: pts[pts.length - 1].value }] : [];
-  });
+    if (pts && pts.length > 0) return pts[pts.length - 1].value;
+    return typeof fallback === "number" ? fallback : null;
+  };
+
+  const kpis: { key: string; label: string; unit: string; value: number }[] = [];
+  if (!hasLoss && (hasRewardMean || isEsRun)) {
+    const rewardMean = latestMetric("reward_mean", p?.reward_mean);
+    const evalReward = latestMetric("eval_reward", p?.eval_reward);
+    const totalRollouts = latestMetric("total_rollouts", p?.total_rollouts);
+    if (rewardMean !== null) kpis.push({ key: "reward_mean", label: "Mean reward", unit: "", value: rewardMean });
+    if (evalReward !== null) kpis.push({ key: "eval_reward", label: "Eval reward", unit: "", value: evalReward });
+    if (step !== null) kpis.push({ key: "es_iterations", label: "ES iterations", unit: total ? `of ${total}` : "", value: step });
+    if (zeroVarianceSteps !== null) kpis.push({ key: "zero_variance_steps", label: "Zero-variance skipped", unit: "", value: zeroVarianceSteps });
+    if (totalRollouts !== null) kpis.push({ key: "total_rollouts", label: "Total rollouts", unit: "", value: totalRollouts });
+    const speed = latestMetric("tokens_per_second");
+    const mem = latestMetric("memory_gib");
+    if (speed !== null) kpis.push({ key: "tokens_per_second", label: "Speed", unit: "tokens a second", value: speed });
+    if (mem !== null) kpis.push({ key: "memory_gib", label: "Memory", unit: "GiB", value: mem });
+  } else {
+    for (const [key, label, unit] of [
+      ["loss", "Training loss", ""],
+      ["eval_loss", "Dev loss", ""],
+      ["reward_mean", "Mean reward", ""],
+      ["tokens_per_second", "Speed", "tokens a second"],
+      ["memory_gib", "Memory", "GiB"],
+      ["learning_rate", "Learning rate", ""],
+    ]) {
+      const pts = series.get(key);
+      if (pts && pts.length) kpis.push({ key, label, unit, value: pts[pts.length - 1].value });
+    }
+  }
 
   const lossSeries: ChartSeries[] = [];
   if (series.get("loss")) lossSeries.push({ id: "loss", label: "Training", color: "var(--accent)", points: series.get("loss")! });
   if (series.get("eval_loss")) lossSeries.push({ id: "eval", label: "Dev", color: "var(--series-2)", dashed: true, points: series.get("eval_loss")! });
-  const others = Array.from(series.keys()).filter((k) => k !== "loss" && k !== "eval_loss");
+  const rewardSeries: ChartSeries[] = [];
+  if (lossSeries.length === 0) {
+    if (series.get("reward_mean")) {
+      rewardSeries.push({ id: "reward_mean", label: "Mean reward", color: "var(--accent)", points: series.get("reward_mean")! });
+    }
+    if (series.get("eval_reward")) {
+      rewardSeries.push({ id: "eval_reward", label: "Eval reward", color: "var(--series-2)", dashed: true, points: series.get("eval_reward")! });
+    }
+  }
+  const heroKeys = new Set(lossSeries.length > 0 ? ["loss", "eval_loss"] : ["reward_mean", "eval_reward"]);
+  const others = Array.from(series.keys()).filter((k) => !heroKeys.has(k));
   const name = job.project ? `${job.project} — ${runName(job)}` : KIND_WORDS[job.kind] || job.kind;
 
   return (
@@ -504,6 +567,11 @@ export function TrainingView({ job, onStopKeep, onPause, onCancel, onResume }: T
           {!convert && lossSeries.length > 0 && (
             <div className="chart-card">
               <Chart title={lossSeries.length > 1 ? "Training and dev loss" : "Training loss"} series={lossSeries} height={210} smoothable />
+            </div>
+          )}
+          {!convert && lossSeries.length === 0 && rewardSeries.length > 0 && (
+            <div className="chart-card">
+              <Chart title={rewardSeries.length > 1 ? "Mean and eval reward" : "Mean reward"} series={rewardSeries} height={210} smoothable />
             </div>
           )}
           {!convert && others.length > 0 && (

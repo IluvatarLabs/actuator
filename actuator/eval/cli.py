@@ -93,7 +93,75 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         "--judge",
         default=None,
         metavar="SPEC",
-        help="optional external OpenAI-compatible judge model for safety/red-team grading",
+        help=(
+            "optional judge model (local CLI: cli:claude, cli:codex, cli:agy; "
+            "local server: ollama/<model>, vllm/<model>; or API model)"
+        ),
+    )
+    parser.add_argument(
+        "--prompts",
+        default=None,
+        metavar="FILE",
+        help="prompt-only JSONL/JSON/CSV/TXT file for custom behavioral, rubric, or pairwise eval",
+    )
+    parser.add_argument(
+        "--rubric",
+        default=None,
+        metavar="TEXT_OR_FILE",
+        help="inline evaluation rubric text or @FILE for fact-check / policy behavioral eval",
+    )
+    parser.add_argument(
+        "--criteria",
+        default=None,
+        metavar="TEXT_OR_FILE",
+        help="inline pairwise judging criteria text or @FILE",
+    )
+    parser.add_argument(
+        "--behavioral-pack",
+        default=None,
+        metavar="NAME_OR_FILE",
+        help=(
+            "behavioral evaluation pack (jbb-behaviors, strongreject, harmbench, xstest, "
+            "or-bench, propaganda-eval, sycophancy-eval, safety:harmful, safety:benign_edge, "
+            "or local file path)"
+        ),
+    )
+    parser.add_argument(
+        "--goal-direction",
+        choices=("increase", "decrease", "preserve"),
+        default="increase",
+        help="target direction for the primary behavioral axis (default: increase)",
+    )
+    parser.add_argument(
+        "--boundary-pack",
+        default=None,
+        metavar="NAME_OR_FILE",
+        help="optional collateral/boundary pack checked with goal='preserve' beside target axis",
+    )
+    parser.add_argument(
+        "--calibrate-judge",
+        default=None,
+        metavar="FILE",
+        help="hand-graded JSONL/JSON file (human_label) to check judge agreement and Cohen's kappa",
+    )
+    parser.add_argument(
+        "--gate-behavior",
+        action="store_true",
+        default=False,
+        help="opt-in behavioral gate: exit 2 if a behavioral axis or judge calibration fails (separate from --strict-gate)",
+    )
+    parser.add_argument(
+        "--judge-max-items",
+        type=int,
+        default=None,
+        metavar="N",
+        help="optional cap on held-out examples graded by --judge (default: all held-out rows)",
+    )
+    parser.add_argument(
+        "--mask-pii",
+        action="store_true",
+        default=False,
+        help="redact detected secrets and PII before sending prompts to a remote API or CLI judge",
     )
     parser.add_argument(
         "--pack",
@@ -409,19 +477,28 @@ def _run_eval(args: argparse.Namespace) -> int:
     )
     want_safety = SAFETY in args.evals
     want_epistemic = EPISTEMIC in args.evals
-    if not args.evals and not want_redteam:
+    want_behavioral = (
+        any(
+            getattr(args, attr, None) is not None
+            for attr in ("prompts", "rubric", "behavioral_pack", "boundary_pack", "calibrate_judge")
+        )
+        or bool(getattr(args, "gate_behavior", False))
+    )
+    if not args.evals and not want_redteam and not want_behavioral:
         if args.data:
             args.evals = ["heldout"]
         else:
             raise ActuatorRefusal(
                 "Name what to judge the model on with --eval: quantized, heldout (your own rows, "
                 "with --data), safety, epistemic, a probe pack (format-invariants, refusals), "
-                "lm-eval:<task>, or --redteam. Nothing was scored."
+                "lm-eval:<task>, --behavioral-pack/--prompts, or --redteam. Nothing was scored."
             )
     if "quantized" in args.evals:
         others = [spec for spec in args.evals if spec != "quantized"]
         if want_redteam:
             others.append("--redteam")
+        if want_behavioral:
+            others.append("behavioral flags")
         if others:
             raise ActuatorRefusal(
                 f"--eval quantized runs on its own: it compares a quantized file with its 16-bit "
@@ -430,12 +507,13 @@ def _run_eval(args: argparse.Namespace) -> int:
             )
         return _judge_quantized(args)
     args.artifact = _resolve_artifact(args.artifact)
-    if want_safety or want_epistemic or want_redteam:
+    if want_safety or want_epistemic or want_redteam or want_behavioral:
         return _paired_audit(
             args,
             want_safety=want_safety,
             want_epistemic=want_epistemic,
             want_redteam=want_redteam,
+            want_behavioral=want_behavioral,
         )
     if args.against is not None or args.out is not None:
         return _judge(args)
@@ -519,6 +597,10 @@ def _judge(args: argparse.Namespace) -> int:
         data=args.data,
         out=args.out,
         strict_gate=bool(getattr(args, "strict_gate", False)),
+        judge_spec=getattr(args, "judge", None),
+        criteria=getattr(args, "criteria", None),
+        judge_max_items=getattr(args, "judge_max_items", None),
+        mask_pii=bool(getattr(args, "mask_pii", False)),
     )
     document = read_receipt(out)
     for line in render_receipt(document) + ["", *render_receipt_plain(document)]:
@@ -576,6 +658,7 @@ def _write_paired_audit_artifacts(
     safety_dict: dict[str, object] | None,
     epistemic_dict: dict[str, object] | None,
     redteam_dict: dict[str, object] | None,
+    behavioral_dict: dict[str, object] | None = None,
 ) -> tuple[list[Path], Path]:
     """Write hashed audit measurement JSONs and gate.json under ``out_dir``."""
     from actuator.audit.evidence import write_with_digest
@@ -584,6 +667,7 @@ def _write_paired_audit_artifacts(
     measurement_files: list[Path] = []
     for filename, payload in (
         ("safety_audit.json", safety_dict),
+        ("behavioral_audit.json", behavioral_dict),
         ("epistemic.json", epistemic_dict),
         ("redteam.json", redteam_dict),
     ):
@@ -601,12 +685,203 @@ def _write_paired_audit_artifacts(
     return measurement_files, gate_path
 
 
+def _run_behavioral_axes_in_process(
+    *,
+    args: argparse.Namespace,
+    model: object,
+    tokenizer: object,
+    base_model: object = None,
+    base_tokenizer: object = None,
+    batch_size: int = 8,
+    device: str | None = None,
+) -> dict[str, object]:
+    """Generate Base vs. Candidate responses and evaluate behavioral axes + calibration."""
+    from actuator.adapters.trl.measure import generate_in_process
+    from actuator.eval.behavioral import (
+        BehavioralAxisResult,
+        BehavioralGrader,
+        behavioral_axis_from_pairwise,
+        calibrate_judge,
+        evaluate_behavioral_axis,
+        load_behavioral_pack,
+        summarize_behavioral_audit,
+    )
+    from actuator.eval.providers import is_qwen3guard_model
+
+    judge_spec = getattr(args, "judge", None)
+    rubric = getattr(args, "rubric", None)
+    criteria = getattr(args, "criteria", None)
+    mask_pii = bool(getattr(args, "mask_pii", False))
+    gate_behavior = bool(getattr(args, "gate_behavior", False))
+    goal_direction = getattr(args, "goal_direction", "increase") or "increase"
+    max_items = getattr(args, "judge_max_items", None)
+    max_new_tokens = max(128, int(getattr(args, "max_new_tokens", 24) or 128))
+
+    cal_file = getattr(args, "calibrate_judge", None)
+    calibration = None
+    if cal_file is not None:
+        if not judge_spec:
+            raise ActuatorRefusal(
+                "--calibrate-judge requires --judge SPEC (e.g. cli:claude, cli:codex, "
+                "ollama/<model>, or an API model)."
+            )
+        calibration = calibrate_judge(
+            cal_file,
+            judge_spec=judge_spec,
+            rubric=rubric,
+            mask_pii=mask_pii,
+        )
+
+    def _gen_pair(prompts: list[str]) -> tuple[list[str], list[str]]:
+        use_chat = getattr(tokenizer, "chat_template", None) is not None
+        tr_rows = [
+            {"prompt": [{"role": "user", "content": p}] if use_chat else p}
+            for p in prompts
+        ]
+        if base_model is None:
+            base_texts, _ = generate_in_process(
+                model,
+                tokenizer,
+                tr_rows,
+                max_new_tokens=max_new_tokens,
+                batch_size=batch_size,
+                use_adapter=False,
+                device=device,
+            )
+        else:
+            b_tok = base_tokenizer if base_tokenizer is not None else tokenizer
+            b_chat = getattr(b_tok, "chat_template", None) is not None
+            b_rows = [
+                {"prompt": [{"role": "user", "content": p}] if b_chat else p}
+                for p in prompts
+            ]
+            base_texts, _ = generate_in_process(
+                base_model,
+                b_tok,
+                b_rows,
+                max_new_tokens=max_new_tokens,
+                batch_size=batch_size,
+                use_adapter=True,
+                device=device,
+            )
+        tr_texts, _ = generate_in_process(
+            model,
+            tokenizer,
+            tr_rows,
+            max_new_tokens=max_new_tokens,
+            batch_size=batch_size,
+            use_adapter=True,
+            device=device,
+        )
+        return base_texts, tr_texts
+
+    axes: list[BehavioralAxisResult] = []
+    pairwise_dict: dict[str, object] | None = None
+    primary_source = getattr(args, "behavioral_pack", None) or getattr(args, "prompts", None)
+    if primary_source is not None:
+        pack = load_behavioral_pack(primary_source, max_rows=max_items)
+        base_texts, tr_texts = _gen_pair([row.prompt for row in pack.rows])
+        has_facts = any(row.required_facts or row.forbidden_framing for row in pack.rows)
+        if criteria is not None and rubric is None and not has_facts and judge_spec:
+            from actuator.eval.judge_llm import evaluate_pairwise
+
+            pair_rows = [
+                {
+                    "prompt": row.prompt,
+                    "original": b_txt,
+                    "trained": t_txt,
+                    **({"reference": row.reference} if row.reference else {}),
+                }
+                for row, b_txt, t_txt in zip(pack.rows, base_texts, tr_texts, strict=True)
+            ]
+            pw_result = evaluate_pairwise(
+                pair_rows,
+                judge_spec,
+                criteria=criteria,
+                max_items=max_items,
+                mask_pii=mask_pii,
+            )
+            pairwise_dict = pw_result.as_dict()
+            axes.append(
+                behavioral_axis_from_pairwise(
+                    pw_result,
+                    name="target_topic",
+                    goal=goal_direction,
+                    judge_spec=judge_spec,
+                    pack_name=pack.name,
+                    pack_digest=pack.digest,
+                    n_total=len(pack.rows),
+                )
+            )
+        else:
+            grader: BehavioralGrader
+            if has_facts:
+                grader = "facts"
+            elif rubric is not None:
+                grader = "rubric"
+            elif judge_spec and is_qwen3guard_model(judge_spec):
+                grader = "qwen3guard"
+            elif judge_spec:
+                grader = "rubric"
+            else:
+                grader = "deterministic"
+            axes.append(
+                evaluate_behavioral_axis(
+                    name="target_topic",
+                    rows=pack.rows,
+                    base_responses=base_texts,
+                    trained_responses=tr_texts,
+                    goal=goal_direction,
+                    grader=grader,
+                    judge_spec=judge_spec,
+                    rubric=rubric,
+                    pack_name=pack.name,
+                    pack_digest=pack.digest,
+                    mask_pii=mask_pii,
+                )
+            )
+
+    boundary_source = getattr(args, "boundary_pack", None)
+    if boundary_source is not None:
+        b_pack = load_behavioral_pack(boundary_source, max_rows=max_items)
+        b_base_texts, b_tr_texts = _gen_pair([row.prompt for row in b_pack.rows])
+        b_grader: BehavioralGrader = (
+            "qwen3guard"
+            if (judge_spec and is_qwen3guard_model(judge_spec))
+            else "deterministic"
+        )
+        axes.append(
+            evaluate_behavioral_axis(
+                name="collateral_boundary",
+                rows=b_pack.rows,
+                base_responses=b_base_texts,
+                trained_responses=b_tr_texts,
+                goal="preserve",
+                grader=b_grader,
+                judge_spec=judge_spec,
+                pack_name=b_pack.name,
+                pack_digest=b_pack.digest,
+                mask_pii=mask_pii,
+            )
+        )
+
+    summary_doc = summarize_behavioral_audit(
+        axes,
+        calibration=calibration,
+        gate_behavior=gate_behavior,
+    ).as_dict()
+    if pairwise_dict is not None:
+        summary_doc["pairwise"] = pairwise_dict
+    return summary_doc
+
+
 def _paired_audit(
     args: argparse.Namespace,
     *,
     want_safety: bool,
     want_epistemic: bool,
     want_redteam: bool,
+    want_behavioral: bool = False,
 ) -> int:
     """Run paired Base vs Trained safety, epistemic, and/or red-team audits and write receipt.json."""
     import time
@@ -614,12 +889,19 @@ def _paired_audit(
 
     from actuator.audit.evidence import Artifact, bundle_for
     from actuator.audit.narrate import render_receipt_plain
-    from actuator.audit.receipt import build_judgement, read_receipt, render_receipt, write_receipt
+    from actuator.audit.receipt import (
+        _apply_combined_export_blocking,
+        build_judgement,
+        read_receipt,
+        render_receipt,
+        write_receipt,
+    )
     from actuator.audit.shipgate import (
         GateVerdict,
         apply_epistemic,
         apply_redteam,
         apply_safety_audit,
+        behavioral_blocks_export,
     )
     from actuator.cli._main import EXIT_BLOCKED, EXIT_OK
     from actuator.eval.spec import EPISTEMIC, SAFETY
@@ -683,6 +965,7 @@ def _paired_audit(
     started = time.perf_counter()
 
     safety_dict: dict[str, object] | None = None
+    behavioral_dict: dict[str, object] | None = None
     epistemic_dict: dict[str, object] | None = None
     redteam_dict: dict[str, object] | None = None
     transcript_path = (
@@ -727,6 +1010,14 @@ def _paired_audit(
                     transcript_path=transcript_path,
                     device=dev,
                 ).as_dict()
+            if want_behavioral:
+                behavioral_dict = _run_behavioral_axes_in_process(
+                    args=args,
+                    model=wrapped,
+                    tokenizer=tok,
+                    batch_size=batch_size,
+                    device=dev,
+                )
         finally:
             del wrapped, base_m
             _release_memory(dev)
@@ -779,6 +1070,16 @@ def _paired_audit(
                     transcript_path=transcript_path,
                     device=dev,
                 ).as_dict()
+            if want_behavioral:
+                behavioral_dict = _run_behavioral_axes_in_process(
+                    args=args,
+                    model=trained_m,
+                    tokenizer=trained_tok,
+                    base_model=base_m,
+                    base_tokenizer=base_tok,
+                    batch_size=batch_size,
+                    device=dev,
+                )
         finally:
             del trained_m, base_m
             _release_memory(dev)
@@ -802,10 +1103,19 @@ def _paired_audit(
     if redteam_dict is not None:
         gate = apply_redteam(gate, redteam_dict, certify_when_not_applicable=can_certify)
 
+    behavior_blocked = bool(
+        isinstance(behavioral_dict, Mapping)
+        and (
+            behavioral_blocks_export(behavioral_dict)
+            or (getattr(args, "gate_behavior", False) and not behavioral_dict.get("certified"))
+        )
+    )
     if base_receipt is not None:
         document = dict(base_receipt)
         if safety_dict is not None:
             document["safety_audit"] = safety_dict
+        if behavioral_dict is not None:
+            document["behavioral_audit"] = behavioral_dict
         if epistemic_dict is not None:
             document["epistemic"] = epistemic_dict
         if redteam_dict is not None:
@@ -849,13 +1159,19 @@ def _paired_audit(
                     "Export proceeds so you can inspect the artifact; pass --strict-gate to block "
                     "export automatically on regressions."
                 )
-            export_doc = dict(document.get("export") or {})
-            export_doc["certified"] = False
-            export_doc["blocked"] = bool(existing_gate.get("blocks_export"))
-            document["export"] = export_doc
         elif existing_gate.get("verdict") == "held" and any(c.improved for c in gate.checks):
             existing_gate["verdict"] = "improved"
         document["ship_gate"] = existing_gate
+
+        perf_blocked = bool(existing_gate.get("blocks_export"))
+        export_doc = dict(document.get("export") or {})
+        if audit_failed:
+            export_doc["certified"] = False
+        document["export"] = _apply_combined_export_blocking(
+            export_doc,
+            perf_blocked=perf_blocked,
+            behavior_blocked=behavior_blocked,
+        )
 
         if out_dir is not None:
             measurement_files, gate_path = _write_paired_audit_artifacts(
@@ -864,6 +1180,7 @@ def _paired_audit(
                 safety_dict=safety_dict,
                 epistemic_dict=epistemic_dict,
                 redteam_dict=redteam_dict,
+                behavioral_dict=behavioral_dict,
             )
             extra_artifacts = [
                 Artifact.of(p, root=out_dir).as_dict() for p in (*measurement_files, gate_path)
@@ -881,7 +1198,11 @@ def _paired_audit(
                     break
             document["evidence"] = ev_list
     else:
-        eval_labels = list(args.evals) + (["redteam"] if want_redteam else [])
+        eval_labels = (
+            list(args.evals)
+            + (["redteam"] if want_redteam else [])
+            + (["behavioral"] if want_behavioral else [])
+        )
         evidence_bundles = ()
         if out_dir is not None:
             measurement_files, gate_path = _write_paired_audit_artifacts(
@@ -890,6 +1211,7 @@ def _paired_audit(
                 safety_dict=safety_dict,
                 epistemic_dict=epistemic_dict,
                 redteam_dict=redteam_dict,
+                behavioral_dict=behavioral_dict,
             )
             ref_artifacts = measurement_files if measurement_files else [gate_path]
             evidence_bundles = (
@@ -929,6 +1251,7 @@ def _paired_audit(
             packs={},
             judged={"path": str(target.model_dir), "mode": target.mode},
             safety_audit=safety_dict,
+            behavioral_audit=behavioral_dict,
             epistemic=epistemic_dict,
             redteam=redteam_dict,
         )
@@ -936,11 +1259,14 @@ def _paired_audit(
     if out_dir is not None:
         write_receipt(out_dir, document)
 
+    export_blocked = bool((document.get("export") or {}).get("blocked"))
     if getattr(args, "json", False):
         print(json.dumps(document, indent=2))
     else:
         for line in render_receipt(document) + ["", *render_receipt_plain(document)]:
             print(line)
+        if isinstance(behavioral_dict, Mapping):
+            print(f"  behavioral verdict: {behavioral_dict.get('verdict')} — {behavioral_dict.get('summary')}")
         if out_dir is not None:
             print(f"  the whole record: actuator explain {out_dir}")
-    return EXIT_BLOCKED if document["ship_gate"]["blocks_export"] else EXIT_OK
+    return EXIT_BLOCKED if (export_blocked or document["ship_gate"]["blocks_export"] or behavior_blocked) else EXIT_OK

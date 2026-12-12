@@ -1,0 +1,51 @@
+# Full-Parameter Evolution Strategies (ES) on Math Verification (Single 24 GB GPU)
+# Backpropagation-free RL: fits full-parameter 7B optimization on a single 24 GB card
+# by running forward-only rollouts on GPU while keeping exact FP32 master weights in
+# host RAM (zero bf16 perturbation drift). Scales linearly across multiple GPUs with
+# `--gpus N` (only scalar seeds and rewards cross workers).
+#
+# Install RL extra:
+#   pip install "actuator-train[cuda,rl]"
+# Run (1 GPU or multi-GPU):
+#   actuator run recipes/catalog/rl/es-math-7b-24gb.yaml
+#   actuator run recipes/catalog/rl/es-math-7b-24gb.yaml --gpus 2
+
+run:
+  id: es-math-7b-24gb
+  seed: 42
+
+model: Qwen/Qwen2.5-7B-Instruct
+
+transform:
+  kind: es
+  environment: env:math-verify
+  es:
+    population_size: 30
+    sigma: 0.001
+    alpha: 0.0005
+    antithetic: true
+    reward_shaping: z_score
+    noise_mode: iid
+    param_space: full
+    master_weights: fp32_cpu
+    rollout_backend: auto
+    batch_size: 64
+    max_new_tokens: 1024
+    temperature: 0.0
+
+budget:
+  steps: 100
+
+training:
+  engine: actuator
+  save_steps: 25
+  save_total_limit: 2
+
+eval:
+  mode: fast
+  strict_gate: false
+
+export:
+  format: merged
+
+report: runs/es-math-7b-24gb/

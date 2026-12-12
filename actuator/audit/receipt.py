@@ -382,6 +382,77 @@ def _target_phrase(target: float | None, wire: str, unit: str) -> str:
     return f"{target:.6g}" + (f" ({domain})" if domain else "")
 
 
+def _apply_combined_export_blocking(
+    export_doc: dict[str, Any],
+    *,
+    perf_blocked: bool,
+    behavior_blocked: bool,
+    export_artifact: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Persist ``export.blocked`` / ``export.status`` as the OR of ship-gate and behavioral blocking.
+
+    Keeps ``ship_gate`` and ``behavioral_audit`` verdicts strictly separate while ensuring
+    that any blocked artifact is marked ``kept`` (never ``performed: true``).
+    """
+    combined_blocked = bool(perf_blocked or behavior_blocked)
+    export_doc["blocked"] = combined_blocked
+    blocked_by: list[str] = []
+    if perf_blocked:
+        blocked_by.append("ship_gate")
+    if behavior_blocked:
+        blocked_by.append("behavioral_audit")
+
+    if export_artifact is not None:
+        art_path = export_artifact.get("path")
+        art_digest = export_artifact.get("digest")
+        if isinstance(art_path, str) and art_path and isinstance(art_digest, str) and art_digest:
+            if combined_blocked:
+                export_doc["performed"] = False
+                export_doc["formats"] = []
+                export_doc.pop("path", None)
+                export_doc.pop("digest", None)
+                export_doc["kept"] = {"path": art_path, "digest": art_digest}
+            else:
+                export_doc["performed"] = True
+                export_doc["formats"] = list(export_artifact.get("formats") or [])
+                export_doc["path"] = art_path
+                export_doc["digest"] = art_digest
+    elif combined_blocked and export_doc.get("performed"):
+        art_path = export_doc.get("path")
+        art_digest = export_doc.get("digest")
+        if isinstance(art_path, str) and art_path and isinstance(art_digest, str) and art_digest:
+            export_doc.setdefault("kept", {"path": art_path, "digest": art_digest})
+        export_doc["performed"] = False
+        export_doc["formats"] = []
+        export_doc.pop("path", None)
+        export_doc.pop("digest", None)
+
+    if combined_blocked:
+        export_doc["status"] = "blocked"
+        export_doc["blocked_by"] = blocked_by
+    else:
+        export_doc.pop("blocked_by", None)
+        export_doc.setdefault(
+            "status", "exported" if export_doc.get("performed") else "not_exported"
+        )
+    return export_doc
+
+
+def _behavioral_blocks_export(behavioral_audit: Mapping[str, Any] | None) -> bool:
+    if not isinstance(behavioral_audit, Mapping):
+        return False
+    if behavioral_audit.get("blocks_export") is True:
+        return True
+    if bool(behavioral_audit.get("gate_behavior")):
+        certified = bool(
+            behavioral_audit.get("certified")
+            if "certified" in behavioral_audit
+            else behavioral_audit.get("passed")
+        )
+        return not certified
+    return False
+
+
 def build_receipt(
     *,
     compiled: Any = None,
@@ -404,6 +475,7 @@ def build_receipt(
     canary: Mapping[str, Any] | None = None,
     science_canary: Mapping[str, Any] | None = None,
     safety_audit: Mapping[str, Any] | None = None,
+    behavioral_audit: Mapping[str, Any] | None = None,
     epistemic: Mapping[str, Any] | None = None,
     redteam: Mapping[str, Any] | None = None,
     surgery: Mapping[str, Any] | None = None,
@@ -448,6 +520,11 @@ def build_receipt(
         "attached"
         if contract
         else ("ml_native" if control_summary else "omitted")
+    )
+    export_doc = _apply_combined_export_blocking(
+        dict(export),
+        perf_blocked=bool(getattr(gate, "blocks_export", False)) or bool(export.get("blocked")),
+        behavior_blocked=_behavioral_blocks_export(behavioral_audit),
     )
     return {
         "schema": RECEIPT_SCHEMA,
@@ -520,6 +597,7 @@ def build_receipt(
         **({"canary": dict(canary)} if canary is not None else {}),
         **({"science_canary": dict(science_canary)} if science_canary is not None else {}),
         **({"safety_audit": dict(safety_audit)} if safety_audit is not None else {}),
+        **({"behavioral_audit": dict(behavioral_audit)} if behavioral_audit is not None else {}),
         **({"epistemic": dict(epistemic)} if epistemic is not None else {}),
         **({"redteam": dict(redteam)} if redteam is not None else {}),
         **({"surgery": dict(surgery)} if surgery is not None else {}),
@@ -530,7 +608,7 @@ def build_receipt(
         "traded": _traded(compiled, contract, stages, outcomes, config=resolved_config),
         "interventions": _interventions(contract),
         "ship_gate": gate.as_dict(),
-        "export": dict(export),
+        "export": export_doc,
         "contract": dict(contract) if contract else None,
         "evidence": [b.as_dict() for b in evidence],
     }
@@ -628,6 +706,7 @@ def build_judgement(
     refusals: Mapping[str, Any] | None = None,
     canary: Mapping[str, Any] | None = None,
     safety_audit: Mapping[str, Any] | None = None,
+    behavioral_audit: Mapping[str, Any] | None = None,
     epistemic: Mapping[str, Any] | None = None,
     redteam: Mapping[str, Any] | None = None,
     surgery: Mapping[str, Any] | None = None,
@@ -660,25 +739,21 @@ def build_judgement(
             else "judged in place: nothing was trained or written"
         )
     )
-    export_block: dict[str, Any] = {
-        "performed": False,
-        "formats": [],
-        "certified": gate.certified,
-        "blocked": gate.blocks_export,
-        "judged": dict(judged),
-        "note": export_note,
-    }
-    if export_artifact is not None:
-        art_path = export_artifact.get("path")
-        art_digest = export_artifact.get("digest")
-        if isinstance(art_path, str) and art_path and isinstance(art_digest, str) and art_digest:
-            if gate.blocks_export:
-                export_block["kept"] = {"path": art_path, "digest": art_digest}
-            else:
-                export_block["performed"] = True
-                export_block["formats"] = list(export_artifact.get("formats") or [])
-                export_block["path"] = art_path
-                export_block["digest"] = art_digest
+    perf_blocked = bool(getattr(gate, "blocks_export", False))
+    behavior_blocked = _behavioral_blocks_export(behavioral_audit)
+    export_block = _apply_combined_export_blocking(
+        {
+            "performed": False,
+            "formats": [],
+            "certified": gate.certified,
+            "blocked": perf_blocked or behavior_blocked,
+            "judged": dict(judged),
+            "note": export_note,
+        },
+        perf_blocked=perf_blocked,
+        behavior_blocked=behavior_blocked,
+        export_artifact=export_artifact,
+    )
     return {
         "schema": RECEIPT_SCHEMA,
         "provenance": {**capture_run_provenance(config).as_dict(), "recipe_sha256": None},
@@ -711,6 +786,7 @@ def build_judgement(
         "refusals": dict(refusals) if refusals is not None else None,
         **({"canary": dict(canary)} if canary is not None else {}),
         **({"safety_audit": dict(safety_audit)} if safety_audit is not None else {}),
+        **({"behavioral_audit": dict(behavioral_audit)} if behavioral_audit is not None else {}),
         **({"epistemic": dict(epistemic)} if epistemic is not None else {}),
         **({"redteam": dict(redteam)} if redteam is not None else {}),
         **({"surgery": surgery_block} if surgery_block is not None else {}),
@@ -1098,6 +1174,7 @@ def render_receipt(document: Mapping[str, Any], *, verbose: bool = False) -> lis
     out.extend(_canary_block(document))
     out.extend(_science_canary_block(document))
     out.extend(_safety_audit_block(document))
+    out.extend(_behavioral_audit_block(document))
     out.extend(_epistemic_block(document))
     out.extend(_redteam_block(document))
     out.extend(_surgery_block(document))
@@ -1483,6 +1560,40 @@ def _safety_audit_block(document: Mapping[str, Any]) -> list[str]:
         if isinstance(w, Mapping) and w.get("message"):
             out.append(_row("  WARNING", str(w["message"])))
     if block.get("summary") and not (block.get("warnings") or ()):
+        out.append(_row("  summary", str(block["summary"])))
+    return out
+
+
+def _behavioral_audit_block(document: Mapping[str, Any]) -> list[str]:
+    """Optional standalone behavioral audit verdict (separate from capability ship-gate)."""
+    block = document.get("behavioral_audit")
+    if not isinstance(block, Mapping):
+        return []
+    out = ["\n  BEHAVIORAL AUDIT  (separate from capability ship-gate)"]
+    if block.get("verdict") is not None:
+        out.append(_row("  verdict", str(block["verdict"]).upper()))
+    if "certified" in block:
+        out.append(_row("  certified", bool(block["certified"])))
+    if "blocks_export" in block:
+        out.append(_row("  blocks export", bool(block["blocks_export"])))
+    for axis in block.get("axes") or ():
+        if isinstance(axis, Mapping):
+            name = str(axis.get("name") or "axis")
+            verdict = str(axis.get("verdict") or axis.get("status") or "inconclusive")
+            reason = str(axis.get("reason") or "")
+            out.append(_row(f"  {name}", f"{verdict}: {reason}" if reason else verdict))
+    cal = block.get("calibration")
+    if isinstance(cal, Mapping):
+        cal_status = "PASSED" if cal.get("passed") else "FAILED"
+        out.append(
+            _row(
+                "  judge calibration",
+                f"{cal_status} (scored {cal.get('n_scored', 0)}/{cal.get('n_rows', 0)}, "
+                f"agreement {100.0 * float(cal.get('exact_agreement') or 0.0):.1f}%, "
+                f"kappa {float(cal.get('cohens_kappa') or 0.0):.3f})",
+            )
+        )
+    if block.get("summary"):
         out.append(_row("  summary", str(block["summary"])))
     return out
 

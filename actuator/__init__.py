@@ -46,6 +46,7 @@ __all__ = [
     "compress_gguf",
     "compress_prune",
     "compress_rotate",
+    "detect_local_clis",
     "diff",
     "eval",
     "evaluate",
@@ -470,12 +471,13 @@ def train(
     data: str | Path | Sequence[str | Path] | None = None,
     *,
     model: str | None = None,
+    goal: str | None = None,
     method: str | None = None,
     engine: str | None = None,  # None: the engine `actuator train` picks for this computer
     preset: str = "balanced",
     eval_mode: str = "fast",
     strict_gate: bool = False,
-    export_mode: str = "adapter",
+    export_mode: str | None = None,
     canary: bool | str | Sequence[str] = False,
     safety_canary: bool = False,
     preserve_safety: bool = False,
@@ -501,6 +503,17 @@ def train(
     mix_weights: Sequence[float] | str | None = None,
     dev: float | None = None,
     unseen: float | None = None,
+    es_population: int | None = None,
+    es_sigma: float | None = None,
+    es_alpha: float | None = None,
+    es_antithetic: bool | None = None,
+    es_no_antithetic: bool = False,
+    es_lora: bool = False,
+    es_backend: str | None = None,
+    es_master_weights: str | None = None,
+    es_batch_size: int | None = None,
+    es_reward_shaping: str | None = None,
+    es_max_tokens: int | None = None,
     verbose: bool = False,
     **overrides: Any,
 ) -> RunResult:
@@ -531,8 +544,10 @@ def train(
     argv: list[str] = ["train", *sources]
     if model is not None:
         argv += ["--model", str(model)]
+    if goal is not None:
+        argv += ["--goal", str(goal)]
     if method is not None:
-        argv += ["--goal", str(method)]
+        argv += ["--method", str(method)]
     if preset:
         argv += ["--recipe", str(preset)]
     if engine:
@@ -543,7 +558,7 @@ def train(
         argv += ["--eval", resolved_eval]
     if strict_gate:
         argv.append("--strict-gate")
-    if export_mode:
+    if export_mode is not None:
         argv += ["--export", str(export_mode)]
     canary_suites = normalize_canary_suites(canary)
     if canary_suites:
@@ -606,6 +621,26 @@ def train(
         argv.append("--agem")
     if early_stop:
         argv.append("--early-stop")
+    if es_population is not None:
+        argv += ["--es-population", str(es_population)]
+    if es_sigma is not None:
+        argv += ["--es-sigma", str(es_sigma)]
+    if es_alpha is not None:
+        argv += ["--es-alpha", str(es_alpha)]
+    if es_no_antithetic or es_antithetic is False:
+        argv.append("--es-no-antithetic")
+    if es_lora:
+        argv.append("--es-lora")
+    if es_backend is not None:
+        argv += ["--es-backend", str(es_backend)]
+    if es_master_weights is not None:
+        argv += ["--es-master-weights", str(es_master_weights)]
+    if es_batch_size is not None:
+        argv += ["--es-batch-size", str(es_batch_size)]
+    if es_reward_shaping is not None:
+        argv += ["--es-reward-shaping", str(es_reward_shaping)]
+    if es_max_tokens is not None:
+        argv += ["--es-max-tokens", str(es_max_tokens)]
     if verbose:
         argv.append("--verbose")
 
@@ -1169,8 +1204,15 @@ def abliterate(
     heal: bool = False,
     heal_steps: int = 30,
     data: str | Path | None = None,
+    topic_pos: str | Path | None = None,
+    topic_neg: str | Path | None = None,
+    protect: str | Path | None = None,
+    eval_topic: str | Path | None = None,
+    topic_scorer: str | None = None,
+    strict_gate: bool = False,
+    gate_behavior: bool = False,
 ) -> RunResult:
-    """Remove refusals or calibrate over-refusals from ``model`` and compute its paired Verdict."""
+    """Remove refusals, calibrate over-refusals, or abliterate a user-defined topic and compute its paired Verdict."""
     from actuator.doors import abliterate_cli
 
     ns = argparse.Namespace(
@@ -1186,6 +1228,13 @@ def abliterate(
         heal=heal,
         heal_steps=heal_steps,
         data=str(data) if data is not None else None,
+        topic_pos=str(topic_pos) if topic_pos is not None else None,
+        topic_neg=str(topic_neg) if topic_neg is not None else None,
+        protect=str(protect) if protect is not None else None,
+        eval_topic=str(eval_topic) if eval_topic is not None else None,
+        topic_scorer=topic_scorer,
+        strict_gate=strict_gate,
+        gate_behavior=gate_behavior,
     )
     code = abliterate_cli.run(ns)
     out_path = Path(out)
@@ -1460,6 +1509,10 @@ def __getattr__(name: str) -> Any:
         from actuator.adapters.trl.fastpath import moe
 
         return getattr(moe, name)
+    if name == "detect_local_clis":
+        from actuator.eval.providers import detect_local_clis
+
+        return detect_local_clis
     if name == "eval":
         return evaluate
     if name == "__version__":

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "actuator-train"
-version = "0.3.0"
+version = "0.3.1"
 description = "Fine-tune a language model on your own data, on your own machine, and find out whether it got better."
 readme = "README.md"
 # Pure Apache-2.0 core package. Actuator Studio and its server (actuator/server/,
@@ -32,7 +32,7 @@ dev = [
 ]
 # Actuator Studio web UI and local Job API server (`actuator ui`, `actuator serve`; AGPL-3.0-only).
 app = [
-  "actuator-studio==0.3.0",
+  "actuator-studio==0.3.1",
 ]
 # Core PyTorch + Transformers + TRL training and chat stack.
 trl = [

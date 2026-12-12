@@ -33,6 +33,7 @@ from actuator.probes.envs.base import (
     completion_text,
     strip_think_block,
 )
+from actuator.probes.envs.countdown_code import CountdownCodeEnvironment
 from actuator.probes.envs.format_follow import FormatFollowEnvironment
 from actuator.probes.envs.json_schema import JsonSchemaEnvironment
 from actuator.probes.envs.math_verify import MathVerifyEnvironment
@@ -51,6 +52,7 @@ except ImportError:
 
 __all__ = [
     "BUILTIN_ENV_NAMES",
+    "CountdownCodeEnvironment",
     "EnvironmentTask",
     "FormatFollowEnvironment",
     "JsonSchemaEnvironment",
@@ -76,6 +78,7 @@ __all__ = [
 _REGISTRY: dict[str, Callable[..., RolloutEnvironment]] = {
     "math-verify": MathVerifyEnvironment,
     "python-exec": PythonExecEnvironment,
+    "countdown-code": CountdownCodeEnvironment,
     "json-schema": JsonSchemaEnvironment,
     "tool-call": ToolCallEnvironment,
     "sql-exec": SQLExecEnvironment,

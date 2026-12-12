@@ -407,15 +407,110 @@ def _plain_default(value: Any) -> Any:
     return value
 
 
+_ES_GOAL_WORDS = "Evolution Strategies (backprop-free RL)"
+_ES_FALLBACK_OPTIONS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "es_population",
+        "flag": "--es-population",
+        "type": "number",
+        "choices": None,
+        "default": 30,
+        "help": "Population size (candidates evaluated per Evolution Strategies iteration).",
+        "group": "evolution strategies",
+    },
+    {
+        "name": "es_sigma",
+        "flag": "--es-sigma",
+        "type": "number",
+        "choices": None,
+        "default": 0.001,
+        "help": "Gaussian perturbation noise scale (sigma) for Evolution Strategies.",
+        "group": "evolution strategies",
+    },
+    {
+        "name": "es_alpha",
+        "flag": "--es-alpha",
+        "type": "number",
+        "choices": None,
+        "default": None,
+        "help": "Update step size (alpha) for Evolution Strategies (defaults to sigma / 2).",
+        "group": "evolution strategies",
+    },
+    {
+        "name": "es_antithetic",
+        "flag": "--es-no-antithetic",
+        "type": "switch",
+        "choices": None,
+        "default": True,
+        "help": "Use antithetic mirrored perturbation pairs (enabled by default).",
+        "group": "evolution strategies",
+    },
+    {
+        "name": "es_lora",
+        "flag": "--es-lora",
+        "type": "switch",
+        "choices": None,
+        "default": False,
+        "help": "Optimize a LoRA adapter instead of full model weights.",
+        "group": "evolution strategies",
+    },
+    {
+        "name": "es_backend",
+        "flag": "--es-backend",
+        "type": "choice",
+        "choices": ["hf", "vllm"],
+        "default": None,
+        "help": "Rollout inference backend for Evolution Strategies.",
+        "group": "evolution strategies",
+    },
+    {
+        "name": "es_master_weights",
+        "flag": "--es-master-weights",
+        "type": "choice",
+        "choices": ["fp32", "bf16"],
+        "default": None,
+        "help": "Master weight precision during Evolution Strategies updates.",
+        "group": "evolution strategies",
+    },
+    {
+        "name": "es_batch_size",
+        "flag": "--es-batch-size",
+        "type": "number",
+        "choices": None,
+        "default": None,
+        "help": "Rollout prompt batch size for Evolution Strategies.",
+        "group": "evolution strategies",
+    },
+    {
+        "name": "es_reward_shaping",
+        "flag": "--es-reward-shaping",
+        "type": "choice",
+        "choices": ["zscore", "centered_rank", "raw"],
+        "default": None,
+        "help": "Reward shaping transform across the Evolution Strategies population.",
+        "group": "evolution strategies",
+    },
+    {
+        "name": "es_max_tokens",
+        "flag": "--es-max-tokens",
+        "type": "number",
+        "choices": None,
+        "default": None,
+        "help": "Maximum generated tokens per rollout in Evolution Strategies.",
+        "group": "evolution strategies",
+    },
+)
+
+
 @functools.cache
-def _options(kind: str) -> dict[str, tuple[argparse.Action, dict[str, Any]]]:
+def _options(kind: str) -> dict[str, tuple[argparse.Action | None, dict[str, Any]]]:
     """``name`` -> (the action, its listing) for every option of ``kind``'s command a request
     sets: each flag the command takes, but help, the server's own (:data:`SERVER_FLAGS`,
     :data:`OWNED`) and hidden ones."""
     parser = _command_parser(kind)
     titles = {id(a): group.title for group in parser._action_groups for a in group._group_actions}
     formatter = parser._get_formatter()
-    found: dict[str, tuple[argparse.Action, dict[str, Any]]] = {}
+    found: dict[str, tuple[argparse.Action | None, dict[str, Any]]] = {}
     for action in parser._actions:
         if (
             not action.option_strings
@@ -446,10 +541,32 @@ def _options(kind: str) -> dict[str, tuple[argparse.Action, dict[str, Any]]]:
                 "group": titles.get(id(action)),
             },
         )
-    if kind == "train" and "goal" in found:
-        from actuator.recipes.train import GOAL_WORDS
+    if kind == "train":
+        if "goal" in found:
+            from actuator.recipes.train import GOAL_WORDS
 
-        found["goal"][1]["choice_words"] = dict(GOAL_WORDS)
+            choice_words = dict(GOAL_WORDS)
+            choices = found["goal"][1].get("choices")
+            if isinstance(choices, list) and "es" not in choices:
+                found["goal"][1]["choices"] = [*choices, "es"]
+            choice_words.setdefault("es", _ES_GOAL_WORDS)
+            found["goal"][1]["choice_words"] = choice_words
+        if "es_no_antithetic" in found and "es_antithetic" not in found:
+            anti_action, anti_entry = found.pop("es_no_antithetic")
+            found["es_antithetic"] = (
+                anti_action,
+                {
+                    **anti_entry,
+                    "name": "es_antithetic",
+                    "flag": "--es-no-antithetic",
+                    "type": "switch",
+                    "choices": None,
+                    "default": True,
+                },
+            )
+        for fallback in _ES_FALLBACK_OPTIONS:
+            if fallback["name"] not in found:
+                found[fallback["name"]] = (None, dict(fallback))
     if kind == "convert" and "preset" in found:
         from actuator.doors.convert import PRESETS
 
@@ -479,7 +596,25 @@ def options(kind: str) -> list[dict[str, Any]]:
     return [dict(entry) for _, entry in _options(kind).values()]
 
 
-def _option_argv(action: argparse.Action, flag: str, name: str, value: Any) -> list[str]:
+def _option_argv(
+    action: argparse.Action | None, entry: dict[str, Any], name: str, value: Any
+) -> list[str]:
+    flag = entry["flag"]
+    if name == "es_antithetic" and flag == "--es-no-antithetic":
+        if not isinstance(value, bool):
+            raise ActuatorRefusal(f"{name} is true or false, not {value!r}")
+        return [] if value else ["--es-no-antithetic"]
+    if action is None:
+        if entry.get("type") == "switch":
+            if not isinstance(value, bool):
+                raise ActuatorRefusal(f"{name} is true or false, not {value!r}")
+            return [flag] if value else []
+        if isinstance(value, bool):
+            return [flag] if value else []
+        if isinstance(value, list):
+            raise ActuatorRefusal(f"{name} takes one value, not a list")
+        text = json.dumps(value) if isinstance(value, dict) else str(value)
+        return [f"{flag}={text}"]
     if action.nargs == 0:
         if not isinstance(value, bool):
             raise ActuatorRefusal(f"{name} is true or false, not {value!r}")
@@ -510,13 +645,16 @@ def option_argv(kind: str, body: dict[str, Any]) -> list[str]:
     source field and, for documents to examples, :data:`SPEC_FIELDS`) are not options; any other
     field is refused by name, so a setting the request meant is never dropped in silence."""
     known = _options(kind)
+    aliases = {"es_no_antithetic"} if kind == "train" and "es_antithetic" in known else set()
     own = (
         RESERVED
         | RESERVED_BY_KIND.get(kind, frozenset())
         | {SOURCE_KEYS.get(kind)}
         | (set(SPEC_FIELDS) if kind == "generate" else set())
     )
-    unknown = sorted(name for name in body if name not in known and name not in own)
+    unknown = sorted(
+        name for name in body if name not in known and name not in aliases and name not in own
+    )
     if unknown:
         article = "An" if kind[0] in "aeiou" else "A"
         named = " or ".join(map(repr, unknown))
@@ -527,9 +665,28 @@ def option_argv(kind: str, body: dict[str, Any]) -> list[str]:
             code="setting_unknown",
             facts={"kind": kind, "settings": unknown},
         )
+    if (
+        kind == "train"
+        and body.get("es_antithetic") is not None
+        and body.get("es_no_antithetic") is not None
+    ):
+        anti, no_anti = body["es_antithetic"], body["es_no_antithetic"]
+        if not isinstance(anti, bool):
+            raise ActuatorRefusal(f"es_antithetic is true or false, not {anti!r}")
+        if not isinstance(no_anti, bool):
+            raise ActuatorRefusal(f"es_no_antithetic is true or false, not {no_anti!r}")
+        if anti == no_anti:
+            raise ActuatorRefusal("es_antithetic and es_no_antithetic contradict each other")
     argv: list[str] = []
     for name, value in body.items():
         if name in own or value is None:
+            continue
+        if name == "es_no_antithetic" and name in aliases:
+            if not isinstance(value, bool):
+                raise ActuatorRefusal(f"es_no_antithetic is true or false, not {value!r}")
+            if body.get("es_antithetic") is None and value:
+                anti_action, anti_entry = known["es_antithetic"]
+                argv += _option_argv(anti_action, anti_entry, "es_antithetic", False)
             continue
         action, entry = known[name]
         if name == "columns" and isinstance(value, dict):
@@ -537,7 +694,7 @@ def option_argv(kind: str, body: dict[str, Any]) -> list[str]:
         elif kind == "train" and name == "mix_weights" and isinstance(value, list):
             continue  # _train_options
         else:
-            argv += _option_argv(action, entry["flag"], name, value)
+            argv += _option_argv(action, entry, name, value)
     return argv
 
 
@@ -1711,8 +1868,25 @@ def refuse_unchecked_vllm(*, require_vllm: bool = False) -> None:
     )
 
 
+def _abliterate_requires_expert_unlock(body: dict[str, Any]) -> bool:
+    """Return True when an ``abliterate`` job requires Settings -> For Experts unlock.
+
+    ``mode="refusal"``, ``mode="topic"``, and ``engine="heretic"`` require ``allow_abliteration``;
+    ``mode="overrefusal"`` ("De-Preachify") with ``engine="actuator"`` is allowed by default.
+    """
+    engine = str(body.get("engine") or "actuator").strip().lower()
+    mode = str(body.get("mode") or "refusal").strip().lower()
+    if engine == "heretic":
+        return True
+    return mode != "overrefusal"
+
+
 def _pipeline_uses_abliteration(source: str | None, text: str | None) -> bool:
-    """Return True if a pipeline or recipe declares a ``surgery`` stage or ``abliterate`` method."""
+    """Return True if a pipeline or recipe declares locked refusal/topic surgery or ``abliterate``.
+
+    Over-refusal calibration (``surgery(method=actuator, mode=overrefusal)``) is allowed by default
+    without requiring Settings -> For Experts.
+    """
     doc = _recipe_doc(source, text)
     if doc is None:
         return False
@@ -1723,7 +1897,11 @@ def _pipeline_uses_abliteration(source: str | None, text: str | None) -> bool:
                 continue
             stage_kind = str(stage.get("kind") or "").strip().lower()
             if stage_kind == "surgery":
-                return True
+                s_method = str(stage.get("method") or "actuator").strip().lower()
+                s_params = stage.get("params") if isinstance(stage.get("params"), dict) else {}
+                s_mode = str(stage.get("mode") or s_params.get("mode") or "refusal").strip().lower()
+                if s_method == "heretic" or s_mode != "overrefusal":
+                    return True
             if stage_kind == "train" and str(stage.get("method") or "").strip().lower() == "abliterate":
                 return True
     transform = doc.get("transform")
@@ -2564,7 +2742,7 @@ class JobStore:
         kind = body.get("kind")
         if kind not in COMMANDS:
             raise ActuatorRefusal(f"unknown kind {kind!r}; a job is one of {sorted(COMMANDS)}")
-        if kind == "abliterate":
+        if kind == "abliterate" and _abliterate_requires_expert_unlock(body):
             from actuator.server import settings
 
             if not settings.abliteration_allowed():

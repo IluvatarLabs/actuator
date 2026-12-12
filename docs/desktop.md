@@ -83,7 +83,7 @@ If a run was refused or failed, the Verdict says why and, where there is one, of
 
 - **Train Again** starts a new run from this run's examples and settings.
 - **Compare Runs** (⌘D on a Mac, Ctrl+D on Windows and Linux) shows the settings that differ, how training went, and the examples that came out differently.
-- A project's **New Run** menu also offers **Search**, **Judge on Another Test**, **Merge Models**, **Run a Recipe File** (with the 40-recipe catalog organized into grouped categories), and (once unlocked in **Settings › For Experts**) **Remove Refusals**. Where one needs an add-on, Actuator offers to install it.
+- A project's **New Run** menu also offers **Search**, **Judge on Another Test**, **Merge Models**, **Run a Recipe File** (with the 52-recipe catalog organized into grouped categories), and (once unlocked in **Settings › For Experts**) **Remove Refusals**. Where one needs an add-on, Actuator offers to install it.
 
 ---
 

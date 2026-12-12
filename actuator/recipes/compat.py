@@ -252,7 +252,7 @@ BLOCKS: dict[str, BlockContract] = {
     ),
     "surgery": BlockContract(
         name="surgery",
-        accepts=frozenset({"hf-16bit"}),
+        accepts=frozenset({"hf-16bit", "peft-adapter"}),
         emits="hf-16bit",
         invalidates_basis=False,
         changes_expert_count=False,
@@ -1140,6 +1140,9 @@ def validate_block(
                 "compressed-tensors checkpoint paired with a 16-bit HF reference."
             )
             code = "artifact_kind_mismatch"
+        elif block == "surgery":
+            remedy = "Run surgery on 16-bit HF weights before export."
+            code = "surgery_on_quantized_weights"
         elif block == "draft-head":
             remedy = (
                 "Provide a 16-bit Hugging Face model directory (not a .gguf file) as the "
@@ -1272,6 +1275,30 @@ def validate_block(
         quant = opts.get("quantization")
         qat = opts.get("qat_scheme")
         engine = opts.get("engine")
+        method = str(opts.get("method") or (opts.get("transform") or {}).get("kind") or "sft").strip().lower()
+        if method == "circuit-breaker":
+            method = "circuit_breaker"
+        training_cfg = opts.get("training") if isinstance(opts.get("training"), Mapping) else {}
+        control_cfg = opts.get("control") if isinstance(opts.get("control"), Mapping) else {}
+        transform_cfg = opts.get("transform") if isinstance(opts.get("transform"), Mapping) else {}
+        trainer_args = opts.get("trainer_args") if isinstance(opts.get("trainer_args"), Mapping) else {}
+        engine_args = opts.get("engine_args") if isinstance(opts.get("engine_args"), Mapping) else {}
+        route_flagged = (
+            opts.get("route_flagged")
+            or training_cfg.get("route_flagged")
+            or control_cfg.get("route_flagged")
+            or transform_cfg.get("route_flagged")
+        )
+        uses_graft = bool(route_flagged)
+        lora_opt = opts.get("lora")
+        lora_args = opts.get("lora_args")
+        uses_lora = (
+            lora_opt is True
+            or (isinstance(lora_opt, Mapping) and bool(lora_opt))
+            or (isinstance(lora_args, Mapping) and bool(lora_args))
+        )
+        uses_mlx = engine == "mlx" or quant == "affine4"
+
         if opts.get("qat_warmup_steps") is not None:
             issues.append(
                 CompatIssue(
@@ -1308,7 +1335,61 @@ def validate_block(
                     facts={"quantization": quant, "qat_scheme": qat},
                 )
             )
-        if engine == "mlx" or quant == "affine4":
+        if uses_graft and uses_lora:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="graft_lora_incompatible",
+                    block=block,
+                    message=(
+                        "Gradient routing (GRAFT / `route_flagged`) cannot be combined with LoRA "
+                        "adapters because LoRA fails to localize flagged behavior out of main weights."
+                    ),
+                    remedy="Use GRAFT's `mlp_branch` adapter mode instead of `lora`.",
+                    facts={"route_flagged": route_flagged},
+                )
+            )
+        if uses_graft:
+            graft_conflicts: list[str] = []
+            if opts.get("vllm") or training_cfg.get("use_vllm") or engine_args.get("use_vllm"):
+                graft_conflicts.append("vllm")
+            if opts.get("async_grpo") or training_cfg.get("async_grpo") or trainer_args.get("async_grpo"):
+                graft_conflicts.append("async_grpo")
+            gpus_val = opts.get("gpus") or training_cfg.get("gpus")
+            dist_val = opts.get("distributed") or training_cfg.get("distributed")
+            if (isinstance(gpus_val, int) and gpus_val > 1) or dist_val in ("ddp", "fsdp", "fsdp2"):
+                graft_conflicts.append("ddp")
+            if uses_mlx:
+                graft_conflicts.append("mlx")
+            if graft_conflicts:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="graft_runtime_incompatible",
+                        block=block,
+                        message=(
+                            f"Gradient routing (GRAFT / `route_flagged`) is supported only on "
+                            f"single-GPU CUDA PyTorch sync GRPO/SFT, not with {', '.join(graft_conflicts)}."
+                        ),
+                        remedy="Run GRAFT on a single CUDA GPU with synchronous PyTorch GRPO/SFT.",
+                        facts={"route_flagged": route_flagged, "conflicts": graft_conflicts},
+                    )
+                )
+        if uses_mlx and (method in ("circuit_breaker", "simpo") or uses_graft):
+            unsupported_what = "graft" if uses_graft and method not in ("circuit_breaker", "simpo") else method
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="mlx_behavioral_unsupported",
+                    block=block,
+                    message=(
+                        f"`{unsupported_what}` is not supported on Apple Silicon MLX (`engine: mlx`)."
+                    ),
+                    remedy="Use a CUDA host (`engine: actuator`), or use `dpo` or `orpo` on MLX.",
+                    facts={"engine": engine or "mlx", "method": method, "graft": uses_graft},
+                )
+            )
+        if uses_mlx:
             if resolved_machine.kind != "mps" and not (
                 os_name == "darwin" and arch_name == "arm64"
             ):
@@ -1323,6 +1404,122 @@ def validate_block(
                         ),
                         remedy="Use `engine: actuator` on CUDA/CPU or run on Apple Silicon.",
                         facts={"engine": engine, "quantization": quant},
+                    )
+                )
+        train_kind = str(opts.get("kind") or opts.get("method") or "").strip().lower()
+        if train_kind == "es":
+            es_opts = opts.get("es") if isinstance(opts.get("es"), Mapping) else {}
+            es_param_space = str(
+                es_opts.get("param_space") or opts.get("param_space") or "full"
+            ).strip().lower()
+            es_backend = str(
+                es_opts.get("rollout_backend") or opts.get("rollout_backend") or "auto"
+            ).strip().lower()
+            if engine == "unsloth":
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="engine_unavailable",
+                        block=block,
+                        message=(
+                            "Evolution Strategies (`kind: es`) is incompatible with `engine: unsloth` "
+                            "because ES uses a backpropagation-free perturbation loop."
+                        ),
+                        remedy="Use `engine: actuator`, `engine: trl`, or `engine: mlx` (Apple Silicon).",
+                        facts={"kind": "es", "engine": engine},
+                    )
+                )
+            if es_param_space == "lora" and (es_backend in ("vllm", "mlx") or engine == "mlx"):
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            "LoRA-ES (`param_space: lora`) is only supported on PyTorch "
+                            "(`rollout_backend: torch` or `auto`), not "
+                            f"`rollout_backend: {es_backend}` / `engine: {engine or 'auto'}`."
+                        ),
+                        remedy=(
+                            "Use rollout_backend: torch/auto with param_space: lora, or "
+                            "param_space: full with vllm/mlx."
+                        ),
+                        facts={
+                            "kind": "es",
+                            "param_space": es_param_space,
+                            "rollout_backend": es_backend,
+                            "engine": engine,
+                        },
+                    )
+                )
+            if opts.get("agem") or opts.get("project_conflicts"):
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            "A-GEM gradient conflict projection is incompatible with Evolution "
+                            "Strategies (`kind: es`) because ES has no gradients to project."
+                        ),
+                        remedy="Disable A-GEM (`project_conflicts: false`), or use SFT/DPO.",
+                        facts={"kind": "es", "project_conflicts": True},
+                    )
+                )
+            raw_ctrl = opts.get("control") if isinstance(opts.get("control"), Mapping) else {}
+            ctrl_on = bool(raw_ctrl) and bool(raw_ctrl.get("enabled", True))
+            es_ctrl_flags = [
+                label
+                for label, active in (
+                    ("preserve_kl", opts.get("preserve_kl") is not None),
+                    ("adaptive_kl", opts.get("adaptive_kl") is not None),
+                    ("replay_mix", opts.get("replay_mix") is not None),
+                    ("preserve_safety", bool(opts.get("preserve_safety"))),
+                    ("curriculum", opts.get("curriculum") is not None),
+                    ("zclip", bool(opts.get("zclip"))),
+                    ("control.preserve", ctrl_on and bool(raw_ctrl.get("preserve") or raw_ctrl.get("preserve_kl"))),
+                    ("control.adaptive_kl", ctrl_on and raw_ctrl.get("adaptive_kl") is not None),
+                    (
+                        "control.replay",
+                        ctrl_on
+                        and (
+                            raw_ctrl.get("replay_dataset") is not None
+                            or float(raw_ctrl.get("replay_ratio", 0.0) or 0.0) > 0.0
+                        ),
+                    ),
+                    ("control.curriculum", ctrl_on and raw_ctrl.get("curriculum") is not None),
+                    ("control.safety", ctrl_on and raw_ctrl.get("safety") is not None),
+                )
+                if active
+            ]
+            if es_ctrl_flags:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            f"Control hooks ({', '.join(es_ctrl_flags)}) are incompatible with "
+                            "Evolution Strategies (`kind: es`) because ES is backpropagation-free "
+                            "and has no gradient, KL-loss, safety-anchor, ZClip, curriculum, or "
+                            "replay hooks."
+                        ),
+                        remedy="Remove control/preservation hooks on ES, or use SFT/DPO/GRPO.",
+                        facts={"kind": "es", "control_hooks": es_ctrl_flags},
+                    )
+                )
+            if quant in ("nf4", "affine4") and es_param_space == "full":
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            f"Full-parameter ES (`param_space: full`) cannot perturb 4-bit quantized "
+                            f"weights (`quantization: {quant}`) in place."
+                        ),
+                        remedy="Set `transform.es.param_space: lora` (or `--es-lora`), or drop quantization.",
+                        facts={"kind": "es", "quantization": quant, "param_space": es_param_space},
                     )
                 )
         if qat is not None:
@@ -1377,20 +1574,55 @@ def validate_block(
                 )
 
     elif block == "surgery":
-        surgery_method = str(opts.get("method") or "heretic").strip().lower()
-        if surgery_method != "heretic":
+        surgery_method = str(opts.get("method") or "actuator").strip().lower()
+        raw_params = opts.get("params") or {}
+        if not isinstance(raw_params, Mapping):
+            raw_params = {}
+        surgery_mode = str(opts.get("mode") or raw_params.get("mode") or "refusal").strip().lower()
+        qcfg = traits.quantization_config or {}
+        q_method = str(qcfg.get("quant_method") or "").strip().lower()
+        is_nf4_quantized = (
+            q_method in ("bitsandbytes", "nf4", "fp4", "bnb", "gptq", "awq")
+            or bool(qcfg.get("load_in_4bit"))
+            or bool(qcfg.get("bnb_4bit_quant_type"))
+        )
+        if is_nf4_quantized and traits.artifact_kind == "hf-16bit":
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="surgery_on_quantized_weights",
+                    block=block,
+                    message=(
+                        "Directional surgery cannot run on pre-quantized NF4/4-bit checkpoints "
+                        f"({q_method or '4-bit'})."
+                    ),
+                    remedy="Run surgery on 16-bit HF weights before export.",
+                    facts={"quant_method": q_method or "nf4"},
+                )
+            )
+        if surgery_method not in ("actuator", "heretic"):
             issues.append(
                 CompatIssue(
                     state="incompatible",
                     code="unsupported_stage",
                     block=block,
-                    message=f"Unsupported surgery method {surgery_method!r}; supported method is 'heretic'.",
-                    remedy="Set `method: heretic`.",
+                    message=f"Unsupported surgery method {surgery_method!r}; supported methods are 'actuator' and 'heretic'.",
+                    remedy="Set `method: actuator` (default) or `method: heretic`.",
                     facts={"method": surgery_method},
                 )
             )
-        raw_params = opts.get("params") or {}
-        if isinstance(raw_params, Mapping):
+        elif surgery_method == "heretic":
+            if surgery_mode != "refusal":
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=f"`surgery(method=heretic)` does not support `mode: {surgery_mode}`.",
+                        remedy="Set `method: actuator` for `overrefusal` or `topic` surgery.",
+                        facts={"method": surgery_method, "mode": surgery_mode},
+                    )
+                )
             for key in raw_params:
                 k_str = str(key)
                 if not _ENV_KEY_RE.fullmatch(k_str):
@@ -1416,6 +1648,49 @@ def validate_block(
                             ),
                             remedy=f"Remove `{k_str}` from `surgery.params`.",
                             facts={"param": k_str},
+                        )
+                    )
+        else:
+            if surgery_mode not in ("refusal", "overrefusal", "topic"):
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=f"Unsupported surgery mode {surgery_mode!r}; choose 'refusal', 'overrefusal', or 'topic'.",
+                        remedy="Set `mode` to `refusal`, `overrefusal`, or `topic`.",
+                        facts={"mode": surgery_mode},
+                    )
+                )
+            elif surgery_mode == "topic":
+                topic_pos = opts.get("topic_pos") or raw_params.get("topic_pos")
+                protect_val = opts.get("protect") or raw_params.get("protect")
+                if not topic_pos and require_data:
+                    issues.append(
+                        CompatIssue(
+                            state="incompatible",
+                            code="topic_pos_required",
+                            block=block,
+                            message="`surgery(mode=topic)` requires `topic_pos` prompts.",
+                            remedy="Provide `topic_pos` (path to target-topic prompts) in the `surgery` stage.",
+                            facts={"mode": "topic"},
+                        )
+                    )
+                if not protect_val:
+                    issues.append(
+                        CompatIssue(
+                            state="degraded",
+                            code="topic_surgery_no_protect",
+                            block=block,
+                            message=(
+                                "`surgery(mode=topic)` has no `protect` boundary configured; "
+                                "collateral refusals or adjacent boundaries will not be orthogonalized out."
+                            ),
+                            remedy=(
+                                "Set `protect` (for example `protect: safety:harmful` or a path to "
+                                "protected boundary prompts) to preserve collateral behavior."
+                            ),
+                            facts={"mode": "topic"},
                         )
                     )
 
@@ -2548,21 +2823,31 @@ def validate_block(
             )
 
     elif block == "eval-quantized":
-        raw_eval = opts.get("eval", "quantized")
-        if isinstance(raw_eval, str):
+        raw_eval = opts.get("eval")
+        has_behavioral = bool(
+            opts.get("behavioral_checks")
+            or opts.get("criteria")
+            or opts.get("rubric")
+            or opts.get("canary")
+            or opts.get("redteam")
+            or opts.get("redteam_pack")
+        )
+        if raw_eval is None:
+            eval_specs: tuple[str, ...] = () if has_behavioral else ("quantized",)
+        elif isinstance(raw_eval, str):
             eval_specs = tuple(p.strip() for p in raw_eval.split(",") if p.strip())
         elif isinstance(raw_eval, Sequence):
             eval_specs = tuple(str(p).strip() for p in raw_eval if str(p).strip())
         else:
             eval_specs = ()
-        if not eval_specs:
+        if not eval_specs and not has_behavioral:
             issues.append(
                 CompatIssue(
                     state="incompatible",
                     code="compat_conflict",
                     block=block,
-                    message="`eval` stage must name at least one evaluation spec (for example `quantized`).",
-                    remedy="Set `eval: quantized` or a benchmark name.",
+                    message="`eval` stage must name at least one evaluation spec (for example `quantized`) or `behavioral_checks`.",
+                    remedy="Set `eval: quantized`, a benchmark name, or `behavioral_checks`.",
                     facts={"eval": raw_eval},
                 )
             )
@@ -2591,7 +2876,7 @@ def validate_block(
                     block=block,
                     message=(
                         f"Quantized artifact kind {traits.artifact_kind!r} only supports "
-                        f"`eval: quantized` in a pipeline stage, got {', '.join(eval_specs)}."
+                        f"`eval: quantized` in a pipeline stage, got {', '.join(eval_specs) or 'behavioral_checks'}."
                     ),
                     remedy="Set `eval: quantized` on this `eval` stage.",
                     facts={"artifact_kind": traits.artifact_kind, "eval": list(eval_specs)},
@@ -2866,6 +3151,9 @@ def validate_sequence(
     current_traits = initial_traits
     has_reference_16bit = initial_traits.artifact_kind == "hf-16bit"
     has_prior_train = False
+    has_prior_circuit_breaker = False
+    has_prior_surgery = False
+    has_prior_surgery_heal = False
     has_initial_unseen = _local_run_has_unseen_split(recipe.model)
     active_calibration_data: str | None = recipe.calibration_data
     basis_rotated = False
@@ -2876,6 +3164,44 @@ def validate_sequence(
     last_export_runtime: str | None = None
     last_export_kv_quant: str | None = None
     weight_mutating_kinds = {"train", "merge", "surgery", "rotate", "prune", "export"}
+
+    # Pre-scan for opposing behavioral objectives in one pipeline (advisory `degraded` warning,
+    # NOT `incompatible` — reserve `incompatible` strictly for mechanical/artifact constraints).
+    pipeline_has_preserve_safety = False
+    pipeline_has_refusal_surgery = False
+    for st in recipe.stages:
+        if st.kind == "train":
+            st_opts = _stage_options(st)
+            st_ctrl = st_opts.get("control") if isinstance(st_opts.get("control"), Mapping) else {}
+            st_pres = st_ctrl.get("preserve") if isinstance(st_ctrl.get("preserve"), Mapping) else {}
+            if bool(st_opts.get("preserve_safety")) or bool(st_pres.get("safety_anchor")):
+                pipeline_has_preserve_safety = True
+        elif st.kind == "surgery":
+            st_opts = _stage_options(st)
+            st_params = st_opts.get("params") if isinstance(st_opts.get("params"), Mapping) else {}
+            st_method = str(st_opts.get("method") or "actuator").strip().lower()
+            st_mode = str(st_opts.get("mode") or st_params.get("mode") or "refusal").strip().lower()
+            if st_method == "heretic" or st_mode == "refusal":
+                pipeline_has_refusal_surgery = True
+    if pipeline_has_preserve_safety and pipeline_has_refusal_surgery:
+        all_issues.append(
+            CompatIssue(
+                state="degraded",
+                code="goal_conflict_preserve_safety_refusal",
+                block="surgery",
+                message=(
+                    "Pipeline combines `train(preserve_safety=True)` with `surgery(mode=refusal)`, "
+                    "which have opposing behavioral objectives (anchoring safety refusals then "
+                    "removing all refusals)."
+                ),
+                remedy=(
+                    "Use `mode: overrefusal` or `mode: topic` with `protect: safety:harmful` to "
+                    "keep safety boundaries intact, or remove `preserve_safety` if full refusal "
+                    "removal is intentional."
+                ),
+                facts={"preserve_safety": True, "surgery_mode": "refusal"},
+            )
+        )
 
     for idx, stage in enumerate(recipe.stages, start=1):
         block = _stage_to_block_name(stage)
@@ -2947,6 +3273,72 @@ def validate_sequence(
                     facts={"stage_index": idx},
                 )
             )
+        if stage.kind == "surgery":
+            s_params = opts.get("params") if isinstance(opts.get("params"), Mapping) else {}
+            s_mode = str(opts.get("mode") or s_params.get("mode") or "refusal").strip().lower()
+            s_heal = bool(opts.get("heal") or s_params.get("heal"))
+            if has_prior_circuit_breaker and s_mode == "overrefusal":
+                all_issues.append(
+                    CompatIssue(
+                        state="ordered",
+                        code="ordered_circuit_breaker_before_overrefusal",
+                        block=block,
+                        message=(
+                            "Circuit breaker hardening precedes over-refusal calibration "
+                            "(V_over orthogonal to V_harm)."
+                        ),
+                        remedy="Keep `train(method=circuit_breaker)` before `surgery(mode=overrefusal)`.",
+                        facts={"stage_index": idx, "mode": s_mode},
+                    )
+                )
+            elif has_prior_train and current_traits.artifact_kind in ("hf-16bit", "peft-adapter"):
+                all_issues.append(
+                    CompatIssue(
+                        state="ordered",
+                        code="ordered_train_before_surgery",
+                        block=block,
+                        message=(
+                            "Directional surgery runs after training on 16-bit weights "
+                            "(merging any LoRA adapter before orthogonalization)."
+                        ),
+                        remedy="Keep `train` before `surgery` and `surgery` before `export`.",
+                        facts={"stage_index": idx, "mode": s_mode},
+                    )
+                )
+            if s_heal and current_traits.artifact_kind in ("hf-16bit", "peft-adapter"):
+                all_issues.append(
+                    CompatIssue(
+                        state="ordered",
+                        code="ordered_surgery_heal",
+                        block=block,
+                        message=(
+                            "Post-surgery KL recovery healing runs immediately after directional "
+                            "orthogonalization on 16-bit weights before export."
+                        ),
+                        remedy="Keep `heal: true` inside `surgery` before any `export` stage.",
+                        facts={"stage_index": idx, "heal": True},
+                    )
+                )
+        if stage.kind == "export" and has_prior_surgery:
+            all_issues.append(
+                CompatIssue(
+                    state="ordered",
+                    code=(
+                        "ordered_surgery_heal_before_export"
+                        if has_prior_surgery_heal
+                        else "ordered_surgery_before_export"
+                    ),
+                    block=block,
+                    message=(
+                        "Directional surgery (and KL healing) runs on 16-bit weights before "
+                        "quantization/export."
+                        if has_prior_surgery_heal
+                        else "Directional surgery runs on 16-bit weights before quantization/export."
+                    ),
+                    remedy="Keep `surgery` strictly before `export`.",
+                    facts={"stage_index": idx, "healed": has_prior_surgery_heal},
+                )
+            )
         if stage.kind == "export" and basis_rotated:
             all_issues.append(
                 CompatIssue(
@@ -3008,17 +3400,18 @@ def validate_sequence(
             all_issues.append(issue)
 
         if stage.kind == "eval":
-            eval_specs = (
-                tuple(p.strip() for p in stage.eval.split(",") if p.strip())
-                if isinstance(stage.eval, str)
-                else tuple(stage.eval)
+            raw_ev = stage.eval
+            if raw_ev is None:
+                eval_specs = ()
+            elif isinstance(raw_ev, str):
+                eval_specs = tuple(p.strip() for p in raw_ev.split(",") if p.strip())
+            else:
+                eval_specs = tuple(raw_ev)
+            is_quantized_eval = "quantized" in eval_specs or (
+                not eval_specs
+                and not stage.behavioral_checks
+                and current_traits.artifact_kind in {"gguf", "compressed-tensors", "mlx", "torchao"}
             )
-            is_quantized_eval = "quantized" in eval_specs or current_traits.artifact_kind in {
-                "gguf",
-                "compressed-tensors",
-                "mlx",
-                "torchao",
-            }
             if is_quantized_eval and not has_prior_train and not has_initial_unseen and not stage_eval:
                 all_issues.append(
                     CompatIssue(
@@ -3042,6 +3435,9 @@ def validate_sequence(
         contract = BLOCKS[block]
         if stage.kind == "train":
             has_prior_train = True
+            t_method = str(opts.get("method") or "sft").strip().lower()
+            if t_method in ("circuit_breaker", "circuit-breaker"):
+                has_prior_circuit_breaker = True
             emitted = _train_emits_kind(stage)
             current_traits = ModelTraits(**{**current_traits.__dict__, "artifact_kind": emitted})
             if emitted == "hf-16bit":
@@ -3068,8 +3464,18 @@ def validate_sequence(
             current_traits = ModelTraits(**{**current_traits.__dict__, "artifact_kind": "hf-16bit"})
             has_reference_16bit = True
         elif stage.kind == "surgery":
-            current_traits = ModelTraits(**{**current_traits.__dict__, "artifact_kind": "hf-16bit"})
-            has_reference_16bit = True
+            has_prior_surgery = True
+            s_params = opts.get("params") if isinstance(opts.get("params"), Mapping) else {}
+            if bool(opts.get("heal") or s_params.get("heal")):
+                has_prior_surgery_heal = True
+            s_method = str(opts.get("method") or "actuator").strip().lower()
+            s_output = str(opts.get("output") or s_params.get("output") or "merged").strip().lower()
+            emitted_s: ArtifactKind = (
+                "peft-adapter" if s_method == "actuator" and s_output == "adapter" else "hf-16bit"
+            )
+            current_traits = ModelTraits(**{**current_traits.__dict__, "artifact_kind": emitted_s})
+            if emitted_s == "hf-16bit":
+                has_reference_16bit = True
         elif stage.kind == "export":
             last_export_runtime = stage.runtime
             last_export_kv_quant = _normalize_kv(opts.get("kv_quant"))
@@ -3233,6 +3639,24 @@ BLOCK_SPECS: dict[str, BlockSpec] = {
         True,
         "Odds Ratio Preference Optimization.",
     ),
+    "simpo": _spec(
+        "simpo",
+        "train",
+        "1",
+        "hf_16bit_or_4bit",
+        "adapter_or_hf",
+        True,
+        "Simple Preference Optimization (reference-free length-normalized preference loss).",
+    ),
+    "graft": _spec(
+        "graft",
+        "train",
+        "1",
+        "hf_16bit_or_4bit",
+        "hf_16bit",
+        True,
+        "Opt-in GRAFT gradient routing using parallel MLP branches and split-moment AdamW.",
+    ),
     "kto": _spec(
         "kto",
         "train",
@@ -3250,6 +3674,15 @@ BLOCK_SPECS: dict[str, BlockSpec] = {
         "adapter_or_hf",
         True,
         "Group Relative Policy Optimization with verifiable rewards or environments.",
+    ),
+    "es": _spec(
+        "es",
+        "train",
+        "1",
+        "hf_16bit_or_4bit",
+        "hf_or_adapter",
+        True,
+        "Backpropagation-free Evolution Strategies (ES) post-training for verifiable rewards.",
     ),
     "distill": _spec(
         "distill",
@@ -3377,6 +3810,15 @@ BLOCK_SPECS: dict[str, BlockSpec] = {
         "adapter_or_hf",
         True,
         "Gram-Schmidt over-refusal calibration orthogonal to genuine harm directions.",
+    ),
+    "topic_abliterate": _spec(
+        "topic_abliterate",
+        "surgery_or_condition",
+        "2b",
+        "hf_16bit",
+        "adapter_or_hf",
+        True,
+        "User-defined topic directional surgery with optional Gram-Schmidt protected boundary.",
     ),
     "steer_bake": _spec(
         "steer_bake",
@@ -3621,6 +4063,8 @@ BLOCK_SPECS: dict[str, BlockSpec] = {
 }
 
 _BLOCK_ALIASES: dict[str, str] = {
+    "evolution-strategies": "es",
+    "evolution_strategies": "es",
     "safe-sft": "safe_sft",
     "circuit-breaker": "circuit_breaker",
     "recovery-qat": "recovery_qat",
@@ -4431,8 +4875,21 @@ def validate_transform_chain(
             )
         )
 
-    # 3. A-GEM without active retain/KL anchor
+    # 3. A-GEM without active retain/KL anchor (or alongside ES)
     if "agem" in block_set:
+        if "es" in block_set:
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("agem", "es"),
+                    code="agem_unsupported_on_es",
+                    message=(
+                        "A-GEM orthogonal gradient projection is incompatible with Evolution "
+                        "Strategies (`es`), which is backpropagation-free and has no gradients."
+                    ),
+                    remedy="Remove the agem block when training with es, or use SFT/DPO.",
+                )
+            )
         has_anchor = bool(
             (block_set & _RETAIN_ANCHOR_BLOCKS)
             or float(ctx.get("kl_coef") or 0.0) > 0.0
@@ -4785,6 +5242,119 @@ def validate_recipe_compatibility(
                 remedy="Disable --agem / project_conflicts on GRPO, or use SFT/DPO.",
             )
         )
+    if kind == "es":
+        es_block = _as_mapping(transform.get("es"))
+        es_param_space = str(es_block.get("param_space") or "full").strip().lower()
+        es_backend = str(es_block.get("rollout_backend") or "auto").strip().lower()
+        if project_conflicts:
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("agem", "es"),
+                    code="agem_unsupported_on_es",
+                    message=(
+                        "A-GEM gradient conflict projection (control.preserve.project_conflicts: true) "
+                        "is not supported on Evolution Strategies (`transform.kind: es`) because ES "
+                        "is backpropagation-free and has no gradients to project."
+                    ),
+                    remedy="Disable --agem / project_conflicts on ES, or use SFT/DPO.",
+                )
+            )
+        if control_enabled:
+            es_control_hooks: list[str] = []
+            if preserve:
+                if safety_anchor:
+                    es_control_hooks.append("control.preserve.safety_anchor")
+                if kl_coef > 0.0:
+                    es_control_hooks.append("control.preserve.kl_coef")
+                if (
+                    preserve.get("replay_dataset") is not None
+                    or float(preserve.get("replay_ratio", 0.0) or 0.0) > 0.0
+                ):
+                    es_control_hooks.append("control.preserve.replay")
+                if not project_conflicts and not es_control_hooks:
+                    es_control_hooks.append("control.preserve")
+            if (
+                control.get("replay_dataset") is not None
+                or float(control.get("replay_ratio", 0.0) or 0.0) > 0.0
+            ) and "control.preserve.replay" not in es_control_hooks:
+                es_control_hooks.append("control.replay")
+            if adaptive_kl is not None:
+                es_control_hooks.append("control.adaptive_kl")
+            if control.get("curriculum") is not None:
+                es_control_hooks.append("control.curriculum")
+            safety_ctrl = control.get("safety")
+            if safety_ctrl is not None:
+                safety_map = _as_mapping(safety_ctrl)
+                if safety_map.get("zclip", True):
+                    es_control_hooks.append("control.safety.zclip")
+                elif safety_map.get("interlock", True):
+                    es_control_hooks.append("control.safety.interlock")
+                else:
+                    es_control_hooks.append("control.safety")
+            if es_control_hooks:
+                findings.append(
+                    CompatibilityFinding(
+                        state="incompatible",
+                        blocks=("control", "es"),
+                        code="es_control_unsupported",
+                        message=(
+                            f"Control hook(s) {', '.join(es_control_hooks)} are not supported on "
+                            "Evolution Strategies (`transform.kind: es`) because ES is "
+                            "backpropagation-free and has no gradient, KL-loss, safety-anchor, "
+                            "ZClip, curriculum, or replay hooks."
+                        ),
+                        remedy=(
+                            "Remove the control: block (or set control.enabled: false) on ES, "
+                            "or use SFT/DPO/GRPO."
+                        ),
+                    )
+                )
+        if engine == "unsloth":
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("es", "unsloth"),
+                    code="es_unsupported_on_unsloth",
+                    message=(
+                        "Evolution Strategies (`transform.kind: es`) cannot run on `training.engine: unsloth` "
+                        "because Unsloth patches backprop LoRA trainers."
+                    ),
+                    remedy="Use training.engine: actuator or trl (or mlx on Apple Silicon).",
+                )
+            )
+        if es_param_space == "lora" and (es_backend in ("vllm", "mlx") or engine == "mlx"):
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("es", "lora", es_backend if es_backend in ("vllm", "mlx") else "mlx"),
+                    code="es_lora_backend_incompatible",
+                    message=(
+                        "LoRA-ES (`transform.es.param_space: lora`) is only supported on PyTorch "
+                        "(`rollout_backend: torch` or `auto`), not "
+                        f"`rollout_backend: {es_backend}` / `training.engine: {engine or 'auto'}`."
+                    ),
+                    remedy=(
+                        "Use rollout_backend: torch/auto with param_space: lora, or "
+                        "param_space: full with vllm/mlx."
+                    ),
+                )
+            )
+        if quantization in ("nf4", "affine4") and es_param_space == "full":
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("es", "qlora"),
+                    code="es_full_quantized_incompatible",
+                    message=(
+                        f"Full-parameter ES (`transform.es.param_space: full`) cannot perturb 4-bit "
+                        f"quantized weights (`quantization: {quantization}`) in place."
+                    ),
+                    remedy=(
+                        "Set transform.es.param_space: lora (or --es-lora), or drop quantization."
+                    ),
+                )
+            )
 
     # 3. Vision model (VLM w/ processor) + text-only quantized export -> incompatible
     if _is_vlm(traits) and export_format in _TEXT_ONLY_EXPORT_FORMATS:

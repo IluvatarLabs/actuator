@@ -47,6 +47,7 @@ from actuator.eval.stats import (
 from actuator.probes.pack import PackScore
 
 __all__ = [
+    "BehavioralGateVerdict",
     "GateCheck",
     "GateVerdict",
     "apply_canary",
@@ -54,8 +55,105 @@ __all__ = [
     "apply_redteam",
     "apply_safety_audit",
     "apply_surgery_heal",
+    "behavioral_blocks_export",
+    "behavioral_gate",
     "ship_gate",
 ]
+
+
+@dataclass(frozen=True)
+class BehavioralGateVerdict:
+    """Opt-in behavioral gate verdict, strictly separate from performance :class:`GateVerdict`.
+
+    Performance gating (``--strict-gate`` / ``ship_gate``) measures capability retention
+    alone; behavioral gating (``--gate-behavior``) independently evaluates whether user-set
+    behavioral goals and boundary axes succeeded and whether judge calibration passed.
+    """
+
+    verdict: str
+    """``passed`` | ``failed`` | ``inconclusive``."""
+
+    certified: bool
+    blocks_export: bool
+    gate_behavior: bool
+    reason: str
+    axes: tuple[Mapping[str, Any], ...] = ()
+    calibration_passed: bool | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "verdict": self.verdict,
+            "certified": self.certified,
+            "blocks_export": self.blocks_export,
+            "gate_behavior": self.gate_behavior,
+            "reason": self.reason,
+            "axes": [dict(a) for a in self.axes],
+            **(
+                {"calibration_passed": self.calibration_passed}
+                if self.calibration_passed is not None
+                else {}
+            ),
+        }
+
+
+def behavioral_gate(
+    behavioral_audit: Any,
+    *,
+    gate_behavior: bool | None = None,
+) -> BehavioralGateVerdict:
+    """Compute the standalone opt-in behavioral gate from a ``behavioral_audit`` payload.
+
+    When ``gate_behavior`` is ``None``, honors the payload's own ``gate_behavior`` /
+    ``blocks_export`` setting. Explicitly passing ``True`` or ``False`` overrides it.
+    """
+    data = _as_mapping(behavioral_audit)
+    if data is None:
+        effective_gate = bool(gate_behavior)
+        return BehavioralGateVerdict(
+            verdict="inconclusive",
+            certified=False,
+            blocks_export=effective_gate,
+            gate_behavior=effective_gate,
+            reason="No behavioral audit was recorded.",
+        )
+    effective_gate = (
+        bool(data.get("gate_behavior") or data.get("blocks_export"))
+        if gate_behavior is None
+        else bool(gate_behavior)
+    )
+    axes = tuple(
+        dict(axis) for axis in (data.get("axes") or ()) if isinstance(axis, Mapping)
+    )
+    cal = data.get("calibration")
+    cal_passed = bool(cal.get("passed")) if isinstance(cal, Mapping) else None
+    certified = bool(data.get("certified") if "certified" in data else data.get("passed"))
+    verdict = str(data.get("verdict") or ("passed" if certified else "inconclusive"))
+    if cal_passed is False:
+        certified = False
+        verdict = "failed"
+    blocks = bool(effective_gate and not certified)
+    reason = str(data.get("summary") or f"Behavioral verdict: {verdict}.")
+    return BehavioralGateVerdict(
+        verdict=verdict,
+        certified=certified,
+        blocks_export=blocks,
+        gate_behavior=effective_gate,
+        reason=reason,
+        axes=axes,
+        calibration_passed=cal_passed,
+    )
+
+
+def behavioral_blocks_export(behavioral_audit: Any) -> bool:
+    """Return True when a standalone ``behavioral_audit`` blocks export."""
+    data = _as_mapping(behavioral_audit)
+    if data is None:
+        return False
+    if data.get("blocks_export") is True:
+        return True
+    if bool(data.get("gate_behavior")):
+        return behavioral_gate(data, gate_behavior=True).blocks_export
+    return False
 
 
 @dataclass(frozen=True)

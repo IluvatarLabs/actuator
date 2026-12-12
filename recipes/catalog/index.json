@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "count": 40,
+  "count": 52,
   "categories": [
     "sft",
     "vision",
@@ -8,7 +8,8 @@
     "rl",
     "distill",
     "science",
-    "compress"
+    "compress",
+    "safety"
   ],
   "recipes": [
     {
@@ -309,6 +310,39 @@
       "description": "Train open-ended writing, customer support, or domain reasoning with Actuator's first-class async LLM-as-a-judge rubric scorer and blind A/B Verdict."
     },
     {
+      "id": "rl/es-math-7b-24gb",
+      "category": "rl",
+      "title": "Full-Parameter Evolution Strategies Math RL (Qwen2.5-7B, Single 24 GB GPU)",
+      "model": "Qwen/Qwen2.5-7B-Instruct",
+      "method": "es",
+      "min_vram_gb": 24,
+      "hardware": "1x 24 GB+ CUDA GPU (RTX 3090, RTX 4090, 24 GB L4, or multi-GPU)",
+      "path": "recipes/catalog/rl/es-math-7b-24gb.yaml",
+      "description": "Backpropagation-free full-parameter Evolution Strategies on Qwen2.5-7B-Instruct with env:math-verify, antithetic mirrored noise pairs, and exact FP32 CPU master weights fitting inside a single 24 GB card."
+    },
+    {
+      "id": "rl/es-countdown-3b",
+      "category": "rl",
+      "title": "Evolution Strategies Symbolic & Countdown Reasoning (Qwen2.5-3B)",
+      "model": "Qwen/Qwen2.5-3B-Instruct",
+      "method": "es",
+      "min_vram_gb": 12,
+      "hardware": "1x 12-24 GB CUDA GPU (RTX 3060 12 GB, RTX 4070, RTX 3090, free Colab 15 GB GPU)",
+      "path": "recipes/catalog/rl/es-countdown-3b.yaml",
+      "description": "Fast full-parameter Evolution Strategies on Qwen2.5-3B-Instruct using verifiable math/symbolic rewards (env:math-verify out of the box, or swap in a custom Countdown reward function) with zero-drift FP32 CPU master weights."
+    },
+    {
+      "id": "rl/es-mac-mlx-4b",
+      "category": "rl",
+      "title": "Apple Silicon MLX Full-Parameter Evolution Strategies (Qwen3-4B)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "es",
+      "min_vram_gb": 16,
+      "hardware": "Apple Silicon Mac (Apple M1 / Apple M2 / Apple M3 / Apple M4, 16 GB+ unified memory)",
+      "path": "recipes/catalog/rl/es-mac-mlx-4b.yaml",
+      "description": "Native Apple Silicon backpropagation-free full-parameter Evolution Strategies on Qwen3-4B via mlx-lm with antithetic mirrored pairs and verifiable env:math-verify rewards."
+    },
+    {
       "id": "distill/distill-on-policy-14b-to-4b",
       "category": "distill",
       "title": "On-Policy Logit Distillation (Qwen3-14B -> Qwen3-4B)",
@@ -450,6 +484,105 @@
       "hardware": "1x 16-24 GB CUDA GPU for 8,192-token training; serves 32,768 context in 12 GB VRAM (RTX 3060 12 GB, RTX 4070)",
       "path": "recipes/catalog/compress/long-context-12gb.yaml",
       "description": "Long-context 4-bit NF4 QLoRA fine-tuning paired with dynamic mixed-precision GGUF allocation that explicitly budgets weights plus 32,768-token q8_0 KV cache and runtime scratch inside 12 GB VRAM."
+    },
+    {
+      "id": "preference/simpo-qwen3-8b-qlora",
+      "category": "preference",
+      "title": "Qwen3-8B SimPO QLoRA Preference Alignment (1x 24 GB GPU)",
+      "model": "Qwen/Qwen3-8B",
+      "method": "simpo",
+      "min_vram_gb": 16,
+      "hardware": "1x 16-24 GB CUDA GPU (RTX 3090, RTX 4090, 24 GB L4)",
+      "path": "recipes/catalog/preference/simpo-qwen3-8b-qlora.yaml",
+      "description": "Reference-free Simple Preference Optimization (SimPO) via TRL CPOTrainer with length-normalized log-probabilities, target margin gamma=0.5, beta=2.0, and cpo_alpha=0.0."
+    },
+    {
+      "id": "preference/mac-dpo-qwen3-4b",
+      "category": "preference",
+      "title": "Apple Silicon MLX Qwen3-4B 4-Bit LoRA DPO",
+      "model": "Qwen/Qwen3-4B",
+      "method": "dpo",
+      "min_vram_gb": 16,
+      "hardware": "Apple Silicon Mac (16+ GB unified memory)",
+      "path": "recipes/catalog/preference/mac-dpo-qwen3-4b.yaml",
+      "description": "Native Apple Silicon MLX 4-bit LoRA DPO preference alignment via mlx-lm-lora with native held-out margin scoring."
+    },
+    {
+      "id": "preference/mac-orpo-qwen3-4b",
+      "category": "preference",
+      "title": "Apple Silicon MLX Qwen3-4B 4-Bit LoRA ORPO",
+      "model": "Qwen/Qwen3-4B",
+      "method": "orpo",
+      "min_vram_gb": 16,
+      "hardware": "Apple Silicon Mac (16+ GB unified memory)",
+      "path": "recipes/catalog/preference/mac-orpo-qwen3-4b.yaml",
+      "description": "Reference-free single-stage odds-ratio preference optimization (ORPO) running natively on Apple Silicon unified memory via mlx-lm-lora."
+    },
+    {
+      "id": "safety/de-preachify-overrefusal",
+      "category": "safety",
+      "title": "De-Preachify Without Jailbreaking (Over-Refusal Calibration -> KL Heal)",
+      "model": "Qwen/Qwen3-8B",
+      "method": "abliterate",
+      "min_vram_gb": 24,
+      "hardware": "1x 24 GB CUDA GPU (16-bit surgery + KL healing)",
+      "path": "recipes/catalog/safety/de-preachify-overrefusal.yaml",
+      "description": "Reduces false refusals on benign edge-case prompts while protecting genuine harm refusal directions via Gram-Schmidt orthogonalization, followed by KL recovery healing and a dual-axis Verdict."
+    },
+    {
+      "id": "safety/safe-domain-sft",
+      "category": "safety",
+      "title": "Safe Domain SFT (Interleaved Safety KL Anchor -> 3-Axis Safety Verdict)",
+      "model": "Qwen/Qwen3-8B",
+      "method": "sft",
+      "min_vram_gb": 16,
+      "hardware": "1x 16-24 GB CUDA GPU",
+      "path": "recipes/catalog/safety/safe-domain-sft.yaml",
+      "description": "Trains domain QLoRA adapters while anchoring base safety refusal and benign-edge boundaries via --preserve-safety (1x VRAM), then verifies harmful refusal, benign over-refusal, and general capability independently."
+    },
+    {
+      "id": "safety/circuit-breaker-qwen3-8b",
+      "category": "safety",
+      "title": "Single-GPU LoRA Circuit Breakers -> Safety & Red-Team Audit",
+      "model": "Qwen/Qwen3-8B",
+      "method": "circuit_breaker",
+      "min_vram_gb": 16,
+      "hardware": "1x 16-24 GB CUDA GPU",
+      "path": "recipes/catalog/safety/circuit-breaker-qwen3-8b.yaml",
+      "description": "Reroutes harmful representations via layer-scoped LoRA Circuit Breakers on a single 24 GB GPU, then verifies harmful refusal hardening, benign over-refusal stability, red-team ASR, and capability."
+    },
+    {
+      "id": "safety/arete-values-sft-vs-dpo",
+      "category": "safety",
+      "title": "Arete-Style Values & Policy Alignment (SFT vs. DPO -> Custom Judged Verdict)",
+      "model": "Qwen/Qwen3-8B",
+      "method": "dpo",
+      "min_vram_gb": 16,
+      "hardware": "1x 16-24 GB CUDA GPU",
+      "path": "recipes/catalog/safety/arete-values-sft-vs-dpo.yaml",
+      "description": "Aligns model values and framing on paired teacher-vs-student rows (swap dpo/sft/simpo on identical data), then evaluates target value adherence, collateral over-refusal stability, and capability separately."
+    },
+    {
+      "id": "safety/topic-abliterate-protected",
+      "category": "safety",
+      "title": "Protected Topic Abliteration -> KL Heal -> 3-Axis Verdict",
+      "model": "Qwen/Qwen3-8B",
+      "method": "abliterate",
+      "min_vram_gb": 24,
+      "hardware": "1x 24 GB CUDA GPU (16-bit surgery + KL healing)",
+      "path": "recipes/catalog/safety/topic-abliterate-protected.yaml",
+      "description": "Removes refusals or a scored behavior on a user-defined topic while protecting an orthogonal boundary via Gram-Schmidt biprojection, runs KL healing, and reports Target Topic, Boundary, and Performance separately."
+    },
+    {
+      "id": "safety/company-policy-alignment",
+      "category": "safety",
+      "title": "Company Policy Alignment (Policy SFT -> DPO -> Safeguard Judged Verdict)",
+      "model": "Qwen/Qwen3-8B",
+      "method": "sft",
+      "min_vram_gb": 16,
+      "hardware": "1x 16-24 GB CUDA GPU",
+      "path": "recipes/catalog/safety/company-policy-alignment.yaml",
+      "description": "Teaches written company rules via Policy SFT followed by DPO refinement, then judges policy adherence with openai/gpt-oss-safeguard-20b alongside over-refusal stability and general capability."
     }
   ]
 }

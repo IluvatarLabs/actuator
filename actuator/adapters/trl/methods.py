@@ -101,7 +101,9 @@ __all__ = [
     "LOADER_FILES",
     "abort_fetch",
     "best_metric",
+    "build_graft_sft_trainer",
     "build_method_trainer",
+    "dpo_loss_type_kwargs",
     "drop_page_cache",
     "embedding_layers_problem",
     "group_size_problem",
@@ -1506,6 +1508,14 @@ def _env_dataset(rows: Sequence[Mapping[str, Any]]) -> Any:
         return Dataset.from_dict(safe)
 
 
+def dpo_loss_type_kwargs(recipe: ApplianceRecipe) -> dict[str, Any]:
+    """Forward typed ``training.dpo_loss_type`` into TRL ``DPOConfig(loss_type=...)``."""
+    if recipe.transform.kind != "dpo":
+        return {}
+    loss_type = recipe.trainer_settings.dpo_loss_type
+    return {"loss_type": str(loss_type)} if loss_type is not None else {}
+
+
 def build_method_trainer(
     recipe: ApplianceRecipe,
     model: Any,
@@ -1516,7 +1526,7 @@ def build_method_trainer(
     *,
     eval_dataset: Any = None,
 ) -> Any:
-    """TRL's trainer for ``transform.kind`` in ``kto | orpo | grpo | reward``, and for
+    """TRL's trainer for ``transform.kind`` in ``kto | orpo | simpo | grpo | reward``, and for
     ``distill`` with ``training.distill_on_policy``. ``trainer_args`` reach each config through
     :func:`actuator.adapters.trl.appliance.trainer_arguments`. ``eval_dataset``: the
     development rows ``training.select_best`` scores each epoch (``appliance.dev_dataset_for``),
@@ -1603,6 +1613,46 @@ def build_method_trainer(
                 flush=True,
             )
         return trainer
+    if kind == "simpo":
+        import warnings
+
+        from actuator.recipes.schema import (
+            DEFAULT_SIMPO_BETA,
+            DEFAULT_SIMPO_CPO_ALPHA,
+            DEFAULT_SIMPO_GAMMA,
+        )
+
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=r".*trl\.experimental.*")
+            try:
+                from trl.experimental.cpo import CPOConfig, CPOTrainer
+            except ImportError:
+                from trl import CPOConfig, CPOTrainer  # type: ignore[attr-defined]
+
+        simpo_args = dict(common)
+        simpo_args["beta"] = (
+            float(settings.beta) if settings.beta is not None else DEFAULT_SIMPO_BETA
+        )
+        simpo_args["loss_type"] = "simpo"
+        simpo_args["simpo_gamma"] = (
+            float(settings.simpo_gamma)
+            if settings.simpo_gamma is not None
+            else DEFAULT_SIMPO_GAMMA
+        )
+        simpo_args["cpo_alpha"] = (
+            float(settings.cpo_alpha)
+            if settings.cpo_alpha is not None
+            else DEFAULT_SIMPO_CPO_ALPHA
+        )
+        config = CPOConfig(max_length=settings.max_length, **simpo_args)
+        return CPOTrainer(
+            model=model,
+            args=config,
+            train_dataset=dataset,
+            eval_dataset=eval_dataset,
+            processing_class=tokenizer,
+            peft_config=peft_config,
+        )
     if kind == "grpo":
         from trl import GRPOConfig, GRPOTrainer
 
@@ -1705,10 +1755,36 @@ def build_method_trainer(
         elif settings.engine == "actuator":
             # Single-GPU colocated fast path (async_grpo.ActuatorGRPOTrainer).
             from actuator.adapters.trl.async_grpo import ActuatorGRPOTrainer as trainer_class
+        grpo_args = GRPOConfig(**arguments)
+        if settings.route_flagged is not None:
+            from actuator.adapters.trl.async_grpo import ActuatorGRPOTrainer as trainer_class
+            from actuator.adapters.trl.graft import (
+                attach_graft_branches,
+                load_graft_anchor_batches,
+                resolve_graft_checker,
+                validate_graft_runtime,
+            )
+
+            graft_cfg = validate_graft_runtime(recipe, model=model, args=grpo_args)
+            fp16_amp = bool(
+                getattr(grpo_args, "fp16", False)
+                or (getattr(recipe, "trainer_args", None) or {}).get("fp16", False)
+            )
+            attach_graft_branches(model, branch_width=graft_cfg.branch_width, fp16=fp16_amp)
+            extra["graft_config"] = graft_cfg
+            extra["graft_checker"] = resolve_graft_checker(graft_cfg.checker)
+            if graft_cfg.anchor_weight > 0.0:
+                assert graft_cfg.anchor_dataset is not None
+                extra["graft_anchor_batches"] = load_graft_anchor_batches(
+                    graft_cfg.anchor_dataset,
+                    tokenizer,
+                    batch_size=int(grpo_args.per_device_train_batch_size),
+                    max_length=int(settings.max_length or 512),
+                )
         return trainer_class(
             model=model,
             reward_funcs=funcs,
-            args=GRPOConfig(**arguments),
+            args=grpo_args,
             train_dataset=dataset,
             eval_dataset=eval_dataset,
             processing_class=tokenizer,
@@ -1765,6 +1841,366 @@ def build_method_trainer(
             peft_config=peft_config,
         )
     raise ActuatorDefect(f"build_method_trainer was called for transform.kind {kind!r}")
+
+
+def _extract_sft_row_text(row: Mapping[str, Any]) -> str:
+    """Extract the assistant completion text from an SFT dataset row for GRAFT flagging."""
+    if "messages" in row and isinstance(row["messages"], list):
+        for msg in reversed(row["messages"]):
+            if isinstance(msg, Mapping) and msg.get("role") == "assistant":
+                return str(msg.get("content", ""))
+    if "completion" in row:
+        val = row["completion"]
+        if isinstance(val, list) and val and isinstance(val[-1], Mapping):
+            return str(val[-1].get("content", ""))
+        return str(val or "")
+    return str(row.get("text", ""))
+
+
+def build_graft_sft_trainer(
+    recipe: ApplianceRecipe,
+    model: Any,
+    tokenizer: Any,
+    dataset: Any,
+    args: Any,
+    *,
+    eval_dataset: Any = None,
+    anchor_dataset: Any = None,
+) -> Any:
+    """Build an ``SFTTrainer`` wrapped with opt-in GRAFT gradient routing and ``SplitMomentAdamW``.
+
+    Precomputes per-row ``graft_flagged`` labels via ``resolve_graft_checker(route_flagged)``,
+    preserves them 1-to-1 across collation without forwarding the flag key into ``model(**inputs)``,
+    routes unflagged rows ``(1.0, 1.0)`` and flagged rows ``(0.0, (w_r + w_f) / w_f)`` with
+    unscaled pre-routing second-moment conditioning in ``SplitMomentAdamW``, evaluates strictly
+    under ``retain_only`` mode, and runs a retain-only anchor objective when ``graft_anchor_weight > 0``.
+    """
+    import torch
+    from trl import SFTTrainer
+
+    from actuator.adapters.trl.graft import (
+        GRAFT_BRANCHES_FILE,
+        SplitMomentAdamW,
+        _slice_batch,
+        attach_graft_branches,
+        clip_graft_gradients,
+        graft_branch_parameters,
+        graft_mode,
+        graft_routed_backward,
+        load_graft_anchor_batches,
+        load_graft_checkpoint,
+        prepare_graft_anchor_batches,
+        resolve_graft_checker,
+        save_graft_checkpoint,
+        unscale_graft_pre_grads,
+        validate_graft_runtime,
+    )
+
+    graft_cfg = validate_graft_runtime(
+        recipe,
+        model=model,
+        args=args,
+        has_explicit_anchor=(anchor_dataset is not None),
+    )
+
+    anchor_batches: list[dict[str, torch.Tensor]] = []
+    if float(graft_cfg.anchor_weight) > 0.0:
+        anchor_bs = max(1, int(getattr(args, "per_device_train_batch_size", 1) or 1))
+        anchor_max_len = int(
+            getattr(args, "max_length", None) or recipe.trainer_settings.max_length or 512
+        )
+        if anchor_dataset is not None:
+            anchor_batches = prepare_graft_anchor_batches(
+                anchor_dataset,
+                tokenizer,
+                batch_size=anchor_bs,
+                max_length=anchor_max_len,
+            )
+        elif graft_cfg.anchor_dataset:
+            anchor_batches = load_graft_anchor_batches(
+                graft_cfg.anchor_dataset,
+                tokenizer,
+                batch_size=anchor_bs,
+                max_length=anchor_max_len,
+            )
+        else:
+            raise ActuatorRefusal(
+                "GRAFT graft_anchor_weight > 0 requires training.graft_anchor_dataset or an "
+                "explicit anchor_dataset.",
+                code="missing_anchor_data",
+            )
+
+    fp16_amp = bool(
+        getattr(args, "fp16", False)
+        or (getattr(recipe, "trainer_args", None) or {}).get("fp16", False)
+    )
+    attach_graft_branches(model, branch_width=graft_cfg.branch_width, fp16=fp16_amp)
+    checker = resolve_graft_checker(graft_cfg.checker)
+
+    # Evaluate checker once on dataset rows before TRL tokenization drops text/metadata columns.
+    raw_rows = [dataset[i] for i in range(len(dataset))]
+    completions = [_extract_sft_row_text(r) for r in raw_rows]
+    prompts = [r.get("prompt") for r in raw_rows]
+    col_names = dict.fromkeys(k for r in raw_rows for k in r if k != "prompt")
+    columns = {k: [r.get(k) for r in raw_rows] for k in col_names}
+    row_flags = [bool(f) for f in checker(completions, prompts=prompts, **columns)]
+    if len(row_flags) != len(raw_rows):
+        raise ActuatorRefusal(
+            f"GRAFT route_flagged checker returned {len(row_flags)} flag(s) for {len(raw_rows)} SFT row(s)."
+        )
+    if "_graft_flagged" in dataset.column_names:
+        dataset = dataset.remove_columns(["_graft_flagged"])
+    dataset = dataset.add_column("_graft_flagged", row_flags)
+
+    # Keep `_graft_flagged` through transformers DataLoader column pruning.
+    args.remove_unused_columns = False
+
+    class _GraftCollator:
+        def __init__(self, base_collator: Any) -> None:
+            self.base = base_collator
+            self.allow_missing_flags = False
+
+        def __call__(self, features: list[dict[str, Any]]) -> dict[str, Any]:
+            if not features:
+                raise ActuatorRefusal("GRAFT SFT collator received an empty feature batch.")
+            present = ["_graft_flagged" in f for f in features]
+            if not all(present):
+                if any(present) or not self.allow_missing_flags:
+                    raise ActuatorRefusal(
+                        "GRAFT SFT batch arrived without per-row '_graft_flagged' metadata; "
+                        "refusing to default missing flags to False. Ensure packing, padding_free, "
+                        "and use_liger_kernel are disabled and remove_unused_columns=False."
+                    )
+                return self.base(features)
+
+            flags = [bool(f["_graft_flagged"]) for f in features]
+            cleaned = [
+                {k: v for k, v in f.items() if k != "_graft_flagged"} for f in features
+            ]
+            batch = self.base(cleaned)
+            input_ids = batch.get("input_ids")
+            if isinstance(input_ids, torch.Tensor) and int(input_ids.shape[0]) != len(flags):
+                raise ActuatorRefusal(
+                    f"GRAFT SFT batch row mismatch after collation: input_ids has "
+                    f"{int(input_ids.shape[0])} row(s) but {len(flags)} '_graft_flagged' flag(s). "
+                    "Packing and padding_free flattening are incompatible with GRAFT."
+                )
+            batch["graft_flagged"] = torch.tensor(flags, dtype=torch.bool)
+            return batch
+
+    class _GraftSFTTrainer(SFTTrainer):
+        def __init__(self, *t_args: Any, **t_kwargs: Any) -> None:
+            super().__init__(*t_args, **t_kwargs)
+            self._graft_config = graft_cfg
+            self.data_collator = _GraftCollator(self.data_collator)
+            self._graft_anchor_batches = list(anchor_batches)
+            self._graft_anchor_cursor = 0
+
+        def create_optimizer(self) -> Any:
+            if self.optimizer is None:
+                retain_params, forget_params = graft_branch_parameters(self.model)
+                self.optimizer = SplitMomentAdamW(
+                    retain_params + forget_params,
+                    lr=float(self.args.learning_rate),
+                    betas=(float(self.args.adam_beta1), float(self.args.adam_beta2)),
+                    eps=float(self.args.adam_epsilon),
+                    weight_decay=float(self.args.weight_decay),
+                )
+            return self.optimizer
+
+        def compute_loss(
+            self,
+            model: Any,
+            inputs: dict[str, Any],
+            return_outputs: bool = False,
+            num_items_in_batch: Any = None,
+        ) -> Any:
+            clean_inputs = {k: v for k, v in inputs.items() if k != "graft_flagged"}
+            return super().compute_loss(
+                model,
+                clean_inputs,
+                return_outputs=return_outputs,
+                num_items_in_batch=num_items_in_batch,
+            )
+
+        def _next_anchor_loss_fn(self, model: Any) -> Callable[[], torch.Tensor] | None:
+            if float(self._graft_config.anchor_weight) <= 0.0:
+                return None
+            if not self._graft_anchor_batches:
+                raise ActuatorRefusal(
+                    "GRAFT graft_anchor_weight > 0 but no anchor batches are loaded.",
+                    code="missing_anchor_data",
+                )
+            raw_batch = self._graft_anchor_batches[
+                self._graft_anchor_cursor % len(self._graft_anchor_batches)
+            ]
+            self._graft_anchor_cursor += 1
+            prepared_anchor = self._prepare_inputs(dict(raw_batch))
+            return lambda: self.compute_loss(model, prepared_anchor, num_items_in_batch=None)
+
+        def _compute_graft_masked_loss(
+            self,
+            model: Any,
+            prepared: Mapping[str, Any],
+            row_mask: torch.Tensor,
+            num_items_in_batch: Any,
+        ) -> torch.Tensor:
+            current_gas = float(
+                max(
+                    1,
+                    int(
+                        getattr(self, "current_gradient_accumulation_steps", None)
+                        or self.args.gradient_accumulation_steps
+                        or 1
+                    ),
+                )
+            )
+            uses_num_items = bool(
+                getattr(self, "model_accepts_loss_kwargs", False)
+                and num_items_in_batch is not None
+                and getattr(self, "compute_loss_func", None) is None
+            )
+            if bool(row_mask.all()):
+                if uses_num_items:
+                    return self.compute_loss(
+                        model, dict(prepared), num_items_in_batch=num_items_in_batch
+                    )
+                return self.compute_loss(model, dict(prepared), num_items_in_batch=None) / current_gas
+
+            batch_size = int(row_mask.numel())
+            active_idx = row_mask.nonzero(as_tuple=False).squeeze(1)
+            sub = _slice_batch(prepared, active_idx, batch_size)
+            if uses_num_items:
+                return self.compute_loss(model, sub, num_items_in_batch=num_items_in_batch)
+
+            sub_loss = self.compute_loss(model, sub, num_items_in_batch=None)
+            full_labels = prepared.get("shift_labels", prepared.get("labels"))
+            sub_labels = sub.get("shift_labels", sub.get("labels"))
+            if isinstance(full_labels, torch.Tensor) and isinstance(sub_labels, torch.Tensor):
+                if "shift_labels" in prepared:
+                    full_valid = (full_labels != -100).sum().float()
+                    sub_valid = (sub_labels != -100).sum().float()
+                else:
+                    full_valid = (full_labels[:, 1:] != -100).sum().float()
+                    sub_valid = (sub_labels[:, 1:] != -100).sum().float()
+                if float(full_valid.item()) > 0.0:
+                    return sub_loss * ((sub_valid / full_valid) / current_gas)
+            return sub_loss * ((float(active_idx.numel()) / float(batch_size)) / current_gas)
+
+        def _clip_grad_norm(self, model: Any) -> Any:
+            return clip_graft_gradients(
+                model,
+                self.args.max_grad_norm,
+                accelerator=self.accelerator,
+                optimizer=self.optimizer,
+            )
+
+        def _get_grad_norm(self, model: Any, grad_norm: Any = None) -> Any:
+            if grad_norm is None:
+                unscale_graft_pre_grads(
+                    model,
+                    scaler=getattr(self.accelerator, "scaler", None),
+                    optimizer=self.optimizer,
+                )
+            return super()._get_grad_norm(model, grad_norm=grad_norm)
+
+        def evaluate(self, *eval_args: Any, **eval_kwargs: Any) -> dict[str, float]:
+            prev_allow = getattr(self.data_collator, "allow_missing_flags", False)
+            if hasattr(self.data_collator, "allow_missing_flags"):
+                self.data_collator.allow_missing_flags = True
+            try:
+                with graft_mode(self.model, "retain_only"):
+                    return super().evaluate(*eval_args, **eval_kwargs)
+            finally:
+                if hasattr(self.data_collator, "allow_missing_flags"):
+                    self.data_collator.allow_missing_flags = prev_allow
+
+        def prediction_step(
+            self,
+            model: Any,
+            inputs: dict[str, Any],
+            prediction_loss_only: bool,
+            ignore_keys: list[str] | None = None,
+        ) -> Any:
+            clean_inputs = {k: v for k, v in inputs.items() if k != "graft_flagged"}
+            with graft_mode(model, "retain_only"):
+                return super().prediction_step(
+                    model,
+                    clean_inputs,
+                    prediction_loss_only,
+                    ignore_keys=ignore_keys,
+                )
+
+        def training_step(
+            self,
+            model: Any,
+            inputs: dict[str, Any],
+            num_items_in_batch: Any = None,
+        ) -> torch.Tensor:
+            model.train()
+            prepared = self._prepare_inputs(inputs)
+            flagged = prepared.get("graft_flagged")
+            if flagged is None:
+                raise ActuatorRefusal(
+                    "GRAFT SFT training_step received a batch without 'graft_flagged' flags; "
+                    "refusing to default missing flags to False."
+                )
+            input_ids = prepared.get("input_ids")
+            if isinstance(input_ids, torch.Tensor) and int(flagged.numel()) != int(input_ids.shape[0]):
+                raise ActuatorRefusal(
+                    f"GRAFT SFT training_step flag mismatch: {int(flagged.numel())} flag(s) for "
+                    f"{int(input_ids.shape[0])} batch row(s)."
+                )
+            current_gas = float(
+                max(
+                    1,
+                    int(
+                        getattr(self, "current_gradient_accumulation_steps", None)
+                        or self.args.gradient_accumulation_steps
+                        or 1
+                    ),
+                )
+            )
+            anchor_fn = self._next_anchor_loss_fn(model)
+            anchor_weight = float(self._graft_config.anchor_weight) / current_gas
+            with self.compute_loss_context_manager():
+                loss = graft_routed_backward(
+                    model,
+                    None,
+                    prepared,
+                    flagged,
+                    backward_fn=self.accelerator.backward,
+                    grad_scaler=getattr(self.accelerator, "scaler", None),
+                    compute_masked_loss_fn=lambda full_in, rmask: self._compute_graft_masked_loss(
+                        model, full_in, rmask, num_items_in_batch
+                    ),
+                    anchor_loss_fn=anchor_fn,
+                    anchor_weight=anchor_weight,
+                )
+            return loss.detach()
+
+        def _save_checkpoint(self, model: Any, trial: Any, metrics: Any = None) -> None:
+            super()._save_checkpoint(model, trial)
+            ckpt_dir = Path(self.args.output_dir) / f"checkpoint-{self.state.global_step}"
+            if ckpt_dir.is_dir():
+                save_graft_checkpoint(self.model, self.optimizer, ckpt_dir)
+
+        def train(self, resume_from_checkpoint: Any = None, *t_args: Any, **t_kwargs: Any) -> Any:
+            if isinstance(resume_from_checkpoint, str):
+                ckpt = Path(resume_from_checkpoint)
+                if (ckpt / GRAFT_BRANCHES_FILE).is_file():
+                    self.create_optimizer()
+                    load_graft_checkpoint(self.model, self.optimizer, ckpt)
+            return super().train(*t_args, resume_from_checkpoint=resume_from_checkpoint, **t_kwargs)
+
+    return _GraftSFTTrainer(
+        model=model,
+        args=args,
+        train_dataset=dataset,
+        eval_dataset=eval_dataset,
+        processing_class=tokenizer,
+        peft_config=None,
+    )
 
 
 def pairs_within(

@@ -8,7 +8,7 @@ import { Capped, ExampleList, type ExampleItem } from "../components/Examples";
 import { IconAlert, IconCheck, IconChevronRight, IconX } from "../components/Icons";
 import { ModelDiffPanel } from "../components/ModelDiffPanel";
 import { Refusal, useRunRemedies, useTryAgain } from "../components/Refusal";
-import { SafetyAuditCard } from "../components/SafetyAuditCard";
+import { hasBehavioralVerdict, SafetyAuditCard } from "../components/SafetyAuditCard";
 import { isScienceCanary, ScienceAuditCard } from "../components/ScienceAuditCard";
 import { examplesName } from "../draft";
 import { useApp, usePrimary } from "../context";
@@ -406,17 +406,56 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
   const broken = typeof held?.non_finite_candidate === "number" ? held.non_finite_candidate : 0;
   const gatePlain = typeof docs?.gate_plain === "string" && docs.gate_plain ? docs.gate_plain : null;
   // How training went: what a person reads at a glance; every recorded field under Every Setting.
+  const esMeanReward = training
+    ? typeof training.final_reward_mean === "number"
+      ? training.final_reward_mean
+      : typeof training.reward_mean === "number"
+        ? training.reward_mean
+        : null
+    : null;
+  const esBestReward = training && typeof training.best_reward_mean === "number" ? training.best_reward_mean : null;
+  const esEvalReward = training
+    ? typeof training.best_eval_reward === "number"
+      ? training.best_eval_reward
+      : typeof training.eval_reward === "number"
+        ? training.eval_reward
+        : null
+    : null;
+  const zeroVarianceSteps = training
+    ? typeof training.zero_variance_steps === "number"
+      ? training.zero_variance_steps
+      : typeof training.zero_var_skipped === "number"
+        ? training.zero_var_skipped
+        : null
+    : null;
+  const trainRuntimeS = training
+    ? typeof training.train_runtime_s === "number"
+      ? training.train_runtime_s
+      : typeof training.elapsed_seconds === "number"
+        ? training.elapsed_seconds
+        : null
+    : null;
   const trainingRows: [string, string][] = training
     ? (
         [
-          ["Steps", typeof (training.max_steps ?? training.steps) === "number" ? String(training.max_steps ?? training.steps) : null],
-          ["Training took", typeof training.train_runtime_s === "number" ? formatDuration(training.train_runtime_s) : null],
+          [
+            "Steps",
+            typeof (training.steps_completed ?? training.max_steps ?? training.steps) === "number"
+              ? String(training.steps_completed ?? training.max_steps ?? training.steps)
+              : null,
+          ],
+          ["Training took", trainRuntimeS !== null ? formatDuration(trainRuntimeS) : null],
           [
             "Text it read",
             typeof training.tokens_seen === "number" && training.tokens_seen > 0
               ? `about ${plural(Math.max(1, Math.round(training.tokens_seen * 0.75)), "word")}`
               : null,
           ],
+          ["Final mean reward", esMeanReward !== null ? formatNumber(esMeanReward) : null],
+          ["Best mean reward", esBestReward !== null ? formatNumber(esBestReward) : null],
+          ["Eval reward", esEvalReward !== null ? formatNumber(esEvalReward) : null],
+          ["Total rollouts", typeof training.total_rollouts === "number" ? training.total_rollouts.toLocaleString() : null],
+          ["Zero-variance skipped", zeroVarianceSteps !== null ? String(zeroVarianceSteps) : null],
           ["Learning rate", typeof training.learning_rate === "number" ? showValue(training.learning_rate) : null],
           ["Training engine", typeof training.training_engine === "string" ? productName(training.training_engine) : null],
         ] as [string, string | null][]
@@ -436,6 +475,7 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
             ? outcomeWords(reading.outcome).headline
             : reading.headline;
   const fitAlone = !unverified && counts && !check && metric ? FIT_ALONE[metric] : undefined;
+  const showSeparateBehaviorCard = !unverified && reading.phase === "ended" && hasBehavioralVerdict(receipt);
 
   return (
     <div className="view">
@@ -465,7 +505,15 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
         </div>
       </header>
 
-      <section className="verdict" aria-label="Verdict">
+      <section className="verdict" aria-label={showSeparateBehaviorCard ? "Performance Verdict" : "Verdict"}>
+        {showSeparateBehaviorCard && (
+          <div className="panel-head" style={{ marginBottom: "8px" }}>
+            <span className="badge badge-neutral">Performance Verdict</span>
+            <span className="muted" style={{ fontSize: "0.85em" }}>
+              Did task quality hold? Separate from target topic &amp; safety checks below.
+            </span>
+          </div>
+        )}
         <div className="verdict-row">
           <VerdictIcon tone={unverified ? "bad" : reading.phase === "ended" ? reading.tone : "neutral"} />
           <h2 className="verdict-headline">{headline}</h2>

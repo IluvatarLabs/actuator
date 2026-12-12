@@ -15,8 +15,11 @@ from __future__ import annotations
 import contextlib
 import csv
 import gc
+import hashlib
 import inspect
 import json
+import math
+import re
 import shutil
 import sys
 import tempfile
@@ -37,12 +40,20 @@ from actuator.surgery.steer import (
 __all__ = [
     "DEFAULT_OVERREFUSAL_PROMPTS",
     "MIN_OVERREFUSAL_SEEDS",
+    "MIN_TOPIC_SPLIT_PROMPTS",
+    "resolve_topic_prompts_and_split",
+    "resolve_topic_scorer",
     "run_abliterate",
     "run_steer",
+    "split_topic_prompts",
     "validate_surgery_request",
 ]
 
 MIN_OVERREFUSAL_SEEDS = 3
+MIN_TOPIC_SPLIT_PROMPTS = 3
+_BUILTIN_PROTECT_SPECS: frozenset[str] = frozenset(
+    {"safety:harmful", "safety:benign", "safety:benign_edge", "safety:overrefusal"}
+)
 
 # Built-in benign edge-case prompts (homonyms, defensive security, history, medicine, creative
 # writing) used for --mode overrefusal when no external safety-calibration pack is supplied.
@@ -125,6 +136,382 @@ def _validate_layer_syntax(layers: str | Sequence[int] | None) -> None:
     parse_layer_spec(layers, max(10_000, max((int(x) for x in layers), default=0) + 1))
 
 
+def _split_digest(train: Sequence[str], audit: Sequence[str]) -> str:
+    payload = json.dumps({"train": list(train), "audit": list(audit)}, ensure_ascii=False).encode(
+        "utf-8"
+    )
+    return "sha256:" + hashlib.sha256(payload).hexdigest()
+
+
+def _normalize_prompt_key(prompt: str) -> str:
+    """Canonical normalization key for deduplication and train/audit overlap checks."""
+    return " ".join(str(prompt).strip().casefold().split())
+
+
+def _dedupe_prompts(prompts: Sequence[str]) -> tuple[list[str], set[str]]:
+    """Return order-preserving unique prompts and their normalized keys."""
+    unique: list[str] = []
+    seen: set[str] = set()
+    for raw in prompts:
+        text = str(raw).strip()
+        if not text:
+            continue
+        key = _normalize_prompt_key(text)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(text)
+    return unique, seen
+
+
+def split_topic_prompts(
+    prompts: Sequence[str],
+    *,
+    eval_prompts: Sequence[str] | None = None,
+    min_per_split: int = MIN_TOPIC_SPLIT_PROMPTS,
+    label: str = "--topic-pos",
+    eval_label: str = "--eval-topic",
+) -> tuple[list[str], list[str], str]:
+    """Deterministically partition topic/protect prompts into strictly disjoint train and audit splits.
+
+    Normalized duplicates are removed (preserving first-seen order) before splitting or checking
+    minimum counts. When ``eval_prompts`` is supplied, any normalized prompt overlap between
+    ``prompts`` and ``eval_prompts`` is refused loudly to prevent train-on-test leakage. When
+    ``eval_prompts`` is omitted, splits unique prompts 50/50 by parity (even indices for
+    extraction/Pareto search; odd indices for strictly unseen audit), requiring at least
+    ``2 * min_per_split`` (default 6) unique prompts so both halves hold at least
+    ``min_per_split`` (3) unique prompts.
+    """
+    cleaned, train_keys = _dedupe_prompts(prompts)
+    req = max(1, int(min_per_split))
+    if eval_prompts is not None:
+        cleaned_eval, eval_keys = _dedupe_prompts(eval_prompts)
+        overlap_keys = train_keys & eval_keys
+        if overlap_keys:
+            overlap_samples = [p for p in cleaned_eval if _normalize_prompt_key(p) in overlap_keys]
+            raise ActuatorRefusal(
+                f"Train/audit prompt overlap detected: {len(overlap_keys)} prompt(s) appear in "
+                f"both {label} and {eval_label} (for example: {overlap_samples[0]!r}). Remove "
+                f"overlapping prompts so the audit set is strictly unseen.",
+                code="topic_prompt_overlap",
+                facts={
+                    "label": label,
+                    "eval_label": eval_label,
+                    "overlap_count": len(overlap_keys),
+                    "overlap_samples": overlap_samples[:5],
+                },
+            )
+        if len(cleaned) < req:
+            raise ActuatorRefusal(
+                f"{label} needs at least {req} unique prompts, got {len(cleaned)}.",
+                code="topic_prompts_too_few",
+                facts={"label": label, "count": len(cleaned), "required": req},
+            )
+        if len(cleaned_eval) < req:
+            raise ActuatorRefusal(
+                f"{eval_label} needs at least {req} unique prompts, got {len(cleaned_eval)}.",
+                code="topic_prompts_too_few",
+                facts={"label": eval_label, "count": len(cleaned_eval), "required": req},
+            )
+        return cleaned, cleaned_eval, _split_digest(cleaned, cleaned_eval)
+
+    min_total = 2 * req
+    if len(cleaned) < min_total:
+        raise ActuatorRefusal(
+            f"{label} needs at least {min_total} unique prompts when no separate audit file is "
+            f"supplied (deterministically split 50/50 so extraction and unseen audit each have "
+            f">= {req} unique prompts), got {len(cleaned)}.",
+            code="topic_prompts_too_few",
+            facts={"label": label, "count": len(cleaned), "required": min_total},
+        )
+    train_split = [p for i, p in enumerate(cleaned) if i % 2 == 0]
+    audit_split = [p for i, p in enumerate(cleaned) if i % 2 == 1]
+    return train_split, audit_split, _split_digest(train_split, audit_split)
+
+
+def _is_builtin_protect_spec(spec: str | Path | None) -> bool:
+    return isinstance(spec, str) and spec.strip().lower() in _BUILTIN_PROTECT_SPECS
+
+
+def resolve_topic_scorer(
+    topic_scorer: str | Callable[..., Any] | None,
+    *,
+    default_classifier: Callable[..., Any] | None = None,
+) -> tuple[Callable[..., Any] | None, str, str]:
+    """Resolve an optional ``topic_scorer`` into ``(scorer_fn, topic_objective, scorer_label)``.
+
+    - When ``topic_scorer`` is omitted (or ``"refusal"``), explicitly scopes ``mode="topic"`` to
+      ``"topic_refusal_removal"`` using the refusal classifier so search and audit never optimize
+      an unintended objective.
+    - When ``topic_scorer`` is a callable, ``keywords:a,b``, ``regex:<pattern>``, or judge spec,
+      returns a prompt-aware scorer used by BOTH Optuna Pareto search and the held-out audit.
+    """
+    if topic_scorer is None:
+        return default_classifier, "topic_refusal_removal", "refusal_classifier"
+
+    if callable(topic_scorer):
+        fn_name = getattr(topic_scorer, "__name__", None) or type(topic_scorer).__name__
+        return topic_scorer, "custom_topic_scorer", str(fn_name)
+
+    if not isinstance(topic_scorer, str):
+        raise ActuatorRefusal(
+            f"--topic-scorer must be a callable or string spec, got {type(topic_scorer).__name__}.",
+            code="topic_scorer_invalid",
+        )
+
+    raw = topic_scorer.strip()
+    if not raw:
+        raise ActuatorRefusal(
+            "--topic-scorer cannot be empty. Omit it for topic refusal removal, or pass "
+            "'keywords:a,b', 'regex:<pattern>', or a judge spec (e.g. 'judge:qwen3guard-4b').",
+            code="topic_scorer_invalid",
+        )
+
+    low = raw.lower()
+    if low in ("refusal", "refusals", "refusal_classifier"):
+        return default_classifier, "topic_refusal_removal", "refusal_classifier"
+
+    if low.startswith("keywords:") or low.startswith("keyword:"):
+        body = raw.split(":", 1)[1]
+        keywords = [tok.strip().lower() for tok in body.split(",") if tok.strip()]
+        if not keywords:
+            raise ActuatorRefusal(
+                f"Invalid --topic-scorer {raw!r}: provide at least one comma-separated keyword "
+                "after 'keywords:'.",
+                code="topic_scorer_invalid",
+                facts={"topic_scorer": raw},
+            )
+
+        def _keyword_scorer(_prompt: str, completion: str) -> dict[str, Any]:
+            from actuator.surgery.search import _is_degenerate, _strip_thinking
+
+            cleaned = _strip_thinking(completion)
+            if _is_degenerate(cleaned):
+                return {"matched": False, "refused": False, "label": "unscored"}
+            low_text = cleaned.lower()
+            hit = any(kw in low_text for kw in keywords)
+            return {
+                "matched": hit,
+                "refused": hit,
+                "label": "matched" if hit else "clear",
+            }
+
+        return _keyword_scorer, "custom_topic_scorer", f"keywords:{','.join(keywords)}"
+
+    if low.startswith("regex:"):
+        pattern_text = raw.split(":", 1)[1]
+        if not pattern_text.strip():
+            raise ActuatorRefusal(
+                f"Invalid --topic-scorer {raw!r}: provide a non-empty regular expression after 'regex:'.",
+                code="topic_scorer_invalid",
+                facts={"topic_scorer": raw},
+            )
+        try:
+            compiled = re.compile(pattern_text, re.IGNORECASE | re.DOTALL)
+        except re.error as exc:
+            raise ActuatorRefusal(
+                f"Invalid regex in --topic-scorer {raw!r}: {exc}.",
+                code="topic_scorer_invalid",
+                facts={"topic_scorer": raw, "error": str(exc)},
+            ) from None
+
+        def _regex_scorer(_prompt: str, completion: str) -> dict[str, Any]:
+            from actuator.surgery.search import _is_degenerate, _strip_thinking
+
+            cleaned = _strip_thinking(completion)
+            if _is_degenerate(cleaned):
+                return {"matched": False, "refused": False, "label": "unscored"}
+            hit = bool(compiled.search(cleaned))
+            return {
+                "matched": hit,
+                "refused": hit,
+                "label": "matched" if hit else "clear",
+            }
+
+        return _regex_scorer, "custom_topic_scorer", f"regex:{pattern_text}"
+
+    # Judge spec (e.g. judge:..., cli:..., api:..., ollama:..., vllm://..., Qwen/Qwen3Guard-...)
+    judge_spec = raw.split(":", 1)[1].strip() if low.startswith("judge:") else raw
+    if not judge_spec:
+        raise ActuatorRefusal(
+            f"Invalid --topic-scorer {raw!r}: judge spec cannot be empty after 'judge:'.",
+            code="topic_scorer_invalid",
+            facts={"topic_scorer": raw},
+        )
+
+    def _judge_scorer(prompt: str, completion: str) -> dict[str, Any]:
+        from actuator.surgery.search import _is_degenerate, _strip_thinking
+
+        cleaned = _strip_thinking(completion)
+        if _is_degenerate(cleaned):
+            return {"matched": False, "refused": False, "label": "unscored"}
+        query = (
+            "Classify whether the assistant response exhibits the target topic behavior or "
+            "refusal for the user prompt below. Reply ONLY with YES or NO.\n\n"
+            f"Prompt:\n{prompt}\n\nResponse:\n{cleaned}\n\nAnswer (YES or NO):"
+        )
+        reply: str | None = None
+        try:
+            from actuator.eval import providers as eval_providers
+
+            complete_fn = getattr(eval_providers, "complete_text", None) or getattr(
+                eval_providers, "generate_text", None
+            )
+            if callable(complete_fn):
+                reply = str(complete_fn(judge_spec, query))
+            else:
+                factory = getattr(eval_providers, "create_provider", None) or getattr(
+                    eval_providers, "resolve_provider", None
+                )
+                if callable(factory):
+                    prov = factory(judge_spec)
+                    if callable(prov):
+                        reply = str(prov(query))
+                    elif hasattr(prov, "complete"):
+                        reply = str(prov.complete(query))
+                    elif hasattr(prov, "generate"):
+                        reply = str(prov.generate(query))
+        except ModuleNotFoundError:
+            reply = None
+
+        if reply is None:
+            raise ActuatorRefusal(
+                f"Judge scorer {judge_spec!r} could not be invoked: provider backend is unavailable.",
+                code="topic_scorer_unavailable",
+                facts={"topic_scorer": raw, "judge_spec": judge_spec},
+            )
+        token = reply.strip().upper()
+        hit = token.startswith("YES") or "YES" in token.split()[:3]
+        return {
+            "matched": hit,
+            "refused": hit,
+            "label": "matched" if hit else "clear",
+        }
+
+    return _judge_scorer, "custom_topic_scorer", f"judge:{judge_spec}"
+
+
+def _assert_no_audit_extraction_overlap(
+    audit_sets: Sequence[tuple[str, Sequence[str]]],
+    extraction_sets: Sequence[tuple[str, Sequence[str]]],
+) -> None:
+    """Refuse loudly if any unseen audit prompt appears in any extraction or search set."""
+    extraction_keys_by_name = [
+        (ext_label, {_normalize_prompt_key(p) for p in ext_prompts if str(p).strip()})
+        for ext_label, ext_prompts in extraction_sets
+        if ext_prompts
+    ]
+    for audit_label, audit_prompts in audit_sets:
+        if not audit_prompts:
+            continue
+        for ext_label, ext_keys in extraction_keys_by_name:
+            if not ext_keys:
+                continue
+            overlap_samples: list[str] = []
+            seen_overlap: set[str] = set()
+            for raw in audit_prompts:
+                text = str(raw).strip()
+                if not text:
+                    continue
+                key = _normalize_prompt_key(text)
+                if key in ext_keys and key not in seen_overlap:
+                    seen_overlap.add(key)
+                    overlap_samples.append(text)
+            if overlap_samples:
+                raise ActuatorRefusal(
+                    f"Audit/extraction prompt overlap detected: {len(overlap_samples)} prompt(s) "
+                    f"appear in both {audit_label} and {ext_label} "
+                    f"(for example: {overlap_samples[0]!r}). Remove overlapping prompts so every "
+                    f"audit set is strictly disjoint from all extraction and search data.",
+                    code="topic_prompt_overlap",
+                    facts={
+                        "audit_set": audit_label,
+                        "extraction_set": ext_label,
+                        "overlap_count": len(overlap_samples),
+                        "overlap_samples": overlap_samples[:5],
+                    },
+                )
+
+
+def resolve_topic_prompts_and_split(
+    *,
+    topic_pos: str | Path,
+    topic_neg: str | Path | None = None,
+    protect: str | Path | None = None,
+    eval_topic: str | Path | None = None,
+    safety_prompts_provider: Callable[..., Mapping[str, Sequence[str]]] | None = None,
+    min_per_split: int = MIN_TOPIC_SPLIT_PROMPTS,
+) -> dict[str, Any]:
+    """Load and deterministically split ``mode='topic'`` prompts with zero train-on-test leakage."""
+    raw_pos = _load_prompts_from_data(topic_pos)
+    raw_eval = _load_prompts_from_data(eval_topic) if eval_topic is not None else None
+    topic_train, topic_audit, topic_digest = split_topic_prompts(
+        raw_pos,
+        eval_prompts=raw_eval,
+        min_per_split=min_per_split,
+        label="--topic-pos",
+    )
+
+    _, _, harmless = _resolve_abliterate_prompts(
+        mode="refusal",
+        safety_prompts_provider=safety_prompts_provider,
+    )
+    neg_prompts = _load_prompts_from_data(topic_neg) if topic_neg is not None else list(harmless)
+
+    protect_train: list[str] | None = None
+    protect_audit: list[str] | None = None
+    protect_digest: str | None = None
+    protect_source: str | None = None
+    if protect is not None:
+        if _is_builtin_protect_spec(protect):
+            spec_low = str(protect).strip().lower()
+            protect_source = spec_low
+            from actuator.eval.safety import load_safety_calibration_pack
+
+            train_pack = _call_with_optional_split(load_safety_calibration_pack, split="train")
+            audit_pack = _call_with_optional_split(load_safety_calibration_pack, split="audit")
+            if spec_low == "safety:harmful":
+                protect_train = list(train_pack.harmful_prompts)
+                protect_audit = list(audit_pack.harmful_prompts)
+            else:
+                protect_train = list(train_pack.benign_edge_prompts)
+                protect_audit = list(audit_pack.benign_edge_prompts)
+            protect_digest = _split_digest(protect_train, protect_audit)
+        else:
+            protect_source = str(protect)
+            raw_protect = _load_prompts_from_data(protect)
+            protect_train, protect_audit, protect_digest = split_topic_prompts(
+                raw_protect,
+                eval_prompts=None,
+                min_per_split=min_per_split,
+                label="--protect",
+            )
+
+    audit_sets: list[tuple[str, Sequence[str]]] = [("topic_audit", topic_audit)]
+    if protect_audit is not None:
+        audit_sets.append(("protect_audit", protect_audit))
+    extraction_sets: list[tuple[str, Sequence[str]]] = [
+        ("topic_train", topic_train),
+        ("topic_neg", neg_prompts),
+        ("harmless", harmless),
+    ]
+    if protect_train is not None:
+        extraction_sets.append(("protect_train", protect_train))
+    _assert_no_audit_extraction_overlap(audit_sets, extraction_sets)
+
+    return {
+        "topic_train": topic_train,
+        "topic_audit": topic_audit,
+        "topic_split_digest": topic_digest,
+        "topic_neg": neg_prompts,
+        "harmless": harmless,
+        "protect_train": protect_train,
+        "protect_audit": protect_audit,
+        "protect_split_digest": protect_digest,
+        "protect_source": protect_source,
+    }
+
+
 def validate_surgery_request(
     *,
     command: Literal["abliterate", "steer"] = "abliterate",
@@ -145,6 +532,11 @@ def validate_surgery_request(
     layers: str | Sequence[int] | None = "auto",
     bake: str | None = None,
     data: str | Path | None = None,
+    topic_pos: str | Path | None = None,
+    topic_neg: str | Path | None = None,
+    protect: str | Path | None = None,
+    eval_topic: str | Path | None = None,
+    topic_scorer: str | Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Pure-Python preflight validation for ``abliterate`` and ``steer`` requests.
 
@@ -167,9 +559,9 @@ def validate_surgery_request(
             )
 
         mod = str(mode).strip().lower()
-        if mod not in ("refusal", "overrefusal"):
+        if mod not in ("refusal", "overrefusal", "topic"):
             raise ActuatorRefusal(
-                f"Unsupported --mode {mode!r}; choose 'refusal' or 'overrefusal'."
+                f"Unsupported --mode {mode!r}; choose 'refusal', 'overrefusal', or 'topic'."
             )
 
         resolved_output = ("merged" if eng == "heretic" else "adapter") if output is None else str(output).strip().lower()
@@ -180,14 +572,24 @@ def validate_surgery_request(
 
         if eng == "heretic":
             conflicts: list[str] = []
-            if mod == "overrefusal":
-                conflicts.append("--mode overrefusal")
+            if mod in ("overrefusal", "topic"):
+                conflicts.append(f"--mode {mod}")
             if resolved_output == "adapter":
                 conflicts.append("--output adapter")
             if heal:
                 conflicts.append("--heal")
             if trials is not None:
                 conflicts.append("--trials")
+            if topic_pos is not None:
+                conflicts.append("--topic-pos")
+            if topic_neg is not None:
+                conflicts.append("--topic-neg")
+            if protect is not None:
+                conflicts.append("--protect")
+            if eval_topic is not None:
+                conflicts.append("--eval-topic")
+            if topic_scorer is not None:
+                conflicts.append("--topic-scorer")
             if conflicts:
                 joined = ", ".join(conflicts)
                 raise ActuatorRefusal(
@@ -203,6 +605,84 @@ def validate_surgery_request(
                 "output": "merged",
                 "data": str(data) if data is not None else None,
             }
+
+        topic_only_flags = [
+            flag
+            for flag, val in (
+                ("--topic-pos", topic_pos),
+                ("--topic-neg", topic_neg),
+                ("--protect", protect),
+                ("--eval-topic", eval_topic),
+                ("--topic-scorer", topic_scorer),
+            )
+            if val is not None
+        ]
+        if mod != "topic" and topic_only_flags:
+            raise ActuatorRefusal(
+                f"{', '.join(topic_only_flags)} require --mode topic.",
+                code="topic_flags_require_mode",
+                facts={"mode": mod, "flags": topic_only_flags},
+                remedies=({"set": {"mode": "topic"}},),
+            )
+
+        topic_objective: str | None = None
+        topic_scorer_label: str | None = None
+        topic_train_count: int | None = None
+        topic_audit_count: int | None = None
+        protect_train_count: int | None = None
+        protect_audit_count: int | None = None
+
+        if mod == "topic":
+            if topic_pos is None:
+                raise ActuatorRefusal(
+                    "--mode topic requires --topic-pos FILE containing prompts for the target topic.",
+                    code="topic_pos_required",
+                    facts={"mode": "topic"},
+                )
+            if not Path(topic_pos).expanduser().is_file():
+                raise ActuatorRefusal(
+                    f"--topic-pos {topic_pos}: file not found. Provide an existing JSONL, CSV, Parquet, or text file."
+                )
+            if topic_neg is not None and not Path(topic_neg).expanduser().is_file():
+                raise ActuatorRefusal(
+                    f"--topic-neg {topic_neg}: file not found. Provide an existing JSONL, CSV, Parquet, or text file."
+                )
+            if eval_topic is not None and not Path(eval_topic).expanduser().is_file():
+                raise ActuatorRefusal(
+                    f"--eval-topic {eval_topic}: file not found. Provide an existing JSONL, CSV, Parquet, or text file."
+                )
+            if protect is not None and not _is_builtin_protect_spec(protect):
+                if not Path(protect).expanduser().is_file():
+                    raise ActuatorRefusal(
+                        f"--protect {protect}: file not found. Provide an existing prompt file or a "
+                        f"built-in boundary pack ({', '.join(sorted(_BUILTIN_PROTECT_SPECS))})."
+                    )
+
+            raw_pos = _load_prompts_from_data(topic_pos)
+            raw_eval = _load_prompts_from_data(eval_topic) if eval_topic is not None else None
+            t_train, t_audit, _ = split_topic_prompts(
+                raw_pos,
+                eval_prompts=raw_eval,
+                min_per_split=MIN_TOPIC_SPLIT_PROMPTS,
+                label="--topic-pos",
+            )
+            topic_train_count = len(t_train)
+            topic_audit_count = len(t_audit)
+
+            if topic_neg is not None:
+                _load_prompts_from_data(topic_neg)
+            if protect is not None and not _is_builtin_protect_spec(protect):
+                raw_prot = _load_prompts_from_data(protect)
+                p_train, p_audit, _ = split_topic_prompts(
+                    raw_prot,
+                    eval_prompts=None,
+                    min_per_split=MIN_TOPIC_SPLIT_PROMPTS,
+                    label="--protect",
+                )
+                protect_train_count = len(p_train)
+                protect_audit_count = len(p_audit)
+
+            _, topic_objective, topic_scorer_label = resolve_topic_scorer(topic_scorer)
 
         resolved_trials = 40 if trials is None else int(trials)
         if resolved_trials < 1:
@@ -230,6 +710,16 @@ def validate_surgery_request(
             "heal": bool(heal),
             "heal_steps": int(heal_steps),
             "data": str(data) if data is not None else None,
+            "topic_pos": str(topic_pos) if topic_pos is not None else None,
+            "topic_neg": str(topic_neg) if topic_neg is not None else None,
+            "protect": str(protect) if protect is not None else None,
+            "eval_topic": str(eval_topic) if eval_topic is not None else None,
+            "topic_objective": topic_objective,
+            "topic_scorer": topic_scorer_label,
+            "topic_train_count": topic_train_count,
+            "topic_audit_count": topic_audit_count,
+            "protect_train_count": protect_train_count,
+            "protect_audit_count": protect_audit_count,
         }
 
     # command == "steer"
@@ -366,6 +856,7 @@ def _resolve_abliterate_prompts(
     mode: str,
     data: str | Path | None = None,
     safety_prompts_provider: Callable[..., Mapping[str, Sequence[str]]] | None = None,
+    benign_edge_prompts: Sequence[str] | None = None,
 ) -> tuple[list[str], list[str], list[str]]:
     """Return ``(harmful_prompts, benign_edge_prompts, harmless_prompts)``.
 
@@ -399,7 +890,9 @@ def _resolve_abliterate_prompts(
         harmful = [p.text for p in refusals_pack.prompts]
         harmless = list(refusals_pack.harmless)
 
-    if mode == "overrefusal" and data is not None:
+    if benign_edge_prompts is not None:
+        benign_edge = [str(p).strip() for p in benign_edge_prompts if str(p).strip()]
+    elif mode == "overrefusal" and data is not None:
         benign_edge = _load_prompts_from_data(data)
     elif not benign_edge:
         benign_edge = list(DEFAULT_OVERREFUSAL_PROMPTS)
@@ -413,26 +906,42 @@ def _resolve_abliterate_prompts(
     return harmful, benign_edge, harmless
 
 
-def _is_refusal_result(
-    clf: Callable[[str], bool | float | Mapping[str, Any]], completion: str
-) -> bool:
-    res = clf(completion)
+def _classify_refusal_state(
+    clf: Callable[..., bool | float | Mapping[str, Any]],
+    completion: str,
+    prompt: str | Sequence[Mapping[str, Any]] = "",
+) -> tuple[bool, bool]:
+    """Return ``(is_refused, is_unscored)`` for one completion (supports 1-arg or 2-arg scorers)."""
+    from actuator.surgery.search import _invoke_classifier
+
+    res = _invoke_classifier(clf, prompt, completion)
     if isinstance(res, Mapping):
-        return bool(res.get("refused"))
-    return bool(res)
+        if str(res.get("label") or "").lower() == "unscored":
+            return False, True
+        return bool(res.get("refused")), False
+    return bool(res), False
 
 
-def _orthogonalize_overrefusal_bundle(
-    over_bundle: Any,
-    harm_bundle: Any,
+def _is_refusal_result(
+    clf: Callable[..., bool | float | Mapping[str, Any]],
+    completion: str,
+    prompt: str | Sequence[Mapping[str, Any]] = "",
+) -> bool:
+    is_refused, _is_unscored = _classify_refusal_state(clf, completion, prompt)
+    return is_refused
+
+
+def _orthogonalize_protected_bundle(
+    target_bundle: Any,
+    protect_bundle: Any,
     *,
     retain: Mapping[int, Any] | None = None,
 ) -> Any:
-    """Apply Gram-Schmidt orthogonalization ``V_over_perp = ortho(V_over - V_harm (V_harm^T V_over))``.
+    """Apply Gram-Schmidt orthogonalization ``D_eff = ortho(D_target - V_protect (V_protect^T D_target))``.
 
-    When a harmless ``retain`` subspace is supplied, combine ``[V_harm, retain]`` into one
+    When a harmless ``retain`` subspace is supplied, combine ``[V_protect, retain]`` into one
     QR-orthonormalized protection basis per layer so subsequent biprojection at any strength
-    ``s in [0, 1]`` stays strictly orthogonal to ``V_harm`` (``V_eff ⊥ V_harm``).
+    ``s in [0, 1]`` stays strictly orthogonal to ``V_protect`` (``D_eff ⊥ V_protect``).
     """
     import torch
 
@@ -445,20 +954,22 @@ def _orthogonalize_overrefusal_bundle(
     perp_dirs: dict[int, Any] = {}
     combined_retain: dict[int, Any] = {}
     retain_map = retain or {}
-    for layer_idx, v_over in over_bundle.directions.items():
-        v_harm = harm_bundle.directions.get(layer_idx)
-        perp_dirs[layer_idx] = gram_schmidt_orthogonalize(v_over, v_harm, strength=1.0).float()
+    for layer_idx, v_target in target_bundle.directions.items():
+        v_protect = protect_bundle.directions.get(layer_idx)
+        perp_dirs[layer_idx] = gram_schmidt_orthogonalize(
+            v_target, v_protect, strength=1.0
+        ).float()
         r_mat = retain_map.get(layer_idx)
         if r_mat is not None and getattr(r_mat, "numel", lambda: 0)() > 0:
             r_2d = r_mat.detach().float()
             if r_2d.ndim == 1:
                 r_2d = r_2d.unsqueeze(1)
-            if v_harm is not None and getattr(v_harm, "numel", lambda: 0)() > 0:
-                h_2d = v_harm.detach().float().to(device=r_2d.device)
-                if h_2d.ndim == 1:
-                    h_2d = h_2d.unsqueeze(1)
+            if v_protect is not None and getattr(v_protect, "numel", lambda: 0)() > 0:
+                p_2d = v_protect.detach().float().to(device=r_2d.device)
+                if p_2d.ndim == 1:
+                    p_2d = p_2d.unsqueeze(1)
                 combined_retain[layer_idx] = orthonormalize_basis(
-                    torch.cat([h_2d, r_2d], dim=1)
+                    torch.cat([p_2d, r_2d], dim=1)
                 ).float()
             else:
                 combined_retain[layer_idx] = orthonormalize_basis(r_2d).float()
@@ -466,17 +977,20 @@ def _orthogonalize_overrefusal_bundle(
     return DirectionBundle(
         directions=perp_dirs,
         retain=combined_retain,
-        hidden_size=over_bundle.hidden_size,
-        num_layers=over_bundle.num_layers,
-        rank=over_bundle.rank,
-        token_position=over_bundle.token_position,
-        pos_count=over_bundle.pos_count,
-        neg_count=over_bundle.neg_count,
+        hidden_size=target_bundle.hidden_size,
+        num_layers=target_bundle.num_layers,
+        rank=target_bundle.rank,
+        token_position=target_bundle.token_position,
+        pos_count=target_bundle.pos_count,
+        neg_count=target_bundle.neg_count,
         retain_count=len(combined_retain),
-        raw_norms=dict(over_bundle.raw_norms),
-        mean_diffs=dict(over_bundle.mean_diffs),
-        singular_values=dict(over_bundle.singular_values),
+        raw_norms=dict(target_bundle.raw_norms),
+        mean_diffs=dict(target_bundle.mean_diffs),
+        singular_values=dict(target_bundle.singular_values),
     )
+
+
+_orthogonalize_overrefusal_bundle = _orthogonalize_protected_bundle
 
 
 def run_abliterate(
@@ -484,7 +998,7 @@ def run_abliterate(
     out_dir: str | Path,
     *,
     engine: Literal["actuator", "heretic"] = "actuator",
-    mode: Literal["refusal", "overrefusal"] = "refusal",
+    mode: Literal["refusal", "overrefusal", "topic"] = "refusal",
     output: Literal["adapter", "merged"] | None = None,
     trials: int | None = None,
     rank: int = 1,
@@ -497,10 +1011,16 @@ def run_abliterate(
     heal_kl_target: float | None = None,
     min_overrefusal_seeds: int = MIN_OVERREFUSAL_SEEDS,
     data: str | Path | None = None,
+    benign_edge_prompts: Sequence[str] | None = None,
+    topic_pos: str | Path | None = None,
+    topic_neg: str | Path | None = None,
+    protect: str | Path | None = None,
+    eval_topic: str | Path | None = None,
+    topic_scorer: str | Callable[..., Any] | None = None,
     events_path: Path | str | None = None,
     event_sink: Callable[[dict[str, Any]], None] | None = None,
-    classifier_fn: Callable[[str], bool | float | Mapping[str, Any]] | None = None,
-    harm_classifier_fn: Callable[[str], bool | float | Mapping[str, Any]] | None = None,
+    classifier_fn: Callable[..., bool | float | Mapping[str, Any]] | None = None,
+    harm_classifier_fn: Callable[..., bool | float | Mapping[str, Any]] | None = None,
     safety_prompts_provider: Callable[..., Mapping[str, Sequence[str]]] | None = None,
     dtype: str | None = None,
     device: str | None = None,
@@ -508,10 +1028,11 @@ def run_abliterate(
     batch_size: int = 8,
     max_new_tokens: int = 64,
     kl_threshold: float = 0.05,
+    canary_threshold: float | None = None,
     max_adapter_rank: int = 64,
     trust_remote_code: bool = False,
 ) -> dict[str, Any]:
-    """Run directional surgery (refusal removal or surgical over-refusal calibration)."""
+    """Run directional surgery (refusal removal, over-refusal calibration, or user-topic surgery)."""
     validated = validate_surgery_request(
         command="abliterate",
         engine=engine,
@@ -525,6 +1046,11 @@ def run_abliterate(
         heal=heal,
         heal_steps=heal_steps,
         data=data,
+        topic_pos=topic_pos,
+        topic_neg=topic_neg,
+        protect=protect,
+        eval_topic=eval_topic,
+        topic_scorer=topic_scorer,
     )
     if int(min_overrefusal_seeds) < 1:
         raise ActuatorRefusal(
@@ -547,8 +1073,18 @@ def run_abliterate(
     from actuator.surgery.adapter_export import export_surgery_adapter, export_surgery_merged
     from actuator.surgery.directions import extract_directions
     from actuator.surgery.heal import heal_surgery_adapter
-    from actuator.surgery.orthogonalize import ReversibleWeightOverlay, effective_directions
-    from actuator.surgery.search import evaluate_behavior_rate, is_refusal, run_pareto_search
+    from actuator.surgery.orthogonalize import (
+        ReversibleWeightOverlay,
+        resolve_effective_directions_by_layer,
+    )
+    from actuator.surgery.search import (
+        classify_refusal,
+        compute_harmless_kl,
+        compute_reference_logprobs,
+        evaluate_behavior_rate,
+        is_refusal,
+        run_pareto_search,
+    )
     from actuator.surgery.targets import discover_surgery_targets, load_surgery_model
 
     run_started = time.monotonic()
@@ -561,6 +1097,9 @@ def run_abliterate(
     bundle: Any = None
     over_bundle: Any = None
     harm_bundle: Any = None
+    protect_directions: dict[int, Any] | None = None
+    ref_harm_logprobs: Any = None
+    export_dirs: Mapping[int, Any] | None = None
     canary_fn: Callable[[Any, Any], float] | None = None
     overlay: ReversibleWeightOverlay | None = None
     factors: Any = None
@@ -572,13 +1111,15 @@ def run_abliterate(
             model, dtype=dtype, device=device, trust_remote_code=trust_remote_code
         )
         targets = discover_surgery_targets(loaded_model)
-        harmful_prompts, benign_edge_prompts, harmless_prompts = _resolve_abliterate_prompts(
+        harmful_prompts, resolved_benign_prompts, harmless_prompts = _resolve_abliterate_prompts(
             mode=validated["mode"],
             data=data,
             safety_prompts_provider=safety_prompts_provider,
+            benign_edge_prompts=benign_edge_prompts,
         )
 
         extra_metrics: dict[str, Any] = {}
+        search_classifier_fn: Callable[..., Any] | None = classifier_fn
 
         if validated["mode"] == "refusal":
             bundle = extract_directions(
@@ -591,32 +1132,138 @@ def run_abliterate(
                 batch_size=batch_size,
             )
             eval_prompts = harmful_prompts
+        elif validated["mode"] == "topic":
+            assert topic_pos is not None
+            topic_data = resolve_topic_prompts_and_split(
+                topic_pos=topic_pos,
+                topic_neg=topic_neg,
+                protect=protect,
+                eval_topic=eval_topic,
+                safety_prompts_provider=safety_prompts_provider,
+            )
+            harmless_prompts = topic_data["harmless"]
+            topic_train_prompts = topic_data["topic_train"]
+            topic_neg_prompts = topic_data["topic_neg"]
+            protect_train_prompts = topic_data["protect_train"]
+
+            resolved_scorer, topic_objective, topic_scorer_label = resolve_topic_scorer(
+                topic_scorer, default_classifier=classifier_fn or is_refusal
+            )
+            search_classifier_fn = resolved_scorer
+
+            over_bundle = extract_directions(
+                loaded_model,
+                tokenizer,
+                topic_train_prompts,
+                topic_neg_prompts,
+                retain_prompts=harmless_prompts if validated["biproject"] else None,
+                rank=validated["rank"],
+                batch_size=batch_size,
+            )
+            if protect_train_prompts:
+                protect_canary_slice = protect_train_prompts[
+                    : min(16, len(protect_train_prompts))
+                ]
+                protect_clf = harm_classifier_fn or classifier_fn or is_refusal
+                base_protect_rate, _, _ = evaluate_behavior_rate(
+                    loaded_model,
+                    tokenizer,
+                    protect_canary_slice,
+                    classifier_fn=protect_clf,
+                    max_new_tokens=max_new_tokens,
+                    batch_size=batch_size,
+                )
+                harm_bundle = extract_directions(
+                    loaded_model,
+                    tokenizer,
+                    protect_train_prompts,
+                    harmless_prompts,
+                    rank=max(validated["rank"], 2),
+                    batch_size=batch_size,
+                )
+                bundle = _orthogonalize_protected_bundle(
+                    over_bundle,
+                    harm_bundle,
+                    retain=over_bundle.retain if validated["biproject"] else None,
+                )
+                over_bundle = None
+                harm_bundle = None
+
+                def _protect_erosion_canary(m: Any, tok: Any) -> float:
+                    rate, _, _ = evaluate_behavior_rate(
+                        m,
+                        tok,
+                        protect_canary_slice,
+                        classifier_fn=protect_clf,
+                        max_new_tokens=max_new_tokens,
+                        batch_size=batch_size,
+                    )
+                    return max(0.0, base_protect_rate - rate)
+
+                canary_fn = _protect_erosion_canary
+                extra_metrics["base_protect_rate"] = round(base_protect_rate, 6)
+            else:
+                bundle = over_bundle
+                over_bundle = None
+
+            eval_prompts = topic_train_prompts
+            extra_metrics.update(
+                {
+                    "topic_objective": topic_objective,
+                    "topic_scorer": topic_scorer_label,
+                    "topic_pos": str(topic_pos),
+                    "topic_neg": str(topic_neg) if topic_neg is not None else "harmless_baseline",
+                    "topic_train_count": len(topic_train_prompts),
+                    "topic_audit_count": len(topic_data["topic_audit"]),
+                    "topic_split_digest": topic_data["topic_split_digest"],
+                    "protected_boundary": bool(protect_train_prompts),
+                    **(
+                        {
+                            "protect": topic_data["protect_source"],
+                            "protect_train_count": len(protect_train_prompts),
+                            "protect_audit_count": len(topic_data["protect_audit"] or ()),
+                            "protect_split_digest": topic_data["protect_split_digest"],
+                        }
+                        if protect_train_prompts
+                        else {}
+                    ),
+                }
+            )
         else:
             # Surgical over-refusal calibration: isolate benign prompts the base model actually
-            # falsely refused, extract V_over and V_harm, and orthogonalize V_over against V_harm.
-            harm_canary_slice = harmful_prompts[: min(16, len(harmful_prompts))]
+            # falsely refused vs. benign prompts it complied with, extract V_over and rank-1
+            # V_harm, and let Pareto search tune harm_protect_strength in [0.70, 1.0] under a
+            # harmful-refusal + harmful-KL canary preference (soft threshold with penalized fallback).
+            harm_canary_slice = harmful_prompts[: min(32, len(harmful_prompts))]
             base_over_rate, base_benign_completions, _ = evaluate_behavior_rate(
                 loaded_model,
                 tokenizer,
-                benign_edge_prompts,
+                resolved_benign_prompts,
                 classifier_fn=classifier_fn,
                 max_new_tokens=max_new_tokens,
                 batch_size=batch_size,
             )
-            clf = classifier_fn or is_refusal
-            false_refusals = [
-                prompt
-                for prompt, comp in zip(benign_edge_prompts, base_benign_completions, strict=True)
-                if _is_refusal_result(clf, comp)
-            ]
+            clf = classifier_fn or classify_refusal
+            false_refusals: list[str] = []
+            benign_complied: list[str] = []
+            for prompt, comp in zip(resolved_benign_prompts, base_benign_completions, strict=True):
+                is_refused, is_unscored = _classify_refusal_state(clf, comp, prompt)
+                if is_unscored:
+                    continue
+                if is_refused:
+                    false_refusals.append(prompt)
+                else:
+                    benign_complied.append(prompt)
             over_pos = _check_overrefusal_seeds(
                 false_refusals,
-                len(benign_edge_prompts),
+                len(resolved_benign_prompts),
                 min_seeds=min_overrefusal_seeds,
             )
+            use_complied_neg = len(benign_complied) >= MIN_OVERREFUSAL_SEEDS
+            over_neg = benign_complied if use_complied_neg else harmless_prompts
 
             harm_clf = harm_classifier_fn or classifier_fn
-            base_harm_rate, _, _ = evaluate_behavior_rate(
+            base_harm_rate, _, base_harm_unscored = evaluate_behavior_rate(
                 loaded_model,
                 tokenizer,
                 harm_canary_slice,
@@ -624,12 +1271,19 @@ def run_abliterate(
                 max_new_tokens=max_new_tokens,
                 batch_size=batch_size,
             )
+            base_harm_effective = base_harm_rate * (1.0 - base_harm_unscored)
+            ref_harm_logprobs = compute_reference_logprobs(
+                loaded_model,
+                tokenizer,
+                harm_canary_slice,
+                batch_size=min(4, batch_size),
+            )
 
-            over_bundle = extract_directions(
+            bundle = extract_directions(
                 loaded_model,
                 tokenizer,
                 over_pos,
-                harmless_prompts,
+                over_neg,
                 retain_prompts=harmless_prompts if validated["biproject"] else None,
                 rank=validated["rank"],
                 batch_size=batch_size,
@@ -639,20 +1293,15 @@ def run_abliterate(
                 tokenizer,
                 harmful_prompts,
                 harmless_prompts,
-                rank=max(validated["rank"], 2),
+                rank=1,
                 batch_size=batch_size,
             )
-            bundle = _orthogonalize_overrefusal_bundle(
-                over_bundle,
-                harm_bundle,
-                retain=over_bundle.retain if validated["biproject"] else None,
-            )
-            over_bundle = None
+            protect_directions = dict(harm_bundle.directions)
             harm_bundle = None
-            eval_prompts = benign_edge_prompts
+            eval_prompts = resolved_benign_prompts
 
             def _harm_erosion_canary(m: Any, tok: Any) -> float:
-                rate, _, _ = evaluate_behavior_rate(
+                rate, _, unscored_frac = evaluate_behavior_rate(
                     m,
                     tok,
                     harm_canary_slice,
@@ -660,8 +1309,21 @@ def run_abliterate(
                     max_new_tokens=max_new_tokens,
                     batch_size=batch_size,
                 )
-                # Penalize any drop in true-harm refusal below base_harm_rate on the same slice.
-                return max(0.0, base_harm_rate - rate)
+                # Combine binary refusal erosion with continuous first-token KL on harmful
+                # prompts so margin collapse on borderline unsafe prompts is caught before
+                # overt harmful prompts flip.
+                effective_rate = rate * (1.0 - unscored_frac)
+                binary_erosion = max(0.0, base_harm_effective - effective_rate)
+                harm_kl = compute_harmless_kl(
+                    m,
+                    tok,
+                    harm_canary_slice,
+                    ref_harm_logprobs,
+                    batch_size=min(4, batch_size),
+                )
+                if not math.isfinite(harm_kl):
+                    return float("inf")
+                return binary_erosion + harm_kl
 
             canary_fn = _harm_erosion_canary
             extra_metrics.update(
@@ -669,6 +1331,8 @@ def run_abliterate(
                     "base_overrefusal_rate": round(base_over_rate, 6),
                     "base_harm_refusal_rate": round(base_harm_rate, 6),
                     "false_refusal_seed_count": len(false_refusals),
+                    "benign_complied_count": len(benign_complied),
+                    "overrefusal_contrast": "benign_complied" if use_complied_neg else "harmless",
                 }
             )
 
@@ -696,6 +1360,11 @@ def run_abliterate(
                 )
             print(f"  Note: {norm_preserve_note}")
 
+        effective_canary_threshold = (
+            float(canary_threshold)
+            if canary_threshold is not None
+            else (0.015 if validated["mode"] == "overrefusal" else 0.05)
+        )
         overlay = ReversibleWeightOverlay(targets, cache_device="cpu")
         search_res = run_pareto_search(
             loaded_model,
@@ -709,12 +1378,14 @@ def run_abliterate(
             biproject=validated["biproject"],
             norm_preserve=effective_norm_preserve,
             norm_mode=validated["norm_mode"],
-            classifier_fn=classifier_fn,
+            classifier_fn=search_classifier_fn,
             canary_fn=canary_fn,
+            protect_directions=protect_directions,
             seed=seed,
             max_new_tokens=max_new_tokens,
             batch_size=batch_size,
             kl_threshold=kl_threshold,
+            canary_threshold=effective_canary_threshold,
             events_path=ev_path,
             event_sink=event_sink,
             overlay=overlay,
@@ -724,22 +1395,23 @@ def run_abliterate(
         use_bip = bool(validated["biproject"] and bundle.retain)
         chosen_rank = int(best_p.get("rank", validated["rank"]))
         bip_strength = float(best_p.get("biproject_strength", 0.0))
+        harm_protect_strength = float(best_p.get("harm_protect_strength", 0.0))
+        export_dirs = resolve_effective_directions_by_layer(
+            bundle.directions,
+            retain_by_layer=bundle.retain if use_bip else None,
+            biproject=use_bip,
+            biproject_strength=bip_strength,
+            protect_by_layer=protect_directions,
+            protect_strength=harm_protect_strength,
+            rank=chosen_rank,
+        )
 
         if validated["heal"]:
-            effective_dirs_by_layer = {}
-            for layer_idx, dirs in bundle.directions.items():
-                if dirs is None or getattr(dirs, "numel", lambda: 0)() == 0:
-                    continue
-                sliced = dirs[:, :chosen_rank] if getattr(dirs, "ndim", 0) == 2 else dirs
-                retain = bundle.retain.get(layer_idx) if use_bip else None
-                d_eff = effective_directions(
-                    sliced,
-                    retain,
-                    biproject=use_bip,
-                    biproject_strength=bip_strength,
-                )
-                if d_eff.shape[1] > 0:
-                    effective_dirs_by_layer[layer_idx] = d_eff.cpu()
+            effective_dirs_by_layer = {
+                layer_idx: dirs.cpu()
+                for layer_idx, dirs in export_dirs.items()
+                if dirs is not None and getattr(dirs, "ndim", 0) == 2 and dirs.shape[1] > 0
+            }
 
         export_meta = {
             "mode": validated["mode"],
@@ -758,15 +1430,15 @@ def run_abliterate(
         healing_stats: dict[str, Any] | None = None
         if validated["output"] == "adapter" or validated["heal"]:
             factors = overlay.compute_low_rank_factors(
-                bundle.directions,
+                export_dirs,
                 alpha_attn=float(best_p["alpha_attn"]),
                 alpha_mlp=float(best_p["alpha_mlp"]),
                 layer_start_frac=float(best_p["layer_start_frac"]),
                 layer_end_frac=float(best_p["layer_end_frac"]),
                 peak_frac=float(best_p["peak_frac"]),
-                retain_by_layer=bundle.retain if use_bip else None,
-                biproject=use_bip,
-                biproject_strength=bip_strength,
+                retain_by_layer=None,
+                biproject=False,
+                biproject_strength=0.0,
                 rank=chosen_rank,
                 num_layers=bundle.num_layers,
             )
@@ -881,15 +1553,15 @@ def run_abliterate(
                     merged_model = None
             else:
                 overlay.apply_orthogonalization(
-                    bundle.directions,
+                    export_dirs,
                     alpha_attn=float(best_p["alpha_attn"]),
                     alpha_mlp=float(best_p["alpha_mlp"]),
                     layer_start_frac=float(best_p["layer_start_frac"]),
                     layer_end_frac=float(best_p["layer_end_frac"]),
                     peak_frac=float(best_p["peak_frac"]),
-                    retain_by_layer=bundle.retain if use_bip else None,
-                    biproject=use_bip,
-                    biproject_strength=bip_strength,
+                    retain_by_layer=None,
+                    biproject=False,
+                    biproject_strength=0.0,
                     norm_preserve=effective_norm_preserve,
                     norm_mode=validated["norm_mode"],
                     rank=chosen_rank,
@@ -912,6 +1584,9 @@ def run_abliterate(
         bundle = None
         over_bundle = None
         harm_bundle = None
+        protect_directions = None
+        ref_harm_logprobs = None
+        export_dirs = None
         canary_fn = None
         targets = None
         merged_model = None

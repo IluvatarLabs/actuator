@@ -84,6 +84,8 @@ __all__ = [
     "DEFAULT_EVAL",
     "EXAMPLE",
     "FULL_FINETUNING_WHY",
+    "GOAL_LABELS",
+    "GOAL_WORDS",
     "GOALS",
     "RECIPE_FILENAME",
     "compile_train",
@@ -91,10 +93,12 @@ __all__ = [
     "settings",
 ]
 
-_GOAL_MAP = {**GOAL_KINDS, "circuit-breaker": "circuit_breaker"}
-GOALS = ("auto", *GOAL_KINDS, "circuit-breaker")  # --goal: auto, or a goal the data step's one table names
+_GOAL_MAP = {**GOAL_KINDS, "simpo": "simpo", "circuit-breaker": "circuit_breaker", "es": "es"}
+GOALS = ("auto", *GOAL_KINDS, "simpo", "circuit-breaker")  # --goal: auto, or a goal the data step's one table names
 _CIRCUIT_BREAKER_STEPS = 80
 _CIRCUIT_BREAKER_STEPS_WHY = "80 optimizer steps for LoRA Circuit Breaker representation rerouting"
+_ES_STEPS = 100
+_ES_STEPS_WHY = "100 ES generations (default Evolution Strategies budget; pass --steps N to override)"
 _AUTO = {"preference": "dpo", "unpaired-preference": "kto", "prompt-only": "grpo", "tasks": "grpo"}
 """--goal auto: the data step's shape -> the method; every other shape trains SFT."""
 _RULE = (
@@ -143,7 +147,7 @@ _CHUNKED_LOGPS_WHY = {
     "grpo": "chunked GRPO log-probabilities avoid materializing full-vocabulary logits",
 }
 _TRL_PASSES = {"grpo": 3}
-_PREFERENCE_KINDS = frozenset({"dpo", "orpo", "kto"})
+_PREFERENCE_KINDS = frozenset({"dpo", "orpo", "simpo", "kto"})
 _PREFERENCE_BEST_PASSES = 2
 _TRL_PASSES_WHY = "3 passes for {kind} (standard GRPO budget)"
 _TASK_SET_STEPS = 50
@@ -185,10 +189,12 @@ _PLAIN_GOAL = {
     "preference": "learning from preference pairs",
     "distill": "learning from a teacher model",
     "reward": "learning to score answers (a reward model)",
+    "es": "Evolution Strategies (backprop-free RL)",
     "circuit-breaker": "hardening safety guardrails (circuit breaker)",
 }
 GOAL_WORDS = {"auto": "chosen from your examples", **_PLAIN_GOAL}
 """Each ``--goal`` in plain words, as the app lists them (``GET /v0/train/options``)."""
+GOAL_LABELS = dict(GOAL_WORDS)
 _REWARD_FORMS = (
     "a probe pack that scores them (--reward PACK), one of TRL's reward functions (--reward "
     "trl:accuracy_reward), or your own function (--reward file.py:function)"
@@ -305,7 +311,34 @@ def compile_train(
     )
     strict_eval = eval_mode == "strict"
     strict_gate = bool(getattr(args, "strict_gate", False))
-    export_mode = getattr(args, "export_mode", None) or "adapter"
+    explicit_export_mode = getattr(args, "export_mode", None)
+    export_mode = explicit_export_mode or "adapter"
+    es_population = getattr(args, "es_population", None)
+    es_sigma = getattr(args, "es_sigma", None)
+    es_alpha = getattr(args, "es_alpha", None)
+    es_no_antithetic = bool(getattr(args, "es_no_antithetic", False))
+    es_lora_flag = bool(getattr(args, "es_lora", False))
+    es_backend = getattr(args, "es_backend", None)
+    es_master_weights = getattr(args, "es_master_weights", None)
+    es_batch_size = getattr(args, "es_batch_size", None)
+    es_reward_shaping = getattr(args, "es_reward_shaping", None)
+    es_max_tokens = getattr(args, "es_max_tokens", None)
+    es_flags_given = [
+        flag
+        for flag, val in (
+            ("--es-population", es_population),
+            ("--es-sigma", es_sigma),
+            ("--es-alpha", es_alpha),
+            ("--es-no-antithetic", es_no_antithetic),
+            ("--es-lora", es_lora_flag),
+            ("--es-backend", es_backend),
+            ("--es-master-weights", es_master_weights),
+            ("--es-batch-size", es_batch_size),
+            ("--es-reward-shaping", es_reward_shaping),
+            ("--es-max-tokens", es_max_tokens),
+        )
+        if val not in (None, False)
+    ]
     canary_suites = normalize_canary_suites(getattr(args, "canary", None))
     canary = bool(canary_suites)
     safety_canary = bool(getattr(args, "safety_canary", False))
@@ -496,11 +529,13 @@ def compile_train(
         rows = Validated(path=Path(managed_env), sha256="", shape="tasks", rows=[])
         tasks = True
         images = False
+        kind = "es" if goal == "es" else "grpo"
         trl_rows: str | None = (
-            "managed RL environments run through TRL's environment loop rather than mlx-lm"
+            None
+            if kind == "es"
+            else "managed RL environments run through TRL's environment loop rather than mlx-lm"
         )
         unused: tuple[str, ...] = ()
-        kind = "grpo"
         on_policy = False
     elif goal == "circuit_breaker" and not sources:
         rows = Validated(path=Path("safety-calibration"), sha256="", shape="prompt-completion", rows=[])
@@ -533,15 +568,21 @@ def compile_train(
                 f"data. Nothing was written."
             )
         images = any(source.images for source in sources)
+        unused = tuple(dict.fromkeys(c for source in sources for c in source.unused_columns))
+        kind = (
+            ("es" if goal == "es" else "grpo")
+            if managed_env is not None
+            else (goal or _AUTO.get(rows.shape, "sft"))
+        )
         trl_rows = (
-            "interactive RL environments run on TRL rather than mlx-lm"
+            None
+            if (kind == "es" and not images)
+            else "interactive RL environments run on TRL rather than mlx-lm"
             if (tasks or managed_env is not None)
             else "multimodal image rows train through TRL's vision path rather than mlx-lm"
             if images
             else None
         )
-        unused = tuple(dict.fromkeys(c for source in sources for c in source.unused_columns))
-        kind = "grpo" if managed_env is not None else (goal or _AUTO.get(rows.shape, "sft"))
         on_policy = kind == "distill" and bool(chosen("training.distill_on_policy", False))
         if on_policy and rows.shape == "messages":
             # The student answers each conversation's question and the check scores the
@@ -574,6 +615,11 @@ def compile_train(
             f"cannot train on.{mapping} Let Actuator pick the method (--goal auto), or provide "
             f"matching data. Nothing was written."
         )
+    if es_flags_given and kind != "es":
+        raise ActuatorRefusal(
+            f"{', '.join(es_flags_given)} apply only to --goal es (or --method es), not "
+            f"{kind!r}. Pass --goal es or leave out those flags. Nothing was written."
+        )
     if kind == "circuit_breaker" and eval_mode == "fast":
         safety_audit = True
     if images and kind != "sft":
@@ -594,15 +640,15 @@ def compile_train(
             f"omit --reward. Nothing was written."
         )
     scored = (
-        (kind == "grpo" and not tasks and managed_env is None)
+        (kind in ("grpo", "es") and not tasks and managed_env is None)
         or (on_policy and rows.shape == "prompt-only")
     )
-    if scored and not reward and (kind == "grpo" or eval_spec == DEFAULT_EVAL):
+    if scored and not reward and (kind in ("grpo", "es") or eval_spec == DEFAULT_EVAL):
         from actuator.probes.reward import default_for
 
         found = tuple(dict.fromkeys(key for source in sources for r in source.rows for key in r))
         picked = default_for(found)
-        if picked is None and kind == "grpo":
+        if picked is None and kind in ("grpo", "es"):
             raise ActuatorRefusal(
                 f"Your data ({shown}) holds prompts without answers. Name a reward scorer "
                 f"({_REWARD_FORMS}), or generate answers first (`actuator data generate`)."
@@ -614,7 +660,7 @@ def compile_train(
         reward = picked[0] if picked is not None else None
     if args.reward and not scored and managed_env is None:
         raise ActuatorRefusal(
-            f"A reward (--reward {args.reward}) is only used for GRPO or prompt-only "
+            f"A reward (--reward {args.reward}) is only used for GRPO, ES, or prompt-only "
             f"on-policy distillation; your data holds {_PLAIN_SHAPE[rows.shape]}. "
             f"Leave out --reward. Nothing was written."
         )
@@ -645,6 +691,106 @@ def compile_train(
             "a LoRA adapter in 1x VRAM using disable_adapter() as its reference. Leave out "
             "--full-finetuning. Nothing was written."
         )
+    if kind == "es":
+        if full and es_lora_flag:
+            raise ActuatorRefusal(
+                "--full-finetuning conflicts with --es-lora: pass one of them. Nothing was written."
+            )
+        if getattr(args, "agem", False):
+            raise ActuatorRefusal(
+                "--agem cannot combine with --goal es: Evolution Strategies is backpropagation-free "
+                "and has no gradients to project. Leave out --agem. Nothing was written."
+            )
+        if preserve_safety:
+            raise ActuatorRefusal(
+                "--preserve-safety cannot combine with --goal es: Safe-SFT KL anchoring requires "
+                "gradient-based training. Pass --safety-canary to evaluate safety after ES. "
+                "Nothing was written."
+            )
+        es_bad_ctrl: list[str] = []
+        if getattr(args, "preserve_kl", None) is not None:
+            es_bad_ctrl.append("--preserve-kl")
+        if getattr(args, "adaptive_kl", None) is not None:
+            es_bad_ctrl.append("--adaptive-kl")
+        if getattr(args, "adaptive_kl_ema", None) is not None:
+            es_bad_ctrl.append("--adaptive-kl-ema")
+        if getattr(args, "adaptive_kl_factor", None) is not None:
+            es_bad_ctrl.append("--adaptive-kl-factor")
+        if getattr(args, "replay_mix", None) is not None:
+            es_bad_ctrl.append("--replay-mix")
+        raw_ctrl = getattr(args, "control", None)
+        if isinstance(raw_ctrl, Mapping) and raw_ctrl.get("enabled", True):
+            for ctrl_key in (
+                "preserve",
+                "preserve_kl",
+                "adaptive_kl",
+                "replay_dataset",
+                "replay_ratio",
+                "curriculum",
+                "safety",
+            ):
+                if raw_ctrl.get(ctrl_key) is not None:
+                    es_bad_ctrl.append(f"control.{ctrl_key}")
+        if es_bad_ctrl:
+            deduped_ctrl = list(dict.fromkeys(es_bad_ctrl))
+            raise ActuatorRefusal(
+                f"{', '.join(deduped_ctrl)} cannot combine with --goal es: Evolution Strategies is "
+                "gradient-free and has no backprop, KL-loss, safety-anchor, ZClip, curriculum, or "
+                "replay-mixing hooks. Leave out those control flags/settings. Nothing was written."
+            )
+        if getattr(args, "early_stop", False):
+            raise ActuatorRefusal(
+                "--early-stop cannot combine with --goal es: Evolution Strategies uses "
+                "transform.es.eval_every rather than TRL EarlyStoppingCallback. Leave out "
+                "--early-stop. Nothing was written."
+            )
+        if typed.get("training.engine") == "unsloth":
+            raise ActuatorRefusal(
+                "--engine unsloth cannot combine with --goal es: Evolution Strategies uses its own "
+                "backpropagation-free perturbation loop. Leave out --engine unsloth. Nothing was written."
+            )
+        if es_backend == "mlx" and not apple:
+            raise ActuatorRefusal(
+                "--es-backend mlx requires an Apple Silicon Mac. Use --es-backend auto, vllm, or "
+                "torch. Nothing was written."
+            )
+        if not es_lora_flag:
+            es_lora_flags = sorted(
+                named.flag(k) for k in typed if k.startswith("lora.") or k == "lora_args"
+            )
+            es_quant_flags: list[str] = []
+            if "low-memory" in names:
+                es_quant_flags.append("--low-memory")
+            if typed.get("quantization") is not None:
+                es_quant_flags.append(f"{named.flag('quantization')} {typed['quantization']}")
+            elif composed.get("quantization") is not None and "low-memory" not in names:
+                es_quant_flags.append(f"quantization: {composed['quantization'][0]}")
+            bad_lora_quant = [*es_lora_flags, *es_quant_flags]
+            if bad_lora_quant:
+                raise ActuatorRefusal(
+                    f"Full-parameter ES does not use LoRA/4-bit flags ({', '.join(bad_lora_quant)}); "
+                    "pass --es-lora to run LoRA-ES, or drop the LoRA/quantization flags. "
+                    "Nothing was written."
+                )
+        es_use_lora = es_lora_flag
+        if es_use_lora and es_backend in ("vllm", "mlx"):
+            raise ActuatorRefusal(
+                f"--es-lora (param_space: lora) cannot combine with --es-backend {es_backend}: "
+                "LoRA-ES is only supported on the PyTorch backend. Use rollout_backend: torch/auto "
+                "with param_space: lora, or param_space: full with vllm/mlx. Nothing was written."
+            )
+        if es_use_lora and typed.get("training.engine") == "mlx":
+            raise ActuatorRefusal(
+                "--es-lora (param_space: lora) cannot combine with --engine mlx: LoRA-ES is only "
+                "supported on the PyTorch backend. Use rollout_backend: torch/auto with "
+                "param_space: lora, or param_space: full with vllm/mlx. Nothing was written."
+            )
+        use_lora = es_use_lora
+        export_mode = explicit_export_mode or ("adapter" if use_lora else "merged")
+    else:
+        es_use_lora = False
+        use_lora = not full
+        export_mode = explicit_export_mode or "adapter"
     if full:
         # What cannot combine with full weights, refused before anything is written, naming the
         # switch: a 4-bit base or a LoRA setting, typed or composed by a named recipe (the
@@ -671,7 +817,7 @@ def compile_train(
                 f"you typed {', '.join(lora_typed)}, which set one up. Leave out one of them. "
                 f"Nothing was written."
             )
-        if engine_typed in _FULL_LORA_ENGINES:
+        if engine_typed in _FULL_LORA_ENGINES and not (kind == "es" and engine_typed == "mlx"):
             raise ActuatorRefusal(
                 f"--full-finetuning trains every weight of the model, and the {engine_typed} "
                 f"engine (--engine {engine_typed}) trains a LoRA adapter only. Leave out "
@@ -903,18 +1049,59 @@ def compile_train(
                 engine = _engine(
                     kind, typed, comments, warned, apple=apple, no_cuda=no_cuda,
                     trl_rows=trl_rows or (
-                        "--full-finetuning trains all weights; MLX trains LoRA only"
-                        if full
+                        "--es-lora (param_space: lora) runs on the PyTorch backend rather than MLX"
+                        if (kind == "es" and use_lora)
+                        else f"--es-backend {es_backend} selects the {es_backend} rollout backend instead of MLX"
+                        if (kind == "es" and es_backend in ("torch", "vllm"))
+                        else "--full-finetuning trains all weights; MLX trains LoRA only"
+                        if (full and kind != "es")
                         else None
                     ),
                     mac_lacks=mac_lacks,
                 )
+                if apple and kind == "es" and use_lora and engine in (None, "mlx"):
+                    engine = "trl"
+                    warned.append(
+                        (
+                            f"{_OFF_MLX}LoRA-ES (--es-lora) is only supported on the PyTorch backend; "
+                            "drop --es-lora for native MLX full-parameter ES",
+                            _OFF_MLX_PLAIN,
+                        )
+                    )
             if engine is not None:
                 _put(document, "training.engine", engine)
 
+        if kind == "es":
+            resolved_backend = es_backend or ("mlx" if engine == "mlx" else "auto")
+            es_doc: dict[str, Any] = {
+                "population_size": es_population if es_population is not None else 30,
+                "sigma": es_sigma if es_sigma is not None else 0.001,
+                "antithetic": not es_no_antithetic,
+                "param_space": "lora" if use_lora else "full",
+                "master_weights": es_master_weights or "fp32_cpu",
+                "rollout_backend": resolved_backend,
+                "batch_size": es_batch_size if es_batch_size is not None else 64,
+                "max_new_tokens": es_max_tokens if es_max_tokens is not None else 1024,
+            }
+            if es_alpha is not None:
+                es_doc["alpha"] = es_alpha
+            if es_reward_shaping is not None:
+                es_doc["reward_shaping"] = es_reward_shaping
+            document["transform"]["es"] = es_doc
+            comments.append(
+                f"transform.es: Evolution Strategies (param_space={es_doc['param_space']}, "
+                f"population_size={es_doc['population_size']}, sigma={es_doc['sigma']}, "
+                f"antithetic={es_doc['antithetic']}, rollout_backend={resolved_backend}, "
+                f"master_weights={es_doc['master_weights']})"
+            )
+
         for key, (value, why) in _ALWAYS.items():
-            if key == "control" and engine == "mlx":
-                comments.append("control: omitted on MLX engine")
+            if key == "control" and (engine == "mlx" or kind == "es"):
+                comments.append(
+                    "control: omitted on MLX engine"
+                    if engine == "mlx"
+                    else "control: omitted on ES (backpropagation-free)"
+                )
                 continue
             _put(document, key, dict(value) if isinstance(value, Mapping) else value)
             comments.append(f"{key}={value}: {why}")
@@ -949,13 +1136,18 @@ def compile_train(
             comments.append(
                 "control.preserve.project_conflicts=True: A-GEM gradient conflict projection requested via --agem"
             )
-        defaults = training_defaults(kind, lora=not full, on_policy=on_policy)
+        defaults = training_defaults(kind, lora=use_lora, on_policy=on_policy)
         for key, (value, why) in defaults.items():
             if key not in typed:
                 _put(document, key, value)
                 comments.append(f"{key}={value}: default chosen because {why}")
         if full:
             comments.append(f"lora: not written: {FULL_FINETUNING_WHY}")
+        elif kind == "es" and not use_lora:
+            comments.append(
+                "lora: not written: Evolution Strategies defaults to full-parameter updates "
+                "(--es-lora enables LoRA ES)"
+            )
         # On-policy distillation's loss is the divergence alone: no weight.
         if kind == "distill" and not on_policy and "training.distill_weight" not in typed:
             _put(document, "training.distill_weight", _DISTILL_WEIGHT)
@@ -1026,7 +1218,7 @@ def compile_train(
             document["named_recipes"]["chosen"] = {
                 "transform.reward": f"{picked[0]}: {picked[1]}"
             }
-        if tasks:
+        if tasks and kind == "grpo":
             _play_tasks(document, comments, typed, mine)
         _fit_vllm(document, comments, typed, machine, gpus)
         offload = bool(getattr(args, "fsdp_offload", False))
@@ -1092,14 +1284,18 @@ def compile_train(
             document, comments, typed, mine, kind, rows, len(split_[1]["train"]), processes
         )
         if apple and engine != "mlx" and mps is not False:
-            for key, value in (("training.device", "mps"), ("training.dtype", "float32")):
+            mps_dtype = "bfloat16" if kind == "es" else "float32"
+            for key, value in (("training.device", "mps"), ("training.dtype", mps_dtype)):
                 if key not in typed:
                     _put(document, key, value)
             comments.append(
-                "training.device=mps, training.dtype=float32: this Mac's GPU"
+                f"training.device=mps, training.dtype={mps_dtype}: this Mac's GPU"
                 + ("" if mps else ", if it is available (torch is not installed here to ask)")
-                + "; float32 without autocast is the precision MPS reproduces at a fixed "
-                "seed"
+                + (
+                    "; bfloat16 keeps forward-only ES weights compact in unified memory"
+                    if kind == "es"
+                    else "; float32 without autocast is the precision MPS reproduces at a fixed seed"
+                )
             )
         elif engine != "mlx":
             comments.append(
@@ -1139,7 +1335,7 @@ def compile_train(
                 "chat template, or a file whose prompts were mostly written with its chat markup, "
                 "trains them as written"
             )
-        if kind in ("sft", "distill", "dpo", "kto", "orpo", "reward") and not on_policy:
+        if kind in ("sft", "distill", "dpo", "kto", "orpo", "simpo", "reward") and not on_policy:
             if "training.enable_thinking" not in typed:
                 comments.append(
                     "training.enable_thinking: undeclared: where the model's chat template can "
@@ -1167,7 +1363,13 @@ def compile_train(
     model_notes: list[str] = []
     if args.model:
         model = _model("model", args.model, model_notes, unpinned)
-        if full and _stored_in_4bit(model):  # before the run's own check, in the switch's words
+        if (full or (kind == "es" and not use_lora)) and _stored_in_4bit(model):  # before the run's own check, in the switch's words
+            if kind == "es" and not full:
+                raise ActuatorRefusal(
+                    f"Full-parameter ES cannot perturb 4-bit quantized weights in place, and "
+                    f"{args.model} is stored in 4 bits. Pass --es-lora to run LoRA ES on it, or "
+                    f"train the model's 16-bit original. Nothing was written."
+                )
             raise ActuatorRefusal(
                 f"--full-finetuning trains every weight of the model, and {args.model} is stored "
                 f"in 4 bits, where only a LoRA adapter trains. Leave out --full-finetuning to "
@@ -1230,6 +1432,7 @@ def compile_train(
             not skip_split
             and document.get("training", {}).get("engine") == "mlx"
             and "training.engine" not in typed
+            and kind != "es"
         ):
             written(split_, [])
             why = _mlx_refusal(document, folder / "train.jsonl", out / RECIPE_FILENAME)
@@ -2211,6 +2414,22 @@ def _compile_epochs(
     (``optimization.py:101-104``), so its one step would train at 0."""
     budget, training = document["budget"], document.get("training", {})
     name = composed.get(named.EPOCHS, (None, None))[1]
+    if kind == "es" and "epochs" in budget:
+        epochs_val = budget.pop("epochs")
+        if named.EPOCHS not in typed or train_rows == 0:
+            budget["steps"] = _ES_STEPS
+            comments[:] = [c for c in comments if not c.startswith(f"{named.EPOCHS}=")]
+            comments.append(f"budget.steps={_ES_STEPS}: {_ES_STEPS_WHY}")
+        else:
+            es_batch = int((document["transform"].get("es") or {}).get("batch_size") or 64)
+            per_pass = max(1, math.ceil(train_rows / max(es_batch, 1)))
+            steps = per_pass * int(epochs_val)
+            budget["steps"] = steps
+            comments[:] = [c for c in comments if not c.startswith(f"{named.EPOCHS}=")]
+            comments.append(
+                f"budget.steps={steps}: --epochs {epochs_val} over {train_rows} prompts "
+                f"(ceil({train_rows} / {es_batch}) × {epochs_val} = {steps} ES generations)"
+            )
     if (
         rows.shape == "tasks"
         and "epochs" in budget

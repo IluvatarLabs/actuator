@@ -1,6 +1,6 @@
 # Actuator Production Recipe Catalog
 
-Ready-to-run YAML recipes (40 total: 34 training & science + 6 compression/quantization) across **1B to 70B** models, single consumer GPUs, multi-GPU FSDP2 clusters, and Apple Silicon Macs — every file in this catalog runs directly with `actuator run`.
+Ready-to-run YAML recipes (52 total across 8 categories: 46 training, preference, RL/ES, safety & science + 6 compression/quantization) across **1B to 70B** models, single consumer GPUs, multi-GPU FSDP2 clusters, and Apple Silicon Macs — every file in this catalog runs directly with `actuator run`.
 
 Every recipe uses validated defaults (`r=16, alpha=16, dropout=0.0, weight_decay=0.01`, effective batch 8 for SFT; safe `1e-5` learning rate for DPO/KTO/ORPO; `2048`-token completions for GRPO), rolling checkpoints enabled out of the box, and, wherever a recipe trains on a dataset, Actuator's **Before/After Verdict** on examples held back from it, on one GPU or several (`actuator run RECIPE --dry-run` says on how many).
 
@@ -57,6 +57,9 @@ Machine-readable metadata for every recipe lives in [index.json](index.json).
 | [kto-qwen3-4b-qlora.yaml](preference/kto-qwen3-4b-qlora.yaml) | `Qwen/Qwen3-4B` | KTO QLoRA | 12 GB | Unpaired thumbs-up / thumbs-down feedback |
 | [orpo-mistral-7b-qlora.yaml](preference/orpo-mistral-7b-qlora.yaml) | `mistralai/Mistral-7B-Instruct-v0.3` | ORPO QLoRA | 16 GB | Reference-free single-stage SFT + alignment |
 | [dpo-kl-preserved.yaml](preference/dpo-kl-preserved.yaml) | `Qwen/Qwen3-8B` | DPO + KL anchor | 16 GB | Live-batch KL preservation, adaptive beta, 48-item canary |
+| [simpo-qwen3-8b-qlora.yaml](preference/simpo-qwen3-8b-qlora.yaml) | `Qwen/Qwen3-8B` | SimPO QLoRA | 16 GB | Reference-free length-normalized preference optimization |
+| [mac-dpo-qwen3-4b.yaml](preference/mac-dpo-qwen3-4b.yaml) | `Qwen/Qwen3-4B` | MLX DPO LoRA | 16 GB unified | Native Apple Silicon preference alignment |
+| [mac-orpo-qwen3-4b.yaml](preference/mac-orpo-qwen3-4b.yaml) | `Qwen/Qwen3-4B` | MLX ORPO LoRA | 16 GB unified | Native Apple Silicon reference-free ORPO |
 
 ## Reinforcement Learning & Agentic Training (`rl/`)
 
@@ -68,6 +71,30 @@ Machine-readable metadata for every recipe lives in [index.json](index.json).
 | [grpo-harbor-coding-agent.yaml](rl/grpo-harbor-coding-agent.yaml) | `Qwen/Qwen3-8B` | `harbor:` Docker RL *(exp.)* | 24 GB × 2 | Isolated container tests + timeout resilience |
 | [grpo-python-code-exec.yaml](rl/grpo-python-code-exec.yaml) | `Qwen/Qwen3-4B` | Built-in `env:python-exec` | 15 GB | Zero-config local Python subprocess runner + safety interlock |
 | [grpo-llm-judge-rubric.yaml](rl/grpo-llm-judge-rubric.yaml) | `Qwen/Qwen3-4B` | `judge:` rubric RL | 16 GB | Async LLM-as-a-judge reward + blind A/B Verdict |
+| [es-math-7b-24gb.yaml](rl/es-math-7b-24gb.yaml) | `Qwen/Qwen2.5-7B-Instruct` | Full-param vLLM ES | 24 GB | Backpropagation-free full-weight RLVR (`fp32_cpu` master) |
+| [es-countdown-3b.yaml](rl/es-countdown-3b.yaml) | `Qwen/Qwen2.5-3B-Instruct` | Full-param ES (1+ GPU) | 12 GB | Antithetic Evolution Strategies on arithmetic reasoning |
+| [es-mac-mlx-4b.yaml](rl/es-mac-mlx-4b.yaml) | `Qwen/Qwen3-4B` | Apple Silicon MLX ES | 16 GB unified | Native backprop-free MLX RLVR in unified memory |
+
+## Safety, Values & Behavioral Control (`safety/`)
+
+| Recipe | Model | Method | Min VRAM | Highlights |
+| --- | --- | --- | --- | --- |
+| [de-preachify-overrefusal.yaml](safety/de-preachify-overrefusal.yaml) | `Qwen/Qwen3-8B` | `--mode overrefusal` | 24 GB | Reduces benign false refusals while protecting true-harm refusal (16-bit surgery + KL healing) |
+| [safe-domain-sft.yaml](safety/safe-domain-sft.yaml) | `Qwen/Qwen3-8B` | Safe-SFT (`--preserve-safety`) | 16 GB | Anchors safety boundaries during domain fine-tuning |
+| [circuit-breaker-qwen3-8b.yaml](safety/circuit-breaker-qwen3-8b.yaml) | `Qwen/Qwen3-8B` | Single-GPU LoRA Circuit Breaker | 16 GB | Representation rerouting on harmful trajectories |
+| [arete-values-sft-vs-dpo.yaml](safety/arete-values-sft-vs-dpo.yaml) | `Qwen/Qwen3-8B` | Values alignment pipeline | 16 GB | Paired SFT/DPO behavioral calibration and audit |
+| [topic-abliterate-protected.yaml](safety/topic-abliterate-protected.yaml) | `Qwen/Qwen3-8B` | `--mode topic --protect` | 24 GB | Removes refusals on a user-defined topic while protecting another (16-bit surgery + KL healing) |
+| [company-policy-alignment.yaml](safety/company-policy-alignment.yaml) | `Qwen/Qwen3-8B` | Policy SFT + DPO + behavioral audit | 16 GB | Domain policy alignment with separated Performance & Behavior gates |
+
+## Scientific AI (`science/`)
+
+| Recipe | Model | Method | Min VRAM | Highlights |
+| --- | --- | --- | --- | --- |
+| [lit-qa-grounded-sft.yaml](science/lit-qa-grounded-sft.yaml) | `Qwen/Qwen3-4B` | Grounded Literature SFT | 8 GB | Citation-grounded synthesis with `--canary science` |
+| [hypothesis-evidence-dpo.yaml](science/hypothesis-evidence-dpo.yaml) | `Qwen/Qwen3-8B` | Scientific Evidence DPO | 16 GB | Preference alignment for calibrated scientific reasoning |
+| [sci-math-units-grpo.yaml](science/sci-math-units-grpo.yaml) | `Qwen/Qwen3-4B` | `env:sci-math` GRPO | 12 GB | Symbolic algebra & `pint` dimensional unit verification |
+| [sci-chem-grpo.yaml](science/sci-chem-grpo.yaml) | `Qwen/Qwen3-4B` | `env:sci-chem` GRPO | 12 GB | `rdkit` SMILES validity, descriptors & reaction stoichiometry |
+| [sci-code-grpo.yaml](science/sci-code-grpo.yaml) | `Qwen/Qwen3-4B` | `env:sci-code` GRPO | 12 GB | Scientific Python execution with Docker isolation (`ACTUATOR_PYTHON_EXEC_DOCKER=1` for fail-closed mode) |
 
 ## Knowledge Distillation (`distill/`)
 
@@ -91,7 +118,7 @@ Machine-readable metadata for every recipe lives in [index.json](index.json).
 
 Ready-to-edit `mergekit` configurations for `actuator merge` (`merge-slerp-qwen3-8b.yaml` and `merge-ties-llama3.1-8b.yaml`) live in [examples/merge/](../../examples/README.md#merge-configurations-examplesmerge). Export each LoRA run as a merged model first (`actuator export RUN --merged --out RUN/merged`), then run `actuator merge FILE --out DIR [--data my-eval.jsonl]`.
 
-Removing refusals and exporting take no file: `actuator abliterate MODEL --out DIR [--data FILE]` removes refusals with heretic and judges the result, and `actuator export RUN --gguf` (with `--quant`, `--imatrix`, `--ollama NAME`) or `actuator export RUN --vllm FP8_DYNAMIC` writes a quantized model; see the [export guide](../../docs/export.md).
+Removing refusals and exporting take no file: `actuator abliterate MODEL --out DIR [--data FILE]` runs native reversible directional surgery (`--mode refusal|overrefusal|topic`, with optional `--engine heretic`) and judges the result, and `actuator export RUN --gguf` (with `--quant`, `--imatrix`, `--ollama NAME`) or `actuator export RUN --vllm FP8_DYNAMIC` writes a quantized model; see the [export guide](../../docs/export.md).
 
 ## Customizing Any Recipe
 

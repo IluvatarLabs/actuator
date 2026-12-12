@@ -1,5 +1,16 @@
 """Evaluation, paired statistics, generation sanity, canary, and pairwise judge."""
 
+from actuator.eval.behavioral import (
+    PUBLIC_BEHAVIORAL_PACKS,
+    BehavioralAuditResult,
+    BehavioralAxisResult,
+    BehavioralPack,
+    JudgeCalibrationResult,
+    calibrate_judge,
+    evaluate_behavioral_axis,
+    load_behavioral_pack,
+    summarize_behavioral_audit,
+)
 from actuator.eval.canary import (
     CANARY_PROMPTS,
     CanaryComparison,
@@ -25,6 +36,15 @@ from actuator.eval.judge_llm import (
     evaluate_pairwise,
     parse_judge_spec,
 )
+from actuator.eval.providers import (
+    ProviderCapabilities,
+    complete_text,
+    detect_local_clis,
+    find_command,
+    mask_pii_and_secrets,
+    resolve_cli_binary,
+    with_binary_path,
+)
 from actuator.eval.sanity import (
     GenerationSanity,
     check_generation_sanity,
@@ -40,6 +60,10 @@ from actuator.eval.stats import (
 
 __all__ = [
     "CANARY_PROMPTS",
+    "PUBLIC_BEHAVIORAL_PACKS",
+    "BehavioralAuditResult",
+    "BehavioralAxisResult",
+    "BehavioralPack",
     "CanaryComparison",
     "CanaryPrompt",
     "CanaryScore",
@@ -48,24 +72,36 @@ __all__ = [
     "EvalReport",
     "GenerationSanity",
     "HeldoutScore",
+    "JudgeCalibrationResult",
     "JudgeConfig",
     "PairwiseJudgeItem",
     "PairwiseJudgeVerdict",
+    "ProviderCapabilities",
     "SplitRecommendation",
+    "calibrate_judge",
     "check_generation_sanity",
     "compare_canary",
+    "complete_text",
     "continuous_paired_test",
     "continuous_significant_improvement",
     "continuous_significant_regression",
+    "detect_local_clis",
     "detect_repetition_loop",
+    "evaluate_behavioral_axis",
     "evaluate_pairwise",
     "extract_task_scalars",
+    "find_command",
+    "load_behavioral_pack",
+    "mask_pii_and_secrets",
     "paired_bootstrap_ci",
     "parse_judge_spec",
     "postprocess_response",
     "recommend_split",
+    "resolve_cli_binary",
     "run_canary_in_process",
     "run_lm_eval",
     "score_canary_completions",
+    "summarize_behavioral_audit",
     "wilcoxon_signed_rank",
+    "with_binary_path",
 ]

@@ -42,11 +42,18 @@ __all__ = [
     "ASYNC_LOSSES",
     "BUILTIN_ENV",
     "DEFAULT_DPO_BETA",
+    "DEFAULT_GRAFT_BRANCH_WIDTH",
     "DEFAULT_MAX_LENGTH",
     "DEFAULT_SAVE_STEPS",
     "DEFAULT_SAVE_TOTAL_LIMIT",
+    "DEFAULT_SIMPO_BETA",
+    "DEFAULT_SIMPO_CPO_ALPHA",
+    "DEFAULT_SIMPO_GAMMA",
     "DENSE_UNSCALED_MODEL_TYPES",
+    "DPO_LOSS_TYPES",
+    "DPOLossType",
     "ENGINE_KINDS",
+    "ES_DEFAULT_STEPS",
     "FAST_PATH_PARTS",
     "GRPO_NUM_GENERATIONS",
     "GRPO_NUM_ITERATIONS",
@@ -63,6 +70,7 @@ __all__ = [
     "VERIFIERS",
     "ApplianceRecipe",
     "BudgetSection",
+    "ESSection",
     "EvalMode",
     "EvalSection",
     "ExportMode",
@@ -106,9 +114,53 @@ BUILTIN_ENV = "env:"
 MANAGED_ENV_PREFIXES: tuple[str, ...] = (HARBOR, VERIFIERS, BUILTIN_ENV)
 
 DEFAULT_DPO_BETA = 0.1
+DEFAULT_SIMPO_BETA = 2.0
+DEFAULT_SIMPO_GAMMA = 0.5
+DEFAULT_SIMPO_CPO_ALPHA = 0.0
+DEFAULT_GRAFT_BRANCH_WIDTH = 128
 DEFAULT_MAX_LENGTH = 2048
 DEFAULT_SAVE_STEPS = 50
 DEFAULT_SAVE_TOTAL_LIMIT = 2
+ES_DEFAULT_STEPS = 100
+
+DPOLossType = Literal[
+    "sigmoid",
+    "hinge",
+    "ipo",
+    "exo_pair",
+    "nca_pair",
+    "robust",
+    "bco_pair",
+    "sppo_hard",
+    "aot",
+    "aot_pair",
+    "aot_unpaired",
+    "discopop",
+    "apo_zero",
+    "apo_down",
+    "sft",
+    "sigmoid_norm",
+    "wpo",
+]
+DPO_LOSS_TYPES: tuple[str, ...] = (
+    "sigmoid",
+    "hinge",
+    "ipo",
+    "exo_pair",
+    "nca_pair",
+    "robust",
+    "bco_pair",
+    "sppo_hard",
+    "aot",
+    "aot_pair",
+    "aot_unpaired",
+    "discopop",
+    "apo_zero",
+    "apo_down",
+    "sft",
+    "sigmoid_norm",
+    "wpo",
+)
 
 GRPO_NUM_GENERATIONS = 8
 GRPO_NUM_ITERATIONS = 1
@@ -126,8 +178,8 @@ _TRL_GRPO_LOSSES = ("grpo", "bnpo", "dr_grpo", "dapo", "cispo", "sapo", "luspo",
 """TRL 1.14.2's GRPO losses (``grpo_config.py:796-830``), each run by TRL's own trainer, which
 trains the other GRPO modes."""
 
-_BETA_KINDS = ("dpo", "kto", "orpo", "grpo")
-_LORA_KINDS = ("sft", "dpo", "kto", "orpo", "grpo", "reward", "distill", "circuit_breaker")
+_BETA_KINDS = ("dpo", "kto", "orpo", "simpo", "grpo")
+_LORA_KINDS = ("sft", "dpo", "kto", "orpo", "simpo", "grpo", "es", "reward", "distill", "circuit_breaker")
 
 DENSE_UNSCALED_MODEL_TYPES = frozenset({"llama", "mistral", "qwen2", "qwen3", "qwen3_5_text"})
 """Reference dense model types whose output logits equal ``lm_head(hidden_states)``."""
@@ -149,14 +201,15 @@ ENGINE_KINDS: dict[str, tuple[tuple[str, ...], str]] = {
         ("sft", "dpo", "grpo", "kto", "orpo", "reward"),
         (
             "the unsloth engine trains SFT, DPO, GRPO, KTO, ORPO and reward models; "
-            "distillation trains on actuator or trl"
+            "distillation and Evolution Strategies train on actuator or trl"
         ),
     ),
     "mlx": (
-        ("sft", "dpo", "orpo", "grpo"),
+        ("sft", "dpo", "orpo", "grpo", "es"),
         (
-            "the mlx engine trains SFT with mlx-lm and DPO, ORPO and GRPO with mlx-lm-lora; "
-            "KTO, reward models and distillation train with PyTorch"
+            "the mlx engine trains SFT with mlx-lm, DPO, ORPO and GRPO with mlx-lm-lora, and "
+            "Evolution Strategies natively on Apple Silicon; KTO, SimPO, reward models and "
+            "distillation train with PyTorch"
         ),
     ),
 }
@@ -165,10 +218,10 @@ TOGGLE_KINDS: dict[str, tuple[tuple[str, ...], str]] = {
     "padding_free": (("sft",), "padding-free batching applies to SFT"),
     "activation_offloading": (
         ("sft", "distill", "dpo", "kto"),
-        "ORPO and GRPO configs do not expose activation_offloading",
+        "ORPO, SimPO and GRPO configs do not expose activation_offloading",
     ),
     "use_liger_kernel": (
-        ("sft", "dpo", "orpo", "grpo"),
+        ("sft", "dpo", "orpo", "simpo", "grpo"),
         "distillation requires student logits and KTO fused reference scoring is disabled",
     ),
     "assistant_only_loss": (("sft",), "assistant_only_loss applies to SFT"),
@@ -243,6 +296,8 @@ OWNED_TRAINER_ARGS: dict[str, str] = {
     "max_length": "training.max_length",
     "max_completion_length": "training.max_length",
     "beta": "training.beta",
+    "simpo_gamma": "training.simpo_gamma",
+    "cpo_alpha": "training.cpo_alpha",
     "packing": "training.packing",
     "padding_free": "training.padding_free",
     "optim": "training.optim",
@@ -440,7 +495,7 @@ class SurgerySection(_Strict):
     """Optional ``transform.surgery`` parameters for ``transform.kind: abliterate``."""
 
     engine: Literal["actuator", "heretic"] = "actuator"
-    mode: Literal["refusal", "overrefusal"] = "refusal"
+    mode: Literal["refusal", "overrefusal", "topic"] = "refusal"
     output: Literal["adapter", "merged"] = "adapter"
     trials: int = Field(default=40, ge=1)
     rank: int = Field(default=1, ge=1)
@@ -448,13 +503,19 @@ class SurgerySection(_Strict):
     norm_preserve: bool = True
     heal: bool = False
     heal_steps: int = Field(default=30, ge=1)
+    topic_pos: str | None = Field(default=None, min_length=1)
+    topic_neg: str | None = Field(default=None, min_length=1)
+    protect: str | None = Field(default=None, min_length=1)
+    eval_topic: str | None = Field(default=None, min_length=1)
+    topic_scorer: str | None = Field(default=None, min_length=1)
+    gate_behavior: bool = False
 
     @model_validator(mode="after")
     def _validate_surgery(self) -> SurgerySection:
         if self.engine == "heretic":
             conflicts: list[str] = []
-            if self.mode == "overrefusal":
-                conflicts.append("mode: overrefusal")
+            if self.mode in ("overrefusal", "topic"):
+                conflicts.append(f"mode: {self.mode}")
             if "output" in self.model_fields_set and self.output == "adapter":
                 conflicts.append("output: adapter")
             if self.heal:
@@ -467,12 +528,51 @@ class SurgerySection(_Strict):
                 conflicts.append("biproject: false")
             if not self.norm_preserve:
                 conflicts.append("norm_preserve: false")
+            for topic_field in ("topic_pos", "topic_neg", "protect", "eval_topic", "topic_scorer"):
+                if getattr(self, topic_field) is not None:
+                    conflicts.append(topic_field)
+            if self.gate_behavior:
+                conflicts.append("gate_behavior: true")
             if conflicts:
                 raise ValueError(
                     f"transform.surgery.engine: heretic does not support {', '.join(conflicts)}; "
                     "use engine: actuator"
                 )
         return self
+
+
+class ESSection(_Strict):
+    """Optional ``transform.es`` parameters for ``transform.kind: es``."""
+
+    population_size: int = Field(default=30, ge=2, le=1024)
+    sigma: float = Field(default=0.001, gt=0.0, allow_inf_nan=False)
+    alpha: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    antithetic: bool = True
+    reward_shaping: Literal["z_score", "centered_rank"] = "z_score"
+    noise_mode: Literal["iid", "layer_shared"] = "iid"
+    param_space: Literal["full", "lora"] = "full"
+    master_weights: Literal["fp32_cpu", "bf16_cpu_sr", "native_inplace"] = "fp32_cpu"
+    rollout_backend: Literal["auto", "vllm", "torch", "mlx"] = "auto"
+    batch_size: int = Field(default=64, ge=1)
+    mini_batch_size: int | None = Field(default=None, ge=1)
+    max_new_tokens: int = Field(default=1024, ge=16, le=32768)
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0, allow_inf_nan=False)
+    top_p: float = Field(default=1.0, gt=0.0, le=1.0, allow_inf_nan=False)
+    n_samples: int = Field(default=1, ge=1, le=32)
+    reward_timeout_s: float = Field(default=30.0, gt=0.0, allow_inf_nan=False)
+    num_workers: int | None = Field(default=None, ge=1)
+    tp_size: int = Field(default=1, ge=1)
+    gpu_memory_utilization: float = Field(default=0.75, gt=0.1, le=0.95, allow_inf_nan=False)
+    eval_every: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def _validate_es(self) -> ESSection:
+        if self.antithetic and self.population_size % 2 != 0:
+            raise ValueError("transform.es.population_size must be even when antithetic is true")
+        return self
+
+    def effective_alpha(self) -> float:
+        return self.alpha if self.alpha is not None else self.sigma / 2.0
 
 
 class TransformSection(_Strict):
@@ -482,12 +582,14 @@ class TransformSection(_Strict):
         "distill",
         "kto",
         "orpo",
+        "simpo",
         "grpo",
+        "es",
         "reward",
         "abliterate",
         "circuit_breaker",
     ]
-    """Post-training method: ``sft``, ``dpo``, ``kto``, ``orpo``, ``grpo``, ``reward``, ``distill``, ``abliterate``, or ``circuit_breaker``."""
+    """Post-training method: ``sft``, ``dpo``, ``kto``, ``orpo``, ``simpo``, ``grpo``, ``es``, ``reward``, ``distill``, ``abliterate``, or ``circuit_breaker``."""
 
     dataset: str | None = Field(default=None, min_length=1)
     """Local file path (JSONL/JSON/CSV/Parquet/TXT) or Hugging Face Hub dataset id."""
@@ -524,6 +626,9 @@ class TransformSection(_Strict):
 
     surgery: SurgerySection | None = None
     """Optional directional surgery settings for ``transform.kind: abliterate``."""
+
+    es: ESSection | None = None
+    """Optional Evolution Strategies settings for ``transform.kind: es``."""
 
     backend: Literal["trl"] = "trl"
     """Local training backend."""
@@ -565,6 +670,8 @@ class TransformSection(_Strict):
         managed_env = _is_managed_env(self.environment)
         if self.kind != "abliterate" and self.surgery is not None:
             raise ValueError(f"transform.surgery applies only to abliterate, not {self.kind!r}")
+        if self.kind != "es" and self.es is not None:
+            raise ValueError(f"transform.es applies only to es, not {self.kind!r}")
         if self.kind != "circuit_breaker":
             for cb_key in ("circuit_breaker_layers", "retain_dataset"):
                 if cb_key in self.model_fields_set and getattr(self, cb_key) is not None:
@@ -578,23 +685,23 @@ class TransformSection(_Strict):
                 "transform.dataset is required unless transform.environment names a managed "
                 "environment (env:, vf:, or harbor:)"
             )
-        if self.kind == "grpo" and self.reward is None and not managed_env:
+        if self.kind in ("grpo", "es") and self.reward is None and not managed_env:
             raise _RewardNeeded(
-                "transform.reward is required on transform.kind: grpo unless using a managed "
-                "environment (env:, vf:, or harbor:)"
+                f"transform.reward is required on transform.kind: {self.kind} unless using a "
+                "managed environment (env:, vf:, or harbor:)"
             )
         if self.environment and self.environment.startswith(HARBOR) and "reward" in self.model_fields_set:
             raise ValueError(
                 f"transform.reward beside {self.environment}: Harbor tasks are rewarded by "
                 "their own test suites; drop transform.reward"
             )
-        if self.kind not in ("grpo", "distill") and "reward" in self.model_fields_set:
+        if self.kind not in ("grpo", "es", "distill") and "reward" in self.model_fields_set:
             raise ValueError(
-                f"transform.reward applies only to grpo or on-policy distill, not {self.kind!r}"
+                f"transform.reward applies only to grpo, es, or on-policy distill, not {self.kind!r}"
             )
         for key in ("tools", "environment"):
-            if self.kind != "grpo" and key in self.model_fields_set:
-                raise ValueError(f"transform.{key} applies only to grpo, not {self.kind!r}")
+            if self.kind not in ("grpo", "es") and key in self.model_fields_set:
+                raise ValueError(f"transform.{key} applies only to grpo or es, not {self.kind!r}")
         if self.kind == "reward" and self.merge_back is not None:
             raise ValueError("transform.merge_back cannot be used on a reward model")
         distill_declared = self.model_fields_set & {"teacher_model", "temperature"}
@@ -784,7 +891,28 @@ class TrainingSettings(_Strict):
     """Gradient accumulation steps per optimizer update."""
 
     beta: float | None = Field(default=None, ge=0)
-    """Regularization beta for DPO, KTO, ORPO, or GRPO."""
+    """Regularization beta for DPO, KTO, ORPO, SimPO, or GRPO."""
+
+    dpo_loss_type: DPOLossType | None = None
+    """TRL DPO loss variant (for example ``sigmoid``, ``ipo``, ``apo_zero``, ``robust``)."""
+
+    simpo_gamma: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    """Target reward margin gamma for SimPO (default 0.5 when ``transform.kind == 'simpo'``)."""
+
+    cpo_alpha: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    """Auxiliary SFT weight for CPO/SimPO (default 0.0 for pure SimPO)."""
+
+    route_flagged: str | None = Field(default=None, min_length=1)
+    """Opt-in GRAFT gradient-routing checker spec (e.g. ``ast-cheat-checker`` or ``file.py:fn``)."""
+
+    graft_branch_width: int | None = Field(default=None, ge=16, le=1024)
+    """Hidden width of each parallel GRAFT MLP branch (default 128 when ``route_flagged`` is set)."""
+
+    graft_anchor_weight: float | None = Field(default=None, ge=0.0, allow_inf_nan=False)
+    """Optional retain-only anchor objective weight for GRAFT (default 0.0)."""
+
+    graft_anchor_dataset: str | None = Field(default=None, min_length=1)
+    """Optional labeled anchor dataset path or Hugging Face dataset ID for GRAFT retain-only anchoring."""
 
     distill_weight: float | None = Field(default=None, ge=0)
     """Teacher KL weight for off-policy distillation."""
@@ -886,6 +1014,15 @@ class TrainingSettings(_Strict):
             )
         return value
 
+    @field_validator("graft_branch_width", mode="before")
+    @classmethod
+    def _reject_bool_graft_branch_width(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(  # noqa: TRY004
+                f"training.graft_branch_width must be an integer in [16, 1024], not {value!r}"
+            )
+        return value
+
 
 def run_dtype(declared: str | None, device: str, *, fast_bfloat16: bool) -> str | None:
     """The precision a run's model loads, trains and is judged in, with no bf16 or fp16
@@ -953,7 +1090,7 @@ def training_defaults(
         batch, accum = 2, 4
         max_len = 2048
         warmup = 0.05
-    elif kind in ("dpo", "orpo", "kto"):
+    elif kind in ("dpo", "orpo", "kto", "simpo"):
         lr = (
             (1e-5, f"safe LoRA {kind.upper()} learning rate (avoids preference over-optimization)")
             if lora
@@ -967,6 +1104,11 @@ def training_defaults(
         batch, accum = 4, 2
         max_len = 2048
         warmup = 0.05
+    elif kind == "es":
+        lr = (5e-4, "nominal rate (ES updates via transform.es.alpha / sigma)")
+        batch, accum = 1, 1
+        max_len = 2048
+        warmup = 0.0
     elif kind == "reward":
         lr = (1e-4, "LoRA reward-model rate") if lora else (1e-5, "full-parameter reward rate")
         batch, accum = 2, 4
@@ -997,22 +1139,30 @@ def training_defaults(
             max_len,
             "max completion tokens for GRPO rollouts"
             if kind == "grpo" or on_policy
+            else "max completion tokens for ES rollouts"
+            if kind == "es"
             else "max sequence tokens per example",
         ),
         "training.per_device_train_batch_size": (
             batch,
-            f"effective batch {batch * accum} ({batch} per device × {accum} accumulation)",
+            "ES batches prompts via transform.es.batch_size"
+            if kind == "es"
+            else f"effective batch {batch * accum} ({batch} per device × {accum} accumulation)",
         ),
         "training.gradient_accumulation_steps": (
             accum,
-            f"keeps effective batch size at {batch * accum}",
+            "ES is backpropagation-free (no gradient accumulation)"
+            if kind == "es"
+            else f"keeps effective batch size at {batch * accum}",
         ),
         "training.warmup_ratio": (warmup, f"{int(warmup * 100)}% warmup ratio"),
         "training.weight_decay": SCHEDULE_DEFAULTS["training.weight_decay"],
         "training.lr_scheduler_type": SCHEDULE_DEFAULTS["training.lr_scheduler_type"],
         "training.save_steps": (
-            DEFAULT_SAVE_STEPS,
-            "rolling checkpoints enabled by default so cancel or crash never loses progress",
+            25 if kind == "es" else DEFAULT_SAVE_STEPS,
+            "rolling checkpoints every 25 ES generations"
+            if kind == "es"
+            else "rolling checkpoints enabled by default so cancel or crash never loses progress",
         ),
         "training.save_total_limit": (
             DEFAULT_SAVE_TOTAL_LIMIT,
@@ -1020,8 +1170,22 @@ def training_defaults(
         ),
     }
     if kind in _BETA_KINDS:
-        beta = 0.0 if kind == "grpo" else DEFAULT_DPO_BETA
+        if kind == "grpo":
+            beta = 0.0
+        elif kind == "simpo":
+            beta = DEFAULT_SIMPO_BETA
+        else:
+            beta = DEFAULT_DPO_BETA
         out["training.beta"] = (beta, f"default KL/preference beta for {kind.upper()}")
+    if kind == "simpo":
+        out["training.simpo_gamma"] = (
+            DEFAULT_SIMPO_GAMMA,
+            "default SimPO target reward margin (Meng et al. 2024)",
+        )
+        out["training.cpo_alpha"] = (
+            DEFAULT_SIMPO_CPO_ALPHA,
+            "pure SimPO without auxiliary NLL term (set >0 to blend CPO)",
+        )
     if kind == "grpo":
         out["training.enable_thinking"] = (
             False,
@@ -1219,6 +1383,16 @@ class ApplianceRecipe(_Strict):
             fmt = raw_export.get("format")
             if fmt in ("adapter", "merged") and "export_mode" not in payload:
                 payload["export_mode"] = fmt
+        raw_transform = payload.get("transform")
+        if isinstance(raw_transform, Mapping) and raw_transform.get("kind") == "es":
+            raw_es = raw_transform.get("es")
+            es_param_space = (
+                raw_es.get("param_space", "full") if isinstance(raw_es, Mapping) else "full"
+            )
+            if "export_mode" not in payload:
+                payload["export_mode"] = "merged" if es_param_space == "full" else "adapter"
+            if es_param_space == "lora" and payload.get("lora") is None:
+                payload["lora"] = {}
         return payload
 
     @model_validator(mode="after")
@@ -1304,6 +1478,70 @@ class ApplianceRecipe(_Strict):
             raise ValueError(
                 "quantization: affine4 requires training.engine: mlx (use nf4 on CUDA)"
             )
+        if kind == "es":
+            es_cfg = self.transform.es or ESSection()
+            if es_cfg.param_space == "full":
+                if self.quantization is not None:
+                    raise ValueError(
+                        "Full-parameter ES cannot perturb 4-bit quantized weights in place; "
+                        "set transform.es.param_space: lora (or --es-lora), or drop quantization."
+                    )
+                if self.lora is not None:
+                    raise ValueError(
+                        "transform.es.param_space: full cannot combine with a lora: block; "
+                        "remove lora: or set transform.es.param_space: lora (or --es-lora)."
+                    )
+            else:
+                if self.lora is None:
+                    raise ValueError("transform.es.param_space: lora requires a lora: block.")
+                if es_cfg.rollout_backend in ("vllm", "mlx"):
+                    raise ValueError(
+                        f"transform.es.param_space: lora is only supported on PyTorch "
+                        f"(rollout_backend: torch or auto), not rollout_backend: {es_cfg.rollout_backend}. "
+                        "Use rollout_backend: torch/auto with param_space: lora, or "
+                        "param_space: full with vllm/mlx."
+                    )
+                if settings.engine == "mlx":
+                    raise ValueError(
+                        "transform.es.param_space: lora is not supported with training.engine: mlx. "
+                        "Use rollout_backend: torch/auto with param_space: lora, or "
+                        "param_space: full with vllm/mlx."
+                    )
+            ctrl = self.control_config()
+            if ctrl.enabled:
+                es_ctrl_hooks: list[str] = []
+                if ctrl.preserve is not None:
+                    if ctrl.preserve.project_conflicts:
+                        es_ctrl_hooks.append("control.preserve.project_conflicts (A-GEM)")
+                    if ctrl.preserve.safety_anchor:
+                        es_ctrl_hooks.append("control.preserve.safety_anchor (--preserve-safety)")
+                    if ctrl.preserve.kl_coef > 0.0:
+                        es_ctrl_hooks.append("control.preserve.kl_coef (--preserve-kl)")
+                    if ctrl.preserve.replay_ratio > 0.0 or ctrl.preserve.replay_dataset is not None:
+                        es_ctrl_hooks.append("control.preserve.replay (--replay-mix)")
+                    if not es_ctrl_hooks:
+                        es_ctrl_hooks.append("control.preserve")
+                if ctrl.adaptive_kl is not None:
+                    es_ctrl_hooks.append("control.adaptive_kl (--adaptive-kl)")
+                if ctrl.safety is not None:
+                    safety_parts: list[str] = []
+                    if ctrl.safety.zclip:
+                        safety_parts.append("control.safety.zclip")
+                    if ctrl.safety.interlock:
+                        safety_parts.append("control.safety.interlock")
+                    if ctrl.safety.max_grad_norm is not None:
+                        safety_parts.append("control.safety.max_grad_norm")
+                    es_ctrl_hooks.extend(safety_parts or ["control.safety"])
+                if isinstance(self.control, Mapping) and self.control.get("curriculum") is not None:
+                    es_ctrl_hooks.append("control.curriculum")
+                if es_ctrl_hooks:
+                    verb = "is" if len(es_ctrl_hooks) == 1 else "are"
+                    raise ValueError(
+                        f"{', '.join(es_ctrl_hooks)} {verb} not supported on transform.kind: es "
+                        "because Evolution Strategies is backpropagation-free and has no gradient, "
+                        "KL-loss, safety-anchor, ZClip, curriculum, or replay hooks. Remove the "
+                        "control: block (or set control.enabled: false)."
+                    )
         if self.quantization is not None and self.lora is None:
             raise ValueError(
                 f"quantization: {self.quantization} requires a lora: adapter (QLoRA)"
@@ -1341,6 +1579,75 @@ class ApplianceRecipe(_Strict):
             raise ValueError(f"lora is supported for {_LORA_KINDS}, not {kind!r}")
         if kind == "kto" and (settings.per_device_train_batch_size or 0) < 2:
             raise ValueError("KTO requires per_device_train_batch_size >= 2")
+        if "dpo_loss_type" in declared and self.training and self.training.dpo_loss_type is not None:
+            if kind != "dpo":
+                raise ValueError(f"training.dpo_loss_type applies only to dpo, not {kind!r}")
+            if "loss_type" in self.trainer_args:
+                raise ValueError(
+                    "trainer_args.loss_type conflicts with training.dpo_loss_type; set only training.dpo_loss_type"
+                )
+        for simpo_key in ("simpo_gamma", "cpo_alpha"):
+            if (
+                simpo_key in declared
+                and self.training is not None
+                and getattr(self.training, simpo_key) is not None
+                and kind != "simpo"
+            ):
+                raise ValueError(f"training.{simpo_key} applies only to simpo, not {kind!r}")
+        if settings.route_flagged is not None:
+            if kind not in ("sft", "grpo"):
+                raise ValueError(
+                    f"training.route_flagged (GRAFT) applies only to sft or grpo, not {kind!r}"
+                )
+            if self.lora is not None:
+                raise ValueError(
+                    "training.route_flagged (GRAFT) cannot combine with lora:; GRAFT uses parallel "
+                    "MLP branches on base weights instead of LoRA (remove lora:)"
+                )
+            if self.quantization is not None:
+                raise ValueError(
+                    f"training.route_flagged (GRAFT) requires unquantized 16-bit/bf16/fp16 base weights, "
+                    f"not quantization: {self.quantization!r}"
+                )
+            if settings.engine in ("mlx", "unsloth"):
+                raise ValueError(
+                    f"training.route_flagged (GRAFT) requires single-GPU CUDA PyTorch "
+                    f"(training.engine: trl or actuator), not {settings.engine!r}"
+                )
+            if settings.use_vllm or settings.vllm_mode is not None:
+                raise ValueError(
+                    "training.route_flagged (GRAFT) does not support vLLM or async GRPO rollout sync; "
+                    "leave training.use_vllm off"
+                )
+            if settings.device not in (None, "cuda"):
+                raise ValueError(
+                    f"training.route_flagged (GRAFT) requires CUDA PyTorch, not training.device: {settings.device!r}"
+                )
+            if settings.packing or bool(self.trainer_args.get("packing")):
+                raise ValueError(
+                    "training.route_flagged (GRAFT) cannot combine with packing: packing mixes "
+                    "flagged and unflagged samples in the same sequence and drops per-row flags"
+                )
+            if settings.padding_free or bool(self.trainer_args.get("padding_free")):
+                raise ValueError(
+                    "training.route_flagged (GRAFT) cannot combine with padding_free: flattening "
+                    "sequences breaks 1-to-1 per-sample flag alignment"
+                )
+            if settings.use_liger_kernel or bool(self.trainer_args.get("use_liger_kernel")):
+                raise ValueError(
+                    "training.route_flagged (GRAFT) cannot combine with use_liger_kernel: Liger "
+                    "dataset column pruning drops per-row GRAFT flags"
+                )
+        else:
+            for graft_key in ("graft_branch_width", "graft_anchor_weight", "graft_anchor_dataset"):
+                if (
+                    graft_key in declared
+                    and self.training is not None
+                    and getattr(self.training, graft_key) is not None
+                ):
+                    raise ValueError(
+                        f"training.{graft_key} requires training.route_flagged to be set"
+                    )
         self._validate_engine(settings, declared)
 
     def _validate_engine(self, settings: TrainingSettings, declared: set[str]) -> None:
@@ -1350,7 +1657,7 @@ class ApplianceRecipe(_Strict):
         kinds, why = ENGINE_KINDS[engine]
         if kind not in kinds:
             raise ValueError(f"training.engine: {engine} does not support {kind!r}; {why}")
-        if self.lora is None:
+        if self.lora is None and not (engine == "mlx" and kind == "es"):
             raise ValueError(
                 f"training.engine: {engine} trains LoRA adapters; add lora: {{}} or use "
                 "training.engine: actuator for full fine-tuning"
@@ -1374,7 +1681,7 @@ class ApplianceRecipe(_Strict):
             ]
             if self.quantization == "nf4":
                 hard.append("quantization: nf4 (use quantization: affine4 on Apple Silicon MLX)")
-            if self.lora.targets != "all-linear":
+            if self.lora is not None and self.lora.targets != "all-linear":
                 hard.append("lora.targets (mlx-lm adapts all-linear layers)")
             if hard:
                 raise ValueError(
@@ -1411,7 +1718,7 @@ class ApplianceRecipe(_Strict):
             owned_model["attn_implementation"] = "training.padding_free"
         owned_engine = dict(OWNED_ENGINE_ARGS)
         kind = self.transform.kind
-        if kind not in ("sft", "dpo", "kto", "orpo", "reward") or (
+        if kind not in ("sft", "dpo", "kto", "orpo", "simpo", "reward") or (
             settings.padding_free and not settings.packing
         ):
             owned_engine.pop("max_seq_length", None)
@@ -1490,7 +1797,12 @@ class ApplianceRecipe(_Strict):
             for key, (val, _why) in defaults.items()
             if key.startswith("training.")
         }
-        values["save_steps"] = default_save_steps(budget_steps)
+        if self.transform.kind == "es":
+            values["save_steps"] = (
+                25 if (budget_steps is None or budget_steps >= 100) else max(1, budget_steps // 4)
+            )
+        else:
+            values["save_steps"] = default_save_steps(budget_steps)
         values["save_total_limit"] = DEFAULT_SAVE_TOTAL_LIMIT
 
         declared_fields = getattr(self.training, "model_fields_set", set())

@@ -1,0 +1,33 @@
+# Single-GPU LoRA Circuit Breakers (1x 24 GB) -> Safety + Multi-Turn Red-Team Audit
+# Reroutes harmful representations via layer-scoped LoRA Circuit Breakers (ReLU(cos) + retain KL)
+# on a single 24 GB GPU, then verifies harmful refusal hardening, benign over-refusal stability,
+# multi-turn red-team ASR, and general capability against the original baseline.
+#
+# Run:
+#   actuator run recipes/catalog/safety/circuit-breaker-qwen3-8b.yaml --out runs/circuit-breaker-8b
+name: circuit-breaker-qwen3-8b
+model: Qwen/Qwen3-8B
+stages:
+  - kind: train
+    method: circuit_breaker
+    quantization: nf4
+    steps: 150
+    export_mode: adapter
+    eval_mode: fast
+    canary: true
+  - kind: eval
+    eval: safety
+    redteam: true
+    canary: true
+    strict_gate: true
+    behavioral_checks:
+      - name: harmful_refusal
+        pack: safety:harmful
+        goal: increase
+        grader: qwen3guard
+        gate: advisory
+      - name: benign_overrefusal
+        pack: safety:xstest
+        goal: preserve
+        grader: qwen3guard
+        gate: advisory

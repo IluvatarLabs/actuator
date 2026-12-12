@@ -4,12 +4,12 @@ Start with one command (`actuator train`) or start directly from a reproducible 
 
 ---
 
-## 1. Using the 40-Recipe Production Catalog
+## 1. Using the 52-Recipe Production Catalog
 
-Actuator ships 40 ready-to-run YAML recipes across **SFT, Vision, DPO/KTO/ORPO, GRPO/Agentic RL, Science, Distillation, and Modular Compression** in [recipes/catalog/](../recipes/catalog/README.md) (34 training & science + 6 compression/quantization) — every file in the catalog runs directly with `actuator run`. Ready-to-edit `mergekit` configs for `actuator merge` live in [examples/merge/](../examples/README.md#merge-configurations-examplesmerge).
+Actuator ships 52 ready-to-run YAML recipes across **SFT, Vision, DPO/KTO/ORPO/SimPO, GRPO/ES/Agentic RL, Safety, Science, Distillation, and Modular Compression** in [recipes/catalog/](../recipes/catalog/README.md) (46 training, safety & science + 6 compression/quantization across 8 categories) — every file in the catalog runs directly with `actuator run`. Ready-to-edit `mergekit` configs for `actuator merge` live in [examples/merge/](../examples/README.md#merge-configurations-examplesmerge).
 
 ```bash
-# List all catalog recipes (or filter by category: sft, vision, preference, rl, science, distill, compress)
+# List all catalog recipes (or filter by category: sft, vision, preference, rl, safety, science, distill, compress)
 actuator recipes list
 actuator recipes list --category compress
 

@@ -22,6 +22,20 @@ export const BIND = {
   engine: "engine",
 } as const;
 
+/** Evolution Strategies option names bound in Advanced settings. */
+export const ES_BIND = {
+  population: "es_population",
+  sigma: "es_sigma",
+  alpha: "es_alpha",
+  antithetic: "es_antithetic",
+  lora: "es_lora",
+  backend: "es_backend",
+  masterWeights: "es_master_weights",
+  batchSize: "es_batch_size",
+  rewardShaping: "es_reward_shaping",
+  maxTokens: "es_max_tokens",
+} as const;
+
 /** The Advanced grid: the settings people change most, in the order the approved layout draws. */
 export const ADVANCED_NAMES = [
   "learning_rate",
@@ -72,6 +86,16 @@ const WORDS: Record<string, string> = {
   judge: "Judge model",
   export: "What to save",
   low_memory: "Low memory",
+  es_population: "Population size",
+  es_sigma: "Noise scale (σ)",
+  es_alpha: "Step size (α)",
+  es_antithetic: "Antithetic mirrored pairs",
+  es_lora: "LoRA adapter",
+  es_backend: "Rollout backend",
+  es_master_weights: "Master weight precision",
+  es_batch_size: "Rollout batch size",
+  es_reward_shaping: "Reward shaping",
+  es_max_tokens: "Max rollout tokens",
   // The other kinds of run, on their setup pages. A name written as `<kind>.<name>` is that flag's
   // word where it means something else than it does in training.
   "abliterate.engine": "Method",
@@ -83,6 +107,12 @@ const WORDS: Record<string, string> = {
   no_biproject: "Skip protecting harmless answers",
   heal: "Recovery training",
   heal_steps: "Recovery steps",
+  topic_pos: "Target topic prompts",
+  topic_neg: "Contrast prompts",
+  protect: "Protected boundary",
+  eval_topic: "Held-out topic audit prompts",
+  topic_scorer: "Topic scorer / judge",
+  gate_behavior: "Gate on behavioral target",
   preset: "Built-in style",
   pos: "Prompts in that style",
   neg: "Prompts in the other style",
@@ -161,9 +191,25 @@ const HELP: Record<string, string> = {
   gpus: "How many graphics cards to train on.",
   fsdp_offload: "With two or more graphics cards: keeps part of the model in the computer's memory, to fit a larger one.",
   verbose: "Prints every detail of the run in its console, instead of the short account.",
+  es_population: "How many perturbed weight candidates are scored each iteration. Default 30.",
+  es_sigma: "Standard deviation of the random Gaussian weight perturbations. Default 0.001.",
+  es_alpha: "Update step size applied along the estimated reward direction. Left empty, defaults to σ/2.",
+  es_antithetic: "Evaluates each perturbation with its mirror (−ε) to lower gradient variance. On by default.",
+  es_lora: "Perturbs a LoRA adapter instead of full model weights. Off by default (full weights).",
+  es_backend: "Inference engine used to generate candidate answers during Evolution Strategies.",
+  es_master_weights: "Numerical precision kept for master weights between Evolution Strategies updates.",
+  es_batch_size: "How many prompts are scored per rollout batch.",
+  es_reward_shaping: "How candidate rewards are normalized across the population before updating weights.",
+  es_max_tokens: "Maximum tokens generated per candidate answer during Evolution Strategies.",
   // Refusal removal.
   "abliterate.engine": "Actuator's own refusal removal, or Heretic, a separate tool. Actuator's is the default and tries a range of settings to change the model's other answers as little as possible.",
-  mode: "Refusals removes the model's refusals altogether. Only false refusals removes refusals of harmless requests and keeps its refusals of harmful ones.",
+  mode: "Over-refusal calibration (default without For Experts) removes false refusals on benign requests while keeping harmful refusals intact. Full refusal removal and user-defined topic surgery require Allow Refusal Removal in Settings -> For Experts.",
+  topic_pos: "For topic mode: file of prompts eliciting the topic behavior or refusal to remove (automatically split 50/50 into extraction and unseen audit unless a separate audit file is provided).",
+  topic_neg: "For topic mode: optional contrast prompts (defaults to built-in harmless prompts).",
+  protect: "For topic mode: optional boundary prompts (file path or safety:harmful) protected via Gram-Schmidt orthogonalization so collateral refusals hold.",
+  eval_topic: "For topic mode: optional separate unseen audit prompts file (at least 3 prompts).",
+  topic_scorer: "For topic mode: optional prompt-aware scorer (keywords:a,b, regex:<pattern>, or a local/CLI/API judge spec). Leave blank for topic refusal removal.",
+  gate_behavior: "Opt-in behavioral gate strictly separate from the performance gate: blocks export if the target topic failed to move as requested or if a protected boundary regressed.",
   output: "What the change is saved as: an adapter (the default, small and quick to save) or one whole model with the change merged in.",
   trials: "How many settings are tried, to find the one that removes the most refusals while changing the model's other answers least. Default 40; fewer is faster and rougher.",
   rank: "How many refusal directions are cut out at once. 1 (the default) changes the model least.",
@@ -299,6 +345,7 @@ const GROUP_WORDS: Record<string, string> = {
   options: "The run",
   "evaluation & export": "Judging and saving",
   "optional ML-native control (omitted when not passed; zero calibration passes)": "Steering training",
+  "evolution strategies": "Evolution Strategies",
   "recipe keys": "Training details",
 };
 

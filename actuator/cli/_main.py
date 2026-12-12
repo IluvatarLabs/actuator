@@ -238,6 +238,8 @@ _CANARY_ZERO_ARG_FLAGS: frozenset[str] = frozenset(
         "--early-stop",
         "--full-finetuning",
         "--no-cache",
+        "--es-no-antithetic",
+        "--es-lora",
     }
 )
 
@@ -409,8 +411,8 @@ def _add_v2_execution_flags(parser: argparse.ArgumentParser, *, is_train: bool) 
         "--export",
         dest="export_mode",
         choices=EXPORT_MODES,
-        default=DEFAULT_EXPORT_MODE if is_train else None,
-        help="artifact to write after training: adapter (default, <1s) or merged (full 16-bit)",
+        default=None,
+        help="artifact to write after training: adapter (default for LoRA, <1s) or merged (full 16-bit; default for full-parameter ES)",
     )
     eval_group.add_argument(
         "--canary",
@@ -597,13 +599,17 @@ def build_parser() -> argparse.ArgumentParser:
         "--goal",
         choices=goals,
         default="auto",
-        help="auto (default) detects method from data: preference -> DPO, labels -> KTO, prompts -> GRPO, else SFT; circuit-breaker hardens safety guardrails",
+        help=(
+            "auto (default) detects method from data: preference -> DPO, labels -> KTO, "
+            "prompts -> GRPO, else SFT; es runs backprop-free Evolution Strategies; "
+            "circuit-breaker hardens safety guardrails"
+        ),
     )
     train.add_argument(
         "--method",
         choices=goals,
         default=None,
-        help="ergonomic alias for --goal (e.g. --method circuit-breaker)",
+        help="ergonomic alias for --goal (e.g. --method es, --method circuit-breaker)",
     )
     train.add_argument(
         "--recipe",
@@ -634,9 +640,73 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="REWARD",
         help=(
-            "reward for GRPO prompts: env:math-verify, trl:accuracy_reward, format-invariants, "
+            "reward for GRPO/ES prompts: env:math-verify, trl:accuracy_reward, format-invariants, "
             "judge:<model>, or FILE.py:FUNCTION (comma-separated, optional =WEIGHT)"
         ),
+    )
+    es_group = train.add_argument_group("Evolution Strategies (--goal es / --method es)")
+    es_group.add_argument(
+        "--es-population",
+        type=int,
+        default=None,
+        metavar="INT",
+        help="perturbations per ES generation (default: 30; must be even with antithetic sampling)",
+    )
+    es_group.add_argument(
+        "--es-sigma",
+        type=float,
+        default=None,
+        metavar="FLOAT",
+        help="Gaussian perturbation standard deviation sigma (default: 0.001)",
+    )
+    es_group.add_argument(
+        "--es-alpha",
+        type=float,
+        default=None,
+        metavar="FLOAT",
+        help="ES step size alpha (default: sigma / 2)",
+    )
+    es_group.add_argument(
+        "--es-no-antithetic",
+        action="store_true",
+        help="disable paired +/- antithetic perturbation sampling",
+    )
+    es_group.add_argument(
+        "--es-lora",
+        action="store_true",
+        help="perturb LoRA adapter weights instead of full model parameters (allows 4-bit base)",
+    )
+    es_group.add_argument(
+        "--es-backend",
+        choices=("auto", "vllm", "torch", "mlx"),
+        default=None,
+        help="rollout backend for ES (default: auto)",
+    )
+    es_group.add_argument(
+        "--es-master-weights",
+        choices=("fp32_cpu", "bf16_cpu_sr", "native_inplace"),
+        default=None,
+        help="master weight precision and storage for ES updates (default: fp32_cpu)",
+    )
+    es_group.add_argument(
+        "--es-batch-size",
+        type=int,
+        default=None,
+        metavar="INT",
+        help="prompts evaluated per ES generation (default: 64)",
+    )
+    es_group.add_argument(
+        "--es-reward-shaping",
+        choices=("z_score", "centered_rank"),
+        default=None,
+        help="fitness shaping across the ES population (default: z_score)",
+    )
+    es_group.add_argument(
+        "--es-max-tokens",
+        type=int,
+        default=None,
+        metavar="INT",
+        help="maximum new tokens per ES rollout completion (default: 1024)",
     )
     train.add_argument(
         "--out",
@@ -1888,7 +1958,7 @@ def _inject_v2_document_fields(
     *,
     eval_mode: str,
     strict_gate: bool,
-    export_mode: str,
+    export_mode: str | None,
     canary: bool | str | Sequence[str] | None,
     judge: str | None,
     control: dict[str, Any] | None,
@@ -1903,7 +1973,10 @@ def _inject_v2_document_fields(
     doc = dict(document)
     doc["eval_mode"] = eval_mode
     doc["strict_gate"] = strict_gate
-    doc["export_mode"] = export_mode
+    if export_mode is not None:
+        doc["export_mode"] = export_mode
+    elif "export_mode" not in doc:
+        doc["export_mode"] = DEFAULT_EXPORT_MODE
     suites = normalize_canary_suites(canary)
     if suites:
         doc["canary"] = True if suites == ("general",) else ",".join(suites)
@@ -1914,6 +1987,32 @@ def _inject_v2_document_fields(
     if judge:
         doc["judge"] = judge
     if control is not None:
+        transform_kind = (
+            str((doc.get("transform") or {}).get("kind") or "").strip().lower()
+            if isinstance(doc.get("transform"), Mapping)
+            else ""
+        )
+        if transform_kind == "es" and control.get("enabled", True):
+            es_bad_keys = [
+                k
+                for k in (
+                    "preserve",
+                    "preserve_kl",
+                    "adaptive_kl",
+                    "replay_dataset",
+                    "replay_ratio",
+                    "curriculum",
+                    "safety",
+                )
+                if control.get(k) is not None
+            ]
+            if es_bad_keys:
+                raise ActuatorRefusal(
+                    f"Control hook(s) {', '.join(f'control.{k}' for k in es_bad_keys)} cannot "
+                    "combine with transform.kind: es: Evolution Strategies is gradient-free and "
+                    "has no backprop, KL-loss, safety-anchor, ZClip, curriculum, or replay hooks. "
+                    "Remove those control flags/settings. Nothing was written."
+                )
         from actuator.recipes.schema import merge_control
 
         doc["control"] = merge_control(doc.get("control"), control)
@@ -1945,7 +2044,7 @@ def _train(args: Any, preview: dict[str, Any] | None = None) -> int:
     eval_mode, judge, eval_spec = resolve_eval_flags(args)
     _refuse_unscored_canary(args, eval_mode)
     strict_gate = bool(getattr(args, "strict_gate", False))
-    export_mode = getattr(args, "export_mode", None) or DEFAULT_EXPORT_MODE
+    export_mode = getattr(args, "export_mode", None)
     canary_suites = normalize_canary_suites(getattr(args, "canary", None))
     canary: bool | str = (
         False
@@ -2146,7 +2245,7 @@ def _train(args: Any, preview: dict[str, Any] | None = None) -> int:
             no_eval=eval_mode == "none",
             verify_export=eval_mode == "strict",
             strict_gate=strict_gate,
-            export_mode=export_mode,
+            export_mode=export_mode or document.get("export_mode") or DEFAULT_EXPORT_MODE,
             canary=canary,
             safety_audit=safety_audit,
             epistemic=epistemic,
@@ -2170,7 +2269,7 @@ def _train_dry_run(
     one_card: str | None,
     eval_mode: str,
     strict_gate: bool,
-    export_mode: str,
+    export_mode: str | None,
     canary: bool,
     judge: str | None,
     control: dict[str, Any] | None,
@@ -2433,14 +2532,51 @@ def _passed_over(folder: Path, kept: Path | None) -> list[str]:
     return passed
 
 
+def _es_checkpoint_topology(checkpoint: Path) -> tuple[int, int] | None:
+    """Return ``(num_workers, tp_size)`` recorded in an ES checkpoint's ``es_state.json``."""
+    es_state = checkpoint / "es_state.json"
+    if not es_state.is_file():
+        return None
+    try:
+        doc = json.loads(es_state.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, Mapping):
+        return None
+    cfg = doc.get("config") if isinstance(doc.get("config"), Mapping) else {}
+    raw_workers = (
+        doc.get("num_workers") if doc.get("num_workers") is not None else cfg.get("num_workers")
+    )
+    raw_tp = doc.get("tp_size") if doc.get("tp_size") is not None else cfg.get("tp_size")
+    workers = (
+        int(raw_workers)
+        if isinstance(raw_workers, int) and not isinstance(raw_workers, bool) and raw_workers >= 1
+        else None
+    )
+    tp = (
+        int(raw_tp)
+        if isinstance(raw_tp, int) and not isinstance(raw_tp, bool) and raw_tp >= 1
+        else 1
+    )
+    if workers is not None:
+        return workers, tp
+    if tp > 1:
+        return 1, tp
+    return None
+
+
 def _processes_of(checkpoint: Path) -> int:
-    """How many processes saved ``checkpoint``, which ``actuator resume`` starts again where no
-    ``--gpus`` is given: a save by several processes writes one ``rng_state_<k>.pth`` for each
-    process ``k`` (``pipeline.random_state_ranks``), a save by one writes none of them. The run's
-    folder records the count nowhere else, so it is the highest ``k`` plus one, and at least 2
-    where there are any: one of those files lost (its process ended first) does not resume the
-    run on fewer GPUs, except where it was the highest of a save by 3 or more."""
+    """How many processes/GPUs saved ``checkpoint``, which ``actuator resume`` starts again where
+    no ``--gpus`` is given: an ES checkpoint records ``num_workers`` and ``tp_size`` in
+    ``es_state.json`` (restoring ``num_workers * tp_size`` GPUs); a TRL multi-process save writes
+    one ``rng_state_<k>.pth`` for each process ``k`` (``pipeline.random_state_ranks``), while a
+    single-process save writes none of them."""
     from actuator.recipes.pipeline import random_state_ranks
+
+    es_topo = _es_checkpoint_topology(checkpoint)
+    if es_topo is not None:
+        workers, tp = es_topo
+        return max(1, workers * tp)
 
     ranks = random_state_ranks(checkpoint)
     return max(ranks[-1] + 1, 2) if ranks else 1
@@ -2601,6 +2737,19 @@ def _cmd_resume(args: Any) -> int:
         **(document.get("training") or {}),
         "resume_from_checkpoint": str(checkpoint.resolve()),
     }
+    if args.gpus is None and isinstance(document.get("transform"), Mapping):
+        if document["transform"].get("kind") == "es":
+            es_topo = _es_checkpoint_topology(checkpoint)
+            if es_topo is not None:
+                workers, tp = es_topo
+                transform_doc = dict(document["transform"])
+                es_doc = dict(transform_doc.get("es") or {})
+                if es_doc.get("num_workers") is None:
+                    es_doc["num_workers"] = workers
+                if es_doc.get("tp_size") is None:
+                    es_doc["tp_size"] = tp
+                transform_doc["es"] = es_doc
+                document["transform"] = transform_doc
     chosen = args.out is None
     overwrite = bool(getattr(args, "overwrite", False))
     out = run.with_name(f"{run.name}-resumed") if chosen else Path(args.out)
@@ -2696,7 +2845,32 @@ def _refuse_unavailable(recipe: Any, *, runs: bool = True, read_hub: bool = True
     and Arrow cache writes (used by ``actuator run --dry-run``)."""
     from actuator.recipes import named as named_mod
     engine = getattr(getattr(recipe, "trainer_settings", None), "engine", None)
+    kind = getattr(getattr(recipe, "transform", None), "kind", None)
     try:
+        if kind == "es":
+            es_cfg = getattr(recipe.transform, "es", None)
+            req_backend = getattr(es_cfg, "rollout_backend", "auto") if es_cfg is not None else "auto"
+            if engine == "mlx" or req_backend == "mlx":
+                from actuator.adapters.mlx import mlx_missing, mlx_unavailable
+
+                problem = mlx_unavailable()
+                if problem is not None:
+                    raise mlx_missing(recipe) or ActuatorRefusal(problem)
+                return
+            if not runs:
+                return
+            if req_backend == "vllm" and importlib.util.find_spec("vllm") is None:
+                raise ActuatorRefusal(
+                    f"transform.es.rollout_backend: vllm requires vllm to be installed "
+                    f"({install_command('rl')}), or set rollout_backend: auto or torch. Nothing was run."
+                )
+            if importlib.util.find_spec("torch") is None:
+                if req_backend == "auto" and importlib.util.find_spec("mlx_lm") is not None:
+                    return
+                from actuator.engine import refusal
+
+                raise refusal(engine)
+            return
         if engine == "mlx":
             from actuator.adapters.mlx import mlx_missing, mlx_unavailable
 
@@ -3634,6 +3808,9 @@ def _doctor(*, models: bool = True) -> dict[str, Any]:
     )
     listed = _doctor_models(machine) if models else {"models": None, "default_model": None}
     host = hardware.host_memory()
+    from actuator.eval.providers import detect_local_clis
+
+    local_clis = detect_local_clis()
     return {
         "schema": "actuator.doctor/v1",
         "actuator": version("actuator"),
@@ -3669,6 +3846,7 @@ def _doctor(*, models: bool = True) -> dict[str, Any]:
             "heretic": str(beside / "heretic") if (beside / "heretic").is_dir() else None,
             "gguf": gguf,
         },
+        "local_clis": local_clis,
         "hugging_face": hub,
         "hub": {"signed_in": hub.get("token_saved"), "offline": hub.get("offline")},
         "telemetry": {"DO_NOT_TRACK": os.environ.get("DO_NOT_TRACK")},
@@ -3828,6 +4006,16 @@ def _cmd_doctor(args: Any) -> int:
             elif section == "hugging_face":
                 name = name.replace("_", " ")
             print(f"  - {name}: {shown(value)}")
+    print("- local CLIs:")
+    for cli_info in report.get("local_clis") or ():
+        if cli_info.get("installed"):
+            ver = f" ({cli_info['version']})" if cli_info.get("version") else ""
+            print(
+                f"  - {cli_info['name']} [{cli_info['spec_prefix']}]: "
+                f"{cli_info['command']}{ver}"
+            )
+        else:
+            print(f"  - {cli_info['name']} [{cli_info['spec_prefix']}]: not found")
     print("- disk:")
     for place in report["disk"]:
         print(f"  - {place['path']}: {place['free_gib']} GiB free of {place['total_gib']} GiB")

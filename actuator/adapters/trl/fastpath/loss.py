@@ -578,14 +578,19 @@ def _install_dpo(trainer: Any) -> dict[str, Any]:
 
     from actuator.adapters.trl.fastpath.step import _subclass
 
-    if not trainer.use_liger_kernel:
+    use_liger = getattr(
+        trainer,
+        "use_liger_kernel",
+        getattr(getattr(trainer, "args", None), "use_liger_kernel", False),
+    )
+    if not use_liger:
         return _inactive(
             "the recipe switched TRL's chunked DPO log-probabilities off "
             "(training.use_liger_kernel: false), the route this part stands in for; TRL's "
             "full-logits DPO loss runs as the recipe asks"
         )
     method = "_get_per_token_logps_and_entropies"
-    if getattr(type(trainer), method) is not getattr(DPOTrainer, method):
+    if getattr(DPOTrainer, method, None) is None or getattr(type(trainer), method, None) is not getattr(DPOTrainer, method, None):
         return _inactive(
             f"{type(trainer).__name__} computes its own per-token log-probabilities in place of "
             f"TRL's chunked method, which this part stands in for; {_DPO_DONE}"

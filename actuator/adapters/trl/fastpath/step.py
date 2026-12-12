@@ -640,7 +640,12 @@ class _LeanDPO(_LeanStep):
         if (
             not self.model.training
             or return_outputs
-            or not self.use_liger_kernel
+            or not getattr(
+                self,
+                "use_liger_kernel",
+                getattr(getattr(self, "args", None), "use_liger_kernel", False),
+            )
+            or not hasattr(self, "_get_per_token_logps_and_entropies")
             or self.use_weighting
             or self.f_divergence_type != "reverse_kl"
             or self.precompute_ref_logps

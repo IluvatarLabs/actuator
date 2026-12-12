@@ -99,18 +99,101 @@ _IMAGE_KEYS = ("pixel_values", "token_type_ids", "mm_token_type_ids", "num_image
 class ActuatorGRPOTrainer(GRPOTrainer):
     """TRL's ``GRPOTrainer`` with single-GPU GRPO optimizations (chunked fp32 LoRA fold into
     colocated vLLM, skipped redundant old-policy forward, zero-advantage row drop with exact
-    rescaling). The constructor is ``GRPOTrainer``'s."""
+    rescaling) and optional opt-in GRAFT gradient routing (``graft_config`` + ``graft_checker``).
+    """
 
-    def __init__(self, *args: Any, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *args: Any,
+        graft_config: Any = None,
+        graft_checker: Callable[..., list[bool]] | None = None,
+        graft_anchor_batches: Sequence[Mapping[str, Any]] | None = None,
+        **kwargs: Any,
+    ) -> None:
         self._weigh: dict[str, Any] | None = None
         self._random: bool | None = None
         self._routed: bool | None = None
+        self._graft_config = graft_config
+        self._graft_checker = graft_checker
+        self._graft_anchor_batches = list(graft_anchor_batches or ())
+        self._graft_anchor_cursor = 0
         super().__init__(*args, **kwargs)
+        if self._graft_config is not None and float(self._graft_config.anchor_weight) > 0.0:
+            if not self._graft_anchor_batches:
+                anchor_spec = getattr(self._graft_config, "anchor_dataset", None)
+                if anchor_spec and getattr(self, "processing_class", None) is not None:
+                    from actuator.adapters.trl.graft import load_graft_anchor_batches
+
+                    self._graft_anchor_batches = load_graft_anchor_batches(
+                        anchor_spec,
+                        self.processing_class,
+                        batch_size=max(1, int(getattr(self.args, "per_device_train_batch_size", 1) or 1)),
+                        max_length=int(getattr(self.args, "max_completion_length", 512) or 512),
+                    )
+                else:
+                    raise ActuatorRefusal(
+                        "GRAFT graft_anchor_weight > 0 requires non-empty graft_anchor_batches "
+                        "or training.graft_anchor_dataset.",
+                        code="missing_anchor_data",
+                    )
         generation = getattr(self, "vllm_generation", None)
         if type(generation) is VLLMGeneration and _keeps_whole_weights(generation):
             generation.__class__ = _FoldingGeneration
 
+    def create_optimizer(self) -> Any:
+        if self._graft_config is None:
+            return super().create_optimizer()
+        if self.optimizer is None:
+            from actuator.adapters.trl.graft import SplitMomentAdamW, graft_branch_parameters
+
+            retain_params, forget_params = graft_branch_parameters(self.model)
+            self.optimizer = SplitMomentAdamW(
+                retain_params + forget_params,
+                lr=float(self.args.learning_rate),
+                betas=(float(self.args.adam_beta1), float(self.args.adam_beta2)),
+                eps=float(self.args.adam_epsilon),
+                weight_decay=float(self.args.weight_decay),
+            )
+        return self.optimizer
+
+    def _graft_flag_completions(
+        self, inputs: Any, out: dict[str, Any]
+    ) -> torch.Tensor:
+        """Run ``self._graft_checker`` on generated completions and return bool mask tensor."""
+        completion_ids = out["completion_ids"]
+        batch_size = int(completion_ids.shape[0])
+        if self._graft_checker is None:
+            return torch.zeros(batch_size, dtype=torch.bool, device=completion_ids.device)
+        decoded = self.processing_class.batch_decode(completion_ids, skip_special_tokens=True)
+        prompts: list[Any] | None = None
+        columns: dict[str, list[Any]] = {}
+        if isinstance(inputs, Sequence) and len(inputs) == batch_size and inputs and isinstance(inputs[0], Mapping):
+            prompts = [row.get("prompt") for row in inputs]
+            keys = dict.fromkeys(k for row in inputs for k in row if k != "prompt")
+            for key in keys:
+                columns[key] = [row.get(key) for row in inputs]
+        raw_flags = self._graft_checker(decoded, prompts=prompts, **columns)
+        if len(raw_flags) != batch_size:
+            raise ActuatorRefusal(
+                f"GRAFT route_flagged checker returned {len(raw_flags)} flag(s) for a batch of "
+                f"{batch_size} completion(s)."
+            )
+        return torch.tensor(
+            [bool(f) for f in raw_flags], dtype=torch.bool, device=completion_ids.device
+        )
+
     def _generate_and_score_completions(self, inputs: Any) -> dict[str, Any]:
+        if self._graft_config is not None:
+            from actuator.adapters.trl.graft import graft_mode
+
+            # Rollout policy: retain + forget both active during training rollouts so flagged
+            # trajectories localize into forget_branch; retain_only during eval.
+            mode = "both" if self.model.training else "retain_only"
+            with graft_mode(self.model, mode):
+                out = super()._generate_and_score_completions(inputs)
+            if self.model.training and isinstance(out, dict) and "completion_ids" in out:
+                out["graft_flagged"] = self._graft_flag_completions(inputs, out)
+            return out
         if not self._old_is_scored():
             return super()._generate_and_score_completions(inputs)
         self.vllm_importance_sampling_correction = False
@@ -121,6 +204,7 @@ class ActuatorGRPOTrainer(GRPOTrainer):
 
     def _compute_loss(self, model: Any, inputs: dict[str, Any]) -> Any:
         inputs = dict(inputs)
+        inputs.pop("graft_flagged", None)
         scale = self._leave_out_zero_rows(inputs)
         if (
             self.use_vllm
@@ -133,6 +217,409 @@ class ActuatorGRPOTrainer(GRPOTrainer):
         finally:
             self._weigh = None
         return loss if scale is None else loss * scale
+
+    def _next_graft_anchor_loss_fn(self, model: Any) -> Callable[[], torch.Tensor] | None:
+        if self._graft_config is None or float(self._graft_config.anchor_weight) <= 0.0:
+            return None
+        if not self._graft_anchor_batches:
+            raise ActuatorRefusal(
+                "GRAFT graft_anchor_weight > 0 but no anchor batches are loaded.",
+                code="missing_anchor_data",
+            )
+        batch = self._graft_anchor_batches[self._graft_anchor_cursor % len(self._graft_anchor_batches)]
+        self._graft_anchor_cursor += 1
+        device = next(model.parameters()).device
+
+        def _anchor_loss() -> torch.Tensor:
+            moved = {
+                k: (v.to(device) if isinstance(v, torch.Tensor) else v)
+                for k, v in batch.items()
+                if k != "graft_flagged"
+            }
+            outputs = model(**moved)
+            if getattr(outputs, "loss", None) is not None:
+                return outputs.loss
+            raise ActuatorRefusal("GRAFT anchor batch produced no scalar loss.")
+
+        return _anchor_loss
+
+    def _compute_graft_masked_loss(
+        self,
+        model: Any,
+        inputs: Mapping[str, Any],
+        row_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute exact per-subset GRPO loss normalized against the full batch denominator.
+
+        Preserves exact token denominators for ``dapo``/``cispo``/``vespo`` (via full-batch
+        ``num_items_in_batch``) and ``bnpo`` (via full-batch active token count), and exact
+        sequence counts for ``grpo``/``sapo``/``dr_grpo``/``luspo``. Never double-divides by
+        ``gradient_accumulation_steps`` because TRL's ``GRPOTrainer._compute_loss`` already
+        applies accumulation scaling.
+        """
+        from actuator.adapters.trl.graft import _slice_batch
+
+        clean = {k: v for k, v in inputs.items() if k != "graft_flagged"}
+        if bool(row_mask.all()):
+            return self._compute_loss(model, clean)
+
+        batch_size = int(row_mask.numel())
+        active_idx = row_mask.nonzero(as_tuple=False).squeeze(1)
+        loss_type = str(getattr(self, "loss_type", "dapo")).lower()
+
+        def _active_mask(batch_dict: Mapping[str, Any]) -> torch.Tensor:
+            m = batch_dict["completion_mask"]
+            if "tool_mask" in batch_dict:
+                m = m * batch_dict["tool_mask"]
+            return m
+
+        # Fast & exact sliced path when no batch-global quantile/entropy/aux cross-row coupling exists.
+        if (
+            not getattr(self, "_entropy_bonus_enabled", False)
+            and getattr(self, "top_entropy_quantile", 1.0) == 1.0
+            and not getattr(self, "aux_loss_enabled", False)
+        ):
+            sub = _slice_batch(clean, active_idx, batch_size)
+            sub_loss = self._compute_loss(model, sub)
+            if loss_type in ("dapo", "cispo", "vespo"):
+                # TRL already divides by the full generation batch's `num_items_in_batch`.
+                return sub_loss
+            if loss_type == "bnpo":
+                full_tokens = _active_mask(clean).sum().float().clamp(min=1.0)
+                sub_tokens = _active_mask(sub).sum().float()
+                return sub_loss * (sub_tokens / full_tokens)
+            return sub_loss * (float(active_idx.numel()) / float(batch_size))
+
+        # Full-batch masked path preserving exact cross-row denominators when entropy/aux is enabled.
+        masked = dict(clean)
+        cm = clean["completion_mask"]
+        row_mask_2d = row_mask.to(device=cm.device, dtype=cm.dtype).unsqueeze(1)
+        masked["completion_mask"] = cm * row_mask_2d
+
+        entropy_enabled = bool(getattr(self, "_entropy_bonus_enabled", False))
+        top_q = float(getattr(self, "top_entropy_quantile", 1.0))
+
+        if not entropy_enabled and top_q >= 1.0:
+            masked_loss = self._compute_loss(model, masked)
+            if loss_type == "bnpo":
+                full_tokens = _active_mask(clean).sum().float().clamp(min=1.0)
+                sub_tokens = _active_mask(masked).sum().float()
+                return masked_loss * (sub_tokens / full_tokens)
+            return masked_loss
+
+        # Coordinate mixed-batch entropy normalization and adaptive controller updates across the
+        # disjoint subset passes so:
+        #   1. Entropy loss uses the EXACT full-batch active token denominator (never summed subset means).
+        #   2. Both subsets apply the SAME frozen `apply_coef` from the end of the previous optimizer step.
+        #   3. The adaptive entropy controller accumulates both subsets and updates/resets STRICTLY ONCE
+        #      at the optimizer-step boundary (when all rows of the mixed batch have been processed).
+        row_mask_bool = row_mask.detach().bool().cpu()
+        state: dict[str, Any] | None = getattr(self, "_graft_mixed_entropy_state", None)
+        if (
+            state is None
+            or state["seen_mask"].shape != row_mask_bool.shape
+            or bool((state["seen_mask"] & row_mask_bool).any())
+        ):
+            if getattr(self, "use_adaptive_entropy", False):
+                apply_coef = (
+                    float(getattr(self, "entropy_coef", 0.0))
+                    if float(getattr(self, "_last_world_entropy", 0.0))
+                    <= float(getattr(self.args, "entropy_target", 0.0))
+                    else 0.0
+                )
+            else:
+                apply_coef = float(getattr(self, "entropy_coef", 0.0))
+
+            full_mask = _active_mask(clean)
+            full_entropy_mask: torch.Tensor | None = None
+            if top_q < 1.0:
+                prompt_ids, prompt_mask = clean["prompt_ids"], clean["prompt_mask"]
+                comp_ids = clean["completion_ids"]
+                full_input_ids = torch.cat([prompt_ids, comp_ids], dim=1)
+                full_attn_mask = torch.cat([prompt_mask, cm], dim=1)
+                with torch.no_grad():
+                    _, full_entropies, _ = self._get_per_token_logps_and_entropies(
+                        model,
+                        full_input_ids,
+                        full_attn_mask,
+                        comp_ids.size(1),
+                        compute_entropy=True,
+                        compute_aux_loss=False,
+                        pixel_values=clean.get("pixel_values"),
+                        image_grid_thw=clean.get("image_grid_thw"),
+                        num_images=clean.get("num_images"),
+                        pixel_attention_mask=clean.get("pixel_attention_mask"),
+                        spatial_shapes=clean.get("spatial_shapes"),
+                        num_tiles=clean.get("num_tiles"),
+                        image_sizes=clean.get("image_sizes"),
+                        token_type_ids=clean.get("token_type_ids"),
+                        mm_token_type_ids=clean.get("mm_token_type_ids"),
+                        image_position_ids=clean.get("image_position_ids"),
+                    )
+                    full_entropy_mask = self.get_high_entropy_mask(
+                        full_entropies, full_mask, 1.0 - top_q
+                    )
+                full_effective_tokens = (full_mask * full_entropy_mask).sum().float().clamp(min=1.0)
+            else:
+                full_effective_tokens = full_mask.sum().float().clamp(min=1.0)
+
+            state = {
+                "seen_mask": row_mask_bool.clone(),
+                "apply_coef": apply_coef,
+                "full_effective_tokens": full_effective_tokens,
+                "full_entropy_mask": full_entropy_mask,
+            }
+            self._graft_mixed_entropy_state = state
+        else:
+            state["seen_mask"] = state["seen_mask"] | row_mask_bool
+
+        is_final_subset = bool(state["seen_mask"].all())
+        full_entropy_mask = state["full_entropy_mask"]
+
+        # Intercept `_get_per_token_logps_and_entropies` so `entropies` is computed with
+        # `entropy_requires_grad=True`, then temporarily suppress TRL's subset-normalized
+        # entropy bonus & premature controller update inside `super()._compute_loss`.
+        captured: dict[str, torch.Tensor | None] = {"entropies": None}
+        orig_logps_fn = self._get_per_token_logps_and_entropies
+        orig_high_ent_fn = getattr(self, "get_high_entropy_mask", None)
+
+        def _capture_logps_and_suppress_trl_entropy(*fn_args: Any, **fn_kwargs: Any) -> Any:
+            logps, entropies, aux_loss = orig_logps_fn(*fn_args, **fn_kwargs)
+            captured["entropies"] = entropies
+            if entropy_enabled:
+                self._entropy_bonus_enabled = False
+            return logps, entropies, aux_loss
+
+        def _override_high_entropy_mask(
+            entropies: torch.Tensor, sub_mask: torch.Tensor, threshold: float
+        ) -> torch.Tensor:
+            del entropies, threshold
+            assert full_entropy_mask is not None
+            return full_entropy_mask.to(device=sub_mask.device) & sub_mask.bool()
+
+        self._get_per_token_logps_and_entropies = _capture_logps_and_suppress_trl_entropy  # type: ignore[method-assign]
+        if full_entropy_mask is not None and orig_high_ent_fn is not None:
+            self.get_high_entropy_mask = _override_high_entropy_mask  # type: ignore[method-assign]
+        try:
+            policy_loss = self._compute_loss(model, masked)
+        finally:
+            self._get_per_token_logps_and_entropies = orig_logps_fn  # type: ignore[method-assign]
+            if full_entropy_mask is not None and orig_high_ent_fn is not None:
+                self.get_high_entropy_mask = orig_high_ent_fn  # type: ignore[method-assign]
+            if entropy_enabled:
+                self._entropy_bonus_enabled = True
+
+        if loss_type == "bnpo":
+            full_tokens = _active_mask(clean).sum().float().clamp(min=1.0)
+            sub_tokens = _active_mask(masked).sum().float()
+            policy_loss = policy_loss * (sub_tokens / full_tokens)
+
+        if not entropy_enabled:
+            if is_final_subset:
+                self._graft_mixed_entropy_state = None
+            return policy_loss
+
+        entropies = captured["entropies"]
+        if entropies is None:
+            if is_final_subset:
+                self._graft_mixed_entropy_state = None
+            return policy_loss
+
+        mode = "train" if model.training else "eval"
+        sub_mask = _active_mask(masked)
+        effective_sub_mask = (
+            sub_mask
+            if full_entropy_mask is None
+            else sub_mask * full_entropy_mask.to(device=sub_mask.device, dtype=sub_mask.dtype)
+        )
+        accumulation_factor = (
+            float(
+                getattr(self, "current_gradient_accumulation_steps", None)
+                or getattr(self.args, "gradient_accumulation_steps", 1)
+                or 1
+            )
+            if mode == "train"
+            else 1.0
+        )
+        full_effective_tokens = state["full_effective_tokens"].to(
+            device=entropies.device, dtype=entropies.dtype
+        )
+        sub_entropy_sum = (entropies * effective_sub_mask).sum()
+        entropy_loss = sub_entropy_sum / full_effective_tokens / accumulation_factor
+        apply_coef = float(state["apply_coef"])
+        total_loss = policy_loss - apply_coef * entropy_loss
+
+        metrics_map = getattr(self, "_metrics", None)
+        if isinstance(metrics_map, Mapping) and mode in metrics_map:
+            metrics_map[mode]["policy_loss"].append(
+                self.accelerator.gather(policy_loss.detach()).nanmean().item()
+            )
+
+        if getattr(self, "use_adaptive_entropy", False) and mode == "train":
+            stats = torch.stack(
+                [sub_entropy_sum.detach(), effective_sub_mask.sum().detach().to(sub_entropy_sum.dtype)]
+            )
+            if getattr(self, "_entropy_window_stats", None) is None:
+                self._entropy_window_stats = stats
+            else:
+                self._entropy_window_stats = self._entropy_window_stats + stats
+
+            if is_final_subset and self.accelerator.sync_gradients:
+                window_stats = self.accelerator.reduce(self._entropy_window_stats, reduction="sum")
+                world_entropy = (window_stats[0] / window_stats[1].clamp(min=1.0)).item()
+                if world_entropy <= self.args.entropy_target:
+                    self.entropy_coef = min(
+                        self.entropy_coef + self.args.entropy_coef_delta,
+                        self.args.entropy_coef_max,
+                    )
+                else:
+                    self.entropy_coef = max(
+                        self.entropy_coef - self.args.entropy_coef_delta,
+                        self.args.entropy_coef_min,
+                    )
+                self._last_world_entropy = world_entropy
+                self._entropy_window_stats = None
+
+        if is_final_subset:
+            self._graft_mixed_entropy_state = None
+            if (
+                mode == "train"
+                and self.accelerator.sync_gradients
+                and isinstance(metrics_map, Mapping)
+                and mode in metrics_map
+            ):
+                metrics_map[mode]["entropy_coef"].append(self.entropy_coef)
+
+        return total_loss
+
+    def _clip_grad_norm(self, model: Any) -> Any:
+        if self._graft_config is None:
+            return super()._clip_grad_norm(model)
+        from actuator.adapters.trl.graft import clip_graft_gradients
+
+        return clip_graft_gradients(
+            model,
+            self.args.max_grad_norm,
+            accelerator=self.accelerator,
+            optimizer=self.optimizer,
+        )
+
+    def _get_grad_norm(self, model: Any, grad_norm: Any = None) -> Any:
+        if self._graft_config is not None and grad_norm is None:
+            from actuator.adapters.trl.graft import unscale_graft_pre_grads
+
+            unscale_graft_pre_grads(
+                model,
+                scaler=getattr(self.accelerator, "scaler", None),
+                optimizer=self.optimizer,
+            )
+        return super()._get_grad_norm(model, grad_norm=grad_norm)
+
+    def evaluate(self, *eval_args: Any, **eval_kwargs: Any) -> dict[str, float]:
+        if self._graft_config is None:
+            return super().evaluate(*eval_args, **eval_kwargs)
+        from actuator.adapters.trl.graft import graft_mode
+
+        with graft_mode(self.model, "retain_only"):
+            return super().evaluate(*eval_args, **eval_kwargs)
+
+    def prediction_step(
+        self,
+        model: Any,
+        inputs: dict[str, Any],
+        prediction_loss_only: bool,
+        ignore_keys: list[str] | None = None,
+    ) -> Any:
+        if self._graft_config is None:
+            return super().prediction_step(
+                model, inputs, prediction_loss_only, ignore_keys=ignore_keys
+            )
+        from actuator.adapters.trl.graft import graft_mode
+
+        with graft_mode(model, "retain_only"):
+            return super().prediction_step(
+                model, inputs, prediction_loss_only, ignore_keys=ignore_keys
+            )
+
+    def training_step(
+        self,
+        model: Any,
+        inputs: dict[str, Any],
+        num_items_in_batch: Any = None,
+    ) -> torch.Tensor:
+        if self._graft_config is None:
+            return super().training_step(model, inputs, num_items_in_batch=num_items_in_batch)
+        from actuator.adapters.trl.graft import graft_routed_backward
+
+        model.train()
+        prepared = self._prepare_inputs(inputs)
+        flagged = prepared.get("graft_flagged")
+        if flagged is None:
+            raise ActuatorRefusal(
+                "GRAFT GRPO training_step received a batch without 'graft_flagged' flags; "
+                "refusing to default missing flags to False."
+            )
+        comp_ids = prepared.get("completion_ids")
+        if isinstance(comp_ids, torch.Tensor) and int(flagged.numel()) != int(comp_ids.shape[0]):
+            raise ActuatorRefusal(
+                f"GRAFT GRPO training_step flag mismatch: {int(flagged.numel())} flag(s) for "
+                f"{int(comp_ids.shape[0])} completion(s)."
+            )
+        current_gas = float(
+            max(
+                1,
+                int(
+                    getattr(self, "current_gradient_accumulation_steps", None)
+                    or self.args.gradient_accumulation_steps
+                    or 1
+                ),
+            )
+        )
+        anchor_fn = self._next_graft_anchor_loss_fn(model)
+        anchor_weight = float(self._graft_config.anchor_weight) / current_gas
+        self._graft_mixed_entropy_state = None
+        try:
+            with self.compute_loss_context_manager():
+                loss = graft_routed_backward(
+                    model,
+                    None,
+                    prepared,
+                    flagged,
+                    backward_fn=self.accelerator.backward,
+                    grad_scaler=getattr(self.accelerator, "scaler", None),
+                    compute_masked_loss_fn=lambda full_in, rmask: self._compute_graft_masked_loss(
+                        model, full_in, rmask
+                    ),
+                    anchor_loss_fn=anchor_fn,
+                    anchor_weight=anchor_weight,
+                )
+        finally:
+            self._graft_mixed_entropy_state = None
+        self._step = int(getattr(self, "_step", 0)) + 1
+        return loss.detach()
+
+    def _save_checkpoint(self, model: Any, trial: Any, metrics: Any = None) -> None:
+        super()._save_checkpoint(model, trial)
+        if self._graft_config is not None:
+            from pathlib import Path
+
+            from actuator.adapters.trl.graft import save_graft_checkpoint
+
+            ckpt_dir = Path(self.args.output_dir) / f"checkpoint-{self.state.global_step}"
+            if ckpt_dir.is_dir():
+                save_graft_checkpoint(self.model, self.optimizer, ckpt_dir)
+
+    def train(self, resume_from_checkpoint: Any = None, *args: Any, **kwargs: Any) -> Any:
+        if self._graft_config is not None and isinstance(resume_from_checkpoint, str):
+            from pathlib import Path
+
+            from actuator.adapters.trl.graft import GRAFT_BRANCHES_FILE, load_graft_checkpoint
+
+            ckpt = Path(resume_from_checkpoint)
+            if (ckpt / GRAFT_BRANCHES_FILE).is_file():
+                self.create_optimizer()
+                load_graft_checkpoint(self.model, self.optimizer, ckpt)
+        return super().train(*args, resume_from_checkpoint=resume_from_checkpoint, **kwargs)
 
     def _get_per_token_logps_and_entropies(self, *args: Any, **kwargs: Any) -> Any:
         result = super()._get_per_token_logps_and_entropies(*args, **kwargs)
@@ -204,6 +691,8 @@ class ActuatorGRPOTrainer(GRPOTrainer):
 
     def _leave_out_zero_rows(self, inputs: dict[str, Any]) -> Any:
         """Drop zero-advantage rows where safe, returning the normalizer rescaling factor."""
+        if self._graft_config is not None:
+            return None
         if not (
             self.beta == 0.0
             and self.loss_type in _ROW_LOSSES

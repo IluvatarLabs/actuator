@@ -58,9 +58,12 @@ class DirectionBundle:
         )
 
 
-def _as_2d_basis(tensor: Any) -> tuple[Any, bool]:
-    """Return ``(matrix[H, k] in float32, was_1d)``."""
-    mat = tensor.detach().float()
+def _as_2d_basis(tensor: Any, *, dtype: Any | None = None) -> tuple[Any, bool]:
+    """Return ``(matrix[H, k] in requested dtype (default float32), was_1d)``."""
+    import torch
+
+    target_dtype = torch.float32 if dtype is None else dtype
+    mat = tensor.detach().to(dtype=target_dtype)
     if mat.ndim == 1:
         return mat.unsqueeze(1), True
     if mat.ndim == 2:
@@ -68,37 +71,55 @@ def _as_2d_basis(tensor: Any) -> tuple[Any, bool]:
     raise ValueError(f"Expected 1D [H] or 2D [H, k] basis tensor, got shape {tuple(mat.shape)}")
 
 
-def orthonormalize_basis(matrix: Any, *, eps: float = 1e-8) -> Any:
-    """Return an orthonormal column basis ``[H, k_eff]`` in float32 using reduced QR."""
+def _orthonormalize_2d(
+    mat: Any,
+    *,
+    eps: float = 1e-8,
+    rel_tol: float | None = None,
+) -> Any:
+    """Return a rank-revealing orthonormal column basis ``[H, k_eff]`` preserving order and dtype.
+
+    Uses column-wise two-pass Gram-Schmidt so an earlier linearly dependent column (such as
+    ``[e1, e1, e2]``) never discards later independent columns, while dropping any column whose
+    orthogonal residual falls below ``max(eps, tol_scale * col_norm)`` to avoid renormalizing
+    cancellation noise.
+    """
     import torch
 
-    mat, _ = _as_2d_basis(matrix)
     if mat.shape[1] == 0 or mat.shape[0] == 0:
-        return mat.new_zeros((mat.shape[0], 0), dtype=torch.float32)
+        return mat.new_zeros((mat.shape[0], 0), dtype=mat.dtype)
 
-    if mat.shape[1] == 1:
-        norm = float(mat[:, 0].norm().item())
-        if norm <= eps:
-            return mat.new_zeros((mat.shape[0], 0), dtype=torch.float32)
-        return mat / norm
+    tol_scale = float(eps) if rel_tol is None else max(float(eps), float(rel_tol))
+    kept: list[Any] = []
+    q_mat: Any | None = None
 
-    # Filter exact zero columns before QR to keep R diagonal well-conditioned.
-    col_norms = mat.norm(dim=0)
-    max_col = float(col_norms.max().item()) if col_norms.numel() > 0 else 0.0
-    if max_col <= eps:
-        return mat.new_zeros((mat.shape[0], 0), dtype=torch.float32)
-    keep_input = col_norms > (eps * max(1.0, max_col))
-    mat = mat[:, keep_input]
-    if mat.shape[1] == 0:
-        return mat.new_zeros((mat.shape[0], 0), dtype=torch.float32)
+    for col_idx in range(mat.shape[1]):
+        vec = mat[:, col_idx]
+        orig_norm = float(vec.norm().item())
+        if not (orig_norm > eps):
+            continue
+        col_tol = max(float(eps), tol_scale * orig_norm)
+        if q_mat is not None:
+            # Two-pass orthogonalization keeps Q^T Q = I to machine precision.
+            vec = vec - q_mat @ (q_mat.transpose(0, 1) @ vec)
+            vec = vec - q_mat @ (q_mat.transpose(0, 1) @ vec)
+        v_norm = float(vec.norm().item())
+        if not (v_norm > col_tol):
+            continue
+        kept.append(vec / v_norm)
+        q_mat = torch.stack(kept, dim=1)
 
-    q_mat, r_mat = torch.linalg.qr(mat, mode="reduced")
-    diag = r_mat.diagonal().abs()
-    max_diag = float(diag.max().item()) if diag.numel() > 0 else 0.0
-    if max_diag <= eps:
-        return mat.new_zeros((mat.shape[0], 0), dtype=torch.float32)
-    keep = diag > (eps * max(1.0, max_diag))
-    return q_mat[:, keep].contiguous()
+    if q_mat is None:
+        return mat.new_zeros((mat.shape[0], 0), dtype=mat.dtype)
+    return q_mat.contiguous()
+
+
+def orthonormalize_basis(matrix: Any, *, eps: float = 1e-8) -> Any:
+    """Return an orthonormal column basis ``[H, k_eff]`` in float32 preserving column order."""
+    import torch
+
+    mat, _ = _as_2d_basis(matrix, dtype=torch.float32)
+    return _orthonormalize_2d(mat, eps=eps)
 
 
 def gram_schmidt_orthogonalize(
@@ -110,26 +131,59 @@ def gram_schmidt_orthogonalize(
 ) -> Any:
     """Project ``target_basis`` orthogonal to ``protect_basis`` and re-orthonormalize.
 
-    Computes ``D_eff = orthonormalize(D - strength * Q_p (Q_p^T D))`` in float32.
-    Preserves 1D ``[H]`` shape when ``target_basis`` is 1D (returning a zero vector if fully
-    collinear with ``protect_basis``), and returns ``[H, k_eff]`` for 2D inputs.
+    Computes ``D_eff = orthonormalize(D - strength * Q_p (Q_p^T D))`` in float64 with
+    scale-aware annihilation and a second Gram-Schmidt re-orthogonalization pass when
+    ``strength == 1.0`` so float32 cancellation residuals never get renormalized back onto
+    ``protect_basis``. Preserves 1D ``[H]`` shape when ``target_basis`` is 1D (returning a
+    zero vector if fully collinear with ``protect_basis``), and returns ``[H, k_eff]`` for 2D.
     """
     import torch
 
-    target_2d, was_1d = _as_2d_basis(target_basis)
     out_dtype = target_basis.dtype
+    target_rel_tol = max(float(eps), 1e-12 if out_dtype == torch.float64 else 1e-5)
+    target_2d, was_1d = _as_2d_basis(target_basis, dtype=torch.float64)
 
     if protect_basis is None or getattr(protect_basis, "numel", lambda: 0)() == 0 or strength <= 0.0:
-        ortho = orthonormalize_basis(target_2d, eps=eps)
+        ortho = _orthonormalize_2d(target_2d, eps=eps, rel_tol=target_rel_tol)
     else:
-        q_prot = orthonormalize_basis(protect_basis.to(device=target_2d.device), eps=eps)
+        prot_rel_tol = max(
+            float(eps), 1e-12 if getattr(protect_basis, "dtype", None) == torch.float64 else 1e-5
+        )
+        joint_rel_tol = max(target_rel_tol, prot_rel_tol)
+        prot_2d, _ = _as_2d_basis(
+            protect_basis.to(device=target_2d.device), dtype=torch.float64
+        )
+        q_prot = _orthonormalize_2d(prot_2d, eps=eps, rel_tol=prot_rel_tol)
         if q_prot.shape[1] == 0:
-            ortho = orthonormalize_basis(target_2d, eps=eps)
+            ortho = _orthonormalize_2d(target_2d, eps=eps, rel_tol=target_rel_tol)
         else:
             clamped = float(max(0.0, min(1.0, strength)))
+            orig_norms = target_2d.norm(dim=0)
             proj = q_prot @ (q_prot.transpose(0, 1) @ target_2d)
             residual = target_2d - clamped * proj
-            ortho = orthonormalize_basis(residual, eps=eps)
+            tol = torch.maximum(
+                orig_norms * joint_rel_tol, torch.full_like(orig_norms, float(eps))
+            )
+            keep = residual.norm(dim=0) > tol
+            if not bool(keep.any()):
+                ortho = target_2d.new_zeros((target_2d.shape[0], 0), dtype=torch.float64)
+            else:
+                residual = residual[:, keep]
+                kept_orig_norms = orig_norms[keep]
+                if clamped >= 1.0 - 1e-7:
+                    # Second Gram-Schmidt pass removes residual cancellation along Q_p.
+                    residual = residual - q_prot @ (q_prot.transpose(0, 1) @ residual)
+                    tol2 = torch.maximum(
+                        kept_orig_norms * joint_rel_tol,
+                        torch.full_like(kept_orig_norms, float(eps)),
+                    )
+                    keep2 = residual.norm(dim=0) > tol2
+                    residual = residual[:, keep2]
+                ortho = _orthonormalize_2d(residual, eps=eps, rel_tol=joint_rel_tol)
+                if clamped >= 1.0 - 1e-7 and ortho.shape[1] > 0:
+                    # Final polish guarantees Q_p^T ortho == 0 even for ill-conditioned rank-k spans.
+                    ortho = ortho - q_prot @ (q_prot.transpose(0, 1) @ ortho)
+                    ortho = _orthonormalize_2d(ortho, eps=eps, rel_tol=joint_rel_tol)
 
     if was_1d:
         if ortho.shape[1] == 0:

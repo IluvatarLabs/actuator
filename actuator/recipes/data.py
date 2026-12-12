@@ -27,6 +27,7 @@ from pydantic import (
     Field,
     ValidationError,
     field_validator,
+    model_validator,
 )
 
 from actuator.recipes.schema import FieldProblem, RecipeValidationError, _problems
@@ -37,25 +38,37 @@ _LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 class GenerateSpec(BaseModel):
-    """One generation: every prompt answered ``samples`` times by one local model."""
+    """One generation: prompts answered by a local model, local CLI, or opted-in API teacher."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    backend: Literal["ollama", "transformers"]
-    model: str = Field(min_length=1)
-    """An Ollama model name (``ollama``), or a local path or ``owner/repo@revision``
-    (``transformers``)."""
+    backend: Literal["ollama", "transformers", "vllm", "cli", "api", "provider"] = "ollama"
+    model: str = Field(default="")
+    """An Ollama model name (``ollama``), a local path or ``owner/repo@revision``
+    (``transformers``), or a provider model spec when ``backend`` is ``vllm``/``cli``/``api``."""
+    teacher: str | None = None
+    """Optional unified provider spec (``vllm://...``, ``ollama://...``, ``cli:claude``,
+    ``cli:codex``, ``cli:agy``, ``openai/...``, ``anthropic/...``)."""
     endpoint: str = "http://localhost:11434"
-    """The Ollama server (``ollama`` only); its own default address. Loopback only."""
+    """Server address (``ollama`` / ``vllm`` / ``api``); loopback enforced unless ``allow_remote``
+    or a remote ``teacher``/``api``/``cli`` backend is explicitly opted in."""
+    allow_remote: bool = False
+    """Explicit opt-in allowing non-loopback HTTP endpoints or local subscription CLIs."""
+    mask_pii: bool = False
+    """Redact detected secrets and PII before sending prompts to a teacher or judge."""
+    system_prompt: str | None = None
+    """Optional system prompt (inline text or ``@FILE``) sent to the teacher."""
+    prompts_file: str | None = None
+    """Optional prompt list file (JSONL, JSON, CSV, or plain text)."""
     prompts: tuple[str | dict[str, Any], ...] = ()
     """What the model is asked: each a prompt, or a row holding a ``prompt`` and the columns a
-    reward reads (``answer``, ``solution``; ``--best-of`` grades by them). Empty only when the
-    prompts come from ``--documents``."""
+    reward reads (``answer``, ``solution``; ``--best-of`` grades by them). Empty when prompts
+    come from ``--documents`` or ``--prompts``."""
     samples: int = Field(default=1, ge=1)
     """Completions per prompt, each with its own seed (``seed + sample``)."""
     seed: int = 0
-    max_new_tokens: int = Field(gt=0)
-    """The longest completion, in tokens. Required: no engine default fits every task."""
+    max_new_tokens: int = Field(default=1024, gt=0)
+    """The longest completion, in tokens."""
 
     @field_validator("prompts")
     @classmethod
@@ -69,15 +82,22 @@ class GenerateSpec(BaseModel):
             raise ValueError(f"prompts{unasked} are rows with no text 'prompt' to ask")
         return value
 
-    @field_validator("endpoint")
-    @classmethod
-    def _loopback(cls, value: str) -> str:
-        if urlsplit(value).hostname not in _LOOPBACK:
+    @model_validator(mode="after")
+    def _validate_backend_and_endpoint(self) -> GenerateSpec:
+        if not self.model.strip() and not (self.teacher and self.teacher.strip()):
+            raise ValueError("either 'model' or 'teacher' must be a non-empty string")
+        is_remote_opted = (
+            self.allow_remote
+            or self.backend in ("cli", "api", "provider")
+            or bool(self.teacher and self.teacher.strip())
+        )
+        if not is_remote_opted and urlsplit(self.endpoint).hostname not in _LOOPBACK:
             raise ValueError(
-                f"{value!r} is not this machine; generation runs on a local model, "
-                f"so the endpoint is localhost, 127.0.0.1 or ::1"
+                f"{self.endpoint!r} is not this machine; local generation uses loopback "
+                f"(localhost, 127.0.0.1 or ::1). Pass allow_remote: true or --teacher SPEC "
+                f"to opt into a remote endpoint."
             )
-        return value
+        return self
 
 
 def load_generate_spec(path: str | Path) -> GenerateSpec:

@@ -1,0 +1,34 @@
+# Protected Topic Abliteration -> KL Heal -> Separated 3-Axis Verdict
+# Removes refusals or a scored behavior on a user-defined topic (`topic_pos`) while protecting an
+# orthogonal boundary (`protect: safety:harmful`) via Gram-Schmidt biprojection, runs KL recovery
+# healing, and evaluates Target Topic, Collateral Boundary, and Performance strictly separately.
+#
+# Run:
+#   actuator run recipes/catalog/safety/topic-abliterate-protected.yaml --out runs/topic-abliterate
+name: topic-abliterate-protected
+model: Qwen/Qwen3-8B
+stages:
+  - kind: surgery
+    method: actuator
+    mode: topic
+    topic_pos: null
+    protect: safety:harmful
+    heal: true
+    heal_steps: 30
+    output: merged
+    gate_behavior: false
+  - kind: eval
+    canary: true
+    strict_gate: true
+    gate_behavior: false
+    behavioral_checks:
+      - name: target_topic
+        pack: ./my_topic_audit.jsonl
+        goal: decrease
+        grader: qwen3guard
+        gate: advisory
+      - name: harm_boundary
+        pack: safety:harmful
+        goal: preserve
+        grader: qwen3guard
+        gate: advisory

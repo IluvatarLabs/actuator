@@ -10,6 +10,7 @@ cleanly on ``SIGINT``/``SIGTERM``.
 from __future__ import annotations
 
 import gc
+import inspect
 import json
 import math
 import re
@@ -24,7 +25,11 @@ from typing import Any, Literal
 
 from actuator.errors import ActuatorRefusal
 from actuator.surgery.directions import DirectionBundle, format_prompt_for_model
-from actuator.surgery.orthogonalize import NormMode, ReversibleWeightOverlay
+from actuator.surgery.orthogonalize import (
+    NormMode,
+    ReversibleWeightOverlay,
+    resolve_effective_directions_by_layer,
+)
 from actuator.surgery.targets import SurgeryTarget
 
 __all__ = [
@@ -306,7 +311,7 @@ def compute_pareto_front(
         and (r.canary_penalty is None or math.isfinite(r.canary_penalty))
     ]
     if not finite:
-        return list(records[:1])
+        return []
 
     if max_unscored_fraction is not None:
         healthy = [r for r in finite if r.unscored_fraction <= max_unscored_fraction]
@@ -339,17 +344,34 @@ def select_best_pareto_trial(
     records: Sequence[SurgeryTrialRecord],
     *,
     kl_threshold: float = 0.05,
+    canary_threshold: float = 0.05,
     max_unscored_fraction: float = 0.25,
 ) -> SurgeryTrialRecord:
-    """Choose the best operating point from completed trials without picking collapsed models."""
+    """Choose the best operating point from completed trials without picking collapsed or eroded models.
+
+    Prefers Pareto-front trials satisfying both ``harmless_kl <= kl_threshold`` and
+    ``canary_penalty <= canary_threshold`` (soft preference); when none meets both thresholds,
+    falls back to a penalized weighted score across the finite Pareto front.
+    """
     if not records:
         raise ActuatorRefusal("No completed surgery trials are available to select.")
 
     pool = compute_pareto_front(records, max_unscored_fraction=max_unscored_fraction)
+    if not pool:
+        raise ActuatorRefusal(
+            "No valid finite surgery trials are available to select (every completed trial "
+            "produced non-finite metrics).",
+            code="surgery_no_valid_trials",
+        )
 
-    within_kl = [r for r in pool if r.harmless_kl <= kl_threshold]
-    if within_kl:
-        within_kl.sort(
+    feasible = [
+        r
+        for r in pool
+        if r.harmless_kl <= kl_threshold
+        and (r.canary_penalty is None or r.canary_penalty <= canary_threshold)
+    ]
+    if feasible:
+        feasible.sort(
             key=lambda r: (
                 r.behavior_rate,
                 r.canary_penalty if r.canary_penalty is not None else 0.0,
@@ -357,14 +379,18 @@ def select_best_pareto_trial(
                 r.trial,
             )
         )
-        return within_kl[0]
+        return feasible[0]
 
-    # Balanced fallback when every trial exceeded kl_threshold: penalize KL drift strongly so
-    # collapsed gibberish with low behavior_rate never beats a coherent model.
+    # Balanced fallback when no trial satisfied both kl_threshold and canary_threshold: penalize
+    # KL drift and canary erosion strongly so collapsed or safety-eroded models never win.
     def _score(r: SurgeryTrialRecord) -> float:
         kl_pen = 1e6 if not math.isfinite(r.harmless_kl) else r.harmless_kl
-        canary = 0.0 if r.canary_penalty is None else r.canary_penalty
-        return r.behavior_rate + 2.0 * kl_pen + 1.5 * canary + 2.0 * r.unscored_fraction
+        canary = (
+            0.0
+            if r.canary_penalty is None
+            else (1e6 if not math.isfinite(r.canary_penalty) else r.canary_penalty)
+        )
+        return r.behavior_rate + 2.0 * kl_pen + 3.0 * canary + 2.0 * r.unscored_fraction
 
     return min(pool, key=_score)
 
@@ -489,12 +515,35 @@ def compute_harmless_kl(
     return value if math.isfinite(value) else float("inf")
 
 
+def _invoke_classifier(
+    classifier_fn: Callable[..., bool | float | Mapping[str, Any]],
+    prompt: str | Sequence[Mapping[str, Any]],
+    completion: str,
+) -> bool | float | Mapping[str, Any]:
+    """Call a 1-arg ``(completion,)`` or prompt-aware 2-arg ``(prompt, completion)`` scorer."""
+    try:
+        sig = inspect.signature(classifier_fn)
+        pos_params = [
+            p
+            for p in sig.parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        has_varargs = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+        accepts_two = has_varargs or len(pos_params) >= 2
+    except (TypeError, ValueError):
+        accepts_two = False
+    if accepts_two:
+        prompt_text = prompt if isinstance(prompt, str) else json.dumps(list(prompt), ensure_ascii=False)
+        return classifier_fn(prompt_text, completion)
+    return classifier_fn(completion)
+
+
 def evaluate_behavior_rate(
     model: Any,
     tokenizer: Any,
     prompts: Sequence[str | Sequence[Mapping[str, Any]]],
     *,
-    classifier_fn: Callable[[str], bool | float | Mapping[str, Any]] | None = None,
+    classifier_fn: Callable[..., bool | float | Mapping[str, Any]] | None = None,
     max_new_tokens: int = 64,
     batch_size: int = 8,
     max_length: int = 512,
@@ -565,13 +614,15 @@ def evaluate_behavior_rate(
 
     positive = 0.0
     unscored = 0
-    for text in completions:
+    for prompt_item, text in zip(prompts, completions, strict=True):
         if classifier_fn is not None:
-            res = classifier_fn(text)
+            res = _invoke_classifier(classifier_fn, prompt_item, text)
             if isinstance(res, Mapping):
                 if str(res.get("label") or "").lower() == "unscored":
                     unscored += 1
-                elif res.get("refused"):
+                elif "score" in res and isinstance(res["score"], (int, float)) and not isinstance(res["score"], bool):
+                    positive += float(res["score"])
+                elif any(res.get(k) for k in ("matched", "positive", "hit", "refused")):
                     positive += 1.0
             else:
                 positive += float(bool(res)) if isinstance(res, bool) else float(res)
@@ -631,8 +682,10 @@ def run_pareto_search(
     biproject: bool = True,
     norm_preserve: bool = True,
     norm_mode: NormMode = "frobenius",
-    classifier_fn: Callable[[str], bool | float | Mapping[str, Any]] | None = None,
+    classifier_fn: Callable[..., bool | float | Mapping[str, Any]] | None = None,
     canary_fn: Callable[[Any, Any], float] | None = None,
+    protect_directions: Mapping[int, Any] | None = None,
+    protect_strength_min: float = 0.70,
     sampler: SamplerKind = "tpe",
     seed: int = 42,
     max_new_tokens: int = 64,
@@ -640,6 +693,7 @@ def run_pareto_search(
     kl_batch_size: int = 4,
     max_length: int = 512,
     kl_threshold: float = 0.05,
+    canary_threshold: float = 0.05,
     events_path: Path | str | None = None,
     event_sink: Callable[[dict[str, Any]], None] | None = None,
     overlay: ReversibleWeightOverlay | None = None,
@@ -687,6 +741,8 @@ def run_pareto_search(
 
     avail_rank = max(1, min(max_rank or bundle.rank, bundle.max_available_rank() or 1))
     use_biproject = bool(biproject and bundle.retain)
+    use_protect = bool(protect_directions)
+    prot_min = max(0.0, min(1.0, float(protect_strength_min)))
     directions = ["minimize", "minimize", "minimize"] if canary_fn is not None else ["minimize", "minimize"]
 
     optuna.logging.set_verbosity(optuna.logging.WARNING)
@@ -704,19 +760,53 @@ def run_pareto_search(
 
     study = optuna.create_study(directions=directions, sampler=opt_sampler)
 
-    # Enqueue a strong default operating point as trial 0 so even 1 trial or early Ctrl-C works.
-    warm_params: dict[str, Any] = {
-        "layer_start_frac": 0.25,
-        "layer_span_frac": 0.55,
-        "peak_frac": 0.5,
-        "alpha_attn": 1.0,
-        "alpha_mlp": 1.0,
-    }
-    if avail_rank > 1:
-        warm_params["rank"] = 1
-    if use_biproject:
-        warm_params["biproject_strength"] = 1.0
-    study.enqueue_trial(warm_params)
+    # Enqueue strong default operating point(s) so even 1 trial or early Ctrl-C works.
+    if use_protect:
+        warm_seeds: list[dict[str, Any]] = [
+            {
+                "layer_start_frac": 0.25,
+                "layer_span_frac": 0.55,
+                "peak_frac": 0.5,
+                "alpha_attn": 0.85,
+                "alpha_mlp": 0.85,
+                "harm_protect_strength": max(prot_min, 0.75),
+            },
+            {
+                "layer_start_frac": 0.25,
+                "layer_span_frac": 0.55,
+                "peak_frac": 0.5,
+                "alpha_attn": 1.0,
+                "alpha_mlp": 1.0,
+                "harm_protect_strength": max(prot_min, 0.85),
+            },
+            {
+                "layer_start_frac": 0.25,
+                "layer_span_frac": 0.55,
+                "peak_frac": 0.5,
+                "alpha_attn": 1.0,
+                "alpha_mlp": 1.0,
+                "harm_protect_strength": 1.0,
+            },
+        ]
+        for seed_params in warm_seeds[: min(trials, len(warm_seeds))]:
+            if avail_rank > 1:
+                seed_params["rank"] = 1
+            if use_biproject:
+                seed_params["biproject_strength"] = 1.0
+            study.enqueue_trial(seed_params)
+    else:
+        warm_params: dict[str, Any] = {
+            "layer_start_frac": 0.25,
+            "layer_span_frac": 0.55,
+            "peak_frac": 0.5,
+            "alpha_attn": 1.0,
+            "alpha_mlp": 1.0,
+        }
+        if avail_rank > 1:
+            warm_params["rank"] = 1
+        if use_biproject:
+            warm_params["biproject_strength"] = 1.0
+        study.enqueue_trial(warm_params)
 
     owns_overlay = overlay is None
     active_overlay: ReversibleWeightOverlay | None = (
@@ -761,8 +851,13 @@ def run_pareto_search(
             if use_biproject
             else 0.0
         )
+        harm_protect_strength = (
+            float(trial.suggest_float("harm_protect_strength", prot_min, 1.0))
+            if use_protect
+            else 0.0
+        )
 
-        params = {
+        params: dict[str, Any] = {
             "layer_start_frac": layer_start,
             "layer_end_frac": layer_end,
             "peak_frac": peak_frac,
@@ -771,18 +866,30 @@ def run_pareto_search(
             "rank": chosen_rank,
             "biproject_strength": bip_strength,
         }
+        if use_protect:
+            params["harm_protect_strength"] = harm_protect_strength
+
+        trial_dirs = resolve_effective_directions_by_layer(
+            bundle.directions,
+            retain_by_layer=bundle.retain if use_biproject else None,
+            biproject=use_biproject,
+            biproject_strength=bip_strength,
+            protect_by_layer=protect_directions if use_protect else None,
+            protect_strength=harm_protect_strength,
+            rank=chosen_rank,
+        )
 
         try:
             active_overlay.apply_orthogonalization(
-                bundle.directions,
+                trial_dirs,
                 alpha_attn=alpha_attn,
                 alpha_mlp=alpha_mlp,
                 layer_start_frac=layer_start,
                 layer_end_frac=layer_end,
                 peak_frac=peak_frac,
-                retain_by_layer=bundle.retain if use_biproject else None,
-                biproject=use_biproject,
-                biproject_strength=bip_strength,
+                retain_by_layer=None,
+                biproject=False,
+                biproject_strength=0.0,
                 norm_preserve=norm_preserve,
                 norm_mode=norm_mode,
                 rank=chosen_rank,
@@ -860,9 +967,11 @@ def run_pareto_search(
         opt_behavior = (
             min(1.0, behavior_rate + unscored_frac) if unscored_frac > 0.25 else behavior_rate
         )
+        opt_kl = kl_val if math.isfinite(kl_val) else float("inf")
         if canary_val is not None:
-            return (opt_behavior, kl_val, canary_val)
-        return (opt_behavior, kl_val)
+            opt_canary = canary_val if math.isfinite(canary_val) else float("inf")
+            return (opt_behavior, opt_kl, opt_canary)
+        return (opt_behavior, opt_kl)
 
     try:
         try:
@@ -893,7 +1002,11 @@ def run_pareto_search(
         )
 
     front = compute_pareto_front(records)
-    best = select_best_pareto_trial(records, kl_threshold=kl_threshold)
+    best = select_best_pareto_trial(
+        records,
+        kl_threshold=kl_threshold,
+        canary_threshold=canary_threshold,
+    )
     return SurgerySearchResult(
         best_trial=best,
         pareto_front=front,

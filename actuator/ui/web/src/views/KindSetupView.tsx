@@ -191,18 +191,28 @@ export function ExamplesFile({ label, value, onValue, note }: { label: string; v
 /** The setup for each other kind of run, and the recipe catalog. */
 export function KindSetupView({ kind, project: initialProject, from }: KindSetupViewProps) {
   const { client, jobs, catalog, recipes, usable, go, upsertJob, doctor, settings: appSettings } = useApp();
-  const abliterationLocked = kind === "abliterate" && appSettings?.allow_abliteration?.value !== true;
+  const allowAbliteration = appSettings?.allow_abliteration?.value === true;
   const again = kind === "recipe" && from ? jobs.find((j) => j.id === from) ?? null : null;
   const meta = KINDS[kind];
   // A recipe file is run as written; every other kind's settings come from the server's list.
-  const { options, error: optionsError } = useKindOptions(kind === "recipe" || abliterationLocked ? null : kind);
+  const { options, error: optionsError } = useKindOptions(kind === "recipe" ? null : kind);
   const listed = optionMap(options);
   const [project, setProject] = useState(initialProject ?? "");
   const [text, setText] = useState("");
   const [examples, setExamples] = useState<{ path: string; name: string; size: number } | null>(null);
   const [model, setModel] = useState("");
   const [runId, setRunId] = useState<string>(from ?? "");
-  const [values, setValues] = useState<Record<string, unknown>>({});
+  // Default to overrefusal ("De-Preachify") when Allow Refusal Removal is locked so users can
+  // calibrate false refusals immediately without unlocking For Experts.
+  const [values, setValues] = useState<Record<string, unknown>>(() =>
+    kind === "abliterate" && !allowAbliteration ? { mode: "overrefusal" } : {},
+  );
+  const selectedAblMode = kind === "abliterate" ? String(values.mode ?? (allowAbliteration ? "refusal" : "overrefusal")) : "";
+  const selectedAblEngine = kind === "abliterate" ? String(values.engine ?? "actuator") : "";
+  const abliterationLocked =
+    kind === "abliterate" &&
+    !allowAbliteration &&
+    (selectedAblEngine === "heretic" || selectedAblMode !== "overrefusal");
   /** The recipe file run by its path: one from the catalog, or the file a run ran (Train Again). */
   const [recipePath, setRecipePath] = useState<string | null>(again?.source || null);
   const [busy, setBusy] = useState(false);
@@ -293,32 +303,6 @@ export function KindSetupView({ kind, project: initialProject, from }: KindSetup
   const chosenCatalog = recipePath ? catalogEntries?.find((c) => c.path === recipePath) ?? null : null;
   const fromCatalog = Boolean(chosenCatalog);
 
-  if (abliterationLocked) {
-    return (
-      <div className="view view-narrow">
-        <header className="view-head">
-          <div>
-            <h1>{meta.title}</h1>
-            <p className="subline">{meta.about}</p>
-          </div>
-        </header>
-        <section className="panel stack">
-          <div className="panel-head">
-            <h2>Refusal Removal Is Locked</h2>
-          </div>
-          <p>
-            Refusal removal (abliteration) is locked by default because it modifies a model's weights to remove built-in safety refusals. To use it for authorized research and testing, enable <strong>Allow Refusal Removal (Abliteration)</strong> in <strong>Settings → For Experts</strong>.
-          </p>
-          <div className="row-actions">
-            <button type="button" className="btn btn-primary" onClick={() => go({ to: "library", page: "settings" })}>
-              Open Settings
-            </button>
-          </div>
-        </section>
-      </div>
-    );
-  }
-
   return (
     <div className="view">
       <header className="view-head">
@@ -327,6 +311,23 @@ export function KindSetupView({ kind, project: initialProject, from }: KindSetup
           <p className="subline">{meta.about}</p>
         </div>
       </header>
+
+      {abliterationLocked && (
+        <div className="banner banner-warn banner-row" role="alert">
+          <span>
+            Full refusal removal and topic abliteration are locked by default. Switch{" "}
+            <strong>What to change</strong> to <code>overrefusal</code> to reduce false refusals now, or enable{" "}
+            <strong>Allow Refusal Removal (Abliteration)</strong> in <strong>Settings → For Experts</strong>.
+          </span>
+          <span className="spacer" />
+          <button type="button" className="btn btn-sm" onClick={() => setValues((x) => ({ ...x, mode: "overrefusal", engine: "actuator" }))}>
+            Use Over-Refusal Mode
+          </button>
+          <button type="button" className="btn btn-sm btn-primary" onClick={() => go({ to: "library", page: "settings" })}>
+            Open Settings
+          </button>
+        </div>
+      )}
 
       {/* A search and a recipe file train, as a training run does: said before Start, as there. */}
       {(kind === "search" || kind === "recipe") && processorNote(doctor) && (

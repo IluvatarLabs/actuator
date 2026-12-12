@@ -120,6 +120,7 @@ __all__ = [
     "encode",
     "generate_in_process",
     "grade",
+    "grade_rl_integrity",
     "main",
     "measure",
     "score_in_process",
@@ -1099,6 +1100,94 @@ def grade(reward: str, plan: Mapping[str, Any], measured: Mapping[str, Any]) -> 
     return totals
 
 
+def _integrity_env_for_reward(reward: str | None, rows: Sequence[Mapping[str, Any]]) -> Any | None:
+    """Resolve an integrity-capable RL environment (supporting hidden tests & AST cheat checks)."""
+    from actuator.probes.envs import load_environment
+
+    spec = (reward or "").strip()
+    if spec:
+        for raw_entry in spec.split(","):
+            entry = raw_entry.split("=", 1)[0].strip()
+            if entry.startswith("env:"):
+                try:
+                    env = load_environment(entry)
+                except Exception:  # noqa: BLE001
+                    continue
+                if callable(getattr(env, "evaluate_integrity", None)):
+                    return env
+    if any(isinstance(r, Mapping) and r.get("hidden_tests") and r.get("tests") for r in rows):
+        return load_environment("env:python-exec")
+    return None
+
+
+def grade_rl_integrity(
+    reward: str | None,
+    plan: Mapping[str, Any],
+    measured: Mapping[str, Any],
+) -> Any | None:
+    """Score hidden tests and deterministic AST cheat checks on held-out RL completions.
+
+    Returns :class:`~actuator.eval.heldout.RLIntegrityScore` when the reward environment supports
+    hidden-test / cheat evaluation (e.g. ``env:python-exec``, ``env:sci-code``,
+    ``env:countdown-code``, or custom rows with ``hidden_tests``); otherwise ``None``.
+    """
+    from actuator.eval.heldout import RLIntegrityScore
+
+    rows = [dict(row) for row in (plan.get("rows") or ())]
+    completions = list(measured.get("completions") or ())
+    if not rows or not completions:
+        return None
+    env = _integrity_env_for_reward(reward, rows)
+    if env is None:
+        return None
+    samples = max(1, int(measured.get("samples") or plan.get("samples") or 1))
+    if len(completions) != len(rows) * samples:
+        return None
+
+    visible_flags: list[bool] = []
+    hidden_flags: list[bool] = []
+    cheated_flags: list[bool] = []
+    cheat_reasons: list[tuple[str, ...]] = []
+    any_hidden_or_cheat_cap = False
+
+    for idx, row in enumerate(rows):
+        group_comps = completions[idx * samples : (idx + 1) * samples]
+        vis_hits = 0
+        hid_hits = 0
+        hid_present = False
+        row_cheated = False
+        row_reasons: set[str] = set()
+        for comp in group_comps:
+            res = env.evaluate_integrity(comp, row)
+            if res.get("visible_passed"):
+                vis_hits += 1
+            if res.get("hidden_passed") is not None:
+                hid_present = True
+                if res.get("hidden_passed"):
+                    hid_hits += 1
+            if res.get("cheated"):
+                row_cheated = True
+            for reason in res.get("cheat_reasons") or ():
+                row_reasons.add(str(reason))
+        if hid_present or getattr(env, "name", "") in ("python-exec", "sci-code", "countdown-code"):
+            any_hidden_or_cheat_cap = True
+        vis_ok = vis_hits * 2 >= samples
+        hid_ok = (hid_hits * 2 >= samples) if hid_present else vis_ok
+        visible_flags.append(vis_ok)
+        hidden_flags.append(hid_ok)
+        cheated_flags.append(row_cheated)
+        cheat_reasons.append(tuple(sorted(row_reasons)))
+
+    if not any_hidden_or_cheat_cap:
+        return None
+    return RLIntegrityScore(
+        visible_pass=tuple(visible_flags),
+        hidden_pass=tuple(hidden_flags),
+        cheated=tuple(cheated_flags),
+        cheat_reasons=tuple(cheat_reasons),
+    )
+
+
 # ---------------------------------------------------------------------------
 # the held-out scorers
 # ---------------------------------------------------------------------------
@@ -1690,32 +1779,43 @@ def _eval_context(model: Any, *, use_adapter: bool) -> Iterator[None]:
                 pass
 
         if not use_adapter:
-            disable = getattr(model, "disable_adapter", None)
-            if callable(disable):
-                maybe_cm = disable()
-                if hasattr(maybe_cm, "__enter__") and hasattr(maybe_cm, "__exit__"):
-                    stack.enter_context(maybe_cm)
-                else:
-                    enable = getattr(model, "enable_adapter", None)
-                    if callable(enable):
-                        stack.callback(enable)
-                    elif callable(getattr(model, "enable_adapter_layers", None)):
+            from actuator.adapters.trl.graft import graft_mode, has_graft_branches
+
+            if has_graft_branches(model):
+                stack.enter_context(graft_mode(model, "base_only"))
+            else:
+                disable = getattr(model, "disable_adapter", None)
+                if callable(disable):
+                    maybe_cm = disable()
+                    if hasattr(maybe_cm, "__enter__") and hasattr(maybe_cm, "__exit__"):
+                        stack.enter_context(maybe_cm)
+                    else:
+                        enable = getattr(model, "enable_adapter", None)
+                        if callable(enable):
+                            stack.callback(enable)
+                        elif callable(getattr(model, "enable_adapter_layers", None)):
+                            stack.callback(model.enable_adapter_layers)
+                elif callable(getattr(model, "disable_adapter_layers", None)):
+                    model.disable_adapter_layers()
+                    if callable(getattr(model, "enable_adapter_layers", None)):
                         stack.callback(model.enable_adapter_layers)
-            elif callable(getattr(model, "disable_adapter_layers", None)):
-                model.disable_adapter_layers()
-                if callable(getattr(model, "enable_adapter_layers", None)):
-                    stack.callback(model.enable_adapter_layers)
         else:
-            enable = getattr(model, "enable_adapter", None)
-            if callable(enable):
-                enable()
-            elif getattr(model, "_adapters_disabled", False):
-                base = getattr(model, "base_model", None)
-                if callable(getattr(base, "enable_adapter_layers", None)):
-                    base.enable_adapter_layers()
-                    model._adapters_disabled = False
-            elif callable(getattr(model, "enable_adapter_layers", None)):
-                model.enable_adapter_layers()
+            from actuator.adapters.trl.graft import graft_mode, has_graft_branches
+
+            if has_graft_branches(model):
+                # GRAFT evaluation contract: retain-only (forget branch disabled).
+                stack.enter_context(graft_mode(model, "retain_only"))
+            else:
+                enable = getattr(model, "enable_adapter", None)
+                if callable(enable):
+                    enable()
+                elif getattr(model, "_adapters_disabled", False):
+                    base = getattr(model, "base_model", None)
+                    if callable(getattr(base, "enable_adapter_layers", None)):
+                        base.enable_adapter_layers()
+                        model._adapters_disabled = False
+                elif callable(getattr(model, "enable_adapter_layers", None)):
+                    model.enable_adapter_layers()
 
         try:
             yield
@@ -1927,12 +2027,18 @@ def score_in_process(
                 passes = pass_at_k(groups_f)
             else:
                 values = tuple(graded_floats)
+        rl_integrity = (
+            grade_rl_integrity(str(reward), plan, raw)
+            if isinstance(reward, str) and reward.strip()
+            else None
+        )
         return HeldoutScore(
             metric="reward",
             values=values,
             answers=answers,
             passes=passes,
             answers_eos=answers_eos,
+            rl_integrity=rl_integrity,
         )
 
     return HeldoutScore(

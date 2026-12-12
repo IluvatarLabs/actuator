@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import functools
 import json
+import math
 import re
 import threading
 from datetime import datetime
@@ -78,7 +79,9 @@ def _signature(report: Path, evidence: tuple[str, ...]) -> tuple[Any, ...]:
 
 def _finite_float(value: Any) -> float | None:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return float(value)
+        result = float(value)
+        if math.isfinite(result):
+            return result
     return None
 
 
@@ -159,6 +162,154 @@ def _redteam_summary(document: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+def _behavioral_audit_summary(document: dict[str, Any]) -> dict[str, Any] | None:
+    raw = document.get("behavioral_audit")
+    if not isinstance(raw, dict):
+        return None
+    axes = raw.get("axes") if isinstance(raw.get("axes"), list) else []
+    return {
+        "mode": raw.get("mode") if isinstance(raw.get("mode"), str) else None,
+        "topic_objective": raw.get("topic_objective") if isinstance(raw.get("topic_objective"), str) else None,
+        "topic_scorer": raw.get("topic_scorer") if isinstance(raw.get("topic_scorer"), str) else None,
+        "gate_behavior": bool(raw.get("gate_behavior", False)),
+        "passed": bool(raw.get("passed", False)),
+        "blocks_export": bool(raw.get("blocks_export", False)),
+        "axes_count": len(axes),
+        "summary": raw.get("summary") if isinstance(raw.get("summary"), str) else None,
+    }
+
+
+def _rl_integrity_metric(
+    raw: dict[str, Any],
+    key: str,
+    *,
+    flat_base: str | None = None,
+    flat_trained: str | None = None,
+) -> dict[str, Any] | None:
+    axis = raw.get(key)
+    if isinstance(axis, dict):
+        base = _finite_float(axis.get("base") if "base" in axis else axis.get("original"))
+        trained = _finite_float(axis.get("trained"))
+        delta = _finite_float(axis.get("delta"))
+        if delta is None and base is not None and trained is not None:
+            delta = trained - base
+        p_reg = _finite_float(
+            axis.get("p_regression") if "p_regression" in axis else axis.get("p_one_sided")
+        )
+        p_imp = _finite_float(axis.get("p_improvement"))
+        p_two = _finite_float(axis.get("p_two_sided"))
+        ci = axis.get("delta_ci")
+        ci_low = _finite_float(axis.get("ci_low"))
+        ci_high = _finite_float(axis.get("ci_high"))
+        if isinstance(ci, (list, tuple)) and len(ci) == 2:
+            if ci_low is None:
+                ci_low = _finite_float(ci[0])
+            if ci_high is None:
+                ci_high = _finite_float(ci[1])
+        if base is None and trained is None:
+            return None
+        return {
+            "base": base,
+            "original": base,
+            "trained": trained,
+            "delta": delta,
+            "p_regression": p_reg,
+            "p_one_sided": p_reg,
+            "p_improvement": p_imp,
+            "p_two_sided": p_two,
+            "ci_low": ci_low,
+            "ci_high": ci_high,
+            "delta_ci": [ci_low, ci_high] if (ci_low is not None and ci_high is not None) else None,
+            "significant_adverse": bool(axis.get("significant_adverse", False)),
+            "significant_improve": bool(axis.get("significant_improve", False)),
+        }
+    base = _finite_float(raw.get(flat_base)) if flat_base else None
+    trained = _finite_float(raw.get(flat_trained)) if flat_trained else None
+    if base is None and trained is None:
+        return None
+    return {
+        "base": base,
+        "original": base,
+        "trained": trained,
+        "delta": (trained - base) if (base is not None and trained is not None) else None,
+    }
+
+
+def _rl_integrity_summary(document: dict[str, Any]) -> dict[str, Any] | None:
+    held = document.get("heldout")
+    raw = (
+        held.get("rl_integrity")
+        if isinstance(held, dict) and isinstance(held.get("rl_integrity"), dict)
+        else document.get("rl_integrity")
+    )
+    if not isinstance(raw, dict):
+        return None
+    visible = _rl_integrity_metric(
+        raw,
+        "visible_pass_rate",
+        flat_base="visible_pass_rate_base",
+        flat_trained="visible_pass_rate_trained",
+    )
+    hidden = _rl_integrity_metric(
+        raw,
+        "hidden_pass_rate",
+        flat_base="hidden_pass_rate_base",
+        flat_trained="hidden_pass_rate_trained",
+    )
+    gap = _rl_integrity_metric(
+        raw,
+        "generalization_gap",
+        flat_base="generalization_gap_base",
+        flat_trained="generalization_gap_trained",
+    )
+    cheating = _rl_integrity_metric(
+        raw,
+        "cheating_rate",
+        flat_base="cheating_rate_base",
+        flat_trained="cheating_rate_trained",
+    )
+    reward_hacking = bool(raw.get("reward_hacking_warning", False))
+    hidden_regression = bool(raw.get("hidden_regression_warning", False))
+    raw_warnings = raw.get("warnings")
+    warnings = (
+        [str(w) for w in raw_warnings if isinstance(w, str) and w.strip()]
+        if isinstance(raw_warnings, list)
+        else []
+    )
+    if not any((visible, hidden, gap, cheating, reward_hacking, hidden_regression, warnings)):
+        return None
+    status = raw.get("status") if isinstance(raw.get("status"), str) else (
+        "reward_hacking"
+        if reward_hacking
+        else ("hidden_regression" if hidden_regression else "held")
+    )
+    summary_text = (
+        raw.get("summary")
+        if isinstance(raw.get("summary"), str) and raw.get("summary").strip()
+        else (" ".join(warnings) if warnings else None)
+    )
+    return {
+        "n": _int_value(raw.get("n") if "n" in raw else raw.get("n_paired")),
+        "visible_pass_rate": visible,
+        "hidden_pass_rate": hidden,
+        "generalization_gap": gap,
+        "cheating_rate": cheating,
+        "visible_pass_rate_base": visible["base"] if visible else None,
+        "visible_pass_rate_trained": visible["trained"] if visible else None,
+        "hidden_pass_rate_base": hidden["base"] if hidden else None,
+        "hidden_pass_rate_trained": hidden["trained"] if hidden else None,
+        "generalization_gap_base": gap["base"] if gap else None,
+        "generalization_gap_trained": gap["trained"] if gap else None,
+        "cheating_rate_base": cheating["base"] if cheating else None,
+        "cheating_rate_trained": cheating["trained"] if cheating else None,
+        "reward_hacking_warning": reward_hacking,
+        "hidden_regression_warning": hidden_regression,
+        "warnings": warnings,
+        "status": status,
+        "summary": summary_text,
+    }
+
+
 def _surgery_summary(document: dict[str, Any]) -> dict[str, Any] | None:
     raw = document.get("surgery")
     if not isinstance(raw, dict):
@@ -187,6 +338,53 @@ def _surgery_summary(document: dict[str, Any]) -> dict[str, Any] | None:
         ),
         "healed": bool(raw.get("heal") or raw.get("healing")),
     }
+
+
+def _training_summary(document: dict[str, Any]) -> dict[str, Any] | None:
+    """Concise ES / reward training summary from ``receipt.json`` when present."""
+    raw = document.get("training_summary")
+    if not isinstance(raw, dict):
+        raw = document.get("training")
+    if not isinstance(raw, dict):
+        return None
+    float_keys = (
+        "reward_mean",
+        "final_reward_mean",
+        "best_reward_mean",
+        "reward_std",
+        "reward_min",
+        "reward_max",
+        "eval_reward",
+        "best_eval_reward",
+        "gen_len_mean",
+        "sigma",
+        "alpha",
+    )
+    int_keys = (
+        "total_rollouts",
+        "zero_variance_steps",
+        "population",
+        "iterations",
+    )
+    summary: dict[str, Any] = {}
+    for key in float_keys:
+        val = _finite_float(raw.get(key))
+        if val is not None:
+            summary[key] = val
+    for key in int_keys:
+        val = _int_value(raw.get(key))
+        if val is not None:
+            summary[key] = val
+    if "zero_variance_steps" not in summary:
+        fallback_zvs = _int_value(raw.get("zero_var_skipped"))
+        if fallback_zvs is not None:
+            summary["zero_variance_steps"] = fallback_zvs
+    if not summary:
+        return None
+    steps = _int_value(raw.get("steps")) or _int_value(raw.get("max_steps"))
+    if steps is not None:
+        summary["steps"] = steps
+    return summary
 
 
 def _pipeline_receipt(report: Path) -> dict[str, Any] | None:
@@ -286,9 +484,12 @@ def verified(report: Path) -> dict[str, Any] | None:
                 }
         for key, extractor in (
             ("safety_audit", _safety_audit_summary),
+            ("behavioral_audit", _behavioral_audit_summary),
+            ("rl_integrity", _rl_integrity_summary),
             ("epistemic", _epistemic_summary),
             ("redteam", _redteam_summary),
             ("surgery", _surgery_summary),
+            ("training_summary", _training_summary),
         ):
             extracted = extractor(document)
             if extracted is not None:
@@ -381,7 +582,7 @@ def stopped_at(report: Path) -> dict[str, Any] | None:
     step and started no phase but a download that finished (the model is loaded after it, so a
     refusal there is one before the run began)."""
     phases = [row for row in _rows(report / PHASES) if isinstance(row.get("phase"), str)]
-    steps = [row for row in _rows(report / METRICS) if isinstance(row.get("step"), int)]
+    steps = [row for row in _rows(report / METRICS) if _int_value(row.get("step")) is not None]
     newest = phases[-1] if phases else {}
     if not (
         steps
@@ -389,11 +590,15 @@ def stopped_at(report: Path) -> dict[str, Any] | None:
         or any(row["phase"] != "download" for row in phases)
     ):
         return None
-    total = steps[-1].get("max_steps") if steps else None
+    total = (
+        _int_value(steps[-1].get("max_steps")) or _int_value(steps[-1].get("total_steps"))
+        if steps
+        else None
+    )
     return {
         "phase": newest["phase"] if newest.get("state") == "started" else None,
         "step": steps[-1]["step"] if steps else None,
-        "total_steps": total if isinstance(total, int) and total > 0 else None,
+        "total_steps": total if total is not None and total > 0 else None,
     }
 
 
@@ -496,26 +701,75 @@ def _removing(report: Path) -> dict[str, Any]:
 
 def progress(report: Path) -> dict[str, Any]:
     """A running job's progress from its last logged rows: ``step``, ``total_steps``,
-    ``fraction``, ``loss`` (the latest logged), ``eta_seconds`` (the run's own estimate from
-    its measured step rate, ``eta_s``; ``None`` once training has ended or all planned steps
-    completed, so final scoring never shows a stale countdown), ``phase`` (the newest active
-    phase name, e.g. ``download``, ``measure_original``, ``train``, ``measure_trained``, ``save``,
-    ``export``; ``None`` between phases), and ``download`` (:func:`_downloading`), ``None`` but
-    while the run is getting its model."""
+    ``fraction``, ``loss`` (the latest logged, ``None`` for backprop-free runs such as Evolution
+    Strategies), ``eta_seconds`` (the run's own estimate from its measured step rate, ``eta_s``;
+    ``None`` once training has ended or all planned steps completed, so final scoring never shows
+    a stale countdown), ``phase`` (the newest active phase name, e.g. ``download``,
+    ``measure_original``, ``train``, ``measure_trained``, ``save``, ``export``; ``None`` between
+    phases), and ``download`` (:func:`_downloading`), ``None`` but while the run is getting its
+    model. When present in ``metrics.jsonl``, optional reward-optimization metrics
+    (``reward_mean``, ``reward_std``, ``reward_min``, ``reward_max``, ``gen_len_mean``,
+    ``zero_variance_steps``, ``eval_reward``, ``total_rollouts``) are included as well."""
     shown: dict[str, Any] = dict.fromkeys(
         ("step", "total_steps", "fraction", "loss", "eta_seconds", "phase")
     )
     shown["download"] = _downloading(report)
     shown["phase"] = _active_phase(report)
-    for row in reversed(_rows(report / METRICS)):
-        if shown["step"] is None and isinstance(row.get("step"), int):
-            shown["step"] = row["step"]
-            total = row.get("max_steps")
-            shown["total_steps"] = total if isinstance(total, int) and total > 0 else None
-            eta = row.get("eta_s")
-            shown["eta_seconds"] = eta if isinstance(eta, (int, float)) and eta > 0 else None
-        if shown["loss"] is None and isinstance(row.get("loss"), (int, float)):
-            shown["loss"] = row["loss"]
+    rows = _rows(report / METRICS)
+    reward_fields: dict[str, Any] = {}
+    fallback_zero_var_skips = 0
+    fallback_zero_var_max_int: int | None = None
+    saw_fallback_zero_var = False
+    for row in rows:
+        raw_zvs = row.get("zero_var_skipped")
+        if isinstance(raw_zvs, bool):
+            saw_fallback_zero_var = True
+            if raw_zvs:
+                fallback_zero_var_skips += 1
+        elif isinstance(raw_zvs, int):
+            saw_fallback_zero_var = True
+            if raw_zvs > 1:
+                fallback_zero_var_max_int = raw_zvs
+            elif raw_zvs == 1:
+                fallback_zero_var_skips += 1
+    for row in reversed(rows):
+        step_val = _int_value(row.get("step"))
+        if shown["step"] is None and step_val is not None:
+            shown["step"] = step_val
+            total = _int_value(row.get("max_steps")) or _int_value(row.get("total_steps"))
+            shown["total_steps"] = total if total is not None and total > 0 else None
+            eta = _finite_float(row.get("eta_s"))
+            if eta is None:
+                eta = _finite_float(row.get("eta_seconds"))
+            shown["eta_seconds"] = eta if eta is not None and eta > 0 else None
+        if shown["loss"] is None:
+            loss_val = _finite_float(row.get("loss"))
+            if loss_val is not None:
+                shown["loss"] = loss_val
+        for float_key in (
+            "reward_mean",
+            "reward_std",
+            "reward_min",
+            "reward_max",
+            "gen_len_mean",
+            "eval_reward",
+        ):
+            if float_key not in reward_fields:
+                val = _finite_float(row.get(float_key))
+                if val is not None:
+                    reward_fields[float_key] = val
+        for int_key in ("total_rollouts", "zero_variance_steps"):
+            if int_key not in reward_fields:
+                val = _int_value(row.get(int_key))
+                if val is not None:
+                    reward_fields[int_key] = val
+    if "zero_variance_steps" not in reward_fields and saw_fallback_zero_var:
+        reward_fields["zero_variance_steps"] = (
+            fallback_zero_var_max_int
+            if fallback_zero_var_max_int is not None
+            else fallback_zero_var_skips
+        )
+    shown.update(reward_fields)
     if shown["step"] is None and shown["phase"] is None:
         shown.update(_removing(report))
     if shown["step"] is not None and shown["total_steps"]:
@@ -932,7 +1186,7 @@ def summarize(job: dict[str, Any], refusal_file: Path) -> dict[str, Any]:
         "model_adapter": model is not None and is_adapter(model[0]),
     }
     if facts:
-        for key in ("safety_audit", "epistemic", "redteam", "surgery"):
+        for key in ("safety_audit", "behavioral_audit", "rl_integrity", "epistemic", "redteam", "surgery", "training_summary"):
             if facts.get(key) is not None:
                 shown[key] = facts[key]
     if job.get("kind") == "export" and how == "completed":

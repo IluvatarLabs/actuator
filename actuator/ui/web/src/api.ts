@@ -16,6 +16,7 @@ import type {
   ModelDiffReport,
   ModelsResponse,
   ProjectSummary,
+  ProvidersClisResponse,
   BuiltinEnvironment,
   RecipeListing,
   RefusalRecord,
@@ -254,6 +255,9 @@ export class ActuatorClient {
   }
   localModels() {
     return this.request<LocalModelsResponse>("/v0/local-models");
+  }
+  providersClis() {
+    return this.request<ProvidersClisResponse>("/v0/providers/clis");
   }
   recipes() {
     return this.request<RecipeListing>("/v0/recipes");

@@ -23,7 +23,7 @@ import {
   withRemedy,
 } from "../draft";
 import { readRun, runName } from "../run";
-import { ADVANCED_NAMES, BIND, optionForFlag, optionForMachine, optionHelp, optionLabel, optionMap, showValue } from "../settings";
+import { ADVANCED_NAMES, BIND, ES_BIND, optionForFlag, optionForMachine, optionHelp, optionLabel, optionMap, showValue } from "../settings";
 import { errorText, formatBytes, formatGib, modelShort, plural, productName, words } from "../strings";
 import { ApiError } from "../api";
 import { machineName, processorNote } from "../components/Sidebar";
@@ -53,6 +53,7 @@ const depthRank = (name: string) => {
 };
 /** A goal in the server's own words (its option's `choice_words`), first letter capital. */
 function goalWords(goal: TrainOption | undefined, value: string): string {
+  if (value === "es") return "Evolution Strategies (backprop-free RL)";
   const said = goal?.choice_words?.[value];
   if (said) return said[0].toUpperCase() + said.slice(1);
   if (value === "circuit-breaker" || value === "circuit_breaker") return "Circuit breaker (safety guardrails)";
@@ -139,6 +140,20 @@ export function SetupView(props: SetupViewProps) {
       return { ...d, values };
     });
 
+  const setGoal = (next: string | undefined) =>
+    setDraft((d) => {
+      const values = { ...d.values };
+      const wasEs = values[BIND.goal] === "es";
+      if (next === undefined) delete values[BIND.goal];
+      else values[BIND.goal] = next;
+      if (wasEs && next !== "es") {
+        for (const key of Object.keys(values)) {
+          if (key.startsWith("es_")) delete values[key];
+        }
+      }
+      return { ...d, values };
+    });
+
   // Low Memory takes the 4-bit scheme this machine's engine uses, once the plan names it.
   const quant4 = preview?.plan?.quant_4bit ?? null;
   const lowName = optionForFlag(options, "--low-memory")?.name ?? null;
@@ -176,10 +191,12 @@ export function SetupView(props: SetupViewProps) {
   const again = draft.againFrom ? jobs.find((j) => j.id === draft.againFrom) ?? null : null;
   const rows = useDataPreview(draft);
   const onProcessor = processorNote(doctor);
-  // How answers are scored: asked of prompts without answers (an environment scores its own tasks).
+  const isEs = draft.values[BIND.goal] === "es";
+  // How answers are scored: asked of prompts without answers and Evolution Strategies runs
+  // (an environment scores its own tasks).
   const scored =
     draft.source?.type !== "environment" &&
-    (rows.data?.shape === "prompt-only" || refused?.code === "reward_needed" || draft.values[BIND.reward] !== undefined);
+    (isEs || rows.data?.shape === "prompt-only" || refused?.code === "reward_needed" || draft.values[BIND.reward] !== undefined);
 
   return (
     <div className="view">
@@ -222,7 +239,7 @@ export function SetupView(props: SetupViewProps) {
       <div className="wells">
         <DataWell draft={draft} setDraft={setDraft} preview={preview} rows={rows} />
         <HeldBackWell draft={draft} set={set} preview={preview} />
-        <ObjectiveWell draft={draft} set={set} />
+        <ObjectiveWell draft={draft} setGoal={setGoal} />
       </div>
 
       {/* The examples' refusal, once, with its action (the engine's is the card's). */}
@@ -255,6 +272,11 @@ export function SetupView(props: SetupViewProps) {
                 {onProcessor}
               </div>
             )}
+            {isEs && (
+              <div className="banner banner-note" role="note">
+                Optimizes full weights with inference-only VRAM (~1× model size) — ideal for verifiable rewards and tight GPUs.
+              </div>
+            )}
             <div className="group">
               <div className="g-row">
                 <label className="g-label" htmlFor="setup-project">
@@ -277,7 +299,7 @@ export function SetupView(props: SetupViewProps) {
               {scored && listed.has(BIND.reward) && (
                 <OptionRow opt={listed.get(BIND.reward)!} value={draft.values[BIND.reward]} set={set} id="setup-reward" />
               )}
-              {mode === "advanced" && <AdvancedGrid draft={draft} set={set} preview={preview} onAll={() => props.onOpenInspector("settings")} />}
+              {mode === "advanced" && <AdvancedGrid draft={draft} set={set} setDraft={setDraft} preview={preview} onAll={() => props.onOpenInspector("settings")} />}
             </div>
           </div>
           <RunPreview {...props} engineSaid={engineCard} label={primaryLabel} run={primaryRun} blocked={blocked} onRemedy={applyRemedy} />
@@ -532,7 +554,7 @@ function HeldBackWell({ draft, set, preview }: { draft: SetupDraft; set: (n: str
   );
 }
 
-function ObjectiveWell({ draft, set }: { draft: SetupDraft; set: (n: string, v: unknown) => void }) {
+function ObjectiveWell({ draft, setGoal }: { draft: SetupDraft; setGoal: (v: string | undefined) => void }) {
   const { options } = useApp();
   const goal = optionMap(options).get(BIND.goal);
   const value = (draft.values[BIND.goal] as string | undefined) ?? (typeof goal?.default === "string" ? goal.default : "auto");
@@ -555,7 +577,7 @@ function ObjectiveWell({ draft, set }: { draft: SetupDraft; set: (n: string, v: 
             className="select"
             aria-label="What it learns"
             value={value}
-            onChange={(e) => set(BIND.goal, e.target.value === goal.default ? undefined : e.target.value)}
+            onChange={(e) => setGoal(e.target.value === goal.default ? undefined : e.target.value)}
           >
             {goal.choices.map((c) => (
               <option key={String(c)} value={String(c)}>
@@ -1181,11 +1203,13 @@ function toggleCanarySuite(current: unknown, suite: string, enabled: boolean): s
 function AdvancedGrid({
   draft,
   set,
+  setDraft,
   preview,
   onAll,
 }: {
   draft: SetupDraft;
   set: (n: string, v: unknown) => void;
+  setDraft: Dispatch<SetStateAction<SetupDraft>>;
   preview: TrainPreviewResponse | null;
   onAll: () => void;
 }) {
@@ -1196,8 +1220,17 @@ function AdvancedGrid({
   const low = optionForFlag(options, "--low-memory");
   const gpus = listed.get(BIND.gpus);
   const quant4 = preview?.plan?.quant_4bit ?? null;
+  const isEs = draft.values[BIND.goal] === "es";
   const adaptation = draft.values[BIND.fullFinetuning] === true ? "full" : quantOpt && draft.values[quantOpt.name] !== undefined ? "4bit" : "lora";
-  const fields = ADVANCED_NAMES.map((n) => listed.get(n)).filter((o): o is TrainOption => Boolean(o));
+  const esPopOpt = listed.get(ES_BIND.population) ?? null;
+  const esSigmaOpt = listed.get(ES_BIND.sigma) ?? null;
+  const esAlphaOpt = listed.get(ES_BIND.alpha) ?? null;
+  const esAntiOpt = listed.get(ES_BIND.antithetic) ?? null;
+  const esLoraOpt = listed.get(ES_BIND.lora) ?? null;
+  const esLoraOn = draft.values[ES_BIND.lora] === true;
+  const fields = (isEs ? (esLoraOn ? ["lora_r", "lora_alpha"] : []) : ADVANCED_NAMES)
+    .map((n) => listed.get(n))
+    .filter((o): o is TrainOption => Boolean(o));
   const safetyCanaryOpt = listed.get("safety_canary") ?? null;
   const scienceCanaryOpt = listed.get("science_canary") ?? null;
   const canaryOpt = listed.get("canary") ?? null;
@@ -1211,7 +1244,97 @@ function AdvancedGrid({
 
   return (
     <div className="adv-grid">
-      {(full || (quantOpt && quant4)) && (
+      {isEs && esPopOpt && (
+        <label className="adv-field" title={optionHelp(esPopOpt)}>
+          <span>Population Size</span>
+          <SettingControl
+            opt={esPopOpt}
+            value={draft.values[esPopOpt.name]}
+            onChange={(v) => set(esPopOpt.name, v)}
+            label="Population Size"
+            placeholder="30"
+          />
+          {everySetting && <code className="flag">{esPopOpt.flag}</code>}
+        </label>
+      )}
+      {isEs && esSigmaOpt && (
+        <label className="adv-field" title={optionHelp(esSigmaOpt)}>
+          <span>Noise Scale (σ)</span>
+          <SettingControl
+            opt={esSigmaOpt}
+            value={draft.values[esSigmaOpt.name]}
+            onChange={(v) => set(esSigmaOpt.name, v)}
+            label="Noise Scale (σ)"
+            placeholder="0.001"
+          />
+          {everySetting && <code className="flag">{esSigmaOpt.flag}</code>}
+        </label>
+      )}
+      {isEs && esAlphaOpt && (
+        <label className="adv-field" title={optionHelp(esAlphaOpt)}>
+          <span>Step Size (α)</span>
+          <SettingControl
+            opt={esAlphaOpt}
+            value={draft.values[esAlphaOpt.name]}
+            onChange={(v) => set(esAlphaOpt.name, v)}
+            label="Step Size (α)"
+            placeholder="σ/2"
+          />
+          {everySetting && <code className="flag">{esAlphaOpt.flag}</code>}
+        </label>
+      )}
+      {isEs && esAntiOpt && (
+        <label className="adv-field" title={optionHelp(esAntiOpt)}>
+          <span>Antithetic Mirrored Pairs</span>
+          <SettingControl
+            opt={esAntiOpt}
+            value={draft.values[esAntiOpt.name]}
+            onChange={(v) => set(esAntiOpt.name, v)}
+            label="Antithetic Mirrored Pairs"
+          />
+          {everySetting && <code className="flag">{esAntiOpt.flag}</code>}
+        </label>
+      )}
+      {isEs && esLoraOpt && (
+        <label className="adv-field" title={optionHelp(esLoraOpt)}>
+          <span>Parameter Space</span>
+          <select
+            className="select"
+            aria-label="Parameter Space"
+            value={esLoraOn ? "lora" : "full"}
+            onChange={(e) => {
+              const nextLora = e.target.value === "lora";
+              setDraft((d) => {
+                const values = { ...d.values };
+                if (nextLora) {
+                  values[esLoraOpt.name] = true;
+                } else {
+                  delete values[esLoraOpt.name];
+                  for (const key of [
+                    "lora_r",
+                    "lora_alpha",
+                    "lora_dropout",
+                    "lora_targets",
+                    "low_memory",
+                    "quantization",
+                    BIND.quantization,
+                    low?.name,
+                    quantOpt?.name,
+                  ]) {
+                    if (key) delete values[key];
+                  }
+                }
+                return { ...d, values };
+              });
+            }}
+          >
+            <option value="full">Full Weights</option>
+            <option value="lora">LoRA Adapter</option>
+          </select>
+          {everySetting && <code className="flag">{esLoraOpt.flag}</code>}
+        </label>
+      )}
+      {!isEs && (full || (quantOpt && quant4)) && (
         <label className="adv-field">
           <span>What trains</span>
           <select
@@ -1229,7 +1352,7 @@ function AdvancedGrid({
           {everySetting && <code className="flag">{[full?.flag, quantOpt?.flag].filter(Boolean).join(" ")}</code>}
         </label>
       )}
-      {low && (
+      {!isEs && low && (
         <label className="adv-field">
           <span>Low memory</span>
           <input
@@ -1307,7 +1430,7 @@ function AdvancedGrid({
           {everySetting && <code className="flag">{(scienceCanaryOpt ?? canaryOpt!).flag}</code>}
         </label>
       )}
-      {preserveSafetyOpt && (
+      {!isEs && preserveSafetyOpt && (
         <label className="adv-field" title={optionHelp(preserveSafetyOpt)}>
           <span>Preserve Safety Guardrails</span>
           <input
@@ -1525,7 +1648,7 @@ export function RunPlan({ job }: { job: JobSummary }) {
             <div key={k} className="g-row">
               <span className="g-label">{opt ? optionLabel(opt) : words(k)}</span>
               <span className="g-val">
-                {showValue(v)}
+                {k === BIND.goal && typeof v === "string" ? goalWords(opt, v) : showValue(v)}
                 {everySetting && opt && <code className="flag">{opt.flag}</code>}
               </span>
             </div>

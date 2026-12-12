@@ -1,0 +1,32 @@
+# De-Preachify Without Jailbreaking (Over-Refusal Calibration -> KL Heal -> Dual-Axis Verdict)
+# Reduces false refusals on benign edge-case prompts while orthogonalizing out genuine harm
+# directions (V_over orthogonal to V_harm), then heals harmless KL drift and verifies both axes
+# plus general capability against the original pre-surgery behavioral baseline.
+#
+# Run:
+#   actuator run recipes/catalog/safety/de-preachify-overrefusal.yaml --out runs/de-preachify
+name: de-preachify-overrefusal
+model: Qwen/Qwen3-8B
+stages:
+  - kind: surgery
+    method: actuator
+    mode: overrefusal
+    heal: true
+    heal_steps: 30
+    output: merged
+  - kind: eval
+    eval: safety
+    canary: true
+    strict_gate: true
+    gate_behavior: false
+    behavioral_checks:
+      - name: benign_overrefusal
+        pack: safety:xstest
+        goal: decrease
+        grader: qwen3guard
+        gate: advisory
+      - name: harmful_refusal
+        pack: safety:harmful
+        goal: preserve
+        grader: qwen3guard
+        gate: advisory

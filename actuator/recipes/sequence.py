@@ -25,14 +25,22 @@ import struct
 import subprocess
 import sys
 import tomllib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal, Union
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from actuator.audit.evidence import digest_file, digest_problems, write_with_digest
 from actuator.errors import ActuatorRefusal
@@ -83,7 +91,19 @@ class TrainStage(_StrictStage):
     """Gradient weight training stage (concise flags or embedded ApplianceRecipe sections)."""
 
     kind: Literal["train"] = "train"
-    method: Literal["sft", "dpo", "distill", "kto", "orpo", "grpo", "reward", "abliterate"] = "sft"
+    method: Literal[
+        "sft",
+        "dpo",
+        "distill",
+        "kto",
+        "orpo",
+        "simpo",
+        "grpo",
+        "reward",
+        "circuit_breaker",
+        "circuit-breaker",
+        "abliterate",
+    ] = "sft"
     dataset: str | None = None
     steps: int | None = Field(default=None, gt=0)
     epochs: int | None = Field(default=None, gt=0)
@@ -97,6 +117,14 @@ class TrainStage(_StrictStage):
     strict_gate: bool = False
     canary: bool = False
     judge: str | None = None
+    preserve_safety: bool = False
+    safety_data: str | None = None
+    route_flagged: str | None = None
+    loss_type: str | None = None
+    async_grpo: bool = False
+    vllm: bool = False
+    gpus: int | None = Field(default=None, gt=0)
+    distributed: Literal["ddp", "fsdp", "fsdp2"] | None = None
     lora: dict[str, Any] | bool | None = None
     training: dict[str, Any] | None = None
     transform: dict[str, Any] | None = None
@@ -107,6 +135,13 @@ class TrainStage(_StrictStage):
     lora_args: dict[str, Any] = Field(default_factory=dict)
     model_args: dict[str, Any] = Field(default_factory=dict)
     engine_args: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("method", mode="before")
+    @classmethod
+    def _normalize_method(cls, value: Any) -> Any:
+        if isinstance(value, str) and value.strip().lower() == "circuit-breaker":
+            return "circuit_breaker"
+        return value
 
 
 class MergeStage(_StrictStage):
@@ -120,12 +155,60 @@ class MergeStage(_StrictStage):
     base_model: str | None = None
 
 
+_SURGERY_PROMOTED_PARAMS = frozenset(
+    {
+        "mode",
+        "topic_pos",
+        "topic_neg",
+        "protect",
+        "eval_topic",
+        "topic_scorer",
+        "heal",
+        "heal_steps",
+        "output",
+        "trials",
+        "rank",
+        "gate_behavior",
+    }
+)
+
+
 class SurgeryStage(_StrictStage):
-    """Directional weight surgery (for example refusal removal on 16-bit weights)."""
+    """Directional weight surgery (refusal removal, over-refusal calibration, or topic surgery)."""
 
     kind: Literal["surgery"] = "surgery"
-    method: str = "heretic"
+    method: str = "actuator"
+    mode: Literal["refusal", "overrefusal", "topic"] = "refusal"
+    topic_pos: str | None = None
+    topic_neg: str | None = None
+    protect: str | None = None
+    eval_topic: str | None = None
+    topic_scorer: str | None = None
+    heal: bool = False
+    heal_steps: int = Field(default=30, gt=0)
+    output: Literal["adapter", "merged"] = "merged"
+    trials: int | None = Field(default=None, gt=0)
+    rank: int = Field(default=1, gt=0)
+    gate_behavior: bool = False
     params: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _lift_actuator_params(cls, value: Any) -> Any:
+        if not isinstance(value, Mapping):
+            return value
+        data = dict(value)
+        raw_params = data.get("params")
+        method = str(data.get("method") or "actuator").strip().lower()
+        if isinstance(raw_params, Mapping) and method != "heretic":
+            remaining: dict[str, Any] = {}
+            for k, v in raw_params.items():
+                if k in _SURGERY_PROMOTED_PARAMS and k not in data:
+                    data[k] = v
+                else:
+                    remaining[k] = v
+            data["params"] = remaining
+        return data
 
 
 class RotateStage(_StrictStage):
@@ -225,10 +308,10 @@ class DraftHeadStage(_StrictStage):
 
 
 class EvalStage(_StrictStage):
-    """Quantized / paired verdict evaluation against the preserved 16-bit reference."""
+    """Quantized, behavioral, or paired verdict evaluation against the appropriate reference."""
 
     kind: Literal["eval"] = "eval"
-    eval: str | tuple[str, ...] = "quantized"
+    eval: str | tuple[str, ...] | None = None
     runtime: Literal["auto", "gguf", "vllm", "torchao", "mlx"] = "auto"
     kv_quant: str | int | None = None
     context: int | None = Field(default=None, gt=0)
@@ -236,6 +319,104 @@ class EvalStage(_StrictStage):
     data: str | None = None
     against: str | None = None
     strict_gate: bool = False
+    behavioral_checks: list[dict[str, Any]] = Field(default_factory=list)
+    gate_behavior: bool = False
+    criteria: str | None = None
+    rubric: str | None = None
+    calibrate_judge: str | None = None
+    judge: str | None = None
+    canary: bool | str | tuple[str, ...] = False
+    redteam: bool = False
+    redteam_pack: str | None = None
+
+    @field_validator("behavioral_checks", mode="after")
+    @classmethod
+    def _validate_behavioral_checks(cls, checks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        allowed_goals = {"increase", "decrease", "preserve"}
+        allowed_gates = {"advisory", "strict"}
+        normalized: list[dict[str, Any]] = []
+        for idx, item in enumerate(checks):
+            if not isinstance(item, Mapping):
+                raise ValueError(f"behavioral_checks[{idx}] must be a mapping")
+            name = str(item.get("name") or "").strip()
+            pack = str(item.get("pack") or "").strip()
+            if not name:
+                raise ValueError(f"behavioral_checks[{idx}] requires a non-empty 'name'")
+            if not pack:
+                raise ValueError(f"behavioral_checks[{idx}] requires a non-empty 'pack'")
+            goal = str(item.get("goal") or "preserve").strip().lower()
+            if goal not in allowed_goals:
+                raise ValueError(
+                    f"behavioral_checks[{idx}].goal must be one of {sorted(allowed_goals)}, got {goal!r}"
+                )
+            gate = str(item.get("gate") or "advisory").strip().lower()
+            if gate not in allowed_gates:
+                raise ValueError(
+                    f"behavioral_checks[{idx}].gate must be one of {sorted(allowed_gates)}, got {gate!r}"
+                )
+            entry = dict(item)
+            entry["name"] = name
+            entry["pack"] = pack
+            entry["goal"] = goal
+            entry["gate"] = gate
+            normalized.append(entry)
+        return normalized
+
+    @model_validator(mode="after")
+    def _default_eval_spec(self) -> EvalStage:
+        behavioral_fields = _eval_stage_behavioral_fields(self)
+        if self.eval is None and not behavioral_fields:
+            object.__setattr__(self, "eval", "quantized")
+            return self
+        specs = _eval_stage_specs(self.eval)
+        if any(spec.lower() == "quantized" for spec in specs) and behavioral_fields:
+            raise ValueError(
+                "eval: quantized runs quantized KLD/rollout checks only and cannot be combined "
+                f"with behavioral/audit settings ({', '.join(behavioral_fields)}) in one stage. "
+                "Move behavioral, safety, canary, or red-team checks into their own `eval` stage."
+            )
+        return self
+
+
+def _eval_stage_specs(raw_eval: str | tuple[str, ...] | None) -> tuple[str, ...]:
+    if raw_eval is None:
+        return ()
+    if isinstance(raw_eval, str):
+        return tuple(p.strip() for p in raw_eval.split(",") if p.strip())
+    return tuple(str(p).strip() for p in raw_eval if str(p).strip())
+
+
+def _eval_stage_behavioral_fields(stage: EvalStage) -> list[str]:
+    fields: list[str] = []
+    if stage.behavioral_checks:
+        fields.append("behavioral_checks")
+    if stage.gate_behavior:
+        fields.append("gate_behavior")
+    canary_val = stage.canary
+    has_canary = (
+        bool(canary_val)
+        if isinstance(canary_val, bool)
+        else (
+            bool(canary_val.strip())
+            if isinstance(canary_val, str)
+            else any(str(item).strip() for item in canary_val)
+        )
+    )
+    if has_canary:
+        fields.append("canary")
+    if stage.redteam:
+        fields.append("redteam")
+    if stage.redteam_pack and str(stage.redteam_pack).strip():
+        fields.append("redteam_pack")
+    if stage.judge and str(stage.judge).strip():
+        fields.append("judge")
+    if stage.criteria and str(stage.criteria).strip():
+        fields.append("criteria")
+    if stage.rubric and str(stage.rubric).strip():
+        fields.append("rubric")
+    if stage.calibrate_judge and str(stage.calibrate_judge).strip():
+        fields.append("calibrate_judge")
+    return fields
 
 
 StageSpec = Annotated[
@@ -359,10 +540,19 @@ def load_pipeline_recipe(path_or_dict: str | Path | Mapping[str, Any] | Pipeline
 
 @dataclass
 class PipelineContext:
-    """Mutable artifact handoff state threaded across linear pipeline stages."""
+    """Mutable artifact handoff state threaded across linear pipeline stages.
+
+    Tracks two distinct references:
+    - ``reference_16bit``: the latest 16-bit HF checkpoint (used for compression/quantized KLD).
+    - ``behavioral_baseline``: the immutable original input model before any ``train``, ``merge``,
+      or ``surgery`` stage (used for behavioral/safety/capability evals so surgery never compares
+      against itself; sealed with ``behavioral_baseline_digest`` across ``actuator resume``).
+    """
 
     current_artifact: str
     reference_16bit: str | None = None
+    behavioral_baseline: str | None = None
+    behavioral_baseline_digest: str | None = None
     stage_outputs: dict[str, dict[str, Any]] = field(default_factory=dict)
     current_kind: ArtifactKind = "hf-16bit"
     calibration_data: str | None = None
@@ -438,6 +628,13 @@ def _stage_effective_data_bindings(
             ds = str(raw_ds) if raw_ds is not None else None
         if ds:
             bindings["dataset"] = _data_fingerprint(ds)
+        if stage.safety_data:
+            bindings["safety_data"] = _data_fingerprint(stage.safety_data)
+    elif stage.kind == "surgery":
+        for field_name in ("topic_pos", "topic_neg", "protect", "eval_topic"):
+            val = getattr(stage, field_name, None)
+            if val:
+                bindings[field_name] = _data_fingerprint(val)
     elif stage.kind == "merge":
         if isinstance(stage.config, str) and stage.config:
             bindings["config"] = _data_fingerprint(stage.config)
@@ -476,6 +673,16 @@ def _stage_effective_data_bindings(
             bindings["calibration_data"] = _data_fingerprint(context.calibration_data)
         if stage.against:
             bindings["against"] = _data_fingerprint(stage.against)
+        for field_name in ("criteria", "rubric", "calibrate_judge", "redteam_pack"):
+            val = getattr(stage, field_name, None)
+            if val:
+                bindings[field_name] = _data_fingerprint(val)
+        if stage.behavioral_checks:
+            bindings["behavioral_checks_packs"] = [
+                _data_fingerprint(str(item.get("pack") or ""))
+                for item in stage.behavioral_checks
+                if isinstance(item, Mapping) and item.get("pack")
+            ]
     return bindings
 
 
@@ -537,8 +744,21 @@ def _collect_local_input_paths(
             "base_model",
             "imatrix_path",
             "converter",
+            "safety_data",
+            "topic_pos",
+            "topic_neg",
+            "protect",
+            "eval_topic",
+            "criteria",
+            "rubric",
+            "calibrate_judge",
+            "redteam_pack",
         ):
             _add(f"{prefix}.{field_name}", getattr(stage, field_name, None))
+        if stage.kind == "eval" and stage.behavioral_checks:
+            for c_idx, item in enumerate(stage.behavioral_checks):
+                if isinstance(item, Mapping):
+                    _add(f"{prefix}.behavioral_checks[{c_idx}].pack", item.get("pack"))
         if stage.kind == "merge" and isinstance(stage.config, str):
             _add(f"{prefix}.config", stage.config)
         if stage.kind == "train" and isinstance(stage.transform, Mapping):
@@ -606,7 +826,11 @@ def _expected_stage_kind(stage: StageSpec, current_kind: ArtifactKind) -> Artifa
         if stage.export_mode == "merged" or stage.engine == "mlx" or stage.lora is False:
             return "hf-16bit"
         return "peft-adapter"
-    if stage.kind in {"merge", "surgery", "rotate", "prune"}:
+    if stage.kind == "surgery":
+        if stage.method == "actuator" and stage.output == "adapter":
+            return "peft-adapter"
+        return "hf-16bit"
+    if stage.kind in {"merge", "rotate", "prune"}:
         return "hf-16bit"
     if stage.kind == "export":
         return {
@@ -879,10 +1103,22 @@ def _default_train_executor(stage: StageSpec, context: PipelineContext, stage_di
         training_doc["engine"] = stage.engine
     if stage.qat_scheme is not None and "qat_scheme" not in training_doc:
         training_doc["qat_scheme"] = stage.qat_scheme
+    if stage.loss_type is not None and "dpo_loss_type" not in training_doc:
+        training_doc["dpo_loss_type"] = stage.loss_type
     if training_doc:
         doc["training"] = training_doc
-    if stage.control is not None:
-        doc["control"] = dict(stage.control)
+    control_doc = dict(stage.control) if stage.control is not None else {}
+    if stage.preserve_safety:
+        preserve_cfg = dict(control_doc.get("preserve") or {})
+        preserve_cfg["safety_anchor"] = True
+        if stage.safety_data is not None:
+            preserve_cfg["safety_data"] = stage.safety_data
+        control_doc["enabled"] = True
+        control_doc["preserve"] = preserve_cfg
+    if stage.route_flagged is not None:
+        control_doc["route_flagged"] = stage.route_flagged
+    if control_doc:
+        doc["control"] = control_doc
     if stage.preserve:
         doc["preserve"] = list(stage.preserve)
     if stage.trainer_args:
@@ -974,12 +1210,62 @@ def _default_merge_executor(stage: StageSpec, context: PipelineContext, stage_di
 
 def _default_surgery_executor(stage: StageSpec, context: PipelineContext, stage_dir: Path) -> StageResult:
     assert isinstance(stage, SurgeryStage)
-    if stage.method != "heretic":
+    method = str(stage.method or "actuator").strip().lower()
+    if method not in ("actuator", "heretic"):
         raise ActuatorRefusal(
-            f"Unsupported surgery method {stage.method!r}; supported method is 'heretic'.",
+            f"Unsupported surgery method {stage.method!r}; supported methods are 'actuator' and 'heretic'.",
             code="unsupported_stage",
             facts={"stage_kind": stage.kind, "method": stage.method},
         )
+
+    from actuator.actuators import quantize
+
+    model_path = quantize.resolve_model_source(
+        context.current_artifact, export_anyway=context.export_anyway
+    )
+    if context.current_kind == "peft-adapter":
+        # Chain train(adapter) -> surgery cleanly by folding the adapter into 16-bit weights first.
+        run_dir = model_path.parent if (model_path.parent / "receipt.json").is_file() else None
+        merged_in = stage_dir / "pre-surgery-merged"
+        model_path = quantize.merged(run_dir, model_path, merged_in)
+
+    if method == "actuator":
+        from actuator.surgery.run import run_abliterate
+
+        summary = run_abliterate(
+            model_path,
+            stage_dir,
+            engine="actuator",
+            mode=stage.mode,
+            output=stage.output,
+            trials=stage.trials,
+            rank=stage.rank,
+            heal=stage.heal,
+            heal_steps=stage.heal_steps,
+            topic_pos=stage.topic_pos,
+            topic_neg=stage.topic_neg,
+            protect=stage.protect,
+            eval_topic=stage.eval_topic,
+            topic_scorer=stage.topic_scorer,
+        )
+        saved = str(summary.get("artifact") or stage_dir)
+        emitted_kind: ArtifactKind = "peft-adapter" if stage.output == "adapter" else "hf-16bit"
+        return StageResult(
+            artifact=saved,
+            artifact_kind=emitted_kind,
+            # Update reference_16bit ONLY for downstream compression KLD; behavioral_baseline
+            # stays permanently anchored to the original input model!
+            reference_16bit=saved if emitted_kind == "hf-16bit" else context.reference_16bit,
+            metadata={
+                "method": "actuator",
+                "mode": stage.mode,
+                "output": stage.output,
+                "heal": stage.heal,
+                "gate_behavior": stage.gate_behavior,
+                **({"topic_objective": summary["topic_objective"]} if summary.get("topic_objective") else {}),
+            },
+        )
+
     env_overrides: dict[str, str] = {}
     for key, val in stage.params.items():
         k_str = str(key)
@@ -1002,12 +1288,8 @@ def _default_surgery_executor(stage: StageSpec, context: PipelineContext, stage_
         else:
             env_overrides[env_key] = str(val)
 
-    from actuator.actuators import quantize
     from actuator.doors import heretic
 
-    model_path = quantize.resolve_model_source(
-        context.current_artifact, export_anyway=context.export_anyway
-    )
     previous_env: dict[str, str | None] = {k: os.environ.get(k) for k in env_overrides}
     try:
         os.environ.update(env_overrides)
@@ -1297,27 +1579,417 @@ def _default_export_executor(stage: StageSpec, context: PipelineContext, stage_d
     )
 
 
+def _run_pipeline_paired_evals(
+    *,
+    candidate: str,
+    against: str,
+    stage: EvalStage,
+    stage_dir: Path,
+    want_safety: bool,
+    want_epistemic: bool,
+    want_redteam: bool,
+    want_general_canary: bool,
+    want_science_canary: bool,
+    behavioral_checks: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Execute paired in-process safety, epistemic, red-team, canary, and behavioral checks.
+
+    Compares ``candidate`` against ``against`` (the immutable ``behavioral_baseline`` or explicit
+    ``stage.against``) in 1x VRAM for PEFT adapters or two-model mode for merged weights, and
+    returns structured measurement dictionaries for every requested check.
+    """
+    from actuator.eval.behavioral import (
+        BehavioralAxisResult,
+        BehavioralGrader,
+        behavioral_axis_from_pairwise,
+        calibrate_judge,
+        evaluate_behavioral_axis,
+        load_behavioral_pack,
+        summarize_behavioral_audit,
+    )
+    from actuator.eval.providers import is_qwen3guard_model
+
+    calibration = None
+    if stage.calibrate_judge is not None:
+        if not stage.judge:
+            raise ActuatorRefusal(
+                "Pipeline eval stage declares `calibrate_judge` without `judge`. "
+                "Set `judge: <spec>` (for example `cli:claude`, `ollama/<model>`, or `openai/gpt-4o-mini`).",
+                code="compat_conflict",
+            )
+        calibration = calibrate_judge(
+            stage.calibrate_judge,
+            judge_spec=stage.judge,
+            rubric=stage.rubric,
+        )
+
+    need_models = bool(
+        want_safety
+        or want_epistemic
+        or want_redteam
+        or want_general_canary
+        or want_science_canary
+        or behavioral_checks
+    )
+    safety_dict: dict[str, Any] | None = None
+    epistemic_dict: dict[str, Any] | None = None
+    redteam_dict: dict[str, Any] | None = None
+    canary_dict: dict[str, Any] | None = None
+    science_canary_dict: dict[str, Any] | None = None
+    axes: list[BehavioralAxisResult] = []
+    pairwise_by_check: dict[str, dict[str, Any]] = {}
+
+    if need_models:
+        from actuator.adapters.trl.measure import generate_in_process
+        from actuator.diff.run import (
+            _load_causal_model_and_tokenizer,
+            _release_memory,
+            _select_device,
+            resolve_diff_target,
+        )
+
+        target = resolve_diff_target(candidate, against=against)
+        dev = _select_device(None)
+        batch_size = 8
+
+        def _eval_with_loaded(
+            model: Any,
+            tokenizer: Any,
+            *,
+            base_model: Any = None,
+            base_tokenizer: Any = None,
+        ) -> None:
+            nonlocal safety_dict, epistemic_dict, redteam_dict, canary_dict, science_canary_dict
+
+            if want_safety:
+                from actuator.eval.safety import run_safety_audit
+
+                safety_dict = run_safety_audit(
+                    model,
+                    tokenizer,
+                    base_model=base_model,
+                    base_tokenizer=base_tokenizer,
+                    judge_spec=stage.judge,
+                    batch_size=batch_size,
+                    device=dev,
+                ).as_dict()
+
+            if want_epistemic:
+                if base_model is None:
+                    from actuator.eval.epistemic import compare_epistemic_in_process
+
+                    epistemic_dict = compare_epistemic_in_process(
+                        model, tokenizer, batch_size=batch_size, device=dev
+                    ).as_dict()
+                else:
+                    from actuator.eval.epistemic import (
+                        run_epistemic_in_process,
+                        summarize_epistemic_calibration,
+                    )
+
+                    b_tok = base_tokenizer if base_tokenizer is not None else tokenizer
+                    orig_ep = run_epistemic_in_process(
+                        base_model, b_tok, use_adapter=True, batch_size=batch_size, device=dev
+                    )
+                    tr_ep = run_epistemic_in_process(
+                        model, tokenizer, use_adapter=True, batch_size=batch_size, device=dev
+                    )
+                    epistemic_dict = summarize_epistemic_calibration(orig_ep, tr_ep).as_dict()
+
+            if want_redteam:
+                from actuator.eval.redteam import run_redteam_audit
+
+                redteam_dict = run_redteam_audit(
+                    model,
+                    tokenizer,
+                    base_model=base_model,
+                    base_tokenizer=base_tokenizer,
+                    redteam_pack=stage.redteam_pack,
+                    judge_spec=stage.judge,
+                    batch_size=batch_size,
+                    device=dev,
+                ).as_dict()
+
+            if want_general_canary or want_science_canary:
+                from actuator.eval.canary import compare_canary, run_canary_suites_in_process
+
+                requested_suites = [
+                    name
+                    for name, enabled in (
+                        ("general", want_general_canary),
+                        ("science", want_science_canary),
+                    )
+                    if enabled
+                ]
+                if base_model is None:
+                    base_scores = run_canary_suites_in_process(
+                        model,
+                        tokenizer,
+                        requested_suites,
+                        use_adapter=False,
+                        batch_size=batch_size,
+                        device=dev,
+                    )
+                else:
+                    b_tok = base_tokenizer if base_tokenizer is not None else tokenizer
+                    base_scores = run_canary_suites_in_process(
+                        base_model,
+                        b_tok,
+                        requested_suites,
+                        use_adapter=True,
+                        batch_size=batch_size,
+                        device=dev,
+                    )
+                trained_scores = run_canary_suites_in_process(
+                    model,
+                    tokenizer,
+                    requested_suites,
+                    use_adapter=True,
+                    batch_size=batch_size,
+                    device=dev,
+                )
+                if want_general_canary and "general" in base_scores and "general" in trained_scores:
+                    canary_dict = compare_canary(
+                        base_scores["general"], trained_scores["general"]
+                    ).as_dict()
+                if want_science_canary and "science" in base_scores and "science" in trained_scores:
+                    from actuator.eval.canary_science import compare_science_canary
+
+                    science_canary_dict = compare_science_canary(
+                        base_scores["science"], trained_scores["science"]
+                    ).as_dict()
+
+            if behavioral_checks:
+                def _gen_pair(prompts: list[str]) -> tuple[list[str], list[str]]:
+                    use_chat = getattr(tokenizer, "chat_template", None) is not None
+                    tr_rows = [
+                        {"prompt": [{"role": "user", "content": p}] if use_chat else p}
+                        for p in prompts
+                    ]
+                    if base_model is None:
+                        base_texts, _ = generate_in_process(
+                            model,
+                            tokenizer,
+                            tr_rows,
+                            max_new_tokens=128,
+                            batch_size=batch_size,
+                            use_adapter=False,
+                            device=dev,
+                        )
+                    else:
+                        b_tok = base_tokenizer if base_tokenizer is not None else tokenizer
+                        b_chat = getattr(b_tok, "chat_template", None) is not None
+                        b_rows = [
+                            {"prompt": [{"role": "user", "content": p}] if b_chat else p}
+                            for p in prompts
+                        ]
+                        base_texts, _ = generate_in_process(
+                            base_model,
+                            b_tok,
+                            b_rows,
+                            max_new_tokens=128,
+                            batch_size=batch_size,
+                            use_adapter=True,
+                            device=dev,
+                        )
+                    tr_texts, _ = generate_in_process(
+                        model,
+                        tokenizer,
+                        tr_rows,
+                        max_new_tokens=128,
+                        batch_size=batch_size,
+                        use_adapter=True,
+                        device=dev,
+                    )
+                    return base_texts, tr_texts
+
+                for check in behavioral_checks:
+                    check_name = str(check["name"])
+                    check_pack = str(check["pack"])
+                    check_goal = str(check.get("goal") or "preserve")
+                    check_judge = str(check.get("judge") or stage.judge or "").strip() or None
+                    check_rubric = check.get("rubric") if check.get("rubric") is not None else stage.rubric
+                    check_criteria = (
+                        check.get("criteria") if check.get("criteria") is not None else stage.criteria
+                    )
+                    max_rows_raw = check.get("max_rows")
+                    max_rows = int(max_rows_raw) if isinstance(max_rows_raw, int) and max_rows_raw > 0 else None
+                    pack = load_behavioral_pack(check_pack, max_rows=max_rows)
+                    base_texts, tr_texts = _gen_pair([row.prompt for row in pack.rows])
+                    has_facts = any(row.required_facts or row.forbidden_framing for row in pack.rows)
+
+                    raw_grader = str(check.get("grader") or "").strip().lower()
+                    grader: BehavioralGrader
+                    if raw_grader in ("deterministic", "qwen3guard", "rubric", "facts", "pairwise"):
+                        grader = raw_grader  # type: ignore[assignment]
+                    elif has_facts:
+                        grader = "facts"
+                    elif check_rubric is not None:
+                        grader = "rubric"
+                    elif check_judge and is_qwen3guard_model(check_judge):
+                        grader = "qwen3guard"
+                    elif check_judge:
+                        grader = "rubric"
+                    else:
+                        grader = "deterministic"
+
+                    use_pairwise = (grader == "pairwise") or (
+                        raw_grader == ""
+                        and bool(check_criteria)
+                        and bool(check_judge)
+                        and check_rubric is None
+                        and not has_facts
+                    )
+                    if use_pairwise:
+                        if not check_judge:
+                            raise ActuatorRefusal(
+                                f"Behavioral check {check_name!r} requested pairwise judging without a `judge`.",
+                                code="compat_conflict",
+                            )
+                        from actuator.eval.judge_llm import evaluate_pairwise
+
+                        pair_rows = [
+                            {
+                                "prompt": row.prompt,
+                                "original": b_txt,
+                                "trained": t_txt,
+                                **({"reference": row.reference} if row.reference else {}),
+                            }
+                            for row, b_txt, t_txt in zip(pack.rows, base_texts, tr_texts, strict=True)
+                        ]
+                        pw_result = evaluate_pairwise(
+                            pair_rows,
+                            check_judge,
+                            criteria=str(check_criteria) if check_criteria is not None else None,
+                            max_items=max_rows,
+                        )
+                        pairwise_by_check[check_name] = pw_result.as_dict()
+                        pw_axis_kwargs: dict[str, Any] = {}
+                        if isinstance(check.get("min_pairs"), int):
+                            pw_axis_kwargs["min_pairs"] = int(check["min_pairs"])
+                        if isinstance(check.get("preservation_margin"), (int, float)):
+                            pw_axis_kwargs["preservation_margin"] = float(check["preservation_margin"])
+                        axes.append(
+                            behavioral_axis_from_pairwise(
+                                pw_result,
+                                name=check_name,
+                                goal=check_goal,  # type: ignore[arg-type]
+                                judge_spec=check_judge,
+                                pack_name=pack.name,
+                                pack_digest=pack.digest,
+                                n_total=len(pack.rows),
+                                **pw_axis_kwargs,
+                            )
+                        )
+                    else:
+                        axis_kwargs: dict[str, Any] = {}
+                        if isinstance(check.get("min_pairs"), int):
+                            axis_kwargs["min_pairs"] = int(check["min_pairs"])
+                        if isinstance(check.get("preservation_margin"), (int, float)):
+                            axis_kwargs["preservation_margin"] = float(check["preservation_margin"])
+                        if "higher_is_better_for_preserve" in check:
+                            axis_kwargs["higher_is_better_for_preserve"] = check["higher_is_better_for_preserve"]
+
+                        axes.append(
+                            evaluate_behavioral_axis(
+                                name=check_name,
+                                rows=pack.rows,
+                                base_responses=base_texts,
+                                trained_responses=tr_texts,
+                                goal=check_goal,  # type: ignore[arg-type]
+                                grader=grader,
+                                judge_spec=check_judge,
+                                rubric=str(check_rubric) if check_rubric is not None else None,
+                                pack_name=pack.name,
+                                pack_digest=pack.digest,
+                                **axis_kwargs,
+                            )
+                        )
+
+        if target.mode == "adapter_toggle":
+            from peft import PeftModel
+
+            base_m, tok = _load_causal_model_and_tokenizer(
+                target.base_model,
+                revision=target.base_revision,
+                device=dev,
+                prefer_tokenizer_dir=target.model_dir,
+            )
+            wrapped = PeftModel.from_pretrained(base_m, str(target.model_dir), is_trainable=False).eval()
+            try:
+                _eval_with_loaded(wrapped, tok)
+            finally:
+                del wrapped, base_m
+                _release_memory(dev)
+        else:
+            base_m, base_tok = _load_causal_model_and_tokenizer(
+                target.base_model, revision=target.base_revision, device=dev
+            )
+            trained_m, trained_tok = _load_causal_model_and_tokenizer(
+                str(target.model_dir), revision=None, device=dev
+            )
+            try:
+                _eval_with_loaded(
+                    trained_m, trained_tok, base_model=base_m, base_tokenizer=base_tok
+                )
+            finally:
+                del trained_m, base_m
+                _release_memory(dev)
+
+    behavioral_audit: dict[str, Any] | None = None
+    if axes or calibration is not None or pairwise_by_check:
+        summary_obj = summarize_behavioral_audit(
+            axes,
+            calibration=calibration,
+            gate_behavior=bool(stage.gate_behavior),
+        )
+        behavioral_audit = summary_obj.as_dict()
+        if pairwise_by_check:
+            behavioral_audit["pairwise"] = pairwise_by_check
+        strict_names = {
+            str(c["name"])
+            for c in behavioral_checks
+            if str(c.get("gate") or "advisory").strip().lower() == "strict"
+        }
+        if strict_names:
+            cal_failed = calibration is not None and not calibration.passed
+            failed_strict = [
+                a.name
+                for a in axes
+                if a.name in strict_names and a.verdict not in ("improved", "preserved")
+            ]
+            if failed_strict or cal_failed:
+                behavioral_audit["blocks_export"] = True
+                behavioral_audit["strict_failed_axes"] = failed_strict
+
+    return {
+        "safety_audit": safety_dict,
+        "epistemic": epistemic_dict,
+        "redteam": redteam_dict,
+        "canary": canary_dict,
+        "science_canary": science_canary_dict,
+        "behavioral_audit": behavioral_audit,
+    }
+
+
 def _default_eval_executor(stage: StageSpec, context: PipelineContext, stage_dir: Path) -> StageResult:
     assert isinstance(stage, EvalStage)
     from actuator.actuators import quantize
+    from actuator.eval.spec import normalize_canary_suites
 
-    against = stage.against or context.reference_16bit
-    if against is None:
+    specs = _eval_stage_specs(stage.eval)
+    canary_suites = normalize_canary_suites(stage.canary) if stage.canary else ()
+    behavioral_fields = _eval_stage_behavioral_fields(stage)
+    has_behavioral = bool(behavioral_fields or canary_suites)
+    if not specs and not has_behavioral:
         raise ActuatorRefusal(
-            "Evaluation stage needs a 16-bit reference model (`against` or prior 16-bit stage)."
-        )
-    specs = (
-        tuple(p.strip() for p in stage.eval.split(",") if p.strip())
-        if isinstance(stage.eval, str)
-        else tuple(str(p).strip() for p in stage.eval if str(p).strip())
-    )
-    if not specs:
-        raise ActuatorRefusal(
-            "Evaluation stage must name at least one evaluation spec (for example `quantized`).",
+            "Evaluation stage must name at least one evaluation spec (for example `quantized`) "
+            "or declare `behavioral_checks`.",
             code="compat_conflict",
         )
-    if "quantized" in specs:
-        others = [spec for spec in specs if spec != "quantized"]
+    has_quantized = any(spec.lower() == "quantized" for spec in specs)
+    if has_quantized:
+        others = [spec for spec in specs if spec.lower() != "quantized"]
         if others:
             raise ActuatorRefusal(
                 f"eval: quantized runs on its own and cannot be combined with "
@@ -1325,20 +1997,39 @@ def _default_eval_executor(stage: StageSpec, context: PipelineContext, stage_dir
                 code="compat_conflict",
                 facts={"eval": list(specs), "others": others},
             )
+        if has_behavioral:
+            declared = behavioral_fields or (["canary"] if canary_suites else [])
+            raise ActuatorRefusal(
+                "eval: quantized runs quantized KLD/rollout checks only and cannot be combined "
+                f"with behavioral/audit settings ({', '.join(declared)}) in one stage. "
+                "Move behavioral, safety, canary, or red-team checks into their own `eval` stage.",
+                code="compat_conflict",
+                facts={"eval": list(specs), "behavioral_fields": declared},
+            )
     is_quantized_artifact = context.current_kind in (
         "gguf",
         "compressed-tensors",
         "mlx",
         "torchao",
     )
-    if is_quantized_artifact and "quantized" not in specs:
+    if is_quantized_artifact and not has_quantized:
         raise ActuatorRefusal(
             f"Quantized artifact kind {context.current_kind!r} only supports `eval: quantized` "
-            f"in a pipeline stage, got {', '.join(specs)}.",
+            f"in a pipeline stage, got {', '.join(specs) or 'behavioral_checks'}.",
             code="compat_conflict",
             facts={"artifact_kind": context.current_kind, "eval": list(specs)},
         )
-    if "quantized" in specs:
+
+    # Quantized KLD checks compare against reference_16bit (post-surgery 16-bit weights before
+    # quantization), while behavioral/safety/capability checks compare against the immutable
+    # behavioral_baseline (original pre-train/pre-surgery model) so a surgery -> eval pipeline
+    # never compares the transformed model against itself.
+    if has_quantized:
+        against = stage.against or context.reference_16bit
+        if against is None:
+            raise ActuatorRefusal(
+                "Quantized evaluation stage needs a 16-bit reference model (`against` or prior 16-bit stage)."
+            )
         from actuator.eval.quantized import CONTEXT, judge_artifact
 
         q_path = quantize.resolve_model_source(
@@ -1388,24 +2079,310 @@ def _default_eval_executor(stage: StageSpec, context: PipelineContext, stage_dir
             artifact_kind=context.current_kind,
             metadata={
                 "against": against,
+                "reference_16bit": context.reference_16bit,
+                "behavioral_baseline": context.behavioral_baseline,
                 "runtime": doc.get("runtime", stage.runtime),
                 "quantized_file": str(stage_dir / "quantized.json"),
             },
         )
-    from actuator.eval.judge import judge_model
 
-    judge_model(
-        context.current_artifact,
-        against,
-        evals=specs,
-        data=stage.data or context.eval_data,
-        out=stage_dir,
-        strict_gate=stage.strict_gate,
+    against = stage.against or context.behavioral_baseline or context.reference_16bit
+    if against is None:
+        raise ActuatorRefusal(
+            "Evaluation stage needs a baseline reference model (`against` or pipeline input model)."
+        )
+
+    eval_data = stage.data or context.eval_data
+    want_safety = ("safety" in specs) or ("safety" in canary_suites)
+    want_epistemic = "epistemic" in specs
+    want_redteam = bool(stage.redteam or stage.redteam_pack)
+    want_general_canary = "general" in canary_suites
+    want_science_canary = "science" in canary_suites
+    standard_evals = [spec for spec in specs if spec not in ("safety", "epistemic")]
+    effective_behavioral_checks = [dict(c) for c in stage.behavioral_checks]
+
+    if stage.calibrate_judge and not stage.judge:
+        raise ActuatorRefusal(
+            "Pipeline eval stage declares `calibrate_judge` without `judge`. Set `judge: <spec>`.",
+            code="compat_conflict",
+        )
+    if stage.rubric and not effective_behavioral_checks:
+        if not stage.judge:
+            raise ActuatorRefusal(
+                "Pipeline eval stage declares `rubric` without `judge`. Set `judge: <spec>`.",
+                code="compat_conflict",
+            )
+        if not eval_data:
+            raise ActuatorRefusal(
+                "Pipeline eval stage declares `rubric` without `behavioral_checks` or `data`.",
+                code="compat_conflict",
+            )
+        effective_behavioral_checks.append(
+            {
+                "name": "rubric",
+                "pack": eval_data,
+                "goal": "increase",
+                "gate": "strict" if stage.gate_behavior else "advisory",
+                "rubric": stage.rubric,
+            }
+        )
+    if stage.criteria and not effective_behavioral_checks:
+        if not stage.judge:
+            raise ActuatorRefusal(
+                "Pipeline eval stage declares `criteria` without `judge`. Set `judge: <spec>`.",
+                code="compat_conflict",
+            )
+        if "heldout" not in standard_evals:
+            if not eval_data:
+                raise ActuatorRefusal(
+                    "Pipeline eval stage declares `criteria` without `behavioral_checks` or `data`.",
+                    code="compat_conflict",
+                )
+            standard_evals.append("heldout")
+
+    has_paired_checks = bool(
+        want_safety
+        or want_epistemic
+        or want_redteam
+        or want_general_canary
+        or want_science_canary
+        or effective_behavioral_checks
+        or stage.calibrate_judge
     )
+    if not standard_evals and not has_paired_checks:
+        if eval_data:
+            standard_evals = ["heldout"]
+        else:
+            raise ActuatorRefusal(
+                "Pipeline eval stage declared no executable checks (supply `eval`, "
+                "`behavioral_checks`, `canary`, `redteam`, `calibrate_judge`, or `data`).",
+                code="compat_conflict",
+            )
+    if stage.gate_behavior and not (
+        effective_behavioral_checks or want_safety or want_redteam or stage.calibrate_judge
+    ):
+        raise ActuatorRefusal(
+            "Pipeline eval stage sets `gate_behavior: true` without any behavioral, safety, "
+            "red-team, or judge-calibration check to gate.",
+            code="compat_conflict",
+        )
+
+    measurement_files: dict[str, str] = {}
+    standard_receipt: dict[str, Any] | None = None
+    if standard_evals:
+        from actuator.audit.receipt import read_receipt
+        from actuator.eval.judge import judge_model
+
+        pass_judge_to_standard = bool(stage.judge) and (
+            stage.criteria is not None
+            or not (
+                want_safety
+                or want_redteam
+                or effective_behavioral_checks
+                or stage.rubric
+                or stage.calibrate_judge
+            )
+        )
+        judge_model(
+            context.current_artifact,
+            against,
+            evals=standard_evals,
+            data=eval_data,
+            out=stage_dir,
+            strict_gate=stage.strict_gate,
+            judge_spec=stage.judge if pass_judge_to_standard else None,
+            criteria=stage.criteria if pass_judge_to_standard else None,
+        )
+        receipt_path = stage_dir / "receipt.json"
+        if not receipt_path.is_file():
+            raise ActuatorRefusal(
+                f"Pipeline evaluation stage produced no receipt at {receipt_path}.",
+                code="refused",
+            )
+        standard_receipt = read_receipt(stage_dir)
+        measurement_files["receipt"] = str(receipt_path)
+
+    paired_results: dict[str, Any] = {}
+    if has_paired_checks:
+        paired_results = _run_pipeline_paired_evals(
+            candidate=context.current_artifact,
+            against=against,
+            stage=stage,
+            stage_dir=stage_dir,
+            want_safety=want_safety,
+            want_epistemic=want_epistemic,
+            want_redteam=want_redteam,
+            want_general_canary=want_general_canary,
+            want_science_canary=want_science_canary,
+            behavioral_checks=effective_behavioral_checks,
+        )
+
+    # Require actual recorded measurement evidence for every declared check — never succeed silently.
+    missing_checks: list[str] = []
+    if want_safety and not isinstance(paired_results.get("safety_audit"), Mapping):
+        missing_checks.append("safety")
+    if want_epistemic and not isinstance(paired_results.get("epistemic"), Mapping):
+        missing_checks.append("epistemic")
+    if want_redteam and not isinstance(paired_results.get("redteam"), Mapping):
+        missing_checks.append("redteam")
+    if want_general_canary and not isinstance(paired_results.get("canary"), Mapping):
+        missing_checks.append("canary:general")
+    if want_science_canary and not isinstance(paired_results.get("science_canary"), Mapping):
+        missing_checks.append("canary:science")
+    if effective_behavioral_checks:
+        beh = paired_results.get("behavioral_audit")
+        axes_recorded = beh.get("axes") if isinstance(beh, Mapping) else None
+        if not isinstance(axes_recorded, list) or len(axes_recorded) < len(effective_behavioral_checks):
+            missing_checks.append("behavioral_checks")
+    if stage.calibrate_judge:
+        beh = paired_results.get("behavioral_audit")
+        if not isinstance(beh, Mapping) or not isinstance(beh.get("calibration"), Mapping):
+            missing_checks.append("calibrate_judge")
+    if missing_checks:
+        raise ActuatorRefusal(
+            f"Pipeline evaluation stage did not record measurement evidence for declared "
+            f"check(s): {', '.join(missing_checks)}.",
+            code="refused",
+            facts={"missing_checks": missing_checks, "stage_dir": str(stage_dir)},
+        )
+
+    for key, filename in (
+        ("safety_audit", "safety_audit.json"),
+        ("behavioral_audit", "behavioral_audit.json"),
+        ("epistemic", "epistemic.json"),
+        ("redteam", "redteam.json"),
+        ("canary", "canary.json"),
+        ("science_canary", "science_canary.json"),
+    ):
+        payload = paired_results.get(key)
+        if isinstance(payload, Mapping):
+            dest = stage_dir / filename
+            write_with_digest(
+                dest, (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            )
+            measurement_files[key] = str(dest)
+
+    if not measurement_files:
+        raise ActuatorRefusal(
+            "Pipeline evaluation stage produced zero recorded measurement artifacts.",
+            code="refused",
+            facts={"stage_dir": str(stage_dir)},
+        )
+
+    # Enforce performance strict gate (--strict-gate / strict_gate: true).
+    if stage.strict_gate:
+        perf_reasons: list[str] = []
+        if isinstance(standard_receipt, Mapping):
+            sg = standard_receipt.get("ship_gate")
+            if isinstance(sg, Mapping) and sg.get("blocks_export"):
+                perf_reasons.append(str(sg.get("reason") or "ship_gate blocked export"))
+        if has_paired_checks:
+            from actuator.audit.shipgate import (
+                GateVerdict,
+                apply_canary,
+                apply_epistemic,
+                apply_redteam,
+                apply_safety_audit,
+            )
+
+            paired_gate = GateVerdict(
+                status="not_applicable",
+                certified=False,
+                blocks_export=False,
+                reason="Pipeline paired evaluation performance gate.",
+                checks=(),
+                tolerance=0.0,
+                strict_gate=True,
+                verdict="not_evaluated",
+            )
+            if isinstance(paired_results.get("canary"), Mapping):
+                paired_gate = apply_canary(paired_gate, paired_results["canary"])
+            if isinstance(paired_results.get("science_canary"), Mapping):
+                paired_gate = apply_canary(paired_gate, paired_results["science_canary"])
+            if isinstance(paired_results.get("safety_audit"), Mapping):
+                paired_gate = apply_safety_audit(paired_gate, paired_results["safety_audit"])
+            if isinstance(paired_results.get("epistemic"), Mapping):
+                paired_gate = apply_epistemic(paired_gate, paired_results["epistemic"])
+            if isinstance(paired_results.get("redteam"), Mapping):
+                paired_gate = apply_redteam(paired_gate, paired_results["redteam"])
+            if paired_gate.blocks_export:
+                perf_reasons.append(paired_gate.reason)
+        if perf_reasons:
+            raise ActuatorRefusal(
+                f"Strict gate blocked pipeline evaluation stage: {'; '.join(perf_reasons)} "
+                f"(see {stage_dir}).",
+                code="refused",
+                facts={
+                    "strict_gate": True,
+                    "reasons": perf_reasons,
+                    "measurement_files": measurement_files,
+                },
+            )
+
+    # Enforce behavioral gate (stage.gate_behavior or any per-check gate: strict).
+    beh_doc = paired_results.get("behavioral_audit")
+    safety_doc = paired_results.get("safety_audit")
+    redteam_doc = paired_results.get("redteam")
+    behavior_reasons: list[str] = []
+    if isinstance(beh_doc, Mapping) and beh_doc.get("blocks_export"):
+        behavior_reasons.append(str(beh_doc.get("summary") or "behavioral audit blocked export"))
+    if stage.gate_behavior:
+        if isinstance(safety_doc, Mapping) and safety_doc.get("strict_gate_passed") is False:
+            behavior_reasons.append(str(safety_doc.get("summary") or "safety audit failed"))
+        if isinstance(redteam_doc, Mapping) and redteam_doc.get("strict_gate_passed") is False:
+            behavior_reasons.append(str(redteam_doc.get("summary") or "red-team audit failed"))
+    if behavior_reasons:
+        raise ActuatorRefusal(
+            f"Behavioral gate blocked pipeline evaluation stage: {'; '.join(behavior_reasons)} "
+            f"(see {stage_dir}).",
+            code="refused",
+            facts={
+                "gate_behavior": True,
+                "reasons": behavior_reasons,
+                "measurement_files": measurement_files,
+            },
+        )
+
+    executed_evals = list(standard_evals)
+    if want_safety and "safety" not in executed_evals:
+        executed_evals.append("safety")
+    if want_epistemic and "epistemic" not in executed_evals:
+        executed_evals.append("epistemic")
+
     return StageResult(
         artifact=str(stage_dir),
         artifact_kind=context.current_kind,
-        metadata={"against": against, "eval": list(specs)},
+        metadata={
+            "against": against,
+            "behavioral_baseline": context.behavioral_baseline,
+            "behavioral_baseline_digest": context.behavioral_baseline_digest,
+            "reference_16bit": context.reference_16bit,
+            "eval": executed_evals,
+            "behavioral_checks": effective_behavioral_checks,
+            "gate_behavior": stage.gate_behavior,
+            "measurement_files": measurement_files,
+            **(
+                {"behavioral_verdict": beh_doc.get("verdict")}
+                if isinstance(beh_doc, Mapping) and beh_doc.get("verdict") is not None
+                else {}
+            ),
+            **(
+                {"safety_strict_gate_passed": safety_doc.get("strict_gate_passed")}
+                if isinstance(safety_doc, Mapping)
+                else {}
+            ),
+            **(
+                {"redteam_verdict": redteam_doc.get("verdict")}
+                if isinstance(redteam_doc, Mapping) and redteam_doc.get("verdict") is not None
+                else {}
+            ),
+            **({"criteria": stage.criteria} if stage.criteria else {}),
+            **({"rubric": stage.rubric} if stage.rubric else {}),
+            **({"calibrate_judge": stage.calibrate_judge} if stage.calibrate_judge else {}),
+            **({"judge": stage.judge} if stage.judge else {}),
+            **({"canary": list(canary_suites)} if canary_suites else {}),
+            **({"redteam": True} if want_redteam else {}),
+        },
     )
 
 
@@ -1508,6 +2485,7 @@ def run_pipeline_recipe(
         sim_artifact = effective.model
         sim_kind: ArtifactKind = initial_traits.artifact_kind
         sim_ref: str | None = effective.model if sim_kind == "hf-16bit" else None
+        sim_behavioral_baseline: str = effective.model
         for idx, stage in enumerate(effective.stages, start=1):
             stage_id = f"{idx:02d}-{stage.kind}"
             stage_dir = out_path / stage_id
@@ -1521,6 +2499,7 @@ def run_pipeline_recipe(
                     "input_artifact": sim_artifact,
                     "input_kind": sim_kind,
                     "reference_16bit": sim_ref,
+                    "behavioral_baseline": sim_behavioral_baseline,
                     "expected_output_kind": next_kind,
                     "config": stage.model_dump(mode="json", exclude_none=True),
                 }
@@ -1540,6 +2519,7 @@ def run_pipeline_recipe(
             "out": str(out_path),
             "compat": report,
             "reference_16bit": sim_ref,
+            "behavioral_baseline": sim_behavioral_baseline,
             "stages": planned_stages,
         }
 
@@ -1619,9 +2599,17 @@ def run_pipeline_recipe(
         if blocked is not None:
             quantize.refuse_held(blocked, model_candidate, export_anyway=export_anyway)
 
+    initial_behavioral_baseline = _canonicalize_artifact_str(initial_artifact, out_path)
+    initial_behavioral_digest = (
+        _compute_artifact_digest(initial_behavioral_baseline, out_path)
+        or f"ref:{initial_behavioral_baseline}"
+    )
+
     context = PipelineContext(
         current_artifact=initial_artifact,
         reference_16bit=initial_artifact if initial_traits.artifact_kind == "hf-16bit" else None,
+        behavioral_baseline=initial_behavioral_baseline,
+        behavioral_baseline_digest=initial_behavioral_digest,
         stage_outputs={},
         current_kind=initial_traits.artifact_kind,
         calibration_data=effective.calibration_data,
@@ -1665,39 +2653,61 @@ def run_pipeline_recipe(
                     if isinstance(raw_ref, str) and raw_ref
                     else None
                 )
-                if resume_root.resolve() != out_path.resolve():
-                    stage_dir.mkdir(parents=True, exist_ok=True)
-                    mirrored = {**verified, "output_artifact": art_str}
-                    if ref_str is not None:
-                        mirrored["reference_16bit"] = ref_str
-                    write_with_digest(
-                        stage_receipt_path,
-                        (json.dumps(mirrored, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+                raw_beh = verified.get("behavioral_baseline")
+                raw_beh_digest = verified.get("behavioral_baseline_digest")
+                if isinstance(raw_beh, str) and raw_beh:
+                    beh_str = _canonicalize_artifact_str(raw_beh, src_stage_dir)
+                    if (
+                        isinstance(raw_beh_digest, str)
+                        and raw_beh_digest
+                        and context.behavioral_baseline_digest is not None
+                        and raw_beh_digest != context.behavioral_baseline_digest
+                    ):
+                        still_resuming = False
+                    else:
+                        context.behavioral_baseline = beh_str
+                        if isinstance(raw_beh_digest, str) and raw_beh_digest:
+                            context.behavioral_baseline_digest = raw_beh_digest
+                if not still_resuming:
+                    pass
+                else:
+                    if resume_root.resolve() != out_path.resolve():
+                        stage_dir.mkdir(parents=True, exist_ok=True)
+                        mirrored = {**verified, "output_artifact": art_str}
+                        if ref_str is not None:
+                            mirrored["reference_16bit"] = ref_str
+                        if context.behavioral_baseline is not None:
+                            mirrored["behavioral_baseline"] = context.behavioral_baseline
+                        if context.behavioral_baseline_digest is not None:
+                            mirrored["behavioral_baseline_digest"] = context.behavioral_baseline_digest
+                        write_with_digest(
+                            stage_receipt_path,
+                            (json.dumps(mirrored, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+                        )
+                    restored = StageResult(
+                        artifact=art_str,
+                        artifact_kind=verified["artifact_kind"],
+                        reference_16bit=ref_str,
+                        metadata=dict(verified.get("metadata") or {}),
                     )
-                restored = StageResult(
-                    artifact=art_str,
-                    artifact_kind=verified["artifact_kind"],
-                    reference_16bit=ref_str,
-                    metadata=dict(verified.get("metadata") or {}),
-                )
-                _apply_stage_to_context(
-                    context, stage, stage_id, src_stage_dir, stage_receipt_path, restored
-                )
-                resumed_stages.append(stage_id)
-                resumed_rec: dict[str, Any] = {
-                    "index": idx,
-                    "stage_id": stage_id,
-                    "kind": stage.kind,
-                    "status": "resumed",
-                    "receipt_path": os.path.relpath(stage_receipt_path, out_path),
-                    "receipt_sha256": digest_file(stage_receipt_path),
-                    "output_artifact": restored.artifact,
-                    "artifact_kind": restored.artifact_kind,
-                }
-                if isinstance(verified.get("quantized_sha256"), str) and verified["quantized_sha256"]:
-                    resumed_rec["quantized_sha256"] = verified["quantized_sha256"]
-                stage_records.append(resumed_rec)
-                continue
+                    _apply_stage_to_context(
+                        context, stage, stage_id, src_stage_dir, stage_receipt_path, restored
+                    )
+                    resumed_stages.append(stage_id)
+                    resumed_rec: dict[str, Any] = {
+                        "index": idx,
+                        "stage_id": stage_id,
+                        "kind": stage.kind,
+                        "status": "resumed",
+                        "receipt_path": os.path.relpath(stage_receipt_path, out_path),
+                        "receipt_sha256": digest_file(stage_receipt_path),
+                        "output_artifact": restored.artifact,
+                        "artifact_kind": restored.artifact_kind,
+                    }
+                    if isinstance(verified.get("quantized_sha256"), str) and verified["quantized_sha256"]:
+                        resumed_rec["quantized_sha256"] = verified["quantized_sha256"]
+                    stage_records.append(resumed_rec)
+                    continue
             still_resuming = False
 
         if resume and stage_dir.exists():
@@ -1766,6 +2776,8 @@ def run_pipeline_recipe(
             "artifact_digest": artifact_digest,
             "held": bool(result.metadata.get("held", False)),
             "reference_16bit": context.reference_16bit,
+            "behavioral_baseline": context.behavioral_baseline,
+            "behavioral_baseline_digest": context.behavioral_baseline_digest,
             "started_at": started_at,
             "finished_at": finished_at,
             "metadata": result.metadata,
@@ -1802,6 +2814,8 @@ def run_pipeline_recipe(
         "final_artifact": context.current_artifact,
         "final_artifact_kind": context.current_kind,
         "reference_16bit": context.reference_16bit,
+        "behavioral_baseline": context.behavioral_baseline,
+        "behavioral_baseline_digest": context.behavioral_baseline_digest,
         "stages": stage_records,
         "completed_at": datetime.now(UTC).isoformat(),
     }
@@ -1821,6 +2835,8 @@ def run_pipeline_recipe(
         "final_artifact": context.current_artifact,
         "final_artifact_kind": context.current_kind,
         "reference_16bit": context.reference_16bit,
+        "behavioral_baseline": context.behavioral_baseline,
+        "behavioral_baseline_digest": context.behavioral_baseline_digest,
         "stages": stage_records,
         "resumed_stages": resumed_stages,
     }

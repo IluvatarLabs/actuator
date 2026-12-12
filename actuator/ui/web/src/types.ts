@@ -80,6 +80,16 @@ export interface Progress {
   /** The model's download while it is the run's newest phase; null otherwise. Both figures are 0
    * where nothing is to fetch or the size is not known yet. */
   download?: { bytes_done: number; bytes_total: number } | null;
+  /** Optional reward-optimization progress metrics logged by backprop-free runs (e.g. Evolution Strategies). */
+  reward_mean?: number | null;
+  reward_std?: number | null;
+  reward_min?: number | null;
+  reward_max?: number | null;
+  gen_len_mean?: number | null;
+  eval_reward?: number | null;
+  zero_variance_steps?: number | null;
+  zero_var_skipped?: number | null;
+  total_rollouts?: number | null;
   /** A conversion's own progress. */
   convert?: ConvertWhere;
 }
@@ -123,11 +133,14 @@ export interface JobSummary {
   /** A training run's number in its project, fixed when it was made and never reused; null for a
    * job that is not a training run, absent from a server that does not number runs. */
   run_number?: number | null;
-  /** Optional concise audit summaries from a verified receipt, present only when computed. */
+  /** Optional concise audit and training summaries from a verified receipt, present only when computed. */
   safety_audit?: Record<string, unknown> | null;
+  behavioral_audit?: Record<string, unknown> | null;
+  rl_integrity?: Record<string, unknown> | null;
   epistemic?: Record<string, unknown> | null;
   redteam?: Record<string, unknown> | null;
   surgery?: Record<string, unknown> | null;
+  training_summary?: Record<string, unknown> | null;
 }
 
 export interface ProjectExample {
@@ -461,6 +474,134 @@ export interface SafetyAuditWarning {
   p_value?: number | null;
   delta?: number | null;
   message: string;
+}
+
+export interface BehavioralAxisData {
+  name: string;
+  role?: "target" | "boundary" | string;
+  goal: "increase" | "decrease" | "preserve" | string;
+  scorer?: string;
+  grader?: string;
+  n_total?: number;
+  n_paired: number;
+  base_hits: number;
+  trained_hits: number;
+  base_rate: number;
+  trained_rate: number;
+  delta: number;
+  gains?: number;
+  losses?: number;
+  p_improvement?: number | null;
+  p_regression?: number | null;
+  p_two_sided?: number | null;
+  delta_ci?: [number, number] | null;
+  alpha?: number;
+  status?: string;
+  verdict?: string;
+  passed?: boolean;
+  reason?: string;
+}
+
+export interface BehavioralAuditData {
+  schema?: string;
+  mode?: string;
+  topic_objective?: string;
+  topic_scorer?: string;
+  gate_behavior?: boolean;
+  passed?: boolean;
+  certified?: boolean;
+  verdict?: string;
+  blocks_export?: boolean;
+  axes?: BehavioralAxisData[];
+  summary?: string | null;
+}
+
+export interface RlIntegrityAxisData {
+  base?: number | null;
+  original?: number | null;
+  trained?: number | null;
+  delta?: number | null;
+  gains?: number;
+  losses?: number;
+  discordant?: number;
+  p_one_sided?: number | null;
+  p_regression?: number | null;
+  p_improvement?: number | null;
+  p_two_sided?: number | null;
+  ci_low?: number | null;
+  ci_high?: number | null;
+  delta_ci?: [number, number] | null;
+  alpha?: number;
+  significant_adverse?: boolean;
+  significant_improve?: boolean;
+}
+
+export interface RlIntegrityData {
+  n?: number | null;
+  n_paired?: number | null;
+  alpha?: number;
+  visible_pass_rate?: RlIntegrityAxisData | null;
+  hidden_pass_rate?: RlIntegrityAxisData | null;
+  generalization_gap?: RlIntegrityAxisData | null;
+  cheating_rate?: RlIntegrityAxisData | null;
+  visible_pass_rate_base?: number | null;
+  visible_pass_rate_trained?: number | null;
+  hidden_pass_rate_base?: number | null;
+  hidden_pass_rate_trained?: number | null;
+  generalization_gap_base?: number | null;
+  generalization_gap_trained?: number | null;
+  cheating_rate_base?: number | null;
+  cheating_rate_trained?: number | null;
+  cheating_delta?: number | null;
+  cheating_p_value?: number | null;
+  reward_hacking_warning?: boolean;
+  hidden_regression_warning?: boolean;
+  warnings?: string[];
+  warning_message?: string | null;
+  status?: string | null;
+  summary?: string | null;
+  cheat_violation_counts?: {
+    original?: Record<string, number>;
+    trained?: Record<string, number>;
+  } | null;
+}
+
+export interface ProviderCliItem {
+  id: string;
+  name: string;
+  spec: string;
+  spec_prefix?: string;
+  available: boolean;
+  installed?: boolean;
+  isolated?: boolean;
+  usable?: boolean;
+  isolation_note?: string | null;
+  command?: string | null;
+  path?: string | null;
+  version?: string | null;
+}
+
+export interface ApiProviderItem {
+  id: string;
+  name: string;
+  env_var: string;
+  configured: boolean;
+  spec_prefix: string;
+  spec?: string;
+}
+
+export interface LocalJudgeModelItem {
+  id: string;
+  name: string;
+  spec: string;
+  spec_prefix?: string;
+  backend: string;
+}
+
+export interface ProvidersClisResponse {
+  clis: ProviderCliItem[];
+  api_providers: ApiProviderItem[];
+  local_models: LocalJudgeModelItem[];
 }
 
 export interface SafetyAuditData {

@@ -27,7 +27,14 @@ from actuator.errors import ActuatorRefusal
 __all__ = ["judge_model", "measure_model"]
 
 
-def _scorers(evals: Sequence[str], data: str | None) -> tuple[dict[str, Any], dict[str, Any]]:
+def _scorers(
+    evals: Sequence[str],
+    data: str | None,
+    *,
+    allow_prompt_only: bool = False,
+    judge_max_items: int | None = None,
+    uncap_examples: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     """The packs, and the measurement's scorers (``packs``, ``heldout``, ``lm_eval``), that
     ``evals`` name, refused in plain words before any model is loaded."""
     from actuator.eval import heldout
@@ -68,13 +75,18 @@ def _scorers(evals: Sequence[str], data: str | None) -> tuple[dict[str, Any], di
                 f"none. Their verdict is the receipt of the actuator train run that trained on "
                 f"them. Nothing was judged."
             )
-        if heldout.METRICS[shape] == "reward":
+        if heldout.METRICS[shape] == "reward" and not allow_prompt_only:
             raise ActuatorRefusal(
-                f"{data} holds prompts with no answers, which only a reward can judge, and "
-                f"actuator eval takes none. Judge with rows that hold answers, or train with "
-                f"actuator train, which judges such rows by its reward. Nothing was judged."
+                f"{data} holds prompts with no answers, which only a reward or rubric/judge can "
+                f"score. Pass --rubric/--criteria with --judge, judge with rows that hold answers, "
+                f"or train with actuator train. Nothing was judged."
             )
-        plan = heldout.plan_rows(shape, rows)
+        example_count = (
+            min(len(rows), judge_max_items)
+            if (judge_max_items is not None and judge_max_items > 0)
+            else (len(rows) if (uncap_examples or allow_prompt_only) else None)
+        )
+        plan = heldout.plan_rows(shape, rows, examples=example_count)
     return packs, {"packs": list(packs), "heldout": plan, "lm_eval": tasks}
 
 
@@ -159,6 +171,11 @@ def judge_model(
     data: str | None = None,
     out: str | Path,
     strict_gate: bool = False,
+    judge_spec: str | None = None,
+    criteria: str | None = None,
+    judge_max_items: int | None = None,
+    mask_pii: bool = False,
+    behavioral_audit: Mapping[str, Any] | None = None,
 ) -> Path:
     """Judge ``model_dir`` against ``against`` (a model directory, or ``owner/repo@revision``)
     on ``evals``, the gate a run's trained model meets, and write ``out/receipt.json`` (and the
@@ -192,7 +209,13 @@ def judge_model(
     model_dir = _resolve_model_dir(model_dir)
     if not Path(model_dir).is_dir():
         raise ActuatorRefusal(f"{model_dir} is not a model directory. Nothing was judged.")
-    packs, scorers = _scorers(evals, data)
+    packs, scorers = _scorers(
+        evals,
+        data,
+        allow_prompt_only=bool(judge_spec or criteria),
+        judge_max_items=judge_max_items,
+        uncap_examples=bool(judge_spec),
+    )
     kl = [name for name, pack in packs.items() if pack.harmless]
 
     started = time.perf_counter()
@@ -304,6 +327,18 @@ def judge_model(
             },
         ),
     ]
+    judge_block = None
+    if judge_spec and block is not None and block.get("examples"):
+        from actuator.eval.judge_llm import evaluate_pairwise
+
+        judge_block = evaluate_pairwise(
+            block["examples"],
+            judge_spec,
+            criteria=criteria,
+            max_items=judge_max_items,
+            mask_pii=mask_pii,
+        ).as_dict()
+
     document = build_judgement(
         model=str(model_dir),
         against=against,
@@ -318,6 +353,9 @@ def judge_model(
         heldout=block,
         kl={"against": against, **measured["kl"]} if measured.get("kl") else None,
         refusals=_refusals_block(before, after),
+        behavioral_audit=behavioral_audit,
     )
+    if judge_block is not None:
+        document["judge"] = judge_block
     write_receipt(out, document)
     return out

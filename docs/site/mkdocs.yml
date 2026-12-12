@@ -31,8 +31,19 @@ nav:
   - Quickstart: docs/quickstart.md
   - Recipes: docs/recipes.md
   - Reinforcement Learning: docs/rl.md
+  - Evolution Strategies: docs/es.md
   - Modular Compression: docs/compress.md
   - Export & Transform: docs/export.md
+  - University (Safety & Preference):
+      - Overview: docs/university/safety-and-preference/index.md
+      - Values & Arete Spotlight: docs/university/safety-and-preference/s1-values-arete.md
+      - Fine-Tune Safety Drift: docs/university/safety-and-preference/s2-fine-tune-safety-drift.md
+      - Surgical Refusal Control: docs/university/safety-and-preference/s3-surgical-refusal-control.md
+      - Company Policy Alignment: docs/university/safety-and-preference/s4-company-policy.md
+      - Catching Gamed RL Rewards: docs/university/safety-and-preference/s5-catch-gamed-reward.md
+      - Choosing a Preference Method: docs/university/safety-and-preference/p1-preference-methods.md
+      - Thumbs Up/Down with KTO: docs/university/safety-and-preference/p2-thumbs-up-kto.md
+      - Character Training: docs/university/safety-and-preference/p3-character-training.md
   - Desktop & Web UI: docs/desktop.md
   - Python SDK & API: docs/python-sdk.md
   - Reference Hub: docs/usage.md
@@ -49,8 +60,18 @@ exclude_docs: |
   !/docs/quickstart.md
   !/docs/recipes.md
   !/docs/rl.md
+  !/docs/es.md
   !/docs/compress.md
   !/docs/export.md
+  !/docs/university/safety-and-preference/index.md
+  !/docs/university/safety-and-preference/s1-values-arete.md
+  !/docs/university/safety-and-preference/s2-fine-tune-safety-drift.md
+  !/docs/university/safety-and-preference/s3-surgical-refusal-control.md
+  !/docs/university/safety-and-preference/s4-company-policy.md
+  !/docs/university/safety-and-preference/s5-catch-gamed-reward.md
+  !/docs/university/safety-and-preference/p1-preference-methods.md
+  !/docs/university/safety-and-preference/p2-thumbs-up-kto.md
+  !/docs/university/safety-and-preference/p3-character-training.md
   !/docs/desktop.md
   !/docs/python-sdk.md
   !/docs/usage.md

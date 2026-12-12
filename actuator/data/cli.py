@@ -120,13 +120,72 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         ),
     )
     make = sub.add_parser(
-        "generate", help="write rows with a local model (Ollama or transformers) from a YAML spec"
+        "generate",
+        help="write rows with a local model, local CLI subscription, or API teacher",
     )
     make.add_argument(
-        "spec", help="a YAML generation spec: backend, model, prompts, max_new_tokens"
+        "spec",
+        nargs="?",
+        default=None,
+        help="optional YAML generation spec (omit when passing --prompts and --teacher)",
     )
     make.add_argument(
-        "--out", required=True, help="the directory for generated.jsonl and generation.json"
+        "--out",
+        required=True,
+        help="output directory for generated.jsonl or sft.jsonl/dpo.jsonl/paired_all.jsonl and generation.json",
+    )
+    make.add_argument(
+        "--prompts",
+        default=None,
+        metavar="FILE",
+        help="prompt list file (JSONL, JSON, CSV, or plain text) for teacher data generation",
+    )
+    make.add_argument(
+        "--system-prompt",
+        default=None,
+        metavar="TEXT_OR_FILE",
+        help="system prompt (inline text or @FILE) sent to the teacher",
+    )
+    make.add_argument(
+        "--teacher",
+        default=None,
+        metavar="SPEC",
+        help=(
+            "teacher backend (vllm://http://localhost:8000/model, ollama/<model>, "
+            "cli:claude, cli:codex, cli:agy, or API model)"
+        ),
+    )
+    make.add_argument(
+        "--with-student",
+        default=None,
+        metavar="MODEL",
+        help="capture student base model replies beside teacher replies and emit dpo.jsonl",
+    )
+    make.add_argument(
+        "--judge",
+        default=None,
+        metavar="SPEC",
+        help="optional judge to filter accepted rows and verify teacher-over-student preference",
+    )
+    make.add_argument(
+        "--rubric",
+        default=None,
+        metavar="TEXT_OR_FILE",
+        help="optional rubric text or @FILE for judge filtering",
+    )
+    make.add_argument(
+        "--eval-pack",
+        action="append",
+        default=[],
+        metavar="PACK",
+        dest="eval_packs",
+        help="evaluation pack checked via 8-gram decontamination (repeatable; contaminated rows are dropped)",
+    )
+    make.add_argument(
+        "--mask-pii",
+        action="store_true",
+        default=False,
+        help="redact detected secrets and PII before sending prompts to a remote API or local CLI",
     )
     make.add_argument(
         "--documents",
@@ -193,19 +252,45 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
 def run(args: argparse.Namespace) -> int:
     if args.data_command == "generate":
-        from actuator.data.generate import generate
+        from actuator.data.generate import TEACHER_GENERATION_SCHEMA, generate
         from actuator.recipes.data import load_generate_spec
 
+        loaded_spec = load_generate_spec(args.spec) if args.spec is not None else None
+        if loaded_spec is None and args.prompts is None:
+            raise DataRefusal(
+                "Pass a YAML generation spec or --prompts FILE with --teacher SPEC."
+            )
         record = generate(
-            load_generate_spec(args.spec),
+            loaded_spec,
             args.out,
-            source=str(args.spec),
+            source=str(args.spec or args.prompts),
             documents=args.documents,
             best_of=args.best_of,
             reward=args.reward,
             pairs=args.pairs,
             count=args.count,
+            prompts_file=args.prompts,
+            system_prompt=args.system_prompt,
+            teacher=args.teacher,
+            with_student=args.with_student,
+            judge=args.judge,
+            rubric=args.rubric,
+            eval_packs=tuple(args.eval_packs or ()),
+            mask_pii=bool(args.mask_pii),
         )
+        if record.get("schema") == TEACHER_GENERATION_SCHEMA:
+            print(
+                f"generated {record['sft_rows']} SFT row(s)"
+                + (
+                    f" and {record['dpo_rows']} DPO pair(s)"
+                    if record.get("student")
+                    else ""
+                )
+                + f" from {record['total_prompts']} prompt(s) "
+                + f"(rejected: {record['rejected']}, contaminated: {record['contaminated']}): "
+                + f"{Path(args.out)}"
+            )
+            return 0
         print(
             f"generated {record['rows']} rows with {record['spec']['model']}: {Path(args.out) / 'generated.jsonl'}"
         )

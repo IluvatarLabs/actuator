@@ -29,6 +29,7 @@ __all__ = [
     "layer_alpha_profile",
     "orthogonalize_low_rank_factors",
     "orthogonalize_weight",
+    "resolve_effective_directions_by_layer",
 ]
 
 NormMode = Literal["frobenius", "row"]
@@ -58,6 +59,60 @@ def effective_directions(
         strength=biproject_strength,
         eps=eps,
     ).float()
+
+
+def resolve_effective_directions_by_layer(
+    directions_by_layer: Mapping[int, Any],
+    *,
+    retain_by_layer: Mapping[int, Any] | None = None,
+    biproject: bool = True,
+    biproject_strength: float = 1.0,
+    protect_by_layer: Mapping[int, Any] | None = None,
+    protect_strength: float = 0.0,
+    rank: int | None = None,
+    eps: float = 1e-8,
+) -> dict[int, Any]:
+    """Compute final per-layer orthonormal bases ``D_eff`` with harm protection applied LAST.
+
+    Applies, per layer:
+    1. Rank truncation ``D[:, :rank]`` and orthonormalization.
+    2. Optional harmless biprojection against ``retain_by_layer`` (``biproject_strength``).
+    3. Optional harm-subspace protection LAST against ``protect_by_layer``
+       (``protect_strength``), so ``protect_strength == 1.0`` guarantees ``H^T D_eff == 0``
+       identically for every ``biproject_strength in [0, 1]`` (projections do not commute).
+
+    Pass the returned mapping downstream with ``biproject=False`` across Pareto search,
+    closed-form LoRA export, merged export, and healing so every path uses the exact same basis.
+    """
+    resolved: dict[int, Any] = {}
+    retain_map = retain_by_layer or {}
+    prot_map = protect_by_layer or {}
+    for layer_idx, dirs in directions_by_layer.items():
+        if dirs is None or getattr(dirs, "numel", lambda: 0)() == 0:
+            continue
+        sliced = dirs[:, :rank] if (rank is not None and getattr(dirs, "ndim", 0) == 2) else dirs
+        retain = retain_map.get(layer_idx) if biproject else None
+        d_bip = effective_directions(
+            sliced,
+            retain,
+            biproject=biproject,
+            biproject_strength=biproject_strength,
+            eps=eps,
+        ).float()
+        if d_bip.shape[1] == 0:
+            resolved[layer_idx] = d_bip
+            continue
+        prot = prot_map.get(layer_idx)
+        if prot is None or getattr(prot, "numel", lambda: 0)() == 0 or protect_strength <= 0.0:
+            resolved[layer_idx] = d_bip
+        else:
+            resolved[layer_idx] = gram_schmidt_orthogonalize(
+                d_bip,
+                prot,
+                strength=protect_strength,
+                eps=eps,
+            ).float()
+    return resolved
 
 
 def _orthogonalize_delta_f32(

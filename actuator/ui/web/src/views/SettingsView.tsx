@@ -7,7 +7,7 @@ import { PathAction } from "../components/PathAction";
 import { canInvoke, chooseFolder, desktop, invoke, onShellEvent, openExternal } from "../desktop";
 import { Failure } from "../components/Refusal";
 import { errorText, formatBytes, plural } from "../strings";
-import type { CacheReport, SettingState, UpdateCheck } from "../types";
+import type { CacheReport, ProvidersClisResponse, SettingState, UpdateCheck } from "../types";
 
 const LATEST_RELEASE_API = "https://api.github.com/repos/IluvatarLabs/actuator/releases/latest";
 const LATEST_RELEASE_PAGE = "https://github.com/IluvatarLabs/actuator/releases/latest";
@@ -124,6 +124,7 @@ export function SettingsView({ everySetting, onEverySetting, remote }: SettingsV
   const [restarting, setRestarting] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateCheck, setUpdateCheck] = useState<UpdateCheck | null>(null);
+  const [providers, setProviders] = useState<ProvidersClisResponse | null>(null);
 
   useEffect(() => {
     let live = true;
@@ -137,6 +138,10 @@ export function SettingsView({ everySetting, onEverySetting, remote }: SettingsV
     );
     client.version().then(
       (v) => live && setVersion(v),
+      () => {},
+    );
+    client.providersClis().then(
+      (p) => live && setProviders(p),
       () => {},
     );
     refreshSettings();
@@ -458,6 +463,87 @@ export function SettingsView({ everySetting, onEverySetting, remote }: SettingsV
           )}
         </div>
       )}
+
+      <h2 className="settings-title">Judges &amp; Providers</h2>
+      <div className="group">
+        <div className="g-row is-top">
+          <span className="g-label">Local CLIs</span>
+          <div>
+            {providers ? (
+              providers.clis.length > 0 ? (
+                <div className="stack-sm">
+                  {providers.clis.map((cli) => {
+                    const installed = cli.installed ?? cli.available;
+                    const usable = cli.usable ?? (installed && cli.isolated === true);
+                    const badgeClass = !installed
+                      ? "badge-neutral"
+                      : usable && cli.isolated !== false
+                        ? "v3-badge-good"
+                        : "v3-badge-warn";
+                    const badgeText = !installed
+                      ? "Not found"
+                      : usable
+                        ? cli.isolated === false
+                          ? "Enabled (unisolated)"
+                          : "Ready"
+                        : "Requires ACTUATOR_ALLOW_UNISOLATED_CLI=1";
+                    return (
+                      <div key={cli.id} style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                        <strong>{cli.name}</strong>
+                        <code className="flag">{cli.spec}</code>
+                        <span className={`badge ${badgeClass}`} title={cli.isolation_note ?? undefined}>
+                          {badgeText}
+                        </span>
+                        {installed && !usable && cli.isolation_note && (
+                          <span className="g-meta">{cli.isolation_note}</span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <span className="g-val muted">No local subscription CLIs detected on PATH.</span>
+              )
+            ) : (
+              <span className="g-val muted">Checking installed CLIs…</span>
+            )}
+            <div className="g-meta">
+              Use installed local CLI subscriptions (such as Claude, Codex, Antigravity, or Gemini) headlessly as a judge or teacher without extra API billing.
+            </div>
+          </div>
+        </div>
+        <div className="g-row is-top">
+          <span className="g-label">Local judge models</span>
+          <div>
+            <div className="stack-sm">
+              {(providers?.local_models ?? []).map((m) => (
+                <div key={m.id} style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                  <span>{m.name}</span>
+                  <code className="flag">{m.spec}</code>
+                </div>
+              ))}
+            </div>
+            <div className="g-meta">Runs completely offline on your GPU or Apple Silicon Mac.</div>
+          </div>
+        </div>
+        <div className="g-row is-top">
+          <span className="g-label">BYO API keys</span>
+          <div>
+            <div className="stack-sm">
+              {(providers?.api_providers ?? []).map((p) => (
+                <div key={p.id} style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                  <span>{p.name}</span>
+                  <code className="flag">{p.env_var}</code>
+                  <span className={`badge ${p.configured ? "v3-badge-good" : "badge-neutral"}`}>
+                    {p.configured ? "Configured" : "Not set"}
+                  </span>
+                </div>
+              ))}
+            </div>
+            <div className="g-meta">Read from your environment when started; keys are never displayed or stored by Actuator.</div>
+          </div>
+        </div>
+      </div>
 
       <h2 className="settings-title">For Experts</h2>
       <div className="group">

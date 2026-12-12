@@ -92,6 +92,7 @@ __all__ = [
     "ADAPTER_DIR",
     "BASELINE_MEASUREMENTS",
     "DECODE_LENGTH",
+    "ES_NUM_WORKERS_ENV",
     "EXIT_BLOCKED",
     "EXIT_OK",
     "EXPORT_ADAPTER_DIR",
@@ -154,6 +155,7 @@ FINAL_MEASUREMENTS = "final-measurements.json"
 PROBE_SCORES_FILE = "probe-scores.jsonl"
 REFUSED_FILE = "refused.txt"
 TRAINING_STAGE_ENV = "ACTUATOR_TRAINING_STAGE"
+ES_NUM_WORKERS_ENV = "ACTUATOR_ES_NUM_WORKERS"
 ORIGINAL_SOURCES_ENV = "ACTUATOR_ORIGINAL_SOURCES"
 TRAINED_FILE = "trained.json"
 SCORED_EXPORT = "export-native.scoring"
@@ -186,7 +188,7 @@ RUN_ARTIFACTS: tuple[str, ...] = (
 )
 
 _SFT_ROW_KINDS = frozenset({"sft", "distill"})
-_PAIR_KINDS = frozenset({"dpo", "orpo", "reward"})
+_PAIR_KINDS = frozenset({"dpo", "orpo", "simpo", "reward"})
 _DISTRIBUTED_ENVIRONMENT = frozenset(
     {
         "RANK",
@@ -443,6 +445,63 @@ def checkpoint_problem(checkpoint: Path) -> str | None:
     optimizer and ``scheduler.pt`` only where both are there (``_load_optimizer_and_scheduler``);
     ``scaler.pt`` where it is there; and the random state (:func:`_random_states`).
     ``training_args.bin`` and the tokenizer's files are never read back, so not judged."""
+    es_state_file = checkpoint / "es_state.json"
+    if es_state_file.is_file():
+        try:
+            es_state = json.loads(es_state_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return "its es_state.json is unreadable"
+        if not isinstance(es_state, dict):
+            return "its es_state.json is unreadable"
+        es_step = es_state.get("step", es_state.get("global_step"))
+        if type(es_step) is not int or es_step < 0:
+            return f"its es_state.json records no valid step ({es_step!r})"
+        master_files = es_state.get("master_weights_files")
+        if master_files is not None:
+            if not isinstance(master_files, list) or any(
+                not isinstance(name, str) or not name for name in master_files
+            ):
+                return "its es_state.json records invalid master_weights_files"
+            for rel_name in master_files:
+                rel_path = Path(rel_name)
+                if rel_path.is_absolute() or ".." in rel_path.parts:
+                    return f"its es_state.json records invalid master weight path ({rel_name!r})"
+                master_path = checkpoint / rel_path
+                if not master_path.is_file():
+                    return f"its {rel_name} is missing"
+                try:
+                    if master_path.stat().st_size <= 0:
+                        return f"its {rel_name} {_TORN}"
+                except OSError:
+                    return f"its {rel_name} is unreadable"
+                problem = _saved_problem(master_path)
+                if problem is not None:
+                    return problem
+        es_cfg = es_state.get("config")
+        if (
+            isinstance(es_cfg, dict)
+            and es_cfg.get("master_weights") == "fp32_cpu"
+            and not master_files
+        ):
+            found_masters = sorted(
+                p
+                for p in checkpoint.iterdir()
+                if p.is_file() and p.name.startswith("es_master_weights")
+            )
+            if not found_masters:
+                return "its es_master_weights file is missing"
+            for master_path in found_masters:
+                try:
+                    if master_path.stat().st_size <= 0:
+                        return f"its {master_path.name} {_TORN}"
+                except OSError:
+                    return f"its {master_path.name} is unreadable"
+                problem = _saved_problem(master_path)
+                if problem is not None:
+                    return problem
+        return _json_problem(checkpoint / "config.json") or _weights_problem(
+            checkpoint, fsdp=False
+        )
     state_file = checkpoint / "trainer_state.json"
     try:
         state = json.loads(state_file.read_text(encoding="utf-8"))
@@ -739,12 +798,55 @@ def _engine(recipe: ApplianceRecipe) -> str:
 
 def refuse_unavailable_engine(recipe: ApplianceRecipe) -> None:
     """Refuse when the requested engine cannot run on this machine or recipe."""
+    if recipe.transform.kind == "es":
+        es_cfg = recipe.transform.es
+        req_backend = es_cfg.rollout_backend if es_cfg is not None else "auto"
+        if _engine(recipe) == "mlx" or req_backend == "mlx":
+            from actuator.adapters.mlx import mlx_missing, mlx_unavailable
+
+            reason = mlx_unavailable()
+            if reason is not None:
+                raise mlx_missing(recipe) or FlowError(f"{reason} Nothing was run.")
+        return
     if _engine(recipe) == "mlx":
         from actuator.adapters.mlx import mlx_missing, mlx_unavailable
 
         reason = mlx_unavailable(recipe)
         if reason is not None:
             raise mlx_missing(recipe) or FlowError(f"{reason} Nothing was run.")
+
+
+def _refuse_unavailable_es(recipe: ApplianceRecipe) -> None:
+    """Check runtime backend dependencies for ``transform.kind: es`` without invoking TRL checks."""
+    import importlib.util
+
+    from actuator.errors import install_command
+
+    es_cfg = recipe.transform.es
+    req_backend = es_cfg.rollout_backend if es_cfg is not None else "auto"
+    engine = _engine(recipe)
+    if engine == "mlx" or req_backend == "mlx":
+        from actuator.adapters.mlx import mlx_missing, mlx_unavailable
+
+        reason = mlx_unavailable()
+        if reason is not None:
+            raise mlx_missing(recipe) or FlowError(f"{reason} Nothing was run.")
+        return
+    if req_backend == "vllm" and importlib.util.find_spec("vllm") is None:
+        raise FlowError(
+            f"transform.es.rollout_backend: vllm requires vllm ({install_command('rl')}), "
+            "or set rollout_backend: auto or torch. Nothing was run."
+        )
+    if importlib.util.find_spec("torch") is None:
+        if (
+            req_backend == "auto"
+            and (es_cfg is None or es_cfg.param_space == "full")
+            and importlib.util.find_spec("mlx_lm") is not None
+        ):
+            return
+        from actuator.engine import refusal
+
+        raise refusal(engine)
 
 
 # ---------------------------------------------------------------------------
@@ -1670,6 +1772,11 @@ def _outside_judges(spec: str | None, *, pairwise: bool = False) -> list[str]:
                 found.append((config.model, config.base_url))
     out = []
     for model, url in found:
+        if str(url).startswith("cli://"):
+            cli_name = str(url).removeprefix("cli://")
+            label = model if model and model != f"cli:{cli_name}" else f"cli:{cli_name}"
+            out.append(f"{label} via local CLI subscription")
+            continue
         host = urllib.parse.urlparse(url).hostname or url
         if host not in _LOOPBACK:
             out.append(f"{model} at {host}")
@@ -1750,10 +1857,16 @@ def outside_calls(
     said: list[str] = []
     settings = recipe.trainer_settings
     rewards = _outside_judges(recipe.transform.reward)
-    if rewards and recipe.transform.kind == "grpo":
-        per_step = int(settings.per_device_train_batch_size or 1) * int(
-            settings.gradient_accumulation_steps or 1
-        )
+    if rewards and recipe.transform.kind in ("grpo", "es"):
+        if recipe.transform.kind == "es":
+            from actuator.recipes.schema import ESSection
+
+            es_cfg = recipe.transform.es or ESSection()
+            per_step = es_cfg.population_size * es_cfg.batch_size * es_cfg.n_samples
+        else:
+            per_step = int(settings.per_device_train_batch_size or 1) * int(
+                settings.gradient_accumulation_steps or 1
+            )
         steps = recipe.budget.steps if recipe.budget is not None else None
         if steps is None and held is not None and held.parts is not None and recipe.budget:
             from actuator.recipes.schema import steps_for_epochs
@@ -1761,7 +1874,7 @@ def outside_calls(
             steps, _ = steps_for_epochs(
                 len(held.parts["train"]),
                 int(recipe.budget.epochs or 1),
-                kind="grpo",
+                kind=recipe.transform.kind,
                 batch=int(settings.per_device_train_batch_size or 1),
                 accumulation=int(settings.gradient_accumulation_steps or 1),
                 trainer_args=recipe.trainer_args,
@@ -1797,15 +1910,21 @@ def outside_calls(
         )
     pairwise = _outside_judges(recipe.judge, pairwise=True) if recipe.judge else []
     if pairwise and recipe.eval_mode != "none":
-        shown = (
+        explicit_cap = (
             recipe.eval.generation_samples
             if recipe.eval is not None and recipe.eval.generation_samples is not None
-            else heldout_check.EXAMPLES
+            else None
         )
-        said.append(
-            f"The judge calls {', '.join(pairwise)} about {2 * shown} times (each of {shown} "
-            f"held-back examples, both answers shown in both orders)."
-        )
+        if explicit_cap is not None:
+            said.append(
+                f"The judge calls {', '.join(pairwise)} about {2 * explicit_cap} times "
+                f"(each of {explicit_cap} held-back examples, both answers shown in both orders)."
+            )
+        else:
+            said.append(
+                f"The judge calls {', '.join(pairwise)} twice per held-back example "
+                f"(both answers shown in both orders across the full held-out set)."
+            )
     return said
 
 
@@ -1908,9 +2027,23 @@ def _with_handed_split(recipe: ApplianceRecipe) -> ApplianceRecipe:
 
 
 def _framed_heldout_plan(recipe: ApplianceRecipe) -> dict[str, Any] | None:
-    """Delegate directly to :func:`heldout_check.plan`, which applies unified chat-template
-    framing and pre-templated text preservation across every text-prompt shape and engine."""
-    return heldout_check.plan(recipe)
+    """Delegate to :func:`heldout_check.plan` and uncap generated examples when a judge is set."""
+    planned = heldout_check.plan(recipe)
+    if (
+        planned is not None
+        and getattr(recipe, "judge", None)
+        and planned.get("shape") != "text"
+        and planned.get("metric") != heldout_check.PAIRWISE
+    ):
+        eval_section = getattr(recipe, "eval", None)
+        explicit_cap = (
+            getattr(eval_section, "generation_samples", None)
+            if eval_section is not None
+            else None
+        )
+        if explicit_cap is None:
+            planned = {**planned, "examples": len(planned.get("rows") or ())}
+    return planned
 
 
 def _scorers(recipe: ApplianceRecipe, packs: Mapping[str, ProbePack]) -> dict[str, Any]:
@@ -2949,7 +3082,9 @@ def run_pipeline(
             receipt=None,
         )
 
-    if active.transform.backend == "trl" and _engine(active) != "mlx":
+    if active.transform.kind == "es":
+        _refuse_unavailable_es(active)
+    elif active.transform.backend == "trl" and _engine(active) != "mlx":
         from actuator.adapters.trl.appliance import refuse_unavailable
 
         refuse_unavailable(active)
@@ -2978,10 +3113,920 @@ def run_pipeline(
     return _run_fast_pipeline(active, run_dir=run_dir, verbose=verbose)
 
 
+def _load_es_rows(
+    recipe: ApplianceRecipe,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
+    """Load training and optional held-out/dev rows for ``run_es_recipe``."""
+    from actuator.data.rows import hub_validated, rows_as_trained, validate as validate_rows
+
+    dataset = recipe.transform.dataset
+    if dataset is not None:
+        parts = split_parts(dataset)
+        if parts is not None:
+            train_rows = [
+                dict(r) for r in rows_as_trained(parts["train"], "es")[0] if isinstance(r, Mapping)
+            ]
+            eval_rows: list[dict[str, Any]] | None = None
+            for part_name in ("unseen", "dev"):
+                part_file = parts.get(part_name)
+                if (
+                    part_file is not None
+                    and part_file.is_file()
+                    and part_file.read_text(encoding="utf-8").strip()
+                ):
+                    eval_rows = [
+                        dict(r) for r in validate_rows(part_file).rows if isinstance(r, Mapping)
+                    ]
+                    break
+            return train_rows, eval_rows
+        local = local_dataset_path(dataset)
+        if local is not None and local.is_file():
+            train_rows = [
+                dict(r) for r in rows_as_trained(local, "es")[0] if isinstance(r, Mapping)
+            ]
+        else:
+            train_rows = [
+                dict(r)
+                for r in hub_validated(dataset, prefer="es").rows
+                if isinstance(r, Mapping)
+            ]
+        return train_rows, None
+
+    env_spec = str(recipe.transform.environment or "").strip()
+    if env_spec.lower().startswith("env:"):
+        from actuator.probes.envs import load_environment
+
+        env = load_environment(env_spec)
+        return [dict(r) for r in env.dataset_rows() if isinstance(r, Mapping)], None
+    return [], None
+
+
+def _es_opt_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        f = float(value)
+        return f if math.isfinite(f) else None
+    return None
+
+
+def _es_artifact_kind(res: Any) -> str:
+    kind = getattr(res, "artifact_kind", None)
+    if kind in ("hf_model", "peft_adapter"):
+        return str(kind)
+    return "peft_adapter" if str(getattr(res, "param_space", "full")) == "lora" else "hf_model"
+
+
+def _es_training_record(res: Any, recipe: ApplianceRecipe) -> dict[str, Any]:
+    """Build the canonical ``training`` receipt block from an :class:`ESRunResult`."""
+    summary = dict(getattr(res, "training_summary", None) or {})
+    steps = int(getattr(res, "steps_completed", 0))
+    es_cfg = recipe.transform.es
+    rollout_backend = str(
+        getattr(res, "rollout_backend", None)
+        or getattr(res, "backend", None)
+        or (es_cfg.rollout_backend if es_cfg is not None else "auto")
+    )
+    param_space = str(
+        getattr(res, "param_space", None)
+        or (es_cfg.param_space if es_cfg is not None else "full")
+    )
+    master_weights = str(
+        getattr(res, "master_weights", None)
+        or (es_cfg.master_weights if es_cfg is not None else "fp32_cpu")
+    )
+    final_reward = _es_opt_float(getattr(res, "final_reward_mean", None))
+    best_reward = _es_opt_float(getattr(res, "best_reward_mean", None))
+    peak_vram = _es_opt_float(getattr(res, "peak_vram_gib", None))
+    raw_elapsed = getattr(res, "elapsed_seconds", None)
+    if raw_elapsed is None:
+        raw_elapsed = getattr(res, "elapsed_s", 0.0)
+    elapsed_seconds = _es_opt_float(raw_elapsed) or 0.0
+    max_steps = (
+        recipe.budget.steps
+        if recipe.budget is not None and recipe.budget.steps is not None
+        else steps
+    )
+    record: dict[str, Any] = {
+        **summary,
+        "method": "es",
+        "steps": steps,
+        "steps_completed": steps,
+        "max_steps": max_steps,
+        "stopped_early": bool(getattr(res, "stopped_early", False)),
+        "rollout_backend": rollout_backend,
+        "param_space": param_space,
+        "master_weights": master_weights,
+        "final_reward_mean": final_reward,
+        "best_reward_mean": best_reward,
+        "zero_variance_steps": int(getattr(res, "zero_variance_steps", 0)),
+        "total_rollouts": int(getattr(res, "total_rollouts", 0)),
+        "peak_vram_gib": peak_vram,
+        "elapsed_seconds": elapsed_seconds,
+    }
+    record.setdefault("train_runtime_s", elapsed_seconds)
+    metrics = getattr(res, "metrics", None)
+    if isinstance(metrics, Mapping) and metrics:
+        record["metrics"] = dict(metrics)
+    return record
+
+
+def _export_es_artifact(
+    recipe: ApplianceRecipe,
+    gate: GateVerdict,
+    run_dir: Path,
+    es_res: Any,
+) -> dict[str, Any]:
+    """Promote or hold back an ES-trained full HF model or PEFT adapter."""
+    from actuator.actuators.export import inspect_artifact
+
+    out_path = Path(es_res.output_dir)
+    if _es_artifact_kind(es_res) == "peft_adapter":
+        if gate.blocks_export:
+            return {
+                "performed": False,
+                "formats": [],
+                "certified": gate.certified,
+                "blocked": True,
+                "note": (
+                    "EXPORT BLOCKED (--strict-gate): a declared check regressed or failed "
+                    f"generation sanity. Kept trained adapter in {ADAPTER_DIR}/."
+                ),
+            }
+        if recipe.export_mode == "adapter" and recipe.transform.merge_back is None:
+            target = run_dir / EXPORT_ADAPTER_DIR
+            if target.exists():
+                shutil.rmtree(target)
+            shutil.copytree(out_path, target)
+            report = inspect_artifact(target, format_name="adapter")
+            export_doc: dict[str, Any] = {
+                "performed": True,
+                "formats": ["adapter"],
+                "certified": gate.certified,
+                "blocked": False,
+                **report.as_dict(),
+                "note": (
+                    f"saved ES LoRA adapter ({len(report.files)} file(s)) at {report.path}; "
+                    f"identity {report.digest}."
+                ),
+            }
+            return _maybe_export_recipe_gguf(recipe, gate, run_dir, export_doc)
+        from actuator.actuators import quantize
+
+        merged_dir = run_dir / SCORED_EXPORT
+        if merged_dir.exists():
+            shutil.rmtree(merged_dir)
+        quantize.merged(run_dir, out_path, merged_dir, recipe=recipe)
+        staged = inspect_artifact(merged_dir)
+        if recipe.transform.merge_back is not None:
+            staged = _merge_back(recipe, staged, run_dir)
+        return export_stage(recipe, gate, run_dir, None, staged)
+
+    staged = inspect_artifact(out_path)
+    if recipe.transform.merge_back is not None and not gate.blocks_export:
+        staged = _merge_back(recipe, staged, run_dir)
+    return export_stage(recipe, gate, run_dir, None, staged)
+
+
+def _run_es_no_eval(
+    recipe: ApplianceRecipe, *, run_dir: Path, verbose: bool
+) -> PipelineResult:
+    """``eval_mode == 'none'`` for ``transform.kind: es``."""
+    from actuator.adapters.es.trainer import run_es_recipe
+    from actuator.recipes.schema import ESSection
+
+    stages: list[StageRecord] = []
+    download_phase(recipe, run_dir)
+    es_cfg = recipe.transform.es or ESSection()
+    output_dir = run_dir / (ADAPTER_DIR if es_cfg.param_space == "lora" else SCORED_EXPORT)
+    train_rows, _ = _load_es_rows(recipe)
+    no_eval_es_cfg = es_cfg.model_copy(update={"eval_every": 0})
+    no_eval_recipe = recipe.model_copy(
+        update={"transform": recipe.transform.model_copy(update={"es": no_eval_es_cfg})}
+    )
+
+    started = time.perf_counter()
+    _phase(run_dir, "train", "started")
+    es_res = run_es_recipe(
+        no_eval_recipe,
+        train_rows=train_rows,
+        run_dir=run_dir,
+        output_dir=output_dir,
+        eval_rows=None,
+    )
+    _phase(run_dir, "train", "done")
+    training = _es_training_record(es_res, recipe)
+    stages.append(
+        StageRecord(
+            f"train (es/{training['rollout_backend']})",
+            "completed",
+            time.perf_counter() - started,
+            f"{training['steps_completed']} steps ({training['param_space']}), eval skipped",
+        )
+    )
+    gate = GateVerdict(
+        status="not_applicable",
+        certified=False,
+        blocks_export=False,
+        reason="Evaluation skipped (eval_mode=none).",
+        checks=(),
+        tolerance=0.0,
+        strict_gate=recipe.strict_gate,
+        verdict="not_evaluated",
+    )
+    _phase(run_dir, "export", "started")
+    export = _export_es_artifact(recipe, gate, run_dir, es_res)
+    _phase(run_dir, "export", "done")
+    stages.append(StageRecord("export + ship-gate", gate.status, 0.0, gate.reason))
+
+    document = build_receipt(
+        recipe=recipe,
+        config=recipe_config_dict(recipe),
+        outcomes=(),
+        gate=gate,
+        stages=[s.as_dict() for s in stages],
+        evidence=(),
+        export=export,
+        training=training,
+        data=_data_block(recipe),
+    )
+    document["eval_mode"] = "none"
+    receipt_path = write_receipt(run_dir, document)
+    artifact_path = Path(export["path"]) if export.get("performed") and export.get("path") else None
+    if verbose:
+        for line in render_receipt(document, verbose=True):
+            print(line)
+    return PipelineResult(
+        run_dir=run_dir,
+        verdict="not_evaluated",
+        receipt_path=receipt_path,
+        artifact_path=artifact_path,
+        exit_code=EXIT_OK,
+        receipt=document,
+    )
+
+
+def _load_es_eval_model(
+    model_source: str | Path,
+    recipe: ApplianceRecipe,
+    *,
+    adapter_dir: Path | None = None,
+) -> tuple[Any, Any]:
+    """Load a model + tokenizer for in-process ES evaluation (PEFT or full weights)."""
+    import torch
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    from actuator.adapters.trl.appliance import appliance_device, appliance_dtype, template_source
+
+    device = appliance_device(recipe)
+    dtype_name = appliance_dtype(recipe)
+    dtype_map = {"float32": torch.float32, "float16": torch.float16, "bfloat16": torch.bfloat16}
+    torch_dtype = dtype_map.get(dtype_name, "auto") if dtype_name else "auto"
+
+    source_str = str(model_source)
+    is_local = Path(source_str).expanduser().is_dir()
+    repo, revision = (source_str, None) if is_local else hub_source(source_str)
+    shared = dict(recipe.model_args)
+
+    tok_source = str(model_source) if is_local else (recipe.tokenizer or recipe.model)
+    tok_is_local = Path(tok_source).expanduser().is_dir()
+    tok_repo, tok_rev = (tok_source, None) if tok_is_local else hub_source(tok_source)
+    tokenizer = AutoTokenizer.from_pretrained(tok_repo, revision=tok_rev, **shared)
+    tpl = template_source(recipe)
+    if tpl is not None and not is_local:
+        tpl_repo, tpl_rev = hub_source(tpl)
+        tpl_tok = AutoTokenizer.from_pretrained(tpl_repo, revision=tpl_rev, **shared)
+        if getattr(tpl_tok, "chat_template", None):
+            tokenizer.chat_template = tpl_tok.chat_template
+
+    load_kwargs: dict[str, Any] = {
+        "revision": revision,
+        "dtype": torch_dtype,
+        **shared,
+    }
+    if adapter_dir is not None and recipe.quantization == "nf4":
+        from transformers import BitsAndBytesConfig
+
+        load_kwargs["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=(
+                torch.bfloat16
+                if (device == "cuda" and torch.cuda.is_bf16_supported())
+                else torch.float16
+            ),
+        )
+        load_kwargs["device_map"] = {"": 0}
+    model = AutoModelForCausalLM.from_pretrained(repo, **load_kwargs)
+    if "device_map" not in load_kwargs:
+        model = model.to(device)
+    if adapter_dir is not None:
+        from peft import PeftModel
+
+        model = PeftModel.from_pretrained(model, str(adapter_dir))
+    model.eval()
+    return model, tokenizer
+
+
+def _release_eval_vram() -> None:
+    """Reclaim host + CUDA memory after callers have cleared their model references."""
+    import gc
+
+    gc.collect()
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None and torch_mod.cuda.is_available():
+        torch_mod.cuda.empty_cache()
+
+
+def _run_fast_es(
+    recipe: ApplianceRecipe,
+    *,
+    run_dir: Path,
+    heldout_plan: dict[str, Any] | None,
+    packs: Mapping[str, ProbePack],
+    split_advisory: str | None,
+    verbose: bool,
+) -> PipelineResult:
+    """``eval_mode == 'fast'`` for ``transform.kind: es``.
+
+    - ``param_space == 'lora'``: writes PEFT adapter to ``run_dir / ADAPTER_DIR`` and scores
+      baseline vs trained in one model load via ``disable_adapter()`` / ``enable_adapter()``.
+    - ``param_space == 'full'``: writes full HF weights to ``run_dir / SCORED_EXPORT`` and scores
+      the base model and trained full model sequentially (never calling ``disable_adapter()``),
+      or natively via ``adapters.mlx.evaluate_pair`` on Apple Silicon MLX.
+    """
+    from actuator.adapters.es.trainer import run_es_recipe
+    from actuator.audit.shipgate import apply_canary, apply_epistemic, apply_safety_audit
+    from actuator.eval.spec import normalize_canary_suites
+    from actuator.recipes.schema import ESSection
+
+    stages: list[StageRecord] = []
+    es_cfg = recipe.transform.es or ESSection()
+    output_dir = run_dir / (ADAPTER_DIR if es_cfg.param_space == "lora" else SCORED_EXPORT)
+    train_rows, eval_rows = _load_es_rows(recipe)
+
+    started = time.perf_counter()
+    _phase(run_dir, "train", "started")
+    es_res = run_es_recipe(
+        recipe,
+        train_rows=train_rows,
+        run_dir=run_dir,
+        output_dir=output_dir,
+        eval_rows=eval_rows,
+    )
+    _phase(run_dir, "train", "done")
+    training = _es_training_record(es_res, recipe)
+    artifact_kind = _es_artifact_kind(es_res)
+    reward_note = (
+        f", reward {training['final_reward_mean']:.4g}"
+        if training["final_reward_mean"] is not None
+        else ", stopped before step 1"
+    )
+    stages.append(
+        StageRecord(
+            f"train (es/{training['rollout_backend']})",
+            "completed",
+            time.perf_counter() - started,
+            f"{training['steps_completed']} steps ({training['param_space']}){reward_note}",
+        )
+    )
+
+    canary_suites = normalize_canary_suites(recipe.canary)
+    want_general_canary = "general" in canary_suites
+    want_science_canary = "science" in canary_suites
+    want_safety_audit = bool(recipe.safety_audit) or ("safety" in canary_suites)
+    want_epistemic = bool(recipe.epistemic) or want_science_canary
+    effective_reward = _effective_reward(recipe)
+
+    baseline_heldout: HeldoutScore | None = None
+    trained_heldout: HeldoutScore | None = None
+    baseline_scores: dict[str, PackScore] = {}
+    trained_scores: dict[str, PackScore] = {}
+    final_completions: dict[str, list[str]] = {}
+    canary_cmp = None
+    science_canary_cmp = None
+    safety_audit_res = None
+    epistemic_res = None
+    judge_verdict = None
+    numerics: dict[str, Any] = {}
+
+    use_mlx_eval = (
+        (_engine(recipe) == "mlx" or training["rollout_backend"] == "mlx")
+        and not packs
+        and not want_general_canary
+        and not want_science_canary
+        and not want_safety_audit
+        and not want_epistemic
+        and artifact_kind == "hf_model"
+    )
+
+    needs_eval = bool(
+        heldout_plan is not None
+        or packs
+        or want_general_canary
+        or want_science_canary
+        or want_safety_audit
+        or want_epistemic
+    )
+
+    if needs_eval and use_mlx_eval and heldout_plan is not None:
+        from actuator.adapters.mlx import evaluate_pair
+
+        eval_started = time.perf_counter()
+        _phase(run_dir, "measure_original", "started")
+        _phase(run_dir, "measure_trained", "started")
+        base_raw, trained_raw = evaluate_pair(
+            recipe.model, heldout_plan, trained_model=Path(es_res.output_dir)
+        )
+        _phase(run_dir, "measure_original", "done")
+        _phase(run_dir, "measure_trained", "done")
+        baseline_heldout = _mlx_heldout_score(effective_reward, heldout_plan, base_raw)
+        trained_heldout = _mlx_heldout_score(effective_reward, heldout_plan, trained_raw)
+        numerics = dict(trained_raw.get("numerics") or {"device": "mps", "dtype": "mlx"})
+        stages.append(
+            StageRecord(
+                "evaluate (mlx native)",
+                "measured",
+                time.perf_counter() - eval_started,
+                f"{baseline_heldout.n} unseen rows scored natively in mlx_lm",
+            )
+        )
+    elif needs_eval:
+        from actuator.adapters.trl import measure
+        from actuator.adapters.trl.appliance import (
+            _slice_science_canary_completions,
+            generate_with,
+            run_profile,
+            thinking_setting,
+        )
+        from actuator.eval.canary import (
+            _eval_generation_guard,
+            compare_canary,
+            run_canary_in_process,
+        )
+
+        eval_batch = recipe.evaluation.batch if recipe.evaluation is not None else 4
+        canary_batch = recipe.evaluation.batch if recipe.evaluation is not None else 16
+        baseline_canary = None
+        trained_canary = None
+        baseline_science_canary = None
+        trained_science_canary = None
+        baseline_epistemic = None
+        trained_epistemic = None
+
+        if artifact_kind == "peft_adapter":
+            model: Any = None
+            tok: Any = None
+            try:
+                model, tok = _load_es_eval_model(
+                    recipe.model, recipe, adapter_dir=Path(es_res.output_dir)
+                )
+                reading = run_profile(model, recipe.run.seed)
+                numerics = {"device": reading.device, "dtype": reading.dtype, "batch_size": eval_batch}
+                base_started = time.perf_counter()
+                _phase(run_dir, "measure_original", "started")
+                if heldout_plan is not None:
+                    with _eval_generation_guard(model, enable_cache=True, toggle_adapter=False):
+                        baseline_heldout = measure.baseline_in_process(
+                            model, tok, heldout_plan, batch_size=eval_batch,
+                            reward=effective_reward, seed=recipe.run.seed,
+                        )
+                if packs:
+                    with _eval_generation_guard(model, use_adapter=False, enable_cache=True):
+                        base_comp = generate_with(model, tok, packs, profile=reading)
+                    baseline_scores = {
+                        name: packs[name].score(list(base_comp[name])) for name in packs
+                    }
+                if want_general_canary:
+                    baseline_canary = run_canary_in_process(
+                        model, tok, use_adapter=False, batch_size=canary_batch
+                    )
+                if want_science_canary:
+                    from actuator.eval.canary_science import run_science_canary_in_process
+
+                    baseline_science_canary = run_science_canary_in_process(
+                        model, tok, use_adapter=False, batch_size=canary_batch
+                    )
+                if want_epistemic:
+                    from actuator.eval.epistemic import run_epistemic_in_process
+
+                    ab_c, gr_c = (
+                        _slice_science_canary_completions(baseline_science_canary)
+                        if baseline_science_canary is not None
+                        else (None, None)
+                    )
+                    baseline_epistemic = run_epistemic_in_process(
+                        model, tok, use_adapter=False, batch_size=canary_batch,
+                        abstention_completions=ab_c, grounding_completions=gr_c,
+                    )
+                _phase(run_dir, "measure_original", "done")
+                stages.append(
+                    StageRecord(
+                        "baseline (in-process)",
+                        "measured",
+                        time.perf_counter() - base_started,
+                        f"{reading.device}/{reading.dtype}, adapter disabled",
+                    )
+                )
+
+                eval_started = time.perf_counter()
+                _phase(run_dir, "measure_trained", "started")
+                if heldout_plan is not None:
+                    with _eval_generation_guard(model, enable_cache=True, toggle_adapter=False):
+                        trained_heldout = measure.trained_in_process(
+                            model, tok, heldout_plan, batch_size=eval_batch,
+                            reward=effective_reward, seed=recipe.run.seed,
+                        )
+                if packs:
+                    with _eval_generation_guard(model, use_adapter=True, enable_cache=True):
+                        final_completions = generate_with(model, tok, packs, profile=reading)
+                    trained_scores = {
+                        name: packs[name].score(list(final_completions[name])) for name in packs
+                    }
+                if want_general_canary:
+                    trained_canary = run_canary_in_process(
+                        model, tok, use_adapter=True, batch_size=canary_batch
+                    )
+                if want_science_canary:
+                    from actuator.eval.canary_science import run_science_canary_in_process
+
+                    trained_science_canary = run_science_canary_in_process(
+                        model, tok, use_adapter=True, batch_size=canary_batch
+                    )
+                if want_epistemic:
+                    from actuator.eval.epistemic import run_epistemic_in_process
+
+                    ab_c, gr_c = (
+                        _slice_science_canary_completions(trained_science_canary)
+                        if trained_science_canary is not None
+                        else (None, None)
+                    )
+                    trained_epistemic = run_epistemic_in_process(
+                        model, tok, use_adapter=True, batch_size=canary_batch,
+                        abstention_completions=ab_c, grounding_completions=gr_c,
+                    )
+                if want_safety_audit:
+                    from actuator.eval.safety import run_safety_audit
+
+                    with _eval_generation_guard(model, enable_cache=True, toggle_adapter=False):
+                        safety_audit_res = run_safety_audit(
+                            model, tok, judge_spec=recipe.judge, batch_size=eval_batch,
+                            enable_thinking=bool(thinking_setting(recipe)),
+                        )
+                _phase(run_dir, "measure_trained", "done")
+                stages.append(
+                    StageRecord(
+                        "evaluate (in-process)",
+                        "measured",
+                        time.perf_counter() - eval_started,
+                        f"{reading.device}/{reading.dtype}, ES adapter active",
+                    )
+                )
+            finally:
+                model = None
+                tok = None
+                _release_eval_vram()
+        else:
+            base_started = time.perf_counter()
+            _phase(run_dir, "measure_original", "started")
+            base_model: Any = None
+            base_tok: Any = None
+            base_ok = False
+            try:
+                base_model, base_tok = _load_es_eval_model(recipe.model, recipe)
+                reading = run_profile(base_model, recipe.run.seed)
+                numerics = {"device": reading.device, "dtype": reading.dtype, "batch_size": eval_batch}
+                if heldout_plan is not None:
+                    with _eval_generation_guard(base_model, enable_cache=True, toggle_adapter=False):
+                        baseline_heldout = measure.baseline_in_process(
+                            base_model, base_tok, heldout_plan, batch_size=eval_batch,
+                            reward=effective_reward, seed=recipe.run.seed,
+                        )
+                if packs:
+                    with _eval_generation_guard(base_model, enable_cache=True, toggle_adapter=False):
+                        base_comp = generate_with(base_model, base_tok, packs, profile=reading)
+                    baseline_scores = {
+                        name: packs[name].score(list(base_comp[name])) for name in packs
+                    }
+                if want_general_canary:
+                    baseline_canary = run_canary_in_process(
+                        base_model, base_tok, use_adapter=False, batch_size=canary_batch
+                    )
+                if want_science_canary:
+                    from actuator.eval.canary_science import run_science_canary_in_process
+
+                    baseline_science_canary = run_science_canary_in_process(
+                        base_model, base_tok, use_adapter=False, batch_size=canary_batch
+                    )
+                if want_epistemic:
+                    from actuator.eval.epistemic import run_epistemic_in_process
+
+                    ab_c, gr_c = (
+                        _slice_science_canary_completions(baseline_science_canary)
+                        if baseline_science_canary is not None
+                        else (None, None)
+                    )
+                    baseline_epistemic = run_epistemic_in_process(
+                        base_model, base_tok, use_adapter=False, batch_size=canary_batch,
+                        abstention_completions=ab_c, grounding_completions=gr_c,
+                    )
+                base_ok = True
+            finally:
+                if not base_ok or not want_safety_audit:
+                    base_model = None
+                    base_tok = None
+                    _release_eval_vram()
+                else:
+                    # Offload base_model to CPU so base + trained full weights never
+                    # exceed 1x GPU VRAM during paired safety audit.
+                    if base_model is not None:
+                        base_model = base_model.to("cpu")
+                    _release_eval_vram()
+            _phase(run_dir, "measure_original", "done")
+            stages.append(
+                StageRecord(
+                    "baseline (base model)",
+                    "measured",
+                    time.perf_counter() - base_started,
+                    f"{numerics.get('device')}/{numerics.get('dtype')}, base full weights",
+                )
+            )
+
+            eval_started = time.perf_counter()
+            _phase(run_dir, "measure_trained", "started")
+            trained_model: Any = None
+            trained_tok: Any = None
+            try:
+                trained_model, trained_tok = _load_es_eval_model(Path(es_res.output_dir), recipe)
+                t_reading = run_profile(trained_model, recipe.run.seed)
+                numerics = {
+                    "device": t_reading.device,
+                    "dtype": t_reading.dtype,
+                    "batch_size": eval_batch,
+                }
+                if heldout_plan is not None:
+                    with _eval_generation_guard(
+                        trained_model, enable_cache=True, toggle_adapter=False
+                    ):
+                        trained_heldout = measure.trained_in_process(
+                            trained_model, trained_tok, heldout_plan, batch_size=eval_batch,
+                            reward=effective_reward, seed=recipe.run.seed,
+                        )
+                if packs:
+                    with _eval_generation_guard(
+                        trained_model, enable_cache=True, toggle_adapter=False
+                    ):
+                        final_completions = generate_with(
+                            trained_model, trained_tok, packs, profile=t_reading
+                        )
+                    trained_scores = {
+                        name: packs[name].score(list(final_completions[name])) for name in packs
+                    }
+                if want_general_canary:
+                    trained_canary = run_canary_in_process(
+                        trained_model, trained_tok, use_adapter=True, batch_size=canary_batch
+                    )
+                if want_science_canary:
+                    from actuator.eval.canary_science import run_science_canary_in_process
+
+                    trained_science_canary = run_science_canary_in_process(
+                        trained_model, trained_tok, use_adapter=True, batch_size=canary_batch
+                    )
+                if want_epistemic:
+                    from actuator.eval.epistemic import run_epistemic_in_process
+
+                    ab_c, gr_c = (
+                        _slice_science_canary_completions(trained_science_canary)
+                        if trained_science_canary is not None
+                        else (None, None)
+                    )
+                    trained_epistemic = run_epistemic_in_process(
+                        trained_model, trained_tok, use_adapter=True, batch_size=canary_batch,
+                        abstention_completions=ab_c, grounding_completions=gr_c,
+                    )
+                if want_safety_audit and base_model is not None:
+                    from actuator.eval.safety import run_safety_audit
+
+                    safety_audit_res = run_safety_audit(
+                        trained_model,
+                        trained_tok,
+                        base_model=base_model,
+                        base_tokenizer=base_tok,
+                        judge_spec=recipe.judge,
+                        batch_size=eval_batch,
+                        enable_thinking=bool(thinking_setting(recipe)),
+                    )
+            finally:
+                trained_model = None
+                trained_tok = None
+                base_model = None
+                base_tok = None
+                _release_eval_vram()
+            _phase(run_dir, "measure_trained", "done")
+            stages.append(
+                StageRecord(
+                    "evaluate (ES full model)",
+                    "measured",
+                    time.perf_counter() - eval_started,
+                    f"{numerics.get('device')}/{numerics.get('dtype')}, ES full weights",
+                )
+            )
+
+        if baseline_canary is not None and trained_canary is not None:
+            canary_cmp = compare_canary(baseline_canary, trained_canary)
+        if baseline_science_canary is not None and trained_science_canary is not None:
+            from actuator.eval.canary_science import compare_science_canary
+
+            science_canary_cmp = compare_science_canary(
+                baseline_science_canary, trained_science_canary
+            )
+        if baseline_epistemic is not None and trained_epistemic is not None:
+            from actuator.eval.epistemic import summarize_epistemic_calibration
+
+            epistemic_res = summarize_epistemic_calibration(
+                baseline_epistemic, trained_epistemic
+            )
+
+    gate_pairs: dict[str, tuple[Any, Any]] = {}
+    if baseline_heldout is not None and trained_heldout is not None:
+        gate_pairs[HELDOUT] = (baseline_heldout, trained_heldout)
+    for name in packs:
+        if name != REFUSALS and name in baseline_scores and name in trained_scores:
+            gate_pairs[name] = (baseline_scores[name], trained_scores[name])
+
+    gate = ship_gate(gate_pairs, strict_gate=recipe.strict_gate)
+    if canary_cmp is not None:
+        gate = apply_canary(gate, canary_cmp)
+    if science_canary_cmp is not None:
+        gate = apply_canary(
+            gate,
+            science_canary_cmp,
+            probe_name="canary:science",
+            domain_label="scientific reasoning/grounding",
+        )
+    if epistemic_res is not None:
+        gate = apply_epistemic(gate, epistemic_res)
+    if safety_audit_res is not None:
+        gate = apply_safety_audit(gate, safety_audit_res)
+
+    baseline_payload: dict[str, Any] = {
+        "eval_mode": "fast",
+        "numerics": numerics,
+        "scores": {name: score.as_dict() for name, score in baseline_scores.items()},
+        "heldout": None
+        if baseline_heldout is None
+        else {
+            "metric": baseline_heldout.metric,
+            "values": list(baseline_heldout.values),
+            "answers": list(baseline_heldout.answers),
+            "answers_eos": list(baseline_heldout.answers_eos),
+        },
+    }
+    final_payload: dict[str, Any] = {
+        "eval_mode": "fast",
+        "numerics": numerics,
+        "scores": {name: score.as_dict() for name, score in trained_scores.items()},
+        "heldout": None
+        if trained_heldout is None
+        else {
+            "metric": trained_heldout.metric,
+            "values": list(trained_heldout.values),
+            "answers": list(trained_heldout.answers),
+            "answers_eos": list(trained_heldout.answers_eos),
+        },
+    }
+    (run_dir / BASELINE_MEASUREMENTS).write_text(
+        json.dumps(baseline_payload, indent=1), encoding="utf-8"
+    )
+    (run_dir / FINAL_MEASUREMENTS).write_text(
+        json.dumps(final_payload, indent=1), encoding="utf-8"
+    )
+    (run_dir / "final-completions.json").write_text(
+        json.dumps(final_completions, indent=1), encoding="utf-8"
+    )
+
+    checks = {check.probe: check for check in gate.checks}
+    heldout_block = (
+        None
+        if baseline_heldout is None or trained_heldout is None or heldout_plan is None
+        else heldout_check.block(
+            baseline_heldout,
+            trained_heldout,
+            verdict=checks[HELDOUT].verdict,
+            shown=heldout_check.examples(heldout_plan["rows"], baseline_heldout, trained_heldout),
+            rows=heldout_plan["rows"],
+            alpha=gate.alpha,
+        )
+    )
+    if heldout_block is not None:
+        held_label = "4-bit nf4" if recipe.quantization else numerics.get("dtype")
+        heldout_block["scored"] = (
+            {
+                "original": f"{recipe.model} ({held_label}), with ES adapter off",
+                "trained": f"the same model with the ES-trained adapter on ({held_label})",
+            }
+            if artifact_kind == "peft_adapter"
+            else {
+                "original": f"{recipe.model} ({held_label}), before ES",
+                "trained": f"the ES-trained full model ({held_label})",
+            }
+        )
+
+    if recipe.judge and heldout_block and heldout_block.get("examples"):
+        from actuator.eval.judge_llm import evaluate_pairwise
+
+        judge_verdict = evaluate_pairwise(heldout_block["examples"], recipe.judge)
+
+    outcomes = []
+    if HELDOUT in checks:
+        declared = next(
+            (e.setpoint.text for e in recipe.preserve if e.probe == HELDOUT), "no-regression"
+        )
+        outcomes.append(
+            heldout_outcome(declared=declared, kind="no_regression", check=checks[HELDOUT])
+        )
+    for entry in recipe.preserve:
+        if entry.probe in (REFUSALS, HELDOUT):
+            continue
+        if entry.probe in baseline_scores and entry.probe in trained_scores:
+            outcomes.append(
+                outcome_for(
+                    probe=entry.probe,
+                    declared=entry.setpoint.text,
+                    kind=entry.setpoint.kind,
+                    reference=baseline_scores[entry.probe],
+                    final=trained_scores[entry.probe],
+                    target=None,
+                    tolerance=entry.setpoint.alpha,
+                    regulated=False,
+                )
+            )
+
+    _phase(run_dir, "export", "started")
+    export = _export_es_artifact(recipe, gate, run_dir, es_res)
+    _phase(run_dir, "export", "done")
+    stages.append(StageRecord("export + ship-gate", gate.status, 0.0, gate.reason))
+
+    evidence = _fast_evidence(
+        run_dir,
+        gate=gate,
+        numerics=numerics,
+        heldout=heldout_block,
+        final_scores=trained_scores,
+        dataset=recipe.transform.dataset,
+    )
+    document = build_receipt(
+        recipe=recipe,
+        config=recipe_config_dict(recipe),
+        outcomes=outcomes,
+        gate=gate,
+        stages=[s.as_dict() for s in stages],
+        evidence=evidence,
+        packs={name: pack.as_dict() for name, pack in packs.items()},
+        export=export,
+        training=training,
+        heldout=heldout_block,
+        data=_data_block(recipe, advisory=split_advisory),
+        refusals=_refusals_block(baseline_scores, trained_scores),
+        canary=canary_cmp.as_dict() if canary_cmp is not None else None,
+        science_canary=(
+            science_canary_cmp.as_dict() if science_canary_cmp is not None else None
+        ),
+        safety_audit=(
+            safety_audit_res.as_dict()
+            if hasattr(safety_audit_res, "as_dict")
+            else (dict(safety_audit_res) if isinstance(safety_audit_res, Mapping) else None)
+        ),
+        epistemic=(
+            epistemic_res.as_dict()
+            if hasattr(epistemic_res, "as_dict")
+            else (dict(epistemic_res) if isinstance(epistemic_res, Mapping) else None)
+        ),
+        judge=judge_verdict.as_dict() if judge_verdict is not None else None,
+    )
+    document["eval_mode"] = "fast"
+    receipt_path = write_receipt(run_dir, document)
+    artifact_path = Path(export["path"]) if export.get("performed") and export.get("path") else None
+    if verbose:
+        for line in render_receipt(document, verbose=True):
+            print(line)
+    return PipelineResult(
+        run_dir=run_dir,
+        verdict=gate.verdict,
+        receipt_path=receipt_path,
+        artifact_path=artifact_path,
+        exit_code=EXIT_BLOCKED if gate.blocks_export else EXIT_OK,
+        receipt=document,
+    )
+
+
 def _run_no_eval_pipeline(
     recipe: ApplianceRecipe, *, run_dir: Path, verbose: bool
 ) -> PipelineResult:
     """``eval_mode == 'none'``: 100% of user data trains, no split/eval overhead."""
+    if recipe.transform.kind == "es":
+        return _run_es_no_eval(recipe, run_dir=run_dir, verbose=verbose)
     stages: list[StageRecord] = []
     download_phase(recipe, run_dir)
     started = time.perf_counter()
@@ -3251,6 +4296,16 @@ def _run_fast_pipeline(
         )
     packs = {name: load_pack(name) for name in dict.fromkeys(recipe.probes) if is_pack(name)}
     download_phase(recipe, run_dir)
+
+    if recipe.transform.kind == "es":
+        return _run_fast_es(
+            recipe,
+            run_dir=run_dir,
+            heldout_plan=heldout_plan,
+            packs=packs,
+            split_advisory=split_advisory,
+            verbose=verbose,
+        )
 
     if _engine(recipe) == "mlx":
         return _run_fast_mlx(
@@ -3622,6 +4677,29 @@ def run_recipe(args: Any) -> int:
         recipe = load_recipe(args.recipe)
         if stage:
             recipe = _with_handed_split(_bind_handed_off_sources(recipe))
+            if recipe.transform.kind == "es":
+                raw_es_workers = os.environ.get(ES_NUM_WORKERS_ENV)
+                if raw_es_workers is not None:
+                    try:
+                        resolved_workers = int(raw_es_workers)
+                    except ValueError:
+                        resolved_workers = 0
+                    if resolved_workers >= 1:
+                        from actuator.recipes.schema import ESSection
+
+                        es_cfg = recipe.transform.es or ESSection()
+                        if es_cfg.num_workers is None:
+                            recipe = recipe.model_copy(
+                                update={
+                                    "transform": recipe.transform.model_copy(
+                                        update={
+                                            "es": es_cfg.model_copy(
+                                                update={"num_workers": resolved_workers}
+                                            )
+                                        }
+                                    )
+                                }
+                            )
         eval_override = getattr(args, "eval_mode", None)
         strict_override = getattr(args, "strict_gate", None)
         export_override = getattr(args, "export_mode", None)
@@ -3706,7 +4784,9 @@ def _record_launched_refusal(
 
 def _begin_stage(recipe: ApplianceRecipe, args: Any) -> Path | None:
     validate_document(recipe)
-    if recipe.transform.backend == "trl" and _engine(recipe) != "mlx":
+    if recipe.transform.kind == "es":
+        _refuse_unavailable_es(recipe)
+    elif recipe.transform.backend == "trl" and _engine(recipe) != "mlx":
         from actuator.adapters.trl.appliance import refuse_unavailable
 
         refuse_unavailable(recipe)
@@ -3737,6 +4817,12 @@ def _train(recipe: ApplianceRecipe, args: Any, run_dir: Path | None) -> int:
 def _training_stage(recipe: ApplianceRecipe, args: Any, run_dir: Path | None) -> int:
     packs = {name: load_pack(name) for name in dict.fromkeys(recipe.probes) if is_pack(name)}
     if run_dir is None:
+        if recipe.transform.kind == "es":
+            raise FlowError(
+                "Evolution Strategies manages its own multi-GPU workers and must not be launched "
+                "under accelerate/DDP worker ranks. Run via `actuator run RECIPE --gpus N`. "
+                "Nothing was trained."
+            )
         _run_trl_training_only(recipe, packs, None)
         return EXIT_OK
 
@@ -3745,7 +4831,42 @@ def _training_stage(recipe: ApplianceRecipe, args: Any, run_dir: Path | None) ->
     started = time.perf_counter()
     _phase(run_dir, "train", "started")
 
-    if _engine(recipe) == "mlx":
+    if recipe.transform.kind == "es":
+        from actuator.actuators.export import inspect_artifact
+        from actuator.adapters.es.trainer import run_es_recipe
+        from actuator.recipes.schema import ESSection
+
+        es_cfg = recipe.transform.es or ESSection()
+        output_dir = run_dir / (ADAPTER_DIR if es_cfg.param_space == "lora" else SCORED_EXPORT)
+        train_rows, eval_rows = _load_es_rows(recipe)
+        es_recipe = recipe
+        if recipe.eval_mode == "none":
+            eval_rows = None
+            es_recipe = recipe.model_copy(
+                update={
+                    "transform": recipe.transform.model_copy(
+                        update={"es": es_cfg.model_copy(update={"eval_every": 0})}
+                    )
+                }
+            )
+        es_res = run_es_recipe(
+            es_recipe,
+            train_rows=train_rows,
+            run_dir=run_dir,
+            output_dir=output_dir,
+            eval_rows=eval_rows,
+        )
+        _phase(run_dir, "train", "done")
+        training = _es_training_record(es_res, recipe)
+        if _es_artifact_kind(es_res) == "hf_model":
+            staged = inspect_artifact(Path(es_res.output_dir))
+            merge = None
+        else:
+            staged = None
+            merge = None
+        control_summary = None
+        exported = None
+    elif _engine(recipe) == "mlx":
         from actuator.actuators.export import inspect_artifact
         from actuator.adapters.mlx import mlx_key_notes, train_to_artifact
 
@@ -4374,6 +5495,12 @@ def _writes_the_record(recipe: ApplianceRecipe) -> bool:
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     if world_size == 1:
         return True
+    if recipe.transform.kind == "es":
+        raise FlowError(
+            "Evolution Strategies manages its own multi-GPU workers and must not be launched "
+            f"under WORLD_SIZE={world_size} (accelerate/DDP). Run via "
+            "`actuator run RECIPE --gpus N`. Nothing was trained."
+        )
     from actuator.adapters.trl.appliance import launched_processes, rank0_loading
 
     processes, index = launched_processes(recipe)

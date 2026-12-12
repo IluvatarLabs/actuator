@@ -4,6 +4,26 @@ All notable changes to Actuator (`actuator-train` on PyPI; `import actuator`; `a
 
 ---
 
+## v0.3.1
+
+Actuator `0.3.1` adds backpropagation-free **Evolution Strategies at Scale (`--goal es`)**, modular **Safety, Values, Preference, Local CLI Judges & GRAFT gradient routing**, and **hardened directional surgery** (`--mode overrefusal` calibration, unified `REFUSED` + `DEFLECTED` parity, and rank-revealing orthogonalization), bringing the catalog to **52 production recipes across 8 categories**.
+
+### Evolution Strategies at Scale (`--goal es` / `transform.kind: es`)
+- **Inference-memory RLVR without backpropagation:** Trains full-parameter 7B–8B models on 24 GB consumer GPUs (and 4-bit LoRA-ES on 8–16 GB GPUs or native Apple Silicon MLX) with zero gradient/Adam VRAM overhead across `vllm`, `torch`, and `mlx` rollout backends (`docs/es.md`).
+- **Zero-drift math & zero-Ray multi-GPU scaling:** Uses `fp32_cpu` master weights (plus `bf16_cpu_sr` stochastic rounding), deterministic `splitmix64` per-parameter/TP-shard/replicated-KV-aware `iid` noise, default antithetic `(+ε, -ε)` pairs, dynamic multi-GPU `spawn` worker pools with local deterministic updates and SHA-256 parity checks, vLLM `unfuse_vllm_state_dict` standard Hugging Face export, atomic master-state checkpointing for `actuator resume`, killable spawned reward timeouts across all Actuator rewards/environments, 3 starter ES recipes (`rl/es-math-7b-24gb`, `rl/es-countdown-3b`, `rl/es-mac-mlx-4b`), and Studio Setup/Training/Results ES support.
+
+### Modular Safety, Values, Preference, Local CLI Providers & GRAFT
+- **Topic-scoped directional surgery & separated Performance vs. Behavioral gates:** Adds `--mode topic --topic-pos FILE [--topic-neg FILE] [--protect FILE] [--eval-topic FILE] [--topic-scorer SPEC]` with deduplicated 50/50 train/audit splits and cross-set overlap refusal, separating Performance Ship-Gate (`--strict-gate`) from opt-in Behavioral Audit (`--gate-behavior`), plus 6 behavioral pipeline recipes (`recipes/catalog/safety/`) and Studio 2-card Performance vs. Behavior Verdict.
+- **Local CLI subscriptions, local guard models & judge calibration:** Auto-detects headless local CLI subscriptions (`cli:claude`, `cli:codex`, `cli:agy`, `cli:gemini`, `cli:opencode`; `GET /v0/providers/clis`) alongside BYO APIs and local `Qwen3Guard-Gen` / `gpt-oss-safeguard` models, with mandatory hand-graded judge calibration (agreement + Cohen's κ), uncapped blind order-swapped pairwise preference Verdicts with length-controlled win rates, and Arete-style paired `(teacher, student)` dataset generation with PII masking and decontamination.
+- **Preference methods, RL reward-cheating checks & GRAFT:** Adds `SimPO` (`--method simpo`), 17 typed TRL DPO loss variants (`--dpo-loss-type`), TRL 1.19+ DPO fastpath compatibility, Apple Silicon MLX `dpo`/`orpo` recipes, hidden-test + AST reward-cheating separation (`visible_pass_rate`, `hidden_pass_rate`, `generalization_gap`, `cheating_rate`) across `env:python-exec`, `env:sci-code`, and `env:countdown-code`, opt-in **GRAFT** gradient routing (`SplitMomentAdamW` with weight-folded standard Hugging Face export), and the **Actuator University** Safety, Values & Preference guide track (`docs/university/safety-and-preference/`).
+
+### Hardened Directional Surgery & Safety Audit
+- **Surgical `--mode overrefusal` calibration & held-out `--data` audit:** Contrasts false-refusal seeds against same-domain complied benign prompts (`over_pos` vs. `benign_complied`), searches harm-protection strength with a safety floor (`>= 0.70`) and continuous first-token harmful-KL canary (`canary_threshold`), and splits `--data` (`>= 16` normalized-unique prompts) 50/50 into disjoint calibration and held-out audit splits with cross-set overlap refusal and content-hashed `split_digest`/`pack_digest`.
+- **Unified `REFUSED` + `DEFLECTED` search & audit parity:** Aligns surgery Optuna search classifiers, `summarize_safety_audit`, category breakdowns, and behavioral audits so silent deflections are counted as non-compliance (never rewarded as compliance) while preserving separate 5-label counts and explicit `REFUSED`-only `refusal_rate_*` (excluding circuit-breaker interruptions from explicit refusal).
+- **Rank-revealing, commuting-safe orthogonalization:** Applies harmless biprojection before harm protection in one shared `resolve_effective_directions_by_layer` helper across search, closed-form LoRA export, merged export, and `--heal`, backed by float64 rank-revealing two-pass Gram-Schmidt with scale-aware annihilation and strict exclusion/refusal (`surgery_no_valid_trials`) of nonfinite search trials.
+
+---
+
 ## v0.3.0
 
 Actuator `0.3.0` expands Actuator from a fine-tuner into a full modular model-transformation framework: composable compression and quantization pipelines across GGUF, vLLM, and Apple Silicon MLX, native directional surgery and model diffing, safety alignment and single-GPU circuit breakers, scientific RL verifiers and epistemic evaluation, chunked Triton fused KL, A-GEM continual-learning control, long-context dense-to-hybrid architecture conversion (`actuator convert`), and Studio export downloads and crash-resilient resume.

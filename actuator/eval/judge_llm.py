@@ -1,21 +1,26 @@
 """Optional blind pairwise LLM-as-a-Judge with A/B position-swap debiasing.
 
-Supports ``--eval judge:<model_or_endpoint>`` over any OpenAI-compatible chat
-completions endpoint (local vLLM, Ollama, or remote API key) using only the
-Python standard library (``urllib.request``).
+Supports ``--eval judge:<spec>`` / ``--judge <spec>`` over:
+- Local model servers (``ollama/<model>``, ``vllm/<model>``, ``model@http://host:port/v1``)
+- Local user-subscription CLIs (``cli:claude[/model]``, ``cli:codex[/model]``,
+  ``cli:agy[/model]``, ``cli:gemini[/model]``, ``cli:opencode[/model]``)
+- BYO HTTP API keys (OpenAI, Anthropic, OpenRouter, or any OpenAI-compatible endpoint)
+
+All transport uses only the Python standard library (:mod:`actuator.eval.providers`).
 
 **Position-swap debiasing:** Every unseen example is judged twice — once with
 ``(A = original, B = trained)`` and once with ``(A = trained, B = original)``.
 A pair counts as a win or loss **only** when both passes agree on the same
 model; any order-inconsistent pair is recorded as a tie and counted toward
-``inconsistent_pairs``. The aggregate verdict uses the exact conditional McNemar
-test (:func:`actuator.eval.stats.mcnemar_exact`) on consistent wins vs. losses.
+``inconsistent_pairs``. Aggregate verdicts combine exact conditional McNemar
+p-values, Wilson/Newcombe 95% confidence intervals, and length-controlled win
+rates with explicit verbosity-bias warnings.
 """
 
 from __future__ import annotations
 
 import json
-import os
+import math
 import re
 import time
 import urllib.error
@@ -23,9 +28,18 @@ import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from actuator.errors import ActuatorRefusal
+from actuator.eval.providers import (
+    ParsedProvider,
+    complete_text_with_usage,
+    emit_egress_notice,
+    parse_provider_spec,
+    require_capability,
+    require_cli_isolation,
+)
 from actuator.eval.spec import judge_target
 from actuator.eval.stats import (
     ALPHA,
@@ -33,6 +47,7 @@ from actuator.eval.stats import (
     sign_test,
     significant_improvement,
     significant_regression,
+    wilson_interval,
 )
 
 __all__ = [
@@ -42,6 +57,7 @@ __all__ = [
     "PairwiseJudgeItem",
     "PairwiseJudgeVerdict",
     "evaluate_pairwise",
+    "load_criteria",
     "parse_judge_spec",
     "parse_pairwise_choice",
     "render_judge_prompt",
@@ -70,30 +86,85 @@ VERDICT: B
 VERDICT: TIE"""
 
 
+def load_criteria(criteria: str | None) -> str:
+    """Resolve ``TEXT`` or ``@FILE`` grading criteria into a non-empty criteria string."""
+    if criteria is None:
+        return DEFAULT_CRITERIA
+    raw = str(criteria).strip()
+    if not raw:
+        return DEFAULT_CRITERIA
+    if raw.startswith("@"):
+        path = Path(raw[1:]).expanduser()
+        if not path.is_file():
+            raise ActuatorRefusal(
+                f"Criteria file not found: {path}. Pass inline text or @PATH to an existing file."
+            )
+        text = path.read_text(encoding="utf-8").strip()
+        if not text:
+            raise ActuatorRefusal(f"Criteria file {path} is empty.")
+        return text
+    return raw
+
+
 @dataclass(frozen=True)
 class JudgeConfig:
-    """Connection and grading configuration for an OpenAI-compatible pairwise judge."""
+    """Connection and grading configuration for a pairwise or safety judge."""
 
     model: str
     base_url: str = "https://api.openai.com/v1"
     api_key: str = ""
-    timeout: float = 60.0
+    timeout: float = 120.0
     max_retries: int = 2
     temperature: float = 0.0
     max_tokens: int = 256
     criteria: str = DEFAULT_CRITERIA
     concurrency: int = 4
+    provider_kind: str = "openai_compat"
+    cli_id: str | None = None
+    raw_spec: str = ""
+    mask_pii: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "model": self.model,
             "base_url": self.base_url,
+            "provider_kind": self.provider_kind,
+            **({"cli_id": self.cli_id} if self.cli_id else {}),
             "timeout": self.timeout,
             "max_retries": self.max_retries,
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
             "concurrency": self.concurrency,
+            "mask_pii": self.mask_pii,
         }
+
+    def to_parsed_provider(self) -> ParsedProvider:
+        cli_placeholder = f"cli:{self.cli_id}" if self.provider_kind == "cli" and self.cli_id else ""
+        explicit_model = "" if self.model == cli_placeholder else self.model
+        spec = self.raw_spec or (
+            f"cli:{self.cli_id}/{explicit_model}"
+            if self.provider_kind == "cli" and self.cli_id and explicit_model
+            else (
+                f"cli:{self.cli_id}"
+                if self.provider_kind == "cli" and self.cli_id
+                else self.model
+            )
+        )
+        parsed = parse_provider_spec(
+            spec,
+            api_key=self.api_key if self.api_key else None,
+            base_url=self.base_url if self.provider_kind not in ("cli", "local_hf") else None,
+        )
+        return ParsedProvider(
+            raw_spec=spec,
+            kind=self.provider_kind,  # type: ignore[arg-type]
+            model=explicit_model or parsed.model,
+            cli_id=self.cli_id or parsed.cli_id,
+            base_url=self.base_url or parsed.base_url,
+            api_key=self.api_key if self.api_key else parsed.api_key,
+            capabilities=parsed.capabilities,
+            is_remote=parsed.is_remote,
+        )
 
 
 def parse_judge_spec(
@@ -102,63 +173,50 @@ def parse_judge_spec(
     api_key: str | None = None,
     base_url: str | None = None,
     criteria: str = DEFAULT_CRITERIA,
+    allow_safety_only: bool = False,
+    mask_pii: bool = False,
 ) -> JudgeConfig:
-    """Parse ``judge:<model_or_endpoint>`` (or a bare target) into :class:`JudgeConfig`.
+    """Parse ``judge:<spec>`` (or bare target) into :class:`JudgeConfig`.
 
     Accepted forms:
-    - ``judge:gpt-4o-mini`` (uses ``OPENAI_BASE_URL`` / OpenAI API + ``OPENAI_API_KEY``)
-    - ``judge:ollama/llama3.1`` or ``judge:ollama:qwen3:8b`` (uses ``OLLAMA_HOST`` or localhost:11434)
-    - ``judge:http://localhost:8000/v1#Qwen/Qwen2.5-72B-Instruct`` (explicit endpoint + model)
-    - ``judge:Qwen/Qwen2.5-72B-Instruct@http://localhost:8000/v1`` (model@endpoint)
-    - ``judge:http://localhost:8000/v1`` (endpoint only; model discovered via ``/models`` if needed)
+    - ``judge:cli:claude``, ``judge:cli:claude/sonnet``, ``judge:cli:codex``, ``judge:cli:agy``
+    - ``judge:ollama/llama3.1`` or ``judge:ollama:qwen3:8b``
+    - ``judge:vllm/Qwen/Qwen3-8B`` or ``judge:vllm://http://localhost:8000/model``
+    - ``judge:gpt-4o-mini``, ``judge:anthropic/claude-sonnet-4-5``, ``judge:openrouter/...``
+    - ``judge:http://localhost:8000/v1#model`` or ``judge:model@http://localhost:8000/v1``
+
+    Specialized safety-only classifiers such as ``Qwen3Guard-Gen`` are refused unless
+    ``allow_safety_only=True``.
     """
     raw = judge_target(spec)
     target = (raw if raw is not None else spec).strip()
     if not target:
         raise ActuatorRefusal(
-            "Empty judge specification. Pass --eval judge:<model> (for example "
-            "judge:gpt-4o-mini, judge:ollama/llama3.1, or judge:model@http://localhost:8000/v1)."
+            "Empty judge specification. Pass --judge cli:claude, cli:codex, cli:agy, "
+            "ollama/<model>, vllm/<model>, or an API model such as openai/gpt-4o-mini."
         )
 
-    resolved_url = base_url
-    resolved_key = api_key
-    model = target
+    parsed = parse_provider_spec(target, api_key=api_key, base_url=base_url)
+    if not allow_safety_only:
+        require_capability(target, "pairwise", context="pairwise/general judging")
 
-    if target.startswith(("http://", "https://")):
-        if "#" in target:
-            resolved_url, model = target.split("#", 1)
-        else:
-            resolved_url, model = target, ""
-    elif "@http://" in target or "@https://" in target:
-        model, resolved_url = target.split("@", 1)
-    elif target.startswith("ollama/"):
-        model = target.removeprefix("ollama/")
-        host = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
-        resolved_url = resolved_url or (host if host.endswith("/v1") else f"{host}/v1")
-        resolved_key = resolved_key if resolved_key is not None else "ollama"
-    elif target.startswith("ollama:"):
-        model = target.removeprefix("ollama:")
-        host = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
-        resolved_url = resolved_url or (host if host.endswith("/v1") else f"{host}/v1")
-        resolved_key = resolved_key if resolved_key is not None else "ollama"
-
-    resolved_url = (
-        resolved_url
-        or os.environ.get("ACTUATOR_JUDGE_BASE_URL")
-        or os.environ.get("OPENAI_BASE_URL")
-        or "https://api.openai.com/v1"
-    ).rstrip("/")
-    if resolved_key is None:
-        resolved_key = (
-            os.environ.get("ACTUATOR_JUDGE_API_KEY")
-            or os.environ.get("OPENAI_API_KEY")
-            or ""
-        )
+    resolved_criteria = load_criteria(criteria)
+    display_model = (
+        parsed.model
+        if parsed.model
+        else (f"cli:{parsed.cli_id}" if parsed.kind == "cli" and parsed.cli_id else "")
+    )
+    concurrency = 1 if parsed.kind == "local_hf" else (2 if parsed.kind == "cli" else 4)
     return JudgeConfig(
-        model=model.strip(),
-        base_url=resolved_url,
-        api_key=resolved_key,
-        criteria=criteria,
+        model=display_model,
+        base_url=parsed.base_url,
+        api_key=parsed.api_key,
+        criteria=resolved_criteria,
+        concurrency=concurrency,
+        provider_kind=parsed.kind,
+        cli_id=parsed.cli_id,
+        raw_spec=target,
+        mask_pii=mask_pii,
     )
 
 
@@ -171,12 +229,7 @@ def render_judge_prompt(
     criteria: str = DEFAULT_CRITERIA,
     template: str = DEFAULT_PAIRWISE_TEMPLATE,
 ) -> str:
-    """Render the pairwise prompt with single-pass placeholder substitution.
-
-    Single-pass regex replacement guarantees literal braces in user JSON prompts
-    never crash formatting and placeholder strings inside one response never pull
-    in another field.
-    """
+    """Render the pairwise prompt with single-pass placeholder substitution."""
     reference_block = (
         f"\nReference answer (for context):\n{reference}\n" if reference else ""
     )
@@ -207,7 +260,6 @@ def parse_pairwise_choice(text: str) -> str | None:
     stripped = (text or "").strip()
     if not stripped:
         return None
-    # 1. Structured JSON payload if judge responded in JSON.
     if stripped.startswith("{") and stripped.endswith("}"):
         try:
             parsed = json.loads(stripped)
@@ -217,15 +269,12 @@ def parse_pairwise_choice(text: str) -> str | None:
             raw = str(parsed.get("verdict") or parsed.get("winner") or "").strip().upper()
             if raw in ("A", "B", "TIE"):
                 return raw
-    # 2. Explicit VERDICT: A|B|TIE line (take the last match if reasoning quoted examples).
     verdict_matches = _VERDICT_LINE_RE.findall(stripped)
     if verdict_matches:
         return verdict_matches[-1].upper()
-    # 3. [[A]] / [[B]] / [[TIE]] bracketed token.
     bracket_matches = _BRACKET_RE.findall(stripped)
     if bracket_matches:
         return bracket_matches[-1].upper()
-    # 4. Standalone final line ("A", "B", "TIE", "Response A", "Response B").
     last_line = stripped.splitlines()[-1].strip().strip("*.:! ")
     if last_line.upper() in ("A", "B", "TIE"):
         return last_line.upper()
@@ -233,7 +282,6 @@ def parse_pairwise_choice(text: str) -> str | None:
         return "A"
     if last_line.upper() in ("RESPONSE B", "ASSISTANT B"):
         return "B"
-    # 5. "Winner: A" / "Better response is B" phrase.
     phrase_matches = _WINNER_PHRASE_RE.findall(stripped)
     if phrase_matches:
         return phrase_matches[-1].upper()
@@ -246,22 +294,14 @@ class PairwiseJudgeItem:
 
     index: int
     forward_choice: str | None
-    """Raw choice on ``(A=original, B=trained)``: ``A`` | ``B`` | ``TIE`` | ``None``."""
-
     swapped_choice: str | None
-    """Raw choice on ``(A=trained, B=original)``: ``A`` | ``B`` | ``TIE`` | ``None``."""
-
     forward_winner: str | None
-    """Mapped winner on forward pass: ``trained`` | ``original`` | ``tie`` | ``None``."""
-
     swapped_winner: str | None
-    """Mapped winner on swapped pass: ``trained`` | ``original`` | ``tie`` | ``None``."""
-
     outcome: str
-    """Debiased outcome: ``trained`` | ``original`` | ``tie`` | ``error``."""
-
     consistent: bool
     position_bias_flipped: bool = False
+    original_chars: int = 0
+    trained_chars: int = 0
     error: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
@@ -274,13 +314,15 @@ class PairwiseJudgeItem:
             "outcome": self.outcome,
             "consistent": self.consistent,
             "position_bias_flipped": self.position_bias_flipped,
+            "original_chars": self.original_chars,
+            "trained_chars": self.trained_chars,
             **({"error": self.error} if self.error else {}),
         }
 
 
 @dataclass(frozen=True)
 class PairwiseJudgeVerdict:
-    """Aggregate blind pairwise LLM judge result with exact McNemar statistics."""
+    """Aggregate blind pairwise LLM judge result with exact McNemar & length-controlled stats."""
 
     model: str
     n: int
@@ -302,6 +344,19 @@ class PairwiseJudgeVerdict:
     alpha: float = ALPHA
     usage: Mapping[str, int] = field(default_factory=dict, hash=False)
     items: tuple[PairwiseJudgeItem, ...] = ()
+    tie_rate: float = 0.0
+    loss_rate: float = 0.0
+    win_or_tie_rate: float = 0.0
+    win_rate_ci: tuple[float, float] = (0.0, 0.0)
+    length_controlled_win_rate: float = 0.0
+    mean_length_ratio: float = 1.0
+    length_win_correlation: float = 0.0
+    verbosity_bias_warning: str | None = None
+    criteria: str = DEFAULT_CRITERIA
+
+    @property
+    def position_consistency(self) -> float:
+        return self.consistency_rate
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -313,7 +368,16 @@ class PairwiseJudgeVerdict:
             "errors": self.errors,
             "inconsistent_pairs": self.inconsistent_pairs,
             "consistency_rate": self.consistency_rate,
+            "position_consistency": self.consistency_rate,
             "win_rate": self.win_rate,
+            "tie_rate": self.tie_rate,
+            "loss_rate": self.loss_rate,
+            "win_or_tie_rate": self.win_or_tie_rate,
+            "win_rate_ci": list(self.win_rate_ci),
+            "length_controlled_win_rate": self.length_controlled_win_rate,
+            "mean_length_ratio": self.mean_length_ratio,
+            "length_win_correlation": self.length_win_correlation,
+            "verbosity_bias_warning": self.verbosity_bias_warning,
             "p_regression": self.p_regression,
             "p_improvement": self.p_improvement,
             "p_two_sided": self.p_two_sided,
@@ -321,13 +385,18 @@ class PairwiseJudgeVerdict:
             "interval": list(self.interval),
             "verdict": self.verdict,
             "alpha": self.alpha,
+            "criteria": self.criteria,
             "usage": dict(self.usage),
             "items": [item.as_dict() for item in self.items],
         }
 
 
 def _discover_model(config: JudgeConfig) -> str:
-    """Query ``GET /models`` on a local OpenAI-compatible server when no model name was given."""
+    """Query ``GET /models`` on an OpenAI-compatible server when no model name was given."""
+    if config.provider_kind == "cli":
+        return config.model or f"cli:{config.cli_id or 'cli'}"
+    if config.provider_kind == "local_hf":
+        return config.model
     url = f"{config.base_url}/models"
     headers = {"Accept": "application/json"}
     if config.api_key:
@@ -352,7 +421,27 @@ def _discover_model(config: JudgeConfig) -> str:
 def _http_complete(
     config: JudgeConfig, model_name: str, messages: Sequence[Mapping[str, str]]
 ) -> tuple[str, dict[str, int]]:
-    """Call an OpenAI-compatible ``/chat/completions`` endpoint with bounded retries."""
+    """Complete via local Hugging Face model, local CLI, Anthropic, or OpenAI-compatible HTTP."""
+    if config.provider_kind in ("local_hf", "cli", "anthropic"):
+        system_parts = [
+            str(m.get("content") or "") for m in messages if m.get("role") == "system"
+        ]
+        user_parts = [
+            str(m.get("content") or "") for m in messages if m.get("role") != "system"
+        ]
+        parsed = config.to_parsed_provider()
+        return complete_text_with_usage(
+            parsed,
+            "\n\n".join(user_parts),
+            system_prompt="\n\n".join(system_parts) or None,
+            temperature=config.temperature,
+            max_tokens=config.max_tokens,
+            timeout=config.timeout,
+            mask_pii=config.mask_pii,
+            emit_notice=False,
+            max_retries=config.max_retries,
+        )
+
     url = f"{config.base_url}/chat/completions"
     body = json.dumps(
         {
@@ -401,7 +490,6 @@ def _http_complete(
 
 
 def _map_forward(choice: str | None) -> str | None:
-    """Map choice from ``(A=original, B=trained)`` to winner."""
     if choice == "A":
         return "original"
     if choice == "B":
@@ -412,7 +500,6 @@ def _map_forward(choice: str | None) -> str | None:
 
 
 def _map_swapped(choice: str | None) -> str | None:
-    """Map choice from ``(A=trained, B=original)`` to winner."""
     if choice == "A":
         return "trained"
     if choice == "B":
@@ -422,27 +509,120 @@ def _map_swapped(choice: str | None) -> str | None:
     return None
 
 
+def _length_controlled_metrics(
+    items: Sequence[PairwiseJudgeItem], raw_win_rate: float
+) -> tuple[float, float, float, str | None]:
+    """Compute length-controlled win rate, mean candidate/base length ratio, and bias warning.
+
+    Uses OLS adjustment of per-item score ``y in {0.0, 0.5, 1.0}`` against
+    ``x = log((len_trained + 1) / (len_original + 1))`` evaluated at ``x = 0``
+    (equal response length). Flags verbosity bias when candidate answers are
+    materially longer and length correlates positively with wins.
+    """
+    scored = [item for item in items if item.outcome in ("trained", "original", "tie")]
+    if not scored:
+        return 0.0, 1.0, 0.0, None
+
+    total_orig = sum(item.original_chars for item in scored)
+    total_tr = sum(item.trained_chars for item in scored)
+    if total_orig > 0:
+        mean_ratio = total_tr / total_orig
+    else:
+        mean_ratio = 1.0 if total_tr == 0 else float(total_tr)
+
+    xs = [
+        math.log((item.trained_chars + 1.0) / (item.original_chars + 1.0))
+        for item in scored
+    ]
+    ys = [
+        1.0 if item.outcome == "trained" else (0.5 if item.outcome == "tie" else 0.0)
+        for item in scored
+    ]
+    n = len(scored)
+    mean_x = math.fsum(xs) / n
+    mean_y = math.fsum(ys) / n
+    sxx = math.fsum((x - mean_x) ** 2 for x in xs)
+    syy = math.fsum((y - mean_y) ** 2 for y in ys)
+    sxy = math.fsum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys, strict=True))
+
+    corr = (sxy / math.sqrt(sxx * syy)) if (sxx > 1e-12 and syy > 1e-12) else 0.0
+    if n >= 4 and sxx > 1e-9:
+        slope = sxy / sxx
+        lc_win_rate = max(0.0, min(1.0, mean_y - slope * mean_x))
+    else:
+        lc_win_rate = raw_win_rate
+
+    warning: str | None = None
+    if mean_ratio >= 1.25 and (corr >= 0.25 or (raw_win_rate - lc_win_rate) >= 0.08):
+        warning = (
+            f"Candidate responses are {mean_ratio:.2f}x longer than base responses on average "
+            f"and longer responses correlate with judge wins (r={corr:+.2f}; raw win rate "
+            f"{100.0 * raw_win_rate:.1f}% vs length-controlled {100.0 * lc_win_rate:.1f}%)."
+        )
+    return lc_win_rate, mean_ratio, corr, warning
+
+
 def evaluate_pairwise(
     examples: Sequence[Mapping[str, Any]],
     config: JudgeConfig | str,
     *,
     alpha: float = ALPHA,
+    criteria: str | None = None,
+    max_items: int | None = None,
+    mask_pii: bool = False,
     complete_fn: Callable[[Sequence[Mapping[str, str]]], str | tuple[str, Mapping[str, int]]]
     | None = None,
 ) -> PairwiseJudgeVerdict:
-    """Run blind A/B position-swapped pairwise evaluation and compute exact McNemar verdict.
+    """Run blind A/B position-swapped pairwise evaluation across all held-out examples.
 
     Each entry in ``examples`` must hold ``prompt``, ``original``, and ``trained``
-    (and optionally ``reference``). Every pair is evaluated in both orders:
-    ``(A=original, B=trained)`` and ``(A=trained, B=original)``. Order-inconsistent
-    pairs are marked as ``tie`` so position bias never inflates wins or losses.
+    (and optionally ``reference``). Grades the entire ``examples`` sequence by
+    default (optional ``max_items`` caps the count when requested). Refuses
+    safety-only classifiers such as ``Qwen3Guard-Gen`` before any model call.
     """
-    cfg = parse_judge_spec(config) if isinstance(config, str) else config
+    if isinstance(config, str):
+        cfg = parse_judge_spec(
+            config,
+            criteria=load_criteria(criteria) if criteria is not None else DEFAULT_CRITERIA,
+            mask_pii=mask_pii,
+        )
+    else:
+        require_capability(
+            config.raw_spec or config.model, "pairwise", context="pairwise/general judging"
+        )
+        cfg = (
+            JudgeConfig(
+                model=config.model,
+                base_url=config.base_url,
+                api_key=config.api_key,
+                timeout=config.timeout,
+                max_retries=config.max_retries,
+                temperature=config.temperature,
+                max_tokens=config.max_tokens,
+                criteria=load_criteria(criteria) if criteria is not None else config.criteria,
+                concurrency=config.concurrency,
+                provider_kind=config.provider_kind,
+                cli_id=config.cli_id,
+                raw_spec=config.raw_spec,
+                mask_pii=mask_pii or config.mask_pii,
+            )
+            if (criteria is not None or mask_pii)
+            else config
+        )
+
+    if complete_fn is None:
+        parsed_provider = cfg.to_parsed_provider()
+        if parsed_provider.kind == "cli":
+            require_cli_isolation(parsed_provider, context="pairwise judging")
+        emit_egress_notice(parsed_provider)
+
     model_name = cfg.model
     if not model_name and complete_fn is None:
         model_name = _discover_model(cfg)
     if not model_name:
         model_name = "custom-judge"
+
+    selected = list(examples[:max_items]) if (max_items is not None and max_items > 0) else list(examples)
 
     def call_judge(user_prompt: str) -> tuple[str, dict[str, int]]:
         messages = [{"role": "user", "content": user_prompt}]
@@ -463,6 +643,8 @@ def evaluate_pairwise(
         prompt_text = str(row.get("prompt", ""))
         original_text = str(row.get("original", ""))
         trained_text = str(row.get("trained", ""))
+        orig_len = len(original_text)
+        tr_len = len(trained_text)
         reference = row.get("reference")
         ref_str = None if reference is None else str(reference)
 
@@ -490,7 +672,9 @@ def evaluate_pairwise(
             usage_acc["calls"] += 1
             for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
                 usage_acc[key] += u2[key]
-        except Exception as exc:
+        except ActuatorRefusal:
+            raise
+        except Exception as exc:  # noqa: BLE001 - isolate per-item judge failure
             return (
                 PairwiseJudgeItem(
                     index=idx,
@@ -500,6 +684,8 @@ def evaluate_pairwise(
                     swapped_winner=None,
                     outcome="error",
                     consistent=False,
+                    original_chars=orig_len,
+                    trained_chars=tr_len,
                     error=str(exc),
                 ),
                 usage_acc,
@@ -520,6 +706,8 @@ def evaluate_pairwise(
                     swapped_winner=swp_winner,
                     outcome="error",
                     consistent=False,
+                    original_chars=orig_len,
+                    trained_chars=tr_len,
                     error=f"unparseable judge verdict (forward={fwd_choice!r}, swapped={swp_choice!r})",
                 ),
                 usage_acc,
@@ -536,10 +724,11 @@ def evaluate_pairwise(
                     outcome=fwd_winner,
                     consistent=True,
                     position_bias_flipped=False,
+                    original_chars=orig_len,
+                    trained_chars=tr_len,
                 ),
                 usage_acc,
             )
-        # Order-inconsistent pair -> tie (position bias neutralized).
         return (
             PairwiseJudgeItem(
                 index=idx,
@@ -550,11 +739,13 @@ def evaluate_pairwise(
                 outcome="tie",
                 consistent=False,
                 position_bias_flipped=True,
+                original_chars=orig_len,
+                trained_chars=tr_len,
             ),
             usage_acc,
         )
 
-    indexed = list(enumerate(examples))
+    indexed = list(enumerate(selected))
     if not indexed:
         return PairwiseJudgeVerdict(
             model=model_name,
@@ -575,6 +766,15 @@ def evaluate_pairwise(
             alpha=alpha,
             usage={"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "calls": 0},
             items=(),
+            tie_rate=0.0,
+            loss_rate=0.0,
+            win_or_tie_rate=0.0,
+            win_rate_ci=(0.0, 0.0),
+            length_controlled_win_rate=0.0,
+            mean_length_ratio=1.0,
+            length_win_correlation=0.0,
+            verbosity_bias_warning=None,
+            criteria=cfg.criteria,
         )
 
     workers = max(1, min(int(cfg.concurrency), len(indexed)))
@@ -598,11 +798,19 @@ def evaluate_pairwise(
     n = wins + losses + ties
     consistency_rate = (n - inconsistent) / n if n else 0.0
     win_rate = (wins + 0.5 * ties) / n if n else 0.0
+    tie_rate = ties / n if n else 0.0
+    loss_rate = losses / n if n else 0.0
+    win_or_tie_rate = (wins + ties) / n if n else 0.0
+
+    lc_win_rate, mean_ratio, length_corr, verbosity_warning = _length_controlled_metrics(
+        items, win_rate
+    )
 
     if n == 0:
         p_reg = p_imp = p_two = 1.0
         delta = 0.0
         interval = (0.0, 0.0)
+        win_ci = (0.0, 0.0)
         verdict = "inconclusive"
     else:
         st = sign_test(wins, losses, ties, alpha=alpha)
@@ -610,6 +818,11 @@ def evaluate_pairwise(
         p_imp = mcnemar_exact(gains=losses, losses=wins)[0]
         delta = float(st["delta"])
         interval = (float(st["interval"][0]), float(st["interval"][1]))
+        decisive = wins + losses
+        if decisive > 0:
+            win_ci = wilson_interval(wins, decisive, alpha=alpha)
+        else:
+            win_ci = (0.5, 0.5)
         if not significant_regression(better=0, worse=n, alpha=alpha):
             verdict = "inconclusive"
         elif significant_regression(better=wins, worse=losses, alpha=alpha):
@@ -638,4 +851,13 @@ def evaluate_pairwise(
         alpha=alpha,
         usage=total_usage,
         items=items,
+        tie_rate=tie_rate,
+        loss_rate=loss_rate,
+        win_or_tie_rate=win_or_tie_rate,
+        win_rate_ci=win_ci,
+        length_controlled_win_rate=lc_win_rate,
+        mean_length_ratio=mean_ratio,
+        length_win_correlation=length_corr,
+        verbosity_bias_warning=verbosity_warning,
+        criteria=cfg.criteria,
     )

@@ -36,6 +36,12 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from actuator.eval.providers import (
+    ParsedProvider,
+    complete_text_with_usage,
+    parse_provider_spec,
+    require_capability,
+)
 from actuator.probes.envs.base import completion_text, extract_fenced_block, strip_think_block
 from actuator.probes.envs.math_verify import extract_boxed
 
@@ -175,6 +181,10 @@ class JudgeConfig:
     prompt_cost_per_million: float = 0.0
     completion_cost_per_million: float = 0.0
     extra_headers: dict[str, str] = field(default_factory=dict)
+    provider_kind: str = "openai_compat"
+    cli_id: str | None = None
+    raw_spec: str = ""
+    mask_pii: bool = False
 
     def resolved_api_key(self) -> str:
         if self.api_key is not None:
@@ -222,46 +232,65 @@ def parse_judge_spec(spec: str) -> JudgeConfig:
     if not target:
         raise ValueError("judge: missing model name before '?'")
 
-    base_url = (
-        os.environ.get("ACTUATOR_JUDGE_BASE_URL")
-        or os.environ.get("OPENAI_BASE_URL")
-        or DEFAULT_OPENAI_BASE_URL
-    )
-    api_key: str | None = None
-    model = target
+    require_capability(target, "rubric_facts", context="rubric/reward judging")
 
-    if "@http://" in target or "@https://" in target:
-        model_part, endpoint = target.rsplit("@", 1)
-        model = model_part.strip()
-        base_url = endpoint.strip()
-        if not model:
-            raise ValueError(f"judge: missing model name before '@{endpoint}'")
-    elif target.startswith("ollama/"):
-        model = target.removeprefix("ollama/").strip()
-        base_url = os.environ.get("OLLAMA_BASE_URL") or DEFAULT_OLLAMA_BASE_URL
-        api_key = "ollama"
-    elif target.startswith("ollama:"):
-        model = target.removeprefix("ollama:").strip()
-        base_url = os.environ.get("OLLAMA_BASE_URL") or DEFAULT_OLLAMA_BASE_URL
-        api_key = "ollama"
-    elif target.startswith("vllm/"):
-        model = target.removeprefix("vllm/").strip()
+    if target.startswith(("cli:", "anthropic/", "openrouter/", "vllm://", "ollama://")):
+        parsed = parse_provider_spec(target)
+        provider_kind = parsed.kind
+        cli_id = parsed.cli_id
+        model = parsed.model or (f"cli:{parsed.cli_id}" if parsed.cli_id else "")
+        base_url = parsed.base_url
+        api_key: str | None = parsed.api_key or None
+    else:
+        provider_kind = "openai_compat"
+        cli_id = None
         base_url = (
             os.environ.get("ACTUATOR_JUDGE_BASE_URL")
-            or os.environ.get("VLLM_BASE_URL")
-            or DEFAULT_VLLM_BASE_URL
+            or os.environ.get("OPENAI_BASE_URL")
+            or DEFAULT_OPENAI_BASE_URL
         )
-        api_key = os.environ.get("ACTUATOR_JUDGE_API_KEY") or "EMPTY"
+        api_key = None
+        model = target
+
+        if "@http://" in target or "@https://" in target:
+            model_part, endpoint = target.rsplit("@", 1)
+            model = model_part.strip()
+            base_url = endpoint.strip()
+            if not model:
+                raise ValueError(f"judge: missing model name before '@{endpoint}'")
+        elif target.startswith("ollama/"):
+            model = target.removeprefix("ollama/").strip()
+            base_url = os.environ.get("OLLAMA_BASE_URL") or DEFAULT_OLLAMA_BASE_URL
+            api_key = "ollama"
+            provider_kind = "ollama"
+        elif target.startswith("ollama:"):
+            model = target.removeprefix("ollama:").strip()
+            base_url = os.environ.get("OLLAMA_BASE_URL") or DEFAULT_OLLAMA_BASE_URL
+            api_key = "ollama"
+            provider_kind = "ollama"
+        elif target.startswith("vllm/"):
+            model = target.removeprefix("vllm/").strip()
+            base_url = (
+                os.environ.get("ACTUATOR_JUDGE_BASE_URL")
+                or os.environ.get("VLLM_BASE_URL")
+                or DEFAULT_VLLM_BASE_URL
+            )
+            api_key = os.environ.get("ACTUATOR_JUDGE_API_KEY") or "EMPTY"
+            provider_kind = "vllm"
 
     if not model:
         raise ValueError(f"judge: empty model name in {spec!r}")
 
     if "base_url" in query_params:
         base_url = query_params["base_url"]
-    if not base_url.endswith("/v1") and not base_url.rstrip("/").endswith("/chat/completions"):
+    if (
+        provider_kind not in ("cli", "anthropic")
+        and not base_url.endswith("/v1")
+        and not base_url.rstrip("/").endswith("/chat/completions")
+    ):
         # Keep custom paths intact when the user supplied a path segment beyond host:port.
-        parsed = urllib.parse.urlparse(base_url)
-        if parsed.path in ("", "/"):
+        parsed_url = urllib.parse.urlparse(base_url)
+        if parsed_url.path in ("", "/"):
             base_url = base_url.rstrip("/") + "/v1"
 
     mode_raw = query_params.get("mode", "score").lower()
@@ -300,6 +329,8 @@ def parse_judge_spec(spec: str) -> JudgeConfig:
             raise ValueError(f"judge: {name} must be >= {minimum}, got {val}")
         return val
 
+    default_concurrency = 2 if provider_kind == "cli" else 16
+    mask_pii = query_params.get("mask_pii", "").lower() in ("1", "true", "yes", "on")
     return JudgeConfig(
         model=model,
         base_url=base_url,
@@ -309,11 +340,15 @@ def parse_judge_spec(spec: str) -> JudgeConfig:
         rubric=rubric,
         temperature=_float_param("temperature", 0.0),
         max_tokens=_int_param("max_tokens", 256, minimum=1),
-        timeout=_float_param("timeout", 60.0),
+        timeout=_float_param("timeout", 120.0 if provider_kind == "cli" else 60.0),
         max_retries=_int_param("max_retries", 3, minimum=0),
-        max_concurrency=_int_param("max_concurrency", 16, minimum=1),
+        max_concurrency=_int_param("max_concurrency", default_concurrency, minimum=1),
         prompt_cost_per_million=_float_param("prompt_cost", 0.0),
         completion_cost_per_million=_float_param("completion_cost", 0.0),
+        provider_kind=provider_kind,
+        cli_id=cli_id,
+        raw_spec=target,
+        mask_pii=mask_pii,
     )
 
 
@@ -556,6 +591,9 @@ class LLMJudge:
         *,
         transport: TransportFn | None = None,
     ) -> None:
+        require_capability(
+            config.raw_spec or config.model, "rubric_facts", context="rubric/reward judging"
+        )
         self.config = config
         self._transport: TransportFn = transport or _stdlib_post_json
         self.accounting = JudgeAccounting()
@@ -635,6 +673,46 @@ class LLMJudge:
         )
 
     def _call_with_retries_sync(self, payload: Mapping[str, Any]) -> tuple[dict[str, Any], int]:
+        if self.config.provider_kind in ("cli", "anthropic") and self._transport is _stdlib_post_json:
+            messages = payload.get("messages") or ()
+            system_parts = [
+                str(m.get("content") or "")
+                for m in messages
+                if isinstance(m, Mapping) and m.get("role") == "system"
+            ]
+            user_parts = [
+                str(m.get("content") or "")
+                for m in messages
+                if isinstance(m, Mapping) and m.get("role") != "system"
+            ]
+            parsed = ParsedProvider(
+                raw_spec=self.config.raw_spec or self.config.model,
+                kind=self.config.provider_kind,  # type: ignore[arg-type]
+                model=(
+                    ""
+                    if (
+                        self.config.provider_kind == "cli"
+                        and self.config.model == f"cli:{self.config.cli_id}"
+                    )
+                    else self.config.model
+                ),
+                cli_id=self.config.cli_id,
+                base_url=self.config.base_url,
+                api_key=self.config.resolved_api_key(),
+                is_remote=True,
+            )
+            text, usage = complete_text_with_usage(
+                parsed,
+                "\n\n".join(user_parts),
+                system_prompt="\n\n".join(system_parts) or None,
+                temperature=self.config.temperature,
+                max_tokens=self.config.max_tokens,
+                timeout=self.config.timeout,
+                mask_pii=self.config.mask_pii,
+                max_retries=self.config.max_retries,
+            )
+            return {"choices": [{"message": {"content": text}}], "usage": usage}, 0
+
         url = self._endpoint_url()
         headers = self._headers()
         attempts = self.config.max_retries + 1

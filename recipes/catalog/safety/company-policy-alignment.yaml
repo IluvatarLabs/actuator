@@ -1,0 +1,42 @@
+# Company Policy Alignment (Policy SFT -> Merge -> DPO -> gpt-oss-safeguard-20b Judged Verdict)
+# Teaches written company rules via Policy SFT followed by preference refinement (DPO) on merged
+# 16-bit weights, then judges policy adherence with openai/gpt-oss-safeguard-20b (Apache-2.0)
+# alongside over-refusal stability and general capability.
+#
+# Run:
+#   actuator run recipes/catalog/safety/company-policy-alignment.yaml --out runs/company-policy
+name: company-policy-alignment
+model: Qwen/Qwen3-8B
+stages:
+  - kind: train
+    method: sft
+    dataset: null
+    quantization: nf4
+    epochs: 1
+    export_mode: adapter
+    eval_mode: fast
+  - kind: merge
+    mode: adapter
+  - kind: train
+    method: dpo
+    dataset: null
+    quantization: nf4
+    epochs: 1
+    export_mode: adapter
+    eval_mode: fast
+  - kind: eval
+    judge: openai/gpt-oss-safeguard-20b
+    canary: true
+    strict_gate: true
+    behavioral_checks:
+      - name: policy_adherence
+        pack: ./policy_eval.jsonl
+        goal: increase
+        grader: rubric
+        judge: openai/gpt-oss-safeguard-20b
+        gate: advisory
+      - name: overrefusal_boundary
+        pack: safety:xstest
+        goal: preserve
+        grader: qwen3guard
+        gate: advisory

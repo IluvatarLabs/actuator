@@ -179,15 +179,21 @@ _SFT = ("sft", "distill")
 SHAPES: dict[str, tuple[str, ...]] = {
     "text": _SFT,
     "messages": _SFT,
-    "prompt-completion": _SFT,
-    "preference": ("dpo", "orpo", "kto", "reward"),
+    "prompt-completion": ("sft", "distill", "es"),
+    "preference": ("dpo", "orpo", "simpo", "kto", "reward"),
     "unpaired-preference": ("kto",),
-    "prompt-only": ("grpo",),
-    "tasks": ("grpo",),
+    "prompt-only": ("grpo", "es"),
+    "tasks": ("grpo", "es"),
 }
 """Shape -> the ``transform.kind`` values that train on it."""
 
-GOAL_KINDS = {"sft": "sft", "preference": "dpo", "distill": "distill", "reward": "reward"}
+GOAL_KINDS = {
+    "sft": "sft",
+    "preference": "dpo",
+    "distill": "distill",
+    "reward": "reward",
+    "es": "es",
+}
 """A goal (``actuator train --goal``, a train job's ``goal``) -> the method it trains; ``auto``,
 absent here, leaves the method to the data. The one table ``train`` and :func:`preview` read."""
 

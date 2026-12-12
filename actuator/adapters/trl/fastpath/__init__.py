@@ -141,6 +141,12 @@ def _uses_agem_projection(recipe: Any) -> bool:
     return bool(ctrl.enabled and ctrl.preserve is not None and ctrl.preserve.project_conflicts)
 
 
+def _uses_graft_routing(recipe: Any) -> bool:
+    """Whether GRAFT gradient routing wraps decoder MLPs and runs split-moment backward."""
+    settings = getattr(recipe, "trainer_settings", None)
+    return bool(settings is not None and getattr(settings, "route_flagged", None))
+
+
 def _hub_kernels_active(model: Any) -> bool:
     """Whether ``model`` (unwrapping PEFT) currently has transformers Hub kernels active."""
     if model is None:
@@ -183,6 +189,8 @@ def _why_not(recipe: Any, part: str, *, model: Any = None) -> str | None:
         )
     if part in ("compile_layers", "fused_lora") and _uses_agem_projection(recipe):
         return "disabled while A-GEM gradient conflict projection runs two backward passes"
+    if part in ("compile_layers", "fused_lora", "fused_loss") and _uses_graft_routing(recipe):
+        return "disabled while GRAFT gradient routing wraps MLPs with split-moment backward"
     if part == "compile_layers" and getattr(
         getattr(recipe, "trainer_settings", None), "moe_chunk_size", 0
     ):

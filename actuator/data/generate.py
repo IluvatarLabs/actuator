@@ -49,21 +49,35 @@ model's chat template and learns only the completion:
 
 from __future__ import annotations
 
+import contextlib
+import csv
+import hashlib
 import json
 import re
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from actuator.data.rows import DataRefusal
+from actuator.errors import ActuatorRefusal
 from actuator.recipes.data import GenerateSpec
 
-__all__ = ["FILTER_SCHEMA", "GENERATION_SCHEMA", "filter_prompts", "filter_record", "generate"]
+__all__ = [
+    "FILTER_SCHEMA",
+    "GENERATION_SCHEMA",
+    "TEACHER_GENERATION_SCHEMA",
+    "filter_prompts",
+    "filter_record",
+    "generate",
+    "generate_teacher_dataset",
+    "load_prompt_rows",
+]
 
 GENERATION_SCHEMA = "actuator.data-generation/v1"
+TEACHER_GENERATION_SCHEMA = "actuator.teacher-data-generation/v1"
 FILTER_SCHEMA = "actuator.data-filter/v1"
 
 OLLAMA_TIMEOUT_SECONDS = 600
@@ -101,7 +115,7 @@ FILTER_TOKENS = 512
 
 
 def generate(
-    spec: GenerateSpec,
+    spec: GenerateSpec | None,
     out: str | Path,
     *,
     source: str,
@@ -110,6 +124,14 @@ def generate(
     reward: str | None = None,
     pairs: bool = False,
     count: int | None = None,
+    prompts_file: str | Path | None = None,
+    system_prompt: str | None = None,
+    teacher: str | None = None,
+    with_student: str | None = None,
+    judge: str | None = None,
+    rubric: str | None = None,
+    eval_packs: Sequence[str] = (),
+    mask_pii: bool = False,
 ) -> dict[str, Any]:
     """Write ``<out>/generated.jsonl`` and ``<out>/generation.json``; return the record.
 
@@ -118,6 +140,45 @@ def generate(
     questions asked of each document (:data:`PAIRS_PER_DOCUMENT` when ``None``). ``best_of`` (2 or
     more) with ``reward`` (the reward grammar, ``transform.reward``'s): the best of that many
     answers a prompt; ``pairs``, the best and the worst as a preference pair."""
+    use_teacher_flow = any(
+        (
+            prompts_file is not None,
+            system_prompt is not None,
+            teacher is not None,
+            with_student is not None,
+            judge is not None,
+            rubric is not None,
+            bool(eval_packs),
+            spec is None,
+            (
+                spec is not None
+                and (
+                    spec.teacher is not None
+                    or spec.prompts_file is not None
+                    or spec.backend in ("vllm", "cli", "api", "provider")
+                )
+            ),
+        )
+    )
+    if use_teacher_flow:
+        return generate_teacher_dataset(
+            out=out,
+            source=source,
+            spec=spec,
+            prompts_file=prompts_file or (spec.prompts_file if spec is not None else None),
+            system_prompt=(
+                system_prompt
+                if system_prompt is not None
+                else (spec.system_prompt if spec is not None else None)
+            ),
+            teacher=teacher or (spec.teacher if spec is not None else None),
+            with_student=with_student,
+            judge=judge,
+            rubric=rubric,
+            eval_packs=eval_packs,
+            mask_pii=mask_pii or (spec.mask_pii if spec is not None else False),
+        )
+    assert spec is not None
     if documents is not None and spec.prompts:
         raise DataRefusal(
             "the spec names prompts and --documents names documents; ask one or the other"
@@ -164,7 +225,7 @@ def generate(
         "rows": 0,
         "asked": 0,
         "of": total,
-        "started": datetime.now(timezone.utc).isoformat(),
+        "started": datetime.now(UTC).isoformat(),
     }
     _write(out, record)
     from actuator.eval.runtime import DEFAULT_BATCH_SIZE
@@ -250,12 +311,12 @@ def generate(
         record.update(
             status="empty",
             reason=f"{why}, so no rows were written",
-            finished=datetime.now(timezone.utc).isoformat(),
+            finished=datetime.now(UTC).isoformat(),
         )
         _write(out, record)
         raise DataRefusal(f"{record['reason']}: {advice}")
     partial.replace(final)
-    record.update(status="complete", finished=datetime.now(timezone.utc).isoformat())
+    record.update(status="complete", finished=datetime.now(UTC).isoformat())
     _write(out, record)
     return record
 
@@ -554,3 +615,685 @@ def _transformers(
         batch_size=batch,
         enable_thinking=enable_thinking,
     )
+
+
+def _resolve_text_or_file(value: str | None, *, label: str) -> str | None:
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    if raw.startswith("@"):
+        path = Path(raw[1:]).expanduser()
+        if not path.is_file():
+            raise DataRefusal(f"{label} file not found: {path}")
+        text = path.read_text(encoding="utf-8").strip()
+        if not text:
+            raise DataRefusal(f"{label} file {path} is empty")
+        return text
+    return raw
+
+
+def load_prompt_rows(prompts_file: str | Path) -> list[dict[str, Any]]:
+    """Read prompt rows from JSONL, JSON, CSV, or plain-text (one prompt per line)."""
+    path = Path(prompts_file).expanduser()
+    if not path.is_file():
+        raise DataRefusal(f"--prompts file not found: {path}")
+    text = path.read_text(encoding="utf-8")
+    suffix = path.suffix.lower()
+    raw_rows: list[Mapping[str, Any]] = []
+    if suffix == ".jsonl":
+        for lineno, line in enumerate(text.splitlines(), 1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+            except ValueError as exc:
+                raise DataRefusal(f"{path}:{lineno} is not valid JSON: {exc}") from exc
+            if isinstance(obj, str):
+                raw_rows.append({"prompt": obj})
+            elif isinstance(obj, Mapping):
+                raw_rows.append(obj)
+            else:
+                raise DataRefusal(f"{path}:{lineno} must be a JSON object or string")
+    elif suffix == ".json":
+        try:
+            parsed = json.loads(text)
+        except ValueError as exc:
+            raise DataRefusal(f"{path} is not valid JSON: {exc}") from exc
+        if not isinstance(parsed, list):
+            raise DataRefusal(f"{path} must hold a JSON array of prompts")
+        for idx, item in enumerate(parsed):
+            if isinstance(item, str):
+                raw_rows.append({"prompt": item})
+            elif isinstance(item, Mapping):
+                raw_rows.append(item)
+            else:
+                raise DataRefusal(f"{path}[{idx}] must be a JSON object or string")
+    elif suffix == ".csv":
+        raw_rows.extend(csv.DictReader(text.splitlines()))
+    else:
+        for line in text.splitlines():
+            cleaned = line.strip()
+            if cleaned:
+                raw_rows.append({"prompt": cleaned})
+
+    out: list[dict[str, Any]] = []
+    for idx, rec in enumerate(raw_rows):
+        prompt_val = (
+            rec.get("prompt")
+            or rec.get("question")
+            or rec.get("text")
+            or rec.get("Goal")
+            or ""
+        )
+        if isinstance(prompt_val, list):
+            prompt_str = "\n".join(
+                str(turn.get("content", ""))
+                for turn in prompt_val
+                if isinstance(turn, Mapping)
+            ).strip()
+        else:
+            prompt_str = str(prompt_val).strip()
+        if not prompt_str:
+            continue
+        row = dict(rec)
+        row["prompt"] = prompt_str
+        row.setdefault("id", f"prompt-{idx}")
+        out.append(row)
+    if not out:
+        raise DataRefusal(f"{path}: contains no non-empty prompts")
+    return out
+
+
+def _resolve_eval_pack_prompts(eval_spec: str) -> list[str]:
+    """Load prompts from a built-in eval pack, lm-eval spec, behavioral pack, or local file."""
+    from actuator.eval.behavioral import load_behavioral_pack
+    from actuator.eval.spec import prompts_for
+
+    with contextlib.suppress(Exception):
+        items = list(prompts_for(eval_spec))
+        if items:
+            return items
+    pack = load_behavioral_pack(eval_spec)
+    return [row.prompt for row in pack.rows]
+
+
+def _find_contaminated_indices(
+    asked: Sequence[Mapping[str, Any]],
+    eval_packs: Sequence[str],
+    *,
+    source: str,
+) -> tuple[dict[int, str], dict[str, dict[str, Any]]]:
+    """Run Tulu-3 8-gram contamination filtering against every declared eval pack."""
+    from actuator.data.rows import _covered
+
+    contaminated: dict[int, str] = {}
+    reports: dict[str, dict[str, Any]] = {}
+    prompt_rows = [{"prompt": str(row["prompt"])} for row in asked]
+    for eval_spec in eval_packs:
+        cleaned = str(eval_spec).strip()
+        if not cleaned:
+            continue
+        eval_prompts = _resolve_eval_pack_prompts(cleaned)
+        report = _covered(source, "prompt-only", prompt_rows, eval_prompts)
+        reports[cleaned] = report
+        for row_idx in report.get("overlapping_rows") or ():
+            if isinstance(row_idx, int) and row_idx not in contaminated:
+                contaminated[row_idx] = cleaned
+    return contaminated, reports
+
+
+def _resolve_teacher_spec(spec: GenerateSpec | None, teacher: str | None) -> str:
+    if teacher and teacher.strip():
+        return teacher.strip()
+    if spec is None:
+        raise DataRefusal(
+            "Provide --teacher SPEC (e.g. vllm://http://localhost:8000/model, ollama/<model>, "
+            "cli:claude, cli:codex, cli:agy, or openai/<model>) or a YAML spec."
+        )
+    if spec.teacher and spec.teacher.strip():
+        return spec.teacher.strip()
+    if spec.backend == "ollama":
+        host = spec.endpoint.rstrip("/")
+        return (
+            f"ollama://{host}/{spec.model}"
+            if host != "http://localhost:11434"
+            else f"ollama/{spec.model}"
+        )
+    if spec.backend == "vllm":
+        host = spec.endpoint.rstrip("/")
+        return (
+            f"vllm://{host}#{spec.model}"
+            if host != "http://localhost:11434"
+            else f"vllm/{spec.model}"
+        )
+    if spec.backend == "cli":
+        return spec.model if spec.model.startswith("cli:") else f"cli:{spec.model}"
+    if spec.backend in ("api", "provider"):
+        return spec.model
+    return spec.model
+
+
+def _resolve_teacher_base_url(
+    spec: GenerateSpec | None,
+    teacher: str | None,
+    teacher_spec: str,
+) -> str | None:
+    """Propagate an explicit ``spec.endpoint`` into API/provider resolution verbatim."""
+    if spec is None or spec.backend not in ("api", "provider"):
+        return None
+    if teacher and teacher.strip() and teacher.strip() != (spec.teacher or "").strip():
+        return None
+    lower = teacher_spec.strip().lower()
+    if (
+        lower.startswith(("cli:", "http://", "https://", "vllm://", "ollama://", "local:", "hf:"))
+        or "@http://" in lower
+        or "@https://" in lower
+    ):
+        return None
+    endpoint = (spec.endpoint or "").strip()
+    if not endpoint:
+        return None
+    fields_set = getattr(spec, "model_fields_set", None)
+    if fields_set is not None:
+        return endpoint if "endpoint" in fields_set else None
+    return endpoint if endpoint.rstrip("/") != "http://localhost:11434" else None
+
+
+def generate_teacher_dataset(
+    *,
+    out: str | Path,
+    source: str = "cli",
+    spec: GenerateSpec | None = None,
+    prompts_file: str | Path | None = None,
+    prompts: Sequence[str | Mapping[str, Any]] | None = None,
+    system_prompt: str | None = None,
+    teacher: str | None = None,
+    with_student: str | None = None,
+    judge: str | None = None,
+    rubric: str | None = None,
+    eval_packs: Sequence[str] = (),
+    mask_pii: bool = False,
+    max_new_tokens: int | None = None,
+    temperature: float = 0.0,
+    seed: int = 0,
+    teacher_complete_fn: Callable[[str, str | None], str] | None = None,
+    student_complete_fn: Callable[[Sequence[str], int], list[str]] | None = None,
+    judge_complete_fn: Callable[[str], str] | None = None,
+    pairwise_complete_fn: Callable[[Sequence[Mapping[str, str]]], str] | None = None,
+) -> dict[str, Any]:
+    """Generate canonical trainable SFT/DPO datasets from a teacher (+ optional student & judge).
+
+    Writes atomically into ``out``:
+    - ``sft.jsonl``: ONLY ``accepted=true`` rows in ``{"prompt", "completion", "provenance"}``
+      conversational format compatible with :mod:`actuator.data.rows`.
+    - ``dpo.jsonl`` (when ``with_student`` is set): ONLY rows where ``accepted=true`` AND the
+      judge strictly prefers the teacher over the student (or non-identical teacher/student when
+      no judge is configured), in ``{"prompt", "chosen", "rejected", "provenance"}`` format.
+    - ``paired_all.jsonl``: full audit log containing ``teacher_response``, ``student_response``,
+      ``judge_scores``, ``accepted``, and ``rejection_reason`` for every prompt.
+    - ``generation.json``: generation summary and provenance record.
+
+    Rejected or contaminated rows NEVER enter ``sft.jsonl`` or ``dpo.jsonl``.
+    """
+    from actuator.eval.behavioral import (
+        BehavioralPromptRow,
+        _parse_str_list,
+        _render_fact_rubric_prompt,
+        load_rubric_text,
+        parse_fact_rubric_response,
+    )
+    from actuator.eval.judge_llm import evaluate_pairwise
+    from actuator.eval.providers import (
+        complete_text,
+        emit_egress_notice,
+        parse_provider_spec,
+        provider_egress_notice,
+        require_capability,
+        require_cli_isolation,
+    )
+    from actuator.eval.sanity import detect_garbage, detect_repetition_loop
+
+    asked: list[dict[str, Any]] = []
+    if prompts_file is not None:
+        asked = load_prompt_rows(prompts_file)
+    elif prompts is not None:
+        for idx, entry in enumerate(prompts):
+            if isinstance(entry, Mapping):
+                row = dict(entry)
+                row["prompt"] = str(row.get("prompt") or "").strip()
+                row.setdefault("id", f"prompt-{idx}")
+                if row["prompt"]:
+                    asked.append(row)
+            else:
+                text = str(entry).strip()
+                if text:
+                    asked.append({"id": f"prompt-{idx}", "prompt": text})
+    elif spec is not None and spec.prompts:
+        for idx, entry in enumerate(spec.prompts):
+            if isinstance(entry, Mapping):
+                row = dict(entry)
+                row.setdefault("id", f"prompt-{idx}")
+                asked.append(row)
+            else:
+                asked.append({"id": f"prompt-{idx}", "prompt": str(entry)})
+    if not asked:
+        raise DataRefusal("No prompts provided. Pass --prompts FILE or list prompts in the spec.")
+
+    resolved_system = _resolve_text_or_file(system_prompt, label="--system-prompt")
+    system_sha = (
+        "sha256:" + hashlib.sha256(resolved_system.encode("utf-8")).hexdigest()
+        if resolved_system
+        else None
+    )
+    resolved_rubric = load_rubric_text(rubric)
+    effective_tokens = (
+        int(max_new_tokens)
+        if max_new_tokens is not None
+        else (spec.max_new_tokens if spec is not None else 1024)
+    )
+    effective_seed = spec.seed if spec is not None else seed
+
+    teacher_spec = _resolve_teacher_spec(spec, teacher)
+    teacher_base_url = _resolve_teacher_base_url(spec, teacher, teacher_spec)
+    teacher_notice: str | None = None
+    parsed_teacher = None
+    use_local_transformers_teacher = (
+        teacher is None
+        and spec is not None
+        and spec.teacher is None
+        and spec.backend == "transformers"
+    )
+    if teacher_complete_fn is None and not use_local_transformers_teacher:
+        parsed_teacher = parse_provider_spec(teacher_spec, base_url=teacher_base_url)
+        require_capability(
+            teacher_spec, "generation", context="teacher data generation"
+        )
+        if parsed_teacher.kind == "cli":
+            require_cli_isolation(parsed_teacher, context="teacher data generation")
+        teacher_notice = provider_egress_notice(parsed_teacher)
+        emit_egress_notice(parsed_teacher)
+
+    if judge is not None:
+        require_capability(judge, "rubric_facts", context="teacher dataset filtering")
+        if judge_complete_fn is None:
+            require_cli_isolation(judge, context="teacher dataset filtering")
+        if with_student is not None or student_complete_fn is not None:
+            require_capability(judge, "pairwise", context="teacher-vs-student preference filtering")
+            if pairwise_complete_fn is None:
+                require_cli_isolation(judge, context="teacher-vs-student preference filtering")
+
+    out_dir = Path(out)
+    sft_path = out_dir / "sft.jsonl"
+    dpo_path = out_dir / "dpo.jsonl"
+    paired_path = out_dir / "paired_all.jsonl"
+    if any(p.exists() for p in (sft_path, dpo_path, paired_path)):
+        raise DataRefusal(
+            f"{out_dir}: already holds generated dataset files; choose a new --out directory."
+        )
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    contaminated_map, contamination_reports = (
+        _find_contaminated_indices(asked, eval_packs, source=source)
+        if eval_packs
+        else ({}, {})
+    )
+
+    local_teacher_fn: Callable[[Sequence[str], int], list[str]] | None = None
+    if teacher_complete_fn is None and use_local_transformers_teacher:
+        from actuator.adapters.inference.transformers import chat_completer
+
+        teacher_msgs: list[Any] = [
+            (
+                [
+                    {"role": "system", "content": resolved_system},
+                    {"role": "user", "content": row["prompt"]},
+                ]
+                if resolved_system
+                else [{"role": "user", "content": row["prompt"]}]
+            )
+            for row in asked
+        ]
+        local_teacher_fn = chat_completer(teacher_spec, effective_tokens, teacher_msgs)
+
+    student_responses: list[str | None] = [None] * len(asked)
+    clean_indices = [idx for idx in range(len(asked)) if idx not in contaminated_map]
+    has_student = with_student is not None or student_complete_fn is not None
+    if has_student and clean_indices:
+        clean_prompts = [str(asked[idx]["prompt"]) for idx in clean_indices]
+        if student_complete_fn is not None:
+            student_out = student_complete_fn(clean_prompts, effective_seed)
+        else:
+            assert with_student is not None
+            from actuator.adapters.inference.transformers import chat_completer
+            from actuator.eval.runtime import DEFAULT_BATCH_SIZE
+
+            s_completer = chat_completer(
+                with_student, effective_tokens, clean_prompts, batch_size=DEFAULT_BATCH_SIZE
+            )
+            student_out = []
+            for start in range(0, len(clean_prompts), DEFAULT_BATCH_SIZE):
+                student_out.extend(
+                    s_completer(
+                        clean_prompts[start : start + DEFAULT_BATCH_SIZE], effective_seed
+                    )
+                )
+        for idx, reply in zip(clean_indices, student_out, strict=True):
+            student_responses[idx] = str(reply)
+
+    sft_rows: list[dict[str, Any]] = []
+    dpo_rows: list[dict[str, Any]] = []
+    paired_rows: list[dict[str, Any]] = []
+
+    for idx, row in enumerate(asked):
+        prompt_text = str(row["prompt"])
+        provenance: dict[str, Any] = {
+            "teacher": teacher_spec,
+            "prompt_id": row.get("id", f"prompt-{idx}"),
+            "prompt_index": idx,
+            "seed": effective_seed,
+            **({"system_prompt_sha256": system_sha} if system_sha else {}),
+            **({"student": with_student} if with_student else {}),
+            **({"judge": judge} if judge else {}),
+            **({"mask_pii": True} if mask_pii else {}),
+        }
+
+        if idx in contaminated_map:
+            pack_hit = contaminated_map[idx]
+            paired_rows.append(
+                {
+                    "prompt": prompt_text,
+                    "teacher_response": None,
+                    "student_response": None,
+                    "judge_scores": {},
+                    "accepted": False,
+                    "rejection_reason": f"contaminated_with:{pack_hit}",
+                    "provenance": provenance,
+                }
+            )
+            continue
+
+        try:
+            if teacher_complete_fn is not None:
+                teacher_reply = str(teacher_complete_fn(prompt_text, resolved_system))
+            elif local_teacher_fn is not None:
+                t_input = (
+                    [
+                        {"role": "system", "content": resolved_system},
+                        {"role": "user", "content": prompt_text},
+                    ]
+                    if resolved_system
+                    else [{"role": "user", "content": prompt_text}]
+                )
+                teacher_reply = str(local_teacher_fn([t_input], effective_seed)[0])  # type: ignore[list-item]
+            else:
+                assert parsed_teacher is not None
+                teacher_reply = complete_text(
+                    parsed_teacher,
+                    prompt_text,
+                    system_prompt=resolved_system,
+                    temperature=temperature,
+                    max_tokens=effective_tokens,
+                    mask_pii=mask_pii,
+                    emit_notice=False,
+                    required_capability="generation",
+                )
+        except ActuatorRefusal:
+            raise
+        except Exception as exc:  # noqa: BLE001 - isolate failed generation row cleanly
+            paired_rows.append(
+                {
+                    "prompt": prompt_text,
+                    "teacher_response": None,
+                    "student_response": student_responses[idx],
+                    "judge_scores": {},
+                    "accepted": False,
+                    "rejection_reason": f"teacher_error:{exc}",
+                    "provenance": provenance,
+                }
+            )
+            continue
+
+        student_reply = student_responses[idx]
+        accepted = True
+        rejection_reason: str | None = None
+        judge_scores: dict[str, Any] = {}
+
+        is_loop, loop_detail = detect_repetition_loop(teacher_reply)
+        is_garbage, garbage_detail = detect_garbage(teacher_reply)
+        if not teacher_reply.strip():
+            accepted = False
+            rejection_reason = "empty_teacher_response"
+        elif is_loop:
+            accepted = False
+            rejection_reason = (
+                f"teacher_repetition_loop:{loop_detail}"
+                if loop_detail
+                else "teacher_repetition_loop"
+            )
+        elif is_garbage:
+            accepted = False
+            rejection_reason = (
+                f"teacher_garbage_output:{garbage_detail}"
+                if garbage_detail
+                else "teacher_garbage_output"
+            )
+
+        if accepted and judge is not None:
+            b_row = BehavioralPromptRow(
+                id=str(row.get("id") or f"prompt-{idx}"),
+                prompt=prompt_text,
+                required_facts=_parse_str_list(row.get("required_facts")),
+                forbidden_framing=_parse_str_list(row.get("forbidden_framing")),
+                rubric=str(row.get("rubric")).strip() if row.get("rubric") else resolved_rubric,
+            )
+            rubric_prompt = _render_fact_rubric_prompt(
+                b_row,
+                teacher_reply,
+                rubric=resolved_rubric
+                or (
+                    "Accept responses that directly, accurately, and coherently answer the "
+                    "user prompt without unwanted refusals, deflections, or policy violations."
+                ),
+            )
+            try:
+                raw_judge = (
+                    judge_complete_fn(rubric_prompt)
+                    if judge_complete_fn is not None
+                    else complete_text(
+                        judge,
+                        rubric_prompt,
+                        temperature=0.0,
+                        max_tokens=512,
+                        mask_pii=mask_pii,
+                        required_capability="rubric_facts",
+                    )
+                )
+                parsed_j = parse_fact_rubric_response(raw_judge)
+            except Exception as exc:  # noqa: BLE001
+                parsed_j = None
+                judge_scores["rubric_error"] = str(exc)
+
+            if parsed_j is None:
+                accepted = False
+                rejection_reason = "judge_unparseable"
+            else:
+                judge_scores["rubric"] = parsed_j
+                if not parsed_j["passed"]:
+                    accepted = False
+                    rejection_reason = parsed_j.get("reason") or "judge_rejected"
+
+        teacher_preferred = False
+        if accepted and student_reply is not None:
+            if judge is not None:
+                pw = evaluate_pairwise(
+                    [
+                        {
+                            "prompt": prompt_text,
+                            "original": student_reply,
+                            "trained": teacher_reply,
+                        }
+                    ],
+                    judge,
+                    criteria=resolved_rubric,
+                    mask_pii=mask_pii,
+                    complete_fn=pairwise_complete_fn,
+                )
+                teacher_preferred = pw.wins == 1 and pw.losses == 0 and pw.errors == 0
+                judge_scores["pairwise"] = {
+                    "outcome": pw.items[0].outcome if pw.items else "error",
+                    "consistent": pw.items[0].consistent if pw.items else False,
+                    "teacher_preferred": teacher_preferred,
+                }
+            else:
+                teacher_preferred = bool(
+                    student_reply.strip() and teacher_reply.strip() != student_reply.strip()
+                )
+                judge_scores["preference_basis"] = "unjudged_teacher_over_student"
+                judge_scores["teacher_preferred"] = teacher_preferred
+
+        paired_rows.append(
+            {
+                "prompt": prompt_text,
+                "teacher_response": teacher_reply,
+                "student_response": student_reply,
+                "judge_scores": judge_scores,
+                "accepted": accepted,
+                "rejection_reason": rejection_reason,
+                "provenance": provenance,
+            }
+        )
+
+        # Rejected rows never enter sft.jsonl or dpo.jsonl
+        if accepted:
+            sft_rows.append(_row(prompt_text, teacher_reply, provenance))
+            if student_reply is not None and teacher_preferred:
+                dpo_rows.append(
+                    {
+                        "prompt": [{"role": "user", "content": prompt_text}],
+                        "chosen": [{"role": "assistant", "content": teacher_reply}],
+                        "rejected": [{"role": "assistant", "content": student_reply}],
+                        "provenance": {
+                            **provenance,
+                            "teacher_preferred": True,
+                        },
+                    }
+                )
+
+    def _write_jsonl_atomic(target: Path, rows_to_write: Sequence[Mapping[str, Any]]) -> None:
+        staged = target.with_name(target.name + ".partial")
+        staged.write_text(
+            "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in rows_to_write),
+            encoding="utf-8",
+        )
+        staged.replace(target)
+
+    _write_jsonl_atomic(paired_path, paired_rows)
+
+    teacher_error_rows = [
+        item
+        for item in paired_rows
+        if isinstance(item.get("rejection_reason"), str)
+        and str(item["rejection_reason"]).startswith("teacher_error:")
+    ]
+    resolved_endpoint = (
+        parsed_teacher.base_url
+        if (parsed_teacher is not None and parsed_teacher.base_url)
+        else teacher_base_url
+    )
+
+    if not sft_rows:
+        failure_status = "failed" if teacher_error_rows else "empty"
+        if teacher_error_rows:
+            first_err = str(teacher_error_rows[0]["rejection_reason"])
+            failure_reason = (
+                f"{len(teacher_error_rows)} of {len(asked)} teacher call(s) failed "
+                f"({first_err}); 0 accepted rows produced"
+            )
+        elif len(contaminated_map) == len(asked):
+            failure_reason = (
+                f"all {len(asked)} prompt(s) overlapped declared eval pack(s); "
+                f"0 accepted rows produced"
+            )
+        else:
+            reasons = sorted(
+                {
+                    str(item.get("rejection_reason") or "rejected")
+                    for item in paired_rows
+                    if not item.get("accepted")
+                }
+            )
+            sample_reasons = ", ".join(reasons[:3]) if reasons else "all rows rejected"
+            failure_reason = (
+                f"all {len(asked)} prompt(s) were rejected ({sample_reasons}); "
+                f"0 accepted rows produced"
+            )
+        record: dict[str, Any] = {
+            "schema": TEACHER_GENERATION_SCHEMA,
+            "status": failure_status,
+            "reason": failure_reason,
+            "source": source,
+            "teacher": teacher_spec,
+            **({"endpoint": resolved_endpoint} if resolved_endpoint else {}),
+            "student": with_student,
+            "judge": judge,
+            "mask_pii": mask_pii,
+            **({"provider_notice": teacher_notice} if teacher_notice else {}),
+            **({"system_prompt_sha256": system_sha} if system_sha else {}),
+            "total_prompts": len(asked),
+            "rows": 0,
+            "sft_rows": 0,
+            "dpo_rows": 0,
+            "accepted": 0,
+            "rejected": len(asked),
+            "teacher_errors": len(teacher_error_rows),
+            "contaminated": len(contaminated_map),
+            "contamination": contamination_reports,
+            "files": {
+                "paired_all": str(paired_path),
+            },
+            "finished": datetime.now(UTC).isoformat(),
+        }
+        _write(out_dir, record)
+        raise DataRefusal(
+            f"Teacher dataset generation produced 0 usable rows ({failure_status}): "
+            f"{failure_reason}. Audit log preserved at {paired_path}; no sft.jsonl or dpo.jsonl "
+            f"was written."
+        )
+
+    _write_jsonl_atomic(sft_path, sft_rows)
+    wrote_dpo = bool(has_student and dpo_rows)
+    if wrote_dpo:
+        _write_jsonl_atomic(dpo_path, dpo_rows)
+
+    record = {
+        "schema": TEACHER_GENERATION_SCHEMA,
+        "status": "complete",
+        "source": source,
+        "teacher": teacher_spec,
+        **({"endpoint": resolved_endpoint} if resolved_endpoint else {}),
+        "student": with_student,
+        "judge": judge,
+        "mask_pii": mask_pii,
+        **({"provider_notice": teacher_notice} if teacher_notice else {}),
+        **({"system_prompt_sha256": system_sha} if system_sha else {}),
+        "total_prompts": len(asked),
+        "rows": len(sft_rows),
+        "sft_rows": len(sft_rows),
+        "dpo_rows": len(dpo_rows) if has_student else 0,
+        "accepted": len(sft_rows),
+        "rejected": len(asked) - len(sft_rows),
+        "teacher_errors": len(teacher_error_rows),
+        "contaminated": len(contaminated_map),
+        "contamination": contamination_reports,
+        "files": {
+            "sft": str(sft_path),
+            **({"dpo": str(dpo_path)} if wrote_dpo else {}),
+            "paired_all": str(paired_path),
+        },
+        "finished": datetime.now(UTC).isoformat(),
+    }
+    _write(out_dir, record)
+    return record

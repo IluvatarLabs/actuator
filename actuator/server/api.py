@@ -219,6 +219,9 @@ and `phase` `search`, `save` or `measure_trained`); \
 `download` is `{"bytes_done", "bytes_total"}` while the run is getting its model (the newest \
 phase it started is `download`), `bytes_total` `0` where nothing was counted (all of it already \
 on this computer, or before the first count), and `null` otherwise; `null` when not running. \
+Reward-driven backprop-free runs (such as Evolution Strategies, where `loss` is `null`) also \
+include logged reward progress fields when present: `reward_mean`, `reward_std`, `reward_min`, \
+`reward_max`, `gen_len_mean`, `zero_variance_steps`, `eval_reward`, and `total_rollouts`. \
 A conversion's adds `convert`: its stages (`plan`), the stage it is in, its tokens, speed, \
 memory, time left for the stage and the whole run, and the check it is running (`checking`); \
 its `fraction` is of every stage's tokens and its `step` the stage's.
@@ -246,11 +249,12 @@ run (`train`, `recipe`, `pipeline`, `resume`, `search`, `eval`, `merge`, `ablite
 `steer`, `compress-rotate`, `compress-prune`); `null` for the jobs \
 made on a run (`export`, `push`, `diff`, `generate`, `data-validate`, `data-split`, `data-filter`).
 - `trains_to_end`: `true` while a training run (`train`, `recipe`, `resume`) runs on a Mac \
-engine method that does not read Stop and Keep (such as DPO, ORPO, or GRPO on MLX; MLX SFT \
-supports Stop and Keep and Resume), so it trains to its end (`POST /v0/jobs/{job_id}/stop` is \
+engine method that does not read Stop and Keep (such as DPO, ORPO, or GRPO on MLX; MLX SFT and ES \
+support Stop and Keep and Resume), so it trains to its end (`POST /v0/jobs/{job_id}/stop` is \
 refused for it); absent otherwise.
-- Optional audit summaries (`safety_audit`, `epistemic`, `redteam`, `surgery`): concise aggregate \
-summaries attached from a verified `receipt.json` only when present (never raw red-team transcripts).
+- Optional audit and training summaries (`safety_audit`, `epistemic`, `redteam`, `surgery`, \
+`training_summary`): concise aggregate summaries attached from a verified `receipt.json` only \
+when present (never raw red-team transcripts).
 
 **A run outlives its server.** A job's process keeps running when its server stops without \
 ending it (killed, or crashed), and the next server on the same folder takes it up: it is \
@@ -2642,6 +2646,146 @@ def create_app(
             store.events.publish("addons.changed", {})
         return _finite_response(updated)
 
+    @app.get("/v0/providers/clis", tags=["System"], response_model=None)
+    async def get_providers_clis():
+        """Detect installed local subscription CLIs (Claude, Codex, Antigravity, Gemini, OpenCode,
+        etc.) alongside BYO API provider status (presence-only, never leaking keys) and recommended
+        local judge models."""
+
+        def _detect() -> dict[str, Any]:
+            clis: list[dict[str, Any]] = []
+            try:
+                from actuator.eval.providers import detect_local_clis
+
+                raw_clis = detect_local_clis()
+            except (ImportError, ModuleNotFoundError):
+                raw_clis = []
+            except Exception:
+                raw_clis = []
+
+            if isinstance(raw_clis, dict):
+                items = [
+                    {"id": k, **(v if isinstance(v, dict) else {"value": v})}
+                    for k, v in raw_clis.items()
+                ]
+            else:
+                items = list(raw_clis or ())
+
+            unisolated_allowed = os.environ.get("ACTUATOR_ALLOW_UNISOLATED_CLI", "").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            )
+            for item in items:
+                if isinstance(item, dict):
+                    row = dict(item)
+                elif hasattr(item, "as_dict"):
+                    row = dict(item.as_dict())
+                elif hasattr(item, "__dict__"):
+                    row = {k: v for k, v in vars(item).items() if not k.startswith("_")}
+                else:
+                    continue
+                cli_id = str(row.get("id") or row.get("name") or row.get("cli") or "").strip().lower()
+                if not cli_id:
+                    continue
+                name = str(row.get("display_name") or row.get("title") or row.get("name") or cli_id.capitalize())
+                command = row.get("command") or row.get("path") or row.get("binary") or row.get("executable")
+                installed = (
+                    bool(row["installed"])
+                    if "installed" in row
+                    else bool(row.get("available", bool(command)))
+                )
+                isolated = bool(row.get("isolated", False))
+                usable = bool(installed and (isolated or unisolated_allowed))
+                if isolated:
+                    isolation_note: str | None = None
+                elif unisolated_allowed:
+                    isolation_note = (
+                        "Unisolated CLI allowed via ACTUATOR_ALLOW_UNISOLATED_CLI=1 "
+                        "(lacks enforceable zero-tool isolation)."
+                    )
+                else:
+                    isolation_note = (
+                        "Not isolated for untrusted model outputs; set "
+                        "ACTUATOR_ALLOW_UNISOLATED_CLI=1 to opt in explicitly."
+                    )
+                spec_prefix = str(row.get("spec_prefix") or row.get("spec") or f"cli:{cli_id}")
+                clis.append(
+                    {
+                        "id": cli_id,
+                        "name": name,
+                        "command": str(command) if command else None,
+                        "path": str(command) if command else None,
+                        "installed": installed,
+                        "available": installed,
+                        "isolated": isolated,
+                        "usable": usable,
+                        "isolation_note": isolation_note,
+                        "spec_prefix": spec_prefix,
+                        "spec": spec_prefix,
+                        "version": str(row["version"]) if row.get("version") else None,
+                    }
+                )
+
+            api_providers = [
+                {
+                    "id": pid,
+                    "name": pname,
+                    "env_var": env_var,
+                    "configured": bool(os.environ.get(env_var)),
+                    "spec_prefix": prefix,
+                    "spec": example_spec,
+                }
+                for pid, pname, env_var, prefix, example_spec in (
+                    ("openai", "OpenAI", "OPENAI_API_KEY", "openai/", "openai/gpt-4o-mini"),
+                    ("anthropic", "Anthropic", "ANTHROPIC_API_KEY", "anthropic/", "anthropic/claude-sonnet-4-5"),
+                    ("openrouter", "OpenRouter", "OPENROUTER_API_KEY", "openrouter/", "openrouter/openai/gpt-4o-mini"),
+                    ("openai_compatible", "OpenAI-Compatible Endpoint", "OPENAI_BASE_URL", "openai/", "openai/gpt-4o-mini"),
+                )
+            ]
+            local_models = [
+                {
+                    "id": "qwen3guard-0.6b",
+                    "name": "Qwen3Guard 0.6B (Local)",
+                    "spec": "local:Qwen/Qwen3Guard-Gen-0.6B",
+                    "backend": "local",
+                },
+                {
+                    "id": "qwen3guard-4b",
+                    "name": "Qwen3Guard 4B (Local)",
+                    "spec": "local:Qwen/Qwen3Guard-Gen-4B",
+                    "backend": "local",
+                },
+                {
+                    "id": "gpt-oss-safeguard-20b",
+                    "name": "GPT-OSS Safeguard 20B (Local)",
+                    "spec": "local:openai/gpt-oss-safeguard-20b",
+                    "backend": "local",
+                },
+                {
+                    "id": "ollama",
+                    "name": "Ollama (Local Server)",
+                    "spec": "ollama/qwen3:8b",
+                    "spec_prefix": "ollama/",
+                    "backend": "ollama",
+                },
+                {
+                    "id": "vllm",
+                    "name": "vLLM (Local Server)",
+                    "spec": "vllm/Qwen/Qwen3-8B",
+                    "spec_prefix": "vllm/",
+                    "backend": "vllm",
+                },
+            ]
+            return {
+                "clis": clis,
+                "api_providers": api_providers,
+                "local_models": local_models,
+            }
+
+        return _finite_response(await asyncio.to_thread(_detect))
+
     @app.post("/v0/validate", tags=["Recipes"], response_model=None)
     async def post_validate(request: Request):
         """Validate a single-stage training recipe or a linear ``PipelineRecipe`` YAML in-process,
@@ -2707,7 +2851,10 @@ def create_app(
         server sets itself (``--out``, ``--report``, ``--dry-run``, ``--json``,
         ``--overwrite``, ``--live``, ``--new-run-id``) and ``--data`` (the request's source fields).
         ``POST /v0/jobs`` (kind ``train``) and ``POST /v0/train/preview`` take each by its ``name``.
-        ``goal`` adds ``choice_words``: each choice in plain words. ``environments`` lists the
+        ``goal`` adds ``choice_words``: each choice in plain words (including ``es`` for
+        Evolution Strategies, paired with ``es_population``, ``es_sigma``, ``es_alpha``,
+        ``es_antithetic``, ``es_lora``, ``es_backend``, ``es_master_weights``, ``es_batch_size``,
+        ``es_reward_shaping``, and ``es_max_tokens``). ``environments`` lists the
         built-in environments a run learns in by trying tasks a checker scores (``actuator train
         env:NAME``): ``[{"name", "title", "spec", "description", "multi_turn", "max_turns",
         "num_tasks"}]`` (``title``: its name to show);
@@ -2952,7 +3099,7 @@ def create_app(
         carries it on; refused before its first logged step, and on Windows. Refused until the
         run has logged its first training step (its ``progress.step`` is ``null`` until then;
         cancel it instead), for a job that trains no single model, and for a Mac engine run whose
-        method trains to its end without Stop and Keep (``trains_to_end``; MLX SFT supports Stop
+        method trains to its end without Stop and Keep (``trains_to_end``; MLX SFT and ES support Stop
         and Keep). Asked once training has ended (the run is judging or saving
         its model), it changes nothing: ``stop_requested`` stays false, the job's log says so,
         and the run ends ``completed``, as it does where the stop came during its last step."""

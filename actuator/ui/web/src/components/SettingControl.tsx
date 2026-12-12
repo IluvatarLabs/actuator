@@ -13,11 +13,13 @@ interface SettingControlProps {
   onChange: (value: unknown) => void;
   id?: string;
   label?: string;
+  placeholder?: string;
   disabled?: boolean;
+  listId?: string;
 }
 
 /** One `actuator train` setting as the control its type calls for. */
-export function SettingControl({ opt, value, onChange, id, label, disabled }: SettingControlProps) {
+export function SettingControl({ opt, value, onChange, id, label, placeholder, disabled, listId }: SettingControlProps) {
   const name = label || opt.name;
   if (opt.type === "switch") {
     const on = value === undefined ? switchDefaultOn(opt) : value === true;
@@ -54,11 +56,11 @@ export function SettingControl({ opt, value, onChange, id, label, disabled }: Se
       </select>
     );
   }
-  return <TextSetting opt={opt} value={value} onChange={onChange} id={id} name={name} disabled={disabled} />;
+  return <TextSetting opt={opt} value={value} onChange={onChange} id={id} name={name} placeholder={placeholder} disabled={disabled} listId={listId} />;
 }
 
 /** Typed text keeps what is typed ("0.", "2e-") while the value it parses to is sent. */
-function TextSetting({ opt, value, onChange, id, name, disabled }: SettingControlProps & { name: string }) {
+function TextSetting({ opt, value, onChange, id, name, placeholder, disabled, listId }: SettingControlProps & { name: string }) {
   const [text, setText] = useState(value === undefined ? "" : showValue(value));
   useEffect(() => {
     setText((prev) => (parseValue(opt, prev) === value ? prev : value === undefined ? "" : showValue(value)));
@@ -66,12 +68,18 @@ function TextSetting({ opt, value, onChange, id, name, disabled }: SettingContro
   return (
     <input
       id={id}
+      list={listId}
       className={`input ${opt.type === "number" ? "is-number" : ""}`}
       aria-label={name}
       disabled={disabled}
       inputMode={opt.type === "number" ? "decimal" : undefined}
       spellCheck={false}
-      placeholder={opt.default == null || (Array.isArray(opt.default) && opt.default.length === 0) || opt.default === "" ? "Default" : showValue(opt.default)}
+      placeholder={
+        placeholder ??
+        (opt.default == null || (Array.isArray(opt.default) && opt.default.length === 0) || opt.default === ""
+          ? "Default"
+          : showValue(opt.default))
+      }
       value={text}
       onChange={(e) => {
         setText(e.target.value);

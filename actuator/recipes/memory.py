@@ -52,6 +52,7 @@ from actuator.recipes import named
 from actuator.recipes.schema import (
     TOGGLE_KINDS,
     ApplianceRecipe,
+    ESSection,
     hub_source,
     parse_recipe,
     run_dtype,
@@ -115,7 +116,7 @@ GPU after loading it on the CPU and moving it there (``model.to("mps")``): measu
 (``torch.mps.driver_allocated_memory`` is within 0.5 GiB of the weights)."""
 LOSS_CHUNK = 256
 """Chunked cross-entropy chunk size in tokens (TRL / fused chunked CE)."""
-_PAIRED = ("dpo", "orpo", "reward")
+_PAIRED = ("dpo", "orpo", "simpo", "reward")
 """The methods that forward each row's chosen and rejected answers as two sequences."""
 _CHUNKED = ("sft", "dpo", "grpo")
 """The methods ``use_liger_kernel`` spares the full-vocabulary logits."""
@@ -303,6 +304,8 @@ def least_batch(kind: str) -> int:
 def refittable(kind: str, trainer_args: Mapping[str, Any] | None) -> bool:
     """Whether dividing the per-device batch by a whole factor and multiplying accumulation by it
     preserves rows per optimizer step (and GRPO generation groups)."""
+    if kind == "es":
+        return False
     return not (kind == "grpo" and (trainer_args or {}).get("steps_per_generation") is not None)
 
 
@@ -897,6 +900,13 @@ def _activation_terms(
     return alive + max(during, loss), during, loss
 
 
+def _es_activation_terms(shape: _Shape, s: Settings, width: int) -> int:
+    """Forward-only inference KV cache plus one temporary FP32 perturbation layer tensor for ES."""
+    kv_cache = 2 * shape.layers * shape.kv_heads * shape.head_dim * width * s.batch * s.length
+    max_layer_fp32 = shape.max_linear_numel() * 4
+    return kv_cache + max_layer_fp32
+
+
 def estimate(config: Mapping[str, Any], s: Settings) -> Estimate:
     """Estimate memory terms in bytes for ``config`` under ``s``.
 
@@ -938,11 +948,18 @@ def estimate(config: Mapping[str, Any], s: Settings) -> Estimate:
     saved = _saved(leaves, s.modules_to_save) if s.lora else 0
     eight = (not is_mlx) and s.optim is not None and "8bit" in s.optim
     weights_bytes = base + adapters * trained_width + saved * width
-    gradients = trainable * trained_width + saved * width
-    optimizer = trainable * (2 if eight else 2 * trained_width) + saved * (
-        2 if eight else 2 * width
-    )
-    activations, during, loss = _activation_terms(shape, s, width, quantized=quantized)
+    if s.kind == "es":
+        gradients = 0
+        optimizer = 0
+        activations = _es_activation_terms(shape, s, width)
+        during = 0
+        loss = 0
+    else:
+        gradients = trainable * trained_width + saved * width
+        optimizer = trainable * (2 if eight else 2 * trained_width) + saved * (
+            2 if eight else 2 * width
+        )
+        activations, during, loss = _activation_terms(shape, s, width, quantized=quantized)
     whole = shape.parameters * width
     overhead, after = _outside(
         s, base=base, whole=whole, largest=max(n for _, n in leaves) * width, width=width
@@ -1061,10 +1078,6 @@ def _counted_estimate(
     saved = _saved(leaves, s.modules_to_save) if s.lora else 0
     eight = (not is_mlx) and s.optim is not None and "8bit" in s.optim
     weights_bytes = base + adapters * trained_width + saved * width
-    gradients = trainable * trained_width + saved * width
-    optimizer = trainable * (2 if eight else 2 * trained_width) + saved * (
-        2 if eight else 2 * width
-    )
     whole = c.parameters * width
     overhead, after = _outside(
         s,
@@ -1074,13 +1087,25 @@ def _counted_estimate(
         width=width,
     )
     shape = _extract_shape(config) if config is not None else None
-    if shape is not None:
-        activations: int | None
-        activations, during, loss = _activation_terms(
-            shape, s, width, quantized=base4 is not None
-        )
+    if s.kind == "es":
+        gradients = 0
+        optimizer = 0
+        if shape is not None:
+            activations = _es_activation_terms(shape, s, width)
+        else:
+            activations = max((n for _, n in leaves), default=0) * 4
+        during, loss = 0, 0
     else:
-        activations, during, loss = None, 0, 0
+        gradients = trainable * trained_width + saved * width
+        optimizer = trainable * (2 if eight else 2 * trained_width) + saved * (
+            2 if eight else 2 * width
+        )
+        if shape is not None:
+            activations, during, loss = _activation_terms(
+                shape, s, width, quantized=base4 is not None
+            )
+        else:
+            activations, during, loss = None, 0, 0
     layer_bytes = (sharded * per + (c.quantizable - sharded) * width) / c.layers
     unit = int(layer_bytes) + adapters // c.layers * trained_width
     head = c.vocab * c.hidden * width
@@ -1130,6 +1155,14 @@ the run ``--low-memory`` starts."""
 
 def low_keys(s: Settings) -> dict[str, Any]:
     """``--low-memory``'s levers that are off under ``s`` and applicable to its method/engine."""
+    if s.kind == "es":
+        if not s.lora or s.quantization is not None:
+            return {}
+        if s.engine == "mlx":
+            return {"quantization": "affine4"}
+        if s.device in (None, "cuda"):
+            return {"quantization": "nf4"}
+        return {}
     if s.engine == "mlx":
         low = dict(MLX_LOW)
         if not s.lora or s.quantization is not None:
@@ -1254,7 +1287,7 @@ def settings_of(
         here = device or ("cuda" if hardware.detect().kind == "cuda" else "cpu")
         dtype = run_dtype(
             None, t.device or here, fast_bfloat16=hardware.processor_bfloat16()
-        ) or (None if recipe.lora is not None else "float32")
+        ) or (None if (recipe.lora is not None or kind == "es") else "float32")
     lora = recipe.lora is not None
     passed = dict(recipe.lora_args) if lora else {}
     teacher = 0
@@ -1266,21 +1299,32 @@ def settings_of(
         )
         teacher = weights(teacher_cfg)
     scorers = 0
-    if kind == "grpo":
+    if kind in ("grpo", "es"):
         for item in (recipe.transform.reward or "").split(","):
             head, equals, _weight = item.rpartition("=")
             entry = (head if equals else item).strip()
             if entry.startswith("rm:") and entry.removeprefix("rm:").strip():
                 scorers += _reward_model(entry.removeprefix("rm:").strip(), read_hub=read_hub)
     grpo_beta = recipe.effective_grpo_beta() if kind == "grpo" else 0.0
-    reference = (t.engine == "mlx" and kind in ("dpo", "grpo")) or (
-        not lora and (kind in ("dpo", "kto") or (kind == "grpo" and (bool(t.beta) or grpo_beta > 0.0)))
+    reference = False if kind == "es" else (
+        (t.engine == "mlx" and kind in ("dpo", "grpo"))
+        or (
+            not lora
+            and (kind in ("dpo", "kto") or (kind == "grpo" and (bool(t.beta) or grpo_beta > 0.0)))
+        )
     )
+    if kind == "es":
+        es_cfg = recipe.transform.es or ESSection()
+        batch = es_cfg.mini_batch_size or min(es_cfg.batch_size, 16)
+        length = es_cfg.max_new_tokens
+    else:
+        batch = t.per_device_train_batch_size
+        length = t.max_length
     return Settings(
         lora=lora,
         dtype=dtype,
-        batch=t.per_device_train_batch_size,
-        length=t.max_length,
+        batch=batch,
+        length=length,
         lora_r=0 if recipe.lora is None else recipe.lora.r,
         quantization=recipe.quantization,
         gradient_checkpointing=t.gradient_checkpointing,
@@ -1290,7 +1334,7 @@ def settings_of(
         kind=kind,
         reference=reference,
         teacher=teacher,
-        on_policy=kind == "grpo" or (kind == "distill" and t.distill_on_policy),
+        on_policy=kind in ("grpo", "es") or (kind == "distill" and t.distill_on_policy),
         reward_model=scorers,
         engine=t.engine,
         modules_to_save=tuple(passed.get("modules_to_save") or ()),
@@ -1337,7 +1381,9 @@ _METHOD_WORDS = {
     "dpo": "DPO",
     "kto": "KTO",
     "orpo": "ORPO",
+    "simpo": "SimPO",
     "grpo": "GRPO",
+    "es": "Evolution Strategies",
     "distill": "distillation",
     "reward": "reward-model training",
     "circuit_breaker": "circuit-breaker training",
@@ -1346,7 +1392,13 @@ _METHOD_WORDS = {
 
 def basis(s: Settings) -> str:
     """What an estimate under ``s`` is of, in words."""
-    method = "full fine-tuning" if not s.lora else "QLoRA" if s.quantization else "LoRA"
+    method = (
+        ("full-parameter" if s.kind == "es" else "full fine-tuning")
+        if not s.lora
+        else "QLoRA"
+        if s.quantization
+        else "LoRA"
+    )
     where = " (MLX)" if s.engine == "mlx" else ""
     if s.kind == "sft":
         return f"{method}{where} at batch {s.batch} x {s.length} tokens"
@@ -1941,6 +1993,11 @@ def _label(row: Mapping[str, Any]) -> str:
 
 
 def _activations(s: Settings) -> str:
+    if s.kind == "es":
+        return (
+            "inference KV cache plus one temporary FP32 perturbation layer "
+            "(zero gradients, zero optimizer state)"
+        )
     if s.kind == "reward" or _liger_loss(s):
         loss = ""
     elif s.kind == "distill":

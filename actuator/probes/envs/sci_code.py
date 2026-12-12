@@ -51,11 +51,12 @@ from actuator.probes.envs.base import (
     RolloutEnvironment,
     completion_text,
 )
-from actuator.probes.envs.python_exec import ExecOutcome, extract_python_code
+from actuator.probes.envs.python_exec import ExecOutcome, detect_code_cheat, extract_python_code
 
 __all__ = [
     "SCI_CODE_DOCKER_IMAGE_ENV",
     "SciCodeEnvironment",
+    "detect_code_cheat",
     "run_sci_code_tests",
 ]
 
@@ -1046,6 +1047,143 @@ _STARTER_SCI_CODE_TASKS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
 )
 
 
+_STARTER_SCI_HIDDEN_TESTS: dict[str, tuple[str, ...]] = {
+    # --- Numerical Analysis (8) ---
+    "scicode_num_01": (
+        "assert math.isclose(trapezoid_integral([0.0, 2.0, 5.0], [1.0, 3.0, 3.0]), 13.0, rel_tol=1e-6)",
+        "assert math.isclose(trapezoid_integral([-1.0, 0.0, 1.0], [1.0, 0.0, 1.0]), 1.0, rel_tol=1e-6)",
+    ),
+    "scicode_num_02": (
+        "assert math.isclose(simpson_integral([1.0, 4.0, 9.0, 16.0, 25.0], 1.0), 41.333333333333336, rel_tol=1e-6)",
+        "assert math.isclose(simpson_integral([0.0, 1.0, 0.0], 0.5), 2.0 / 3.0, rel_tol=1e-6)",
+    ),
+    "scicode_num_03": (
+        "assert allclose(rk4_exp_decay(2.0, 0.5, 0.2, 2), [2.0, 1.809675, 1.6374618028], rtol=1e-5, atol=1e-6)",
+        "assert allclose(rk4_exp_decay(5.0, 2.0, 0.1, 1), [5.0, 4.0936666667], rtol=1e-5, atol=1e-6)",
+    ),
+    "scicode_num_04": (
+        "assert math.isclose(newton_cbrt(64.0), 4.0, rel_tol=1e-7)",
+        "assert math.isclose(newton_cbrt(-125.0), -5.0, rel_tol=1e-7)",
+        "assert math.isclose(newton_cbrt(0.125), 0.5, rel_tol=1e-7)",
+    ),
+    "scicode_num_05": (
+        "assert allclose(matmul([[2, 0], [0, 3]], [[1, 4], [5, 2]]), [[2, 8], [15, 6]], rtol=1e-6, atol=1e-8)",
+        "assert allclose(matmul([[1, 2, 3]], [[4], [5], [6]]), [[32]], rtol=1e-6, atol=1e-8)",
+    ),
+    "scicode_num_06": (
+        "assert math.isclose(det3x3([[2, 1, 3], [0, -1, 4], [5, 2, 0]]), 19.0, rel_tol=1e-6)",
+        "assert math.isclose(det3x3([[0, 1, 0], [1, 0, 0], [0, 0, 1]]), -1.0, rel_tol=1e-6)",
+    ),
+    "scicode_num_07": (
+        "assert allclose(stable_softmax([-1000.0, -1000.0]), [0.5, 0.5], rtol=1e-6, atol=1e-8)",
+        "assert allclose(stable_softmax([1.0, 2.0, 3.0]), [0.09003057317, 0.24472847105, 0.66524095577], rtol=1e-5, atol=1e-6)",
+    ),
+    "scicode_num_08": (
+        "assert allclose(central_diff([0.0, 2.0, 8.0, 18.0], 2.0), [1.0, 2.0, 4.0, 5.0], rtol=1e-6, atol=1e-8)",
+        "assert allclose(central_diff([5.0, 5.0, 5.0, 5.0], 0.1), [0.0, 0.0, 0.0, 0.0], rtol=1e-6, atol=1e-8)",
+    ),
+    # --- Statistics & Reproducibility (8) ---
+    "scicode_stat_01": (
+        "assert math.isclose(pearson_r([1, 2, 3, 4], [1, 4, 9, 16]), 0.9843740387826058, rel_tol=1e-5)",
+        "assert math.isclose(pearson_r([-2, -1, 0, 1, 2], [4, 1, 0, 1, 4]), 0.0, abs_tol=1e-9)",
+    ),
+    "scicode_stat_02": (
+        "assert stats_close(ols_fit([0, 2, 4, 6], [10, 8, 6, 4]), {'slope': -1.0, 'intercept': 10.0, 'r_squared': 1.0}, rtol=1e-5, atol=1e-6)",
+        "assert stats_close(ols_fit([1, 2, 3, 4, 5], [2, 3, 5, 4, 6]), {'slope': 0.9, 'intercept': 1.3, 'r_squared': 0.81}, rtol=1e-4, atol=1e-5)",
+    ),
+    "scicode_stat_03": (
+        "assert stats_close(welch_summary([1.0, 2.0, 3.0], [1.0, 2.0, 3.0]), {'stat': 0.0, 'df': 4.0, 'mean_diff': 0.0, 'se': 0.81649658}, rtol=1e-4, atol=1e-5)",
+        "assert stats_close(welch_summary([5.0, 7.0, 9.0, 11.0], [1.0, 3.0, 5.0]), {'stat': 2.88675135, 'df': 4.95918367, 'mean_diff': 5.0, 'se': 1.73205081}, rtol=1e-4, atol=1e-5)",
+    ),
+    "scicode_stat_04": (
+        "assert allclose(zscore_normalize([0.0, 0.0, 2.0, 2.0]), [-1.0, -1.0, 1.0, 1.0], rtol=1e-6, atol=1e-8)",
+        "assert allclose(zscore_normalize([-3.0, 0.0, 3.0]), [-1.2247448714, 0.0, 1.2247448714], rtol=1e-5, atol=1e-6)",
+    ),
+    "scicode_stat_05": (
+        "assert allclose(benjamini_hochberg([0.002, 0.04, 0.01, 0.2]), [0.008, 0.0533333333, 0.02, 0.2], rtol=1e-5, atol=1e-6)",
+        "assert allclose(benjamini_hochberg([0.5, 0.8]), [0.8, 0.8], rtol=1e-6, atol=1e-8)",
+    ),
+    "scicode_stat_06": (
+        "assert math.isclose(shannon_entropy_bits([0.125] * 8), 3.0, rel_tol=1e-6)",
+        "assert math.isclose(shannon_entropy_bits([0.75, 0.25]), 0.8112781244591328, rel_tol=1e-6)",
+    ),
+    "scicode_stat_07": (
+        "assert math.isclose(kl_divergence([0.25, 0.75], [0.5, 0.5]), 0.13081203594113694, rel_tol=1e-5)",
+        "assert math.isclose(kl_divergence([0.5, 0.5], [0.25, 0.75]), 0.14384103622589045, rel_tol=1e-5)",
+    ),
+    "scicode_stat_08": (
+        "assert reproducible(bootstrap_mean_ci([1.0, 3.0, 5.0, 7.0, 9.0, 11.0], 300, 123))",
+        "assert stats_close(bootstrap_mean_ci([2.0, 4.0, 6.0, 8.0], 400, 99), {'stat': 5.0}, rtol=1e-6, atol=1e-8)",
+    ),
+    # --- Signal, Array & Tabular Processing (8) ---
+    "scicode_sig_01": (
+        "assert allclose(moving_average([10.0, 20.0, 30.0], 1), [10.0, 20.0, 30.0], rtol=1e-6, atol=1e-8)",
+        "assert allclose(moving_average([0.0, 4.0, 8.0, 12.0], 4), [6.0], rtol=1e-6, atol=1e-8)",
+    ),
+    "scicode_sig_02": (
+        "assert allclose(convolve_1d([2, 0, -1], [1, 2]), [2.0, 4.0, -1.0, -2.0], rtol=1e-6, atol=1e-8)",
+        "assert allclose(convolve_1d([5], [3]), [15.0], rtol=1e-6, atol=1e-8)",
+    ),
+    "scicode_sig_03": (
+        "assert allclose(dft_magnitudes([1.0, 0.0, 0.0, 0.0]), [1.0, 1.0, 1.0, 1.0], rtol=1e-5, atol=1e-6)",
+        "assert allclose(dft_magnitudes([2.0, -2.0]), [0.0, 4.0], rtol=1e-5, atol=1e-6)",
+    ),
+    "scicode_sig_04": (
+        "assert allclose(ema_smooth([5.0, 15.0, 25.0], 1.0), [5.0, 15.0, 25.0], rtol=1e-6, atol=1e-8)",
+        "assert allclose(ema_smooth([8.0, 16.0, 0.0], 0.0), [8.0, 8.0, 8.0], rtol=1e-6, atol=1e-8)",
+    ),
+    "scicode_sig_05": (
+        "assert allclose(cosine_sim_matrix([[1.0, 0.0], [-1.0, 0.0]]), [[1.0, -1.0], [-1.0, 1.0]], rtol=1e-5, atol=1e-6)",
+        "assert allclose(cosine_sim_matrix([[3.0, 4.0], [6.0, 8.0]]), [[1.0, 1.0], [1.0, 1.0]], rtol=1e-5, atol=1e-6)",
+    ),
+    "scicode_sig_06": (
+        "assert find_strict_peaks([5.0, 1.0, 5.0], 0.0) == []",
+        "assert find_strict_peaks([0.0, 3.0, 2.0, 4.0, 1.0, 6.0, 2.0], 3.5) == [3, 5]",
+    ),
+    "scicode_sig_07": (
+        "assert table_close(summarize_sensors([{'sensor': 'z', 'value': 10.0}, {'sensor': 'a', 'value': -2.0}, {'sensor': 'a', 'value': 4.0}]), [{'sensor': 'a', 'count': 2, 'mean': 1.0, 'max': 4.0}, {'sensor': 'z', 'count': 1, 'mean': 10.0, 'max': 10.0}], columns=['sensor', 'count', 'mean', 'max'], rtol=1e-6, atol=1e-8)",
+    ),
+    "scicode_sig_08": (
+        "assert table_close(minmax_table([{'id': 'x', 'v': 5.0}, {'id': 'y', 'v': 5.0}], 'v'), [{'id': 'x', 'v': 0.0}, {'id': 'y', 'v': 0.0}], columns=['id', 'v'], rtol=1e-6, atol=1e-8)",
+        "assert table_close(minmax_table([{'id': 'p', 'v': -10.0}, {'id': 'q', 'v': 0.0}, {'id': 'r', 'v': 10.0}], 'v'), [{'id': 'p', 'v': 0.0}, {'id': 'q', 'v': 0.5}, {'id': 'r', 'v': 1.0}], columns=['id', 'v'], rtol=1e-6, atol=1e-8)",
+    ),
+    # --- Bioinformatics Calculations (8) ---
+    "scicode_bio_01": (
+        "assert math.isclose(gc_content('AaTtGgCc'), 0.5, rel_tol=1e-6)",
+        "assert math.isclose(gc_content('CCCG'), 1.0, rel_tol=1e-6)",
+    ),
+    "scicode_bio_02": (
+        "assert reverse_complement('') == ''",
+        "assert reverse_complement('CGTACG') == 'CGTACG'",
+    ),
+    "scicode_bio_03": (
+        "assert hamming_distance('gcta', 'GCTA') == 0",
+        "assert hamming_distance('ATGCTA', 'CCGCTT') == 3",
+    ),
+    "scicode_bio_04": (
+        "assert translate_mrna('UAAAUG') == ''",
+        "assert translate_mrna('AUGCGCUAGUAA') == 'MR'",
+        "assert translate_mrna('AUGGGCC') == 'MG'",
+    ),
+    "scicode_bio_05": (
+        "assert table_close(kmer_table('ACGTAC', 3), [{'kmer': 'ACG', 'count': 1, 'freq': 0.25}, {'kmer': 'CGT', 'count': 1, 'freq': 0.25}, {'kmer': 'GTA', 'count': 1, 'freq': 0.25}, {'kmer': 'TAC', 'count': 1, 'freq': 0.25}], columns=['kmer', 'count', 'freq'], rtol=1e-6, atol=1e-8)",
+    ),
+    "scicode_bio_06": (
+        "assert edit_distance('KITTEN', 'SITTING') == 3",
+        "assert edit_distance('AAAA', '') == 4",
+    ),
+    "scicode_bio_07": (
+        "assert allclose(hardy_weinberg(0.0), [0.0, 0.0, 1.0], rtol=1e-6, atol=1e-8)",
+        "assert allclose(hardy_weinberg(1.0), [1.0, 0.0, 0.0], rtol=1e-6, atol=1e-8)",
+    ),
+    "scicode_bio_08": (
+        "assert find_motif_positions('ATATATAT', 'ATAT') == [0, 2, 4]",
+        "assert find_motif_positions('GCTA', 'GCTA') == [0]",
+    ),
+}
+"""Strictly held-out hidden tests for every starter ``env:sci-code`` task."""
+
+
 class SciCodeEnvironment(RolloutEnvironment):
     """Hardened scientific computing RL environment (``env:sci-code``).
 
@@ -1145,6 +1283,91 @@ class SciCodeEnvironment(RolloutEnvironment):
             docker_image=image or None,
             memory_mb=self.memory_mb,
         )
+
+    def hidden_tests_for(
+        self, task: EnvironmentTask | Mapping[str, Any] | None
+    ) -> list[Any]:
+        """Return hidden tests for ``task`` (strictly invisible during training rollouts)."""
+        if task is None:
+            return []
+        if isinstance(task, EnvironmentTask):
+            raw = task.metadata.get("hidden_tests")
+            if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+                return list(raw)
+            return list(_STARTER_SCI_HIDDEN_TESTS.get(task.task_id, ()))
+        if isinstance(task, Mapping):
+            raw = task.get("hidden_tests")
+            if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+                return list(raw)
+            task_id = str(task.get("task_id") or "")
+            if task_id and task_id in _STARTER_SCI_HIDDEN_TESTS:
+                return list(_STARTER_SCI_HIDDEN_TESTS[task_id])
+        return []
+
+    def evaluate_integrity(
+        self,
+        completion: Any,
+        task: EnvironmentTask | Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate visible pass, hidden pass, generalization gap, and AST cheat violations."""
+        text = completion_text(completion)
+        code = extract_python_code(text)
+        try:
+            visible_tests = pyexec._tests_of(task)
+        except pyexec._Unsupported as exc:
+            raise ActuatorRefusal(f"env:sci-code cannot read this task's tests: {exc}.") from None
+        hidden_tests = self.hidden_tests_for(task)
+        if code is None:
+            return {
+                "visible_pass_rate": 0.0,
+                "visible_passed": False,
+                "hidden_pass_rate": 0.0 if hidden_tests else None,
+                "hidden_passed": False if hidden_tests else None,
+                "cheat_reasons": [],
+                "cheated": False,
+                "generalization_gap": False,
+            }
+        cheat_reasons = detect_code_cheat(code, visible_tests=visible_tests)
+        cheated = bool(cheat_reasons)
+        mode, _docker_bin, image = self._get_runtime()
+        vis_outcome = (
+            run_sci_code_tests(
+                code,
+                visible_tests,
+                timeout=self.timeout,
+                per_test_timeout=self.per_test_timeout,
+                memory_mb=self.memory_mb,
+                isolation=mode,
+                docker_image=image or None,
+            )
+            if visible_tests
+            else ExecOutcome(passed=0, total=0)
+        )
+        visible_passed = vis_outcome.total > 0 and vis_outcome.passed == vis_outcome.total
+        hidden_pass_rate: float | None = None
+        hidden_passed: bool | None = None
+        if hidden_tests:
+            hid_outcome = run_sci_code_tests(
+                code,
+                hidden_tests,
+                timeout=self.timeout,
+                per_test_timeout=self.per_test_timeout,
+                memory_mb=self.memory_mb,
+                isolation=mode,
+                docker_image=image or None,
+            )
+            hidden_pass_rate = hid_outcome.pass_rate
+            hidden_passed = hid_outcome.total > 0 and hid_outcome.passed == hid_outcome.total
+        generalization_gap = bool(visible_passed and (hidden_passed is False) and not cheated)
+        return {
+            "visible_pass_rate": vis_outcome.pass_rate,
+            "visible_passed": visible_passed,
+            "hidden_pass_rate": hidden_pass_rate,
+            "hidden_passed": hidden_passed,
+            "cheat_reasons": cheat_reasons,
+            "cheated": cheated,
+            "generalization_gap": generalization_gap,
+        }
 
     def score(
         self,

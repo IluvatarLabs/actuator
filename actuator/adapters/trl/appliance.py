@@ -325,7 +325,7 @@ def _normalize_hub_dataset(recipe: ApplianceRecipe, dataset: Any) -> Any:
                 )
         return dataset
 
-    if kind in ("dpo", "orpo", "reward", "kto"):
+    if kind in ("dpo", "orpo", "simpo", "reward", "kto"):
         if {"chosen", "rejected", "prompt"} <= cols:
             first = (
                 dataset.select_columns(["chosen", "rejected", "prompt"])[0]
@@ -585,11 +585,11 @@ def trains_at_default(tokenizer: Any, template: Any, asked: bool) -> bool:
     )
 
 
-_FRAMED_KINDS = ("sft", "distill", "dpo", "kto", "orpo", "grpo", "reward")
+_FRAMED_KINDS = ("sft", "distill", "dpo", "kto", "orpo", "simpo", "grpo", "reward")
 """Every training kind whose text-prompt rows :func:`frames_as_chat` frames as chat turns when the
 model has a chat template (and most prompts do not already carry that template's markup)."""
 
-_ANSWER_KINDS = ("sft", "distill", "dpo", "kto", "orpo", "reward")
+_ANSWER_KINDS = ("sft", "distill", "dpo", "kto", "orpo", "simpo", "reward")
 """The kinds trained on dataset-supplied answers (every kind except GRPO and on-policy
 distillation, which sample answers from prompts alone): the ones whose undeclared
 ``training.enable_thinking`` :func:`thinking_setting` may turn off when none of their answers holds
@@ -1641,6 +1641,10 @@ def refuse_unavailable(recipe: ApplianceRecipe, *, read_hub: bool = True) -> Non
     if read_hub and recipe.trainer_settings.expandable_segments is not None:
         _set_expandable_segments(recipe.trainer_settings.expandable_segments)
     launched_processes(recipe)
+    if recipe.trainer_settings.route_flagged is not None:
+        from actuator.adapters.trl.graft import validate_graft_runtime
+
+        validate_graft_runtime(recipe)
     present = {"cpu": True, "mps": torch.backends.mps.is_available(),
                "cuda": torch.cuda.is_available()}
     for key, device in (
@@ -2222,6 +2226,7 @@ _CONFIGS = {
     "dpo": ("trl", "DPOConfig"),
     "kto": ("trl", "KTOConfig"),
     "orpo": ("trl.experimental.orpo", "ORPOConfig"),
+    "simpo": ("trl.experimental.cpo", "CPOConfig"),
     "grpo": ("trl", "GRPOConfig"),
     "reward": ("trl", "RewardConfig"),
     "circuit_breaker": ("actuator.adapters.trl.circuit_breaker", "CircuitBreakerConfig"),
@@ -2236,7 +2241,12 @@ def _config_class(recipe: ApplianceRecipe) -> Any:
     kind = recipe.transform.kind
     on_policy = kind == "distill" and recipe.trainer_settings.distill_on_policy
     module, name = ("trl", "DistillationConfig") if on_policy else _CONFIGS[kind]
-    return getattr(importlib.import_module(module), name)
+    try:
+        return getattr(importlib.import_module(module), name)
+    except ImportError:
+        if module.startswith("trl.experimental."):
+            return getattr(importlib.import_module("trl"), name)
+        raise
 
 
 def _config_fields(recipe: ApplianceRecipe) -> set[str]:
@@ -2810,7 +2820,7 @@ def build_trainer(
         on_policy = kind == "distill" and bool(settings.distill_on_policy)
         if kind == "dpo":
             trainer = _dpo(recipe, model, tokenizer, dataset, output_dir, budget)
-        elif kind in ("kto", "orpo", "grpo", "reward") or on_policy:
+        elif kind in ("kto", "orpo", "simpo", "grpo", "reward") or on_policy:
             from actuator.adapters.trl.methods import build_method_trainer
 
             select = settings.select_best and not tasks
@@ -3547,6 +3557,24 @@ def _sft(
     switched = route and own
     declared = recipe.training is not None and recipe.training.max_length is not None
     arguments = trainer_arguments(recipe, output_dir, budget)
+    if settings.route_flagged is not None:
+        from actuator.errors import ActuatorRefusal
+
+        if settings.packing or bool(arguments.get("packing")):
+            raise ActuatorRefusal(
+                "GRAFT (--route-flagged) cannot combine with packing=True in SFT.",
+                code="compat_conflict",
+            )
+        if settings.padding_free or switched or bool(arguments.get("padding_free")):
+            raise ActuatorRefusal(
+                "GRAFT (--route-flagged) cannot combine with padding_free=True in SFT.",
+                code="compat_conflict",
+            )
+        if settings.use_liger_kernel or bool(arguments.get("use_liger_kernel")):
+            raise ActuatorRefusal(
+                "GRAFT (--route-flagged) cannot combine with use_liger_kernel=True in SFT.",
+                code="compat_conflict",
+            )
     liger = own and bool(arguments.pop("use_liger_kernel", False))
     if switched:
         arguments.pop("padding_free", None)
@@ -3563,19 +3591,32 @@ def _sft(
         packing=settings.packing,
         assistant_only_loss=False if images else _assistant_only_loss(recipe, tokenizer, dataset),
     )
-    trainer = SFTTrainer(
-        model=model,
-        args=args,
-        train_dataset=dataset,
-        eval_dataset=dev_dataset_for(recipe) if settings.select_best else None,
-        processing_class=tokenizer,
-        peft_config=peft_config_for(recipe, model),
-    )
-    if switched and isinstance(trainer.data_collator, DataCollatorForLanguageModeling):
-        trainer.data_collator.padding_free = True
-        trainer.padding_free = trainer.args.padding_free = True
-    if liger:
-        trainer.actuator_liger_kernel_config = dict(SFT_LIGER_KERNELS)
+    if settings.route_flagged is not None:
+        from actuator.adapters.trl.methods import build_graft_sft_trainer
+
+        trainer = build_graft_sft_trainer(
+            recipe,
+            model,
+            tokenizer,
+            dataset,
+            args,
+            eval_dataset=dev_dataset_for(recipe) if settings.select_best else None,
+        )
+    else:
+        trainer = SFTTrainer(
+            model=model,
+            args=args,
+            train_dataset=dataset,
+            eval_dataset=dev_dataset_for(recipe) if settings.select_best else None,
+            processing_class=tokenizer,
+            peft_config=peft_config_for(recipe, model),
+        )
+    if settings.route_flagged is None:
+        if switched and isinstance(trainer.data_collator, DataCollatorForLanguageModeling):
+            trainer.data_collator.padding_free = True
+            trainer.padding_free = trainer.args.padding_free = True
+        if liger:
+            trainer.actuator_liger_kernel_config = dict(SFT_LIGER_KERNELS)
     return trainer
 
 
@@ -3634,13 +3675,14 @@ def _dpo(
     from trl import DPOConfig, DPOTrainer
 
     from actuator.adapters.loading import loaders
-    from actuator.adapters.trl.methods import peft_config_for
+    from actuator.adapters.trl.methods import dpo_loss_type_kwargs, peft_config_for
     from actuator.recipes.schema import hub_source
 
     settings = recipe.trainer_settings
     beta = DEFAULT_DPO_BETA if settings.beta is None else settings.beta
+    dpo_args = {**trainer_arguments(recipe, output_dir, budget), **dpo_loss_type_kwargs(recipe)}
     args = DPOConfig(
-        **trainer_arguments(recipe, output_dir, budget),
+        **dpo_args,
         max_length=settings.max_length,
         beta=beta,
     )
@@ -4664,6 +4706,14 @@ def _save_single_process_artifact(
         if getattr(trainer, "optimizer", None) is not None:
             trainer.optimizer.state.clear()
         model = merge_lora(model, merged_dtype(recipe))
+
+    from actuator.adapters.trl.graft import fold_graft_branches, has_graft_branches
+
+    if has_graft_branches(model):
+        if getattr(trainer, "optimizer", None) is not None:
+            trainer.optimizer.state.clear()
+        fold_info = fold_graft_branches(model)
+        base["graft_fold"] = fold_info
 
     drop_page_cache(recipe.model, recipe.model_args)
     target = run_dir / "export-native"

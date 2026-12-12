@@ -348,15 +348,15 @@ def _mlx_run_kind(run_dir: str | Path) -> str | None:
 
 
 def trains_to_end(run_dir: str | Path) -> bool:
-    """Whether the run in ``run_dir`` trains a non-SFT method on the mlx engine (DPO, ORPO, GRPO),
-    which never reads :data:`STOP_FILE` (TRL/Actuator engines and MLX SFT runs do), so it trains
-    to its end: its ``recipe.yaml``, which ``actuator train`` writes there and ``actuator resume``
-    reads, names ``training.engine: mlx`` with a method other than ``sft``. The web app offers no
-    stop and keep for such a run."""
+    """Whether the run in ``run_dir`` trains a non-SFT/non-ES method on the mlx engine (DPO, ORPO,
+    GRPO), which never reads :data:`STOP_FILE` (TRL/Actuator engines, MLX SFT, and MLX ES runs all
+    read ``<run>/stop``), so it trains to its end: its ``recipe.yaml``, which ``actuator train``
+    writes there and ``actuator resume`` reads, names ``training.engine: mlx`` with a method other
+    than ``sft`` or ``es``. The web app offers no stop and keep for such a run."""
     kind = _mlx_run_kind(run_dir)
     if kind is None:
         return False
-    return kind != "sft"
+    return kind not in ("sft", "es")
 
 
 def request_stop(run_dir: str | Path) -> Path:
@@ -364,10 +364,10 @@ def request_stop(run_dir: str | Path) -> Path:
     web app's Stop and keep): write :data:`STOP_FILE` there and return its path. Training looks
     for it and stops at the end of the current step, saves the model, and judges it as a finished
     run is judged, so the run ends with a receipt. Supported on TRL/Actuator/Unsloth engines and
-    on Mac MLX SFT runs; refused when ``run_dir`` is not a directory, when the run has already
-    ended (its receipt is written, or the refusal that ended it, ``pipeline.REFUSED_FILE``), or
-    when it trains a non-SFT method (DPO/ORPO/GRPO) on the mlx engine (:func:`trains_to_end`):
-    nothing would read the file."""
+    on Mac MLX SFT and ES runs; refused when ``run_dir`` is not a directory, when the run has
+    already ended (its receipt is written, or the refusal that ended it, ``pipeline.REFUSED_FILE``),
+    or when it trains a non-SFT/non-ES method (DPO/ORPO/GRPO) on the mlx engine
+    (:func:`trains_to_end`): nothing would read the file."""
     from actuator.recipes.pipeline import REFUSED_FILE
 
     run = Path(run_dir)
@@ -392,7 +392,7 @@ def request_stop(run_dir: str | Path) -> Path:
         what = f"{kind.upper()} on this Mac's engine (mlx)" if kind else "this Mac's engine (mlx)"
         raise ActuatorRefusal(
             f"The run in {run} trains {what}, which cannot be stopped and kept (MLX Stop and Keep "
-            f"supports SFT runs only): it trains to its end and is then judged, and "
+            f"supports SFT and ES runs only): it trains to its end and is then judged, and "
             f"`actuator explain {run} --plain` says how it did once it ends. Ctrl-C in its window "
             f"ends it without keeping a model. Nothing was stopped."
         )
@@ -440,6 +440,50 @@ def _validate_vllm_gpu_memory_utilization(recipe: Any) -> float | None:
     return float(gpu_util)
 
 
+def _check_es_gpu_budget(recipe: Any, gpus: int) -> tuple[int, int]:
+    """Validate ES ``num_workers * tp_size`` against ``--gpus`` and return ``(workers, needed)``."""
+    from actuator.recipes.schema import ESSection
+
+    es_cfg = getattr(getattr(recipe, "transform", None), "es", None) or ESSection()
+    tp = int(es_cfg.tp_size)
+    if es_cfg.num_workers is not None:
+        workers = int(es_cfg.num_workers)
+        needed = workers * tp
+        if needed > gpus:
+            raise ActuatorRefusal(
+                f"transform.es.num_workers * tp_size = {workers} * {tp} = {needed} exceeds "
+                f"--gpus {gpus}. Pass --gpus {needed} or lower transform.es.num_workers / tp_size. "
+                "Nothing was run."
+            )
+        return workers, needed
+    needed = tp
+    if needed > gpus:
+        raise ActuatorRefusal(
+            f"transform.es.num_workers * tp_size = 1 * {tp} = {needed} exceeds --gpus {gpus} "
+            f"(transform.es.tp_size={tp}). Pass --gpus {needed} or lower transform.es.tp_size. "
+            "Nothing was run."
+        )
+    return max(1, gpus // tp), needed
+
+
+def _restrict_es_cuda_visibility(gpus: int, *, plain: bool) -> None:
+    """Restrict ``CUDA_VISIBLE_DEVICES`` to the exact first ``gpus`` visible cards for ES."""
+    if inside_launch():
+        return
+    cards = visible_gpus()
+    if not cards:
+        return
+    if gpus == 1:
+        pinned = pin_one_card(plain=plain)
+        if pinned:
+            print(pinned, flush=True)
+        elif os.environ.get("CUDA_VISIBLE_DEVICES") != cards[0][0]:
+            os.environ["CUDA_VISIBLE_DEVICES"] = cards[0][0]
+        return
+    allowed = cards[:gpus]
+    os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(card for card, _ in allowed)
+
+
 def check(
     recipe: Any,
     gpus: int | None,
@@ -458,6 +502,8 @@ def check(
     check_gpus(gpus, fsdp_offload=fsdp_offload)
     _validate_vllm_gpu_memory_utilization(recipe)
     count = 1 if gpus is None else gpus
+    if getattr(getattr(recipe, "transform", None), "kind", None) == "es":
+        _check_es_gpu_budget(recipe, count)
     _refuse_vllm(recipe)
     server = _serves(recipe)
     cards: list[tuple[str, int | None]] = []
@@ -556,6 +602,10 @@ def needs_subprocess(recipe: Any, args: Any) -> bool:
     """
     raw_gpus = getattr(args, "gpus", None)
     gpus = 1 if raw_gpus is None else raw_gpus
+    kind = getattr(getattr(recipe, "transform", None), "kind", None)
+    if kind == "es":
+        # ES manages its own multi-GPU inference worker pool (no accelerate DDP/FSDP2).
+        return _eval_mode_of(recipe, args) == "strict"
     if gpus >= 2:
         return True
     if _serves(recipe):
@@ -611,9 +661,23 @@ def _run_single_process(args: Any, recipe: Any) -> int:
     gpus = 1 if raw_gpus is None else raw_gpus
     offload = bool(getattr(args, "fsdp_offload", False))
     check_gpus(raw_gpus, fsdp_offload=offload)
-    pinned = pin_one_card(plain=plain)
-    if pinned:
-        print(pinned, flush=True)
+    kind = getattr(getattr(recipe, "transform", None), "kind", None)
+    if kind == "es":
+        # ES spawns its own inference worker pool across the exact requested GPUs.
+        from actuator.recipes.schema import ESSection
+
+        resolved_workers, _ = _check_es_gpu_budget(recipe, gpus)
+        es_cfg = recipe.transform.es or ESSection()
+        if es_cfg.num_workers is None:
+            es_cfg = es_cfg.model_copy(update={"num_workers": resolved_workers})
+            recipe = recipe.model_copy(
+                update={"transform": recipe.transform.model_copy(update={"es": es_cfg})}
+            )
+        _restrict_es_cuda_visibility(gpus, plain=plain)
+    else:
+        pinned = pin_one_card(plain=plain)
+        if pinned:
+            print(pinned, flush=True)
 
     # The refusals that need only the recipe and the model's config first (the memory check
     # reads no example), then those that read the examples (rows with images, a chat template's
@@ -695,8 +759,22 @@ def _relaunch(args: Any, recipe: Any) -> int:
     check_gpus(raw_gpus, fsdp_offload=offload)
     overwrite = bool(getattr(args, "overwrite", False))
     eval_mode = _eval_mode_of(recipe, args)
+    is_es = getattr(getattr(recipe, "transform", None), "kind", None) == "es"
+    es_resolved_workers: int | None = None
+    if is_es:
+        from actuator.recipes.schema import ESSection
+
+        es_resolved_workers, _ = _check_es_gpu_budget(recipe, gpus)
+        es_cfg = recipe.transform.es or ESSection()
+        if es_cfg.num_workers is None:
+            es_cfg = es_cfg.model_copy(update={"num_workers": es_resolved_workers})
+            recipe = recipe.model_copy(
+                update={"transform": recipe.transform.model_copy(update={"es": es_cfg})}
+            )
     server = _serves(recipe)
-    if gpus == 1 and not server:
+    if is_es:
+        _restrict_es_cuda_visibility(gpus, plain=plain)
+    elif gpus == 1 and not server:
         # Before `check`, whose vLLM check may be the first to start CUDA.
         pinned = pin_one_card(plain=plain)
         if pinned:
@@ -712,7 +790,7 @@ def _relaunch(args: Any, recipe: Any) -> int:
     if server:
         _refuse_taken_port()
     train_on = (cards[:-1] if server else cards)[:gpus]
-    if len(train_on) < len(cards):
+    if train_on and (len(train_on) < len(cards) or is_es):
         os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(card for card, _ in train_on)
 
     target_root = Path(args.out or recipe.report)
@@ -740,7 +818,9 @@ def _relaunch(args: Any, recipe: Any) -> int:
     (run_dir / refused_file).unlink(missing_ok=True)
     log = run_dir / TRAINING_LOG if plain else None
     config = (
-        _accelerate_config(recipe, train_on, offload=offload, plain=plain) if gpus > 1 else None
+        _accelerate_config(recipe, train_on, offload=offload, plain=plain)
+        if (gpus > 1 and not is_es)
+        else None
     )
 
     if eval_mode != "none" and hasattr(pipeline, "measure_reference"):
@@ -767,7 +847,7 @@ def _relaunch(args: Any, recipe: Any) -> int:
             pipeline.download_phase(recipe, run_dir)
     argv = _run_argv(args, recipe)
     unsloth = recipe.trainer_settings.engine == "unsloth"
-    if gpus > 1:
+    if gpus > 1 and not is_es:
         command = [sys.executable, "-m", "accelerate.commands.launch", "--num_processes"]
         command += [str(gpus), "--config_file", str(config)]
         if recipe.trainer_settings.dtype is not None:
@@ -788,6 +868,15 @@ def _relaunch(args: Any, recipe: Any) -> int:
         getattr(pipeline, "TRAINING_STAGE_ENV", "ACTUATOR_TRAINING_STAGE"): str(run_dir),
         **(
             {
+                getattr(pipeline, "ES_NUM_WORKERS_ENV", "ACTUATOR_ES_NUM_WORKERS"): str(
+                    es_resolved_workers
+                )
+            }
+            if is_es and es_resolved_workers is not None
+            else {}
+        ),
+        **(
+            {
                 getattr(pipeline, "ORIGINAL_SOURCES_ENV", "ACTUATOR_ORIGINAL_SOURCES"): json.dumps(
                     original_sources, sort_keys=True
                 )
@@ -800,7 +889,7 @@ def _relaunch(args: Any, recipe: Any) -> int:
     }
     if log is not None:
         env.setdefault("PYTHONUNBUFFERED", "1")
-    if gpus > 1 and not any(name in env for name in RECORDER_SIZE):
+    if gpus > 1 and not is_es and not any(name in env for name in RECORDER_SIZE):
         env[RECORDER_SIZE[0]] = "0"
     if unsloth:
         from actuator.adapters.trl.unsloth import standby
@@ -830,7 +919,7 @@ def _relaunch(args: Any, recipe: Any) -> int:
                     command,
                     env=env,
                     log=log,
-                    alone=gpus > 1,
+                    alone=gpus > 1 and not is_es,
                     showing=shown,
                     stopping=labelled("Stopping", [stopping])[0],
                     said=said,
@@ -937,6 +1026,8 @@ def _refuse_before_spending(recipe: Any, args: Any) -> None:
         refuse_engine = getattr(_mod, "refuse_unavailable_engine", None)
         if refuse_engine is not None:
             refuse_engine(recipe)
+    if getattr(getattr(recipe, "transform", None), "kind", None) == "es":
+        return  # ES uses its own inference workers; refuse_unavailable_engine checked it above
     if getattr(getattr(recipe, "transform", None), "backend", "trl") != "trl":
         return
     if importlib.util.find_spec("torch") is None or importlib.util.find_spec("trl") is None:

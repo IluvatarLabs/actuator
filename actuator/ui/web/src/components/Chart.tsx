@@ -243,6 +243,15 @@ const MEASURE_WORDS: Record<string, string> = {
   tokens_per_second: "Speed (tokens a second)",
   memory_gib: "Memory (GiB)",
   reward: "Reward",
+  reward_mean: "Mean reward",
+  reward_std: "Reward spread (std)",
+  reward_min: "Minimum reward",
+  reward_max: "Maximum reward",
+  eval_reward: "Eval reward",
+  gen_len_mean: "Mean answer length (tokens)",
+  zero_variance_steps: "Zero-variance skipped",
+  zero_var_skipped: "Zero-variance skipped",
+  total_rollouts: "Total rollouts",
 };
 
 export function measurementName(key: string): string {

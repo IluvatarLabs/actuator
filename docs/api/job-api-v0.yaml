@@ -1,9 +1,10 @@
+# Generated from FastAPI (actuator.server.api:create_app) — do not hand-edit paths.
 openapi: 3.1.0
 info:
   title: Actuator Job API
   description: 'Local and remote-attachable API for Actuator Studio: in-process recipe preview, validation, hardware
-    diagnostics, real-time SSE job streaming, multipart binary uploads, warm adapter-toggled Compare Chat, and
-    1-click add-on installation.
+    diagnostics, real-time SSE job streaming, multipart binary uploads, warm adapter-toggled Compare Chat, and 1-click
+    add-on installation.
 
 
     **Job summary.** Every listing and stream of a job (`GET /v0/jobs`, `GET /v0/jobs/{job_id}`, `POST /v0/jobs`,
@@ -11,14 +12,14 @@ info:
     with:
 
 
-    - `outcome`: the held-back verdict of the run''s record, `better`, `same`, `worse`, `no_change`, `too_few`
-    (fewer than 5 rows held back, so no result could be told apart from chance), `generation_warning` (also when
-    the record''s gate saw answers that do not end properly and there is no held-back comparison) or `nothing_compared`;
-    a pipeline''s, `completed`; a search''s, its record''s result: `qualified`, `not_qualified`, `indeterminate`
-    or `failed`; a conversion''s (`convert`), `passed` (every check it ran passed) or `blocked` (`blocked_by`
-    lists the checks that held its model back: `chat`, `long_context`, `verdict`); `unverified` when the record
-    does not verify (a file it rests on changed after the run wrote it, or the record cannot be read); `null`
-    until the job has finished, or where it wrote no run record.
+    - `outcome`: the held-back verdict of the run''s record, `better`, `same`, `worse`, `no_change`, `too_few` (fewer
+    than 5 rows held back, so no result could be told apart from chance), `generation_warning` (also when the record''s
+    gate saw answers that do not end properly and there is no held-back comparison) or `nothing_compared`; a pipeline''s,
+    `completed`; a search''s, its record''s result: `qualified`, `not_qualified`, `indeterminate` or `failed`; a
+    conversion''s (`convert`), `passed` (every check it ran passed) or `blocked` (`blocked_by` lists the checks
+    that held its model back: `chat`, `long_context`, `verdict`); `unverified` when the record does not verify (a
+    file it rests on changed after the run wrote it, or the record cannot be read); `null` until the job has finished,
+    or where it wrote no run record.
 
     - `ended`: `null` while queued or running; else `completed`, `stopped` (Stop and Keep), `cancelled`, `refused`
     (the command refused before its run began, and wrote why: it logged no step and started no phase but a download
@@ -27,24 +28,24 @@ info:
     saved its place and can be resumed in place, `POST /v0/jobs/{job_id}/resume`).
 
     - `stopped_at`: where a job that `failed` after its run began, or was `stopped` and kept, stopped, `{"phase",
-    "step", "total_steps"}`: the phase it was in (`download`, `measure_original`, `train`, `measure_trained`,
-    `save`, `export`; `null` where it stopped between phases) and its last logged step and planned steps, each
-    `null` where it did not record it; `null` otherwise; a conversion''s, for one that ended before its checks
-    did, adds `convert` (as in `progress`), its `phase` the stage or check it was in. Why a failed job stopped
-    is its refusal record (`GET /v0/jobs/{job_id}/documents`), where it wrote one.
+    "step", "total_steps"}`: the phase it was in (`download`, `measure_original`, `train`, `measure_trained`, `save`,
+    `export`; `null` where it stopped between phases) and its last logged step and planned steps, each `null` where
+    it did not record it; `null` otherwise; a conversion''s, for one that ended before its checks did, adds `convert`
+    (as in `progress`), its `phase` the stage or check it was in. Why a failed job stopped is its refusal record
+    (`GET /v0/jobs/{job_id}/documents`), where it wrote one.
 
-    - `model`: `true` when the job ended (`completed` or `stopped`) keeping a model, the one chat, export and
-    judging use: a run''s, the folder its record names (its export, or what its gate held back); a search''s,
-    its chosen try''s export; a merge''s, refusal removal''s, rotation''s, pruning''s, or pipeline''s, the model
-    it wrote; a conversion''s, the model it rebuilt once its checks have reported (held back from export where
-    one blocked it); `false` otherwise.
+    - `model`: `true` when the job ended (`completed` or `stopped`) keeping a model, the one chat, export and judging
+    use: a run''s, the folder its record names (its export, or what its gate held back); a search''s, its chosen
+    try''s export; a merge''s, refusal removal''s, rotation''s, pruning''s, or pipeline''s, the model it wrote;
+    a conversion''s, the model it rebuilt once its checks have reported (held back from export where one blocked
+    it); `false` otherwise.
 
     - `model_adapter`: `true` when that model is a LoRA adapter alone (no `config.json` of its own), which a pipeline
     merges onto its original (a `merge` stage) before it shrinks it; `false` otherwise.
 
     - `counts`: `{"n", "better", "same", "worse", "held_back"}`, the held-back rows of the verified record that
-    were judged (`n`) and how they came out, and how many the run held back (`held_back`, more than `n` when a
-    fixed sample of them was judged; `null` when the record does not say); `null` otherwise.
+    were judged (`n`) and how they came out, and how many the run held back (`held_back`, more than `n` when a fixed
+    sample of them was judged; `null` when the record does not say); `null` otherwise.
 
     - `progress`: a running job''s `{"step", "total_steps", "fraction", "loss", "eta_seconds", "phase", "download"}`
     from the rows it logged, each `null` until logged (`eta_seconds` is the run''s own estimate from its measured
@@ -53,115 +54,117 @@ info:
     `save` or `export`; a refusal removal that logs tries rather than steps has `step` and `total_steps` as the
     try it reached and the tries planned, and `phase` `search`, `save` or `measure_trained`); `download` is `{"bytes_done",
     "bytes_total"}` while the run is getting its model (the newest phase it started is `download`), `bytes_total`
-    `0` where nothing was counted (all of it already on this computer, or before the first count), and `null`
-    otherwise; `null` when not running. A conversion''s adds `convert`: its stages (`plan`), the stage it is in,
-    its tokens, speed, memory, time left for the stage and the whole run, and the check it is running (`checking`);
-    its `fraction` is of every stage''s tokens and its `step` the stage''s.
+    `0` where nothing was counted (all of it already on this computer, or before the first count), and `null` otherwise;
+    `null` when not running. Reward-driven backprop-free runs (such as Evolution Strategies, where `loss` is `null`)
+    also include logged reward progress fields when present: `reward_mean`, `reward_std`, `reward_min`, `reward_max`,
+    `gen_len_mean`, `zero_variance_steps`, `eval_reward`, and `total_rollouts`. A conversion''s adds `convert`:
+    its stages (`plan`), the stage it is in, its tokens, speed, memory, time left for the stage and the whole run,
+    and the check it is running (`checking`); its `fraction` is of every stage''s tokens and its `step` the stage''s.
 
-    - `artifact`: a completed export''s `{"path", "size_bytes"}` (its one GGUF file, else the folder it wrote;
-    `GET /v0/jobs/{job_id}/artifact` downloads it, a folder as one `.zip`), or a completed pipeline''s (or its
-    `resume`''s) last artifact as its verified receipt names it (`final_artifact`: the smaller copy, or the model
-    it ended on); absent otherwise.
+    - `artifact`: a completed export''s `{"path", "size_bytes"}` (its one GGUF file, else the folder it wrote; `GET
+    /v0/jobs/{job_id}/artifact` downloads it, a folder as one `.zip`), or a completed pipeline''s (or its `resume`''s)
+    last artifact as its verified receipt names it (`final_artifact`: the smaller copy, or the model it ended on);
+    absent otherwise.
 
     - `resumable`: `true` when a training run''s or pipeline''s job has ended and `actuator resume` would resume
     it now (a training run wrote its recipe, has no receipt, and holds a checkpoint written in full; a pipeline
     wrote `pipeline.yaml` without a completed receipt), so a `resume` job with `job` set to it starts; for a conversion,
-    when it ended before its checks reported with a place saved, so `POST /v0/jobs/{job_id}/resume` carries it
-    on in place; `false` otherwise. A `resume` job for a run that cannot resume is refused, saying why, before
-    any process starts. `resume_step`: the training step of the checkpoint it would resume from, where the checkpoint''s
+    when it ended before its checks reported with a place saved, so `POST /v0/jobs/{job_id}/resume` carries it on
+    in place; `false` otherwise. A `resume` job for a run that cannot resume is refused, saying why, before any
+    process starts. `resume_step`: the training step of the checkpoint it would resume from, where the checkpoint''s
     name says it (`checkpoint-50`); `null` otherwise.
 
     - `cancel_requested`: `true` from the moment a cancel of a running job is accepted until the job has finished
-    (its process is being ended; `ended` then says how it ended), as `stop_requested` is `true` once Stop and
-    Keep is accepted; absent otherwise. Each is sent at once, in `job.updated` and the job stream''s `status`.
+    (its process is being ended; `ended` then says how it ended), as `stop_requested` is `true` once Stop and Keep
+    is accepted; absent otherwise. Each is sent at once, in `job.updated` and the job stream''s `status`.
 
     - `run_number`: the run''s number in its project, `Run 3`, given when the job is created and never changed:
     one more than the highest that project has ever given, so a number is never given twice, after a run is removed
-    or the server restarts (runs recorded before numbers were kept were numbered once, in the order they were
-    made). Set for every kind a project lists as a run (`train`, `recipe`, `pipeline`, `resume`, `search`, `eval`,
-    `merge`, `abliterate`, `convert`, `steer`, `compress-rotate`, `compress-prune`); `null` for the jobs made
-    on a run (`export`, `push`, `diff`, `generate`, `data-validate`, `data-split`, `data-filter`).
+    or the server restarts (runs recorded before numbers were kept were numbered once, in the order they were made).
+    Set for every kind a project lists as a run (`train`, `recipe`, `pipeline`, `resume`, `search`, `eval`, `merge`,
+    `abliterate`, `convert`, `steer`, `compress-rotate`, `compress-prune`); `null` for the jobs made on a run (`export`,
+    `push`, `diff`, `generate`, `data-validate`, `data-split`, `data-filter`).
 
     - `trains_to_end`: `true` while a training run (`train`, `recipe`, `resume`) runs on a Mac engine method that
-    does not read Stop and Keep (such as DPO, ORPO, or GRPO on MLX; MLX SFT supports Stop and Keep and Resume),
+    does not read Stop and Keep (such as DPO, ORPO, or GRPO on MLX; MLX SFT and ES support Stop and Keep and Resume),
     so it trains to its end (`POST /v0/jobs/{job_id}/stop` is refused for it); absent otherwise.
 
-    - Optional audit summaries (`safety_audit`, `epistemic`, `redteam`, `surgery`): concise aggregate summaries
-    attached from a verified `receipt.json` only when present (never raw red-team transcripts).
+    - Optional audit and training summaries (`safety_audit`, `epistemic`, `redteam`, `surgery`, `training_summary`):
+    concise aggregate summaries attached from a verified `receipt.json` only when present (never raw red-team transcripts).
 
 
     **A run outlives its server.** A job''s process keeps running when its server stops without ending it (killed,
-    or crashed), and the next server on the same folder takes it up: it is `running`, with its `progress`, can
-    be stopped and kept or cancelled, and ends as it ends. A job is `lost` only where its process had ended when
-    the next server looked, leaving no exit code, or where a process of it could not be ended; one that ended
-    with its code is finished with that code, at the time it ended. A process is taken up, or signalled, only
-    when it is the job''s own: its start time (and on Linux the boot) are the ones recorded, and its command line
-    names Actuator''s job runner and the job''s own id. On Linux and macOS a job''s training never outlives the
-    job''s process unseen: when that process is ended from outside (a person, or the system for lack of memory),
-    what it started is ended too, the job ends `failed` (or `lost`, for a job taken up) and its log says how it
-    was ended. On Windows Actuator does not yet end what such a process started: its training can go on until
-    it ends by itself, and the job ends `failed` (or `lost`, for a job taken up). Cancel ends the job''s process
-    and everything it started (on Windows only while that process still runs), and on Linux and macOS a job reads
-    `cancelled` only once nothing of it runs.
+    or crashed), and the next server on the same folder takes it up: it is `running`, with its `progress`, can be
+    stopped and kept or cancelled, and ends as it ends. A job is `lost` only where its process had ended when the
+    next server looked, leaving no exit code, or where a process of it could not be ended; one that ended with its
+    code is finished with that code, at the time it ended. A process is taken up, or signalled, only when it is
+    the job''s own: its start time (and on Linux the boot) are the ones recorded, and its command line names Actuator''s
+    job runner and the job''s own id. On Linux and macOS a job''s training never outlives the job''s process unseen:
+    when that process is ended from outside (a person, or the system for lack of memory), what it started is ended
+    too, the job ends `failed` (or `lost`, for a job taken up) and its log says how it was ended. On Windows Actuator
+    does not yet end what such a process started: its training can go on until it ends by itself, and the job ends
+    `failed` (or `lost`, for a job taken up). Cancel ends the job''s process and everything it started (on Windows
+    only while that process still runs), and on Linux and macOS a job reads `cancelled` only once nothing of it
+    runs.
 
 
-    **Refusals.** A refused request answers 400 with `{"error": {"code", "reason"}, "refusal"}`. `code` is the
-    refusal''s own: `out_of_memory`, `gated_model`, `hub_denied`, `hub_unreachable`, `offline_missing`, `disk_full`,
-    `columns_unknown`, `reward_needed`, `no_chat_template`, `export_tools_missing`, `ollama_missing`, `ollama_name_taken`
-    (Ollama already has a model of the name asked for, facts `{"names"}`), `ollama_name_invalid` (a name Ollama
-    does not take, facts `{"name"}`), `engine_missing`, `engine_unavailable` (an engine this computer cannot run
-    at all), `addon_missing` (an add-on other than the engine), `model_unsupported` (a model that cannot train
-    the examples or answer as asked), `model_parts_unsupported` (a model with picture or sound parts beside its
-    language model, which the Mac engine cannot train; facts `{"model", "parts"}`, each part `vision` or `audio`),
-    `chat_busy`, `no_model`, `images_unsupported`, `images_in_compare`, `image_unreadable`, `no_original_model`,
-    `thinking_unsupported`, `conversation_full`, `canary_unscored` (a requested canary, safety, or epistemic check
-    cannot run while evaluation is turned off or set to a mode that does not score it), `steering_invalid` (invalid
-    steering strength, incompatible steering vector dimensions, or a steering artifact outside the server''s runs
-    directory), `setting_unknown` (a job request holding a field its kind does not take, facts `{"kind", "settings"}`),
-    `budget_infeasible` (target VRAM below physical floor), `calibration_eval_overlap` (calibration and evaluation
-    data resolve to the same source), `compat_conflict` (incompatible block options or artifact types), `order_violation`
-    (pipeline stages declared in an invalid sequence), `hardware_unsupported` (target runtime or precision requires
-    hardware this computer does not have), or `refused` for any other. `refusal`, present where the refusal says
-    more, is its record `{"schema": "actuator.refusal/v1", "code", "message", "facts", "remedies", "plain"}`:
-    `message` is the command line''s sentence; `plain`, present for every code but `refused`, is one sentence
-    for a person using the app, made from the code and facts alone, naming no flag, command, library or file path,
-    and no setting key but the one a `setting_unknown` refusal is about. Each remedy is one of `{"recipe": NAME}`,
-    `{"set": {KEY: VALUE}}`, `{"choose": "model" | "data" | "reward"}`, `{"command": "..."}` or `{"addon": NAME}`
-    (install that add-on: `POST /v0/addons/NAME/install`), an add-on named only where installing it makes the
-    thing work on this computer. A chat stream''s `error` event carries `{"code", "reason"}` and the same `plain`,
-    said of a chat. A job request with a field its kind does not take is refused, naming the field and `GET /v0/jobs/options?kind=KIND`,
-    which lists the ones it takes. What an add-on installs is named by that add-on where something needs it: `merge`
-    (model merging, and a recipe''s `merge_back`), `heretic` (opt-in external refusal removal backend), `science`
-    (symbolic math, unit conversion, chemistry, and scientific computation verifiers: SymPy, Pint, RDKit, SciPy),
-    `vllm-export` (vLLM quantization, kept in its own environment), `vllm` (vLLM itself, which the check of a
-    copy made for vLLM runs in; Linux only), `unsloth` (the Unsloth engine), and `engine` for the Hugging Face
-    sign-in, Hub datasets, lm-eval''s benchmarks and llama.cpp''s tools (GGUF and Ollama exports, on Linux and
-    Apple Silicon Macs, where Actuator fetches them; Actuator does not fetch the export tools on Windows yet,
-    so adding to Ollama and saving the one file are not offered there, and the refusal says so and names no add-on:
-    make the file in WSL). A GGUF export downloads llama.cpp''s tools itself the first time it needs them; `export_tools_missing`
-    has facts `{"tool", "path", "published", "offline"}`, and `error` where that download failed. `offline_missing`
-    has facts `{"variable", "set_in": "Settings"}` when Offline was turned on in Actuator''s settings.
+    **Refusals.** A refused request answers 400 with `{"error": {"code", "reason"}, "refusal"}`. `code` is the refusal''s
+    own: `out_of_memory`, `gated_model`, `hub_denied`, `hub_unreachable`, `offline_missing`, `disk_full`, `columns_unknown`,
+    `reward_needed`, `no_chat_template`, `export_tools_missing`, `ollama_missing`, `ollama_name_taken` (Ollama already
+    has a model of the name asked for, facts `{"names"}`), `ollama_name_invalid` (a name Ollama does not take, facts
+    `{"name"}`), `engine_missing`, `engine_unavailable` (an engine this computer cannot run at all), `addon_missing`
+    (an add-on other than the engine), `model_unsupported` (a model that cannot train the examples or answer as
+    asked), `model_parts_unsupported` (a model with picture or sound parts beside its language model, which the
+    Mac engine cannot train; facts `{"model", "parts"}`, each part `vision` or `audio`), `chat_busy`, `no_model`,
+    `images_unsupported`, `images_in_compare`, `image_unreadable`, `no_original_model`, `thinking_unsupported`,
+    `conversation_full`, `canary_unscored` (a requested canary, safety, or epistemic check cannot run while evaluation
+    is turned off or set to a mode that does not score it), `steering_invalid` (invalid steering strength, incompatible
+    steering vector dimensions, or a steering artifact outside the server''s runs directory), `setting_unknown`
+    (a job request holding a field its kind does not take, facts `{"kind", "settings"}`), `budget_infeasible` (target
+    VRAM below physical floor), `calibration_eval_overlap` (calibration and evaluation data resolve to the same
+    source), `compat_conflict` (incompatible block options or artifact types), `order_violation` (pipeline stages
+    declared in an invalid sequence), `hardware_unsupported` (target runtime or precision requires hardware this
+    computer does not have), or `refused` for any other. `refusal`, present where the refusal says more, is its
+    record `{"schema": "actuator.refusal/v1", "code", "message", "facts", "remedies", "plain"}`: `message` is the
+    command line''s sentence; `plain`, present for every code but `refused`, is one sentence for a person using
+    the app, made from the code and facts alone, naming no flag, command, library or file path, and no setting key
+    but the one a `setting_unknown` refusal is about. Each remedy is one of `{"recipe": NAME}`, `{"set": {KEY: VALUE}}`,
+    `{"choose": "model" | "data" | "reward"}`, `{"command": "..."}` or `{"addon": NAME}` (install that add-on: `POST
+    /v0/addons/NAME/install`), an add-on named only where installing it makes the thing work on this computer. A
+    chat stream''s `error` event carries `{"code", "reason"}` and the same `plain`, said of a chat. A job request
+    with a field its kind does not take is refused, naming the field and `GET /v0/jobs/options?kind=KIND`, which
+    lists the ones it takes. What an add-on installs is named by that add-on where something needs it: `merge` (model
+    merging, and a recipe''s `merge_back`), `heretic` (opt-in external refusal removal backend), `science` (symbolic
+    math, unit conversion, chemistry, and scientific computation verifiers: SymPy, Pint, RDKit, SciPy), `vllm-export`
+    (vLLM quantization, kept in its own environment), `vllm` (vLLM itself, which the check of a copy made for vLLM
+    runs in; Linux only), `unsloth` (the Unsloth engine), and `engine` for the Hugging Face sign-in, Hub datasets,
+    lm-eval''s benchmarks and llama.cpp''s tools (GGUF and Ollama exports, on Linux and Apple Silicon Macs, where
+    Actuator fetches them; Actuator does not fetch the export tools on Windows yet, so adding to Ollama and saving
+    the one file are not offered there, and the refusal says so and names no add-on: make the file in WSL). A GGUF
+    export downloads llama.cpp''s tools itself the first time it needs them; `export_tools_missing` has facts `{"tool",
+    "path", "published", "offline"}`, and `error` where that download failed. `offline_missing` has facts `{"variable",
+    "set_in": "Settings"}` when Offline was turned on in Actuator''s settings.
 
 
     **Learned facts.** What the server learns from the network (the default model of `GET /v0/models`, the listed
     models'' fit and the default model in `GET /v0/doctor` (`models`, `default_model`), a named model''s Hub metadata
-    for `POST /v0/train/preview`, and the training engine''s `download_bytes` in `GET /v0/addons`) is learned
-    off the request, once, and kept: a request waits at most two seconds for it and is otherwise answered with
-    `null` in its place (unknown), and `GET /v0/events` sends `models.changed` or `addons.changed` (`{"type",
-    "at"}`) when it arrives, so the screen asks again. With Offline on, the network is not asked.
+    for `POST /v0/train/preview`, and the training engine''s `download_bytes` in `GET /v0/addons`) is learned off
+    the request, once, and kept: a request waits at most two seconds for it and is otherwise answered with `null`
+    in its place (unknown), and `GET /v0/events` sends `models.changed` or `addons.changed` (`{"type", "at"}`) when
+    it arrives, so the screen asks again. With Offline on, the network is not asked.
 
 
-    **The training engine** is the add-on `engine` (`GET /v0/addons`). Where it is not installed, each request
-    that needs it is refused before any process starts, with code `engine_missing`, facts `{"engine", "for"}`
-    and remedies `[{"addon": "engine"}, {"command": "pip install ..."}]` (pip''s line for the extras this computer''s
-    engine needs, in the form of the README''s install line): every run (`recipe`, `pipeline`, `train`, `resume`,
-    `search`), `eval`, `merge`, `abliterate`, `convert`, `steer`, `diff`, `data-filter`, every `export` but the
-    adapter''s, `data-validate` with a `model`, `generate` with the `transformers` backend, the training preview,
-    chat, and the Hugging Face sign-in and Hub search (`/v0/hub/*`). `actuator train` refuses the same way. The
-    add-on''s `ready` is `true` where training can run, even when the add-on is not wholly installed (llama.cpp''s
-    tools, or a library only some features use, still to install); a part still missing is refused where it is
-    needed, naming the add-on.'
-  version: 0.3.0
+    **The training engine** is the add-on `engine` (`GET /v0/addons`). Where it is not installed, each request that
+    needs it is refused before any process starts, with code `engine_missing`, facts `{"engine", "for"}` and remedies
+    `[{"addon": "engine"}, {"command": "pip install ..."}]` (pip''s line for the extras this computer''s engine
+    needs, in the form of the README''s install line): every run (`recipe`, `pipeline`, `train`, `resume`, `search`),
+    `eval`, `merge`, `abliterate`, `convert`, `steer`, `diff`, `data-filter`, every `export` but the adapter''s,
+    `data-validate` with a `model`, `generate` with the `transformers` backend, the training preview, chat, and
+    the Hugging Face sign-in and Hub search (`/v0/hub/*`). `actuator train` refuses the same way. The add-on''s
+    `ready` is `true` where training can run, even when the add-on is not wholly installed (llama.cpp''s tools,
+    or a library only some features use, still to install); a part still missing is refused where it is needed,
+    naming the add-on.'
+  version: 0.3.1
 paths:
   /v0/version:
     get:
@@ -284,6 +287,23 @@ paths:
           content:
             application/json:
               schema: {}
+  /v0/providers/clis:
+    get:
+      tags:
+      - System
+      summary: Get Providers Clis
+      description: 'Detect installed local subscription CLIs (Claude, Codex, Antigravity, Gemini, OpenCode,
+
+        etc.) alongside BYO API provider status (presence-only, never leaking keys) and recommended
+
+        local judge models.'
+      operationId: get_providers_clis_v0_providers_clis_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
   /v0/validate:
     post:
       tags:
@@ -371,7 +391,13 @@ paths:
 
         ``POST /v0/jobs`` (kind ``train``) and ``POST /v0/train/preview`` take each by its ``name``.
 
-        ``goal`` adds ``choice_words``: each choice in plain words. ``environments`` lists the
+        ``goal`` adds ``choice_words``: each choice in plain words (including ``es`` for
+
+        Evolution Strategies, paired with ``es_population``, ``es_sigma``, ``es_alpha``,
+
+        ``es_antithetic``, ``es_lora``, ``es_backend``, ``es_master_weights``, ``es_batch_size``,
+
+        ``es_reward_shaping``, and ``es_max_tokens``). ``environments`` lists the
 
         built-in environments a run learns in by trying tasks a checker scores (``actuator train
 
@@ -496,8 +522,7 @@ paths:
       tags:
       - Projects
       summary: Get Projects
-      description: 'The projects, newest active first: ``{"projects": [{..., "job_ids", "jobs"}]}``. ``jobs``
-        is
+      description: 'The projects, newest active first: ``{"projects": [{..., "job_ids", "jobs"}]}``. ``jobs`` is
 
         the project''s jobs, newest first, each a job summary (see the API description).'
       operationId: get_projects_v0_projects_get
@@ -599,8 +624,8 @@ paths:
 
         model directories, single ``.gguf`` files, or Hugging Face Hub IDs. ``export``, ``push``,
 
-        ``eval`` and ``diff`` take ``job``, a finished job''s id, in place of ``artifact``: the model that job
-        saved; an ``eval`` given
+        ``eval`` and ``diff`` take ``job``, a finished job''s id, in place of ``artifact``: the model that job saved;
+        an ``eval`` given
 
         ``job`` and no ``against`` judges it against the model its run started from (refused with
 
@@ -788,7 +813,7 @@ paths:
 
         cancel it instead), for a job that trains no single model, and for a Mac engine run whose
 
-        method trains to its end without Stop and Keep (``trains_to_end``; MLX SFT supports Stop
+        method trains to its end without Stop and Keep (``trains_to_end``; MLX SFT and ES support Stop
 
         and Keep). Asked once training has ended (the run is judging or saving
 
@@ -1048,8 +1073,8 @@ paths:
 
         its model back: nothing is offered, and ``reason`` names the checks); ``unverified`` (the
 
-        run''s record does not verify, so nothing is offered); or ``no_model`` (unfinished, or no model kept).
-        ``reason`` is
+        run''s record does not verify, so nothing is offered); or ``no_model`` (unfinished, or no model kept). ``reason``
+        is
 
         sentences, in plain words, on every state: on a held run the gate''s; then, where a way out
 
@@ -1918,7 +1943,6 @@ components:
       properties:
         file:
           type: string
-          format: binary
           contentMediaType: application/octet-stream
           title: File
         project:
@@ -1968,8 +1992,8 @@ components:
     PipelineReceipt:
       title: PipelineReceipt
       type: object
-      description: Sealed multi-stage pipeline receipt (`actuator.pipeline/v1`) written to `receipt.json` upon
-        completing a linear pipeline recipe.
+      description: Sealed multi-stage pipeline receipt (`actuator.pipeline/v1`) written to `receipt.json` upon completing
+        a linear pipeline recipe.
       required:
       - schema
       - model

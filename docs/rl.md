@@ -183,3 +183,14 @@ control:
 (Zero-advantage row dropping is built directly into `ActuatorGRPOTrainer`, and `AdvRangeGate` dynamic oversampling is built into `AsyncAgenticGRPOTrainer` — no separate `control:` block is needed for them.)
 
 For full RL examples, see [recipes/catalog/rl/](../recipes/catalog/README.md#reinforcement-learning--agentic-training-rl) and Notebooks [07](../notebooks/07-grpo-reasoning-gsm8k.ipynb) and [08](../notebooks/08-grpo-tool-calling.ipynb).
+
+---
+
+## 8. Alternative: Backpropagation-Free Evolution Strategies (`--goal es`)
+
+Want to train **full-parameter 7B models on a single 24 GB GPU**, run native RL on **Apple Silicon MLX**, or optimize black-box and sparse rewards without policy-gradient reward hacking? Actuator also includes **Evolution Strategies** (`--goal es` / `transform.kind: es`), which shares the exact same `env:*`, `vf:*`, `harbor:`, `judge:`, and `FILE.py:FUNCTION` reward ecosystem as GRPO:
+
+- **Choose GRPO** for fast single-GPU LoRA/QLoRA RL and dense token-level credit assignment.
+- **Choose Evolution Strategies** when you want inference-only VRAM (full-parameter RL with no backward pass or GPU optimizer states), near-linear zero-Ray multi-GPU scaling, or stronger resistance to reward hacking.
+
+See the [Evolution Strategies Guide](es.md) and starter recipes in [recipes/catalog/rl/es-math-7b-24gb.yaml](../recipes/catalog/rl/es-math-7b-24gb.yaml), [es-countdown-3b.yaml](../recipes/catalog/rl/es-countdown-3b.yaml), and [es-mac-mlx-4b.yaml](../recipes/catalog/rl/es-mac-mlx-4b.yaml).
