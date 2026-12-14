@@ -1,4 +1,4 @@
-"""``actuator compress {rotate|prune|prune-gguf|slice-mlp|trim-vocab}``, in the CLI's registration shape.
+"""``actuator compress {rotate|prune|prune-gguf|slice-mlp|trim-vocab|recover|draft-head|search}``.
 
 ``COMMAND``/``HELP``/``add_arguments``/``run`` are what ``actuator/cli/_main.py`` registers
 under ``More commands``, keeping the 10 primary verbs unchanged.
@@ -15,6 +15,12 @@ Subcommands:
   judged against the unpruned source GGUF via :mod:`actuator.compress.structural_judge`.
 * ``trim-vocab``: pure-GGUF Rule-P BPE vocabulary trimming (byte-exact copy of kept
   quantized rows; dropped vocabulary entries cannot be generated on off-domain text).
+* ``recover``: training-free clean-room EoRA recovery LoRA adapter for dense
+  ``compressed-tensors`` checkpoints against their 16-bit reference.
+* ``draft-head``: speculative draft-head training (EAGLE-3 or MTP) via isolated SpecForge,
+  with optional ``llama.cpp`` GGUF conversion for supported EAGLE-3 architectures.
+* ``search``: multi-objective Optuna Pareto search over dynamic GGUF + KV + CPU-MoE
+  configurations under a target VRAM and context budget.
 """
 
 from __future__ import annotations
@@ -32,7 +38,7 @@ from actuator.errors import ActuatorRefusal
 __all__ = ["COMMAND", "HELP", "add_arguments", "execute_compress", "run"]
 
 COMMAND = "compress"
-HELP = "weight rotation (SpinQuant), MoE pruning (REAP/GGUF), MLP slicing, and vocab trimming"
+HELP = "weight rotation, MoE pruning, MLP slicing, vocab trimming, EoRA recovery, draft heads, and quant search"
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
@@ -280,6 +286,244 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="PATH",
         help="output directory or .gguf file path",
     )
+
+    rec = sub.add_parser(
+        "recover",
+        help="build a training-free EoRA recovery LoRA adapter for a quantized compressed-tensors model",
+    )
+    rec.add_argument(
+        "quantized",
+        metavar="QUANTIZED",
+        help="path to a quantized compressed-tensors Hugging Face checkpoint directory",
+    )
+    rec.add_argument(
+        "--against",
+        required=True,
+        metavar="BASE_16BIT",
+        help="path (or Hub ID) of the paired 16-bit reference Hugging Face model",
+    )
+    rec.add_argument(
+        "--method",
+        default="eora",
+        choices=("eora",),
+        help="post-quantization recovery method (default: eora)",
+    )
+    rec.add_argument(
+        "--rank",
+        type=int,
+        default=64,
+        metavar="INT",
+        help="LoRA recovery adapter rank (default: 64)",
+    )
+    rec.add_argument(
+        "--tikhonov",
+        type=float,
+        default=1e-4,
+        metavar="FLOAT",
+        help="Tikhonov diagonal damping lambda for eigenspace stability (default: 1e-4)",
+    )
+    rec.add_argument(
+        "--calibration-data",
+        default=None,
+        metavar="FILE",
+        help="calibration rows file (JSONL, JSON, or TXT) for input activation eigenspace estimation",
+    )
+    rec.add_argument(
+        "--max-samples",
+        type=int,
+        default=64,
+        metavar="INT",
+        help="maximum calibration samples to pass through the 16-bit reference (default: 64)",
+    )
+    rec.add_argument(
+        "--max-seq-len",
+        type=int,
+        default=1024,
+        metavar="INT",
+        help="maximum sequence length per calibration sample (default: 1024)",
+    )
+    rec.add_argument(
+        "--export-anyway",
+        action="store_true",
+        help="allow transforming a model whose run gate blocked export",
+    )
+    rec.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="validate compatibility and print the recovery plan without writing to disk",
+    )
+    rec.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="emit structured JSON output",
+    )
+    rec.add_argument("--out", required=True, metavar="DIR", help="a new or empty output directory")
+
+    dh = sub.add_parser(
+        "draft-head",
+        help="train and export a speculative draft head (EAGLE-3 or MTP) via SpecForge",
+    )
+    dh.add_argument(
+        "model",
+        metavar="TARGET_HF_MODEL",
+        help="path (or Hub ID) of the 16-bit Hugging Face target model directory",
+    )
+    dh.add_argument(
+        "--data",
+        default=None,
+        metavar="FILE",
+        help="training dataset file (JSONL/JSON) for draft-head distillation",
+    )
+    dh.add_argument(
+        "--method",
+        default="eagle3",
+        choices=("eagle3", "mtp"),
+        help="speculative draft-head method: eagle3 (default) or mtp",
+    )
+    dh.add_argument(
+        "--steps",
+        type=int,
+        default=None,
+        metavar="N",
+        help="optional maximum SpecForge training steps",
+    )
+    dh.add_argument(
+        "--epochs",
+        type=int,
+        default=None,
+        metavar="N",
+        help="optional number of SpecForge training epochs",
+    )
+    dh.add_argument(
+        "--gguf-out",
+        default=None,
+        metavar="DIR",
+        help="optional directory or .gguf path for EAGLE-3 GGUF conversion (4 supported archs only)",
+    )
+    dh.add_argument(
+        "--draft-arch",
+        default=None,
+        metavar="ARCH",
+        help="optional expected draft architecture for upfront GGUF compatibility validation",
+    )
+    dh.add_argument(
+        "--sglang-url",
+        default=None,
+        metavar="URL",
+        help=(
+            "external SGLang capture server URL for SpecForge online mode "
+            "(env: ACTUATOR_SPECFORGE_SGLANG_URL; default: http://127.0.0.1:30000)"
+        ),
+    )
+    dh.add_argument(
+        "--mooncake-url",
+        default=None,
+        metavar="URL",
+        help=(
+            "external Mooncake HTTP metadata server URL for SpecForge online mode "
+            "(env: ACTUATOR_SPECFORGE_MOONCAKE_URL; default: http://127.0.0.1:35880/metadata)"
+        ),
+    )
+    dh.add_argument(
+        "--mooncake-master",
+        default=None,
+        metavar="HOST:PORT",
+        help=(
+            "external Mooncake master RPC address for SpecForge online mode "
+            "(env: ACTUATOR_SPECFORGE_MOONCAKE_MASTER; default: <mooncake-host>:35551)"
+        ),
+    )
+    dh.add_argument(
+        "--export-anyway",
+        action="store_true",
+        help="allow transforming a model whose run gate blocked export",
+    )
+    dh.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="validate compatibility and print the draft-head plan without writing to disk",
+    )
+    dh.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="emit structured JSON output",
+    )
+    dh.add_argument("--out", required=True, metavar="DIR", help="a new or empty output directory")
+
+    srch = sub.add_parser(
+        "search",
+        help="autonomous Optuna Pareto search over dynamic GGUF + KV + CPU-MoE quantization configs",
+    )
+    srch.add_argument(
+        "model",
+        metavar="MODEL",
+        help="path (or Hub ID) of a 16-bit Hugging Face model or run directory",
+    )
+    srch.add_argument(
+        "--target-vram",
+        required=True,
+        metavar="SIZE",
+        help="hard VRAM ceiling including weights, KV cache, and runtime reserve (e.g. 12GB)",
+    )
+    srch.add_argument(
+        "--context",
+        type=int,
+        default=32768,
+        metavar="INT",
+        help="target context length for KV cache budgeting and evaluation (default: 32768)",
+    )
+    srch.add_argument(
+        "--data",
+        default=None,
+        metavar="FILE",
+        help="calibration dataset file (disjoint from --eval-data)",
+    )
+    srch.add_argument(
+        "--eval-data",
+        default=None,
+        metavar="FILE",
+        help="unseen evaluation dataset file for KLD and rollout verification",
+    )
+    srch.add_argument(
+        "--trials",
+        type=int,
+        default=8,
+        metavar="N",
+        help="number of Optuna multi-objective search trials (default: 8)",
+    )
+    srch.add_argument(
+        "--max-kld",
+        type=float,
+        default=None,
+        metavar="FLOAT",
+        help="optional maximum allowed mean KL divergence per token",
+    )
+    srch.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        metavar="INT",
+        help="random seed for the Optuna multi-objective sampler (default: 42)",
+    )
+    srch.add_argument(
+        "--export-anyway",
+        action="store_true",
+        help="allow searching a model whose run gate blocked export",
+    )
+    srch.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="validate search space and print the search plan without writing to disk",
+    )
+    srch.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="emit structured JSON output",
+    )
+    srch.add_argument("--out", required=True, metavar="DIR", help="a new or empty output directory")
 
 
 def _resolve_input_model(
@@ -1299,6 +1543,131 @@ def _run_gguf_compress(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_recover(args: argparse.Namespace) -> int:
+    from actuator.compress.eora import recover_eora
+
+    summary = recover_eora(
+        str(args.quantized),
+        against=str(args.against),
+        out=Path(args.out),
+        method=str(getattr(args, "method", "eora") or "eora"),
+        rank=int(getattr(args, "rank", 64)),
+        tikhonov=float(getattr(args, "tikhonov", 1e-4)),
+        calibration_data=getattr(args, "calibration_data", None),
+        max_samples=int(getattr(args, "max_samples", 64)),
+        max_seq_len=int(getattr(args, "max_seq_len", 1024)),
+        export_anyway=bool(getattr(args, "export_anyway", False)),
+        dry_run=bool(getattr(args, "dry_run", False)),
+    )
+    if bool(getattr(args, "as_json", False)):
+        print(json.dumps(summary, indent=2, sort_keys=True))
+        return 0
+    if summary.get("dry_run"):
+        print(f"  recover dry-run (eora, rank={summary['rank']}): {summary['quantized']} -> {summary['out']}")
+        print(f"  16-bit reference: {summary['against']}")
+        print("  nothing was written to disk.")
+        return 0
+    for line in [
+        *labelled(
+            "Saved",
+            [
+                f"{summary['adapter_path']} (EoRA LoRA rank={summary['rank']}, "
+                f"{summary['layers_recovered']} layers recovered)"
+            ],
+        ),
+        *labelled("Next", [str(summary.get("vllm_example") or "")]),
+    ]:
+        print(line)
+    return 0
+
+
+def _run_draft_head(args: argparse.Namespace) -> int:
+    from actuator.compress.draft_head import train_draft_head
+
+    summary = train_draft_head(
+        str(args.model),
+        data=getattr(args, "data", None),
+        out=Path(args.out),
+        method=str(getattr(args, "method", "eagle3") or "eagle3"),
+        steps=getattr(args, "steps", None),
+        epochs=getattr(args, "epochs", None),
+        gguf_out=getattr(args, "gguf_out", None),
+        draft_arch=getattr(args, "draft_arch", None),
+        sglang_url=getattr(args, "sglang_url", None),
+        mooncake_url=getattr(args, "mooncake_url", None),
+        mooncake_master=getattr(args, "mooncake_master", None),
+        export_anyway=bool(getattr(args, "export_anyway", False)),
+        dry_run=bool(getattr(args, "dry_run", False)),
+    )
+    if bool(getattr(args, "as_json", False)):
+        print(json.dumps(summary, indent=2, sort_keys=True))
+        return 0
+    if summary.get("dry_run"):
+        print(f"  draft-head dry-run ({summary['method']}): {summary['target_model']} -> {summary['out']}")
+        print(f"  compatible on this host: {summary['compatible']} (addon installed: {summary['addon_installed']})")
+        svc = summary.get("services") or {}
+        if svc.get("mode") == "offline_colocated":
+            print("  service mode: offline_colocated (precomputed hidden states; no external services)")
+        else:
+            print(
+                f"  service mode: {svc.get('mode', 'disaggregated_external')} "
+                f"(sglang={svc.get('sglang_url')}, mooncake={svc.get('mooncake_url')}, "
+                f"master={svc.get('mooncake_master')})"
+            )
+        print("  nothing was written to disk.")
+        return 0
+    cmds = summary.get("launch_commands") or {}
+    next_lines = [str(v) for v in cmds.values() if v]
+    for line in [
+        *labelled("Saved", [f"{summary['draft_dir']} ({summary['method']} speculative draft head)"]),
+        *(labelled("Next", next_lines) if next_lines else []),
+    ]:
+        print(line)
+    return 0
+
+
+def _run_search(args: argparse.Namespace) -> int:
+    from actuator.compress.quant_search import search_quant_config
+
+    summary = search_quant_config(
+        str(args.model),
+        target_vram=str(args.target_vram),
+        out=Path(args.out),
+        context=int(getattr(args, "context", 32768)),
+        data=getattr(args, "data", None),
+        eval_data=getattr(args, "eval_data", None),
+        trials=int(getattr(args, "trials", 8)),
+        max_kld=getattr(args, "max_kld", None),
+        seed=int(getattr(args, "seed", 42)),
+        export_anyway=bool(getattr(args, "export_anyway", False)),
+        dry_run=bool(getattr(args, "dry_run", False)),
+    )
+    if bool(getattr(args, "as_json", False)):
+        print(json.dumps(summary, indent=2, sort_keys=True, allow_nan=False))
+        return 0
+    if summary.get("dry_run"):
+        print(
+            f"  search dry-run: {summary['model']} (target_vram={summary['target_vram']}, "
+            f"context={summary['context']}, trials={summary['trials_requested']})"
+        )
+        print("  nothing was written to disk.")
+        return 0
+    best = summary.get("best_trial")
+    if isinstance(best, Mapping):
+        params = best.get("params") or {}
+        metrics = best.get("metrics") or {}
+        print(
+            f"  best config: vram_scale={params.get('target_vram_scale')} "
+            f"alloc={params.get('alloc_mode')} "
+            f"kv={params.get('kv_quant')} cpu_moe={params.get('cpu_moe')} "
+            f"(kld={metrics.get('kld_mean')}, tok/s={metrics.get('generated_tokens_per_second')})"
+        )
+    else:
+        print("  no feasible configuration met all VRAM and EOS sanity constraints.")
+    print(f"  receipt: {summary['receipt_path']}")
+    return 0
+
+
 def run(args: argparse.Namespace) -> int:
     from actuator.cli import launch
 
@@ -1309,4 +1678,10 @@ def run(args: argparse.Namespace) -> int:
             return _run_prune(args)
         if args.compress_command in ("prune-gguf", "slice-mlp", "trim-vocab"):
             return _run_gguf_compress(args)
+        if args.compress_command == "recover":
+            return _run_recover(args)
+        if args.compress_command == "draft-head":
+            return _run_draft_head(args)
+        if args.compress_command == "search":
+            return _run_search(args)
         raise ActuatorRefusal(f"Unknown compress subcommand {args.compress_command!r}.")

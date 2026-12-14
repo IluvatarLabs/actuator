@@ -4,6 +4,24 @@ All notable changes to Actuator (`actuator-train` on PyPI; `import actuator`; `a
 
 ---
 
+## v0.3.2
+
+Actuator `0.3.2` completes the modular compression and quantization stack with **native Blackwell/Ada QAT and FP8 linear training**, **sub-4-bit STE recovery QAT with frozen 16-bit self-distillation**, **KV-matched long-context and paired agent-loop Quantized Verdict**, **clean-room EoRA recovery**, **SpecForge speculative draft heads**, and **autonomous Optuna Pareto quantization search**, bringing the catalog to **55 production recipes across 8 categories** (9 compression recipes).
+
+### Native QAT, FP8 Linear Training & Sub-4-Bit STE Recovery
+- **Blackwell/Ada QAT & warmup (`--qat-scheme nvfp4|mxfp4|mxfp8`, `--qat-warmup-steps`):** Unlocks native low-precision quantization-aware training on NVIDIA Blackwell/Ada GPUs through `torchao` with bias-preserving fake-quantized linear layers, 16-bit output-head protection, and generic trait-discovered MXFP4 expert handling.
+- **FP8 training speed (`--fp8-training tensorwise|rowwise`):** Accelerates 16-bit `sft` and off-policy `distill` linear layers on NVIDIA SM 89+ GPUs with automatic 16-token batch alignment and strict pre-load refusal when combined with QAT, 4-bit quantization, `packing: true`, `distill_on_policy: true`, or unsupported methods.
+- **Clean-room Apache-2.0 sub-4-bit STE QAT & self-distillation:** Adds `--qat-scheme ste-1.58` and `ste-2bit` straight-through fake quantization paired with `--distill-teacher self` for frozen 16-bit self-distillation without external research-only wrappers.
+
+### Long-Context & Agent Quantized Verdict, EoRA, SpecForge & Pareto Quant Search
+- **Long-context KV-matched & paired agent-loop Quantized Verdict (`--eval quantized,long-context,agent-env`):** Evaluates quantized GGUF, vLLM, MLX, and TorchAO models sequentially through serving runtimes with KV-cache dtype matched to deployment (`--long-context-lengths`, `--needles-per-length`), measuring prompt token counts, passkey recall, throughput, tool-call JSON validity, and paired McNemar agent-environment verdicts (`--agent-envs`, `--max-agent-tasks`).
+- **Clean-room EoRA recovery (`actuator compress recover --method eora`):** Computes Apache-2.0 eigenspace low-rank recovery adapters for dense `compressed-tensors` quantized checkpoints with pre-load artifact and ordering guards (`actuator.compress_recover()`).
+- **Speculative draft heads (`actuator compress draft-head`):** Wraps MIT `SpecForge` for EAGLE-3 and MTP draft-head training inside an isolated Linux-CUDA `speculative` add-on with external SGLang/Mooncake service preflight (`actuator.compress_draft_head()`).
+- **Autonomous Pareto quantization search (`actuator compress search`):** Runs Optuna multi-objective search over dynamic GGUF allocation, KV-cache quantization, and CPU-MoE offloading under a VRAM ceiling (`--target-vram`, `--context`), selecting the non-dominated KLD vs. tok/s winner with a digest-verified `search_receipt.json` (`actuator.compress_search()`).
+- **Full-stack compression recipes & Studio UI:** Adds `compress/moe-long-context-12gb`, `compress/blackwell-nvfp4-eagle3`, and `compress/speculative-speedup` (55 catalog recipes total), plus Studio **Shrink a Model** cards for **Recover Quality (EoRA)** and **Speed Up Generation (Draft Head)**, Setup controls for FP8 Training and QAT Warmup Steps, and ExportQuality long-context and agent-verdict summaries.
+
+---
+
 ## v0.3.1
 
 Actuator `0.3.1` adds backpropagation-free **Evolution Strategies at Scale (`--goal es`)**, modular **Safety, Values, Preference, Local CLI Judges & GRAFT gradient routing**, and **hardened directional surgery** (`--mode overrefusal` calibration, unified `REFUSED` + `DEFLECTED` parity, and rank-revealing orthogonalization), bringing the catalog to **52 production recipes across 8 categories**.

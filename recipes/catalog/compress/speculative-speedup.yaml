@@ -1,0 +1,12 @@
+# Zero-quantization speculative decoding speedup: trains a SpecForge EAGLE-3 draft head
+# against a frozen 16-bit or FP8 Hugging Face model and emits ready-to-run SGLang, vLLM,
+# and llama-server speculative launch commands.
+# Run on a Linux CUDA GPU with prompt examples:
+#   actuator run recipes/catalog/compress/speculative-speedup.yaml \
+#     --data cal.jsonl --out runs/speculative-speedup
+name: speculative-speedup
+model: Qwen/Qwen3-8B
+calibration_data: null
+stages:
+  - kind: draft_head
+    method: eagle3

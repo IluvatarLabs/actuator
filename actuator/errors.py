@@ -92,6 +92,7 @@ CODES = (
     "max_kld_unmet",
     "imatrix_mapping_unsupported",
     "runtime_failed",
+    "service_unavailable",
     "in_use",
     "refused",
 )
@@ -668,6 +669,11 @@ def plain(code: str, facts: Mapping[str, Any]) -> str | None:
         return (
             f"The evaluation runtime{named} failed or produced invalid numbers while checking "
             f"this model. Check the run log or try another export setting."
+        )
+    if code == "service_unavailable":
+        return (
+            "A required external service is not reachable at the configured URL. "
+            "Start the service or pass the reachable endpoint URL and try again."
         )
     if code == "in_use":
         return (

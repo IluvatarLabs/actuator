@@ -1,6 +1,6 @@
 # Actuator Production Recipe Catalog
 
-Ready-to-run YAML recipes (52 total across 8 categories: 46 training, preference, RL/ES, safety & science + 6 compression/quantization) across **1B to 70B** models, single consumer GPUs, multi-GPU FSDP2 clusters, and Apple Silicon Macs — every file in this catalog runs directly with `actuator run`.
+Ready-to-run YAML recipes (55 total across 8 categories: 46 training, preference, RL/ES, safety & science + 9 compression/quantization) across **1B to 70B** models, single consumer GPUs, multi-GPU FSDP2 clusters, and Apple Silicon Macs — every file in this catalog runs directly with `actuator run`.
 
 Every recipe uses validated defaults (`r=16, alpha=16, dropout=0.0, weight_decay=0.01`, effective batch 8 for SFT; safe `1e-5` learning rate for DPO/KTO/ORPO; `2048`-token completions for GRPO), rolling checkpoints enabled out of the box, and, wherever a recipe trains on a dataset, Actuator's **Before/After Verdict** on examples held back from it, on one GPU or several (`actuator run RECIPE --dry-run` says on how many).
 
@@ -113,6 +113,9 @@ Machine-readable metadata for every recipe lives in [index.json](index.json).
 | [moe-specialist-24gb.yaml](compress/moe-specialist-24gb.yaml) | `allenai/OLMoE-1B-7B-0125-Instruct` | NF4 QLoRA + KL/A-GEM → Uniform MoE Pruning (`64→48`) → 4 GB Dynamic GGUF | 24 GB (+ ≥32 GB RAM for 16-bit spill merge) | 24 GB GPU (train; 32–48 GB GPU for all-GPU merge) → serves in 4 GB |
 | [domain-specialist-tiny.yaml](compress/domain-specialist-tiny.yaml) | `Qwen/Qwen3-4B` | rsLoRA + KL/A-GEM → `kl-surrogate` 4 GB GGUF + Rule-P Vocab Trim | 12 GB | 12–16 GB GPU (RTX 3060 / Colab) → serves in 4 GB |
 | [long-context-12gb.yaml](compress/long-context-12gb.yaml) | `Qwen/Qwen3-8B` | 8K NF4 QLoRA → 12 GB Dynamic GGUF (`32,768` ctx + `q8_0` KV) | 16 GB | 16–24 GB GPU (train) → serves 32K ctx in 12 GB |
+| [moe-long-context-12gb.yaml](compress/moe-long-context-12gb.yaml) | `Qwen/Qwen3-30B-A3B` | REAP 25% MoE Pruning → 12 GB Dynamic GGUF (`262K` ctx, `q4_0` KV, `cpu_moe: auto`) → Long-Context Verdict (`32K`) | 12 GB (serve) / 24 GB+ (prune) | Linux CUDA GPU (prune) → serves in 12 GB VRAM |
+| [blackwell-nvfp4-eagle3.yaml](compress/blackwell-nvfp4-eagle3.yaml) | `Qwen/Qwen3-8B` | Native `NVFP4` QAT (`20`-step warmup) → vLLM `NVFP4` (`fp8` KV) → SpecForge EAGLE-3 Draft Head → vLLM Verdict | 24 GB | NVIDIA Blackwell CUDA GPU (SM100+, Linux) |
+| [speculative-speedup.yaml](compress/speculative-speedup.yaml) | `Qwen/Qwen3-8B` | Zero-Quantization SpecForge EAGLE-3 Draft Head + SGLang / vLLM / `llama-server` launch commands | 24 GB | Linux CUDA GPU (`speculative` add-on) |
 
 ## Model Merging, Refusal Removal & Quantized Export
 

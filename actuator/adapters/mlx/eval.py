@@ -31,6 +31,8 @@ __all__ = [
     "evaluate_pair",
     "judge_quantized_mlx",
     "render_row_pairs",
+    "run_mlx_agent_pass",
+    "run_mlx_prompts",
     "score_plan_with_backend",
 ]
 
@@ -1332,3 +1334,358 @@ def judge_quantized_mlx(
         "prompt_tokens_per_second": quant_out.get("prompt_tokens_per_second"),
         "generated_tokens_per_second": quant_out.get("generated_tokens_per_second"),
     }
+
+
+_SERVE_CHILD = """\
+import json
+import sys
+import time
+from pathlib import Path
+
+import mlx.core as mx
+import mlx_lm
+from mlx_lm.sample_utils import make_sampler
+
+
+def _context(model_path):
+    cfg_path = Path(model_path) / "config.json"
+    if not cfg_path.is_file():
+        return None
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg = cfg.get("text_config") or cfg
+    value = cfg.get("max_position_embeddings")
+    return value if isinstance(value, int) and value > 0 else None
+
+
+def _render_prompt(tokenizer, prompt, template_kwargs=None):
+    if isinstance(prompt, str):
+        return prompt, False
+    if isinstance(prompt, list):
+        if not prompt:
+            return "", False
+        if getattr(tokenizer, "chat_template", None) is not None and hasattr(
+            tokenizer, "apply_chat_template"
+        ):
+            kwargs = dict(template_kwargs or {})
+            try:
+                return (
+                    str(
+                        tokenizer.apply_chat_template(
+                            prompt,
+                            tokenize=False,
+                            add_generation_prompt=True,
+                            **kwargs,
+                        )
+                    ),
+                    True,
+                )
+            except TypeError:
+                return (
+                    str(
+                        tokenizer.apply_chat_template(
+                            prompt,
+                            tokenize=False,
+                            add_generation_prompt=True,
+                        )
+                    ),
+                    True,
+                )
+        return (
+            "\\n".join(
+                str(m.get("content", ""))
+                for m in prompt
+                if isinstance(m, dict) and str(m.get("content", "")).strip()
+            ),
+            False,
+        )
+    return str(prompt or ""), False
+
+
+def _generate_one(model, tokenizer, prompt, max_tokens, *, kv_bits=None, context=None, template_kwargs=None):
+    sampler = make_sampler(temp=0.0)
+    bos = getattr(tokenizer, "bos_token", None)
+    text, templated = _render_prompt(tokenizer, prompt, template_kwargs=template_kwargs)
+    if not text:
+        return {
+            "text": "",
+            "stopped": True,
+            "prompt_tps": None,
+            "gen_tps": None,
+            "end_to_end_tok_s": None,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+        }
+    add_special = (not templated) and (bos is None or not text.startswith(bos))
+    ids = tokenizer.encode(text, add_special_tokens=add_special)
+    room = min(int(max_tokens), context - len(ids)) if context else int(max_tokens)
+    if room <= 0:
+        return {
+            "text": "",
+            "stopped": False,
+            "prompt_tps": None,
+            "gen_tps": None,
+            "end_to_end_tok_s": None,
+            "prompt_tokens": len(ids),
+            "completion_tokens": 0,
+        }
+    stream_kwargs = {"kv_bits": int(kv_bits), "quantized_kv_start": 0} if kv_bits is not None else {}
+    seq = []
+    reason = None
+    last_resp = None
+    t0 = time.perf_counter()
+    for resp in mlx_lm.stream_generate(
+        model,
+        tokenizer,
+        prompt=ids,
+        max_tokens=room,
+        sampler=sampler,
+        **stream_kwargs,
+    ):
+        last_resp = resp
+        reason = resp.finish_reason
+        if resp.finish_reason != "stop":
+            seq.append(int(resp.token))
+    elapsed = max(1e-6, time.perf_counter() - t0)
+    decoded = tokenizer.decode(seq)
+    prompt_tps = None
+    gen_tps = None
+    if last_resp is not None:
+        raw_p = getattr(last_resp, "prompt_tps", 0.0)
+        raw_g = getattr(last_resp, "generation_tps", 0.0)
+        if raw_p and raw_p > 0:
+            prompt_tps = float(raw_p)
+        if raw_g and raw_g > 0:
+            gen_tps = float(raw_g)
+    total_toks = len(ids) + len(seq)
+    end_to_end_tok_s = float(total_toks / elapsed) if total_toks > 0 else None
+    if hasattr(mx, "clear_cache"):
+        mx.clear_cache()
+    return {
+        "text": decoded,
+        "stopped": reason == "stop",
+        "prompt_tps": prompt_tps,
+        "gen_tps": gen_tps,
+        "end_to_end_tok_s": end_to_end_tok_s,
+        "prompt_tokens": len(ids),
+        "completion_tokens": len(seq),
+    }
+
+
+def main():
+    spec_path = Path(sys.argv[1])
+    out_path = Path(sys.argv[2])
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    if hasattr(mx, "set_cache_limit"):
+        mx.set_cache_limit(1 << 30)
+    model_path = spec["model"]
+    kv_bits = spec.get("kv_bits")
+    template_kwargs = spec.get("template_kwargs")
+    model, tokenizer = mlx_lm.load(model_path)
+    ctx = _context(model_path)
+    mode = spec["mode"]
+    if mode == "prompts":
+        max_tokens = int(spec["max_tokens"])
+        items = [
+            _generate_one(
+                model,
+                tokenizer,
+                prompt,
+                max_tokens,
+                kv_bits=kv_bits,
+                context=ctx,
+                template_kwargs=template_kwargs,
+            )
+            for prompt in spec["prompts"]
+        ]
+        result = {"items": items}
+    elif mode == "agent_pass":
+        from actuator.eval.quantized_longctx import (
+            _run_agent_pass_via_chat_fn,
+        )
+        from actuator.probes.envs import load_environment
+
+        probes = list(spec["probes"])
+        env_names = list(spec["env_names"])
+        max_tasks = spec.get("max_tasks_per_env")
+        loaded_envs = []
+        for name in env_names:
+            env = load_environment(name)
+            tasks = list(env.tasks())
+            if max_tasks is not None:
+                tasks = tasks[: int(max_tasks)]
+            loaded_envs.append((name, env, tasks))
+
+        def _chat_fn(messages, max_tokens):
+            out = _generate_one(
+                model,
+                tokenizer,
+                list(messages),
+                int(max_tokens),
+                kv_bits=kv_bits,
+                context=ctx,
+                template_kwargs=template_kwargs,
+            )
+            return out["text"]
+
+        probe_outcomes, env_results = _run_agent_pass_via_chat_fn(
+            _chat_fn, probes=probes, loaded_envs=loaded_envs
+        )
+        result = {
+            "probe_outcomes": probe_outcomes,
+            "env_results": {
+                name: {"passed": passed, "scores": scores}
+                for name, (passed, scores) in env_results.items()
+            },
+        }
+    else:
+        raise ValueError(f"unknown MLX serve child mode {mode!r}")
+    if hasattr(mx, "clear_cache"):
+        mx.clear_cache()
+    out_path.write_text(json.dumps(result, allow_nan=False), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        from actuator.errors import ActuatorRefusal, plain_error, refusal_record
+
+        if isinstance(exc, ActuatorRefusal):
+            print(
+                json.dumps({"refused": str(exc), "refusal": refusal_record(exc)}),
+                file=sys.stderr,
+            )
+            sys.exit(2)
+        sentence = plain_error(exc)
+        if sentence is None:
+            raise
+        print(json.dumps({"refused": sentence, "refusal": refusal_record(exc)}), file=sys.stderr)
+        sys.exit(2)
+"""
+
+
+def _validate_mlx_runtime_and_kv(kv_bits: int | None) -> int | None:
+    import importlib.util
+
+    from actuator.errors import install_command
+
+    if importlib.util.find_spec("mlx") is None or importlib.util.find_spec("mlx_lm") is None:
+        raise ActuatorRefusal(
+            "MLX quantized evaluation needs mlx-lm on Apple Silicon: "
+            f"{install_command('mlx')}",
+            code="engine_missing",
+            facts={"runtime": "mlx"},
+            remedies=({"command": install_command("mlx")},),
+        )
+    if kv_bits is not None:
+        if not isinstance(kv_bits, int) or isinstance(kv_bits, bool) or kv_bits not in (4, 8):
+            raise ActuatorRefusal(
+                f"MLX KV-cache quantization accepts 4 or 8 bits, not {kv_bits!r}.",
+                code="compat_conflict",
+                facts={"runtime": "mlx", "kv_bits": kv_bits},
+            )
+        return int(kv_bits)
+    return None
+
+
+def _run_serve_child(spec: Mapping[str, Any]) -> dict[str, Any]:
+    env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
+    with tempfile.TemporaryDirectory(prefix="actuator-mlx-serve-") as tmp:
+        work = Path(tmp)
+        spec_file = work / "spec.json"
+        out_file = work / "out.json"
+        spec_file.write_text(json.dumps(spec), encoding="utf-8")
+        done = subprocess.run(
+            [sys.executable, "-c", _SERVE_CHILD, str(spec_file), str(out_file)],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        if done.returncode != 0:
+            lines = done.stderr.strip().splitlines()
+            try:
+                payload = json.loads(lines[-1]) if lines else {}
+                sentence = payload["refused"]
+                record = payload.get("refusal") or {}
+            except (ValueError, TypeError, KeyError, AttributeError):
+                sentence, record = None, {}
+            if sentence is not None:
+                raise ActuatorRefusal(
+                    sentence,
+                    code=record.get("code"),
+                    facts=record.get("facts"),
+                    remedies=record.get("remedies", ()),
+                )
+            raise ActuatorDefect(
+                f"mlx-lm generation child exited {done.returncode}; stderr ends: "
+                f"{done.stderr[-2000:]}"
+            )
+        return dict(json.loads(out_file.read_text(encoding="utf-8")))
+
+
+def run_mlx_prompts(
+    model_path: str | Path,
+    prompts: Sequence[str | Sequence[Mapping[str, Any]]],
+    *,
+    max_tokens: int = 64,
+    kv_bits: int | None = None,
+    template_kwargs: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Run greedy generation on ``prompts`` in an isolated MLX child process under the 1 GiB
+    buffer-cache cap, applying ``kv_bits`` (4 or 8) when set."""
+    norm_kv = _validate_mlx_runtime_and_kv(kv_bits)
+    resolved = _resolve_mlx_model(model_path)
+    prompt_list: list[Any] = [
+        [dict(turn) for turn in p] if isinstance(p, Sequence) and not isinstance(p, str) else str(p)
+        for p in prompts
+    ]
+    res = _run_serve_child(
+        {
+            "mode": "prompts",
+            "model": resolved,
+            "prompts": prompt_list,
+            "max_tokens": int(max_tokens),
+            "kv_bits": norm_kv,
+            "template_kwargs": dict(template_kwargs) if template_kwargs is not None else None,
+        }
+    )
+    return list(res.get("items") or ())
+
+
+def run_mlx_agent_pass(
+    model_path: str | Path,
+    *,
+    probes: Sequence[Mapping[str, Any]],
+    env_names: Sequence[str],
+    max_tasks_per_env: int | None = None,
+    max_tokens: int = 512,
+    kv_bits: int | None = None,
+    template_kwargs: Mapping[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, tuple[list[bool], list[float]]]]:
+    """Run one complete tool-call JSON + ``probes/envs`` pass inside one isolated MLX child
+    process so Metal unified memory is freed cleanly between reference and quantized passes."""
+    norm_kv = _validate_mlx_runtime_and_kv(kv_bits)
+    resolved = _resolve_mlx_model(model_path)
+    res = _run_serve_child(
+        {
+            "mode": "agent_pass",
+            "model": resolved,
+            "probes": [dict(p) for p in probes],
+            "env_names": [str(n) for n in env_names],
+            "max_tasks_per_env": max_tasks_per_env,
+            "max_tokens": int(max_tokens),
+            "kv_bits": norm_kv,
+            "template_kwargs": dict(template_kwargs) if template_kwargs is not None else None,
+        }
+    )
+    probe_outcomes = list(res.get("probe_outcomes") or ())
+    raw_envs = res.get("env_results") or {}
+    env_results: dict[str, tuple[list[bool], list[float]]] = {
+        str(name): (
+            [bool(v) for v in block.get("passed", ())],
+            [float(s) for s in block.get("scores", ())],
+        )
+        for name, block in raw_envs.items()
+    }
+    return probe_outcomes, env_results

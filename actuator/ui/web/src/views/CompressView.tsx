@@ -20,6 +20,7 @@ import {
   optionKind,
   pipelineRoot,
   pipelineYaml,
+  recipeMissingAddon,
   recipeName,
   SAMPLE,
   SAMPLE_FILE,
@@ -72,8 +73,8 @@ interface Chosen {
 /** The built-in sample of questions and answers (`example:tiny-sft`), which the server resolves. */
 
 /** The order steps run in, when a person asks for it: changes to the 16-bit weights first,
- * then the shrink, then the check. */
-const ORDER: Record<StepKind, number> = { merge: -1, rotate: 0, prune: 1, shrink: 2, check: 3 };
+ * then the shrink, then post-quant recovery and draft head, then the check. */
+const ORDER: Record<StepKind, number> = { merge: -1, rotate: 0, prune: 1, shrink: 2, recover: 3, draft_head: 4, check: 5 };
 
 const CONTEXTS = [2048, 4096, 8192, 16384, 32768, 65536, 131072];
 
@@ -376,6 +377,33 @@ function StepCard({ step, steps, index, count, pinnedAbove, options, canTune, on
         </div>
       )}
 
+      {step.kind === "recover" && (
+        <div className="step-fields">
+          <label className="step-field">
+            <span className="step-field-label">Adapter rank</span>
+            <select className="select" value={String(step.values.rank ?? 64)} onChange={(e) => set("rank", Number(e.target.value))}>
+              {[16, 32, 64, 128].map((r) => (
+                <option key={r} value={r}>
+                  Rank {r}{r === 64 ? " (recommended)" : ""}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+      )}
+
+      {step.kind === "draft_head" && (
+        <div className="step-fields">
+          <label className="step-field">
+            <span className="step-field-label">Method</span>
+            <select className="select" value={String(step.values.method ?? "eagle3")} onChange={(e) => set("method", e.target.value)}>
+              <option value="eagle3">EAGLE-3 (recommended)</option>
+              <option value="mtp">Multi-Token Prediction (MTP)</option>
+            </select>
+          </label>
+        </div>
+      )}
+
       <StepSettings step={step} options={options} onChange={set} />
     </li>
   );
@@ -470,12 +498,19 @@ export function CompressView({ project: initialProject, from }: CompressViewProp
   const exportOpts = useKindOptions("export");
   const rotateOpts = useKindOptions("compress-rotate");
   const pruneOpts = useKindOptions("compress-prune");
+  const recoverOpts = useKindOptions("compress-recover");
+  const draftHeadOpts = useKindOptions("compress-draft-head");
   const evalOpts = useKindOptions("eval");
   const pipelineOpts = useKindOptions("pipeline");
   const optionsFor = (step: Step): TrainOption[] | null => {
     const kind = optionKind(step);
     if (kind === null) return null;
-    return kind === "export" ? exportOpts.options : kind === "compress-rotate" ? rotateOpts.options : kind === "compress-prune" ? pruneOpts.options : evalOpts.options;
+    if (kind === "export") return exportOpts.options;
+    if (kind === "compress-rotate") return rotateOpts.options;
+    if (kind === "compress-prune") return pruneOpts.options;
+    if (kind === "compress-recover") return recoverOpts.options;
+    if (kind === "compress-draft-head") return draftHeadOpts.options;
+    return evalOpts.options;
   };
 
   const changeSteps = (next: Step[]) => {
@@ -506,13 +541,21 @@ export function CompressView({ project: initialProject, from }: CompressViewProp
           : "Choose a recipe."
         : !model
           ? "Name the model to shrink, or choose one of your runs."
-          : !steps.some((s) => s.kind === "shrink")
-            ? "Add a step that shrinks it."
+          : !steps.some((s) => s.kind === "shrink" || s.kind === "draft_head" || s.kind === "recover")
+            ? "Add a step that shrinks or speeds up the model."
             : null;
-  // The check compares the smaller copy with the full model, so it comes after a shrink: the one
-  // rule the page keeps itself, since it is what its own step means (the server's check would
-  // compare the full model with itself). Every other rule is the server's.
-  const checkFirst = mode === "make" && start === "steps" && steps.some((s, i) => s.kind === "check" && !steps.slice(0, i).some((p) => p.kind === "shrink"));
+  // The check compares the transformed copy with the full model, so it comes after a shrink,
+  // recovery, or draft-head step: the one rule the page keeps itself, since it is what its own
+  // step means (the server's check would compare the full model with itself). Every other rule is
+  // the server's.
+  const checkFirst =
+    mode === "make" &&
+    start === "steps" &&
+    steps.some(
+      (s, i) =>
+        s.kind === "check" &&
+        !steps.slice(0, i).some((p) => p.kind === "shrink" || p.kind === "draft_head" || p.kind === "recover"),
+    );
   const localRefusal: RefusalRecord | null = checkFirst
     ? {
         code: "refused",
@@ -662,8 +705,8 @@ export function CompressView({ project: initialProject, from }: CompressViewProp
     mode === "make"
       ? start === "steps"
         ? missingAddon(steps, addons, doctor)
-        : recipeSteps && chosenRecipe?.available !== false
-          ? missingAddon(recipeSteps, addons, doctor)
+        : chosenRecipe?.stages && chosenRecipe.available !== false
+          ? recipeMissingAddon(chosenRecipe.stages, addons, doctor)
           : null
       : null;
   const blockedWhy =
@@ -999,6 +1042,9 @@ export function CompressView({ project: initialProject, from }: CompressViewProp
               detail: targetBlocked(t, doctor) ?? (t === defaultTarget(doctor) ? "Suits this computer" : undefined),
               run: () => changeSteps([...steps, newStep("shrink", doctor, canTune, t)]),
             })),
+            "separator",
+            { label: STEP_WORDS.recover.title, run: () => changeSteps([...steps, newStep("recover", doctor, canTune)]) },
+            { label: STEP_WORDS.draft_head.title, run: () => changeSteps([...steps, newStep("draft_head", doctor, canTune)]) },
             "separator",
             { label: STEP_WORDS.check.title, run: () => changeSteps([...steps, newStep("check", doctor, canTune)]) },
           ]}

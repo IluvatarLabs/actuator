@@ -88,6 +88,9 @@ COMMANDS: dict[str, list[str]] = {
     "diff": ["diff"],
     "compress-rotate": ["compress", "rotate"],
     "compress-prune": ["compress", "prune"],
+    "compress-recover": ["compress", "recover"],
+    "compress-draft-head": ["compress", "draft-head"],
+    "compress-search": ["compress", "search"],
     "data-validate": ["data", "validate"],
     "data-split": ["data", "split"],
     "data-filter": ["data", "filter"],
@@ -112,9 +115,22 @@ SOURCE_KEYS: dict[str, str] = {
     "steer": "model",
     "compress-rotate": "model",
     "compress-prune": "model",
+    "compress-recover": "model",
+    "compress-draft-head": "model",
+    "compress-search": "model",
 }
 
-FOLDER_SOURCES = ("export", "push", "eval", "diff", "compress-rotate", "compress-prune")
+FOLDER_SOURCES = (
+    "export",
+    "push",
+    "eval",
+    "diff",
+    "compress-rotate",
+    "compress-prune",
+    "compress-recover",
+    "compress-draft-head",
+    "compress-search",
+)
 ROWS_KINDS = ("train", "data-validate", "data-split", "data-filter")
 FORMATS = ("gguf", "merged", "torchao", "vllm", "mlx", "adapter")
 BY_JOB = ("export", "push", "eval", "diff")
@@ -130,6 +146,9 @@ RUNS = (
     "steer",
     "compress-rotate",
     "compress-prune",
+    "compress-recover",
+    "compress-draft-head",
+    "compress-search",
 )
 NUMBERED = tuple(
     kind
@@ -502,12 +521,262 @@ _ES_FALLBACK_OPTIONS: tuple[dict[str, Any], ...] = (
 )
 
 
+_COMPRESS_FALLBACK_OPTIONS: dict[str, tuple[dict[str, Any], ...]] = {
+    "compress-recover": (
+        {
+            "name": "against",
+            "flag": "--against",
+            "type": "text",
+            "choices": None,
+            "default": None,
+            "help": "Path or Hugging Face Hub ID of the 16-bit reference model.",
+            "group": "options",
+        },
+        {
+            "name": "method",
+            "flag": "--method",
+            "type": "choice",
+            "choices": ["eora"],
+            "default": "eora",
+            "help": "Training-free post-quantization recovery method (default: eora).",
+            "group": "options",
+        },
+        {
+            "name": "rank",
+            "flag": "--rank",
+            "type": "number",
+            "choices": None,
+            "default": 64,
+            "help": "LoRA rank for the EoRA recovery adapter (default: 64).",
+            "group": "options",
+        },
+        {
+            "name": "tikhonov",
+            "flag": "--tikhonov",
+            "type": "number",
+            "choices": None,
+            "default": 1e-4,
+            "help": "Tikhonov diagonal damping lambda for eigenspace stability (default: 1e-4).",
+            "group": "options",
+        },
+        {
+            "name": "calibration_data",
+            "flag": "--calibration-data",
+            "type": "text",
+            "choices": None,
+            "default": None,
+            "help": "Calibration rows file (JSONL, JSON, or TXT) for input activation eigenspace estimation.",
+            "group": "options",
+        },
+        {
+            "name": "max_samples",
+            "flag": "--max-samples",
+            "type": "number",
+            "choices": None,
+            "default": 64,
+            "help": "Maximum calibration samples to pass through the 16-bit reference (default: 64).",
+            "group": "options",
+        },
+        {
+            "name": "max_seq_len",
+            "flag": "--max-seq-len",
+            "type": "number",
+            "choices": None,
+            "default": 1024,
+            "help": "Maximum sequence length per calibration sample (default: 1024).",
+            "group": "options",
+        },
+        {
+            "name": "export_anyway",
+            "flag": "--export-anyway",
+            "type": "switch",
+            "choices": None,
+            "default": False,
+            "help": "Allow transforming a model whose run gate blocked export.",
+            "group": "options",
+        },
+    ),
+    "compress-draft-head": (
+        {
+            "name": "method",
+            "flag": "--method",
+            "type": "choice",
+            "choices": ["eagle3", "mtp"],
+            "default": "eagle3",
+            "help": "Speculative decoding draft-head method: eagle3 (default) or mtp.",
+            "group": "options",
+        },
+        {
+            "name": "data",
+            "flag": "--data",
+            "type": "text",
+            "choices": None,
+            "default": None,
+            "help": "Training dataset file (JSONL/JSON) for draft-head distillation.",
+            "group": "options",
+        },
+        {
+            "name": "steps",
+            "flag": "--steps",
+            "type": "number",
+            "choices": None,
+            "default": None,
+            "help": "Optional maximum SpecForge training steps.",
+            "group": "options",
+        },
+        {
+            "name": "epochs",
+            "flag": "--epochs",
+            "type": "number",
+            "choices": None,
+            "default": None,
+            "help": "Optional number of SpecForge training epochs.",
+            "group": "options",
+        },
+        {
+            "name": "gguf_out",
+            "flag": "--gguf-out",
+            "type": "text",
+            "choices": None,
+            "default": None,
+            "help": "Optional directory or .gguf path for EAGLE-3 GGUF conversion (4 supported archs only).",
+            "group": "options",
+        },
+        {
+            "name": "draft_arch",
+            "flag": "--draft-arch",
+            "type": "text",
+            "choices": None,
+            "default": None,
+            "help": "Optional expected draft architecture for upfront GGUF compatibility validation.",
+            "group": "options",
+        },
+        {
+            "name": "sglang_url",
+            "flag": "--sglang-url",
+            "type": "text",
+            "choices": None,
+            "default": None,
+            "help": "External SGLang capture server URL for SpecForge online mode (default: http://127.0.0.1:30000).",
+            "group": "options",
+        },
+        {
+            "name": "mooncake_url",
+            "flag": "--mooncake-url",
+            "type": "text",
+            "choices": None,
+            "default": None,
+            "help": "External Mooncake HTTP metadata URL for SpecForge online mode (default: http://127.0.0.1:35880/metadata).",
+            "group": "options",
+        },
+        {
+            "name": "mooncake_master",
+            "flag": "--mooncake-master",
+            "type": "text",
+            "choices": None,
+            "default": None,
+            "help": "External Mooncake master RPC address (host:port; default: <mooncake-host>:35551).",
+            "group": "options",
+        },
+        {
+            "name": "export_anyway",
+            "flag": "--export-anyway",
+            "type": "switch",
+            "choices": None,
+            "default": False,
+            "help": "Allow transforming a model whose run gate blocked export.",
+            "group": "options",
+        },
+    ),
+    "compress-search": (
+        {
+            "name": "target_vram",
+            "flag": "--target-vram",
+            "type": "text",
+            "choices": None,
+            "default": None,
+            "help": "Hard VRAM ceiling including weights, KV cache, and runtime reserve (e.g. 12GB).",
+            "group": "options",
+        },
+        {
+            "name": "context",
+            "flag": "--context",
+            "type": "number",
+            "choices": None,
+            "default": 32768,
+            "help": "Target context length for KV cache budgeting and evaluation (default: 32768).",
+            "group": "options",
+        },
+        {
+            "name": "data",
+            "flag": "--data",
+            "type": "text",
+            "choices": None,
+            "default": None,
+            "help": "Calibration dataset file (disjoint from --eval-data).",
+            "group": "options",
+        },
+        {
+            "name": "eval_data",
+            "flag": "--eval-data",
+            "type": "text",
+            "choices": None,
+            "default": None,
+            "help": "Unseen evaluation dataset file for KLD and rollout verification.",
+            "group": "options",
+        },
+        {
+            "name": "trials",
+            "flag": "--trials",
+            "type": "number",
+            "choices": None,
+            "default": 8,
+            "help": "Number of Optuna multi-objective search trials (default: 8).",
+            "group": "options",
+        },
+        {
+            "name": "max_kld",
+            "flag": "--max-kld",
+            "type": "number",
+            "choices": None,
+            "default": None,
+            "help": "Optional maximum allowed mean KL divergence per token.",
+            "group": "options",
+        },
+        {
+            "name": "seed",
+            "flag": "--seed",
+            "type": "number",
+            "choices": None,
+            "default": 42,
+            "help": "Random seed for the Optuna multi-objective sampler (default: 42).",
+            "group": "options",
+        },
+        {
+            "name": "export_anyway",
+            "flag": "--export-anyway",
+            "type": "switch",
+            "choices": None,
+            "default": False,
+            "help": "Allow searching a model whose run gate blocked export.",
+            "group": "options",
+        },
+    ),
+}
+
+
 @functools.cache
 def _options(kind: str) -> dict[str, tuple[argparse.Action | None, dict[str, Any]]]:
     """``name`` -> (the action, its listing) for every option of ``kind``'s command a request
     sets: each flag the command takes, but help, the server's own (:data:`SERVER_FLAGS`,
     :data:`OWNED`) and hidden ones."""
-    parser = _command_parser(kind)
+    try:
+        parser = _command_parser(kind)
+    except KeyError:
+        fallback_entries = _COMPRESS_FALLBACK_OPTIONS.get(kind)
+        if fallback_entries is None:
+            raise
+        return {entry["name"]: (None, dict(entry)) for entry in fallback_entries}
     titles = {id(a): group.title for group in parser._action_groups for a in group._group_actions}
     formatter = parser._get_formatter()
     found: dict[str, tuple[argparse.Action | None, dict[str, Any]]] = {}
@@ -749,11 +1018,22 @@ def _validate_model_source(kind: str, source_key: str, raw: str) -> str:
     * ``eval`` accepts local model directories, single ``.gguf`` files (verifying the resolved
       target also ends in ``.gguf`` to prevent symlink-extension spoofing), and Hugging Face Hub
       IDs (``quantize.is_hub_repo_id``).
-    * ``export``, ``compress-rotate``, and ``compress-prune`` accept local directories and
-      Hugging Face Hub IDs.
+    * ``export``, ``compress-rotate``, ``compress-prune``, ``compress-recover``,
+      ``compress-draft-head``, and ``compress-search`` accept local directories and Hugging Face
+      Hub IDs (all require Hugging Face directories, never ``.gguf`` files).
     * ``push`` accepts local directories only.
     """
     from actuator.actuators import quantize
+
+    file_or_dir_hub_kinds = ("eval",)
+    dir_or_hub_kinds = (
+        "export",
+        "compress-rotate",
+        "compress-prune",
+        "compress-recover",
+        "compress-draft-head",
+        "compress-search",
+    )
 
     cleaned = raw.strip()
     if not cleaned or "\x00" in cleaned or "\n" in cleaned or "\r" in cleaned:
@@ -761,7 +1041,7 @@ def _validate_model_source(kind: str, source_key: str, raw: str) -> str:
     candidate = Path(cleaned).expanduser()
     if candidate.is_dir():
         return str(candidate.resolve())
-    if kind == "eval" and candidate.is_file():
+    if kind in file_or_dir_hub_kinds and candidate.is_file():
         resolved = candidate.resolve()
         if candidate.suffix.lower() == ".gguf" and resolved.suffix.lower() == ".gguf":
             return str(resolved)
@@ -770,17 +1050,17 @@ def _validate_model_source(kind: str, source_key: str, raw: str) -> str:
             "this server can read"
         )
     if (
-        kind in ("eval", "export", "compress-rotate", "compress-prune")
+        kind in (*file_or_dir_hub_kinds, *dir_or_hub_kinds)
         and ".." not in cleaned.split("/")
         and quantize.is_hub_repo_id(cleaned)
     ):
         return cleaned
-    if kind == "eval":
+    if kind in file_or_dir_hub_kinds:
         raise ActuatorRefusal(
             f"{source_key} {raw!r} is not a model directory, .gguf file, or Hugging Face Hub ID "
             "this server can read"
         )
-    if kind in ("export", "compress-rotate", "compress-prune"):
+    if kind in dir_or_hub_kinds:
         raise ActuatorRefusal(
             f"{source_key} {raw!r} is not a directory or Hugging Face Hub ID this server can read"
         )
@@ -920,7 +1200,7 @@ def engine_needed(kind: str, body: dict[str, Any], text: str | None) -> tuple[bo
     if kind == "train":
         typed = (body.get("overrides") or {}).get("training.engine")
         return True, body.get("engine") or (typed if isinstance(typed, str) else None)
-    if kind in ("recipe", "pipeline", "resume", "search"):
+    if kind in ("recipe", "pipeline", "resume", "search", "compress-search"):
         return True, None
     if kind == "eval" and _judges_mlx(body):
         return True, "mlx"
@@ -993,13 +1273,19 @@ def refuse_unequipped(kind: str, body: dict[str, Any], text: str | None) -> None
     (``quantize.mlx_ready``)."""
     from actuator import engine
 
-    if kind in ("compress-rotate", "compress-prune"):
+    if kind in ("compress-rotate", "compress-prune", "compress-recover"):
         what = (
             "Offline weight rotation"
             if kind == "compress-rotate"
-            else "MoE expert pruning"
+            else (
+                "MoE expert pruning"
+                if kind == "compress-prune"
+                else "EoRA quality recovery"
+            )
         )
         refuse_missing_llmcompressor(what)
+    elif kind == "compress-draft-head":
+        refuse_missing_speculative("Speculative draft-head training")
     elif kind == "export" and export_form(body) == "vllm":
         refuse_missing_llmcompressor("vLLM quantization export")
 
@@ -1729,7 +2015,7 @@ def _recipe_doc(source: str | None, text: str | None) -> dict[str, Any] | None:
 
 def _pipeline_needs_llmcompressor(source: str | None, text: str | None) -> bool:
     """Whether a pipeline runs a stage that needs llm-compressor (the ``vllm-export`` add-on):
-    ``rotate``, ``prune``, or an ``export`` stage targeting ``vllm``."""
+    ``rotate``, ``prune``, ``recover``, or an ``export`` stage targeting ``vllm``."""
     doc = _recipe_doc(source, text)
     stages = doc.get("stages") if doc is not None else None
     if not isinstance(stages, list):
@@ -1738,11 +2024,52 @@ def _pipeline_needs_llmcompressor(source: str | None, text: str | None) -> bool:
         if not isinstance(stage, dict):
             continue
         stage_kind = str(stage.get("kind") or "").strip().lower()
-        if stage_kind in ("rotate", "prune"):
+        if stage_kind in ("rotate", "prune", "recover"):
             return True
         if stage_kind == "export" and str(stage.get("runtime") or "").strip().lower() == "vllm":
             return True
     return False
+
+
+def _pipeline_needs_speculative(source: str | None, text: str | None) -> bool:
+    """Whether a pipeline runs a ``draft_head`` stage requiring the isolated ``speculative``
+    (SpecForge) add-on."""
+    doc = _recipe_doc(source, text)
+    stages = doc.get("stages") if doc is not None else None
+    if not isinstance(stages, list):
+        return False
+    return any(
+        isinstance(stage, dict) and str(stage.get("kind") or "").strip().lower() == "draft_head"
+        for stage in stages
+    )
+
+
+def refuse_missing_speculative(what: str) -> None:
+    """Refuse, before any process starts, a job that runs SpecForge in its own isolated Linux CUDA
+    environment beside Actuator (the ``speculative`` add-on) when that environment is unavailable
+    or not installed."""
+    from actuator.server.addons import ADDONS_BY_NAME, ready_beside, speculative_python
+
+    spec = ADDONS_BY_NAME["speculative"]
+    if spec.unavailable is not None:
+        reason = spec.unavailable()
+        if reason is not None:
+            raise ActuatorRefusal(
+                f"{what} runs SpecForge, which is unavailable here: {reason} Nothing was started.",
+                code="addon_unavailable",
+                facts={"addon": "speculative", "tool": "specforge"},
+            )
+    python = speculative_python()
+    if ready_beside(spec):
+        return
+    raise ActuatorRefusal(
+        f"{what} runs SpecForge in its own isolated environment beside Actuator, which is not "
+        f"installed (looked for {python}). Install Speculative Draft Head (SpecForge) from the "
+        f"app before starting. Nothing was started.",
+        code="addon_missing",
+        facts={"addon": "speculative", "tool": "specforge", "path": str(python)},
+        remedies=({"addon": "speculative"},),
+    )
 
 
 def refuse_missing_llmcompressor(what: str) -> None:
@@ -1772,7 +2099,8 @@ def refuse_missing_llmcompressor(what: str) -> None:
 def _pipeline_checks_vllm(source: str | None, text: str | None) -> bool:
     """Whether a pipeline compares a copy made for vLLM with its full model: an ``eval`` stage
     whose runtime, its own or (``auto``) the one the last ``export`` before it made, is ``vllm``.
-    Any other stage makes a full-size model again, which an ``eval`` after it judges as such."""
+    Post-export ``recover`` and ``draft_head`` stages preserve that runtime; any other stage makes
+    a full-size model again, which an ``eval`` after it judges as such."""
     doc = _recipe_doc(source, text)
     stages = doc.get("stages") if doc is not None else None
     if not isinstance(stages, list):
@@ -1785,6 +2113,8 @@ def _pipeline_checks_vllm(source: str | None, text: str | None) -> bool:
         runtime = str(stage.get("runtime") or "auto").strip().lower()
         if stage_kind == "export":
             made = runtime
+        elif stage_kind in ("recover", "draft_head"):
+            continue
         elif stage_kind == "eval":
             if (made if runtime == "auto" else runtime) == "vllm":
                 return True
@@ -1811,6 +2141,8 @@ def _pipeline_vllm_needs_fp8_kv(source: str | None, text: str | None) -> bool:
         if stage_kind == "export":
             made = runtime
             made_kv = kv
+        elif stage_kind in ("recover", "draft_head"):
+            continue
         elif stage_kind == "eval":
             if (made if runtime == "auto" else runtime) == "vllm":
                 effective_kv = kv if kv is not None else made_kv
@@ -1823,10 +2155,19 @@ def _pipeline_vllm_needs_fp8_kv(source: str | None, text: str | None) -> bool:
 
 
 def _eval_checks_vllm(body: dict[str, Any]) -> bool:
-    """Whether an ``eval`` job compares a copy made for vLLM with its full model: a ``quantized``
-    comparison whose runtime, named or read from the copy, is ``vllm``."""
+    """Whether an ``eval`` job compares a copy made for vLLM with its full model: a
+    ``quantized``, ``long-context``, or ``agent-env`` comparison whose runtime, named or read from
+    the copy, is ``vllm``."""
     named = body.get("eval")
-    if "quantized" not in (named if isinstance(named, list) else [named]):
+    raw_items = named if isinstance(named, (list, tuple)) else ([named] if named is not None else [])
+    specs = {
+        part.strip().lower()
+        for item in raw_items
+        if isinstance(item, str)
+        for part in item.split(",")
+        if part.strip()
+    }
+    if not (specs & {"quantized", "long-context", "agent-env"}):
         return False
     runtime = body.get("runtime")
     if runtime not in (None, "auto"):
@@ -2693,8 +3034,20 @@ class JobStore:
                     facts={"why": "unfinished"},
                 )
             summary = job.summary()
+        if job.kind == "compress-draft-head":
+            raise ActuatorRefusal(
+                "A speculative draft head is not a standalone model; serve it alongside its "
+                "target model using the launch commands in draft_head_receipt.json.",
+                code="no_model",
+                facts={"why": "draft_head_not_standalone"},
+            )
         found = kept(summary)
-        if found is None and job.kind in ("compress-rotate", "compress-prune"):
+        if found is None and job.kind in (
+            "compress-rotate",
+            "compress-prune",
+            "compress-recover",
+            "compress-search",
+        ):
             report = Path(summary["report"])
             if (report / "config.json").is_file() or (report / "adapter_config.json").is_file():
                 found = (report, False)
@@ -2750,9 +3103,15 @@ class JobStore:
                     settings.ABLITERATION_LOCKED_REASON,
                     code="abliteration_locked",
                 )
-        if kind in ("export", "compress", "compress-rotate", "compress-prune") and _is_trim_vocab_enabled(
-            body.get("trim_vocab")
-        ):
+        if kind in (
+            "export",
+            "compress",
+            "compress-rotate",
+            "compress-prune",
+            "compress-recover",
+            "compress-draft-head",
+            "compress-search",
+        ) and _is_trim_vocab_enabled(body.get("trim_vocab")):
             _enforce_vocab_trim_allowed()
         if kind == "train" and self._requests_vocab_trim("train", body, None, None):
             _enforce_vocab_trim_allowed()
@@ -2824,8 +3183,17 @@ class JobStore:
                 kind = "pipeline"
                 resolved_body["kind"] = "pipeline"
                 options = option_argv("pipeline", resolved_body)
-        if kind in ("pipeline", "compress-rotate", "compress-prune"):
+        if kind in (
+            "pipeline",
+            "compress-rotate",
+            "compress-prune",
+            "compress-recover",
+            "compress-draft-head",
+            "compress-search",
+        ):
             self._refuse_blocked_conversion_path(kind, resolved_body.get("model"))
+            if kind == "compress-recover":
+                self._refuse_blocked_conversion_path(kind, resolved_body.get("against"))
             if kind == "pipeline":
                 doc = _recipe_doc(source, text)
                 if isinstance(doc, dict):
@@ -2843,6 +3211,8 @@ class JobStore:
         refuse_unequipped(kind, resolved_body, text)
         if kind == "pipeline" and _pipeline_needs_llmcompressor(source, text):
             refuse_missing_llmcompressor("This pipeline")
+        if kind == "pipeline" and _pipeline_needs_speculative(source, text):
+            refuse_missing_speculative("This pipeline")
         if kind == "pipeline" and _pipeline_checks_vllm(source, text):
             refuse_unchecked_vllm(require_vllm=_pipeline_vllm_needs_fp8_kv(source, text))
         elif kind == "eval" and _eval_checks_vllm(resolved_body):
@@ -3003,7 +3373,15 @@ class JobStore:
     ) -> bool:
         """Whether this job request (directly or via recipe/pipeline/resume/search YAML or TOML)
         enables ``trim_vocab``."""
-        if kind in ("export", "compress", "compress-rotate", "compress-prune"):
+        if kind in (
+            "export",
+            "compress",
+            "compress-rotate",
+            "compress-prune",
+            "compress-recover",
+            "compress-draft-head",
+            "compress-search",
+        ):
             return _is_trim_vocab_enabled(resolved_body.get("trim_vocab"))
         if kind == "train":
             overrides = resolved_body.get("overrides")
@@ -3135,6 +3513,8 @@ class JobStore:
                     )
             if _pipeline_needs_llmcompressor(str(pipeline_file), None):
                 refuse_missing_llmcompressor("Resuming this pipeline")
+            if _pipeline_needs_speculative(str(pipeline_file), None):
+                refuse_missing_speculative("Resuming this pipeline")
             if _pipeline_checks_vllm(str(pipeline_file), None):
                 refuse_unchecked_vllm(
                     require_vllm=_pipeline_vllm_needs_fp8_kv(str(pipeline_file), None)

@@ -26,8 +26,22 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+from pydantic import TypeAdapter, ValidationError
+
 from actuator.errors import CODES, ActuatorRefusal
 from actuator.recipes.hardware import Machine, detect
+
+_BOOL_ADAPTER: TypeAdapter[bool] = TypeAdapter(bool)
+
+
+def _schema_bool(value: Any) -> bool:
+    """Coerce raw recipe/option values with Pydantic ``bool`` semantics."""
+    if value is None:
+        return False
+    try:
+        return bool(_BOOL_ADAPTER.validate_python(value))
+    except ValidationError:
+        return False
 
 if TYPE_CHECKING:
     from actuator.recipes.sequence import PipelineRecipe, StageSpec
@@ -36,6 +50,7 @@ __all__ = [
     "BLOCKS",
     "BLOCK_SPECS",
     "CANONICAL_STAGE_ORDER",
+    "EAGLE3_GGUF_ARCHITECTURES",
     "GGUF_DROPS_OUTPUT",
     "GGUF_KV_DTYPES",
     "MLX_AWQ_MODEL_TYPES",
@@ -43,6 +58,7 @@ __all__ = [
     "MLX_KV_DTYPES",
     "MLX_QUANT_PREDICATES",
     "STAGE_DESCRIPTIONS",
+    "STE_QAT_SCHEMES",
     "STOCK_ARRAY_FFN_ARCHS",
     "TORCHAO_SCHEMES",
     "TORCHAO_UNSUPPORTED",
@@ -134,6 +150,18 @@ TORCHAO_SCHEMES: frozenset[str] = frozenset(
     {"int4", "int8", "fp8-fp8", "nvfp4", "mxfp4", "mxfp8", "cactus"}
 )
 TORCHAO_UNSUPPORTED: frozenset[str] = frozenset({"fp8-int4", "int8-int4", "phone-deployment"})
+STE_QAT_SCHEMES: frozenset[str] = frozenset({"ste-1.58", "ste-2bit"})
+"""Clean-room straight-through recovery QAT schemes (PyTorch/CUDA, incompatible with NF4 and MLX)."""
+
+EAGLE3_GGUF_ARCHITECTURES: frozenset[str] = frozenset(
+    {
+        "LlamaForCausalLMEagle3",
+        "Eagle3LlamaForCausalLM",
+        "Eagle3Speculator",
+        "Eagle3DraftModel",
+    }
+)
+"""Exact four EAGLE-3 draft architectures supported by bundled llama.cpp GGUF conversion."""
 
 _VLLM_VERIFIED_PAIRS: frozenset[tuple[str, str]] = frozenset(
     {
@@ -201,8 +229,8 @@ _KEPT_MODEL_SUBDIRS: tuple[str, ...] = (
     "model",
 )
 _ALL_HOSTS: frozenset[str] = frozenset({"linux", "darwin", "windows"})
-UNAVAILABLE_STAGE_KINDS: frozenset[str] = frozenset({"recover", "draft_head"})
-UNAVAILABLE_BLOCKS: frozenset[str] = frozenset({"recover-eora", "draft-head"})
+UNAVAILABLE_STAGE_KINDS: frozenset[str] = frozenset()
+UNAVAILABLE_BLOCKS: frozenset[str] = frozenset()
 _HERETIC_RESERVED_PARAMS: frozenset[str] = frozenset(
     {"model", "model_commit", "save_directory", "model_action", "export_strategy", "checkpoint_action"}
 )
@@ -392,6 +420,18 @@ BLOCKS: dict[str, BlockContract] = {
         allowed_hosts=frozenset({"linux-cuda"}),
         min_sm=None,
         allowed_kv_dtypes=frozenset(),
+        offline_safe=True,
+    ),
+    "compress-search": BlockContract(
+        name="compress-search",
+        accepts=frozenset({"hf-16bit"}),
+        emits="gguf",
+        invalidates_basis=False,
+        changes_expert_count=False,
+        requires_unblocked_gate=True,
+        allowed_hosts=_ALL_HOSTS,
+        min_sm=None,
+        allowed_kv_dtypes=GGUF_KV_DTYPES,
         offline_safe=True,
     ),
     "eval-quantized": BlockContract(
@@ -1181,6 +1221,7 @@ def validate_block(
         "rotate",
         "prune",
         "draft-head",
+        "compress-search",
     }
     if traits.is_reward_model and block in text_only_blocks:
         issues.append(
@@ -1202,6 +1243,7 @@ def validate_block(
         "export-vllm",
         "export-mlx",
         "export-torchao",
+        "compress-search",
     }:
         issues.append(
             CompatIssue(
@@ -1275,7 +1317,12 @@ def validate_block(
         quant = opts.get("quantization")
         qat = opts.get("qat_scheme")
         engine = opts.get("engine")
-        method = str(opts.get("method") or (opts.get("transform") or {}).get("kind") or "sft").strip().lower()
+        transform_opt = opts.get("transform")
+        if isinstance(transform_opt, Mapping) and transform_opt:
+            raw_method = transform_opt.get("kind") or "sft"
+        else:
+            raw_method = opts.get("method") or "sft"
+        method = str(raw_method).strip().lower()
         if method == "circuit-breaker":
             method = "circuit_breaker"
         training_cfg = opts.get("training") if isinstance(opts.get("training"), Mapping) else {}
@@ -1299,28 +1346,188 @@ def validate_block(
         )
         uses_mlx = engine == "mlx" or quant == "affine4"
 
-        if opts.get("qat_warmup_steps") is not None:
-            issues.append(
-                CompatIssue(
-                    state="incompatible",
-                    code="unsupported_stage",
-                    block=block,
-                    message="`train.qat_warmup_steps` is not yet supported in this release.",
-                    remedy="Remove `qat_warmup_steps` from the `train` stage.",
-                    facts={"field": "qat_warmup_steps", "value": opts.get("qat_warmup_steps")},
+        qat_warmup = opts.get("qat_warmup_steps")
+        if qat_warmup is None and isinstance(training_cfg, Mapping):
+            qat_warmup = training_cfg.get("qat_warmup_steps")
+        fp8_train = opts.get("fp8_training")
+        if fp8_train is None and isinstance(training_cfg, Mapping):
+            fp8_train = training_cfg.get("fp8_training")
+
+        if qat_warmup is not None:
+            if isinstance(qat_warmup, bool) or not isinstance(qat_warmup, int) or qat_warmup < 0:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=f"`train.qat_warmup_steps` must be a non-negative integer, got {qat_warmup!r}.",
+                        remedy="Set `qat_warmup_steps` to 0 or a positive integer.",
+                        facts={"field": "qat_warmup_steps", "value": qat_warmup},
+                    )
                 )
-            )
-        if opts.get("fp8_training") is not None:
-            issues.append(
-                CompatIssue(
-                    state="incompatible",
-                    code="unsupported_stage",
-                    block=block,
-                    message="`train.fp8_training` is not yet supported in this release.",
-                    remedy="Remove `fp8_training` from the `train` stage.",
-                    facts={"field": "fp8_training", "value": opts.get("fp8_training")},
+            elif qat_warmup > 0 and qat is None:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message="`train.qat_warmup_steps` requires `qat_scheme` to be set.",
+                        remedy="Set `qat_scheme` alongside `qat_warmup_steps`, or remove `qat_warmup_steps`.",
+                        facts={"field": "qat_warmup_steps", "value": qat_warmup},
+                    )
                 )
-            )
+
+        if fp8_train is not None:
+            fp8_mode = str(fp8_train).strip().lower()
+            if fp8_mode not in {"tensorwise", "rowwise"}:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            f"Unsupported `train.fp8_training` mode {fp8_train!r}; "
+                            "choose 'tensorwise' or 'rowwise'."
+                        ),
+                        remedy="Set `fp8_training` to 'tensorwise' or 'rowwise'.",
+                        facts={"field": "fp8_training", "value": fp8_train},
+                    )
+                )
+            if qat is not None:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            f"FP8 linear training speed (`fp8_training: {fp8_mode}`) cannot be "
+                            f"combined with fake-quant QAT (`qat_scheme: {qat}`)."
+                        ),
+                        remedy="Remove `fp8_training` to run QAT, or remove `qat_scheme` to train with FP8 linear speed.",
+                        facts={"fp8_training": fp8_mode, "qat_scheme": qat},
+                    )
+                )
+            if quant in ("nf4", "affine4"):
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            f"FP8 linear training (`fp8_training: {fp8_mode}`) requires 16-bit "
+                            f"weights and cannot be combined with 4-bit quantization (`quantization: {quant}`)."
+                        ),
+                        remedy="Drop `quantization` to train 16-bit weights in FP8, or remove `fp8_training`.",
+                        facts={"fp8_training": fp8_mode, "quantization": quant},
+                    )
+                )
+            if method not in ("sft", "distill"):
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            f"FP8 linear training (`fp8_training: {fp8_mode}`) currently supports "
+                            f"sft and distill runs (16-aligned token batches), not `{method}`."
+                        ),
+                        remedy="Use `fp8_training` with `sft` or `distill`, or drop `fp8_training`.",
+                        facts={"fp8_training": fp8_mode, "method": method},
+                    )
+                )
+            elif method == "distill" and _schema_bool(
+                opts["distill_on_policy"]
+                if opts.get("distill_on_policy") is not None
+                else training_cfg.get("distill_on_policy")
+            ):
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            f"FP8 linear training (`fp8_training: {fp8_mode}`) cannot combine with "
+                            "`distill_on_policy: true` because on-policy rollouts are not 16-aligned."
+                        ),
+                        remedy="Set `distill_on_policy: false` or drop `fp8_training`.",
+                        facts={"fp8_training": fp8_mode, "distill_on_policy": True},
+                    )
+                )
+            if _schema_bool(
+                opts["packing"] if opts.get("packing") is not None else training_cfg.get("packing")
+            ) or _schema_bool(trainer_args.get("packing")):
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            f"FP8 linear training (`fp8_training: {fp8_mode}`) cannot combine with "
+                            "`packing: true` because FP8 `_scaled_mm` requires 16-aligned token batches."
+                        ),
+                        remedy="Set `packing: false` or drop `fp8_training`.",
+                        facts={"fp8_training": fp8_mode, "packing": True},
+                    )
+                )
+            if uses_mlx:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="engine_unavailable",
+                        block=block,
+                        message="`fp8_training` requires NVIDIA CUDA SM 89+ and is not supported on MLX.",
+                        remedy="Run `fp8_training` on a CUDA SM 89+ GPU with `engine: actuator` or `trl`.",
+                        facts={"fp8_training": fp8_mode, "engine": engine},
+                    )
+                )
+            else:
+                known_min = (
+                    min(resolved_machine.compute_caps_sm)
+                    if resolved_machine.compute_caps_sm
+                    else None
+                )
+                if resolved_machine.kind != "cuda":
+                    issues.append(
+                        CompatIssue(
+                            state="incompatible",
+                            code="sm_unsupported",
+                            block=block,
+                            message=(
+                                f"`fp8_training` ({fp8_mode}) requires an NVIDIA CUDA GPU with SM 89+, "
+                                f"not {resolved_machine.kind}."
+                            ),
+                            remedy="Run `fp8_training` on an Ada, Hopper, or Blackwell NVIDIA GPU (SM 89+).",
+                            facts={"fp8_training": fp8_mode, "min_sm": 89, "machine_kind": resolved_machine.kind},
+                        )
+                    )
+                elif known_min is not None and known_min < 89:
+                    issues.append(
+                        CompatIssue(
+                            state="incompatible",
+                            code="sm_unsupported",
+                            block=block,
+                            message=(
+                                f"`fp8_training` ({fp8_mode}) requires NVIDIA SM 89+, "
+                                f"but detected GPU compute capability is SM {known_min}."
+                            ),
+                            remedy="Run `fp8_training` on SM 89+ hardware or omit `fp8_training`.",
+                            facts={"fp8_training": fp8_mode, "min_sm": 89, "sm": known_min},
+                        )
+                    )
+                elif sm is None:
+                    issues.append(
+                        CompatIssue(
+                            state="degraded",
+                            code="sm_unknown",
+                            block=block,
+                            message=(
+                                f"`fp8_training` ({fp8_mode}) requires NVIDIA SM 89+, but GPU "
+                                "compute capability could not be verified on this host."
+                            ),
+                            remedy="Verify every visible NVIDIA GPU supports SM 89+ before running `fp8_training`.",
+                            facts={"fp8_training": fp8_mode, "min_sm": 89},
+                        )
+                    )
         if quant is not None and qat is not None:
             issues.append(
                 CompatIssue(
@@ -1523,15 +1730,46 @@ def validate_block(
                     )
                 )
         if qat is not None:
-            _check_torchao_scheme_and_hw(
-                issues,
-                block=block,
-                scheme=str(qat),
-                machine=resolved_machine,
-                os_name=os_name,
-                arch_name=arch_name,
-                is_qat=True,
-            )
+            qat_low = str(qat).strip().lower()
+            if qat_low in STE_QAT_SCHEMES:
+                if uses_mlx:
+                    issues.append(
+                        CompatIssue(
+                            state="incompatible",
+                            code="engine_unavailable",
+                            block=block,
+                            message=(
+                                f"Sub-4-bit STE recovery QAT (`qat_scheme: {qat_low}`) runs on "
+                                "PyTorch/CUDA and is incompatible with Apple Silicon MLX."
+                            ),
+                            remedy="Use `engine: actuator` or `trl` on PyTorch/CUDA, or drop `qat_scheme` on MLX.",
+                            facts={"qat_scheme": qat_low, "engine": engine or "mlx"},
+                        )
+                    )
+            else:
+                if qat_low in {"nvfp4", "mxfp4", "mxfp8"} and engine not in {None, "actuator", "trl"}:
+                    issues.append(
+                        CompatIssue(
+                            state="incompatible",
+                            code="engine_unavailable",
+                            block=block,
+                            message=(
+                                f"Blackwell microscaling QAT (`qat_scheme: {qat_low}`) requires "
+                                f"`engine: actuator` or `trl`, not {engine!r}."
+                            ),
+                            remedy="Set `engine: actuator` (or `trl`) for Blackwell QAT.",
+                            facts={"qat_scheme": qat_low, "engine": engine},
+                        )
+                    )
+                _check_torchao_scheme_and_hw(
+                    issues,
+                    block=block,
+                    scheme=qat_low,
+                    machine=resolved_machine,
+                    os_name=os_name,
+                    arch_name=arch_name,
+                    is_qat=True,
+                )
 
     elif block == "merge":
         merge_mode = str(opts.get("mode") or "adapter").strip().lower()
@@ -2794,7 +3032,7 @@ def validate_block(
         )
 
     elif block == "recover-eora":
-        if not has_reference_16bit:
+        if not has_reference_16bit and not opts.get("against"):
             issues.append(
                 CompatIssue(
                     state="incompatible",
@@ -2808,6 +3046,65 @@ def validate_block(
                     facts={"has_reference_16bit": has_reference_16bit},
                 )
             )
+        if traits.is_moe:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="compat_conflict",
+                    block=block,
+                    message=(
+                        "`recover-eora` is strictly gated to vLLM-verified dense quantized + LoRA "
+                        "linear layers and refuses Mixture-of-Experts models."
+                    ),
+                    remedy="Use `recover-eora` on dense models only, or omit the `recover` stage for MoE checkpoints.",
+                    facts={"is_moe": True, "model_type": traits.model_type},
+                )
+            )
+        rank_val = opts.get("rank")
+        if rank_val is not None and (
+            isinstance(rank_val, bool) or not isinstance(rank_val, int) or rank_val <= 0
+        ):
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="compat_conflict",
+                    block=block,
+                    message=f"`recover-eora` rank must be a positive integer, got {rank_val!r}.",
+                    remedy="Set `rank` to a positive integer (e.g. 64).",
+                    facts={"rank": rank_val},
+                )
+            )
+        tikh_val = opts.get("tikhonov")
+        if tikh_val is not None and (
+            isinstance(tikh_val, bool) or not isinstance(tikh_val, (int, float)) or tikh_val <= 0
+        ):
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="compat_conflict",
+                    block=block,
+                    message=f"`recover-eora` tikhonov damping must be positive, got {tikh_val!r}.",
+                    remedy="Set `tikhonov` to a small positive value (e.g. 1e-4).",
+                    facts={"tikhonov": tikh_val},
+                )
+            )
+        adp_check = opts.get("adapter_dir")
+        q_check = opts.get("quantized_dir")
+        if adp_check and q_check:
+            from actuator.compress.eora import verify_eora_binding
+
+            bound_ok, bound_reason = verify_eora_binding(adp_check, q_check)
+            if not bound_ok:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="eora_digest_mismatch",
+                        block=block,
+                        message=bound_reason,
+                        remedy="Re-run `actuator compress recover` against the current quantized checkpoint.",
+                        facts={"adapter_dir": str(adp_check), "quantized_dir": str(q_check)},
+                    )
+                )
 
     elif block == "draft-head":
         if not has_reference_16bit and traits.artifact_kind != "hf-16bit":
@@ -2821,8 +3118,154 @@ def validate_block(
                     facts={"artifact_kind": traits.artifact_kind},
                 )
             )
+        dh_method = str(opts.get("method") or "eagle3").strip().lower()
+        if dh_method not in {"eagle3", "mtp"}:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="compat_conflict",
+                    block=block,
+                    message=f"Unsupported `draft-head` method {dh_method!r}; choose 'eagle3' or 'mtp'.",
+                    remedy="Set `method` to 'eagle3' or 'mtp'.",
+                    facts={"method": dh_method},
+                )
+            )
+        gguf_out = opts.get("gguf_out")
+        if gguf_out:
+            if dh_method == "mtp":
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            "`draft-head` with `--gguf-out` supports `method: eagle3` only; "
+                            "MTP draft heads are exported on the target model with `actuator export --gguf --mtp`."
+                        ),
+                        remedy="Remove `--gguf-out` for MTP or switch `--method eagle3`.",
+                        facts={"method": dh_method, "gguf_out": str(gguf_out)},
+                    )
+                )
+            draft_arch = opts.get("draft_arch")
+            if draft_arch is not None and str(draft_arch) not in EAGLE3_GGUF_ARCHITECTURES:
+                supported = ", ".join(sorted(EAGLE3_GGUF_ARCHITECTURES))
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            f"Unsupported EAGLE-3 GGUF draft architecture {draft_arch!r}; "
+                            f"llama.cpp supports only: {supported}."
+                        ),
+                        remedy=f"Export a draft head using one of ({supported}) or omit `--gguf-out`.",
+                        facts={
+                            "draft_arch": str(draft_arch),
+                            "supported": sorted(EAGLE3_GGUF_ARCHITECTURES),
+                        },
+                    )
+                )
+            if (
+                traits.artifact_kind == "draft-head"
+                and traits.architectures
+                and not any(a in EAGLE3_GGUF_ARCHITECTURES for a in traits.architectures)
+            ):
+                supported = ", ".join(sorted(EAGLE3_GGUF_ARCHITECTURES))
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            f"Draft architecture {list(traits.architectures)!r} is not supported "
+                            f"for llama.cpp EAGLE-3 GGUF conversion ({supported})."
+                        ),
+                        remedy="Omit `--gguf-out` or use a supported EAGLE-3 architecture.",
+                        facts={
+                            "architectures": list(traits.architectures),
+                            "supported": sorted(EAGLE3_GGUF_ARCHITECTURES),
+                        },
+                    )
+                )
+
+    elif block == "compress-search":
+        if traits.gguf_drops_output:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="gguf_drops_output",
+                    block=block,
+                    message=(
+                        f"{traits.source} has untied output weights on an architecture where "
+                        "llama.cpp drops lm_head during GGUF conversion."
+                    ),
+                    remedy="Use vLLM or MLX export instead of GGUF quant search for this checkpoint.",
+                    facts={"architectures": list(traits.architectures)},
+                )
+            )
+        target_vram = opts.get("target_vram")
+        if target_vram is not None:
+            from actuator.actuators.dynamic_gguf import parse_vram_budget
+
+            try:
+                parse_vram_budget(str(target_vram))
+            except Exception as exc:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=f"Invalid `target_vram` {target_vram!r}: {exc}",
+                        remedy="Pass a byte size like `12GB` or `8GiB`.",
+                        facts={"target_vram": str(target_vram)},
+                    )
+                )
+        ctx_val = opts.get("context")
+        if ctx_val is not None and (
+            isinstance(ctx_val, bool) or not isinstance(ctx_val, int) or ctx_val <= 0
+        ):
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="compat_conflict",
+                    block=block,
+                    message=f"`compress-search` context must be positive, got {ctx_val!r}.",
+                    remedy="Pass a positive integer `--context` (e.g. 32768).",
+                    facts={"context": ctx_val},
+                )
+            )
+        trials_val = opts.get("trials")
+        if trials_val is not None and (
+            isinstance(trials_val, bool) or not isinstance(trials_val, int) or trials_val <= 0
+        ):
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="compat_conflict",
+                    block=block,
+                    message=f"`compress-search` trials must be positive, got {trials_val!r}.",
+                    remedy="Pass a positive integer `--trials` (e.g. 8).",
+                    facts={"trials": trials_val},
+                )
+            )
+        kv_list = opts.get("kv_quants")
+        if isinstance(kv_list, Sequence) and not isinstance(kv_list, str):
+            bad_kvs = [str(k) for k in kv_list if str(k).strip().lower() not in GGUF_KV_DTYPES]
+            if bad_kvs:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="kv_quant_unsupported_runtime",
+                        block=block,
+                        message=f"GGUF search does not support KV quant(s): {', '.join(bad_kvs)}.",
+                        remedy=f"Choose from GGUF KV cache types: {sorted(GGUF_KV_DTYPES)}.",
+                        facts={"bad_kv_quants": bad_kvs, "allowed": sorted(GGUF_KV_DTYPES)},
+                    )
+                )
 
     elif block == "eval-quantized":
+        quantized_eval_specs = frozenset({"quantized", "long-context", "agent-env"})
+        quantized_artifact_kinds = frozenset({"gguf", "compressed-tensors", "mlx", "torchao"})
         raw_eval = opts.get("eval")
         has_behavioral = bool(
             opts.get("behavioral_checks")
@@ -2837,9 +3280,18 @@ def validate_block(
         elif isinstance(raw_eval, str):
             eval_specs = tuple(p.strip() for p in raw_eval.split(",") if p.strip())
         elif isinstance(raw_eval, Sequence):
-            eval_specs = tuple(str(p).strip() for p in raw_eval if str(p).strip())
+            flattened: list[str] = []
+            for item in raw_eval:
+                for part in str(item).split(","):
+                    cleaned = part.strip()
+                    if cleaned:
+                        flattened.append(cleaned)
+            eval_specs = tuple(flattened)
         else:
             eval_specs = ()
+        eval_specs_lower = tuple(s.lower() for s in eval_specs)
+        has_quantized_spec = any(s in quantized_eval_specs for s in eval_specs_lower)
+        non_quantized_others = [s for s in eval_specs if s.lower() not in quantized_eval_specs]
         if not eval_specs and not has_behavioral:
             issues.append(
                 CompatIssue(
@@ -2851,24 +3303,21 @@ def validate_block(
                     facts={"eval": raw_eval},
                 )
             )
-        elif "quantized" in eval_specs and any(s != "quantized" for s in eval_specs):
-            others = [s for s in eval_specs if s != "quantized"]
+        elif has_quantized_spec and non_quantized_others:
             issues.append(
                 CompatIssue(
                     state="incompatible",
                     code="compat_conflict",
                     block=block,
                     message=(
-                        f"`eval: quantized` runs on its own and cannot be mixed with "
-                        f"{', '.join(others)} in a single `eval` stage."
+                        f"Quantized evaluation ({', '.join(s for s in eval_specs if s.lower() in quantized_eval_specs)}) "
+                        f"cannot be mixed with {', '.join(non_quantized_others)} in a single `eval` stage."
                     ),
-                    remedy="Split `quantized` and non-quantized benchmarks into separate `eval` stages.",
-                    facts={"eval": list(eval_specs), "others": others},
+                    remedy="Split quantized evaluation specs (`quantized`, `long-context`, `agent-env`) and non-quantized benchmarks into separate `eval` stages.",
+                    facts={"eval": list(eval_specs), "others": non_quantized_others},
                 )
             )
-        elif traits.artifact_kind in {"gguf", "compressed-tensors", "mlx", "torchao"} and (
-            "quantized" not in eval_specs
-        ):
+        elif traits.artifact_kind in quantized_artifact_kinds and not has_quantized_spec:
             issues.append(
                 CompatIssue(
                     state="incompatible",
@@ -2876,9 +3325,10 @@ def validate_block(
                     block=block,
                     message=(
                         f"Quantized artifact kind {traits.artifact_kind!r} only supports "
-                        f"`eval: quantized` in a pipeline stage, got {', '.join(eval_specs) or 'behavioral_checks'}."
+                        f"quantized evaluation specs (`quantized`, `long-context`, `agent-env`) "
+                        f"in a pipeline stage, got {', '.join(eval_specs) or 'behavioral_checks'}."
                     ),
-                    remedy="Set `eval: quantized` on this `eval` stage.",
+                    remedy="Set `eval: quantized` (optionally with `long-context` or `agent-env`) on this `eval` stage.",
                     facts={"artifact_kind": traits.artifact_kind, "eval": list(eval_specs)},
                 )
             )
@@ -3076,6 +3526,10 @@ def _stage_options(stage: StageSpec) -> dict[str, Any]:
         if isinstance(training, Mapping):
             if data.get("qat_scheme") is None and training.get("qat_scheme") is not None:
                 data["qat_scheme"] = training.get("qat_scheme")
+            if data.get("qat_warmup_steps") is None and training.get("qat_warmup_steps") is not None:
+                data["qat_warmup_steps"] = training.get("qat_warmup_steps")
+            if data.get("fp8_training") is None and training.get("fp8_training") is not None:
+                data["fp8_training"] = training.get("fp8_training")
             if data.get("engine") is None and training.get("engine") is not None:
                 data["engine"] = training.get("engine")
     return data
@@ -3148,6 +3602,8 @@ def validate_sequence(
                 overlap_reported.add(pair_key)
                 all_issues.append(ov_issue)
 
+    quantized_eval_specs = frozenset({"quantized", "long-context", "agent-env"})
+    quantized_artifact_kinds = frozenset({"gguf", "compressed-tensors", "mlx", "torchao"})
     current_traits = initial_traits
     has_reference_16bit = initial_traits.artifact_kind == "hf-16bit"
     has_prior_train = False
@@ -3161,6 +3617,11 @@ def validate_sequence(
     experts_pruned = False
     has_draft_head = False
     has_eora_adapter = False
+    last_quantized_kind: ArtifactKind | None = (
+        initial_traits.artifact_kind
+        if initial_traits.artifact_kind in quantized_artifact_kinds
+        else None
+    )
     last_export_runtime: str | None = None
     last_export_kv_quant: str | None = None
     weight_mutating_kinds = {"train", "merge", "surgery", "rotate", "prune", "export"}
@@ -3239,6 +3700,72 @@ def validate_sequence(
 
         # Draft head consumes reference_16bit even after an export stage!
         stage_traits = current_traits
+        eval_specs_seq: tuple[str, ...] = ()
+        is_quantized_eval = False
+        run_kld = False
+        if stage.kind == "eval":
+            raw_ev = stage.eval
+            if raw_ev is None:
+                eval_specs_seq = ()
+            elif isinstance(raw_ev, str):
+                eval_specs_seq = tuple(p.strip() for p in raw_ev.split(",") if p.strip())
+            else:
+                flat_ev: list[str] = []
+                for item in raw_ev:
+                    for part in str(item).split(","):
+                        cleaned = part.strip()
+                        if cleaned:
+                            flat_ev.append(cleaned)
+                eval_specs_seq = tuple(flat_ev)
+            eval_specs_lower_seq = tuple(s.lower() for s in eval_specs_seq)
+            eval_specs_set = set(eval_specs_lower_seq)
+            is_implicit_quantized = (
+                not eval_specs_seq
+                and not stage.behavioral_checks
+                and current_traits.artifact_kind in quantized_artifact_kinds
+            )
+            run_kld = ("quantized" in eval_specs_set) or is_implicit_quantized
+            is_quantized_eval = bool(eval_specs_set & quantized_eval_specs) or is_implicit_quantized
+            if is_quantized_eval:
+                effective_q_kind: ArtifactKind | None = None
+                if current_traits.artifact_kind in quantized_artifact_kinds:
+                    effective_q_kind = current_traits.artifact_kind
+                elif current_traits.artifact_kind == "draft-head" or (
+                    current_traits.artifact_kind == "peft-adapter" and has_eora_adapter
+                ):
+                    effective_q_kind = last_quantized_kind
+
+                if effective_q_kind is not None:
+                    if stage_traits.artifact_kind != effective_q_kind:
+                        stage_traits = ModelTraits(
+                            **{**current_traits.__dict__, "artifact_kind": effective_q_kind}
+                        )
+                else:
+                    stage_runtime = str(opts.get("runtime") or "auto").strip().lower()
+                    all_issues.append(
+                        CompatIssue(
+                            state="incompatible",
+                            code="artifact_kind_mismatch",
+                            block="eval-quantized",
+                            message=(
+                                f"Stage {idx} (`eval: {', '.join(eval_specs_seq) or 'quantized'}`) "
+                                f"requires a preceding quantized artifact (gguf, compressed-tensors, "
+                                f"mlx, or torchao), but the active artifact is unquantized "
+                                f"{current_traits.artifact_kind!r} (runtime={stage_runtime!r})."
+                            ),
+                            remedy=(
+                                "Add a quantized `export` stage before `eval: quantized`, or use a "
+                                "non-quantized evaluation spec (for example `eval: heldout` or "
+                                "`eval: canary`) for unquantized 16-bit / draft-head pipelines."
+                            ),
+                            facts={
+                                "stage_index": idx,
+                                "artifact_kind": current_traits.artifact_kind,
+                                "runtime": stage_runtime,
+                                "eval": list(eval_specs_seq),
+                            },
+                        )
+                    )
         if stage.kind == "draft_head" and has_reference_16bit:
             stage_traits = ModelTraits(
                 **{
@@ -3400,19 +3927,7 @@ def validate_sequence(
             all_issues.append(issue)
 
         if stage.kind == "eval":
-            raw_ev = stage.eval
-            if raw_ev is None:
-                eval_specs = ()
-            elif isinstance(raw_ev, str):
-                eval_specs = tuple(p.strip() for p in raw_ev.split(",") if p.strip())
-            else:
-                eval_specs = tuple(raw_ev)
-            is_quantized_eval = "quantized" in eval_specs or (
-                not eval_specs
-                and not stage.behavioral_checks
-                and current_traits.artifact_kind in {"gguf", "compressed-tensors", "mlx", "torchao"}
-            )
-            if is_quantized_eval and not has_prior_train and not has_initial_unseen and not stage_eval:
+            if run_kld and not has_prior_train and not has_initial_unseen and not stage_eval:
                 all_issues.append(
                     CompatIssue(
                         state="incompatible" if require_data else "degraded",
@@ -3435,6 +3950,7 @@ def validate_sequence(
         contract = BLOCKS[block]
         if stage.kind == "train":
             has_prior_train = True
+            last_quantized_kind = None
             t_method = str(opts.get("method") or "sft").strip().lower()
             if t_method in ("circuit_breaker", "circuit-breaker"):
                 has_prior_circuit_breaker = True
@@ -3443,9 +3959,11 @@ def validate_sequence(
             if emitted == "hf-16bit":
                 has_reference_16bit = True
         elif stage.kind == "merge":
+            last_quantized_kind = None
             current_traits = ModelTraits(**{**current_traits.__dict__, "artifact_kind": "hf-16bit"})
             has_reference_16bit = True
         elif stage.kind == "rotate":
+            last_quantized_kind = None
             basis_rotated = True
             embeddings_untied = True
             current_traits = ModelTraits(
@@ -3460,10 +3978,12 @@ def validate_sequence(
             )
             has_reference_16bit = True
         elif stage.kind == "prune":
+            last_quantized_kind = None
             experts_pruned = True
             current_traits = ModelTraits(**{**current_traits.__dict__, "artifact_kind": "hf-16bit"})
             has_reference_16bit = True
         elif stage.kind == "surgery":
+            last_quantized_kind = None
             has_prior_surgery = True
             s_params = opts.get("params") if isinstance(opts.get("params"), Mapping) else {}
             if bool(opts.get("heal") or s_params.get("heal")):
@@ -3479,6 +3999,7 @@ def validate_sequence(
         elif stage.kind == "export":
             last_export_runtime = stage.runtime
             last_export_kv_quant = _normalize_kv(opts.get("kv_quant"))
+            last_quantized_kind = contract.emits
             current_traits = ModelTraits(
                 **{**current_traits.__dict__, "artifact_kind": contract.emits}
             )
@@ -5140,6 +5661,7 @@ def validate_recipe_compatibility(
 
     kind = str(transform.get("kind") or "sft").strip().lower().replace("-", "_")
     qat_scheme = training.get("qat_scheme")
+    fp8_training = training.get("fp8_training")
     engine = training.get("engine")
     declared_device = _normalize_host(training.get("device"))
     effective_host = declared_device or host
@@ -5194,6 +5716,115 @@ def validate_recipe_compatibility(
                 ),
             )
         )
+    if qat_scheme and str(qat_scheme).strip().lower() in STE_QAT_SCHEMES and (
+        engine == "mlx" or quantization == "affine4"
+    ):
+        findings.append(
+            CompatibilityFinding(
+                state="incompatible",
+                blocks=("qat", "mlx"),
+                code="ste_qat_unsupported_on_mlx",
+                message=(
+                    f"Sub-4-bit STE recovery QAT (training.qat_scheme={qat_scheme!r}) "
+                    "is incompatible with Apple Silicon MLX."
+                ),
+                remedy="Use training.engine: actuator or trl on PyTorch/CUDA, or drop training.qat_scheme.",
+            )
+        )
+    if fp8_training:
+        if qat_scheme:
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("qat",),
+                    code="fp8_training_qat_incompatible",
+                    message=(
+                        f"Recipe combines FP8 linear training (training.fp8_training={fp8_training!r}) "
+                        f"with QAT (training.qat_scheme={qat_scheme!r})."
+                    ),
+                    remedy="Remove training.fp8_training or training.qat_scheme.",
+                )
+            )
+        if quantization in ("nf4", "affine4"):
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("qlora",),
+                    code="fp8_training_qlora_incompatible",
+                    message=(
+                        f"Recipe combines FP8 linear training (training.fp8_training={fp8_training!r}) "
+                        f"with 4-bit quantization (quantization={quantization!r})."
+                    ),
+                    remedy="Drop quantization to train 16-bit weights in FP8, or remove training.fp8_training.",
+                )
+            )
+        if kind not in ("sft", "distill"):
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("train",),
+                    code="fp8_training_method_unsupported",
+                    message=(
+                        f"FP8 linear training (training.fp8_training={fp8_training!r}) currently "
+                        f"supports sft and distill runs, not {kind!r}."
+                    ),
+                    remedy="Use training.fp8_training with sft or distill, or disable it.",
+                )
+            )
+        elif kind == "distill" and _schema_bool(training.get("distill_on_policy")):
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("train",),
+                    code="fp8_training_distill_on_policy_incompatible",
+                    message=(
+                        f"FP8 linear training (training.fp8_training={fp8_training!r}) cannot "
+                        "combine with training.distill_on_policy: true (rollouts are not 16-aligned)."
+                    ),
+                    remedy="Set training.distill_on_policy: false or disable training.fp8_training.",
+                )
+            )
+        if _schema_bool(training.get("packing")) or _schema_bool(
+            _as_mapping(_get_attr_or_key(recipe, "trainer_args")).get("packing")
+        ):
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("train",),
+                    code="fp8_training_packing_incompatible",
+                    message=(
+                        f"FP8 linear training (training.fp8_training={fp8_training!r}) cannot "
+                        "combine with packing=true (token batches must be 16-aligned)."
+                    ),
+                    remedy="Set training.packing: false or disable training.fp8_training.",
+                )
+            )
+        if effective_host is not None and effective_host != "cuda":
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("train",),
+                    code="fp8_training_requires_sm89",
+                    message=(
+                        f"FP8 linear training requires an NVIDIA CUDA SM 89+ GPU; "
+                        f"target host is {effective_host!r}."
+                    ),
+                    remedy="Run fp8_training on an Ada/Hopper/Blackwell CUDA GPU or disable it.",
+                )
+            )
+        elif cc is not None and cc < (8, 9):
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("train",),
+                    code="fp8_training_requires_sm89",
+                    message=(
+                        f"FP8 linear training requires NVIDIA SM 89+; "
+                        f"detected compute capability is {cc[0]}.{cc[1]}."
+                    ),
+                    remedy="Run fp8_training on SM 89+ hardware or disable it.",
+                )
+            )
 
     # 2. A-GEM (project_conflicts=True) without active retain/KL anchor or on MLX -> incompatible
     if project_conflicts and not kl_active:

@@ -292,8 +292,10 @@ class RecoverStage(_StrictStage):
     kind: Literal["recover"] = "recover"
     method: Literal["eora"] = "eora"
     rank: int = Field(default=64, gt=0)
+    tikhonov: float = Field(default=1e-4, gt=0.0)
     calibration_data: str | None = None
-    calibration_samples: int = Field(default=512, gt=0)
+    calibration_samples: int = Field(default=64, gt=0)
+    max_seq_len: int = Field(default=1024, gt=0)
 
 
 class DraftHeadStage(_StrictStage):
@@ -303,6 +305,10 @@ class DraftHeadStage(_StrictStage):
     method: Literal["eagle3", "mtp"] = "eagle3"
     data: str | None = None
     gguf_out: str | None = None
+    draft_arch: str | None = None
+    sglang_url: str | None = None
+    mooncake_url: str | None = None
+    mooncake_master: str | None = None
     epochs: int | None = Field(default=None, gt=0)
     steps: int | None = Field(default=None, gt=0)
 
@@ -316,6 +322,8 @@ class EvalStage(_StrictStage):
     kv_quant: str | int | None = None
     context: int | None = Field(default=None, gt=0)
     cpu_moe: int | Literal["auto"] | None = None
+    long_context_lengths: tuple[int, ...] | None = None
+    agent_envs: tuple[str, ...] | None = None
     data: str | None = None
     against: str | None = None
     strict_gate: bool = False
@@ -328,6 +336,35 @@ class EvalStage(_StrictStage):
     canary: bool | str | tuple[str, ...] = False
     redteam: bool = False
     redteam_pack: str | None = None
+
+    @field_validator("long_context_lengths", mode="before")
+    @classmethod
+    def _coerce_long_context_lengths(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            parts = [p.strip() for p in value.split(",") if p.strip()]
+            parsed = tuple(int(p) for p in parts)
+        elif isinstance(value, (list, tuple)):
+            parsed = tuple(int(v) for v in value)
+        else:
+            raise ValueError("long_context_lengths must be a list of positive integers")
+        if any(n <= 0 for n in parsed):
+            raise ValueError("every entry in long_context_lengths must be positive")
+        return parsed or None
+
+    @field_validator("agent_envs", mode="before")
+    @classmethod
+    def _coerce_agent_envs(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            parsed = tuple(p.strip() for p in value.split(",") if p.strip())
+        elif isinstance(value, (list, tuple)):
+            parsed = tuple(str(v).strip() for v in value if str(v).strip())
+        else:
+            raise ValueError("agent_envs must be a list of environment identifiers")
+        return parsed or None
 
     @field_validator("behavioral_checks", mode="after")
     @classmethod
@@ -369,21 +406,32 @@ class EvalStage(_StrictStage):
             object.__setattr__(self, "eval", "quantized")
             return self
         specs = _eval_stage_specs(self.eval)
-        if any(spec.lower() == "quantized" for spec in specs) and behavioral_fields:
+        if any(spec.lower() in _QUANTIZED_EVAL_SPECS for spec in specs) and behavioral_fields:
             raise ValueError(
-                "eval: quantized runs quantized KLD/rollout checks only and cannot be combined "
-                f"with behavioral/audit settings ({', '.join(behavioral_fields)}) in one stage. "
-                "Move behavioral, safety, canary, or red-team checks into their own `eval` stage."
+                "eval: quantized/long-context/agent-env runs quantized checks only and cannot be "
+                f"combined with behavioral/audit settings ({', '.join(behavioral_fields)}) in one "
+                "stage. Move behavioral, safety, canary, or red-team checks into their own `eval` stage."
             )
         return self
+
+
+_QUANTIZED_EVAL_SPECS: frozenset[str] = frozenset({"quantized", "long-context", "agent-env"})
+_QUANTIZED_ARTIFACT_KINDS: frozenset[str] = frozenset(
+    {"gguf", "compressed-tensors", "mlx", "torchao"}
+)
 
 
 def _eval_stage_specs(raw_eval: str | tuple[str, ...] | None) -> tuple[str, ...]:
     if raw_eval is None:
         return ()
-    if isinstance(raw_eval, str):
-        return tuple(p.strip() for p in raw_eval.split(",") if p.strip())
-    return tuple(str(p).strip() for p in raw_eval if str(p).strip())
+    items = (raw_eval,) if isinstance(raw_eval, str) else raw_eval
+    out: list[str] = []
+    for item in items:
+        for part in str(item).split(","):
+            cleaned = part.strip()
+            if cleaned:
+                out.append(cleaned)
+    return tuple(out)
 
 
 def _eval_stage_behavioral_fields(stage: EvalStage) -> list[str]:
@@ -1021,6 +1069,7 @@ def _apply_stage_to_context(
         context.run_dir = stage_dir
     if stage.kind == "eval":
         context.stage_outputs[stage_id] = {
+            "kind": stage.kind,
             "artifact": result.artifact,
             "artifact_kind": context.current_kind,
             "stage_dir": str(stage_dir),
@@ -1037,6 +1086,7 @@ def _apply_stage_to_context(
         context.reference_16bit = result.artifact
 
     context.stage_outputs[stage_id] = {
+        "kind": stage.kind,
         "artifact": result.artifact,
         "artifact_kind": result.artifact_kind,
         "stage_dir": str(stage_dir),
@@ -1052,20 +1102,6 @@ def _apply_stage_to_context(
 
 def _default_train_executor(stage: StageSpec, context: PipelineContext, stage_dir: Path) -> StageResult:
     assert isinstance(stage, TrainStage)
-    if stage.qat_warmup_steps is not None:
-        raise ActuatorRefusal(
-            "`train.qat_warmup_steps` is not yet supported in this release. "
-            "Remove `qat_warmup_steps` from the `train` stage.",
-            code="unsupported_stage",
-            facts={"stage_kind": stage.kind, "field": "qat_warmup_steps"},
-        )
-    if stage.fp8_training is not None:
-        raise ActuatorRefusal(
-            "`train.fp8_training` is not yet supported in this release. "
-            "Remove `fp8_training` from the `train` stage.",
-            code="unsupported_stage",
-            facts={"stage_kind": stage.kind, "field": "fp8_training"},
-        )
     from actuator.actuators import quantize
     from actuator.actuators.quantize import kept_model
     from actuator.recipes.pipeline import run_pipeline
@@ -1086,8 +1122,12 @@ def _default_train_executor(stage: StageSpec, context: PipelineContext, stage_di
     if stage.lora is not None and stage.lora is not False:
         doc["lora"] = {} if stage.lora is True else dict(stage.lora)
     transform_doc = dict(stage.transform or {"kind": stage.method})
-    if stage.dataset is not None and "dataset" not in transform_doc:
-        transform_doc["dataset"] = stage.dataset
+    if "dataset" not in transform_doc:
+        resolved_dataset = (
+            stage.dataset if stage.dataset is not None else context.calibration_data
+        )
+        if resolved_dataset is not None:
+            transform_doc["dataset"] = resolved_dataset
     doc["transform"] = transform_doc
     if stage.budget is not None:
         doc["budget"] = dict(stage.budget)
@@ -1103,6 +1143,10 @@ def _default_train_executor(stage: StageSpec, context: PipelineContext, stage_di
         training_doc["engine"] = stage.engine
     if stage.qat_scheme is not None and "qat_scheme" not in training_doc:
         training_doc["qat_scheme"] = stage.qat_scheme
+    if stage.qat_warmup_steps is not None and "qat_warmup_steps" not in training_doc:
+        training_doc["qat_warmup_steps"] = stage.qat_warmup_steps
+    if stage.fp8_training is not None and "fp8_training" not in training_doc:
+        training_doc["fp8_training"] = stage.fp8_training
     if stage.loss_type is not None and "dpo_loss_type" not in training_doc:
         training_doc["dpo_loss_type"] = stage.loss_type
     if training_doc:
@@ -1987,35 +2031,33 @@ def _default_eval_executor(stage: StageSpec, context: PipelineContext, stage_dir
             "or declare `behavioral_checks`.",
             code="compat_conflict",
         )
-    has_quantized = any(spec.lower() == "quantized" for spec in specs)
+    specs_lower = tuple(spec.lower() for spec in specs)
+    has_quantized = any(spec in _QUANTIZED_EVAL_SPECS for spec in specs_lower)
     if has_quantized:
-        others = [spec for spec in specs if spec.lower() != "quantized"]
+        others = [spec for spec in specs if spec.lower() not in _QUANTIZED_EVAL_SPECS]
         if others:
             raise ActuatorRefusal(
-                f"eval: quantized runs on its own and cannot be combined with "
-                f"{', '.join(others)} in one stage. Split them into separate `eval` stages.",
+                f"Quantized evaluation ({', '.join(s for s in specs if s.lower() in _QUANTIZED_EVAL_SPECS)}) "
+                f"cannot be combined with {', '.join(others)} in one stage. "
+                "Split them into separate `eval` stages.",
                 code="compat_conflict",
                 facts={"eval": list(specs), "others": others},
             )
         if has_behavioral:
             declared = behavioral_fields or (["canary"] if canary_suites else [])
             raise ActuatorRefusal(
-                "eval: quantized runs quantized KLD/rollout checks only and cannot be combined "
-                f"with behavioral/audit settings ({', '.join(declared)}) in one stage. "
+                "eval: quantized/long-context/agent-env runs quantized checks only and cannot be "
+                f"combined with behavioral/audit settings ({', '.join(declared)}) in one stage. "
                 "Move behavioral, safety, canary, or red-team checks into their own `eval` stage.",
                 code="compat_conflict",
                 facts={"eval": list(specs), "behavioral_fields": declared},
             )
-    is_quantized_artifact = context.current_kind in (
-        "gguf",
-        "compressed-tensors",
-        "mlx",
-        "torchao",
-    )
+    is_quantized_artifact = context.current_kind in _QUANTIZED_ARTIFACT_KINDS
     if is_quantized_artifact and not has_quantized:
         raise ActuatorRefusal(
-            f"Quantized artifact kind {context.current_kind!r} only supports `eval: quantized` "
-            f"in a pipeline stage, got {', '.join(specs) or 'behavioral_checks'}.",
+            f"Quantized artifact kind {context.current_kind!r} only supports quantized evaluation "
+            f"specs (`quantized`, `long-context`, `agent-env`) in a pipeline stage, "
+            f"got {', '.join(specs) or 'behavioral_checks'}.",
             code="compat_conflict",
             facts={"artifact_kind": context.current_kind, "eval": list(specs)},
         )
@@ -2032,23 +2074,86 @@ def _default_eval_executor(stage: StageSpec, context: PipelineContext, stage_dir
             )
         from actuator.eval.quantized import CONTEXT, judge_artifact
 
+        eval_target: str | None = None
+        adapter_for_eval: str | None = None
+        if context.current_kind in _QUANTIZED_ARTIFACT_KINDS:
+            eval_target = context.current_artifact
+        else:
+            # Unwrap `draft-head` or `peft-adapter` (produced by a prior `recover` stage)
+            # to locate the preceding quantized export artifact.
+            prior_non_eval = [
+                (sid, info)
+                for sid, info in reversed(list(context.stage_outputs.items()))
+                if info.get("kind") != "eval" and not sid.endswith("-eval")
+            ]
+            latest_kind = (
+                prior_non_eval[0][1].get("kind")
+                or (prior_non_eval[0][0].split("-", 1)[1] if "-" in prior_non_eval[0][0] else None)
+                if prior_non_eval
+                else None
+            )
+            is_eora_adapter = context.current_kind == "peft-adapter" and latest_kind == "recover"
+            can_unwrap = context.current_kind == "draft-head" or is_eora_adapter
+            if can_unwrap:
+                recovered_adapter: str | None = context.current_artifact if is_eora_adapter else None
+                for prior_sid, prior_info in prior_non_eval:
+                    p_kind = prior_info.get("artifact_kind")
+                    p_stage = prior_info.get("kind") or (
+                        prior_sid.split("-", 1)[1] if "-" in prior_sid else None
+                    )
+                    if (
+                        recovered_adapter is None
+                        and p_kind == "peft-adapter"
+                        and p_stage == "recover"
+                    ):
+                        recovered_adapter = str(prior_info["artifact"])
+                    if p_kind in _QUANTIZED_ARTIFACT_KINDS:
+                        eval_target = str(prior_info["artifact"])
+                        break
+                if eval_target is not None and recovered_adapter is not None:
+                    adapter_for_eval = recovered_adapter
+        if eval_target is None:
+            raise ActuatorRefusal(
+                f"Quantized evaluation (`{', '.join(specs)}`) requires a preceding quantized "
+                f"artifact (gguf, compressed-tensors, mlx, or torchao), but the active artifact is "
+                f"unquantized {context.current_kind!r} (runtime={stage.runtime!r}). Add a quantized "
+                "`export` stage before `eval: quantized`, or use a non-quantized evaluation spec.",
+                code="compat_conflict",
+                facts={
+                    "artifact_kind": context.current_kind,
+                    "runtime": stage.runtime,
+                    "eval": list(specs),
+                },
+            )
         q_path = quantize.resolve_model_source(
-            context.current_artifact, export_anyway=context.export_anyway
+            eval_target, export_anyway=context.export_anyway
         )
         ref_path = quantize.resolve_model_source(against, export_anyway=context.export_anyway)
         cpu_moe_val = stage.cpu_moe if isinstance(stage.cpu_moe, int) else None
-        doc = judge_artifact(
-            q_path,
-            reference_path=ref_path,
-            out_dir=stage_dir,
-            runtime=stage.runtime,
-            run_dir=context.run_dir,
-            data_file=stage.data or context.eval_data,
-            calibration_file=context.calibration_data,
-            kv_quant=stage.kv_quant,
-            context=stage.context or CONTEXT,
-            cpu_moe=cpu_moe_val,
-        )
+        run_kld = "quantized" in specs_lower
+        long_context = "long-context" in specs_lower
+        agent_eval = "agent-env" in specs_lower
+        judge_kwargs: dict[str, Any] = {
+            "reference_path": ref_path,
+            "out_dir": stage_dir,
+            "runtime": stage.runtime,
+            "run_dir": context.run_dir,
+            "data_file": stage.data or context.eval_data,
+            "calibration_file": context.calibration_data,
+            "kv_quant": stage.kv_quant,
+            "context": stage.context or CONTEXT,
+            "cpu_moe": cpu_moe_val,
+            "run_kld": run_kld,
+            "long_context": long_context,
+            "agent_eval": agent_eval,
+        }
+        if stage.long_context_lengths is not None:
+            judge_kwargs["long_context_lengths"] = stage.long_context_lengths
+        if stage.agent_envs is not None:
+            judge_kwargs["agent_envs"] = stage.agent_envs
+        if adapter_for_eval is not None:
+            judge_kwargs["adapter_path"] = adapter_for_eval
+        doc = judge_artifact(q_path, **judge_kwargs)
         if stage.strict_gate:
             entries = doc.get("files") or ()
             failed_files = [
@@ -2058,19 +2163,48 @@ def _default_eval_executor(stage: StageSpec, context: PipelineContext, stage_dir
                 and isinstance(entry.get("sanity"), Mapping)
                 and entry["sanity"].get("passed") is False
             ]
-            if not entries or failed_files:
-                why = (
-                    f"reply sanity check failed for {', '.join(failed_files)}"
-                    if failed_files
-                    else "quantized evaluation produced no judged file entries"
-                )
+            agent_regressions: list[str] = []
+            agent_doc = doc.get("agent_verdict")
+            if isinstance(agent_doc, Mapping):
+                tc_schema = (agent_doc.get("tool_call_json") or {}).get("schema_adherence") or {}
+                if (
+                    isinstance(tc_schema, Mapping)
+                    and tc_schema.get("quant_passed", 0) < tc_schema.get("ref_passed", 0)
+                    and float(tc_schema.get("p_one_sided", 1.0)) <= 0.05
+                ):
+                    agent_regressions.append(
+                        f"tool-call schema adherence regressed "
+                        f"({tc_schema['ref_passed']}->{tc_schema['quant_passed']}/{tc_schema['total']}, "
+                        f"p={float(tc_schema.get('p_value', tc_schema.get('p_one_sided', 0.0))):.4g})"
+                    )
+                for env_name, env_stats in (agent_doc.get("envs") or {}).items():
+                    if (
+                        isinstance(env_stats, Mapping)
+                        and env_stats.get("quant_passed", 0) < env_stats.get("ref_passed", 0)
+                        and float(env_stats.get("p_one_sided", 1.0)) <= 0.05
+                    ):
+                        agent_regressions.append(
+                            f"env:{env_name} regressed "
+                            f"({env_stats['ref_passed']}->{env_stats['quant_passed']}/{env_stats['total']}, "
+                            f"p={float(env_stats.get('p_value', env_stats.get('p_one_sided', 0.0))):.4g})"
+                        )
+            missing_entries = run_kld and not entries
+            if missing_entries or failed_files or agent_regressions:
+                reasons: list[str] = []
+                if missing_entries:
+                    reasons.append("quantized evaluation produced no judged file entries")
+                if failed_files:
+                    reasons.append(f"reply sanity check failed for {', '.join(failed_files)}")
+                if agent_regressions:
+                    reasons.append(f"agent verdict regressed: {'; '.join(agent_regressions)}")
                 raise ActuatorRefusal(
-                    f"Strict gate failed on quantized evaluation: {why} "
+                    f"Strict gate failed on quantized evaluation: {'; '.join(reasons)} "
                     f"(see {stage_dir / 'quantized.json'}).",
                     code="refused",
                     facts={
                         "strict_gate": True,
                         "failed_files": failed_files,
+                        "agent_regressions": agent_regressions,
                         "quantized_file": str(stage_dir / "quantized.json"),
                     },
                 )
@@ -2083,6 +2217,7 @@ def _default_eval_executor(stage: StageSpec, context: PipelineContext, stage_dir
                 "behavioral_baseline": context.behavioral_baseline,
                 "runtime": doc.get("runtime", stage.runtime),
                 "quantized_file": str(stage_dir / "quantized.json"),
+                **({"adapter_path": adapter_for_eval} if adapter_for_eval is not None else {}),
             },
         )
 
@@ -2386,6 +2521,107 @@ def _default_eval_executor(stage: StageSpec, context: PipelineContext, stage_dir
     )
 
 
+def _default_recover_executor(stage: StageSpec, context: PipelineContext, stage_dir: Path) -> StageResult:
+    assert isinstance(stage, RecoverStage)
+    from actuator.actuators import quantize
+    from actuator.compress.eora import recover_eora
+
+    if context.reference_16bit is None:
+        raise ActuatorRefusal(
+            "Pipeline `recover` stage requires a preserved 16-bit HF reference model "
+            "(`context.reference_16bit`).",
+            code="compat_conflict",
+            facts={"stage_kind": stage.kind},
+        )
+    cal_file = stage.calibration_data or context.calibration_data
+    if cal_file is None and context.run_dir is not None:
+        trained_rows = quantize.training_rows(context.run_dir)
+        if trained_rows is not None:
+            cal_file = str(trained_rows)
+    out_adapter = stage_dir / "adapter"
+    receipt = recover_eora(
+        context.current_artifact,
+        against=context.reference_16bit,
+        out=out_adapter,
+        method=stage.method,
+        rank=stage.rank,
+        tikhonov=stage.tikhonov,
+        calibration_data=cal_file,
+        max_samples=stage.calibration_samples,
+        max_seq_len=stage.max_seq_len,
+        export_anyway=context.export_anyway,
+    )
+    return StageResult(
+        artifact=str(receipt.get("adapter_path") or out_adapter),
+        artifact_kind="peft-adapter",
+        reference_16bit=context.reference_16bit,
+        metadata={
+            "method": stage.method,
+            "rank": stage.rank,
+            "tikhonov": stage.tikhonov,
+            "quantized_digest": receipt.get("quantized_digest"),
+            "layers_recovered": receipt.get("layers_recovered"),
+            "mean_error_reduction": receipt.get("mean_error_reduction"),
+            "receipt_path": receipt.get("receipt_path"),
+        },
+    )
+
+
+def _default_draft_head_executor(stage: StageSpec, context: PipelineContext, stage_dir: Path) -> StageResult:
+    assert isinstance(stage, DraftHeadStage)
+    from actuator.actuators import quantize
+    from actuator.compress.draft_head import train_draft_head
+
+    target_hf = context.reference_16bit or (
+        context.current_artifact if context.current_kind == "hf-16bit" else None
+    )
+    if target_hf is None:
+        raise ActuatorRefusal(
+            "Pipeline `draft_head` stage requires a preserved 16-bit HF reference model.",
+            code="compat_conflict",
+            facts={"stage_kind": stage.kind, "current_kind": context.current_kind},
+        )
+    quantized_target = (
+        context.current_artifact if context.current_kind != "hf-16bit" else None
+    )
+    data_file = stage.data or context.calibration_data
+    if data_file is None and context.run_dir is not None:
+        trained_rows = quantize.training_rows(context.run_dir)
+        if trained_rows is not None:
+            data_file = str(trained_rows)
+    out_dh = stage_dir / "draft_head"
+    receipt = train_draft_head(
+        target_hf,
+        data=data_file,
+        out=out_dh,
+        method=stage.method,
+        steps=stage.steps,
+        epochs=stage.epochs,
+        gguf_out=stage.gguf_out,
+        draft_arch=stage.draft_arch,
+        quantized_target=quantized_target,
+        sglang_url=stage.sglang_url,
+        mooncake_url=stage.mooncake_url,
+        mooncake_master=stage.mooncake_master,
+        export_anyway=context.export_anyway,
+    )
+    return StageResult(
+        artifact=str(receipt.get("draft_dir") or out_dh / "draft"),
+        artifact_kind="draft-head",
+        reference_16bit=context.reference_16bit,
+        metadata={
+            "method": stage.method,
+            "target_model": receipt.get("target_model"),
+            "quantized_target": quantized_target,
+            "service_mode": receipt.get("service_mode"),
+            "services": receipt.get("services"),
+            "gguf_path": receipt.get("gguf_path"),
+            "launch_commands": receipt.get("launch_commands"),
+            "receipt_path": receipt.get("receipt_path"),
+        },
+    )
+
+
 def _default_deferred_block_executor(
     stage: StageSpec, context: PipelineContext, stage_dir: Path
 ) -> StageResult:
@@ -2405,8 +2641,8 @@ _DEFAULT_EXECUTORS: dict[str, StageExecutor] = {
     "rotate": _default_rotate_executor,
     "prune": _default_prune_executor,
     "export": _default_export_executor,
-    "recover": _default_deferred_block_executor,
-    "draft_head": _default_deferred_block_executor,
+    "recover": _default_recover_executor,
+    "draft_head": _default_draft_head_executor,
     "eval": _default_eval_executor,
 }
 

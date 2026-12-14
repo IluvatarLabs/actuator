@@ -40,7 +40,7 @@ from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from actuator.errors import ActuatorDefect, install_command, plain_error
+from actuator.errors import ActuatorDefect, ActuatorRefusal, install_command, plain_error
 from actuator.eval.runtime import RuntimeProfile
 from actuator.probes import ProbePack
 from actuator.recipes.schema import DEFAULT_DPO_BETA, DEFAULT_MAX_LENGTH, ApplianceRecipe
@@ -1691,8 +1691,12 @@ def refuse_unavailable(recipe: ApplianceRecipe, *, read_hub: bool = True) -> Non
     )
     if problem:
         raise FlowError(f"{problem} Nothing was run.")
-    teacher = recipe.transform.teacher_model
+    from actuator.recipes.schema import resolve_distill_teacher
+
+    teacher = resolve_distill_teacher(recipe.transform.teacher_model, recipe.model)
     if recipe.transform.kind != "distill" or teacher is None:
+        return
+    if teacher == recipe.model and (recipe.tokenizer is None or recipe.tokenizer == recipe.model):
         return
     def vocabulary(
         key: str, tokenizer_id: str, model_id: str, **shared: Any
@@ -1887,6 +1891,7 @@ def _refuse_quantized_base(recipe: ApplianceRecipe, *, read_hub: bool = True) ->
             else getattr(quantized, "bnb_4bit_quant_type", "fp4")
         )
         scheme = recipe.trainer_settings.qat_scheme
+        fp8_mode = recipe.trainer_settings.fp8_training
         problem = None
         if recipe.lora is None:
             problem = (
@@ -1903,6 +1908,12 @@ def _refuse_quantized_base(recipe: ApplianceRecipe, *, read_hub: bool = True) ->
                 f"training.qat_scheme: {scheme} trains full-precision weights against a "
                 f"quantization, and this checkpoint is stored in 4 bits. Train the original, "
                 f"unquantized model, or remove the QAT scheme"
+            )
+        elif fp8_mode is not None:
+            problem = (
+                f"training.fp8_training: {fp8_mode} requires 16-bit weights, and this checkpoint "
+                f"is stored in 4 bits. Train the original, unquantized model, or remove "
+                f"training.fp8_training"
             )
         else:
             devices = {appliance_device(recipe), getattr(recipe.evaluation, "device", None)}
@@ -2114,7 +2125,12 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe, *, read_hub: bool = True
         )
         if problem:
             raise FlowError(f"{problem}. Nothing was run.")
-    for problem in (lora_args_problem(recipe), passthrough_problem(recipe), _qat_problem(recipe)):
+    for problem in (
+        lora_args_problem(recipe),
+        passthrough_problem(recipe),
+        _qat_problem(recipe),
+        _fp8_training_problem(recipe),
+    ):
         if problem:
             raise FlowError(f"{problem.rstrip('.')}. Nothing was run.")
     if settings.activation_offloading:
@@ -2143,6 +2159,7 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe, *, read_hub: bool = True
         name
         for name, on in (
             ("quantization: nf4", nf4),
+            ("training.fp8_training", settings.fp8_training is not None),
             ("training.experts_in_4bit", settings.experts_in_4bit is True),
             ("training.ple_cpu_offload", settings.ple_cpu_offload is True),
             ("training.use_liger_kernel", settings.use_liger_kernel),
@@ -2325,27 +2342,226 @@ QAT_SCHEMES = (
     "int8-int4",
     "phone-deployment",
     "nvfp4",
+    "mxfp4",
     "mxfp8",
     "cactus",
+    "ste-1.58",
+    "ste-2bit",
 )
 """``training.qat_scheme`` names supported across the actuator, trl and unsloth engines
 (the mlx engine refuses the setting); ``phone-deployment`` aliases ``int8-int4``."""
 
-_QAT_ON_TRL = {"int4": 128, "int8": None, "fp8-int4": 128, "fp8-fp8": None}
-"""The schemes the TRL/actuator engines build directly via torchao, each with the group size its
-linear layers' ``in_features`` must divide (``None``: every linear layer). The rest quantize
-embeddings or untie them (``int8-int4``, ``cactus``) or need Blackwell's tensor cores
-(``nvfp4``, ``mxfp8``), and train on the unsloth engine."""
+_QAT_ON_TRL: dict[str, int | None] = {
+    "int4": 128,
+    "int8": None,
+    "fp8-int4": 128,
+    "fp8-fp8": None,
+    "nvfp4": 16,
+    "mxfp4": 32,
+    "mxfp8": 32,
+    "ste-1.58": None,
+    "ste-2bit": None,
+}
+"""The schemes the TRL and actuator engines build directly, each with the group size its
+linear layers' ``in_features`` must divide (``None``: every eligible linear layer).
+``nvfp4``, ``mxfp4``, and ``mxfp8`` use torchao's prototype Blackwell fake-quantize configs
+(SM100+); ``ste-1.58`` and ``ste-2bit`` use Actuator's clean-room pure-PyTorch STE QAT.
+``int8-int4``, ``phone-deployment``, and ``cactus`` remain on the unsloth engine."""
+
+_BLACKWELL_QAT_SCHEMES = frozenset({"nvfp4", "mxfp4", "mxfp8"})
+_STE_QAT_SCHEMES = frozenset({"ste-1.58", "ste-2bit"})
+_FP8_TRAINING_MODES = ("tensorwise", "rowwise")
+_QAT_LORA_PARTS = frozenset(
+    {"lora_A", "lora_B", "lora_embedding_A", "lora_embedding_B", "lora_magnitude_vector"}
+)
+_QAT_EXCLUDED_PARTS = frozenset(
+    {"lm_head", "embed_tokens", "wte", "wpe", "embed_in", "embed_out", "score"}
+)
+_BIAS_PRESERVING_QAT_CLASSES: dict[tuple[type, Any], type] = {}
+
+
+def _output_head_module_ids(model: Any) -> set[int]:
+    """Collect module IDs for the output head and every descendant inside it.
+
+    Traverses ``head.modules()`` across ``model``, ``model.get_base_model()``, and
+    ``model.base_model`` so PEFT ``ModulesToSaveWrapper`` children (for example
+    ``lm_head.modules_to_save.default``) are excluded consistently alongside the wrapper.
+    """
+    ids: set[int] = set()
+    candidates: list[Any] = [model]
+    get_base = getattr(model, "get_base_model", None)
+    if callable(get_base):
+        try:
+            base = get_base()
+            if base is not None:
+                candidates.append(base)
+        except Exception:  # noqa: BLE001
+            pass
+    raw_base = getattr(model, "base_model", None)
+    if raw_base is not None:
+        candidates.append(raw_base)
+    for candidate in candidates:
+        getter = getattr(candidate, "get_output_embeddings", None)
+        if callable(getter):
+            try:
+                head = getter()
+            except Exception:  # noqa: BLE001
+                head = None
+            if head is not None:
+                ids.add(id(head))
+                modules_fn = getattr(head, "modules", None)
+                if callable(modules_fn):
+                    for desc in modules_fn():
+                        ids.add(id(desc))
+    return ids
+
+
+def _bias_preserving_mx_class(base_cls: type, autograd_cls: Any) -> type:
+    """Subclass ``MXFakeQuantizedLinear`` to add ``self.bias`` outside the custom autograd op.
+
+    In ``torchao 0.18.0``, ``_MXQuantizedForwardFakeQuantizedBackward.backward`` returns ``None``
+    for the bias gradient, silently dropping bias updates on biased linears (e.g. Qwen2.5
+    attention projections) during full fine-tuning. Passing ``bias=None`` into the custom op and
+    adding ``self.bias`` afterward preserves exact forward numerics, full autograd bias gradients,
+    and ``isinstance(..., MXFakeQuantizedLinear)`` compatibility with ``QATConfig(step='convert')``.
+    """
+    key = (base_cls, autograd_cls)
+    cached = _BIAS_PRESERVING_QAT_CLASSES.get(key)
+    if cached is not None:
+        return cached
+
+    class _BiasPreservingMXFakeQuantizedLinear(base_cls):  # type: ignore[valid-type,misc]
+        def forward(self, x: Any) -> Any:
+            fq = autograd_cls.apply(
+                x, self.weight, None, self.activation_config, self.weight_config
+            )
+            assert fq.dtype == x.dtype
+            if self.bias is not None:
+                bias = self.bias if self.bias.dtype == fq.dtype else self.bias.to(dtype=fq.dtype)
+                fq = fq + bias
+            return fq
+
+    _BIAS_PRESERVING_QAT_CLASSES[key] = _BiasPreservingMXFakeQuantizedLinear
+    return _BiasPreservingMXFakeQuantizedLinear
+
+
+def _bias_preserving_nvfp4_class(base_cls: type, autograd_cls: Any) -> type:
+    """Subclass ``NVFP4FakeQuantizedLinear`` to add ``self.bias`` outside the custom autograd op.
+
+    In ``torchao 0.18.0``, ``_NVFP4QuantizedForwardFakeQuantizedBackward.backward`` returns
+    ``None`` for the bias gradient. Passing ``bias=None`` into the custom op and adding
+    ``self.bias`` afterward preserves exact bias gradients while remaining an instance of
+    ``NVFP4FakeQuantizedLinear`` so ``QATConfig(step='convert')`` restores plain ``nn.Linear``.
+    """
+    key = (base_cls, autograd_cls)
+    cached = _BIAS_PRESERVING_QAT_CLASSES.get(key)
+    if cached is not None:
+        return cached
+
+    class _BiasPreservingNVFP4FakeQuantizedLinear(base_cls):  # type: ignore[valid-type,misc]
+        def forward(self, x: Any) -> Any:
+            if x.dim() > 2:
+                orig_shape = x.shape
+                x_in = x.reshape(-1, orig_shape[-1])
+            else:
+                orig_shape = None
+                x_in = x
+            fq = autograd_cls.apply(
+                x_in, self.weight, None, self.activation_config, self.weight_config
+            )
+            assert fq.dtype == x.dtype
+            if orig_shape is not None:
+                fq = fq.reshape(*orig_shape[:-1], fq.shape[-1])
+            if self.bias is not None:
+                bias = self.bias if self.bias.dtype == fq.dtype else self.bias.to(dtype=fq.dtype)
+                fq = fq + bias
+            return fq
+
+    _BIAS_PRESERVING_QAT_CLASSES[key] = _BiasPreservingNVFP4FakeQuantizedLinear
+    return _BiasPreservingNVFP4FakeQuantizedLinear
+
+
+def _enable_blackwell_qat_bias_grad(model: Any, scheme: str) -> int:
+    """Patch prepared MX/NVFP4 fake-quantized linears with bias so bias gradients propagate.
+
+    Swaps ``module.__class__`` in-place to a thin subclass of ``MXFakeQuantizedLinear`` or
+    ``NVFP4FakeQuantizedLinear`` so parameter identities (optimizer state) and ``QATConfig``
+    convert dispatch remain intact. Returns the number of patched biased modules.
+    """
+    import importlib
+
+    mx_cls = mx_autograd = None
+    nv_cls = nv_autograd = None
+    try:
+        mx_mod = importlib.import_module("torchao.prototype.qat.mx")
+        mx_cls = getattr(mx_mod, "MXFakeQuantizedLinear", None)
+        mx_autograd = getattr(mx_mod, "_MXQuantizedForwardFakeQuantizedBackward", None)
+    except ImportError:
+        pass
+    try:
+        nv_mod = importlib.import_module("torchao.prototype.qat.nvfp4")
+        nv_cls = getattr(nv_mod, "NVFP4FakeQuantizedLinear", None)
+        nv_autograd = getattr(nv_mod, "_NVFP4QuantizedForwardFakeQuantizedBackward", None)
+    except ImportError:
+        pass
+
+    patched = 0
+    for name, module in model.named_modules():
+        bias = getattr(module, "bias", None)
+        if bias is None:
+            continue
+        if mx_cls is not None and isinstance(module, mx_cls):
+            if mx_autograd is None:
+                if getattr(bias, "requires_grad", False):
+                    raise ActuatorRefusal(
+                        f"training.qat_scheme: {scheme} cannot guarantee bias gradients on "
+                        f"biased layer {name!r} with this torchao build (missing "
+                        f"_MXQuantizedForwardFakeQuantizedBackward)."
+                    )
+                continue
+            module.__class__ = _bias_preserving_mx_class(mx_cls, mx_autograd)
+            patched += 1
+        elif nv_cls is not None and isinstance(module, nv_cls):
+            if nv_autograd is None:
+                if getattr(bias, "requires_grad", False):
+                    raise ActuatorRefusal(
+                        f"training.qat_scheme: {scheme} cannot guarantee bias gradients on "
+                        f"biased layer {name!r} with this torchao build (missing "
+                        f"_NVFP4QuantizedForwardFakeQuantizedBackward)."
+                    )
+                continue
+            module.__class__ = _bias_preserving_nvfp4_class(nv_cls, nv_autograd)
+            patched += 1
+    return patched
+
+
+def _cuda_sm_version() -> int | None:
+    """Return the active CUDA GPU's integer SM capability (e.g. 89, 100, 120), or ``None``."""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            major, minor = torch.cuda.get_device_capability(torch.cuda.current_device())
+            return int(major) * 10 + int(minor)
+    except Exception:  # noqa: BLE001 - fall back to stdlib nvidia-smi detection
+        pass
+    from actuator.recipes import hardware
+
+    caps = hardware.detect().compute_caps_sm
+    return min(caps) if caps else None
 
 
 def _qat_problem(recipe: ApplianceRecipe) -> str | None:
-    """Why ``training.qat_scheme`` cannot run, or ``None``: an unknown scheme name
-    (:data:`QAT_SCHEMES`); a 4-bit base (QAT simulates the target quantization on full-precision
-    weights, and bitsandbytes' 4-bit layers hold none, while torchao would take them for linear
-    layers); a scheme the TRL engine does not build (:data:`_QAT_ON_TRL`); or torchao not
-    installed."""
-    scheme = recipe.trainer_settings.qat_scheme
+    """Why ``training.qat_scheme`` (and ``training.qat_warmup_steps``) cannot run, or ``None``:
+    an unknown scheme name (:data:`QAT_SCHEMES`); a 4-bit base; a scheme unsupported on the
+    selected engine; missing ``torchao`` / ``torchao.prototype.qat``; or insufficient CUDA SM
+    capability for Blackwell fake-quantize schemes (SM100+)."""
+    settings = recipe.trainer_settings
+    scheme = settings.qat_scheme
+    warmup = int(settings.qat_warmup_steps or 0)
     if scheme is None:
+        if warmup > 0:
+            return "training.qat_warmup_steps requires training.qat_scheme to be set"
         return None
     if scheme not in QAT_SCHEMES:
         return f"training.qat_scheme: {scheme!r} is not a scheme; the schemes are " + ", ".join(
@@ -2354,33 +2570,75 @@ def _qat_problem(recipe: ApplianceRecipe) -> str | None:
     if recipe.quantization is not None:
         return (
             f"training.qat_scheme: {scheme} trains the model against the quantization it will be "
-            f"served in, on full-precision weights, and quantization: nf4 holds the base in 4 "
-            f"bits already. Drop quantization: nf4, or drop the QAT scheme"
+            f"served in, on full-precision weights, and quantization: {recipe.quantization} holds "
+            f"the base in 4 bits already. Drop quantization, or drop the QAT scheme"
         )
-    engine = recipe.trainer_settings.engine or "trl"
-    if engine != "unsloth" and scheme not in _QAT_ON_TRL:
+    engine = settings.engine or "trl"
+    if engine == "unsloth":
+        if scheme in _STE_QAT_SCHEMES:
+            return (
+                f"training.qat_scheme: {scheme} runs on training.engine: actuator or trl, not "
+                "unsloth. Set training.engine: actuator or trl"
+            )
+        if warmup > 0:
+            return (
+                "training.qat_warmup_steps is not supported on training.engine: unsloth; "
+                "use training.engine: actuator or trl"
+            )
+    elif scheme not in _QAT_ON_TRL:
         this = "the TRL engine" if engine == "trl" else f"the {engine} engine"
         return (
             f"training.qat_scheme: {scheme} runs on the unsloth engine (training.engine: "
             f"unsloth); {this} builds {', '.join(_QAT_ON_TRL)}"
         )
+    if scheme in _STE_QAT_SCHEMES:
+        return None
     if importlib.util.find_spec("torchao") is None:
         return (
             "training.qat_scheme: quantization-aware training needs torchao, which is not "
             "installed here. The cuda extra installs it on Linux x86_64: "
             f"{install_command('cuda')}"
         )
+    if scheme in _BLACKWELL_QAT_SCHEMES:
+        if importlib.util.find_spec("torchao.prototype.qat") is None:
+            return (
+                f"training.qat_scheme: {scheme} requires torchao.prototype.qat "
+                f"(torchao >= 0.18). Upgrade torchao ({install_command('cuda')}) or use "
+                "int4, int8, fp8-fp8, ste-1.58, or ste-2bit"
+            )
+        device = appliance_device(recipe)
+        if device != "cuda":
+            return (
+                f"training.qat_scheme: {scheme} requires an NVIDIA Blackwell CUDA GPU (SM100+); "
+                f"this run targets {device!r}. Run on a Blackwell GPU or switch to "
+                "--qat-scheme int4, int8, ste-1.58, or ste-2bit"
+            )
+        sm = _cuda_sm_version()
+        if sm is not None and sm < 100:
+            return (
+                f"training.qat_scheme: {scheme} requires NVIDIA Blackwell CUDA (SM100+); "
+                f"detected SM{sm}. Run on a Blackwell GPU (SM100+) or switch to "
+                "--qat-scheme int4, int8, fp8-fp8, ste-1.58, or ste-2bit"
+            )
     return None
 
 
-def _qat_prepare(model: Any, scheme: str) -> None:
-    """torchao's QAT prepare step on the TRL engine (torchao 0.18.0
-    ``quantization/qat/api.py:43-72``): each linear layer of the frozen base (before the LoRA
-    adapter is applied, so the adapter trains at full precision, as Unsloth's QAT leaves it)
-    computes with its weights fake-quantized
-    in the scheme's base config, the configs Unsloth builds for the same names
-    (:data:`_QAT_ON_TRL`). Tied weights stay tied: the swapped layer keeps the same parameter
-    (``qat/linear.py:134-155``)."""
+def _qat_prepare(model: Any, scheme: str) -> int:
+    """Prepare ``model`` for quantization-aware training under ``scheme``.
+
+    Supports Actuator's clean-room STE schemes (``ste-1.58``, ``ste-2bit``), torchao's
+    Blackwell prototype fake-quantize schemes (``nvfp4``, ``mxfp4``, ``mxfp8``), and
+    torchao's standard schemes (``int4``, ``int8``, ``fp8-int4``, ``fp8-fp8``). Always keeps
+    the output head (``lm_head`` / ``get_output_embeddings()`` and any PEFT wrapper
+    descendants) in 16 bits to match fused/chunked losses and TorchAO export, excludes LoRA
+    adapter projections, and preserves trainable bias gradients on Blackwell MX/NVFP4 linears.
+    Safe to call either before PEFT attachment or mid-training after warmup (existing
+    parameter identities stay intact). Returns the number of prepared linear modules."""
+    if scheme in _STE_QAT_SCHEMES:
+        from actuator.adapters.trl.fastpath.ste_qat import prepare_ste_qat
+
+        return prepare_ste_qat(model, scheme)
+
     import torch
     from torchao.quantization import (
         Float8DynamicActivationFloat8WeightConfig,
@@ -2393,40 +2651,296 @@ def _qat_prepare(model: Any, scheme: str) -> None:
     from torchao.quantization.granularity import PerAxis
     from torchao.quantization.qat import QATConfig
 
-    base = {
-        "int4": lambda: Int4WeightOnlyConfig(group_size=128),
-        "int8": lambda: IntxWeightOnlyConfig(weight_dtype=torch.int8, granularity=PerAxis(0)),
-        "fp8-int4": lambda: Float8DynamicActivationInt4WeightConfig(),
-        "fp8-fp8": lambda: Float8DynamicActivationFloat8WeightConfig(granularity=PerRow()),
-    }[scheme]()
+    if scheme in _BLACKWELL_QAT_SCHEMES:
+        if torch.cuda.is_available():
+            major, minor = torch.cuda.get_device_capability(torch.cuda.current_device())
+            sm = int(major) * 10 + int(minor)
+            if sm < 100:
+                raise ActuatorRefusal(
+                    f"training.qat_scheme: {scheme} requires NVIDIA Blackwell CUDA (SM100+); "
+                    f"detected SM{sm}. Run on a Blackwell GPU or choose --qat-scheme int4, "
+                    "int8, fp8-fp8, ste-1.58, or ste-2bit."
+                )
+        from torchao.prototype.qat import MXFakeQuantizeConfig, NVFP4FakeQuantizeConfig
+
+        if scheme == "nvfp4":
+            fq = NVFP4FakeQuantizeConfig()
+        elif scheme == "mxfp4":
+            fq = MXFakeQuantizeConfig(dtype=torch.float4_e2m1fn_x2, block_size=32)
+        else:  # mxfp8
+            fq = MXFakeQuantizeConfig(dtype=torch.float8_e4m3fn, block_size=32)
+        qat_cfg = QATConfig(activation_config=fq, weight_config=fq, step="prepare")
+    else:
+        base = {
+            "int4": lambda: Int4WeightOnlyConfig(group_size=128),
+            "int8": lambda: IntxWeightOnlyConfig(weight_dtype=torch.int8, granularity=PerAxis(0)),
+            "fp8-int4": lambda: Float8DynamicActivationInt4WeightConfig(),
+            "fp8-fp8": lambda: Float8DynamicActivationFloat8WeightConfig(granularity=PerRow()),
+        }[scheme]()
+        qat_cfg = QATConfig(base, step="prepare")
+
     group = _QAT_ON_TRL[scheme]
+    excluded_ids = _output_head_module_ids(model)
+    prepared = 0
 
-    def linear(module: Any, _name: str) -> bool:
-        return isinstance(module, torch.nn.Linear) and (
-            group is None or module.in_features % group == 0
-        )
+    def linear(module: Any, name: str) -> bool:
+        nonlocal prepared
+        if type(module) is not torch.nn.Linear:
+            return False
+        if id(module) in excluded_ids:
+            return False
+        parts = name.split(".")
+        if any(part in _QAT_LORA_PARTS or part in _QAT_EXCLUDED_PARTS for part in parts):
+            return False
+        if group is not None and module.in_features % group != 0:
+            return False
+        prepared += 1
+        return True
 
-    quantize_(model, QATConfig(base, step="prepare"), filter_fn=linear)
+    quantize_(model, qat_cfg, filter_fn=linear)
+    if scheme in _BLACKWELL_QAT_SCHEMES:
+        _enable_blackwell_qat_bias_grad(model, scheme)
+    return prepared
 
 
-def _qat_convert() -> Any:
-    """torchao's QAT convert step when training ends, on the trl, actuator and unsloth engines:
-    every fake-quantized layer
-    back to the plain layer with its trained weights (``QATConfig(step="convert")`` with no base
-    config swaps the modules and quantizes nothing, torchao 0.18.0 ``qat/api.py:280-306``), so
-    the merge, the scored export and the gate see an ordinary model. Quantizing it in the
-    scheme is the export's step."""
+def _qat_warmup_callback(
+    scheme: str, warmup_steps: int, qat_state: dict[str, Any]
+) -> Any:
+    """Defer :func:`_qat_prepare` until ``state.global_step >= warmup_steps`` (Axolotl pattern).
+
+    Handles both normal training (triggering at ``on_step_end`` once ``global_step`` reaches
+    ``warmup_steps``) and checkpoint resume past warmup (triggering at ``on_train_begin``)."""
+    from transformers import TrainerCallback
+
+    class _QATWarmupCallback(TrainerCallback):
+        def __init__(self) -> None:
+            self.scheme = scheme
+            self.warmup_steps = int(warmup_steps)
+            self.qat_state = qat_state
+
+        def _maybe_prepare(self, state: Any, model: Any) -> None:
+            if model is None or self.qat_state.get("prepared"):
+                return
+            step = int(getattr(state, "global_step", 0) or 0)
+            if step >= self.warmup_steps:
+                count = _qat_prepare(model, self.scheme)
+                self.qat_state["prepared"] = True
+                self.qat_state["prepared_at_step"] = step
+                self.qat_state["prepared_modules"] = count
+                logger.info(
+                    "Enabled QAT (%s) at step %d (%d linear layers prepared).",
+                    self.scheme,
+                    step,
+                    count,
+                )
+
+        def on_train_begin(self, args, state, control, model=None, **kwargs):
+            self._maybe_prepare(state, model)
+            return control
+
+        def on_step_end(self, args, state, control, model=None, **kwargs):
+            self._maybe_prepare(state, model)
+            return control
+
+    return _QATWarmupCallback()
+
+
+def _qat_convert(
+    scheme: str | None = None, qat_state: dict[str, Any] | None = None
+) -> Any:
+    """Restore fake-quantized QAT layers back to plain ``nn.Linear`` when training ends.
+
+    Guards the case where training ends before ``qat_warmup_steps`` completes (when
+    ``qat_state["prepared"]`` is False, conversion is skipped cleanly)."""
     from transformers import TrainerCallback
 
     class _QATConvert(TrainerCallback):
         def on_train_end(self, args, state, control, model=None, **kwargs):
-            from torchao.quantization import quantize_
-            from torchao.quantization.qat import QATConfig
+            if model is None:
+                return control
+            if qat_state is not None and (
+                not qat_state.get("prepared", False) or qat_state.get("converted", False)
+            ):
+                return control
+            effective_scheme = scheme or (qat_state.get("scheme") if qat_state else None)
+            if effective_scheme in _STE_QAT_SCHEMES:
+                from actuator.adapters.trl.fastpath.ste_qat import convert_ste_qat
 
-            quantize_(model, QATConfig(step="convert"))
+                convert_ste_qat(model)
+            else:
+                from torchao.quantization import quantize_
+                from torchao.quantization.qat import QATConfig
+
+                quantize_(model, QATConfig(step="convert"))
+            if qat_state is not None:
+                qat_state["converted"] = True
             return control
 
     return _QATConvert()
+
+
+def _fp8_training_problem(recipe: ApplianceRecipe) -> str | None:
+    """Why ``training.fp8_training`` cannot run, or ``None``.
+
+    FP8 training is a compute-speed option (``torchao.float8.Float8LinearConfig``) distinct
+    from QAT: it requires 16-bit base weights, ``actuator``/``trl`` engine, CUDA SM89+
+    (Ada/Hopper/Blackwell), and ``torchao.float8``."""
+    settings = recipe.trainer_settings
+    mode = settings.fp8_training
+    if mode is None:
+        return None
+    if mode not in _FP8_TRAINING_MODES:
+        return (
+            f"training.fp8_training: {mode!r} is not supported; choose "
+            + " or ".join(_FP8_TRAINING_MODES)
+        )
+    if settings.qat_scheme is not None:
+        return (
+            f"training.fp8_training: {mode} is an FP8 training-speed mode and cannot combine "
+            f"with training.qat_scheme ({settings.qat_scheme}). Drop one of them"
+        )
+    if recipe.quantization is not None:
+        return (
+            f"training.fp8_training: {mode} requires 16-bit base weights and cannot combine with "
+            f"quantization: {recipe.quantization}. Drop quantization or drop training.fp8_training"
+        )
+    if recipe.transform.kind not in ("sft", "distill"):
+        return (
+            f"training.fp8_training: {mode} currently supports sft and distill runs (where token "
+            f"batches are padded to a multiple of 16 for FP8 _scaled_mm), not "
+            f"{recipe.transform.kind!r}. Drop training.fp8_training"
+        )
+    if recipe.transform.kind == "distill" and bool(settings.distill_on_policy):
+        return (
+            f"training.fp8_training: {mode} cannot combine with training.distill_on_policy: true "
+            "because on-policy distillation rollouts are not padded to a multiple of 16 tokens "
+            "for FP8 _scaled_mm. Set training.distill_on_policy: false or drop training.fp8_training"
+        )
+    from actuator.recipes.compat import _schema_bool
+
+    if settings.packing or _schema_bool(recipe.trainer_args.get("packing")):
+        return (
+            f"training.fp8_training: {mode} cannot combine with packing=true because packed "
+            f"batches are not guaranteed to be a multiple of 16 tokens for FP8 _scaled_mm. "
+            f"Set training.packing: false or drop training.fp8_training"
+        )
+    engine = settings.engine or "trl"
+    if engine not in ("actuator", "trl"):
+        return (
+            f"training.fp8_training: {mode} runs on training.engine: actuator or trl, not "
+            f"{engine!r}"
+        )
+    device = appliance_device(recipe)
+    if device != "cuda":
+        return (
+            f"training.fp8_training: {mode} requires an NVIDIA Ada/Hopper/Blackwell CUDA GPU "
+            f"(SM89+); this run targets {device!r}"
+        )
+    sm = _cuda_sm_version()
+    if sm is not None and sm < 89:
+        return (
+            f"training.fp8_training: {mode} requires NVIDIA CUDA SM89+ (Ada/Hopper/Blackwell); "
+            f"detected SM{sm}. Drop --fp8-training on this GPU"
+        )
+    if importlib.util.find_spec("torchao.float8") is None:
+        return (
+            f"training.fp8_training: {mode} needs torchao.float8, which is not installed here. "
+            f"The cuda extra installs torchao on Linux x86_64: {install_command('cuda')}"
+        )
+    return None
+
+
+def _fp8_training_prepare(model: Any, mode: str) -> int:
+    """Convert eligible ``nn.Linear`` modules to ``torchao.float8.Float8Linear`` for FP8 speed.
+
+    Filters to ``nn.Linear`` layers whose ``in_features`` and ``out_features`` are multiples of
+    16, excluding ``lm_head``, output embeddings, embedding modules, vision projectors, and
+    LoRA adapter projections."""
+    import torch
+    from torchao.float8 import Float8LinearConfig, convert_to_float8_training
+
+    if torch.cuda.is_available():
+        major, minor = torch.cuda.get_device_capability(torch.cuda.current_device())
+        sm = int(major) * 10 + int(minor)
+        if sm < 89:
+            raise ActuatorRefusal(
+                f"training.fp8_training: {mode} requires NVIDIA CUDA SM89+ "
+                f"(Ada/Hopper/Blackwell); detected SM{sm}. Drop --fp8-training on this GPU."
+            )
+
+    excluded_leaves = frozenset({"lm_head", "embed_out", "score"})
+    excluded_tokens = (
+        "vision",
+        "visual",
+        "mm_projector",
+        "multi_modal_projector",
+        "image_proj",
+        "embed",
+    )
+    output_emb_ids = _output_head_module_ids(model)
+    converted = 0
+
+    def module_filter_fn(mod: Any, fqn: str) -> bool:
+        nonlocal converted
+        if type(mod) is not torch.nn.Linear:
+            return False
+        if id(mod) in output_emb_ids:
+            return False
+        parts = fqn.split(".")
+        if any(part in _QAT_LORA_PARTS or part in excluded_leaves for part in parts):
+            return False
+        low = fqn.lower()
+        if any(tok in low for tok in excluded_tokens):
+            return False
+        if mod.in_features % 16 != 0 or mod.out_features % 16 != 0:
+            return False
+        converted += 1
+        return True
+
+    config = Float8LinearConfig.from_recipe_name(mode)
+    convert_to_float8_training(model, config=config, module_filter_fn=module_filter_fn)
+    return converted
+
+
+def _fp8_training_restore(model: Any) -> int:
+    """Restore every ``torchao.float8.Float8Linear`` in ``model`` back to a plain ``nn.Linear``."""
+    if model is None:
+        return 0
+    import torch
+    from torchao.float8.float8_linear import Float8Linear
+
+    targets = [
+        (name, module)
+        for name, module in model.named_modules()
+        if isinstance(module, Float8Linear)
+    ]
+    for name, module in targets:
+        parent_name, _, child_name = name.rpartition(".")
+        parent = model.get_submodule(parent_name) if parent_name else model
+        weight = module.weight
+        if hasattr(weight, "_tensor"):
+            weight = torch.nn.Parameter(
+                weight._tensor.detach(), requires_grad=weight.requires_grad
+            )
+        with torch.device("meta"):
+            plain = torch.nn.Linear(module.in_features, module.out_features, bias=False)
+        plain.weight = weight
+        plain.bias = module.bias
+        setattr(parent, child_name, plain)
+    return len(targets)
+
+
+def _fp8_restore_callback() -> Any:
+    """Restore ``Float8Linear`` modules to plain ``nn.Linear`` at ``on_train_end`` for clean
+    in-process evaluation, LoRA merging, and safetensors saving."""
+    from transformers import TrainerCallback
+
+    class _FP8TrainingRestore(TrainerCallback):
+        def on_train_end(self, args, state, control, model=None, **kwargs):
+            _fp8_training_restore(model)
+            return control
+
+    return _FP8TrainingRestore()
 
 
 def _loaded_router_config(model: Any) -> Callable[[Any], None]:
@@ -2878,16 +3392,35 @@ def build_trainer(
             trainer.add_callback(StopFileCallback(stop, trainer.accelerator))
         if run_dir is not None:
             trainer.add_callback(CompletionsCallback(trainer, Path(run_dir) / COMPLETIONS_FILE))
+        qat_state: dict[str, Any] | None = None
         if settings.qat_scheme is not None:
-            trainer.add_callback(_qat_convert())
+            warmup_steps = int(settings.qat_warmup_steps or 0)
+            prepared_now = warmup_steps == 0
+            qat_state = {
+                "scheme": settings.qat_scheme,
+                "warmup_steps": warmup_steps,
+                "prepared": prepared_now,
+                "prepared_at_step": 0 if prepared_now else None,
+                "converted": False,
+            }
+            if warmup_steps > 0:
+                trainer.add_callback(
+                    _qat_warmup_callback(settings.qat_scheme, warmup_steps, qat_state)
+                )
+            trainer.add_callback(_qat_convert(settings.qat_scheme, qat_state))
+        if settings.fp8_training is not None:
+            trainer.add_callback(_fp8_restore_callback())
         keep_router(trainer)
         trainer.actuator_engine = engine
         trainer.actuator_trainer_args = tuple(recipe.trainer_args)
         trainer.actuator_lora_args = tuple(recipe.lora_args)
+        trainer.actuator_qat_state = qat_state
         trainer.actuator_loaded = {
             "model_args": dict(recipe.model_args),
             "engine_args": dict(recipe.engine_args),
             "qat_scheme": settings.qat_scheme,
+            "qat_warmup_steps": int(settings.qat_warmup_steps or 0),
+            "fp8_training": settings.fp8_training,
             "chat_template": settings.chat_template,
             "enable_thinking": thinking_setting(recipe),
             "experts_in_4bit": settings.experts_in_4bit,
@@ -3106,8 +3639,10 @@ def _load_model(recipe: ApplianceRecipe, tokenizer: Any, *, images: bool) -> Any
 
         refuse_new_tokens(recipe, model)
         model, _, _ = clone_chat_template(model, tokenizer, template)
-    if settings.qat_scheme is not None:
+    if settings.qat_scheme is not None and int(settings.qat_warmup_steps or 0) == 0:
         _qat_prepare(model, settings.qat_scheme)
+    if settings.fp8_training is not None:
+        _fp8_training_prepare(model, settings.fp8_training)
     return model
 
 
@@ -3420,7 +3955,7 @@ def trainer_arguments(recipe: ApplianceRecipe, output_dir: str, budget: int) -> 
             if settings.use_liger_kernel and settings.engine == "unsloth"
             else None
         ),
-        "padding_free": settings.padding_free or None,
+        "padding_free": None if settings.fp8_training else (settings.padding_free or None),
         "activation_offloading": settings.activation_offloading or None,
     }
     declared = {
@@ -3535,6 +4070,25 @@ the engine's norm runs, the MLP's activation kernel where its fused LoRA runs,
 ``fastpath.install``)."""
 
 
+def _fp8_align_sft_arguments(arguments: dict[str, Any]) -> None:
+    """Ensure token batches stay a multiple of 16 for torchao FP8 ``_scaled_mm``."""
+    arguments.pop("padding_free", None)
+    arguments.pop("packing", None)
+    cur_mult = arguments.get("pad_to_multiple_of")
+    if (
+        isinstance(cur_mult, bool)
+        or not isinstance(cur_mult, int)
+        or cur_mult < 16
+        or cur_mult % 16 != 0
+    ):
+        base_mult = (
+            int(cur_mult)
+            if isinstance(cur_mult, int) and not isinstance(cur_mult, bool) and cur_mult > 0
+            else 16
+        )
+        arguments["pad_to_multiple_of"] = ((base_mult + 15) // 16) * 16
+
+
 def _sft(
     recipe: ApplianceRecipe,
     model: Any,
@@ -3553,10 +4107,12 @@ def _sft(
 
     settings = recipe.trainer_settings
     own = settings.engine == "actuator"
-    route = settings.padding_free and not settings.packing
+    route = settings.padding_free and not settings.packing and not settings.fp8_training
     switched = route and own
     declared = recipe.training is not None and recipe.training.max_length is not None
     arguments = trainer_arguments(recipe, output_dir, budget)
+    if settings.fp8_training:
+        _fp8_align_sft_arguments(arguments)
     if settings.route_flagged is not None:
         from actuator.errors import ActuatorRefusal
 
@@ -3634,18 +4190,39 @@ def _distill(
     from actuator.adapters.loading import loaders
     from actuator.adapters.trl.distill import ActuatorDistillTrainer
     from actuator.adapters.trl.methods import peft_config_for
-    from actuator.recipes.schema import hub_source
+    from actuator.recipes.schema import hub_source, resolve_distill_teacher
 
-    teacher_source = recipe.transform.teacher_model
+    teacher_source = resolve_distill_teacher(recipe.transform.teacher_model, recipe.model)
     temperature = recipe.transform.temperature
     if teacher_source is None or temperature is None:  # pragma: no cover - schema gate
         raise ActuatorDefect(
             "a distillation trainer was requested without teacher_model and temperature"
         )
+    is_self_distill = teacher_source == recipe.model or (
+        str(recipe.trainer_settings.distill_teacher or "").strip().lower() == "self"
+    )
     teacher_repo, teacher_revision = hub_source(teacher_source)
-    teacher = loaders("distill", None)[0].from_pretrained(teacher_repo, revision=teacher_revision)
+    teacher_kwargs: dict[str, Any] = {}
+    if is_self_distill:
+        import torch
+
+        shared = {k: v for k, v in recipe.model_args.items() if k == "trust_remote_code"}
+        teacher_kwargs.update(shared)
+        declared_dtype = recipe.trainer_settings.dtype
+        if declared_dtype is not None:
+            teacher_kwargs["dtype"] = getattr(torch, declared_dtype)
+        elif appliance_device(recipe) == "cuda" and torch.cuda.is_available():
+            teacher_kwargs["dtype"] = (
+                torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+            )
+    teacher = loaders("distill", None)[0].from_pretrained(
+        teacher_repo, revision=teacher_revision, **teacher_kwargs
+    )
+    arguments = trainer_arguments(recipe, output_dir, budget)
+    if recipe.trainer_settings.fp8_training:
+        _fp8_align_sft_arguments(arguments)
     args = SFTConfig(
-        **trainer_arguments(recipe, output_dir, budget),
+        **arguments,
         max_length=recipe.trainer_settings.max_length,
         use_liger_kernel=False,
         loss_type="nll",
@@ -3660,6 +4237,7 @@ def _distill(
         peft_config=peft_config_for(recipe, model),
         distill_weight=recipe.trainer_settings.distill_weight,
         distill_temperature=float(temperature),
+        self_distill=is_self_distill,
     )
 
 

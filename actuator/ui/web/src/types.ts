@@ -18,6 +18,7 @@ export type Place =
   | { to: "library"; page: LibraryPage };
 
 export type ThemePreference = "system" | "light" | "dark";
+export type Fp8TrainingMode = "tensorwise" | "rowwise";
 
 export interface ServerConnection {
   mode: "local" | "remote";
@@ -985,6 +986,115 @@ export interface ConvertPlanResponse {
   command: string | null;
 }
 
+/** Per-length KV-matched long-context recall entry from ``quantized.json``. */
+export interface LongContextLengthEntry {
+  length?: number;
+  context?: number;
+  recall?: number | null;
+  passed?: number;
+  hits?: number;
+  total?: number;
+  measured?: number;
+  reference_passed?: number;
+  reference_recall?: number | null;
+  prompt_tok_s?: number | null;
+  gen_tok_s?: number | null;
+  end_to_end_tok_s?: number | null;
+  actual_prompt_tokens?: number | null;
+  tokens_per_second?: number | null;
+  generated_tokens_per_second?: number | null;
+  prefill_tokens_per_second?: number | null;
+}
+
+/** KV-matched long-context recall summary from ``quantized.json``. */
+export interface LongContextRecall {
+  runtime?: string | null;
+  overall_recall?: number | null;
+  overall_passed?: number | null;
+  overall_total?: number | null;
+  reference_overall_recall?: number | null;
+  reference_overall_passed?: number | null;
+  recall?: number | null;
+  max_context?: number | null;
+  max_length?: number | null;
+  kv_quant?: string | number | null;
+  cpu_moe?: number | null;
+  serving_flags?: string[] | null;
+  tokens_per_second?: number | null;
+  generated_tokens_per_second?: number | null;
+  by_length?: Record<string, LongContextLengthEntry> | LongContextLengthEntry[] | null;
+  lengths?: Record<string, LongContextLengthEntry> | (LongContextLengthEntry | number)[] | null;
+  summary?: string | null;
+}
+
+/** Paired McNemar binary pass/fail statistics block from ``quantized.json``. */
+export interface PairedBinaryVerdict {
+  ref_passed?: number;
+  quant_passed?: number;
+  passed?: number;
+  total?: number;
+  n_paired?: number;
+  ref_pass_rate?: number | null;
+  quant_pass_rate?: number | null;
+  delta?: number | null;
+  p_value?: number | null;
+  p_one_sided?: number | null;
+  p_regression?: number | null;
+  p_two_sided?: number | null;
+  delta_ci?: [number, number] | null;
+  both_pass?: number;
+  ref_only?: number;
+  quant_only?: number;
+  both_fail?: number;
+  regressed?: boolean;
+}
+
+/** One paired environment result inside ``agent_verdict``. */
+export interface AgentEnvScore extends PairedBinaryVerdict {
+  env?: string;
+  name?: string;
+  multi_turn?: boolean;
+  ref_mean_score?: number | null;
+  quant_mean_score?: number | null;
+}
+
+/** Paired tool-call JSON validity and schema adherence verdict inside ``agent_verdict``. */
+export interface ToolCallJsonVerdict {
+  total?: number;
+  valid_json?: PairedBinaryVerdict | null;
+  schema_adherence?: PairedBinaryVerdict | null;
+  ref_valid_json_rate?: number | null;
+  quant_valid_json_rate?: number | null;
+  valid_json_p_value?: number | null;
+  ref_schema_adherence_rate?: number | null;
+  quant_schema_adherence_rate?: number | null;
+  schema_adherence_p_value?: number | null;
+}
+
+/** Paired multi-turn agent-loop and tool-call JSON validity verdict from ``quantized.json``. */
+export interface AgentVerdict {
+  runtime?: string | null;
+  kv_quant?: string | number | null;
+  cpu_moe?: number | null;
+  overall?: PairedBinaryVerdict | null;
+  tool_call_json?: ToolCallJsonVerdict | null;
+  passed?: number | null;
+  total?: number | null;
+  quant_passed?: number | null;
+  ref_passed?: number | null;
+  tool_call_json_valid_rate?: number | null;
+  tool_call_validity?: number | null;
+  json_validity_rate?: number | null;
+  p_value?: number | null;
+  p_one_sided?: number | null;
+  p_regression?: number | null;
+  p_two_sided?: number | null;
+  mcnemar_p?: number | null;
+  regressed?: boolean | null;
+  envs?: Record<string, AgentEnvScore> | AgentEnvScore[] | null;
+  summary?: string | null;
+}
+
 /** `quantized.json` (`actuator.quantized/v1`) as the server read it. */
 export interface QuantizedDocument {
   schema?: string;
@@ -998,6 +1108,8 @@ export interface QuantizedDocument {
   reference?: { model?: string; made?: string };
   files?: QuantizedEntry[];
   allocation?: Record<string, unknown>;
+  long_context_recall?: LongContextRecall | null;
+  agent_verdict?: AgentVerdict | null;
   /** Empty when the file matches the digest written beside it; else why it does not. */
   integrity_problems: string[];
   /** The pipeline stage that wrote it, else null. */
@@ -1022,6 +1134,8 @@ export interface QuantizedEntry {
   rollout_engine?: string | null;
   speed_note?: string | null;
   notes?: string[] | null;
+  long_context_recall?: LongContextRecall | null;
+  agent_verdict?: AgentVerdict | null;
   divergence_at_32?: {
     n_prompts?: number;
     rollout_tokens?: number;
@@ -1103,6 +1217,10 @@ export interface ExportQuality {
   rows: number | null;
   /** True when vocabulary trimming (--trim-vocab) was applied: removed words cannot be generated on unrelated topics. */
   vocab_trimmed?: boolean;
+  /** KV-matched long-context recall summary when measured in ``quantized.json``. */
+  long_context_recall?: LongContextRecall | null;
+  /** Paired agent-loop and tool-call JSON validity verdict when measured in ``quantized.json``. */
+  agent_verdict?: AgentVerdict | null;
 }
 
 export interface QualityFile {
@@ -1117,6 +1235,8 @@ export interface QualityFile {
   rows?: number | null;
   prompt_tokens_per_second?: number | null;
   generated_tokens_per_second?: number | null;
+  long_context_recall?: LongContextRecall | null;
+  agent_verdict?: AgentVerdict | null;
 }
 
 export interface FitRecord {

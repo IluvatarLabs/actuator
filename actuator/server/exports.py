@@ -52,6 +52,8 @@ _SCORES = (
     "rows",
     "prompt_tokens_per_second",
     "generated_tokens_per_second",
+    "long_context_recall",
+    "agent_verdict",
 )
 """Each judged file's figures, as ``quantized.json`` names them."""
 _digests: dict[tuple[Any, ...], str] = {}
@@ -236,9 +238,27 @@ def _fit_record(allocation: Any) -> dict[str, Any] | None:
     }
 
 
+def _verified_section(document: dict[str, Any] | None, key: str) -> dict[str, Any] | None:
+    """Return a non-empty structured section (such as ``long_context_recall`` or
+    ``agent_verdict``) from a verified ``quantized.json`` document or its first judged file
+    entry; ``None`` when absent."""
+    if document is None:
+        return None
+    top = document.get(key)
+    if isinstance(top, dict) and top:
+        return dict(top)
+    for entry in document.get("files") or ():
+        if isinstance(entry, dict):
+            nested = entry.get(key)
+            if isinstance(nested, dict) and nested:
+                return dict(nested)
+    return None
+
+
 def export_quality(folder: Path | None, *, trimmed: bool = False) -> dict[str, Any]:
     """``GET /v0/jobs/{id}/quality`` for the GGUF files in ``folder`` (an export's own folder, or a
-    recipe run's ``export-gguf``): ``{"state", "reason", "files", "fit", "rows", "vocab_trimmed"}``.
+    recipe run's ``export-gguf``): ``{"state", "reason", "files", "fit", "rows", "vocab_trimmed",
+    "long_context_recall", "agent_verdict"}``.
 
     ``state`` is ``judged`` (``quantized.json`` is there, its digest holds, and every file it
     judged is there with the bytes it judged); ``not_judged`` (no comparison was written: the run
@@ -247,14 +267,16 @@ def export_quality(folder: Path | None, *, trimmed: bool = False) -> dict[str, A
     given); ``none`` (no GGUF file here). ``files`` is each GGUF file, ``{"file", "path",
     "size_bytes"}``, with the comparison's own figures where judged (``type``, ``kld_mean``,
     ``delta_ppl``, ``top_token_agreement``, ``rows``, ``prompt_tokens_per_second``,
-    ``generated_tokens_per_second``, each ``null`` where it was not measured). ``fit`` is the
-    memory a file sized to fit was made for (:func:`_fit_record`), from the judged record's
-    allocation, which its digest seals; ``null`` for any other file, and wherever no comparison
-    was written (``allocation-mask.json`` beside the files carries no digest, so its figures are
-    not shown as the file's). ``rows`` is how many held-back examples it was compared on.
-    ``vocab_trimmed`` is ``true`` when vocabulary trimming (``--trim-vocab``) was applied, so
-    removed words cannot be generated on unrelated topics and any comparison covers only the kept
-    vocabulary."""
+    ``generated_tokens_per_second``, ``long_context_recall``, ``agent_verdict``, each ``null``
+    where it was not measured). ``fit`` is the memory a file sized to fit was made for
+    (:func:`_fit_record`), from the judged record's allocation, which its digest seals; ``null``
+    for any other file, and wherever no comparison was written (``allocation-mask.json`` beside
+    the files carries no digest, so its figures are not shown as the file's). ``rows`` is how many
+    held-back examples it was compared on. ``vocab_trimmed`` is ``true`` when vocabulary trimming
+    (``--trim-vocab``) was applied, so removed words cannot be generated on unrelated topics and
+    any comparison covers only the kept vocabulary. ``long_context_recall`` (per-length recall and
+    throughput) and ``agent_verdict`` (tool-call JSON validity and paired environment McNemar
+    results) are populated from the verified ``quantized.json`` when present, else ``null``."""
     from actuator.audit.evidence import digest_problems
 
     found = sorted(folder.glob("*.gguf")) if folder is not None and folder.is_dir() else []
@@ -270,6 +292,8 @@ def export_quality(folder: Path | None, *, trimmed: bool = False) -> dict[str, A
             "fit": None,
             "rows": None,
             "vocab_trimmed": False,
+            "long_context_recall": None,
+            "agent_verdict": None,
         }
     assert folder is not None
     judged = folder / QUANTIZED_FILE
@@ -285,6 +309,8 @@ def export_quality(folder: Path | None, *, trimmed: bool = False) -> dict[str, A
             "fit": None,
             "rows": None,
             "vocab_trimmed": bool(trimmed),
+            "long_context_recall": None,
+            "agent_verdict": None,
         }
         try:
             problems = digest_problems(judged)
@@ -338,6 +364,8 @@ def export_quality(folder: Path | None, *, trimmed: bool = False) -> dict[str, A
         "fit": _fit_record(allocation),
         "rows": rows if isinstance(rows, int) and not isinstance(rows, bool) else None,
         "vocab_trimmed": bool(trimmed or doc_trimmed),
+        "long_context_recall": _verified_section(document, "long_context_recall"),
+        "agent_verdict": _verified_section(document, "agent_verdict"),
     }
 
 

@@ -1231,6 +1231,13 @@ def judge_export(
     untrimmed_base: Path | None = None,
     kept_token_ids: Sequence[int] | None = None,
     prune_experts: Mapping[str, Any] | None = None,
+    run_kld: bool = True,
+    long_context: bool = False,
+    long_context_lengths: Sequence[int] | None = None,
+    needles_per_length: int = 3,
+    agent_eval: bool = False,
+    agent_envs: Sequence[str] | None = None,
+    max_agent_tasks: int | None = None,
 ) -> dict[str, Any]:
     """Judge each quantized GGUF in ``files`` against the 16-bit reference on unseen rows, and
     write ``quantized.json`` (with its ``.sha256`` digest) beside the files or into ``out_dir``.
@@ -1239,9 +1246,11 @@ def judge_export(
     log)`` contract while adding optional external ``data_file``, ``calibration_file`` overlap
     refusal, ``kv_quant`` / ``cpu_moe`` flags, safe ``context`` capping (``<= 2048`` for
     ``llama-perplexity``), optional greedy rollout ``divergence_at_32`` + EOS/loop ``sanity``,
+    runtime-native ``long_context_recall`` (via ``llama-server``), paired ``agent_verdict``,
     and ``allocation`` metadata recording.
     """
     from actuator.actuators._gguf_tools import locate_tools
+    from actuator.eval import quantized_longctx
 
     # Absolute, since the tools run in a folder of their own (_run).
     run_path = None if run_dir is None else Path(run_dir).absolute()
@@ -1256,6 +1265,15 @@ def judge_export(
     kv_str = str(norm_kv) if norm_kv is not None else None
     if cpu_moe is not None and (not isinstance(cpu_moe, int) or isinstance(cpu_moe, bool) or cpu_moe < 0):
         raise ActuatorRefusal(f"{_NOT_COMPARED}: cpu_moe must be a non-negative integer, got {cpu_moe!r}.")
+
+    resolved_lc_lengths: tuple[int, ...] | None = None
+    if long_context:
+        resolved_lc_lengths = quantized_longctx.resolve_long_context_lengths(
+            long_context_lengths, max_context=int(context)
+        )
+    resolved_agent_envs: tuple[str, ...] | None = None
+    if agent_eval:
+        resolved_agent_envs = quantized_longctx.resolve_agent_envs(agent_envs)
 
     out = Path(out_dir).absolute() if out_dir is not None else quantized[0].parent
     out.mkdir(parents=True, exist_ok=True)
@@ -1287,20 +1305,24 @@ def judge_export(
             )
         if model is not None:
             refuse_dropped_output(model, f"{_NOT_COMPARED}.")
-    perplexity = _tool("llama-perplexity", tools_dir=tools_dir)
-    bench = _tool("llama-bench", tools_dir=tools_dir) if speed else None
-    server_bin = _tool("llama-server", tools_dir=tools_dir) if rollout_check else None
+    perplexity = _tool("llama-perplexity", tools_dir=tools_dir) if run_kld else None
+    bench = _tool("llama-bench", tools_dir=tools_dir) if (run_kld and speed) else None
+    need_server = (run_kld and rollout_check) or long_context or agent_eval
+    server_bin = _tool("llama-server", tools_dir=tools_dir) if need_server else None
 
     row_objs: list[dict[str, Any]] = []
-    if data_file is None and calibration_file is None and not rollout_check and run_path is not None:
-        text, rows = _text(run_path)
-    else:
-        row_objs, text, _, _ = _load_eval_rows(run_path, data_file, calibration_file)
-        rows = len(row_objs)
+    text = ""
+    rows = 0
+    if run_kld:
+        if data_file is None and calibration_file is None and not rollout_check and run_path is not None:
+            text, rows = _text(run_path)
+        else:
+            row_objs, text, _, _ = _load_eval_rows(run_path, data_file, calibration_file)
+            rows = len(row_objs)
 
     active_prompts: list[str | list[dict[str, Any]]] = []
     template_kwargs: dict[str, Any] | None = None
-    if rollout_check:
+    if run_kld and rollout_check:
         chosen: list[str | list[dict[str, Any]]] = (
             [str(p) for p in rollout_prompts]
             if rollout_prompts is not None
@@ -1314,6 +1336,8 @@ def judge_export(
             template_kwargs = {"enable_thinking": thinking} if thinking is not None else None
 
     judged = []
+    long_context_doc: dict[str, Any] | None = None
+    agent_verdict_doc: dict[str, Any] | None = None
     # Beside the files, on their disk: a 16-bit file made here is as large as the model.
     with tempfile.TemporaryDirectory(prefix=".actuator-judge-", dir=out) as work:
         corpus, logits = (Path(work) / name for name in ("unseen.txt", "base.kld"))
@@ -1413,171 +1437,214 @@ def judge_export(
                 + " structural_verdict records the standalone 16-bit expert-pruning KLD."
             )
         reference = _identity(base, format_name="gguf")
-        saved = "\n".join(
-            _run(
-                [
-                    str(perplexity),
-                    "-m",
-                    str(base),
-                    "-f",
-                    str(corpus),
-                    "-c",
-                    str(eval_context),
-                    "--kl-divergence-base",
-                    str(logits),
-                ],
-                log,
-                started,
-            )
-        )
-        short = _SHORT.search(saved)
-        if short or not logits.is_file() or logits.stat().st_size <= _HEADER:
-            need, have = (int(short.group(1)), int(short.group(2))) if short else (2 * eval_context, 0)
-            held = f"{rows} example{'s' if rows != 1 else ''}"
-            # A run's held-back examples are named as such; rows given by file by that file.
-            source, holders = (
-                ("the examples the run held back", f"its {held}")
-                if data_file is None
-                else ("evaluation examples", f"the {held} in {Path(data_file).name}")
-            )
-            raise ActuatorRefusal(
-                f"{_NOT_COMPARED}: that needs at least {need:,} tokens of {source}, and "
-                f"{holders} hold "
-                + (f"only {have:,}." if short else f"fewer; {_where(log)}."),
-                facts={"rows": rows, "tokens": have if short else None, "needed": need},
-            )
-
-        ref_rollout_seqs: list[list[int]] = []
-        ref_rollout_texts: list[str] = []
-        ref_rollout_eos: list[bool] = []
-        if rollout_check and active_prompts and server_bin is not None:
-            if verbose:
-                print(
-                    f"  running {len(active_prompts)} greedy rollout(s) on 16-bit reference (llama-server)",
-                    flush=True,
-                )
-            ref_rollout_seqs, ref_rollout_texts, ref_rollout_eos = _gguf_rollouts(
-                server_bin,
-                base,
-                active_prompts,
-                rollout_tokens=rollout_tokens,
-                eval_context=eval_context,
-                kv_quant=None,
-                cpu_moe=None,
-                log=log,
-                cwd=started,
-                template_kwargs=template_kwargs,
-            )
-
-        quant_extra = _gguf_kv_and_moe_flags(kv_str, cpu_moe)
-        for path in quantized:
-            artifact = _identity(path, format_name="gguf")
-            if verbose:
-                print(f"  judging {path.name} (llama-perplexity)", flush=True)
-            # The same -c as the pass that saved the logits: without it llama-perplexity keeps its
-            # default 512-token window, splits its 2048-token context into 4 sequences of 512
-            # (perplexity.cpp:2011-2015), and then decodes a saved window longer than 512 into
-            # one of them, which fails ("failed to find a memory slot", kl_divergence,
-            # perplexity.cpp:1722-1731).
-            output = "\n".join(
+        if run_kld:
+            assert perplexity is not None
+            saved = "\n".join(
                 _run(
                     [
                         str(perplexity),
                         "-m",
-                        str(path),
+                        str(base),
+                        "-f",
+                        str(corpus),
                         "-c",
                         str(eval_context),
                         "--kl-divergence-base",
                         str(logits),
-                        "--kl-divergence",
-                        *quant_extra,
                     ],
                     log,
                     started,
                 )
             )
-            found = {key: pattern.search(output) for key, pattern in _STATISTICS.items()}
-            if not all(found[key] for key in _REQUIRED):
+            short = _SHORT.search(saved)
+            if short or not logits.is_file() or logits.stat().st_size <= _HEADER:
+                need, have = (int(short.group(1)), int(short.group(2))) if short else (2 * eval_context, 0)
+                held = f"{rows} example{'s' if rows != 1 else ''}"
+                # A run's held-back examples are named as such; rows given by file by that file.
+                source, holders = (
+                    ("the examples the run held back", f"its {held}")
+                    if data_file is None
+                    else ("evaluation examples", f"the {held} in {Path(data_file).name}")
+                )
                 raise ActuatorRefusal(
-                    f"{_NOT_COMPARED}: llama.cpp's llama-perplexity printed no comparison for "
-                    f"{path.name}; {_where(log)}."
+                    f"{_NOT_COMPARED}: that needs at least {need:,} tokens of {source}, and "
+                    f"{holders} hold "
+                    + (f"only {have:,}." if short else f"fewer; {_where(log)}."),
+                    facts={"rows": rows, "tokens": have if short else None, "needed": need},
                 )
-            named = _NAMED.match(path.name)
-            agreement_spread = _recorded(found["top_token_agreement_stderr"])
-            kld_mean_val = float(found["kld_mean"].group(1))
-            delta_ppl_val = float(found["delta_ppl"].group(1))
-            top_agr_val = float(found["top_token_agreement"].group(1)) / 100.0
-            kld_stderr_val = _recorded(found["kld_stderr"])
-            kld_max_val = _recorded(found["kld_max"])
-            top_agr_stderr_val = agreement_spread / 100.0 if agreement_spread is not None else None
-            required_vals = (kld_mean_val, delta_ppl_val, top_agr_val)
-            optional_vals = tuple(
-                v for v in (kld_stderr_val, kld_max_val, top_agr_stderr_val) if v is not None
-            )
-            if not all(math.isfinite(v) for v in (*required_vals, *optional_vals)):
-                raise ActuatorRefusal(
-                    f"{_NOT_COMPARED}: llama.cpp's llama-perplexity produced non-finite metrics "
-                    f"for {path.name}; {_where(log)}.",
-                    code="runtime_failed",
-                    facts={"runtime": "gguf", "file": path.name},
-                )
-            entry: dict[str, Any] = {
-                "file": path.name,
-                "artifact": artifact,
-                "type": named.group(1) if named else None,
-                "kld_mean": kld_mean_val,
-                "kld_stderr": kld_stderr_val,
-                "kld_max": kld_max_val,
-                "delta_ppl": delta_ppl_val,
-                "top_token_agreement": top_agr_val,
-                "top_token_agreement_stderr": top_agr_stderr_val,
-                "rows": rows,
-            }
-            if vocab_trim_doc is not None:
-                entry["kld_scope"] = "reduced_vocabulary_only"
-            elif prune_experts_doc is not None:
-                entry["kld_scope"] = "combined_pruning_and_quantization_against_unpruned_16bit"
-            if bench is not None:
-                measured = _speed(bench, path, log, started, kv_quant=kv_str, cpu_moe=cpu_moe)
-                entry.update(
-                    {
-                        "prompt_tokens_per_second": measured["prompt_tokens_per_second"],
-                        "generated_tokens_per_second": measured["generated_tokens_per_second"],
-                    }
-                )
-                if measured["measured_on"] is not None:
-                    entry["measured_on"] = measured["measured_on"]
-                if entry["type"] is None and measured["type"]:
-                    entry["type"] = measured["type"]
+
+            ref_rollout_seqs: list[list[int]] = []
+            ref_rollout_texts: list[str] = []
+            ref_rollout_eos: list[bool] = []
             if rollout_check and active_prompts and server_bin is not None:
                 if verbose:
                     print(
-                        f"  running {len(active_prompts)} greedy rollout(s) on {path.name} (llama-server)",
+                        f"  running {len(active_prompts)} greedy rollout(s) on 16-bit reference (llama-server)",
                         flush=True,
                     )
-                q_seqs, q_texts, q_eos = _gguf_rollouts(
+                ref_rollout_seqs, ref_rollout_texts, ref_rollout_eos = _gguf_rollouts(
                     server_bin,
-                    path,
+                    base,
                     active_prompts,
                     rollout_tokens=rollout_tokens,
                     eval_context=eval_context,
-                    kv_quant=kv_str,
-                    cpu_moe=cpu_moe,
+                    kv_quant=None,
+                    cpu_moe=None,
                     log=log,
                     cwd=started,
                     template_kwargs=template_kwargs,
                 )
-                entry["divergence_at_32"] = compute_rollout_divergence(
-                    ref_rollout_seqs, q_seqs, rollout_tokens=rollout_tokens
+
+            quant_extra = _gguf_kv_and_moe_flags(kv_str, cpu_moe)
+            for path in quantized:
+                artifact = _identity(path, format_name="gguf")
+                if verbose:
+                    print(f"  judging {path.name} (llama-perplexity)", flush=True)
+                # The same -c as the pass that saved the logits: without it llama-perplexity keeps its
+                # default 512-token window, splits its 2048-token context into 4 sequences of 512
+                # (perplexity.cpp:2011-2015), and then decodes a saved window longer than 512 into
+                # one of them, which fails ("failed to find a memory slot", kl_divergence,
+                # perplexity.cpp:1722-1731).
+                output = "\n".join(
+                    _run(
+                        [
+                            str(perplexity),
+                            "-m",
+                            str(path),
+                            "-c",
+                            str(eval_context),
+                            "--kl-divergence-base",
+                            str(logits),
+                            "--kl-divergence",
+                            *quant_extra,
+                        ],
+                        log,
+                        started,
+                    )
                 )
-                entry["sanity"] = evaluate_rollout_sanity(
-                    ref_rollout_texts,
-                    q_texts,
-                    eos_ref=ref_rollout_eos,
-                    eos_quant=q_eos,
-                    rollout_tokens=rollout_tokens,
+                found = {key: pattern.search(output) for key, pattern in _STATISTICS.items()}
+                if not all(found[key] for key in _REQUIRED):
+                    raise ActuatorRefusal(
+                        f"{_NOT_COMPARED}: llama.cpp's llama-perplexity printed no comparison for "
+                        f"{path.name}; {_where(log)}."
+                    )
+                named = _NAMED.match(path.name)
+                agreement_spread = _recorded(found["top_token_agreement_stderr"])
+                kld_mean_val = float(found["kld_mean"].group(1))
+                delta_ppl_val = float(found["delta_ppl"].group(1))
+                top_agr_val = float(found["top_token_agreement"].group(1)) / 100.0
+                kld_stderr_val = _recorded(found["kld_stderr"])
+                kld_max_val = _recorded(found["kld_max"])
+                top_agr_stderr_val = agreement_spread / 100.0 if agreement_spread is not None else None
+                required_vals = (kld_mean_val, delta_ppl_val, top_agr_val)
+                optional_vals = tuple(
+                    v for v in (kld_stderr_val, kld_max_val, top_agr_stderr_val) if v is not None
                 )
-            judged.append(entry)
+                if not all(math.isfinite(v) for v in (*required_vals, *optional_vals)):
+                    raise ActuatorRefusal(
+                        f"{_NOT_COMPARED}: llama.cpp's llama-perplexity produced non-finite metrics "
+                        f"for {path.name}; {_where(log)}.",
+                        code="runtime_failed",
+                        facts={"runtime": "gguf", "file": path.name},
+                    )
+                entry: dict[str, Any] = {
+                    "file": path.name,
+                    "artifact": artifact,
+                    "type": named.group(1) if named else None,
+                    "kld_mean": kld_mean_val,
+                    "kld_stderr": kld_stderr_val,
+                    "kld_max": kld_max_val,
+                    "delta_ppl": delta_ppl_val,
+                    "top_token_agreement": top_agr_val,
+                    "top_token_agreement_stderr": top_agr_stderr_val,
+                    "rows": rows,
+                }
+                if vocab_trim_doc is not None:
+                    entry["kld_scope"] = "reduced_vocabulary_only"
+                elif prune_experts_doc is not None:
+                    entry["kld_scope"] = "combined_pruning_and_quantization_against_unpruned_16bit"
+                if bench is not None:
+                    measured = _speed(bench, path, log, started, kv_quant=kv_str, cpu_moe=cpu_moe)
+                    entry.update(
+                        {
+                            "prompt_tokens_per_second": measured["prompt_tokens_per_second"],
+                            "generated_tokens_per_second": measured["generated_tokens_per_second"],
+                        }
+                    )
+                    if measured["measured_on"] is not None:
+                        entry["measured_on"] = measured["measured_on"]
+                    if entry["type"] is None and measured["type"]:
+                        entry["type"] = measured["type"]
+                if rollout_check and active_prompts and server_bin is not None:
+                    if verbose:
+                        print(
+                            f"  running {len(active_prompts)} greedy rollout(s) on {path.name} (llama-server)",
+                            flush=True,
+                        )
+                    q_seqs, q_texts, q_eos = _gguf_rollouts(
+                        server_bin,
+                        path,
+                        active_prompts,
+                        rollout_tokens=rollout_tokens,
+                        eval_context=eval_context,
+                        kv_quant=kv_str,
+                        cpu_moe=cpu_moe,
+                        log=log,
+                        cwd=started,
+                        template_kwargs=template_kwargs,
+                    )
+                    entry["divergence_at_32"] = compute_rollout_divergence(
+                        ref_rollout_seqs, q_seqs, rollout_tokens=rollout_tokens
+                    )
+                    entry["sanity"] = evaluate_rollout_sanity(
+                        ref_rollout_texts,
+                        q_texts,
+                        eos_ref=ref_rollout_eos,
+                        eos_quant=q_eos,
+                        rollout_tokens=rollout_tokens,
+                    )
+                judged.append(entry)
+        else:
+            for path in quantized:
+                named = _NAMED.match(path.name)
+                judged.append(
+                    {
+                        "file": path.name,
+                        "artifact": _identity(path, format_name="gguf"),
+                        "type": named.group(1) if named else None,
+                    }
+                )
+
+        if long_context:
+            long_context_doc = quantized_longctx.evaluate_long_context_recall(
+                quantized[0],
+                runtime="gguf",
+                reference_path=base,
+                long_context_lengths=resolved_lc_lengths,
+                needles_per_length=needles_per_length,
+                context=int(context),
+                kv_quant=kv_str,
+                cpu_moe=cpu_moe,
+                tools_dir=tools_dir,
+                log=log,
+                out_dir=out,
+                verbose=verbose,
+            )
+        if agent_eval:
+            agent_verdict_doc = quantized_longctx.evaluate_agent_verdict(
+                quantized[0],
+                reference_path=base,
+                runtime="gguf",
+                agent_envs=resolved_agent_envs,
+                max_tasks_per_env=max_agent_tasks,
+                context=int(context),
+                kv_quant=kv_str,
+                cpu_moe=cpu_moe,
+                tools_dir=tools_dir,
+                log=log,
+                out_dir=out,
+                verbose=verbose,
+            )
 
     ref_label = (
         f"{run_name}/{model.name}"
@@ -1614,6 +1681,10 @@ def judge_export(
             "text": len(active_prompts) - chats,
             "template_kwargs": template_kwargs,
         }
+    if long_context_doc is not None:
+        document["long_context_recall"] = long_context_doc
+    if agent_verdict_doc is not None:
+        document["agent_verdict"] = agent_verdict_doc
 
     _write_quantized_json(out, document)
     return document
@@ -1668,7 +1739,74 @@ def _detect_hf_quant_type(model_dir: Path, runtime: str) -> str:
     return runtime
 
 
-def _require_torch_stack(runtime: str, *, kv_quant: str | None = None) -> None:
+def _validate_and_inspect_adapter(
+    adapter_path: str | Path,
+) -> tuple[Path, dict[str, Any], int]:
+    """Verify a PEFT/EoRA adapter directory and return ``(path, metadata_dict, rank)``."""
+    p = Path(adapter_path).expanduser().absolute()
+    if not p.is_dir():
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: adapter directory not found at {p}.",
+            code="compat_conflict",
+            facts={"adapter_path": str(p)},
+        )
+    cfg_path = p / "adapter_config.json"
+    if not cfg_path.is_file():
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: adapter directory {p} is missing adapter_config.json.",
+            code="compat_conflict",
+            facts={"adapter_path": str(p)},
+        )
+    weight_files = sorted(p.glob("*.safetensors"))
+    if not weight_files:
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: adapter directory {p} contains no *.safetensors weight files.",
+            code="compat_conflict",
+            facts={"adapter_path": str(p)},
+        )
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: could not read {cfg_path}: {exc}.",
+            code="compat_conflict",
+            facts={"adapter_path": str(p)},
+        ) from exc
+    if not isinstance(cfg, Mapping):
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: {cfg_path} must be a JSON object.",
+            code="compat_conflict",
+            facts={"adapter_path": str(p)},
+        )
+    if "r" in cfg:
+        raw_rank = cfg["r"]
+        if not isinstance(raw_rank, int) or isinstance(raw_rank, bool) or raw_rank < 1:
+            raise ActuatorRefusal(
+                f"{_NOT_COMPARED}: {cfg_path} declares invalid adapter rank r={raw_rank!r} "
+                "(must be a positive integer >= 1).",
+                code="compat_conflict",
+                facts={"adapter_path": str(p), "adapter_rank": raw_rank},
+            )
+        rank = int(raw_rank)
+    else:
+        rank = 64
+    digest = inspect_artifact(p, format_name="adapter").digest
+    info: dict[str, Any] = {
+        "path": str(p),
+        "sha256": digest,
+        "rank": rank,
+    }
+    if (p / "eora_receipt.json").is_file():
+        info["method"] = "eora"
+    return p, info, rank
+
+
+def _require_torch_stack(
+    runtime: str,
+    *,
+    kv_quant: str | None = None,
+    has_adapter: bool = False,
+) -> None:
     """Fail loudly with exact install instructions if required Python packages are absent."""
     missing = [pkg for pkg in ("torch", "transformers") if importlib.util.find_spec(pkg) is None]
     if missing:
@@ -1679,6 +1817,14 @@ def _require_torch_stack(runtime: str, *, kv_quant: str | None = None) -> None:
             code="engine_missing",
             facts={"runtime": runtime, "missing": missing},
             remedies=({"command": install_command(extra)},),
+        )
+    if has_adapter and importlib.util.find_spec("peft") is None:
+        raise ActuatorRefusal(
+            f"{_NOT_COMPARED}: evaluating a quantized artifact with a PEFT/EoRA adapter "
+            f"requires peft: {install_command('trl')}",
+            code="engine_missing",
+            facts={"runtime": runtime, "missing": ["peft"]},
+            remedies=({"command": install_command("trl")},),
         )
     if runtime == "torchao" and importlib.util.find_spec("torchao") is None:
         raise ActuatorRefusal(
@@ -1932,6 +2078,8 @@ def _vllm_greedy_rollouts(
     speed: bool = False,
     disabled_kernels: Sequence[str] = (),
     prompt_token_ids: Sequence[Sequence[int]] | None = None,
+    adapter_path: Path | None = None,
+    adapter_rank: int | None = None,
 ) -> tuple[list[list[int]], list[str], list[bool], float | None, float | None]:
     """Greedy ``rollout_tokens`` rollouts of ``model_path`` in vLLM itself (with its FP8 KV
     cache when ``kv_quant == 'fp8'``): ``(token_seqs, texts, stopped, prompt_tps, gen_tps)``.
@@ -1966,6 +2114,11 @@ def _vllm_greedy_rollouts(
         }
         if prompt_token_ids is not None:
             spec_payload["prompt_token_ids"] = [[int(t) for t in ids] for ids in prompt_token_ids]
+        if adapter_path is not None:
+            spec_payload["adapter_path"] = str(adapter_path)
+            from actuator.eval import quantized_longctx
+
+            spec_payload["max_lora_rank"] = quantized_longctx.vllm_max_lora_rank(adapter_rank)
         spec_file.write_text(json.dumps(spec_payload), encoding="utf-8")
         env = dict(os.environ)
         if disabled_kernels:
@@ -2137,19 +2290,36 @@ def _vllm_rollouts_child(spec_path: Path, out_path: Path) -> None:
         # starts: ask for what it will hold (weights, cache, 3 GiB for activations and CUDA
         # graphs), not all that was free a moment ago, which another process may have taken.
         kwargs["gpu_memory_utilization"] = (weights + kv_bytes + _VLLM_OVERHEAD) / total
+    lora_request: Any = None
+    raw_adapter = spec.get("adapter_path")
+    if isinstance(raw_adapter, str) and raw_adapter.strip():
+        from vllm.lora.request import LoRARequest
+
+        from actuator.eval import quantized_longctx
+
+        kwargs["enable_lora"] = True
+        kwargs["max_lora_rank"] = quantized_longctx.vllm_max_lora_rank(spec.get("max_lora_rank"))
+        lora_request = LoRARequest("eora", 1, raw_adapter)
     llm = vllm.LLM(**kwargs)
     end_ids = {int(i) for i in spec["end_ids"]}
     rollout_tokens = int(spec["rollout_tokens"])
+    gen_kwargs: dict[str, Any] = {}
+    if lora_request is not None:
+        gen_kwargs["lora_request"] = lora_request
     prompt_tps = None
     if spec.get("speed"):
         t0 = time.perf_counter()
-        first = llm.generate(vllm_inputs, vllm.SamplingParams(temperature=0.0, max_tokens=1))
+        first = llm.generate(
+            vllm_inputs, vllm.SamplingParams(temperature=0.0, max_tokens=1), **gen_kwargs
+        )
         elapsed = time.perf_counter() - t0
         prompt_tokens = sum(len(item.prompt_token_ids or ()) for item in first)
         prompt_tps = float(prompt_tokens / elapsed) if elapsed > 0 and prompt_tokens else None
     t0 = time.perf_counter()
     outputs = llm.generate(
-        vllm_inputs, vllm.SamplingParams(temperature=0.0, max_tokens=rollout_tokens)
+        vllm_inputs,
+        vllm.SamplingParams(temperature=0.0, max_tokens=rollout_tokens),
+        **gen_kwargs,
     )
     elapsed = time.perf_counter() - t0
     token_seqs: list[list[int]] = []
@@ -2351,6 +2521,8 @@ def _run_torch_quantized_pass(
     torch_mod: Any,
     f_mod: Any,
     transformers_mod: Any,
+    kv_quant: str | None = None,
+    adapter_path: Path | None = None,
 ) -> tuple[
     float,
     float,
@@ -2363,12 +2535,16 @@ def _run_torch_quantized_pass(
     list[bool],
     float | None,
     str | None,
+    str | None,
 ]:
     """Isolated Pass 2 helper: score the quantized artifact against cached float16 reference
     logits in float32, run Transformers rollouts if vLLM is not used, and release every CUDA
     tensor and ``q_model`` BEFORE returning (and before any vLLM child process launches)."""
+    from actuator.eval import quantized_longctx
+
     q_model = _load_hf_causal_lm(quantized_path, torch_mod, transformers_mod)
     rotated: str | None = None
+    observed_kv_dtype: str | None = None
     kld_sum = 0.0
     nll_q_sum = 0.0
     top1_matches = 0
@@ -2380,8 +2556,17 @@ def _run_torch_quantized_pass(
     q_eos: list[bool] = []
     gen_tps: float | None = None
     try:
+        if runtime == "torchao":
+            observed_kv_dtype = quantized_longctx._validate_torchao_kv_quant(
+                quantized_longctx._observed_model_dtype(q_model), kv_quant
+            )
         if runtime == "vllm":
             rotated = _attach_online_transforms(q_model, quantized_path)
+        if adapter_path is not None:
+            from peft import PeftModel
+
+            q_model = PeftModel.from_pretrained(q_model, str(adapter_path), is_trainable=False)
+            q_model.eval()
         q_device = _model_input_device(q_model, torch_mod)
         for row_idx, (row_file, ids) in enumerate(saved_rows):
             ids_tensor = None
@@ -2499,6 +2684,7 @@ def _run_torch_quantized_pass(
         q_eos,
         gen_tps,
         rotated,
+        observed_kv_dtype,
     )
 
 
@@ -2521,6 +2707,9 @@ def _judge_torch_or_vllm(
     verbose: bool,
     allocation: dict[str, Any] | None,
     rows: Sequence[Mapping[str, Any]] = (),
+    adapter_path: Path | None = None,
+    adapter_info: Mapping[str, Any] | None = None,
+    adapter_rank: int | None = None,
 ) -> dict[str, Any]:
     """Sequential memory-safe paired KLD, ``divergence_at_32``, EOS sanity, and throughput for
     TorchAO and vLLM (compressed-tensors) artifacts.
@@ -2529,7 +2718,7 @@ def _judge_torch_or_vllm(
     cached to temporary disk in float16 (recorded as ``reference_logit_cache_dtype: "float16"``)
     for float32 KLD and top-1 agreement scoring against the quantized pass.
     """
-    _require_torch_stack(runtime, kv_quant=kv_quant)
+    _require_torch_stack(runtime, kv_quant=kv_quant, has_adapter=adapter_path is not None)
     import torch
     import torch.nn.functional as F
     import transformers
@@ -2741,6 +2930,7 @@ def _judge_torch_or_vllm(
             q_eos,
             gen_tps,
             rotated,
+            observed_kv_dtype,
         ) = _run_torch_quantized_pass(
             quantized_path,
             saved_rows,
@@ -2754,6 +2944,8 @@ def _judge_torch_or_vllm(
             torch_mod=torch,
             f_mod=F,
             transformers_mod=transformers,
+            kv_quant=kv_quant,
+            adapter_path=adapter_path,
         )
         if rotated is not None:
             notes.append(rotated)
@@ -2775,6 +2967,8 @@ def _judge_torch_or_vllm(
                 speed=speed,
                 disabled_kernels=disabled_kernels,
                 prompt_token_ids=prompt_id_lists,
+                adapter_path=adapter_path,
+                adapter_rank=adapter_rank,
             )
             if in_vllm:
                 q_seqs, q_texts, q_eos = v_seqs, v_texts, v_eos
@@ -2865,10 +3059,14 @@ def _judge_torch_or_vllm(
     }
     if requested_context != eval_context:
         document["requested_context"] = requested_context
-    if kv_quant is not None:
+    if runtime == "torchao" and observed_kv_dtype is not None:
+        document["kv_quant"] = observed_kv_dtype
+    elif kv_quant is not None:
         document["kv_quant"] = kv_quant
     if allocation is not None:
         document["allocation"] = dict(allocation)
+    if adapter_info is not None:
+        document["adapter"] = dict(adapter_info)
     if active_prompts:
         chats = sum(1 for p in active_prompts if not isinstance(p, str))
         document["rollouts"] = {
@@ -2902,14 +3100,26 @@ def judge_artifact(
     tools_dir: Path | None = None,
     log: Path | None = None,
     allocation: dict[str, Any] | None = None,
+    run_kld: bool = True,
+    long_context: bool = False,
+    long_context_lengths: Sequence[int] | None = None,
+    needles_per_length: int = 3,
+    agent_eval: bool = False,
+    agent_envs: Sequence[str] | None = None,
+    max_agent_tasks: int | None = None,
+    vllm_base_url: str | None = None,
+    adapter_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Unified cross-runtime quantized verdict across ``gguf``, ``mlx``, ``vllm``, and ``torchao``.
 
     Auto-detects ``runtime`` when ``runtime="auto"``, validates calibration/eval disjointness,
     caps the KLD window at :data:`MAX_KLD_CONTEXT` (2048), measures short-window KLD +
     ``delta_ppl`` + ``top_token_agreement`` + greedy ``divergence_at_32`` + EOS/repetition-loop
-    ``sanity`` + throughput, and writes a digest-verified ``quantized.json`` into ``out_dir``.
+    ``sanity`` + throughput, optionally runs KV-matched ``long_context_recall`` and paired
+    ``agent_verdict``, and writes a digest-verified ``quantized.json`` into ``out_dir``.
     """
+    from actuator.eval import quantized_longctx
+
     q_path = Path(quantized_path).expanduser().absolute()
     ref_path = Path(reference_path).expanduser().absolute()
     out = Path(out_dir).expanduser().absolute()
@@ -2933,6 +3143,46 @@ def judge_artifact(
 
     eval_context = _safe_eval_context(context)
     norm_kv = _normalize_kv_quant(chosen_runtime, kv_quant)
+
+    resolved_adapter: Path | None = None
+    adapter_info: dict[str, Any] | None = None
+    adapter_rank: int | None = None
+    if adapter_path is not None:
+        resolved_adapter, adapter_info, adapter_rank = _validate_and_inspect_adapter(adapter_path)
+        if chosen_runtime != "vllm":
+            raise ActuatorRefusal(
+                f"{_NOT_COMPARED}: evaluating with a PEFT/EoRA adapter ({resolved_adapter}) is "
+                f"supported only for runtime='vllm' (compressed-tensors), not runtime={chosen_runtime!r}. "
+                "Refusing rather than silently scoring unrecovered weights.",
+                code="compat_conflict",
+                facts={
+                    "runtime": chosen_runtime,
+                    "adapter_path": str(resolved_adapter),
+                },
+            )
+        if vllm_base_url is not None and str(vllm_base_url).strip():
+            raise ActuatorRefusal(
+                f"{_NOT_COMPARED}: cannot evaluate PEFT/EoRA adapter {resolved_adapter} against "
+                f"an external vLLM server ({vllm_base_url}): Actuator cannot verify that the "
+                "external server loaded this exact adapter. Omit vllm_base_url so Actuator "
+                "starts a managed vLLM server with --lora-modules for this adapter.",
+                code="compat_conflict",
+                facts={
+                    "runtime": chosen_runtime,
+                    "vllm_base_url": str(vllm_base_url),
+                    "adapter_path": str(resolved_adapter),
+                },
+            )
+        adapter_rank = quantized_longctx.vllm_max_lora_rank(adapter_rank)
+
+    resolved_lc_lengths: tuple[int, ...] | None = None
+    if long_context:
+        resolved_lc_lengths = quantized_longctx.resolve_long_context_lengths(
+            long_context_lengths, max_context=int(context)
+        )
+    resolved_agent_envs: tuple[str, ...] | None = None
+    if agent_eval:
+        resolved_agent_envs = quantized_longctx.resolve_agent_envs(agent_envs)
 
     if chosen_runtime == "gguf":
         files = [q_path] if q_path.is_file() else sorted(q_path.glob("*.gguf"))
@@ -2960,101 +3210,230 @@ def judge_artifact(
             allocation=allocation,
             out_dir=out,
             base_given=base_gguf is not None,
+            run_kld=run_kld,
+            long_context=long_context,
+            long_context_lengths=resolved_lc_lengths,
+            needles_per_length=needles_per_length,
+            agent_eval=agent_eval,
+            agent_envs=resolved_agent_envs,
+            max_agent_tasks=max_agent_tasks,
         )
 
-    row_objs, _, row_texts, prompts = _load_eval_rows(run_path, data_file, calibration_file)
+    row_objs: list[dict[str, Any]] = []
+    row_texts: list[str] = []
+    prompts: list[str | list[dict[str, Any]]] = []
+    if run_kld:
+        row_objs, _, row_texts, prompts = _load_eval_rows(run_path, data_file, calibration_file)
 
     if chosen_runtime == "mlx":
         from actuator.adapters.mlx.eval import judge_quantized_mlx
 
-        kld_texts = [t for t in row_texts if t.strip()][: max(1, int(max_kld_rows))]
-        active_prompts: list[str | list[dict[str, Any]]] = [
-            p
-            for p in prompts
-            if (p.strip() if isinstance(p, str) else bool(p))
-        ][: max(1, int(max_rollout_prompts))]
-        template_kwargs: dict[str, Any] | None = None
-        if any(not isinstance(p, str) for p in active_prompts):
-            thinking = _rollout_thinking(ref_path, row_objs)
-            template_kwargs = {"enable_thinking": thinking} if thinking is not None else None
         kv_bits = int(norm_kv) if norm_kv is not None else None
-        result = judge_quantized_mlx(
-            ref_path,
-            q_path,
-            kld_texts,
-            active_prompts,
-            max_tokens_per_row=eval_context,
-            rollout_tokens=rollout_tokens,
-            kv_bits=kv_bits,
-            speed=speed,
-            template_kwargs=template_kwargs,
-        )
-        entry: dict[str, Any] = {
-            "file": q_path.name,
-            "artifact": _identity(q_path, format_name="mlx"),
-            "type": result.get("type"),
-            "kld_mean": result["kld_mean"],
-            "delta_ppl": result["delta_ppl"],
-            "top_token_agreement": result["top_token_agreement"],
-            "rows": result["rows"],
-            "tokens_scored": result["tokens_scored"],
-            "divergence_at_32": result["divergence_at_32"],
-            "sanity": result["sanity"],
-        }
-        if speed:
-            entry["prompt_tokens_per_second"] = result.get("prompt_tokens_per_second")
-            entry["generated_tokens_per_second"] = result.get("generated_tokens_per_second")
-        document: dict[str, Any] = {
-            "schema": SCHEMA,
-            "runtime": "mlx",
-            "run": run_name,
-            "reference": {
-                "model": ref_path.name,
-                "made": f"16-bit MLX/HF reference ({ref_path.name})",
-                "artifact": _identity(ref_path, format_name="backend-native"),
-            },
-            "reference_logit_cache_dtype": result.get("reference_logit_cache_dtype", "float16"),
-            "rows": result["rows"],
-            "context": eval_context,
-            "eval_context": eval_context,
-            "files": [entry],
-        }
+        if run_kld:
+            kld_texts = [t for t in row_texts if t.strip()][: max(1, int(max_kld_rows))]
+            active_prompts: list[str | list[dict[str, Any]]] = [
+                p
+                for p in prompts
+                if (p.strip() if isinstance(p, str) else bool(p))
+            ][: max(1, int(max_rollout_prompts))]
+            template_kwargs: dict[str, Any] | None = None
+            if any(not isinstance(p, str) for p in active_prompts):
+                thinking = _rollout_thinking(ref_path, row_objs)
+                template_kwargs = {"enable_thinking": thinking} if thinking is not None else None
+            result = judge_quantized_mlx(
+                ref_path,
+                q_path,
+                kld_texts,
+                active_prompts,
+                max_tokens_per_row=eval_context,
+                rollout_tokens=rollout_tokens,
+                kv_bits=kv_bits,
+                speed=speed,
+                template_kwargs=template_kwargs,
+            )
+            entry: dict[str, Any] = {
+                "file": q_path.name,
+                "artifact": _identity(q_path, format_name="mlx"),
+                "type": result.get("type"),
+                "kld_mean": result["kld_mean"],
+                "delta_ppl": result["delta_ppl"],
+                "top_token_agreement": result["top_token_agreement"],
+                "rows": result["rows"],
+                "tokens_scored": result["tokens_scored"],
+                "divergence_at_32": result["divergence_at_32"],
+                "sanity": result["sanity"],
+            }
+            if speed:
+                entry["prompt_tokens_per_second"] = result.get("prompt_tokens_per_second")
+                entry["generated_tokens_per_second"] = result.get("generated_tokens_per_second")
+            document: dict[str, Any] = {
+                "schema": SCHEMA,
+                "runtime": "mlx",
+                "run": run_name,
+                "reference": {
+                    "model": ref_path.name,
+                    "made": f"16-bit MLX/HF reference ({ref_path.name})",
+                    "artifact": _identity(ref_path, format_name="backend-native"),
+                },
+                "reference_logit_cache_dtype": result.get("reference_logit_cache_dtype", "float16"),
+                "rows": result["rows"],
+                "context": eval_context,
+                "eval_context": eval_context,
+                "files": [entry],
+            }
+            if active_prompts:
+                chats = sum(1 for p in active_prompts if not isinstance(p, str))
+                document["rollouts"] = {
+                    "prompts": len(active_prompts),
+                    "chat_template": chats,
+                    "text": len(active_prompts) - chats,
+                    "template_kwargs": result.get("template_kwargs", template_kwargs),
+                }
+        else:
+            document = {
+                "schema": SCHEMA,
+                "runtime": "mlx",
+                "run": run_name,
+                "reference": {
+                    "model": ref_path.name,
+                    "made": f"16-bit MLX/HF reference ({ref_path.name})",
+                    "artifact": _identity(ref_path, format_name="backend-native"),
+                },
+                "rows": 0,
+                "context": eval_context,
+                "eval_context": eval_context,
+                "files": [
+                    {
+                        "file": q_path.name,
+                        "artifact": _identity(q_path, format_name="mlx"),
+                        "type": _detect_hf_quant_type(q_path, "mlx"),
+                    }
+                ],
+            }
         if int(context) != eval_context:
             document["requested_context"] = int(context)
         if kv_bits is not None:
             document["kv_quant"] = kv_bits
         if allocation is not None:
             document["allocation"] = dict(allocation)
-        if active_prompts:
-            chats = sum(1 for p in active_prompts if not isinstance(p, str))
-            document["rollouts"] = {
-                "prompts": len(active_prompts),
-                "chat_template": chats,
-                "text": len(active_prompts) - chats,
-                "template_kwargs": result.get("template_kwargs", template_kwargs),
-            }
+        if long_context:
+            document["long_context_recall"] = quantized_longctx.evaluate_long_context_recall(
+                q_path,
+                runtime="mlx",
+                reference_path=ref_path,
+                long_context_lengths=resolved_lc_lengths,
+                needles_per_length=needles_per_length,
+                context=int(context),
+                kv_quant=kv_bits,
+                out_dir=out,
+                verbose=verbose,
+            )
+        if agent_eval:
+            document["agent_verdict"] = quantized_longctx.evaluate_agent_verdict(
+                q_path,
+                reference_path=ref_path,
+                runtime="mlx",
+                agent_envs=resolved_agent_envs,
+                max_tasks_per_env=max_agent_tasks,
+                context=int(context),
+                kv_quant=kv_bits,
+                out_dir=out,
+                verbose=verbose,
+            )
         _write_quantized_json(out, document)
         return document
 
-    return _judge_torch_or_vllm(
-        q_path,
-        ref_path,
-        out,
-        runtime=chosen_runtime,
-        run_name=run_name,
-        row_texts=row_texts,
-        prompts=prompts,
-        eval_context=eval_context,
-        requested_context=int(context),
-        kv_quant=str(norm_kv) if norm_kv is not None else None,
-        rollout_tokens=rollout_tokens,
-        max_rollout_prompts=max_rollout_prompts,
-        max_kld_rows=max_kld_rows,
-        speed=speed,
-        verbose=verbose,
-        allocation=allocation,
-        rows=row_objs,
-    )
+    kv_norm_str = str(norm_kv) if norm_kv is not None else None
+    if run_kld:
+        document = _judge_torch_or_vllm(
+            q_path,
+            ref_path,
+            out,
+            runtime=chosen_runtime,
+            run_name=run_name,
+            row_texts=row_texts,
+            prompts=prompts,
+            eval_context=eval_context,
+            requested_context=int(context),
+            kv_quant=kv_norm_str,
+            rollout_tokens=rollout_tokens,
+            max_rollout_prompts=max_rollout_prompts,
+            max_kld_rows=max_kld_rows,
+            speed=speed,
+            verbose=verbose,
+            allocation=allocation,
+            rows=row_objs,
+            adapter_path=resolved_adapter,
+            adapter_info=adapter_info,
+            adapter_rank=adapter_rank,
+        )
+    else:
+        document = {
+            "schema": SCHEMA,
+            "runtime": chosen_runtime,
+            "run": run_name,
+            "reference": {
+                "model": ref_path.name,
+                "made": f"16-bit reference ({ref_path.name})",
+                "artifact": _identity(ref_path, format_name="backend-native"),
+            },
+            "rows": 0,
+            "context": eval_context,
+            "eval_context": eval_context,
+            "files": [
+                {
+                    "file": q_path.name,
+                    "artifact": _identity(q_path, format_name=chosen_runtime),
+                    "type": _detect_hf_quant_type(q_path, chosen_runtime),
+                }
+            ],
+        }
+        if int(context) != eval_context:
+            document["requested_context"] = int(context)
+        if kv_norm_str is not None:
+            document["kv_quant"] = kv_norm_str
+        if allocation is not None:
+            document["allocation"] = dict(allocation)
+        if adapter_info is not None:
+            document["adapter"] = dict(adapter_info)
+
+    if long_context:
+        document["long_context_recall"] = quantized_longctx.evaluate_long_context_recall(
+            q_path,
+            runtime=chosen_runtime,
+            reference_path=ref_path,
+            long_context_lengths=resolved_lc_lengths,
+            needles_per_length=needles_per_length,
+            context=int(context),
+            kv_quant=kv_norm_str,
+            vllm_base_url=vllm_base_url,
+            adapter_path=resolved_adapter,
+            max_lora_rank=adapter_rank,
+            out_dir=out,
+            verbose=verbose,
+        )
+        if chosen_runtime == "torchao" and document["long_context_recall"].get("kv_quant") is not None:
+            document["kv_quant"] = document["long_context_recall"]["kv_quant"]
+    if agent_eval:
+        document["agent_verdict"] = quantized_longctx.evaluate_agent_verdict(
+            q_path,
+            reference_path=ref_path,
+            runtime=chosen_runtime,
+            agent_envs=resolved_agent_envs,
+            max_tasks_per_env=max_agent_tasks,
+            context=int(context),
+            kv_quant=kv_norm_str,
+            vllm_base_url=vllm_base_url,
+            adapter_path=resolved_adapter,
+            max_lora_rank=adapter_rank,
+            out_dir=out,
+            verbose=verbose,
+        )
+        if chosen_runtime == "torchao" and document["agent_verdict"].get("kv_quant") is not None:
+            document["kv_quant"] = document["agent_verdict"]["kv_quant"]
+    if not run_kld or long_context or agent_eval:
+        _write_quantized_json(out, document)
+    return document
 
 
 if __name__ == "__main__":

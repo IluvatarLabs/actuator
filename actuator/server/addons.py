@@ -40,6 +40,7 @@ from typing import Any
 
 from actuator import engine
 from actuator.adapters import llmcompressor
+from actuator.compress import draft_head
 from actuator.doors import heretic
 from actuator.errors import ActuatorRefusal, installer_command
 from actuator.server.jobs import EventBus, ShutdownSignal, Stopping
@@ -61,6 +62,9 @@ class AddonSpec:
     """A program in an environment of its own (``engine.program``), which the add-on makes
     and fills from ``packages`` or Actuator's extra named as the add-on, as ``scripts/install.sh``
     does; it is installed when the program is there."""
+    pin_host_torch: bool = True
+    """Whether an isolated-environment add-on pins the host environment's ``torch`` build;
+    set ``False`` for tools like SpecForge that carry their own pinned PyTorch stack."""
 
 
 def _linux_x86_64_only(title: str) -> Callable[[], str | None]:
@@ -89,6 +93,31 @@ def _linux_only(title: str) -> Callable[[], str | None]:
         )
 
     return _check
+
+
+def _linux_cuda_only(title: str) -> Callable[[], str | None]:
+    """Return a platform guard restricting an add-on to Linux with an NVIDIA CUDA GPU."""
+
+    def _check() -> str | None:
+        if platform.system() != "Linux":
+            return (
+                f"{title} runs on Linux with an NVIDIA graphics card "
+                f"(this computer is {platform.system()} {platform.machine()})."
+            )
+        from actuator.recipes import hardware
+
+        if hardware.detect().kind != "cuda":
+            return f"{title} requires an NVIDIA CUDA graphics card, and none was detected here."
+        return None
+
+    return _check
+
+
+def speculative_python() -> Path:
+    """The Python of SpecForge's isolated environment beside Actuator
+    (``<sys.prefix>/speculative``, or ``ACTUATOR_SPECULATIVE_ENV`` when set), where the
+    ``speculative`` add-on installs it."""
+    return engine.program(draft_head.env_dir(), "python")
 
 
 def _abliteration_locked() -> str | None:
@@ -150,6 +179,21 @@ ADDON_CATALOG: tuple[AddonSpec, ...] = (
         modules=("vllm",),
         packages=("vllm>=0.15; platform_system == 'Linux'",),
         unavailable=_linux_only("vLLM"),
+    ),
+    AddonSpec(
+        name="speculative",
+        title="Speculative Draft Head (SpecForge)",
+        description=(
+            "Train EAGLE-3 and MTP speculative decoding draft heads in an isolated "
+            "Linux CUDA environment via SpecForge (MIT)."
+        ),
+        category="Export",
+        modules=("specforge",),
+        packages=(draft_head.INSTALL_SPEC,),
+        unavailable=_linux_cuda_only("Speculative Draft Head (SpecForge)"),
+        # Its own environment without host-torch pinning: SpecForge pins its own PyTorch stack.
+        program=speculative_python,
+        pin_host_torch=False,
     ),
     AddonSpec(
         name="unsloth",
@@ -496,19 +540,21 @@ def _own_environment(spec: AddonSpec) -> list[list[str]]:
             f"has it with Actuator's installer: {installer_command(flag)}."
         )
     index: list[str] = []
-    with contextlib.suppress(importlib.metadata.PackageNotFoundError):
-        torch = importlib.metadata.version("torch")
-        packages.append(f"torch=={torch}")
-        build = torch.partition("+")[2]  # cu128, cpu, rocm6.4: a build PyTorch's index alone has
-        if build:  # pip finds it there (uv's --torch-backend picks that index itself)
-            index = ["--extra-index-url", f"https://download.pytorch.org/whl/{build}"]
+    if spec.pin_host_torch:
+        with contextlib.suppress(importlib.metadata.PackageNotFoundError):
+            torch = importlib.metadata.version("torch")
+            packages.append(f"torch=={torch}")
+            build = torch.partition("+")[2]  # cu128, cpu, rocm6.4: a build PyTorch's index alone has
+            if build:  # pip finds it there (uv's --torch-backend picks that index itself)
+                index = ["--extra-index-url", f"https://download.pytorch.org/whl/{build}"]
     folder = spec.program().parent.parent
     python = engine.program(folder, "python")
     uv = uv_command()
     if uv:
+        torch_backend = _torch_backend() if spec.pin_host_torch else []
         return [
             [uv, "venv", "--allow-existing", "--python", sys.executable, str(folder)],
-            [uv, "pip", "install", "--python", str(python), *_torch_backend(), *packages],
+            [uv, "pip", "install", "--python", str(python), *torch_backend, *packages],
         ]
     return [
         [sys.executable, "-m", "venv", str(folder)],

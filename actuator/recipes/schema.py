@@ -95,6 +95,7 @@ __all__ = [
     "normalize_control_dict",
     "parse_recipe",
     "recipe_config_dict",
+    "resolve_distill_teacher",
     "run_dtype",
     "steps_for_epochs",
     "trainer_args_problem",
@@ -327,6 +328,15 @@ _CADENCE_RE = re.compile(r"^([1-9]\d*)step$")
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def resolve_distill_teacher(teacher: str | None, model: str) -> str | None:
+    """Resolve ``teacher`` for distillation, mapping ``"self"`` to ``model``."""
+    if teacher is None:
+        return None
+    if teacher.strip().lower() == "self":
+        return model
+    return teacher
 
 
 def _names(value: Any) -> Any:
@@ -975,7 +985,16 @@ class TrainingSettings(_Strict):
     """Optional external metric trackers (``wandb``, ``tensorboard``, ``trackio``)."""
 
     qat_scheme: str | None = Field(default=None, min_length=1)
-    """Quantization-aware training scheme (for example ``int4``, ``fp8-int4``)."""
+    """Quantization-aware training scheme (for example ``int4``, ``nvfp4``, ``mxfp4``, ``mxfp8``, ``ste-1.58``, ``ste-2bit``)."""
+
+    qat_warmup_steps: int = Field(default=0, ge=0)
+    """Optimizer steps to train in full precision before enabling QAT fake-quantization (0 enables immediately)."""
+
+    fp8_training: Literal["tensorwise", "rowwise"] | None = None
+    """FP8 training-speed linear compute via torchao (``tensorwise`` or ``rowwise``; CUDA SM89+, distinct from QAT)."""
+
+    distill_teacher: str | None = Field(default=None, min_length=1)
+    """Frozen teacher model id, local path, or ``self`` (distill from the frozen base model, e.g. for recovery QAT)."""
 
     distill_on_policy: bool = False
     """Sample student rollouts on-policy during distillation."""
@@ -1003,6 +1022,15 @@ class TrainingSettings(_Strict):
 
     dtype: Literal["float32", "float16", "bfloat16"] | None = None
     """Explicit weight precision without autocast, declared together with ``device``."""
+
+    @field_validator("qat_warmup_steps", mode="before")
+    @classmethod
+    def _reject_bool_qat_warmup_steps(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError(  # noqa: TRY004
+                f"training.qat_warmup_steps must be a non-negative integer, not {value!r}"
+            )
+        return value
 
     @field_validator("moe_chunk_size", mode="before")
     @classmethod
@@ -1384,6 +1412,35 @@ class ApplianceRecipe(_Strict):
             if fmt in ("adapter", "merged") and "export_mode" not in payload:
                 payload["export_mode"] = fmt
         raw_transform = payload.get("transform")
+        if isinstance(raw_transform, Mapping) and raw_transform.get("kind") == "distill":
+            raw_training = payload.get("training")
+            raw_teacher = raw_transform.get("teacher_model")
+            train_teacher = (
+                raw_training.get("distill_teacher") if isinstance(raw_training, Mapping) else None
+            )
+            model_val = payload.get("model")
+            model_str = (
+                model_val.strip() if isinstance(model_val, str) and model_val.strip() else None
+            )
+            if raw_teacher is not None and train_teacher is not None:
+                r_eff = resolve_distill_teacher(str(raw_teacher), model_str or "")
+                t_eff = resolve_distill_teacher(str(train_teacher), model_str or "")
+                if r_eff != t_eff:
+                    raise ValueError(
+                        f"transform.teacher_model ({raw_teacher!r}) conflicts with "
+                        f"training.distill_teacher ({train_teacher!r}); specify one"
+                    )
+            chosen_teacher = raw_teacher if raw_teacher is not None else train_teacher
+            if isinstance(chosen_teacher, str) and chosen_teacher.strip():
+                resolved_teacher = (
+                    resolve_distill_teacher(chosen_teacher, model_str)
+                    if model_str is not None
+                    else chosen_teacher
+                )
+                if resolved_teacher != raw_transform.get("teacher_model"):
+                    t_copy = dict(raw_transform)
+                    t_copy["teacher_model"] = resolved_teacher
+                    payload["transform"] = t_copy
         if isinstance(raw_transform, Mapping) and raw_transform.get("kind") == "es":
             raw_es = raw_transform.get("es")
             es_param_space = (
@@ -1454,6 +1511,38 @@ class ApplianceRecipe(_Strict):
                 raise ValueError(unrun)
         if "distill_on_policy" in declared and kind != "distill":
             raise ValueError(f"training.distill_on_policy applies only to distill, not {kind!r}")
+        if settings.distill_teacher is not None and kind != "distill":
+            raise ValueError(f"training.distill_teacher applies only to distill, not {kind!r}")
+        if settings.qat_warmup_steps > 0:
+            if settings.qat_scheme is None:
+                raise ValueError("training.qat_warmup_steps requires training.qat_scheme to be set")
+            if settings.engine == "unsloth":
+                raise ValueError(
+                    "training.qat_warmup_steps is not supported on training.engine: unsloth; "
+                    "use training.engine: actuator or trl"
+                )
+        if settings.fp8_training is not None:
+            if settings.qat_scheme is not None:
+                raise ValueError(
+                    f"training.fp8_training ({settings.fp8_training!r}) cannot combine with "
+                    f"training.qat_scheme ({settings.qat_scheme!r}); FP8 training is a compute "
+                    "speed mode, not QAT"
+                )
+            if self.quantization is not None:
+                raise ValueError(
+                    f"training.fp8_training ({settings.fp8_training!r}) requires 16-bit base "
+                    f"weights and cannot combine with quantization: {self.quantization!r}"
+                )
+            if settings.device not in (None, "cuda"):
+                raise ValueError(
+                    f"training.fp8_training is CUDA-only (SM89+) and cannot run on "
+                    f"training.device: {settings.device!r}"
+                )
+            if settings.engine in ("mlx", "unsloth"):
+                raise ValueError(
+                    f"training.fp8_training requires training.engine: actuator or trl, not "
+                    f"{settings.engine!r}"
+                )
         if kind == "distill" and not settings.distill_on_policy and declared & {
             "use_vllm",
             "vllm_mode",
@@ -1676,8 +1765,8 @@ class ApplianceRecipe(_Strict):
         if engine == "mlx":
             hard = [
                 f"training.{k}"
-                for k in MLX_HARD_UNSUPPORTED
-                if k in declared and getattr(self.training, k, None) not in (None, False)
+                for k in (*MLX_HARD_UNSUPPORTED, "qat_warmup_steps", "fp8_training")
+                if k in declared and getattr(self.training, k, None) not in (None, False, 0)
             ]
             if self.quantization == "nf4":
                 hard.append("quantization: nf4 (use quantization: affine4 on Apple Silicon MLX)")

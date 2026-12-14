@@ -21,7 +21,15 @@ import torch
 import torch.nn.functional as F
 from trl import SFTTrainer
 
-__all__ = ["ActuatorDistillTrainer", "DistillationTier", "masked_kl"]
+__all__ = ["ActuatorDistillTrainer", "DistillationTier", "masked_kl", "resolve_teacher_source"]
+
+
+def resolve_teacher_source(teacher_source: str, model_source: str) -> str:
+    """Resolve ``teacher_source``, mapping ``"self"`` to ``model_source``."""
+    text = str(teacher_source).strip()
+    if text.lower() == "self":
+        return str(model_source)
+    return str(teacher_source)
 
 
 def masked_kl(
@@ -65,6 +73,7 @@ class DistillationTier:
     teacher_source: str
     temperature: float
     t_squared: bool = True
+    self_distill: bool = False
     weight_in_force: float = 0.0
     last_supervised_loss: float = float("nan")
     last_train_kl: float = float("nan")
@@ -79,6 +88,7 @@ class DistillationTier:
             "weight": self.weight,
             "weight_in_force": self.weight_in_force,
             "teacher_source": self.teacher_source,
+            "self_distill": self.self_distill,
             "temperature": self.temperature,
             "t_squared": self.t_squared,
             "last_supervised_loss": self.last_supervised_loss,
@@ -102,6 +112,7 @@ class ActuatorDistillTrainer(SFTTrainer):
         teacher_source: str,
         distill_weight: float,
         distill_temperature: float,
+        self_distill: bool = False,
         **kwargs: Any,
     ) -> None:
         weight = float(distill_weight)
@@ -143,6 +154,7 @@ class ActuatorDistillTrainer(SFTTrainer):
             start_weight=weight,
             teacher_source=str(teacher_source),
             temperature=temperature,
+            self_distill=bool(self_distill),
         )
 
     def compute_loss(  # type: ignore[override]

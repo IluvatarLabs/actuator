@@ -52,6 +52,30 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     "read_gguf_tokenizer": ("actuator.compress.vocab_trim", "read_gguf_tokenizer"),
     "rule_p_keep_set": ("actuator.compress.vocab_trim", "rule_p_keep_set"),
     "trim_gguf_vocab": ("actuator.compress.vocab_trim", "trim_gguf_vocab"),
+    # Training-free clean-room EoRA recovery adapter (compressed-tensors dense models)
+    "DENSE_LORA_QUANT_PROJECTIONS": ("actuator.compress.eora", "DENSE_LORA_QUANT_PROJECTIONS"),
+    "EORA_RECEIPT_FILE": ("actuator.compress.eora", "EORA_RECEIPT_FILE"),
+    "EORA_SCHEMA": ("actuator.compress.eora", "EORA_SCHEMA"),
+    "EoRAResult": ("actuator.compress.eora", "EoRAResult"),
+    "compute_eora_factors_numpy": ("actuator.compress.eora", "compute_eora_factors_numpy"),
+    "recover_eora": ("actuator.compress.eora", "recover_eora"),
+    "verify_eora_binding": ("actuator.compress.eora", "verify_eora_binding"),
+    # Speculative draft-head training (EAGLE-3 / MTP via isolated SpecForge venv)
+    "DRAFT_HEAD_RECEIPT_FILE": ("actuator.compress.draft_head", "DRAFT_HEAD_RECEIPT_FILE"),
+    "DRAFT_HEAD_SCHEMA": ("actuator.compress.draft_head", "DRAFT_HEAD_SCHEMA"),
+    "EAGLE3_GGUF_ARCHITECTURES": ("actuator.compress.draft_head", "EAGLE3_GGUF_ARCHITECTURES"),
+    "DraftHeadResult": ("actuator.compress.draft_head", "DraftHeadResult"),
+    "build_launch_commands": ("actuator.compress.draft_head", "build_launch_commands"),
+    "convert_eagle3_to_gguf": ("actuator.compress.draft_head", "convert_eagle3_to_gguf"),
+    "draft_head_program": ("actuator.compress.draft_head", "program"),
+    "train_draft_head": ("actuator.compress.draft_head", "train_draft_head"),
+    # Autonomous verifier-gated Optuna Pareto quantization-config search
+    "SEARCH_RECEIPT_FILE": ("actuator.compress.quant_search", "SEARCH_RECEIPT_FILE"),
+    "SEARCH_SCHEMA": ("actuator.compress.quant_search", "SEARCH_SCHEMA"),
+    "QuantSearchResult": ("actuator.compress.quant_search", "QuantSearchResult"),
+    "SearchTrialResult": ("actuator.compress.quant_search", "SearchTrialResult"),
+    "compute_pareto_frontier": ("actuator.compress.quant_search", "compute_pareto_frontier"),
+    "search_quant_config": ("actuator.compress.quant_search", "search_quant_config"),
 }
 
 __all__ = sorted(_EXPORTS)

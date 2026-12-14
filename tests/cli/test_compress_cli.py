@@ -186,11 +186,14 @@ def test_resume_relative_artifact_paths_and_inherited_data_binding(
     assert calls.count("export") == 2
 
 
-def test_unavailable_stages_refused_preflight(tmp_path: Path) -> None:
+def test_recover_and_draft_head_ordering_preflight(tmp_path: Path) -> None:
     model = _make_stub_model(tmp_path / "model")
-    recipe = sequence.load_pipeline_recipe(
+    linux_cuda = Machine("cuda", (24.0,), ("GPU-0",), (24.0,), ((8, 6),))
+
+    # 1. Valid ordered pipeline: vLLM export -> EoRA recovery is now live and ordered.
+    valid_recipe = sequence.load_pipeline_recipe(
         {
-            "name": "deferred-blocked",
+            "name": "vllm-recover-valid",
             "model": str(model),
             "stages": [
                 {"kind": "export", "runtime": "vllm", "scheme": "W4A16"},
@@ -198,29 +201,69 @@ def test_unavailable_stages_refused_preflight(tmp_path: Path) -> None:
             ],
         }
     )
-    report = compat.validate_sequence(
-        recipe,
-        machine=Machine("cuda", (24.0,), ("GPU-0",), (24.0,), ((8, 6),)),
+    valid_report = compat.validate_sequence(
+        valid_recipe,
+        machine=linux_cuda,
         host_os="linux",
         host_arch="x86_64",
     )
-    assert not report.ok
-    assert any(i.code == "unsupported_stage" for i in report.issues)
+    assert valid_report.ok
+    assert valid_report.state == "ordered"
 
-    # Confirm stage 1 never executes when default executors are used.
+    # 2. Invalid artifact handoff: EoRA recovery on a GGUF export is refused preflight.
+    gguf_recover_recipe = sequence.load_pipeline_recipe(
+        {
+            "name": "gguf-recover-blocked",
+            "model": str(model),
+            "stages": [
+                {"kind": "export", "runtime": "gguf", "quant": "q4_k_m"},
+                {"kind": "recover", "method": "eora"},
+            ],
+        }
+    )
+    gguf_report = compat.validate_sequence(
+        gguf_recover_recipe,
+        machine=linux_cuda,
+        host_os="linux",
+        host_arch="x86_64",
+    )
+    assert not gguf_report.ok
+    assert any(i.code == "artifact_kind_mismatch" for i in gguf_report.issues)
+
+    # 3. Invalid ordering: weight mutation (`rotate`) after `draft_head` is refused preflight,
+    #    and stage 1 never executes.
+    bad_order_recipe = sequence.load_pipeline_recipe(
+        {
+            "name": "draft-before-rotate-blocked",
+            "model": str(model),
+            "stages": [
+                {"kind": "draft_head", "method": "eagle3"},
+                {"kind": "rotate"},
+            ],
+        }
+    )
+    order_report = compat.validate_sequence(
+        bad_order_recipe,
+        machine=linux_cuda,
+        host_os="linux",
+        host_arch="x86_64",
+    )
+    assert not order_report.ok
+    assert any(i.code == "mutation_after_draft_head" for i in order_report.issues)
+
     stage1_ran = False
 
     def spy_export(stage: Any, ctx: sequence.PipelineContext, stage_dir: Path) -> sequence.StageResult:
         nonlocal stage1_ran
         stage1_ran = True
-        return sequence.StageResult(artifact=str(stage_dir), artifact_kind="compressed-tensors")
+        return sequence.StageResult(artifact=str(stage_dir / "model.gguf"), artifact_kind="gguf")
 
     with pytest.raises(ActuatorRefusal):
         sequence.run_pipeline_recipe(
-            recipe,
-            out=tmp_path / "out-deferred",
+            gguf_recover_recipe,
+            out=tmp_path / "out-blocked",
             executors={"export": spy_export},
-            machine=Machine("cuda", (24.0,), ("GPU-0",), (24.0,), ((8, 6),)),
+            machine=linux_cuda,
             host_os="linux",
             host_arch="x86_64",
         )

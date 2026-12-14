@@ -16,6 +16,7 @@ import { showValue } from "../settings";
 import { errorText, formatBytes, formatNumber, formatWhen, lastPart, modelShort, stripPaths, took } from "../strings";
 import type { CompatIssue, JobDocuments, JobSummary, PipelinePlan, Place, QuantizedDocument, QuantizedEntry, RefusalRecord, ValidateResponse } from "../types";
 import { IconAlert, IconCheck, IconChevronRight, IconCompare, IconX } from "./Icons";
+import { agentVerdictSummary, longContextSummary } from "./ExportQuality";
 import { PathAction } from "./PathAction";
 import { Failure, Refusal, useTryAgain } from "./Refusal";
 
@@ -169,6 +170,8 @@ export function CloseVerdict({ doc, size = null, original = null }: VerdictProps
   const facts = closeFacts(lead);
   const failed = files.some((f) => f.sanity?.passed === false);
   const rows = typeof doc.rows === "number" ? doc.rows : lead.rows;
+  const longCtxLine = longContextSummary(lead.long_context_recall ?? doc.long_context_recall, everySetting);
+  const agentLine = agentVerdictSummary(lead.agent_verdict ?? doc.agent_verdict, everySetting);
   const honestyNotes = [
     ...new Set(
       (files.length === 1 ? [lead] : files)
@@ -194,6 +197,8 @@ export function CloseVerdict({ doc, size = null, original = null }: VerdictProps
             {facts.replies ? ` ${facts.replies}` : ""}
           </p>
           {facts.check && <p className={facts.check.passed ? undefined : "tone-warn"}>{facts.check.words}</p>}
+          {longCtxLine && <p>{longCtxLine}</p>}
+          {agentLine && <p className={agentLine.warn ? "tone-warn" : undefined}>{agentLine.text}</p>}
           {failed && <p>A copy whose replies fail the check is not ready to use; try a larger size.</p>}
           {honestyNotes.map((note) => (
             <p key={note} className="muted">

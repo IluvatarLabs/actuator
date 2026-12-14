@@ -4,9 +4,9 @@ Start with one command (`actuator train`) or start directly from a reproducible 
 
 ---
 
-## 1. Using the 52-Recipe Production Catalog
+## 1. Using the 55-Recipe Production Catalog
 
-Actuator ships 52 ready-to-run YAML recipes across **SFT, Vision, DPO/KTO/ORPO/SimPO, GRPO/ES/Agentic RL, Safety, Science, Distillation, and Modular Compression** in [recipes/catalog/](../recipes/catalog/README.md) (46 training, safety & science + 6 compression/quantization across 8 categories) — every file in the catalog runs directly with `actuator run`. Ready-to-edit `mergekit` configs for `actuator merge` live in [examples/merge/](../examples/README.md#merge-configurations-examplesmerge).
+Actuator ships 55 ready-to-run YAML recipes across **8 categories — SFT, Vision, Preference (DPO/KTO/ORPO/SimPO), GRPO/ES/Agentic RL, Safety, Science, Distillation, and Modular Compression** in [recipes/catalog/](../recipes/catalog/README.md) (46 training, preference, RL/ES, safety & science + 9 compression/quantization) — every file in the catalog runs directly with `actuator run`. Ready-to-edit `mergekit` configs for `actuator merge` live in [examples/merge/](../examples/README.md#merge-configurations-examplesmerge).
 
 ```bash
 # List all catalog recipes (or filter by category: sft, vision, preference, rl, safety, science, distill, compress)
@@ -87,6 +87,11 @@ training:
   padding_free: true
   save_steps: 100
   save_total_limit: 2
+  # Optional QAT / FP8 speed / self-distillation (16-bit CUDA weights only):
+  # qat_scheme: nvfp4        # int4 | int8 | fp8-fp8 | nvfp4 | mxfp4 | mxfp8 | ste-1.58 | ste-2bit
+  # qat_warmup_steps: 20     # full-precision optimizer steps before enabling fake quantization
+  # fp8_training: tensorwise # tensorwise | rowwise (SM89+ training speed; distinct from QAT)
+  # distill_teacher: self    # with transform.kind: distill, distill from the frozen base model
 
 eval:
   mode: fast                 # fast | strict | judge:<model> | none
@@ -205,7 +210,7 @@ actuator train domain-qa.jsonl --model Qwen/Qwen3-4B --preserve-kl 0.05 --agem -
 
 ## 8. Multi-Stage Linear Pipelines (`stages:`) & Compression Recipes
 
-Any YAML file with a top-level `stages:` list runs as a **strictly linear pipeline** through `actuator run`, composing modular blocks (`train`, `merge`, `rotate`, `prune`, `export`, `eval`) from top to bottom with zero conditionals or workflow boilerplate.
+Any YAML file with a top-level `stages:` list runs as a **strictly linear pipeline** through `actuator run`, composing modular blocks (`train`, `merge`, `rotate`, `prune`, `export`, `recover`, `draft_head`, `eval`) from top to bottom with zero conditionals or workflow boilerplate (`actuator compress search` is a standalone command, not a pipeline stage).
 
 ### Example Compression Pipeline
 
@@ -252,10 +257,13 @@ actuator explain runs/qwen3-8b-8gb --plain
 
 - **Pre-load compatibility & ordering:** `actuator validate` and `actuator run` check hardware capabilities, runtime KV-cache types, model architecture traits, calibration/eval disjointness, and stage ordering (for example, merging a LoRA adapter before rotating or exporting, running 16-bit transforms before PTQ, and evaluating against the preserved 16-bit reference) before loading weights.
 - **Preserved 16-bit reference:** The runner tracks both the current stage output and the latest 16-bit reference checkpoint across stages so the final `eval` stage compares the compressed copy against the exact 16-bit model without re-downloading.
-- **Compression & quantization recipes in the catalog (`recipes/catalog/compress/` — 6 recipes; see [Modular Compression & Quantization](compress.md)):**
+- **Compression & quantization recipes in the catalog (`recipes/catalog/compress/` — 9 recipes; see [Modular Compression & Quantization](compress.md)):**
   - `compress/local-agent-8gb` — Open Dynamic GGUF targeting `8GB` VRAM + `8192`-token `q8_0` KV cache with `assistant-dense` imatrix calibration + Quantized Verdict.
   - `compress/mac-apple-silicon-dwq` — Apple Silicon MLX `mixed_4_6` 4-bit Distilled Weight Quantization (`dwq`) with disk-cached teacher logits + Native MLX Quantized Verdict.
   - `compress/vllm-autoround-fp8` — vLLM `AutoRound` `W4A16` `compressed-tensors` quantization via `llm-compressor` with `assistant-dense` calibration + vLLM Quantized Verdict.
   - `compress/moe-specialist-24gb` — `OLMoE-1B-7B` NF4 QLoRA + damped KL/A-GEM → uniform MoE expert pruning (`64→48`) → 4 GB Dynamic GGUF (`assistant-only` imatrix).
   - `compress/domain-specialist-tiny` — `Qwen3-4B` rank-32 rsLoRA + damped KL/A-GEM → `kl-surrogate` 4 GB Dynamic GGUF + Rule-P BPE vocabulary trimming (`auto`).
   - `compress/long-context-12gb` — `Qwen3-8B` 8K NF4 QLoRA → 12 GB Dynamic GGUF budgeted for `32,768`-token `q8_0` KV cache (`assistant-only` imatrix).
+  - `compress/moe-long-context-12gb` — `Qwen3-30B-A3B` REAP 25% MoE pruning → 12 GB Dynamic GGUF (`262K` ctx, `q4_0` KV, `cpu_moe: auto`, `assistant-dense` imatrix) → Long-Context Verdict (`32K`).
+  - `compress/blackwell-nvfp4-eagle3` — `Qwen3-8B` native `NVFP4` QAT (`20`-step warmup) → vLLM `NVFP4` (`fp8` KV) → SpecForge EAGLE-3 draft head → vLLM Verdict.
+  - `compress/speculative-speedup` — `Qwen3-8B` zero-quantization SpecForge EAGLE-3 draft head + SGLang / vLLM / `llama-server` speculative launch commands.

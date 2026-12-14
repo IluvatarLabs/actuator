@@ -60,10 +60,11 @@ serves generation, not training; its switch to an unpacked product above 192 row
 (``moe_utils.py:1634-1647``), whose threshold was measured on an sm_100 GPU; and its operation for
 compiled regions (``mxfp4_gemm.py:608-672``), since no compiled region holds a gpt-oss layer here.
 
-:func:`install` finds every transformers ``GptOssExperts`` whose two stacks are kept packed
-(``loading.is_packed_mxfp4``) and gives it :func:`_forward`, since transformers' own forward cannot
-read a packed parameter. Before it switches any, it proves the kernel on the first module's own
-stacks, as ``nf4.install`` proves its kernel (:func:`prove`): the kernel's products, both ways,
+:func:`install` finds every compatible MoE experts module whose two stacks are kept packed
+(``loading.is_packed_mxfp4``) by structural traits (``num_experts``, packed ``gate_up_proj`` and
+``down_proj``, and a gated activation) and gives it :func:`_forward`, since transformers' own
+forward cannot read a packed parameter. Before it switches any, it proves the kernel on the first
+module's own stacks, as ``nf4.install`` proves its kernel (:func:`prove`): the kernel's products, both ways,
 against transformers' decode followed by a float32 product, within the reference's tolerance
 (``mxfp4_gemm.py:731-750``). Proved, the forward multiplies by the packed stacks; not proved (a
 kernel that cannot build or run here, or a product outside the tolerance, which stays this
@@ -515,8 +516,64 @@ def linear(x: Any, blocks: Any, scales: Any, counts: Any) -> Any:
     return multiply(x, blocks, scales, counts, transpose=True)
 
 
+def _has_gate_activation(module: Any) -> bool:
+    """Whether ``module`` exposes a compatible gated activation trait."""
+    if not getattr(module, "has_gate", True):
+        return False
+    return callable(getattr(module, "_apply_gate", None)) or callable(
+        getattr(module, "act_fn", None)
+    )
+
+
+def _is_mxfp4_experts(module: Any, *, packed: bool) -> bool:
+    """Structural trait discovery for MoE experts modules with ``gate_up_proj`` and ``down_proj``.
+
+    Matches any MoE experts module holding ``num_experts``, both projection stacks, and a
+    compatible gated activation trait (``_apply_gate`` or ``act_fn``), without relying on a
+    hardcoded model class whitelist.
+    """
+    from actuator.adapters.loading import is_packed_mxfp4
+
+    num_experts = getattr(module, "num_experts", None)
+    if isinstance(num_experts, bool) or not isinstance(num_experts, int) or num_experts <= 0:
+        return False
+    if not _has_gate_activation(module):
+        return False
+    # Read registered parameters without getattr so parametrized stacks are not decoded eagerly.
+    gate_up = module._parameters.get("gate_up_proj")
+    down = module._parameters.get("down_proj")
+    if gate_up is None or down is None:
+        return False
+    if packed:
+        return (
+            is_packed_mxfp4(gate_up)
+            and is_packed_mxfp4(down)
+            and gate_up.dim() == 4
+            and down.dim() == 4
+            and gate_up.shape[0] == num_experts
+            and down.shape[0] == num_experts
+            and gate_up.shape[-1] == 16
+            and down.shape[-1] == 16
+        )
+    if getattr(module, _PACKED, None) is not None:
+        return False
+    if not getattr(module, "is_transposed", True):
+        return False
+    for param in (gate_up, down):
+        if not (
+            isinstance(param, torch.nn.Parameter)
+            and not is_packed_mxfp4(param)
+            and param.ndim == 3
+            and param.shape[0] == num_experts
+            and param.dtype in (torch.bfloat16, torch.float16)
+            and param.device.type == "cuda"
+        ):
+            return False
+    return gate_up.shape[2] == 2 * down.shape[1] and gate_up.shape[1] == down.shape[2]
+
+
 def install(model: Any) -> dict[str, Any]:
-    """Give every transformers ``GptOssExperts`` of ``model`` whose ``gate_up_proj`` and
+    """Give every compatible MoE experts module of ``model`` whose ``gate_up_proj`` and
     ``down_proj`` are kept packed (``loading.is_packed_mxfp4``) the forward :func:`_forward`, after
     proving the kernel on the first such module's own stacks (:func:`prove`).
 
@@ -525,20 +582,13 @@ def install(model: Any) -> dict[str, Any]:
     forward that unpacks each stack per call instead, every one of them where the proof failed, so
     a packed load is always computable: transformers' own forward cannot read a packed
     parameter)."""
-    from transformers.models.gpt_oss.modeling_gpt_oss import GptOssExperts
-
-    from actuator.adapters.loading import is_packed_mxfp4
-
-    # The registered parameters, read without getattr: a parametrized stack (the expert pass's
-    # bitsandbytes 4 bits) would be decoded by the read.
     found = [
         module
         for _, module in model.named_modules()
-        if isinstance(module, GptOssExperts)
-        and all(is_packed_mxfp4(module._parameters.get(name)) for name in _PROJECTIONS)
+        if _is_mxfp4_experts(module, packed=True)
     ]
     if not found:
-        why = "The model holds no gpt-oss experts module whose expert stacks are kept in MXFP4."
+        why = "The model holds no compatible MoE experts module whose expert stacks are kept in MXFP4."
         return {"active": False, "modules": 0, "why_not": why, "dense": 0}
     first = found[0]
     why = prove({name: _operands(getattr(first, name)) for name in _PROJECTIONS})
@@ -553,18 +603,15 @@ def install(model: Any) -> dict[str, Any]:
 
 
 def install_dense(model: Any) -> int:
-    """Switch PEFT ``ParamWrapper`` adapters around dense bf16/fp16 ``GptOssExperts`` stacks on
+    """Switch PEFT ``ParamWrapper`` adapters around dense bf16/fp16 MoE experts stacks on
     CUDA to separated expert LoRA and Triton grouped GEMMs, avoiding PEFT's full-stack ``baddbmm``
     parametrization fold and ``torch._grouped_mm``'s per-expert host sync off sm_90/sm_100
     (``moe_utils.py:4386-4520``, ``moe_grouped_fp16.py:76-225``). Returns the number of parameter
     wrappers switched."""
     try:
         from peft.tuners.lora.layer import ParamWrapper
-        from transformers.models.gpt_oss.modeling_gpt_oss import GptOssExperts
     except ImportError:
         return 0
-
-    from actuator.adapters.loading import is_packed_mxfp4
 
     wrappers: list[tuple[Any, Any]] = []
     for _, module in model.named_modules():
@@ -573,18 +620,7 @@ def install_dense(model: Any) -> int:
         if getattr(module, "parameter_name", None) not in _PROJECTIONS:
             continue
         experts = module.get_base_layer()
-        if not isinstance(experts, GptOssExperts):
-            continue
-        if getattr(experts, _PACKED, None) is not None:
-            continue
-        params = [experts._parameters.get(name) for name in _PROJECTIONS]
-        if not all(
-            isinstance(p, torch.nn.Parameter)
-            and not is_packed_mxfp4(p)
-            and p.dtype in (torch.bfloat16, torch.float16)
-            and p.device.type == "cuda"
-            for p in params
-        ):
+        if not _is_mxfp4_experts(experts, packed=False):
             continue
         wrappers.append((module, experts))
     if not wrappers:
@@ -604,7 +640,7 @@ def install_dense(model: Any) -> int:
 
 
 def _dense_wrapper_forward(self: Any, x: Any, *args: Any, **kwargs: Any) -> Any:
-    """Separated-LoRA ``ParamWrapper.forward`` for a dense bf16/fp16 ``GptOssExperts`` stack:
+    """Separated-LoRA ``ParamWrapper.forward`` for a dense bf16/fp16 MoE experts stack:
     hands ``(lhs, rhs, scaling)`` on ``experts.<parameter_name>_lora`` to :func:`_forward` instead
     of materializing a dense ``baddbmm`` parametrization over all experts, delegating back to
     PEFT's own ``ParamWrapper.forward`` for multi-adapter, mixed-batch, DoRA, bias or non-CUDA
@@ -662,19 +698,44 @@ def _operands(param: Any) -> tuple[Any, Any]:
     return param.data, param.scales
 
 
+def _apply_experts_gate(module: Any, projected: Any) -> Any:
+    """Apply ``module``'s gated activation: custom ``_apply_gate`` when present, clamped
+    interleaved SwiGLU when ``alpha`` and ``limit`` are present, else ``act_fn(gate) * up``."""
+    apply_gate = getattr(module, "_apply_gate", None)
+    if callable(apply_gate):
+        return apply_gate(projected)
+    alpha = getattr(module, "alpha", None)
+    limit = getattr(module, "limit", None)
+    if alpha is not None and limit is not None:
+        gate, up = projected[..., ::2], projected[..., 1::2]
+        gate = gate.clamp(min=None, max=limit)
+        up = up.clamp(min=-limit, max=limit)
+        return (up + 1) * (gate * torch.sigmoid(gate * alpha))
+    gate, up = projected.chunk(2, dim=-1)
+    return module.act_fn(gate) * up
+
+
 def _forward(
-    self: Any, hidden_states: Any, router_indices: Any = None, routing_weights: Any = None
+    self: Any,
+    hidden_states: Any,
+    router_indices: Any = None,
+    routing_weights: Any = None,
+    *,
+    top_k_index: Any = None,
+    top_k_weights: Any = None,
 ) -> Any:
-    """An experts module's forward under :func:`install`: transformers 5.15.1's
-    ``grouped_mm_experts_forward`` (``integrations/moe.py:377-478``) step for step, each
-    projection by :func:`_project`, and the module's own gate (``_apply_gate``,
-    ``models/gpt_oss/modeling_gpt_oss.py:82-88``). ``hidden_states`` is ``(tokens, H)``,
-    ``router_indices`` and ``routing_weights`` ``(tokens, k)``, as ``GptOssMLP`` passes them
-    (``:140-146``)."""
-    num_top_k = router_indices.size(-1)
+    """An experts module's forward under :func:`install`: transformers'
+    ``grouped_mm_experts_forward`` step for step, each projection by :func:`_project`,
+    optional biases (``gate_up_proj_bias`` / ``down_proj_bias``), and the module's gated
+    activation (:func:`_apply_experts_gate`). ``hidden_states`` is ``(tokens, H)``;
+    ``router_indices`` / ``top_k_index`` and ``routing_weights`` / ``top_k_weights`` are
+    ``(tokens, k)``."""
+    indices = router_indices if router_indices is not None else top_k_index
+    r_weights = routing_weights if routing_weights is not None else top_k_weights
+    num_top_k = indices.size(-1)
     num_tokens, hidden_dim = hidden_states.shape
-    sample_weights = routing_weights.reshape(-1)
-    expert_ids, perm = torch.sort(router_indices.reshape(-1))
+    sample_weights = r_weights.reshape(-1)
+    expert_ids, perm = torch.sort(indices.reshape(-1))
     x = hidden_states[perm // num_top_k]
     weights = sample_weights[perm]
     on_gpu = expert_ids.device.type == "cuda"
@@ -683,12 +744,29 @@ def _forward(
         bins=self.num_experts, min=0, max=self.num_experts - 1,
     ).to(torch.int32)
     offsets = torch.cumsum(counts, dim=0, dtype=torch.int32)
+    sentinel_mask = None
+    if getattr(self, "_is_expert_parallel", False):
+        sentinel_mask = (expert_ids >= self.num_experts).unsqueeze(-1)
+        expert_ids.clamp_(max=self.num_experts - 1)
+        x.masked_fill_(sentinel_mask, 0.0)
 
     projected = _project(self, "gate_up_proj", x, counts, offsets)
-    projected.add_(self.gate_up_proj_bias[expert_ids])
-    projected = self._apply_gate(projected)
+    gate_up_bias = getattr(self, "gate_up_proj_bias", None)
+    if gate_up_bias is not None:
+        projected.add_(gate_up_bias[expert_ids])
+    if sentinel_mask is not None:
+        projected = projected.masked_fill(sentinel_mask, 0.0)
+    projected = _apply_experts_gate(self, projected)
     out = _project(self, "down_proj", projected, counts, offsets)
-    out.add_(self.down_proj_bias[expert_ids])
+    down_bias = getattr(self, "down_proj_bias", None)
+    if down_bias is not None:
+        out.add_(down_bias[expert_ids])
+    if sentinel_mask is not None:
+        out = out.masked_fill(sentinel_mask, 0.0)
+    if getattr(self, "has_post_expert_norm", False):
+        post_norm = getattr(self, "post_expert_norm", None)
+        if callable(post_norm):
+            out = post_norm(out)
 
     weighted = out * weights.unsqueeze(-1)
     inverse = torch.empty_like(perm)

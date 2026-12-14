@@ -20,6 +20,9 @@ export const BIND = {
   fullFinetuning: "full_finetuning",
   gpus: "gpus",
   engine: "engine",
+  fp8Training: "fp8_training",
+  qatScheme: "qat_scheme",
+  qatWarmupSteps: "qat_warmup_steps",
 } as const;
 
 /** Evolution Strategies option names bound in Advanced settings. */
@@ -86,6 +89,9 @@ const WORDS: Record<string, string> = {
   judge: "Judge model",
   export: "What to save",
   low_memory: "Low memory",
+  fp8_training: "FP8 training",
+  qat_scheme: "Quantization-aware training",
+  qat_warmup_steps: "QAT warmup steps",
   es_population: "Population size",
   es_sigma: "Noise scale (σ)",
   es_alpha: "Step size (α)",
@@ -191,6 +197,9 @@ const HELP: Record<string, string> = {
   gpus: "How many graphics cards to train on.",
   fsdp_offload: "With two or more graphics cards: keeps part of the model in the computer's memory, to fit a larger one.",
   verbose: "Prints every detail of the run in its console, instead of the short account.",
+  fp8_training: "Uses FP8 linear layers during training for faster throughput on Ada, Hopper, and Blackwell NVIDIA GPUs (tensorwise or rowwise scaling).",
+  qat_scheme: "Simulates low-bit quantization during training so a quantized export keeps higher accuracy on supported NVIDIA GPUs.",
+  qat_warmup_steps: "Number of full-precision warmup steps before quantization-aware fake-quantization activates.",
   es_population: "How many perturbed weight candidates are scored each iteration. Default 30.",
   es_sigma: "Standard deviation of the random Gaussian weight perturbations. Default 0.001.",
   es_alpha: "Update step size applied along the estimated reward direction. Left empty, defaults to σ/2.",

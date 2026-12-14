@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "count": 52,
+  "count": 55,
   "categories": [
     "sft",
     "vision",
@@ -484,6 +484,114 @@
       "hardware": "1x 16-24 GB CUDA GPU for 8,192-token training; serves 32,768 context in 12 GB VRAM (RTX 3060 12 GB, RTX 4070)",
       "path": "recipes/catalog/compress/long-context-12gb.yaml",
       "description": "Long-context 4-bit NF4 QLoRA fine-tuning paired with dynamic mixed-precision GGUF allocation that explicitly budgets weights plus 32,768-token q8_0 KV cache and runtime scratch inside 12 GB VRAM."
+    },
+    {
+      "id": "compress/moe-long-context-12gb",
+      "category": "compress",
+      "title": "Sparse MoE Long-Context Dynamic GGUF (REAP 25% Prune -> 12 GB VRAM)",
+      "model": "Qwen/Qwen3-30B-A3B",
+      "method": "compress",
+      "min_vram_gb": 12,
+      "requires_cuda": true,
+      "hardware": "1x CUDA GPU (24 GB+ recommended for REAP pruning); serves 262,144-token context in 12 GB VRAM with CPU-MoE offload",
+      "path": "recipes/catalog/compress/moe-long-context-12gb.yaml",
+      "description": "Prunes 25% of rarely used routed MoE experts via REAP, exports an Open Dynamic GGUF budgeted for 12 GB VRAM with 262,144-token q4_0 KV cache, automatic CPU-MoE offload, and assistant-dense imatrix calibration, then verifies KV-matched long-context recall at 32,768 tokens.",
+      "stages": [
+        {
+          "kind": "prune",
+          "config": {
+            "method": "reap",
+            "keep_ratio": 0.75
+          }
+        },
+        {
+          "kind": "export",
+          "config": {
+            "runtime": "gguf",
+            "target_vram": "12GB",
+            "context": 262144,
+            "kv_quant": "q4_0",
+            "cpu_moe": "auto",
+            "imatrix": true,
+            "calibration_mode": "assistant-dense"
+          }
+        },
+        {
+          "kind": "eval",
+          "config": {
+            "eval": "quantized,long-context",
+            "runtime": "gguf",
+            "kv_quant": "q4_0",
+            "context": 32768
+          }
+        }
+      ]
+    },
+    {
+      "id": "compress/blackwell-nvfp4-eagle3",
+      "category": "compress",
+      "title": "Blackwell NVFP4 QAT + vLLM NVFP4 + EAGLE-3 Speculative Draft Head",
+      "model": "Qwen/Qwen3-8B",
+      "method": "compress",
+      "min_vram_gb": 24,
+      "requires_cuda": true,
+      "hardware": "1x NVIDIA Blackwell CUDA GPU (SM100+, 24 GB+ VRAM, Linux)",
+      "path": "recipes/catalog/compress/blackwell-nvfp4-eagle3.yaml",
+      "description": "Runs native Blackwell NVFP4 quantization-aware training with a 20-step full-precision warmup, exports a vLLM NVFP4 checkpoint with FP8 KV cache, trains a SpecForge EAGLE-3 speculative draft head, and judges the result against the 16-bit reference.",
+      "stages": [
+        {
+          "kind": "train",
+          "config": {
+            "engine": "actuator",
+            "epochs": 1,
+            "qat_scheme": "nvfp4",
+            "qat_warmup_steps": 20,
+            "export_mode": "merged"
+          }
+        },
+        {
+          "kind": "export",
+          "config": {
+            "runtime": "vllm",
+            "scheme": "NVFP4",
+            "kv_quant": "fp8"
+          }
+        },
+        {
+          "kind": "draft_head",
+          "config": {
+            "method": "eagle3"
+          }
+        },
+        {
+          "kind": "eval",
+          "config": {
+            "eval": "quantized",
+            "runtime": "vllm",
+            "kv_quant": "fp8"
+          }
+        }
+      ]
+    },
+    {
+      "id": "compress/speculative-speedup",
+      "category": "compress",
+      "title": "Zero-Quantization Speculative Speedup (EAGLE-3 Draft Head)",
+      "model": "Qwen/Qwen3-8B",
+      "method": "compress",
+      "min_vram_gb": 24,
+      "requires_cuda": true,
+      "hardware": "1x 24 GB+ Linux CUDA GPU (SpecForge speculative add-on)",
+      "path": "recipes/catalog/compress/speculative-speedup.yaml",
+      "description": "Keeps your 16-bit or FP8 model weights untouched while training a SpecForge EAGLE-3 speculative draft head and emitting ready-to-run SGLang, vLLM, and llama-server launch commands.",
+      "stages": [
+        {
+          "kind": "draft_head",
+          "config": {
+            "method": "eagle3"
+          }
+        }
+      ]
     },
     {
       "id": "preference/simpo-qwen3-8b-qlora",

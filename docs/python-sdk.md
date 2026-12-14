@@ -128,6 +128,36 @@ pruned_gguf = actuator.compress(
     max_kld=0.05,
 )  # alias: actuator.compress_gguf(...)
 
+# Training-free EoRA quality recovery on a dense compressed-tensors checkpoint
+recovered = actuator.compress_recover(
+    "runs/qwen3-8b-vllm",
+    against="Qwen/Qwen3-8B",
+    out="runs/qwen3-8b-eora",
+    rank=64,
+    calibration_data="cal.jsonl",
+)
+
+# SpecForge EAGLE-3 / MTP speculative draft head (isolated Linux CUDA `speculative` add-on)
+draft = actuator.compress_draft_head(
+    "Qwen/Qwen3-8B",
+    out="runs/qwen3-8b-eagle3",
+    data="train.jsonl",
+    method="eagle3",            # "eagle3" | "mtp"
+    steps=200,
+)
+
+# Autonomous Optuna Pareto search over dynamic GGUF + KV + CPU-MoE
+best_quant = actuator.compress_search(
+    "Qwen/Qwen3-8B",
+    target_vram="12GB",
+    out="runs/qwen3-8b-search",
+    context=32768,
+    data="cal.jsonl",
+    eval_data="eval.jsonl",
+    trials=8,
+    max_kld=0.05,
+)
+
 # Pre-load compatibility check (zero-torch, before downloading or loading weights)
 compat = actuator.check_compatibility(
     "compress/local-agent-8gb",  # accepts block name list, pipeline/recipe dict, or format="gguf" kwargs
@@ -162,15 +192,15 @@ Key endpoints (full OpenAPI specification in [docs/api/job-api-v0.yaml](api/job-
 - `POST /v0/train/preview` — In-process recipe, memory-fit, and block-compatibility preview, without training
 - `POST /v0/validate` — Validate a training recipe or multi-stage compression pipeline (compatibility, stage order, and hardware checks) in-process
 - `POST /v0/uploads` — Binary `multipart/form-data` file upload (JSONL, CSV, Parquet, PDF, DOCX)
-- `POST /v0/jobs` — Start an isolated GPU training, compression pipeline (`pipeline`), transform (`compress-rotate`, `compress-prune`), export, or eval job
+- `POST /v0/jobs` — Start an isolated GPU training, compression pipeline (`pipeline`), transform (`compress-rotate`, `compress-prune`, `compress-recover`, `compress-draft-head`, `compress-search`), export, or eval job
 - `GET /v0/events` & `GET /v0/jobs/{id}/stream` — Real-time SSE stream of metrics, logs, and status
 - `GET /v0/jobs/{id}/documents` & `GET /v0/jobs/{id}/explain` — Digest-verified receipts (`quantized.json`, pipeline receipts) and structured Verdict JSON
-- `GET /v0/jobs/{id}/quality` — Digest-verified GGUF comparison metrics (`kld_mean`, `delta_ppl`, `top_token_agreement`, `fit`, `vocab_trimmed`) for any finished export or recipe GGUF
+- `GET /v0/jobs/{id}/quality` — Digest-verified GGUF comparison metrics (`kld_mean`, `delta_ppl`, `top_token_agreement`, `fit`, `vocab_trimmed`, `long_context_recall`, `agent_verdict`) for any finished export or recipe GGUF
 - `GET /v0/jobs/{id}/artifact` — Download a finished export: its one GGUF file as it is, or its folder as one `.zip` streamed as it is made; sent whole, with no `Range` requests
 - `POST /v0/jobs/{id}/artifact/ticket` — A single-use link to that download, good for 60 seconds, for a browser that cannot send the server's key (the key never goes into an address)
 - `GET /v0/settings` & `POST /v0/settings` — Read or update server settings (`offline`, `models_folder`, `runs_folder`, `allow_abliteration`, `allow_vocab_trim`)
 - `POST /v0/chat/stream` and `POST /v0/chat/compare/stream` — Streaming SSE chat, and Compare Chat (trained beside original)
-- `POST /v0/addons/{name}/install` — Install an add-on (the Training Engine, Model Merging, Refusal Removal, vLLM Quantization, vLLM, ...) with live SSE progress
+- `POST /v0/addons/{name}/install` — Install an add-on (the Training Engine, Model Merging, Refusal Removal, vLLM Quantization, Speculative Draft Head, vLLM, ...) with live SSE progress
 - `GET /v0/doctor` — Hardware, VRAM, and installed extras report
 
 ---

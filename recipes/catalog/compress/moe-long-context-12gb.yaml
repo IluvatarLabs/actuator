@@ -1,0 +1,27 @@
+# Sparse MoE compression for long-context serving in 12 GB VRAM:
+# REAP expert pruning -> Open Dynamic GGUF with CPU-MoE offload and q4_0 KV cache
+# -> KV-matched long-context quantized verdict.
+# Run with disjoint calibration and held-out evaluation files:
+#   actuator run recipes/catalog/compress/moe-long-context-12gb.yaml \
+#     --data cal.jsonl --eval-data eval.jsonl --out runs/moe-long-context-12gb
+name: moe-long-context-12gb
+model: Qwen/Qwen3-30B-A3B
+calibration_data: null
+eval_data: null
+stages:
+  - kind: prune
+    method: reap
+    keep_ratio: 0.75
+  - kind: export
+    runtime: gguf
+    target_vram: 12GB
+    context: 262144
+    kv_quant: q4_0
+    cpu_moe: auto
+    imatrix: true
+    calibration_mode: assistant-dense
+  - kind: eval
+    eval: quantized,long-context
+    runtime: gguf
+    kv_quant: q4_0
+    context: 32768

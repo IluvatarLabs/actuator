@@ -21,7 +21,7 @@ export type Target = "gguf" | "mlx" | "vllm";
 
 /** A step a person can add, in the order a pipeline runs them by default. `merge` comes first
  * where the model is a run that kept a LoRA adapter: every later step works on full weights. */
-export type StepKind = "merge" | "rotate" | "prune" | "shrink" | "check";
+export type StepKind = "merge" | "rotate" | "prune" | "shrink" | "recover" | "draft_head" | "check";
 
 export interface Step {
   id: string;
@@ -67,6 +67,14 @@ export const STEP_WORDS: Record<StepKind, { title: string; about: string }> = {
     about: "For mixture-of-experts models: drops the experts your examples use least (REAP), so the model is smaller before it is shrunk.",
   },
   shrink: { title: "Shrink", about: "" },
+  recover: {
+    title: "Recover Quality (EoRA)",
+    about: "Fits a lightweight low-rank adapter to recover accuracy lost during vLLM quantization, with no gradient training.",
+  },
+  draft_head: {
+    title: "Speed Up Generation (Draft Head)",
+    about: "Trains a speculative decoding draft head (EAGLE-3 or MTP) against the final weights for faster generation on Linux CUDA.",
+  },
   check: {
     title: "Check how close it stays",
     about: "Compares the smaller copy with the full model on the examples it is checked on: the next token each picks, the first tokens of each reply, and whether replies come out blank, repeating or unreadable.",
@@ -82,6 +90,8 @@ const STAGE_KEYS: Record<string, string[]> = {
   gguf: ["quant", "target_vram", "max_kld", "context", "kv_quant", "cpu_moe", "imatrix", "calibration_mode", "calibration_mix", "no_nextn", "mtp"],
   mlx: ["mlx_method", "q_bits", "q_mode", "q_group_size", "quant_predicate", "target_bpw", "dwq_cache_targets"],
   vllm: ["scheme", "algorithm", "pre_transform", "kv_quant", "calibration_mode"],
+  recover: ["method", "rank", "max_samples", "tikhonov", "max_seq_len"],
+  draft_head: ["method", "epochs", "steps", "gguf_out", "draft_arch"],
   check: ["kv_quant", "context", "cpu_moe", "strict_gate"],
 };
 
@@ -93,6 +103,8 @@ export function optionKind(step: Step): string | null {
   if (step.kind === "merge") return null;
   if (step.kind === "rotate") return "compress-rotate";
   if (step.kind === "prune") return "compress-prune";
+  if (step.kind === "recover") return "compress-recover";
+  if (step.kind === "draft_head") return "compress-draft-head";
   if (step.kind === "check") return "eval";
   return "export";
 }
@@ -111,6 +123,8 @@ export const SIMPLE_KEYS: Record<string, string[]> = {
   vllm: ["scheme"],
   rotate: [],
   prune: ["keep_ratio"],
+  recover: ["method", "rank"],
+  draft_head: ["method"],
   check: [],
 };
 
@@ -149,10 +163,12 @@ export function targetBlocked(target: Target, doctor: DoctorReport | null): stri
 }
 
 /** The add-on a step runs in, where it needs one: llm-compressor's own environment for a vLLM
- * shrink, a rotation or an expert pruning; vLLM itself for the check of a copy made for vLLM (the
- * last shrink before it, as `stageOf` names the check's runtime). */
+ * shrink, a rotation, an expert pruning, or EoRA recovery; SpecForge's isolated Linux CUDA
+ * environment for a speculative draft head; vLLM itself for the check of a copy made for vLLM
+ * (the last shrink before it, as `stageOf` names the check's runtime). */
 export function stepAddon(step: Step, steps: Step[] = []): string | null {
-  if (step.kind === "rotate" || step.kind === "prune") return "vllm-export";
+  if (step.kind === "rotate" || step.kind === "prune" || step.kind === "recover") return "vllm-export";
+  if (step.kind === "draft_head") return "speculative";
   if (step.kind === "shrink" && step.target === "vllm") return "vllm-export";
   if (step.kind === "check") {
     const at = steps.findIndex((s) => s.id === step.id);
@@ -160,6 +176,46 @@ export function stepAddon(step: Step, steps: Step[] = []): string | null {
     if ((shrink?.target ?? null) === "vllm") return "vllm";
   }
   return null;
+}
+
+/** The first add-on a catalog recipe's raw stages need that is not installed yet (handles recipes
+ * that include stages like `train` outside the step editor). */
+export function recipeMissingAddon(
+  stages: { kind: string; config: Record<string, unknown> }[],
+  addons: AddonInfo[],
+  doctor?: DoctorReport | null,
+): AddonInfo | null {
+  let firstInstallable: AddonInfo | null = null;
+  let lastRuntime: string | null = null;
+  for (const stage of stages) {
+    const k = stage.kind;
+    const cfg = stage.config || {};
+    let name: string | null = null;
+    if (k === "rotate" || k === "prune") {
+      name = "vllm-export";
+      lastRuntime = null;
+    } else if (k === "recover") {
+      name = "vllm-export";
+    } else if (k === "draft_head") {
+      name = "speculative";
+    } else if (k === "export") {
+      lastRuntime = typeof cfg.runtime === "string" ? cfg.runtime : "gguf";
+      if (lastRuntime === "vllm") name = "vllm-export";
+    } else if (k === "eval") {
+      const rt = typeof cfg.runtime === "string" && cfg.runtime !== "auto" ? cfg.runtime : lastRuntime;
+      if (rt === "vllm") name = "vllm";
+    } else {
+      lastRuntime = null;
+    }
+    const addon = name ? addons.find((a) => a.name === name) ?? null : null;
+    if (!addon || addon.installed) continue;
+    if (addon.available === false) return addon;
+    if (k === "export" && doctor && (lastRuntime === "gguf" || lastRuntime === "mlx" || lastRuntime === "vllm") && targetBlocked(lastRuntime, doctor)) {
+      continue;
+    }
+    if (!firstInstallable) firstInstallable = addon;
+  }
+  return firstInstallable;
 }
 
 /** The first add-on these steps need that is not installed yet: an unavailable add-on takes
@@ -243,6 +299,8 @@ export function shrinkStep(target: Target, doctor: DoctorReport | null, tuned: b
 export function newStep(kind: StepKind, doctor: DoctorReport | null, tuned: boolean, target?: Target): Step {
   if (kind === "shrink") return shrinkStep(target ?? defaultTarget(doctor), doctor, tuned);
   if (kind === "prune") return { id: stepId(), kind, values: { keep_ratio: 0.75 } };
+  if (kind === "recover") return { id: stepId(), kind, values: { method: "eora", rank: 64 } };
+  if (kind === "draft_head") return { id: stepId(), kind, values: { method: "eagle3" } };
   return { id: stepId(), kind, values: {} };
 }
 
@@ -266,16 +324,27 @@ export function stepsOf(stages: { kind: string; config: Record<string, unknown> 
   const out: Step[] = [];
   for (const s of stages) {
     // Whether the shrink compares by itself is the steps' to say (`stageOf`), not a setting carried over.
-    const { runtime, eval: _e, no_judge: _j, ...rest } = s.config;
-    void [_e, _j];
+    const { runtime, eval: evalSpec, no_judge: _j, ...rest } = s.config;
+    void _j;
     if (s.kind === "export" && (runtime === "gguf" || runtime === "mlx" || runtime === "vllm" || runtime === undefined))
       out.push({ id: stepId(), kind: "shrink", target: (runtime as Target | undefined) ?? "gguf", values: rest });
     else if (s.kind === "eval") {
       const allowed = new Set(STAGE_KEYS.check);
-      const values = Object.fromEntries(Object.entries(rest).filter(([k]) => allowed.has(k)));
+      const values: Record<string, unknown> = Object.fromEntries(Object.entries(rest).filter(([k]) => allowed.has(k)));
+      if (typeof evalSpec === "string" && evalSpec.trim()) values.eval = evalSpec.trim();
+      else if (Array.isArray(evalSpec) && evalSpec.length > 0) {
+        const joined = evalSpec.map((item) => String(item).trim()).filter(Boolean).join(",");
+        if (joined) values.eval = joined;
+      }
       out.push({ id: stepId(), kind: "check", values });
-    }
-    else if (s.kind === "rotate" || s.kind === "prune") out.push({ id: stepId(), kind: s.kind, values: rest });
+    } else if (s.kind === "recover") {
+      const { calibration_samples, ...other } = rest;
+      const values =
+        calibration_samples !== undefined && other.max_samples === undefined
+          ? { ...other, max_samples: calibration_samples }
+          : other;
+      out.push({ id: stepId(), kind: "recover", values });
+    } else if (s.kind === "rotate" || s.kind === "prune" || s.kind === "draft_head") out.push({ id: stepId(), kind: s.kind, values: rest });
     else if (s.kind === "merge" && (rest.mode === undefined || rest.mode === "adapter")) out.push({ id: stepId(), kind: "merge", values: {} });
     else return null;
   }
@@ -310,7 +379,13 @@ export function stageOf(step: Step, steps: Step[]): Record<string, unknown> {
     if ((step.target ?? "gguf") === "gguf" && next?.kind === "check" && step.values.no_judge === undefined) out.no_judge = true;
   } else if (step.kind === "check") {
     out.kind = "eval";
-    out.eval = "quantized";
+    const evalSpec = step.values.eval;
+    out.eval =
+      typeof evalSpec === "string" && evalSpec.trim()
+        ? evalSpec.trim()
+        : Array.isArray(evalSpec) && evalSpec.length > 0
+          ? evalSpec.map((item) => String(item).trim()).filter(Boolean).join(",") || "quantized"
+          : "quantized";
     const shrink = [...steps.slice(0, at)].reverse().find((s) => s.kind === "shrink");
     if (shrink) {
       out.runtime = shrink.target ?? "gguf";
@@ -319,8 +394,14 @@ export function stageOf(step: Step, steps: Step[]): Record<string, unknown> {
     }
   } else out.kind = step.kind;
   for (const key of stageKeys(step)) {
-    const v = step.values[key];
-    if (v !== undefined && v !== null && v !== "") out[key] = stageValue(key, v);
+    const v =
+      step.kind === "recover" && key === "max_samples" && step.values.max_samples === undefined
+        ? step.values.calibration_samples
+        : step.values[key];
+    if (v !== undefined && v !== null && v !== "") {
+      const outKey = step.kind === "recover" && key === "max_samples" ? "calibration_samples" : key;
+      out[outKey] = stageValue(key, v);
+    }
   }
   return out;
 }
@@ -365,7 +446,7 @@ export function recipeName(model: string): string {
 /** Whether a step reads examples to tune the shrink (an importance matrix, a calibrated method),
  * so the examples it learns from are asked for. */
 export function stepTunes(step: Step): boolean {
-  if (step.kind === "prune") return true;
+  if (step.kind === "prune" || step.kind === "recover" || step.kind === "draft_head") return true;
   if (step.kind !== "shrink") return false;
   if (step.target === "gguf") return step.values.imatrix === true;
   if (step.target === "mlx") return ["dwq", "gptq", "awq", "dynamic-quant"].includes(String(step.values.mlx_method ?? "convert"));
@@ -385,6 +466,8 @@ export function stageTitle(stage: Pick<PipelineStage, "kind" | "config">): strin
   if (stage.kind === "eval") return STEP_WORDS.check.title;
   if (stage.kind === "rotate") return STEP_WORDS.rotate.title;
   if (stage.kind === "prune") return STEP_WORDS.prune.title;
+  if (stage.kind === "recover") return STEP_WORDS.recover.title;
+  if (stage.kind === "draft_head") return STEP_WORDS.draft_head.title;
   if (stage.kind === "train") return "Train";
   if (stage.kind === "merge") return STEP_WORDS.merge.title;
   if (stage.kind === "surgery") return "Remove refusals";
@@ -414,6 +497,19 @@ export function stageDetail(stage: Pick<PipelineStage, "kind" | "config">): stri
     parts.push(`keep ${Math.round(c.keep_ratio * 100)}% of experts`);
   } else if (stage.kind === "rotate" && Array.isArray(c.rotations)) {
     parts.push(c.rotations.join(" and ").toUpperCase());
+  } else if (stage.kind === "recover") {
+    if (typeof c.rank === "number") parts.push(`rank ${c.rank}`);
+  } else if (stage.kind === "draft_head") {
+    if (c.method === "eagle3") parts.push("EAGLE-3");
+    else if (c.method === "mtp") parts.push("MTP");
+    else if (typeof c.method === "string") parts.push(c.method.toUpperCase());
+  } else if (stage.kind === "train") {
+    if (typeof c.qat_scheme === "string") parts.push(`${c.qat_scheme.toUpperCase()} QAT`);
+    if (typeof c.qat_warmup_steps === "number" && c.qat_warmup_steps > 0) parts.push(`${c.qat_warmup_steps}-step warmup`);
+  } else if (stage.kind === "eval") {
+    if (typeof c.eval === "string" && c.eval.includes("long-context")) parts.push("long-context recall");
+    if (typeof c.context === "number") parts.push(`${c.context.toLocaleString()}-token context`);
+    if (c.kv_quant) parts.push(`conversation memory at ${kvWords(c.kv_quant)}`);
   }
   return parts.join(" · ");
 }
@@ -512,7 +608,7 @@ export function judgesCopy(job: JobSummary): boolean {
   if (job.kind !== "eval") return false;
   const asked = (job.request || {}).eval;
   const list = Array.isArray(asked) ? asked : typeof asked === "string" ? asked.split(",") : [];
-  return list.some((v) => String(v).trim() === "quantized");
+  return list.some((v) => ["quantized", "long-context", "agent-env"].includes(String(v).trim().toLowerCase()));
 }
 
 /** The pipeline a job is or carries on: itself, or for a Resume the pipeline it resumed (followed
@@ -545,6 +641,8 @@ const BLOCK_WORDS: Record<string, string> = {
   "export-torchao": "The torchao shrink",
   rotate: "Rotating the weights",
   prune: "Removing experts",
+  "recover-eora": "Recovering quality (EoRA)",
+  "draft-head": "Training the draft head",
   "eval-quantized": "The check",
   train: "Training",
   merge: "Merging",
@@ -556,6 +654,7 @@ const KIND_WORDS: Record<string, string> = {
   mlx: "an MLX model",
   "compressed-tensors": "a vLLM checkpoint",
   torchao: "a torchao checkpoint",
+  "draft-head": "a draft head",
   "hf-16bit": "the full-size model",
   "peft-adapter": "an adapter",
 };
@@ -577,7 +676,12 @@ export function issueWords(issue: { code: string; block: string; message: string
     case "calibration_eval_overlap":
       return "The examples it is checked on are the ones it is tuned on, so the check would not be fair: choose different ones.";
     case "check_before_shrink":
-      return "The check compares the smaller copy with the full model, so it comes after the shrink.";
+      return "The check compares the smaller copy with the full model, so it comes after the shrink or draft head.";
+    case "mutation_after_draft_head":
+      return "Training the draft head runs after all weight changes: move it after the shrink (only the check may follow).";
+    case "mutation_after_eora":
+    case "mutation_after_recover":
+      return "Quality recovery (EoRA) is bound to the final quantized weights: move it after the shrink (only a draft head or check may follow).";
     case "unmerged_adapter":
       return "This run kept what it learned as an adapter beside the original model, so it is merged into the model before anything else.";
     case "prune_requires_moe":

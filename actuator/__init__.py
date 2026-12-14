@@ -43,9 +43,12 @@ __all__ = [
     "attach_control",
     "check_compatibility",
     "compress",
+    "compress_draft_head",
     "compress_gguf",
     "compress_prune",
+    "compress_recover",
     "compress_rotate",
+    "compress_search",
     "detect_local_clis",
     "diff",
     "eval",
@@ -1126,6 +1129,106 @@ def compress_prune(
         else ()
     )
     return ExportResult(path=out_path, format=f"pruned-{method}", files=files, exit_code=code)
+
+
+def compress_recover(
+    quantized: str | Path,
+    *,
+    against: str | Path,
+    out: str | Path,
+    method: str = "eora",
+    rank: int = 64,
+    tikhonov: float = 1e-4,
+    calibration_data: str | Path | None = None,
+    max_samples: int = 64,
+    max_seq_len: int = 1024,
+    export_anyway: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Build a training-free EoRA recovery LoRA adapter for a dense ``compressed-tensors`` model."""
+    from actuator.compress.eora import recover_eora
+
+    return recover_eora(
+        quantized,
+        against=against,
+        out=out,
+        method=method,
+        rank=rank,
+        tikhonov=tikhonov,
+        calibration_data=calibration_data,
+        max_samples=max_samples,
+        max_seq_len=max_seq_len,
+        export_anyway=export_anyway,
+        dry_run=dry_run,
+    )
+
+
+def compress_draft_head(
+    target_model: str | Path,
+    *,
+    out: str | Path,
+    data: str | Path | None = None,
+    method: str = "eagle3",
+    steps: int | None = None,
+    epochs: int | None = None,
+    gguf_out: str | Path | None = None,
+    draft_arch: str | None = None,
+    sglang_url: str | None = None,
+    mooncake_url: str | None = None,
+    mooncake_master: str | None = None,
+    export_anyway: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Train and export a speculative draft head (EAGLE-3 or MTP) via isolated SpecForge."""
+    from actuator.compress.draft_head import train_draft_head
+
+    return train_draft_head(
+        target_model,
+        data=data,
+        out=out,
+        method=method,
+        steps=steps,
+        epochs=epochs,
+        gguf_out=gguf_out,
+        draft_arch=draft_arch,
+        sglang_url=sglang_url,
+        mooncake_url=mooncake_url,
+        mooncake_master=mooncake_master,
+        export_anyway=export_anyway,
+        dry_run=dry_run,
+    )
+
+
+def compress_search(
+    model: str | Path,
+    *,
+    target_vram: str | int,
+    out: str | Path,
+    context: int = 32768,
+    data: str | Path | None = None,
+    eval_data: str | Path | None = None,
+    trials: int = 8,
+    max_kld: float | None = None,
+    seed: int = 42,
+    export_anyway: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Run an Optuna multi-objective Pareto search over dynamic GGUF + KV + CPU-MoE configs."""
+    from actuator.compress.quant_search import search_quant_config
+
+    return search_quant_config(
+        model,
+        target_vram=target_vram,
+        out=out,
+        context=context,
+        data=data,
+        eval_data=eval_data,
+        trials=trials,
+        max_kld=max_kld,
+        seed=seed,
+        export_anyway=export_anyway,
+        dry_run=dry_run,
+    )
 
 
 def run_pipeline(

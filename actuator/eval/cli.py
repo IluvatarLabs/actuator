@@ -60,7 +60,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="SPEC",
         dest="evals",
         help=(
-            "what to judge it on: quantized (cross-runtime quantized verdict against --against), "
+            "what to judge it on: quantized (cross-runtime quantized verdict against --against; "
+            "combine with long-context and/or agent-env, e.g. quantized,long-context,agent-env), "
             "heldout (your rows, with --data), safety (paired 2x2 refusal + over-refusal audit), "
             "epistemic (abstention + MCQ calibration), a probe pack (format-invariants, refusals, ...) "
             "or lm-eval:<task>; repeat or comma-separate for several"
@@ -268,6 +269,44 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         metavar="N",
         help="with --eval quantized: maximum prompts for greedy rollout comparison (default 16)",
     )
+    parser.add_argument(
+        "--long-context-lengths",
+        default=None,
+        metavar="LENGTHS",
+        help=(
+            "with --eval quantized,long-context: comma-separated context lengths for KV-matched "
+            "passkey recall (default: 4096,8192,16384,32768; up to 262144 when --context allows)"
+        ),
+    )
+    parser.add_argument(
+        "--needles-per-length",
+        type=int,
+        default=3,
+        metavar="N",
+        help="with --eval quantized,long-context: passkey needles evaluated per context length (default 3)",
+    )
+    parser.add_argument(
+        "--agent-envs",
+        default=None,
+        metavar="ENVS",
+        help=(
+            "with --eval quantized,agent-env: comma-separated starter verifier environments "
+            "(default: json-schema,format-follow; e.g. json-schema,format-follow,python-exec)"
+        ),
+    )
+    parser.add_argument(
+        "--max-agent-tasks",
+        type=int,
+        default=None,
+        metavar="N",
+        help="with --eval quantized,agent-env: optional cap on tasks evaluated per environment",
+    )
+    parser.add_argument(
+        "--adapter",
+        default=None,
+        metavar="DIR",
+        help="with --eval quantized (vLLM): optional PEFT/EoRA recovery adapter directory applied to the quantized artifact",
+    )
     parser.add_argument("--json", action="store_true", help="print the evaluator's whole report")
 
 
@@ -299,10 +338,52 @@ def _flatten_evals(raw_evals: list[str]) -> list[str]:
     return out
 
 
-def _judge_quantized(args: argparse.Namespace) -> int:
+_QUANTIZED_EXTRAS = frozenset({"long-context", "agent-env"})
+
+
+def _parse_long_context_lengths(raw: str | None) -> tuple[int, ...] | None:
+    if raw is None:
+        return None
+    parts = [part.strip() for part in str(raw).split(",") if part.strip()]
+    if not parts:
+        raise ActuatorRefusal(
+            "--long-context-lengths requires a comma-separated list of positive integers "
+            "(for example 4096,16384,32768)."
+        )
+    parsed: list[int] = []
+    for part in parts:
+        try:
+            value = int(part)
+        except ValueError as exc:
+            raise ActuatorRefusal(
+                f"--long-context-lengths expects integers, got {part!r}."
+            ) from exc
+        parsed.append(value)
+    return tuple(parsed)
+
+
+def _parse_agent_envs(raw: str | None) -> tuple[str, ...] | None:
+    if raw is None:
+        return None
+    parts = [part.strip() for part in str(raw).split(",") if part.strip()]
+    if not parts:
+        raise ActuatorRefusal(
+            "--agent-envs requires at least one environment name (for example json-schema,format-follow)."
+        )
+    return tuple(parts)
+
+
+def _judge_quantized(
+    args: argparse.Namespace,
+    *,
+    run_kld: bool = True,
+    long_context: bool = False,
+    agent_eval: bool = False,
+) -> int:
     from actuator.actuators import quantize
     from actuator.cli._main import EXIT_OK, comparison_line, verdict_item
     from actuator.eval.quantized import judge_artifact
+    from actuator.eval.quantized_longctx import resolve_agent_envs, resolve_long_context_lengths
     from actuator.recipes import compat
 
     if args.against is None or args.out is None:
@@ -329,8 +410,8 @@ def _judge_quantized(args: argparse.Namespace) -> int:
         verb = "is" if len(unsupported) == 1 else "are"
         raise ActuatorRefusal(
             f"With --eval quantized, {names} {verb} not supported (use --runtime, --kv-quant, "
-            f"--context, --rollout-tokens, and --max-rollout-prompts instead). Drop {names}. "
-            f"Nothing was judged.",
+            f"--context, --rollout-tokens, --max-rollout-prompts, --long-context-lengths, "
+            f"and --agent-envs instead). Drop {names}. Nothing was judged.",
             code="setting_unknown",
             facts={"settings": unsupported},
         )
@@ -354,6 +435,15 @@ def _judge_quantized(args: argparse.Namespace) -> int:
     eval_data = getattr(args, "data", None)
     rollout_tokens = int(getattr(args, "rollout_tokens", 32) or 32)
     max_rollout_prompts = int(getattr(args, "max_rollout_prompts", 16) or 16)
+    lc_lengths = _parse_long_context_lengths(getattr(args, "long_context_lengths", None))
+    needles_per_length = int(getattr(args, "needles_per_length", 3) or 3)
+    agent_envs = _parse_agent_envs(getattr(args, "agent_envs", None))
+    max_agent_tasks = getattr(args, "max_agent_tasks", None)
+
+    if long_context:
+        lc_lengths = resolve_long_context_lengths(lc_lengths, max_context=context)
+    if agent_eval:
+        agent_envs = resolve_agent_envs(agent_envs)
 
     traits = compat.inspect_model_traits(resolved_artifact, allow_hub=True)
     report = compat.validate_block(
@@ -420,6 +510,14 @@ def _judge_quantized(args: argparse.Namespace) -> int:
                 rollout_tokens=rollout_tokens,
                 max_rollout_prompts=max_rollout_prompts,
                 verbose=not json_mode,
+                run_kld=run_kld,
+                long_context=long_context,
+                long_context_lengths=lc_lengths,
+                needles_per_length=needles_per_length,
+                agent_eval=agent_eval,
+                agent_envs=agent_envs,
+                max_agent_tasks=max_agent_tasks,
+                adapter_path=getattr(args, "adapter", None),
             )
         finally:
             if merging is not None:
@@ -432,6 +530,28 @@ def _judge_quantized(args: argparse.Namespace) -> int:
             warnings = [str(w) for w in (sanity.get("warnings") or ()) if str(w).strip()]
             failed_sanity.append((str(entry.get("file") or raw_artifact), warnings))
 
+    agent_regressions: list[str] = []
+    agent_doc = doc.get("agent_verdict")
+    if isinstance(agent_doc, dict):
+        tc_schema = (agent_doc.get("tool_call_json") or {}).get("schema_adherence") or {}
+        if (
+            isinstance(tc_schema, dict)
+            and tc_schema.get("quant_passed", 0) < tc_schema.get("ref_passed", 0)
+            and float(tc_schema.get("p_one_sided", 1.0)) <= 0.05
+        ):
+            agent_regressions.append(
+                f"tool-call schema adherence regressed ({tc_schema['ref_passed']}->{tc_schema['quant_passed']}/{tc_schema['total']}, p={tc_schema['p_value']:.4g})"
+            )
+        for env_name, env_stats in (agent_doc.get("envs") or {}).items():
+            if (
+                isinstance(env_stats, dict)
+                and env_stats.get("quant_passed", 0) < env_stats.get("ref_passed", 0)
+                and float(env_stats.get("p_one_sided", 1.0)) <= 0.05
+            ):
+                agent_regressions.append(
+                    f"env:{env_name} regressed ({env_stats['ref_passed']}->{env_stats['quant_passed']}/{env_stats['total']}, p={env_stats['p_value']:.4g})"
+                )
+
     if json_mode:
         print(json.dumps(doc, indent=2, allow_nan=False))
     else:
@@ -440,20 +560,72 @@ def _judge_quantized(args: argparse.Namespace) -> int:
             item = verdict_item(doc, entry)
             head = f"{item['file']} ({item.get('type') or doc.get('runtime', runtime)})"
             print("  " + ", ".join(part for part in (head, comparison_line(item)) if part))
+        lc_doc = doc.get("long_context_recall")
+        if isinstance(lc_doc, dict):
+            ref_part = (
+                f" (ref {lc_doc['reference_overall_recall']:.1%})"
+                if isinstance(lc_doc.get("reference_overall_recall"), (int, float))
+                else ""
+            )
+            print(
+                f"  long-context recall: {lc_doc.get('overall_passed', 0)}/{lc_doc.get('overall_total', 0)} "
+                f"({float(lc_doc.get('overall_recall', 0.0)):.1%}){ref_part}"
+            )
+            for row in lc_doc.get("lengths") or ():
+                if isinstance(row, dict):
+                    tps_parts: list[str] = []
+                    if isinstance(row.get("prompt_tok_s"), (int, float)):
+                        tps_parts.append(f"prefill {row['prompt_tok_s']:.1f} tok/s")
+                    if isinstance(row.get("gen_tok_s"), (int, float)):
+                        tps_parts.append(f"decode {row['gen_tok_s']:.1f} tok/s")
+                    if not tps_parts and isinstance(row.get("end_to_end_tok_s"), (int, float)):
+                        tps_parts.append(f"end-to-end {row['end_to_end_tok_s']:.1f} tok/s")
+                    tok_note = ""
+                    if isinstance(row.get("actual_prompt_tokens"), int):
+                        tok_note = f" [actual {row['actual_prompt_tokens']:,} tok]"
+                    elif row.get("tokens_measured") is False:
+                        tok_note = " [estimated tok]"
+                    tps_str = f" ({', '.join(tps_parts)})" if tps_parts else ""
+                    print(
+                        f"    ctx {row['context']:,}{tok_note}: {row['passed']}/{row['total']} "
+                        f"({float(row['recall']):.1%}){tps_str}"
+                    )
+        if isinstance(agent_doc, dict):
+            tc = agent_doc.get("tool_call_json") or {}
+            if isinstance(tc, dict) and tc.get("total"):
+                print(
+                    f"  agent tool-call JSON: valid {float(tc.get('ref_valid_json_rate', 0.0)):.1%} -> "
+                    f"{float(tc.get('quant_valid_json_rate', 0.0)):.1%} (p={float(tc.get('valid_json_p_value', 1.0)):.4g}), "
+                    f"schema {float(tc.get('ref_schema_adherence_rate', 0.0)):.1%} -> "
+                    f"{float(tc.get('quant_schema_adherence_rate', 0.0)):.1%} (p={float(tc.get('schema_adherence_p_value', 1.0)):.4g})"
+                )
+            for env_name, env_stats in (agent_doc.get("envs") or {}).items():
+                if isinstance(env_stats, dict):
+                    print(
+                        f"  agent env:{env_name}: {env_stats['ref_passed']}/{env_stats['total']} -> "
+                        f"{env_stats['quant_passed']}/{env_stats['total']} "
+                        f"(delta {float(env_stats['delta']):+.1%}, p={float(env_stats['p_value']):.4g})"
+                    )
         print(f"  wrote {Path(args.out) / 'quantized.json'}")
 
-    if strict_gate and failed_sanity:
-        details = "; ".join(
-            f"{name}: {', '.join(warns) if warns else 'generation sanity check failed'}"
-            for name, warns in failed_sanity
-        )
+    if strict_gate and (failed_sanity or agent_regressions):
+        parts: list[str] = []
+        if failed_sanity:
+            details = "; ".join(
+                f"{name}: {', '.join(warns) if warns else 'generation sanity check failed'}"
+                for name, warns in failed_sanity
+            )
+            parts.append(f"quantized rollout sanity check failed ({details})")
+        if agent_regressions:
+            parts.append("paired agent-env regression (" + "; ".join(agent_regressions) + ")")
         raise ActuatorRefusal(
-            f"Strict gate blocked export: quantized rollout sanity check failed ({details}).",
+            f"Strict gate blocked export: {'; '.join(parts)}.",
             code="refused",
             facts={
                 "strict_gate": True,
                 "failed_files": [name for name, _ in failed_sanity],
                 "warnings": [w for _, warns in failed_sanity for w in warns],
+                "agent_regressions": agent_regressions,
             },
         )
     return EXIT_OK
@@ -493,19 +665,29 @@ def _run_eval(args: argparse.Namespace) -> int:
                 "with --data), safety, epistemic, a probe pack (format-invariants, refusals), "
                 "lm-eval:<task>, --behavioral-pack/--prompts, or --redteam. Nothing was scored."
             )
-    if "quantized" in args.evals:
-        others = [spec for spec in args.evals if spec != "quantized"]
+    want_quantized_family = "quantized" in args.evals or any(
+        spec in _QUANTIZED_EXTRAS for spec in args.evals
+    )
+    if want_quantized_family:
+        allowed_quant = {"quantized", *_QUANTIZED_EXTRAS}
+        others = [spec for spec in args.evals if spec not in allowed_quant]
         if want_redteam:
             others.append("--redteam")
         if want_behavioral:
             others.append("behavioral flags")
         if others:
             raise ActuatorRefusal(
-                f"--eval quantized runs on its own: it compares a quantized file with its 16-bit "
-                f"model, and {', '.join(others)} judge{'s' if len(others) == 1 else ''} a model "
-                f"another way. Run them in a second `actuator eval`. Nothing was judged."
+                f"--eval quantized (with optional long-context and agent-env) runs on its own: "
+                f"it compares a quantized artifact with its 16-bit model, and {', '.join(others)} "
+                f"judge{'s' if len(others) == 1 else ''} a model another way. Run them in a "
+                f"second `actuator eval`. Nothing was judged."
             )
-        return _judge_quantized(args)
+        return _judge_quantized(
+            args,
+            run_kld=("quantized" in args.evals),
+            long_context=("long-context" in args.evals),
+            agent_eval=("agent-env" in args.evals),
+        )
     args.artifact = _resolve_artifact(args.artifact)
     if want_safety or want_epistemic or want_redteam or want_behavioral:
         return _paired_audit(

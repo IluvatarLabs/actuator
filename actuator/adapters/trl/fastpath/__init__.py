@@ -73,6 +73,16 @@ if (_HERE / "qwen4_qsa.py").is_file():
             "unpatch_qwen4_qsa_fastpath",
         )
     )
+if (_HERE / "ste_qat.py").is_file():
+    __all__.extend(
+        (
+            "STE_QAT_SCHEMES",
+            "STEFakeQuantLinear",
+            "convert_ste_qat",
+            "prepare_ste_qat",
+            "toggle_ste_qat",
+        )
+    )
 __all__.sort()
 
 _ORDER = (
@@ -195,6 +205,37 @@ def _why_not(recipe: Any, part: str, *, model: Any = None) -> str | None:
         getattr(recipe, "trainer_settings", None), "moe_chunk_size", 0
     ):
         return "disabled while training.moe_chunk_size chunked MoE MLP is active"
+    settings = getattr(recipe, "trainer_settings", None)
+    # ``fused_loss`` stays active under QAT / FP8 training because ``_qat_prepare``,
+    # ``prepare_ste_qat``, ``_fp8_training_prepare``, and ``quantize.torchao`` all keep
+    # the output head (``lm_head`` / ``get_output_embeddings()``) in 16 bits.
+    if part == "fused_lora" and settings is not None:
+        if getattr(settings, "qat_scheme", None):
+            return (
+                f"disabled while training.qat_scheme ({settings.qat_scheme}) fake-quantizes "
+                "base linear forwards"
+            )
+        if getattr(settings, "fp8_training", None):
+            return (
+                f"disabled while training.fp8_training ({settings.fp8_training}) runs FP8 "
+                "linear forwards"
+            )
+    if (
+        part == "compile_layers"
+        and settings is not None
+        and getattr(settings, "qat_scheme", None)
+        and int(getattr(settings, "qat_warmup_steps", 0) or 0) > 0
+    ):
+        return "disabled while training.qat_warmup_steps swaps linear modules mid-training"
+    if (
+        part == "compile_layers"
+        and settings is not None
+        and getattr(settings, "fp8_training", None)
+    ):
+        return (
+            f"disabled while training.fp8_training ({settings.fp8_training}) requires "
+            "16-aligned token dimensions in torch._scaled_mm"
+        )
     sharded = launch_engine()
     if sharded == "FSDP2":
         if part not in FSDP2_ACTIVE_PARTS:
@@ -579,4 +620,14 @@ def __getattr__(name: str) -> Any:
         from actuator.adapters.trl.fastpath import moe
 
         return getattr(moe, name)
+    if name in (
+        "STE_QAT_SCHEMES",
+        "STEFakeQuantLinear",
+        "convert_ste_qat",
+        "prepare_ste_qat",
+        "toggle_ste_qat",
+    ):
+        from actuator.adapters.trl.fastpath import ste_qat
+
+        return getattr(ste_qat, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

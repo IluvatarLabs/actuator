@@ -301,7 +301,7 @@ wheels = [
 
 [[package]]
 name = "actuator-studio"
-version = "0.3.1"
+version = "0.3.2"
 source = { editable = "studio" }
 dependencies = [
     { name = "actuator-train" },
@@ -321,7 +321,7 @@ requires-dist = [
 
 [[package]]
 name = "actuator-train"
-version = "0.3.1"
+version = "0.3.2"
 source = { editable = "." }
 dependencies = [
     { name = "pydantic" },

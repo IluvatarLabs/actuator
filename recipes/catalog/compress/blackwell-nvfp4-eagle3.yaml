@@ -1,0 +1,26 @@
+# Native Blackwell NVFP4 quantization-aware training -> vLLM NVFP4 compressed-tensors export
+# -> SpecForge EAGLE-3 draft head -> vLLM FP8-KV quantized verdict.
+# Run on a Blackwell (SM100+) Linux CUDA GPU with disjoint training and evaluation files:
+#   actuator run recipes/catalog/compress/blackwell-nvfp4-eagle3.yaml \
+#     --data train.jsonl --eval-data eval.jsonl --out runs/blackwell-nvfp4-eagle3
+name: blackwell-nvfp4-eagle3
+model: Qwen/Qwen3-8B
+calibration_data: null
+eval_data: null
+stages:
+  - kind: train
+    engine: actuator
+    epochs: 1
+    qat_scheme: nvfp4
+    qat_warmup_steps: 20
+    export_mode: merged
+  - kind: export
+    runtime: vllm
+    scheme: NVFP4
+    kv_quant: fp8
+  - kind: draft_head
+    method: eagle3
+  - kind: eval
+    eval: quantized
+    runtime: vllm
+    kv_quant: fp8

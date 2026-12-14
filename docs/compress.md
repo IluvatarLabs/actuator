@@ -142,7 +142,62 @@ See [Export, Compress, Quantize & Transform](export.md) for full `--vllm` (`FP8_
 
 ---
 
-## 4. Pre-Load Compatibility Checks & Catalog Recipes
+## 4. Recovery, Speculative Draft Heads, Quantization Search & QAT
+
+### Training-Free EoRA Quality Recovery (`actuator compress recover`)
+
+Fits a low-rank PEFT recovery adapter on a dense `compressed-tensors` (`--vllm`) checkpoint against its 16-bit reference using activation-weighted eigenspace projection — with no gradient training:
+
+```bash
+actuator compress recover runs/qwen3-8b-w4a16 \
+  --against Qwen/Qwen3-8B \
+  --method eora \
+  --rank 64 \
+  --tikhonov 1e-4 \
+  --calibration-data cal.jsonl \
+  --out runs/qwen3-8b-eora
+```
+
+Optional `--max-samples` (default `64`) and `--max-seq-len` (default `1024`) bound calibration passes. Strictly gated to dense `compressed-tensors` checkpoints paired with a 16-bit reference (refused pre-load on GGUF or MoE checkpoints).
+
+### Speculative Draft-Head Training (`actuator compress draft-head`)
+
+Trains an EAGLE-3 or MTP speculative decoding draft head against your final 16-bit target model using SpecForge in the isolated Linux CUDA `speculative` add-on environment:
+
+```bash
+actuator compress draft-head Qwen/Qwen3-8B \
+  --method eagle3 \
+  --data train.jsonl \
+  --steps 200 \
+  --out runs/qwen3-8b-eagle3
+```
+
+Pass `--method mtp` for multi-token prediction heads, `--epochs N` instead of `--steps N`, or `--gguf-out DIR` to convert supported EAGLE-3 architectures for `llama.cpp`. Always place `draft_head` after all weight-mutating stages (only `eval` may follow).
+
+### Autonomous Quantization Search (`actuator compress search`)
+
+Runs a multi-objective Optuna Pareto search over dynamic GGUF tiers, KV-cache quantization, and CPU-MoE offload under a strict VRAM and context budget, scoring candidates on disjoint `--eval-data`:
+
+```bash
+actuator compress search Qwen/Qwen3-8B \
+  --target-vram 12GB \
+  --context 32768 \
+  --data cal.jsonl \
+  --eval-data eval.jsonl \
+  --trials 8 \
+  --max-kld 0.05 \
+  --out runs/qwen3-8b-search
+```
+
+### Native QAT, FP8 Training Speed & Self-Distillation (`actuator train`)
+
+- **Quantization-Aware Training (`--qat-scheme` + `--qat-warmup-steps`):** Train 16-bit weights with fake quantization for `nvfp4`, `mxfp4`, `mxfp8` (Blackwell SM100+ microscaling), `ste-1.58`, `ste-2bit` (straight-through low-precision recovery QAT), or `int4` / `int8` / `fp8-fp8`. Pass `--qat-warmup-steps N` to run `N` full-precision optimizer steps before enabling fake quantization.
+- **FP8 Training Speed (`--fp8-training tensorwise|rowwise`):** Accelerates linear layers on NVIDIA SM89+ GPUs using `torchao` FP8 compute (`tensorwise` for fastest throughput, `rowwise` for higher accuracy). Distinct from QAT and requires 16-bit base weights (cannot combine with `--qat-scheme` or 4-bit quantization).
+- **Self-Distillation (`--goal distill --distill-teacher self`):** Distills from a frozen 16-bit copy of the base model itself, pairing cleanly with recovery QAT (`--qat-scheme ste-1.58` / `ste-2bit` / `nvfp4`).
+
+---
+
+## 5. Pre-Load Compatibility Checks & Catalog Recipes
 
 Validate any standalone recipe, linear `stages:` pipeline, or transform chain before downloading or loading weights:
 
@@ -153,7 +208,7 @@ actuator run compress/local-agent-8gb --model Qwen/Qwen3-8B --data cal.jsonl --e
 
 In Python, call `actuator.check_compatibility(...)` on a list of block names, a recipe/pipeline dict, or `format="gguf"` export kwargs.
 
-Six preconfigured compression recipes ship in `recipes/catalog/compress/`:
+Nine preconfigured compression recipes ship in `recipes/catalog/compress/` (part of the 55-recipe catalog across 8 categories):
 
 | Recipe | Target | Summary |
 | --- | --- | --- |
@@ -163,22 +218,27 @@ Six preconfigured compression recipes ship in `recipes/catalog/compress/`:
 | `compress/moe-specialist-24gb` | 24 GB train → 4 GB serve | `OLMoE-1B-7B` QLoRA + KL/A-GEM → MoE pruning (`64→48`) → 4 GB Dynamic GGUF |
 | `compress/domain-specialist-tiny` | 12–16 GB train → 4 GB serve | `Qwen3-4B` rsLoRA + KL/A-GEM → `kl-surrogate` 4 GB GGUF + Rule-P Vocab Trim |
 | `compress/long-context-12gb` | 16–24 GB train → 12 GB serve | `Qwen3-8B` 8K QLoRA → 12 GB Dynamic GGUF budgeted for `32,768` ctx + `q8_0` KV |
+| `compress/moe-long-context-12gb` | 24 GB+ prune → 12 GB serve | `Qwen3-30B-A3B` REAP 25% MoE prune → 12 GB Dynamic GGUF (`262K` ctx, `q4_0` KV, `cpu_moe: auto`) → Long-Context Verdict (`32K`) |
+| `compress/blackwell-nvfp4-eagle3` | 24 GB+ Blackwell Linux CUDA | `Qwen3-8B` `NVFP4` QAT (`20`-step warmup) → vLLM `NVFP4` (`fp8` KV) → SpecForge EAGLE-3 Draft Head → vLLM Verdict |
+| `compress/speculative-speedup` | 24 GB+ Linux CUDA | `Qwen3-8B` zero-quantization SpecForge EAGLE-3 Draft Head + SGLang/vLLM/`llama-server` launch commands |
 
 ---
 
-## 5. Cross-Runtime Quantized Verdict
+## 6. Cross-Runtime Quantized Verdict
 
-Score **any** quantized GGUF, vLLM (`compressed-tensors`), MLX, or `torchao` artifact against its 16-bit reference sequentially (the two models never coexist in VRAM or unified RAM):
+Score **any** quantized GGUF, vLLM (`compressed-tensors`), MLX, or `torchao` artifact against its 16-bit reference sequentially (the two models never coexist in VRAM or unified RAM). Combine `quantized` with `long-context` and/or `agent-env` to also measure KV-matched long-context passkey recall and paired agent-loop task accuracy:
 
 ```bash
 actuator eval runs/qwen3-8b-12gb/model.gguf \
   --against Qwen/Qwen3-8B \
-  --eval quantized \
+  --eval quantized,long-context,agent-env \
   --data eval.jsonl \
   --calibration-data cal.jsonl \
   --kv-quant q8_0 \
-  --context 2048 \
+  --context 32768 \
+  --long-context-lengths 4096,8192,16384,32768 \
+  --agent-envs json-schema,format-follow \
   --out runs/qwen3-8b-12gb-verdict
 ```
 
-The digest-sealed `quantized.json` reports `kld_mean` ± `kld_stderr`, `top_token_agreement`, greedy `divergence_at_32`, EOS/loop/tool-leak `sanity`, prompt/generation `tok/s`, and `measured_on` hardware provenance (plus `vocab_trim` and `kld_scope` whenever vocabulary trimming was applied). See [Export, Compress, Quantize & Transform](export.md) and [Desktop App & Web UI](desktop.md#shrink-a-model) for CLI and Studio workflows.
+The digest-sealed `quantized.json` reports `kld_mean` ± `kld_stderr`, `top_token_agreement`, greedy `divergence_at_32`, EOS/loop/tool-leak `sanity`, prompt/generation `tok/s`, `measured_on` hardware provenance, optional `long_context_recall` (up to `262144` tokens when `--context` allows, `--needles-per-length` default `3`), and optional `agent_verdict` (`--agent-envs`, `--max-agent-tasks`) — plus `vocab_trim` and `kld_scope` whenever vocabulary trimming was applied. See [Export, Compress, Quantize & Transform](export.md) and [Desktop App & Web UI](desktop.md#shrink-a-model) for CLI and Studio workflows.

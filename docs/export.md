@@ -119,7 +119,7 @@ On Linux with an NVIDIA GPU:
 actuator export runs/my-run --torchao int4 --out runs/my-run-torchao
 ```
 
-Supported schemes: `int4`, `int8`, `fp8-fp8`, `nvfp4`, `mxfp4`, `mxfp8`, `cactus`. If the run trained with quantization-aware training (`training.qat_scheme`), `--torchao` reuses that scheme automatically when no scheme is named.
+Supported schemes: `int4`, `int8`, `fp8-fp8`, `nvfp4`, `mxfp4`, `mxfp8`, `cactus`. During training, `actuator train` supports `--qat-scheme nvfp4|mxfp4|mxfp8|ste-1.58|ste-2bit` (plus `int4`, `int8`, `fp8-fp8`) with `--qat-warmup-steps N`, `--fp8-training tensorwise|rowwise` (SM89+ linear training-speed compute, distinct from QAT), and `--goal distill --distill-teacher self` for frozen 16-bit self-distillation. If a run trained with quantization-aware training (`training.qat_scheme`), `--torchao` reuses that scheme automatically when no scheme is named.
 
 ---
 
@@ -175,7 +175,7 @@ actuator train my-data.jsonl --model Qwen/Qwen3-4B --export merged
 
 ## 4. Standalone Structural & Pre-Quantization Transforms (`actuator compress`)
 
-`actuator compress` provides both 16-bit Hugging Face transforms (`rotate`, `prune`, requiring the `vllm-export` / `--with-llmcompressor` environment) and zero-PyTorch pure-GGUF binary structural transforms (`prune-gguf`, `slice-mlp`, `trim-vocab`). See [Modular Compression & Quantization](compress.md) for full details and measured results.
+`actuator compress` provides 16-bit Hugging Face transforms (`rotate`, `prune`, requiring the `vllm-export` / `--with-llmcompressor` environment), zero-PyTorch pure-GGUF binary structural transforms (`prune-gguf`, `slice-mlp`, `trim-vocab`), training-free EoRA quality recovery (`recover`), SpecForge speculative draft-head training (`draft-head`), and Optuna Pareto quantization search (`search`). See [Modular Compression & Quantization](compress.md) for full details and measured results.
 
 ### Offline Weight Rotation (`actuator compress rotate`)
 
@@ -219,6 +219,19 @@ actuator compress slice-mlp model-f16.gguf --width 2944 --imatrix imatrix.gguf -
 actuator compress trim-vocab model-q4.gguf --vocab 32768 --data domain.jsonl --out runs/domain-trimmed
 ```
 
+### EoRA Recovery, Speculative Draft Heads & Quantization Search (`recover`, `draft-head`, `search`)
+
+```bash
+# Training-free EoRA recovery LoRA adapter on a dense vLLM compressed-tensors checkpoint
+actuator compress recover runs/qwen3-8b-w4a16 --against Qwen/Qwen3-8B --rank 64 --calibration-data cal.jsonl --out runs/qwen3-8b-eora
+
+# SpecForge EAGLE-3 or MTP speculative draft head (isolated Linux CUDA `speculative` add-on)
+actuator compress draft-head Qwen/Qwen3-8B --method eagle3 --data train.jsonl --out runs/qwen3-8b-eagle3
+
+# Multi-objective Optuna Pareto search over dynamic GGUF + KV + CPU-MoE under target VRAM
+actuator compress search Qwen/Qwen3-8B --target-vram 12GB --context 32768 --data cal.jsonl --eval-data eval.jsonl --trials 8 --out runs/qwen3-8b-search
+```
+
 ---
 
 ## 5. Cross-Runtime Quantized Verdict (`actuator eval --eval quantized`)
@@ -228,11 +241,13 @@ Compare **any** quantized artifact (a `.gguf` file, an MLX folder, a vLLM `compr
 ```bash
 actuator eval runs/qwen3-8b-8gb/model.gguf \
   --against Qwen/Qwen3-8B \
-  --eval quantized \
+  --eval quantized,long-context,agent-env \
   --data eval.jsonl \
   --calibration-data cal.jsonl \
   --kv-quant q8_0 \
-  --context 2048 \
+  --context 32768 \
+  --long-context-lengths 4096,8192,16384,32768 \
+  --agent-envs json-schema,format-follow \
   --out runs/qwen3-8b-8gb-verdict
 ```
 
@@ -241,6 +256,8 @@ actuator eval runs/qwen3-8b-8gb/model.gguf \
   - Short-window mean KL divergence (`kld_mean` ± `kld_stderr`, capped at `2048` tokens) and next-token agreement (`top_token_agreement`).
   - Greedy rollout agreement (`divergence_at_32` over `--rollout-tokens 32`, `--max-rollout-prompts 16`) and EOS/repetition-loop/tool-leak `sanity`.
   - Prompt and generation throughput (`tok/s`) tagged with the measured hardware backend (`measured_on`).
+  - With `long-context` (`--eval quantized,long-context`): KV-matched passkey recall across `--long-context-lengths` (default `4096,8192,16384,32768`, up to `262144` when `--context` allows; `--needles-per-length`, default `3`).
+  - With `agent-env` (`--eval quantized,agent-env`): paired verifier-environment task accuracy across `--agent-envs` (default `json-schema,format-follow`, plus `python-exec`; optional `--max-agent-tasks`).
   - For vocabulary-trimmed GGUF exports, `vocab_trim` dropped token counts, unseen token coverage and inflation via `llama-tokenize`, and `kld_scope: "reduced_vocabulary_only"` so the reduced-vocabulary measurement scope is explicit.
 - **Strict calibration/eval separation & gates:** Passing `--calibration-data` refuses any overlap with `--data`. Add `--strict-gate` to exit `2` if greedy rollout sanity checks fail, or `--json` for machine-readable output. If `--against` points to a LoRA run directory, Actuator merges its adapter into a temporary folder for the comparison automatically.
 

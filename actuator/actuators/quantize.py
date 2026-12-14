@@ -3431,9 +3431,9 @@ def torchao(
 ) -> ExportArtifact:
     """``model_dir`` quantized in ``training.qat_scheme``'s ``scheme`` (:data:`TORCHAO_SCHEMES`)
     as a Hugging Face checkpoint at the new directory ``out``, which transformers reloads with
-    ``from_pretrained(out)`` and vLLM serves. When ``as_trained`` is true, every linear layer
-    (including the output head) is quantized to match QAT; otherwise transformers keeps its default
-    ``modules_to_not_convert``."""
+    ``from_pretrained(out)`` and vLLM serves. Keeps transformers' default
+    ``modules_to_not_convert`` (leaving the output head in 16 bits) for both QAT-trained
+    (``as_trained=True``) and post-training exports so prepare, loss, and export match."""
     torchao_ready(model_dir, scheme, as_trained=as_trained)
     from importlib.metadata import version
 
@@ -3472,11 +3472,10 @@ def torchao(
                 weight_dtype=torch.int8, granularity=PerGroup(32)
             ),
         }[scheme]()
-        # For QAT-trained checkpoints (as_trained=True), convert every linear layer including the
-        # output head (torchao skips layers whose width is not divisible by the group size). For
-        # post-training quantization, leave modules_to_not_convert=None so transformers keeps the
-        # output head in 16 bits.
-        quantization = TorchAoConfig(config, modules_to_not_convert=[] if as_trained else None)
+        # Keep modules_to_not_convert=None for both QAT-trained (as_trained=True) and PTQ exports
+        # so transformers always preserves the output head (lm_head / get_output_embeddings()) in
+        # 16 bits, matching _qat_prepare, prepare_ste_qat, and fused/chunked losses.
+        quantization = TorchAoConfig(config, modules_to_not_convert=None)
         # The classes loaders gives a load that belongs to no run and is given no images: a
         # model that reads images was refused above (_refuse_images).
         model_class, tokenizer_class = loaders(None, AutoConfig.from_pretrained(source))

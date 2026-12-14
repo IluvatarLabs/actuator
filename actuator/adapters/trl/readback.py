@@ -182,6 +182,8 @@ def read_back(trainer: Any, method: str) -> dict[str, Any]:
     if distill is not None:
         training["temperature"] = distill.temperature
         training["distill_weight"] = distill.start_weight
+        if getattr(distill, "self_distill", False):
+            training["self_distill"] = True
     elif hasattr(args, "beta"):
         training["beta"] = args.beta
     for key in ("assistant_only_loss", "use_vllm", "vllm_mode"):  # where the config has them
@@ -289,6 +291,8 @@ def read_back(trainer: Any, method: str) -> dict[str, Any]:
     stopping = next((c for c in callbacks if isinstance(c, EarlyStoppingCallback)), None)
     periodic = getattr(args.save_strategy, "value", args.save_strategy) == "steps"
     loaded = getattr(trainer, "actuator_loaded", {})
+    qat_state = getattr(trainer, "actuator_qat_state", None)
+    qat_scheme = loaded.get("qat_scheme")
     training.update(
         report_to=list(args.report_to or ()),
         save_steps=args.save_steps if periodic else None,
@@ -302,10 +306,25 @@ def read_back(trainer: Any, method: str) -> dict[str, Any]:
         lora_args=_lora_args(model, getattr(trainer, "actuator_lora_args", ())),
         model_args=dict(loaded.get("model_args", {})),
         engine_args=dict(loaded.get("engine_args", {})),
-        qat_scheme=loaded.get("qat_scheme"),
+        qat_scheme=qat_scheme,
         chat_template=loaded.get("chat_template"),
         enable_thinking=loaded.get("enable_thinking"),
     )
+    if qat_scheme is not None or qat_state is not None:
+        warmup = (
+            int(qat_state.get("warmup_steps", 0))
+            if isinstance(qat_state, dict)
+            else int(loaded.get("qat_warmup_steps", 0) or 0)
+        )
+        prepared = (
+            bool(qat_state.get("prepared", False))
+            if isinstance(qat_state, dict)
+            else (qat_scheme is not None and warmup == 0)
+        )
+        training["qat_warmup_steps"] = warmup
+        training["qat_prepared"] = prepared
+    if loaded.get("fp8_training") is not None:
+        training["fp8_training"] = loaded["fp8_training"]
     if loaded.get("experts_in_4bit") is not None:
         training["experts_in_4bit"] = loaded["experts_in_4bit"]
     if loaded.get("ple_cpu_offload"):

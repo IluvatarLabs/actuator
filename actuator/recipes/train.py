@@ -271,15 +271,25 @@ def compile_train(
                 f"Nothing was written."
             )
         effective_goal = norm_method
-    if (effective_goal == "distill") != bool(args.teacher):
-        raise ActuatorRefusal(
-            f"--goal {effective_goal} with{'' if args.teacher else 'out'} --teacher: --teacher is "
-            f"required by --goal distill and used by nothing else. Distillation trains toward "
-            f"a frozen teacher, and a flag accepted and then ignored is a setting its author "
-            f"believes is on. Nothing was written."
-        )
     head: list[str] = []
     typed = named.typed(args)  # the recipe keys the user typed: they replace what follows
+    typed_distill_teacher = typed.get("training.distill_teacher")
+    if args.teacher is not None and typed_distill_teacher is not None:
+        if str(args.teacher).strip() != str(typed_distill_teacher).strip():
+            raise ActuatorRefusal(
+                f"--teacher {args.teacher!r} conflicts with --distill-teacher "
+                f"{typed_distill_teacher!r}: pass one of them. Nothing was written."
+            )
+    raw_teacher = args.teacher if args.teacher is not None else typed_distill_teacher
+    if (effective_goal == "distill") != bool(raw_teacher):
+        flag_name = "--distill-teacher" if typed_distill_teacher is not None else "--teacher"
+        raise ActuatorRefusal(
+            f"--goal {effective_goal} with{'' if raw_teacher else 'out'} {flag_name}: "
+            f"--teacher / --distill-teacher is required by --goal distill and used by nothing "
+            f"else. Distillation trains toward a frozen teacher (pass --distill-teacher self "
+            f"to distill from the frozen base model). Nothing was written."
+        )
+    self_teacher = isinstance(raw_teacher, str) and raw_teacher.strip().lower() == "self"
     gpus = int(getattr(args, "gpus", 1) or 1)
     machine = hardware.detect()
     apple = machine.kind == "mps"
@@ -849,10 +859,31 @@ def compile_train(
             "(--steps N) with --packing. Nothing was written."
         )
 
+    if typed.get("training.qat_warmup_steps", 0) > 0 and chosen("training.qat_scheme") is None:
+        raise ActuatorRefusal(
+            "--qat-warmup-steps requires --qat-scheme. Pass --qat-scheme <scheme> or set "
+            "--qat-warmup-steps 0. Nothing was written."
+        )
+    if chosen("training.fp8_training") is not None:
+        if chosen("training.qat_scheme") is not None:
+            raise ActuatorRefusal(
+                "--fp8-training cannot combine with --qat-scheme: FP8 training is a compute speed "
+                "mode, not QAT. Leave out one of them. Nothing was written."
+            )
+        if chosen("quantization") is not None:
+            raise ActuatorRefusal(
+                "--fp8-training requires 16-bit base weights and cannot combine with 4-bit "
+                "quantization (--quant / --low-memory). Leave out one of them. Nothing was written."
+            )
+
     out = Path(args.out)
     train_rows = out / "data" / "train.jsonl"  # where the recipe finds its training split
     unpinned: list[Note] = []  # the short account's sentence for each model given without a pin
-    teacher = _model("teacher", args.teacher, head, unpinned) if kind == "distill" else None
+    teacher = (
+        None
+        if (kind != "distill" or self_teacher)
+        else _model("teacher", str(raw_teacher), head, unpinned)
+    )
 
     seed = SPLIT_DEFAULTS["seed"]
     # --dev and --unseen (default None): None keeps the rule, development
@@ -1030,7 +1061,13 @@ def compile_train(
                     f"transform.reward={picked[0]}: inferred from dataset columns ({picked[1]})"
                 )
         if kind == "distill":
-            document["transform"]["teacher_model"] = teacher
+            resolved_teacher = model if self_teacher else teacher
+            document["transform"]["teacher_model"] = resolved_teacher
+            if self_teacher:
+                comments.append(
+                    f"transform.teacher_model={resolved_teacher}: resolved from self-teacher "
+                    "(--distill-teacher self) for frozen 16-bit distillation"
+                )
             temperature = _ON_POLICY_TEMPERATURE if on_policy else _DISTILL_TEMPERATURE
             document["transform"]["temperature"] = temperature
             comments.append(
@@ -1653,7 +1690,11 @@ def _engine(
         trl_only = [
             named.flag(name)
             for name, value in typed.items()
-            if (name.removeprefix("training.") in MLX_HARD_UNSUPPORTED and value not in (False, None))
+            if (
+                name.removeprefix("training.")
+                in (*MLX_HARD_UNSUPPORTED, "qat_warmup_steps", "fp8_training")
+                and value not in (False, None, 0)
+            )
             or (name in ("trainer_args", "lora_args", "model_args") and value)
             or (name == "lora.targets" and value not in (None, "all-linear"))
         ]
@@ -2179,9 +2220,14 @@ def _fit_memory(
     skipped: list[str] = []
     spill = ""
     if found is None:  # the 4-bit step
-        if "quantization" in typed or s.quantization is not None:
-            return  # typed, written, or a checkpoint stored in 4 bits: never a second one
         training = document.get("training") or {}
+        if (
+            "quantization" in typed
+            or s.quantization is not None
+            or training.get("qat_scheme") is not None
+            or training.get("fp8_training") is not None
+        ):
+            return  # typed, written, QAT/FP8-training, or stored in 4 bits: never add a 4-bit base
         served = training.get("vllm_mode") in ("server", "async")
         cannot = (
             training.get("use_vllm")
@@ -2757,10 +2803,18 @@ def _not_taken_by(
     refusals), any other key always."""
     field = key.removeprefix("training.")
     if engine == "mlx" and (
-        (key == "quantization" and value != "affine4") or field in MLX_HARD_UNSUPPORTED
+        (key == "quantization" and value != "affine4")
+        or (
+            field in (*MLX_HARD_UNSUPPORTED, "qat_warmup_steps", "fp8_training")
+            and value not in (None, False, 0)
+        )
     ):
         return "the mlx engine"
     if key == "quantization":
+        if (document.get("training") or {}).get("qat_scheme") is not None:
+            return "training.qat_scheme (QAT requires 16-bit base weights)"
+        if (document.get("training") or {}).get("fp8_training") is not None:
+            return "training.fp8_training (FP8 training requires 16-bit base weights)"
         if engine != "mlx" and value == "affine4":
             return "an engine other than mlx"
         if _stored_in_4bit(str(document.get("model", ""))):

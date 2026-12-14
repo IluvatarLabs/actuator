@@ -246,7 +246,8 @@ never changed: one more than the highest that project has ever given, so a numbe
 given twice, after a run is removed or the server restarts (runs recorded before numbers were \
 kept were numbered once, in the order they were made). Set for every kind a project lists as a \
 run (`train`, `recipe`, `pipeline`, `resume`, `search`, `eval`, `merge`, `abliterate`, `convert`, \
-`steer`, `compress-rotate`, `compress-prune`); `null` for the jobs \
+`steer`, `compress-rotate`, `compress-prune`, `compress-recover`, `compress-draft-head`, \
+`compress-search`); `null` for the jobs \
 made on a run (`export`, `push`, `diff`, `generate`, `data-validate`, `data-split`, `data-filter`).
 - `trains_to_end`: `true` while a training run (`train`, `recipe`, `resume`) runs on a Mac \
 engine method that does not read Stop and Keep (such as DPO, ORPO, or GRPO on MLX; MLX SFT and ES \
@@ -309,7 +310,8 @@ merging, and a recipe's `merge_back`), `heretic` (opt-in external refusal remova
 `science` (symbolic math, unit conversion, chemistry, and scientific computation verifiers: SymPy, \
 Pint, RDKit, SciPy), `vllm-export` (vLLM \
 quantization, kept in its own environment), `vllm` (vLLM itself, which the check of a copy made \
-for vLLM runs in; Linux only), `unsloth` (the Unsloth engine), and `engine` for the \
+for vLLM runs in; Linux only), `speculative` (SpecForge EAGLE-3/MTP draft-head training, kept in \
+its own isolated Linux CUDA environment), `unsloth` (the Unsloth engine), and `engine` for the \
 Hugging Face sign-in, Hub datasets, lm-eval's benchmarks and llama.cpp's tools (GGUF and Ollama \
 exports, on Linux and Apple Silicon Macs, where Actuator fetches them; Actuator does not fetch \
 the export tools on Windows yet, so adding to Ollama and saving the one file are not offered \
@@ -1044,6 +1046,15 @@ def _pipeline_hardware_note(report: Any, recipe: Any, machine: Any) -> str | Non
         for issue in blocking:
             if issue.block == "export-mlx" or "Apple Silicon" in issue.message:
                 return "Needs an Apple silicon Mac"
+            if issue.code == "sm_unsupported" and machine.kind == "cuda":
+                req_sm = issue.facts.get("required_sm") or issue.facts.get("min_sm")
+                if (
+                    (isinstance(req_sm, int) and req_sm >= 100)
+                    or "SM 100" in issue.message
+                    or "SM100" in issue.message
+                ):
+                    return "Needs an NVIDIA Blackwell GPU (SM100+)"
+                return "Needs a newer NVIDIA graphics card"
             if issue.code in ("sm_unsupported", "engine_unavailable") and (
                 "NVIDIA" in issue.message
                 or "CUDA" in issue.message
@@ -1056,6 +1067,7 @@ def _pipeline_hardware_note(report: Any, recipe: Any, machine: Any) -> str | Non
     if machine.kind != "cuda" and any(
         (stage.kind == "export" and stage.runtime == "vllm")
         or (stage.kind == "eval" and stage.runtime == "vllm")
+        or stage.kind in ("draft_head", "recover")
         for stage in recipe.stages
     ):
         return "Needs an NVIDIA graphics card"
@@ -1693,11 +1705,16 @@ def _build_cli_command(source_display: str, flags: list[str]) -> str:
 
 
 def _apply_train_preview_compat(body: dict[str, Any], preview: dict[str, Any]) -> None:
-    """Run ``compat.validate_block("train", ...)`` when ``qat_scheme`` or ``quantization`` is
-    active so Studio surfaces structured compatibility refusals or caveat notes pre-run."""
+    """Run ``compat.validate_block("train", ...)`` when ``qat_scheme``, ``qat_warmup_steps``,
+    ``fp8_training``, or ``quantization`` is active so Studio surfaces structured compatibility
+    refusals or caveat notes pre-run."""
     overrides = body.get("overrides") if isinstance(body.get("overrides"), dict) else {}
     quant = body.get("quant") or body.get("quantization") or overrides.get("quantization")
     qat = body.get("qat_scheme") or overrides.get("training.qat_scheme")
+    qat_warmup = body.get("qat_warmup_steps")
+    if qat_warmup is None:
+        qat_warmup = overrides.get("training.qat_warmup_steps")
+    fp8_training = body.get("fp8_training") or overrides.get("training.fp8_training")
     engine_opt = body.get("engine") or overrides.get("training.engine")
     model_opt = body.get("model") or overrides.get("model")
 
@@ -1711,10 +1728,13 @@ def _apply_train_preview_compat(body: dict[str, Any], preview: dict[str, Any]) -
                 training_blk = compiled.get("training")
                 if isinstance(training_blk, dict):
                     qat = qat or training_blk.get("qat_scheme")
+                    if qat_warmup is None:
+                        qat_warmup = training_blk.get("qat_warmup_steps")
+                    fp8_training = fp8_training or training_blk.get("fp8_training")
                     engine_opt = engine_opt or training_blk.get("engine")
                 model_opt = model_opt or compiled.get("model")
 
-    if quant is None and qat is None:
+    if quant is None and qat is None and qat_warmup is None and fp8_training is None:
         return
 
     from actuator.recipes import compat, hardware
@@ -1726,10 +1746,19 @@ def _apply_train_preview_compat(body: dict[str, Any], preview: dict[str, Any]) -
     )
     machine = hardware.detect()
     host_os, host_arch = _host_for_machine(machine)
+    train_opts: dict[str, Any] = {
+        "quantization": quant,
+        "qat_scheme": qat,
+        "engine": engine_opt,
+    }
+    if qat_warmup is not None:
+        train_opts["qat_warmup_steps"] = qat_warmup
+    if fp8_training is not None:
+        train_opts["fp8_training"] = fp8_training
     report = compat.validate_block(
         "train",
         traits,
-        options={"quantization": quant, "qat_scheme": qat, "engine": engine_opt},
+        options=train_opts,
         machine=machine,
         host_os=host_os,
         host_arch=host_arch,
@@ -3002,7 +3031,8 @@ def create_app(
     async def post_jobs(request: Request):
         """Start a job: 201 with its job summary. ``kind`` is one of ``recipe``, ``pipeline``,
         ``train``, ``resume``, ``search``, ``eval``, ``merge``, ``abliterate``, ``convert``,
-        ``steer``, ``diff``, ``compress-rotate``, ``compress-prune``, ``export``, ``push``,
+        ``steer``, ``diff``, ``compress-rotate``, ``compress-prune``, ``compress-recover``,
+        ``compress-draft-head``, ``compress-search``, ``export``, ``push``,
         ``generate``,
         ``data-validate``, ``data-split``, ``data-filter``. Every option of the kind's command is a field
         named as ``GET /v0/jobs/options?kind=`` lists it: a switch is ``true`` or ``false`` (``false``
@@ -3013,9 +3043,14 @@ def create_app(
         stages into an ``actuator.pipeline/v1`` receipt; its ``data``, ``eval_data`` and
         ``calibration_data`` (and an ``eval``'s) take ``example:<name>``, read as the built-in
         example file. ``compress-rotate`` (offline SpinQuant
-        rotation) and ``compress-prune`` (structural REAP MoE expert pruning) take ``model`` (a
-        local model directory or Hugging Face Hub ID) and require the isolated ``vllm-export``
-        add-on (refused with ``addon_missing`` naming ``{"addon": "vllm-export"}`` when absent).
+        rotation), ``compress-prune`` (structural REAP MoE expert pruning), and
+        ``compress-recover`` (training-free EoRA quality recovery) require the isolated
+        ``vllm-export`` add-on (refused with ``addon_missing`` naming ``{"addon": "vllm-export"}``
+        when absent). ``compress-draft-head`` (SpecForge EAGLE-3/MTP speculative draft head)
+        requires the isolated Linux CUDA ``speculative`` add-on. ``compress-search`` runs
+        verifier-gated quantization config search. ``compress-recover``, ``compress-draft-head``,
+        and ``compress-search`` take ``model`` (a local Hugging Face directory or Hugging Face
+        Hub ID).
         A ``pipeline`` with a check of a copy made for vLLM (an ``eval`` stage whose runtime, its
         own or the last ``export``'s before it, is ``vllm``), an ``eval`` comparing such a copy,
         and a ``resume`` of such a pipeline are refused before any process starts where neither
@@ -3247,7 +3282,7 @@ def create_app(
         """How the GGUF files a finished job made compare with the full-size model they were
         made from: an ``export`` job's own files, or the file a training run's recipe exported
         itself (``export.format: gguf``, in the run's ``export-gguf``). ``{"state", "reason",
-        "files", "fit", "rows", "vocab_trimmed"}``: ``state`` is ``judged`` (``actuator export``
+        "files", "fit", "rows", "vocab_trimmed", "long_context_recall", "agent_verdict"}``: ``state`` is ``judged`` (``actuator export``
         compared each smaller file with the full-size model on the examples the run held back, its
         record's digest holds and every file it compared has the bytes it compared), ``not_judged``
         (no comparison was made: too little held-back text, ``--no-judge``, or a model of no run),
@@ -3265,7 +3300,9 @@ def create_app(
         worked out before it was written, from the comparison's sealed record; ``null`` for any
         other file and where no comparison was written. ``vocab_trimmed`` is ``true`` when
         vocabulary trimming (``--trim-vocab``) was applied (removed words cannot be generated on
-        unrelated topics, and any comparison covers only the kept vocabulary). Reading a file's
+        unrelated topics, and any comparison covers only the kept vocabulary). ``long_context_recall``
+        and ``agent_verdict`` surface KV-matched long-context recall and paired agent-loop verdict
+        results from ``quantized.json`` when present, else ``null``. Reading a file's
         identity the first time reads the whole file, on threads of the route's own, so a page
         asking for many exports at once never holds up the server's other routes."""
         job = await asyncio.to_thread(_require_job, job_id)
@@ -4192,11 +4229,11 @@ def create_app(
         and with Offline on: see the API description's learned facts) and
         ``ready`` (this computer trains now, as a plan's ``engine_installed`` says, even where a part
         of the engine that training does not use, such as llama.cpp's tools, is not installed). Its
-        ``packages`` are this machine's requirements, platform markers kept. ``heretic`` and
-        ``vllm-export`` each install in an environment of their own beside this one (heretic's
-        Optuna below 5 cannot share the engine's search; llm-compressor's pins cannot share
-        Actuator's), as the installer's ``--with-heretic`` and ``--with-llmcompressor`` do, with this
-        environment's torch."""
+        ``packages`` are this machine's requirements, platform markers kept. ``heretic``,
+        ``vllm-export``, and ``speculative`` each install in an environment of their own beside this
+        one (heretic's Optuna below 5 cannot share the engine's search; llm-compressor's pins cannot
+        share Actuator's; SpecForge installs in its own Linux CUDA environment without pinning host
+        torch)."""
         return _finite_response({"addons": await asyncio.to_thread(addons.list_addons)})
 
     @app.post("/v0/addons/{name}/install", tags=["Add-ons"], response_model=None)

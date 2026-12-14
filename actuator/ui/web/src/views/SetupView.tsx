@@ -1240,7 +1240,22 @@ function AdvancedGrid({
       (!canaryOpt.choices || canaryOpt.choices.includes("science")),
   );
   const preserveSafetyOpt = listed.get("preserve_safety") ?? null;
+  const fp8Opt = listed.get(BIND.fp8Training) ?? null;
+  const qatSchemeOpt = listed.get(BIND.qatScheme) ?? null;
+  const qatWarmupOpt = listed.get(BIND.qatWarmupSteps) ?? null;
   const gpuCount = doctor?.gpus?.length ?? 0;
+  const onNvidia = doctor?.device === "cuda" || gpuCount > 0;
+  const hasQatScheme = Boolean(draft.values[BIND.qatScheme]);
+  const showFp8 = !isEs && fp8Opt !== null && ((onNvidia && adaptation !== "4bit") || draft.values[fp8Opt.name] !== undefined);
+  const showQatScheme =
+    !isEs &&
+    qatSchemeOpt !== null &&
+    qatWarmupOpt !== null &&
+    ((onNvidia && adaptation !== "4bit") || hasQatScheme);
+  const showQatWarmup =
+    !isEs &&
+    qatWarmupOpt !== null &&
+    ((onNvidia && hasQatScheme) || draft.values[qatWarmupOpt.name] !== undefined);
 
   return (
     <div className="adv-grid">
@@ -1441,6 +1456,65 @@ function AdvancedGrid({
             onChange={(e) => set(preserveSafetyOpt.name, e.target.checked ? true : undefined)}
           />
           {everySetting && <code className="flag">{preserveSafetyOpt.flag}</code>}
+        </label>
+      )}
+      {showFp8 && fp8Opt && (
+        <label className="adv-field" title={optionHelp(fp8Opt)}>
+          <span>FP8 Training</span>
+          <select
+            className="select"
+            aria-label="FP8 Training"
+            value={typeof draft.values[fp8Opt.name] === "string" ? String(draft.values[fp8Opt.name]) : ""}
+            onChange={(e) => set(fp8Opt.name, e.target.value || undefined)}
+          >
+            <option value="">Off (default)</option>
+            {(fp8Opt.choices && fp8Opt.choices.length > 0 ? fp8Opt.choices.map(String) : ["tensorwise", "rowwise"]).map((choice) => (
+              <option key={choice} value={choice}>
+                {choice === "tensorwise" ? "Tensorwise (fastest)" : choice === "rowwise" ? "Rowwise (higher accuracy)" : words(choice)}
+              </option>
+            ))}
+          </select>
+          {everySetting && <code className="flag">{fp8Opt.flag}</code>}
+        </label>
+      )}
+      {showQatScheme && qatSchemeOpt && (
+        <label className="adv-field" title={optionHelp(qatSchemeOpt)}>
+          <span>Quantization-Aware Training</span>
+          <select
+            className="select"
+            aria-label="Quantization-Aware Training"
+            value={typeof draft.values[qatSchemeOpt.name] === "string" ? String(draft.values[qatSchemeOpt.name]) : ""}
+            onChange={(e) => {
+              const next = e.target.value || undefined;
+              set(qatSchemeOpt.name, next);
+              if (!next && qatWarmupOpt) set(qatWarmupOpt.name, undefined);
+            }}
+          >
+            <option value="">Off (default)</option>
+            {["nvfp4", "mxfp4", "mxfp8", "ste-1.58", "ste-2bit", "fp8-fp8", "int4", "int8"].map((scheme) => (
+              <option key={scheme} value={scheme}>
+                {scheme.toUpperCase()}
+              </option>
+            ))}
+            {typeof draft.values[qatSchemeOpt.name] === "string" &&
+              !["nvfp4", "mxfp4", "mxfp8", "ste-1.58", "ste-2bit", "fp8-fp8", "int4", "int8"].includes(String(draft.values[qatSchemeOpt.name])) && (
+                <option value={String(draft.values[qatSchemeOpt.name])}>{String(draft.values[qatSchemeOpt.name])}</option>
+              )}
+          </select>
+          {everySetting && <code className="flag">{qatSchemeOpt.flag}</code>}
+        </label>
+      )}
+      {showQatWarmup && qatWarmupOpt && (
+        <label className="adv-field" title={optionHelp(qatWarmupOpt)}>
+          <span>QAT Warmup Steps</span>
+          <SettingControl
+            opt={qatWarmupOpt}
+            value={draft.values[qatWarmupOpt.name]}
+            onChange={(v) => set(qatWarmupOpt.name, v)}
+            label="QAT Warmup Steps"
+            placeholder="0"
+          />
+          {everySetting && <code className="flag">{qatWarmupOpt.flag}</code>}
         </label>
       )}
       <div className="adv-more">

@@ -84,6 +84,7 @@ from actuator.recipes.schema import (
     hub_source,
     load_recipe,
     recipe_config_dict,
+    resolve_distill_teacher,
 )
 
 logger = logging.getLogger(__name__)
@@ -890,7 +891,7 @@ def refuse_before_spending(
         recipe.model,
         recipe.tokenizer,
         recipe.trainer_settings.chat_template,
-        recipe.transform.teacher_model,
+        resolve_distill_teacher(recipe.transform.teacher_model, recipe.model),
     ):
         if name is not None:
             hub_source(name)
@@ -2288,8 +2289,10 @@ def _summed(fetched: Mapping[str, tuple[int, int]], total: int | None) -> tuple[
 
 
 def _models(recipe: ApplianceRecipe) -> list[tuple[str, str]]:
-    teacher = recipe.transform.teacher_model
-    return [("model", recipe.model), *([("teacher", teacher)] if teacher else [])]
+    teacher = resolve_distill_teacher(recipe.transform.teacher_model, recipe.model)
+    if teacher and teacher != recipe.model:
+        return [("model", recipe.model), ("teacher", teacher)]
+    return [("model", recipe.model)]
 
 
 def _download_detail(recipe: ApplianceRecipe) -> str:
@@ -2397,7 +2400,7 @@ def _bind_original_sources(recipe: ApplianceRecipe) -> ApplianceRecipe:
             by_locator[spec] = found
         return {**found, "declared": spec}
 
-    teacher = recipe.transform.teacher_model
+    teacher = resolve_distill_teacher(recipe.transform.teacher_model, recipe.model)
     sources = {
         "model": model,
         "tokenizer": binding(recipe.tokenizer or recipe.model),

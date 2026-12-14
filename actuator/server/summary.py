@@ -1101,6 +1101,8 @@ def kept(job: dict[str, Any]) -> tuple[Path, bool] | None:
             if exported.get("blocked") is False and not exported.get("path"):
                 return found[0], False
         return found
+    if kind == "compress-draft-head":
+        return None
     if kind in ("compress-rotate", "compress-prune"):
         if (report / "config.json").is_file() or (report / "adapter_config.json").is_file():
             return report, False

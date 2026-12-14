@@ -848,9 +848,9 @@ def inspect_gguf_tensors(
         try:
             reader = gguf_mod.GGUFReader(str(path), mode="r")
             meta: dict[str, Any] = {}
-            for key, field in reader.fields.items():
+            for key, gguf_field in reader.fields.items():
                 try:
-                    value = field.contents()
+                    value = gguf_field.contents()
                     if hasattr(value, "tolist"):
                         value = value.tolist()
                     meta[key] = value
