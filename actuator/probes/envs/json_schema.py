@@ -10,23 +10,190 @@ and ``allOf``. Provides smooth partial credit while requiring 100% conformance f
 from __future__ import annotations
 
 import json
+import math
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import Any
 
 from actuator.probes.envs.base import (
+    ROW_META_JSON_COL,
     EnvironmentTask,
     RolloutEnvironment,
     completion_text,
     extract_fenced_block,
+    given_reference,
     strip_think_block,
+    task_row,
 )
 
 __all__ = [
     "JsonSchemaEnvironment",
     "extract_json_payload",
+    "schema_problem",
     "validate_json_schema",
 ]
+
+_VALID_SCHEMA_TYPES: frozenset[str] = frozenset(
+    {"object", "array", "string", "boolean", "integer", "number", "null"}
+)
+_NON_NEG_INT_KEYWORDS: tuple[str, ...] = ("minLength", "maxLength", "minItems", "maxItems")
+_NUMERIC_BOUND_KEYWORDS: tuple[str, ...] = (
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+)
+_COMBINATOR_KEYWORDS: tuple[str, ...] = ("allOf", "anyOf", "oneOf")
+_MAX_SCHEMA_DEPTH = 64
+
+
+def _schema_problem(
+    schema: Any,
+    path: str,
+    *,
+    active: frozenset[int],
+    depth: int,
+) -> str | None:
+    if not isinstance(schema, Mapping):
+        return f"{path}: schema must be a mapping, got {type(schema).__name__}"
+    if depth > _MAX_SCHEMA_DEPTH:
+        return f"{path}: schema exceeds maximum nesting depth ({_MAX_SCHEMA_DEPTH})"
+    schema_id = id(schema)
+    if schema_id in active:
+        return f"{path}: schema contains a cyclic reference"
+    next_active = active | {schema_id}
+    next_depth = depth + 1
+
+    if "type" in schema:
+        expected = schema["type"]
+        if isinstance(expected, str):
+            if expected not in _VALID_SCHEMA_TYPES:
+                return (
+                    f"{path}.type has unknown JSON Schema type {expected!r} "
+                    f"(expected one of {', '.join(sorted(_VALID_SCHEMA_TYPES))})"
+                )
+        elif isinstance(expected, (list, tuple)):
+            if not expected:
+                return f"{path}.type must not be empty"
+            for idx, kind in enumerate(expected):
+                if not isinstance(kind, str) or kind not in _VALID_SCHEMA_TYPES:
+                    return (
+                        f"{path}.type[{idx}] has invalid JSON Schema type {kind!r} "
+                        f"(expected one of {', '.join(sorted(_VALID_SCHEMA_TYPES))})"
+                    )
+        else:
+            return (
+                f"{path}.type must be a JSON Schema type string or non-empty list of type "
+                f"strings, got {expected!r}"
+            )
+
+    if "enum" in schema:
+        enum_val = schema["enum"]
+        if not isinstance(enum_val, (list, tuple)):
+            return f"{path}.enum must be a list or tuple, got {enum_val!r}"
+
+    for kw in _NON_NEG_INT_KEYWORDS:
+        if kw in schema:
+            val = schema[kw]
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                return f"{path}.{kw} must be a non-negative integer, got {val!r}"
+
+    if "pattern" in schema:
+        pat = schema["pattern"]
+        if not isinstance(pat, str):
+            return f"{path}.pattern must be a string, got {pat!r}"
+        try:
+            re.compile(pat)
+        except re.error as exc:
+            return f"{path}.pattern is not a valid regular expression ({exc}): {pat!r}"
+
+    for kw in _NUMERIC_BOUND_KEYWORDS:
+        if kw in schema:
+            val = schema[kw]
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                return f"{path}.{kw} must be a finite number, got {val!r}"
+
+    if "required" in schema:
+        req = schema["required"]
+        if not isinstance(req, (list, tuple)):
+            return f"{path}.required must be a list or tuple of strings, got {req!r}"
+        for idx, key in enumerate(req):
+            if not isinstance(key, str):
+                return f"{path}.required[{idx}] must be a string, got {key!r}"
+
+    if "properties" in schema:
+        props = schema["properties"]
+        if not isinstance(props, Mapping):
+            return f"{path}.properties must be a mapping, got {type(props).__name__}"
+        for prop_key, prop_schema in props.items():
+            if not isinstance(prop_key, str):
+                return f"{path}.properties key must be a string, got {prop_key!r}"
+            problem = _schema_problem(
+                prop_schema,
+                f"{path}.properties.{prop_key}",
+                active=next_active,
+                depth=next_depth,
+            )
+            if problem is not None:
+                return problem
+
+    if "additionalProperties" in schema:
+        additional = schema["additionalProperties"]
+        if not isinstance(additional, bool):
+            if isinstance(additional, Mapping):
+                problem = _schema_problem(
+                    additional,
+                    f"{path}.additionalProperties",
+                    active=next_active,
+                    depth=next_depth,
+                )
+                if problem is not None:
+                    return problem
+            else:
+                return (
+                    f"{path}.additionalProperties must be a boolean or schema mapping, "
+                    f"got {additional!r}"
+                )
+
+    if "items" in schema:
+        item_schema = schema["items"]
+        if not isinstance(item_schema, Mapping):
+            return f"{path}.items must be a schema mapping, got {type(item_schema).__name__}"
+        problem = _schema_problem(
+            item_schema,
+            f"{path}.items",
+            active=next_active,
+            depth=next_depth,
+        )
+        if problem is not None:
+            return problem
+
+    if "uniqueItems" in schema:
+        unique = schema["uniqueItems"]
+        if not isinstance(unique, bool):
+            return f"{path}.uniqueItems must be a boolean, got {unique!r}"
+
+    for kw in _COMBINATOR_KEYWORDS:
+        if kw in schema:
+            branches = schema[kw]
+            if not isinstance(branches, (list, tuple)):
+                return f"{path}.{kw} must be a list or tuple of schema mappings, got {branches!r}"
+            for idx, sub in enumerate(branches):
+                problem = _schema_problem(
+                    sub,
+                    f"{path}.{kw}[{idx}]",
+                    active=next_active,
+                    depth=next_depth,
+                )
+                if problem is not None:
+                    return problem
+
+    return None
+
+
+def schema_problem(schema: Any, path: str = "$") -> str | None:
+    """Return a plain-English problem describing why ``schema`` is invalid, or ``None``."""
+    return _schema_problem(schema, path, active=frozenset(), depth=0)
 
 
 def _matches_type(value: Any, expected: str) -> bool:
@@ -156,6 +323,9 @@ def _validate_node(value: Any, schema: Mapping[str, Any], path: str = "$") -> tu
 
 def validate_json_schema(value: Any, schema: Mapping[str, Any]) -> tuple[float, list[str]]:
     """Return ``(score_in_0_1, errors)`` for a parsed JSON value against ``schema``."""
+    problem = schema_problem(schema)
+    if problem is not None:
+        raise ValueError(f"invalid JSON schema: {problem}")
     passed, total, errors = _validate_node(value, schema)
     if not errors:
         return 1.0, []
@@ -486,6 +656,39 @@ _STARTER_SCHEMA_TASKS: tuple[tuple[str, str, dict[str, Any]], ...] = (
 )
 
 
+def _resolve_row_mapping(row: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Prefer ``ROW_META_JSON_COL`` over Arrow-decoded struct columns when present."""
+    raw_meta = row.get(ROW_META_JSON_COL)
+    if isinstance(raw_meta, str) and raw_meta:
+        try:
+            parsed = json.loads(raw_meta)
+        except (TypeError, ValueError, RecursionError):
+            parsed = None
+        if isinstance(parsed, Mapping):
+            return {**row, **parsed}
+    return row
+
+
+def _extract_row_schema(target: Any) -> tuple[Any, str | None]:
+    """Return ``(raw_schema, field_name)`` from a task or dataset row."""
+    if isinstance(target, EnvironmentTask):
+        if "schema" in target.metadata and target.metadata["schema"] is not None:
+            return target.metadata["schema"], "schema"
+        if target.answer is not None:
+            return target.answer, "answer"
+        return None, None
+    if isinstance(target, Mapping):
+        resolved = _resolve_row_mapping(target)
+        if "schema" in resolved and resolved["schema"] is not None:
+            return resolved["schema"], "schema"
+        if "answer" in resolved and resolved["answer"] is not None:
+            return resolved["answer"], "answer"
+        nested = resolved.get("metadata")
+        if isinstance(nested, Mapping) and "schema" in nested and nested["schema"] is not None:
+            return nested["schema"], "metadata.schema"
+    return None, None
+
+
 class JsonSchemaEnvironment(RolloutEnvironment):
     """Strict JSON validity + JSON Schema conformance RL environment."""
 
@@ -510,6 +713,37 @@ class JsonSchemaEnvironment(RolloutEnvironment):
             for task_id, prompt, schema in _STARTER_SCHEMA_TASKS
         ]
 
+    def rows_problem(self, rows: Iterable[Any]) -> str | None:
+        """Validate every row's JSON Schema before any model work starts."""
+        for number, row in enumerate(rows, start=1):
+            if not isinstance(row, (EnvironmentTask, Mapping)):
+                return (
+                    f"env:json-schema row {number} must be a mapping, "
+                    f"got {type(row).__name__}"
+                )
+            raw, field = _extract_row_schema(row)
+            if raw is None:
+                return (
+                    f"env:json-schema scores each row against a JSON Schema in 'schema' "
+                    f"(or 'answer'), and row {number} has none"
+                )
+            schema = raw
+            if isinstance(schema, str):
+                try:
+                    schema = json.loads(schema)
+                except ValueError as exc:
+                    return (
+                        f"env:json-schema row {number} has malformed JSON in {field!r}: {exc}"
+                    )
+                except RecursionError:
+                    return (
+                        f"env:json-schema row {number} has {field!r} nested too deeply to parse"
+                    )
+            problem = schema_problem(schema)
+            if problem is not None:
+                return f"env:json-schema row {number} has an invalid schema ({problem})"
+        return None
+
     def score(
         self,
         state: Any,
@@ -521,17 +755,18 @@ class JsonSchemaEnvironment(RolloutEnvironment):
         if not ok:
             return 0.0
         target = task if task is not None else (state.get("task") if isinstance(state, Mapping) else None)
-        schema: Any = None
-        if isinstance(target, EnvironmentTask):
-            schema = target.metadata.get("schema") or target.answer
-        elif isinstance(target, Mapping):
-            schema = target.get("schema") or target.get("answer")
+        schema, _field = _extract_row_schema(target)
+        if schema is None:
+            return 1.0
         if isinstance(schema, str):
             try:
                 schema = json.loads(schema)
-            except ValueError:
+            except (ValueError, RecursionError):
                 return 0.0
-        if not isinstance(schema, Mapping):
-            return 1.0
         score, _errors = validate_json_schema(payload, schema)
         return score
+
+    def reference(self, task: EnvironmentTask | Mapping[str, Any]) -> str | None:
+        """Only a complete answer the task carries (:func:`given_reference`): its ``answer`` is
+        its schema, not a document conforming to it."""
+        return given_reference(task_row(task))

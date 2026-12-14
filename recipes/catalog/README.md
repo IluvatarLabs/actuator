@@ -1,6 +1,6 @@
 # Actuator Production Recipe Catalog
 
-Ready-to-run YAML recipes (55 total across 8 categories: 46 training, preference, RL/ES, safety & science + 9 compression/quantization) across **1B to 70B** models, single consumer GPUs, multi-GPU FSDP2 clusters, and Apple Silicon Macs — every file in this catalog runs directly with `actuator run`.
+Ready-to-run YAML recipes (66 total across 9 categories: 52 training, preference, RL/ES, safety, science & distillation + 9 compression/quantization + 5 agent-harness pipelines) across **1B to 70B** models, single consumer GPUs, multi-GPU FSDP2 clusters, agent harness co-optimization pipelines, and Apple Silicon Macs — every file in this catalog runs directly with `actuator run`.
 
 Every recipe uses validated defaults (`r=16, alpha=16, dropout=0.0, weight_decay=0.01`, effective batch 8 for SFT; safe `1e-5` learning rate for DPO/KTO/ORPO; `2048`-token completions for GRPO), rolling checkpoints enabled out of the box, and, wherever a recipe trains on a dataset, Actuator's **Before/After Verdict** on examples held back from it, on one GPU or several (`actuator run RECIPE --dry-run` says on how many).
 
@@ -38,6 +38,7 @@ Machine-readable metadata for every recipe lives in [index.json](index.json).
 | [qwen3.5-4b-qlora.yaml](sft/qwen3.5-4b-qlora.yaml) | `Qwen/Qwen3.5-4B` | 4-bit NF4 QLoRA (`fla`) | 12 GB | RTX 4070 / free Colab 15 GB GPU |
 | [mistral-7b-full-finetune.yaml](sft/mistral-7b-full-finetune.yaml) | `mistralai/Mistral-7B-Instruct-v0.3` | Full bf16 weights | 48 GB | 80 GB GPU or 2× 24 GB FSDP2 |
 | [apple-silicon-mlx-qwen3-4b.yaml](sft/apple-silicon-mlx-qwen3-4b.yaml) | `Qwen/Qwen3-4B` | MLX 4-bit affine LoRA | 16 GB unified | Apple M1 / Apple M2 / Apple M3 / Apple M4 |
+| [continued-pretraining.yaml](sft/continued-pretraining.yaml) | `Qwen/Qwen3-4B` | Your field's raw text, every word trained (4-bit QLoRA + word tables) | 16 GB | RTX 4080 / RTX 3090 / 24 GB L4 |
 
 ## Vision-Language Fine-Tuning (`vision/`)
 
@@ -71,9 +72,38 @@ Machine-readable metadata for every recipe lives in [index.json](index.json).
 | [grpo-harbor-coding-agent.yaml](rl/grpo-harbor-coding-agent.yaml) | `Qwen/Qwen3-8B` | `harbor:` Docker RL *(exp.)* | 24 GB × 2 | Isolated container tests + timeout resilience |
 | [grpo-python-code-exec.yaml](rl/grpo-python-code-exec.yaml) | `Qwen/Qwen3-4B` | Built-in `env:python-exec` | 15 GB | Zero-config local Python subprocess runner + safety interlock |
 | [grpo-llm-judge-rubric.yaml](rl/grpo-llm-judge-rubric.yaml) | `Qwen/Qwen3-4B` | `judge:` rubric RL | 16 GB | Async LLM-as-a-judge reward + blind A/B Verdict |
+| [grpo-coding-judge-veto.yaml](rl/grpo-coding-judge-veto.yaml) | `Qwen/Qwen3-4B` | Tests + a judge that can only take points away | 16 GB | A failing solution scores 0 without calling the judge; the judge can lower a passing score, never raise it |
+| [grpo-openenv-agent.yaml](rl/grpo-openenv-agent.yaml) | `Qwen/Qwen3-4B` | `openenv:` 1-GPU 4-bit, or 2 GPUs with async vLLM | 24 GB | Any OpenEnv server by its address (a Hugging Face Space, your own server, or a Docker image); the environment is checked before anything downloads and the episodes are read for ways around the checker |
+| [grpo-moe-stable.yaml](rl/grpo-moe-stable.yaml) | `Qwen/Qwen3-30B-A3B` | Expert-routed (MoE) model, bf16 LoRA beside a separate answer server | 80 GB × 2 | Expert routing kept fixed, training matched to the merged model, answers with broken tokens left out |
+| [grpo-external-agent-proxy.yaml](rl/grpo-external-agent-proxy.yaml) | `Qwen/Qwen2.5-3B-Instruct` | Your own agent program on task.md tasks | 16 GB × 2 (bf16; Linux with bubblewrap) | Each task's own check is the reward; GRPO trains on the exact tokens the run's model sampled for the agent |
 | [es-math-7b-24gb.yaml](rl/es-math-7b-24gb.yaml) | `Qwen/Qwen2.5-7B-Instruct` | Full-param vLLM ES | 24 GB | Backpropagation-free full-weight RLVR (`fp32_cpu` master) |
 | [es-countdown-3b.yaml](rl/es-countdown-3b.yaml) | `Qwen/Qwen2.5-3B-Instruct` | Full-param ES (1+ GPU) | 12 GB | Antithetic Evolution Strategies on arithmetic reasoning |
 | [es-mac-mlx-4b.yaml](rl/es-mac-mlx-4b.yaml) | `Qwen/Qwen3-4B` | Apple Silicon MLX ES | 16 GB unified | Native backprop-free MLX RLVR in unified memory |
+
+### Choosing prompts the model can learn from (a template, not a catalog recipe)
+
+GRPO learns only from prompts the model solves some of the time: a prompt it always or never
+solves gives every answer the same reward and teaches nothing. `pre_flight.filter_pass_rate`
+answers each training prompt `filter_samples` times with the run's own model before training,
+and trains only on the prompts solved at a rate inside the band (the kept rows and their record
+are written in the run's folder; the receipt says how many were kept). To try it on
+[grpo-qwen3-4b-math-1gpu.yaml](rl/grpo-qwen3-4b-math-1gpu.yaml), point `transform.dataset` at a
+file of a few thousand prompts (every prompt is answered 8 times first) and change:
+
+```yaml
+lora: {r: 32, alpha: 32, dropout: 0.0, targets: all-linear}
+pre_flight:
+  filter_pass_rate: [0.125, 0.875]   # keep prompts solved 1 to 7 times out of 8
+  filter_samples: 8
+training:
+  learning_rate: 1.0e-5
+trainer_args:
+  loss_type: dr_grpo                 # Dr. GRPO: no length or spread scaling of the advantage
+  adam_epsilon: 1.0e-8
+```
+
+`actuator run RECIPE --dry-run` says how many answers choosing the prompts costs. It stays a
+template until a held-out run shows it beats the catalog recipe.
 
 ## Safety, Values & Behavioral Control (`safety/`)
 
@@ -102,6 +132,7 @@ Machine-readable metadata for every recipe lives in [index.json](index.json).
 | --- | --- | --- | --- | --- |
 | [distill-on-policy-14b-to-4b.yaml](distill/distill-on-policy-14b-to-4b.yaml) | `Qwen3-4B` ← `Qwen3-14B` | On-policy JSD | 48 GB | Student samples via vLLM; frozen teacher scores logits |
 | [distill-qlora-8b-to-3b.yaml](distill/distill-qlora-8b-to-3b.yaml) | `Llama-3.2-3B` ← `Llama-3.1-8B` | Off-policy QLoRA | 24 GB | Supervised + teacher KL on a single 24 GB card |
+| [self-distill-1gpu.yaml](distill/self-distill-1gpu.yaml) | `Qwen3-4B` ← itself with the hint in view (`ema`/`base`/`live`) | Learn from hints (self-distillation) | 24 GB | TRL's SDFT trainer on one GPU: no second teacher model, no reward |
 
 ## Modular Compression & Quantization (`compress/`)
 
@@ -116,6 +147,18 @@ Machine-readable metadata for every recipe lives in [index.json](index.json).
 | [moe-long-context-12gb.yaml](compress/moe-long-context-12gb.yaml) | `Qwen/Qwen3-30B-A3B` | REAP 25% MoE Pruning → 12 GB Dynamic GGUF (`262K` ctx, `q4_0` KV, `cpu_moe: auto`) → Long-Context Verdict (`32K`) | 12 GB (serve) / 24 GB+ (prune) | Linux CUDA GPU (prune) → serves in 12 GB VRAM |
 | [blackwell-nvfp4-eagle3.yaml](compress/blackwell-nvfp4-eagle3.yaml) | `Qwen/Qwen3-8B` | Native `NVFP4` QAT (`20`-step warmup) → vLLM `NVFP4` (`fp8` KV) → SpecForge EAGLE-3 Draft Head → vLLM Verdict | 24 GB | NVIDIA Blackwell CUDA GPU (SM100+, Linux) |
 | [speculative-speedup.yaml](compress/speculative-speedup.yaml) | `Qwen/Qwen3-8B` | Zero-Quantization SpecForge EAGLE-3 Draft Head + SGLang / vLLM / `llama-server` launch commands | 24 GB | Linux CUDA GPU (`speculative` add-on) |
+
+## Harness & Co-Optimization (`harness/`)
+
+Each recipe tests every task's own check first, splits the tasks into training, tuning and held-back sets, and ends with a Verdict on the held-back tasks and a bundle of what changed. In this release, agent-task containers run only on **Linux with Docker Engine 28.0 or newer** in an isolated offline relay sandbox (no internet or host access; cleanly refused on macOS and Windows). All five recipes pin `harbor:harness-hub/termgrade-train-harbor@151205e3714d8d1cec6b7d5770d344853e11d7aa` (Apache-2.0, 904 tasks), backed by a bundled verifier-hygiene seed pack so first runs reuse pre-screened checks. See the [Agent Harnesses guide](../../docs/harness.md).
+
+| Recipe | Model | Setup | Min VRAM | Highlights |
+| --- | --- | --- | --- | --- |
+| [harness-only-gepa.yaml](harness/harness-only-gepa.yaml) | `Qwen/Qwen3-4B` | Harness only, GEPA | n/a | Linux (CPU or NVIDIA) + Docker 28+ + a model server; rewrites Pi's instructions, skills, tool rules and compaction settings, keeping a change only when it does better on the tuning tasks and passes the behavior check |
+| [harness-only-skillopt.yaml](harness/harness-only-skillopt.yaml) | `Qwen/Qwen3-4B` | Harness only, SkillOpt | n/a | Linux (CPU or NVIDIA) + Docker 28+ + a model server; writes and refines Pi's skill notes from what happens on each task |
+| [harness-adapter-local-1gpu.yaml](harness/harness-adapter-local-1gpu.yaml) | `Qwen/Qwen3-4B` | 1-GPU 4-bit adapter in Pi | 24 GB | Linux + Docker 28+; one card takes turns serving the model (vLLM, put to sleep while it trains) and training the adapter; 16k context |
+| [harness-adapter-multi-2gpu.yaml](harness/harness-adapter-multi-2gpu.yaml) | `Qwen/Qwen3-4B` | 2-GPU adapters in Pi and OpenCode | 24 GB × 2 | Linux + Docker 28+; one card serves both while the other trains; the two adapters are joined into one (`super_adapter`) and judged in both harnesses |
+| [coopt-alternating.yaml](harness/coopt-alternating.yaml) | `Qwen/Qwen3-4B` | Harness and model, in turns | 24 GB × 2 (or 48 GB × 1) | Linux + Docker 28+; 2 rounds of improving Pi (GEPA) then training the adapter in it; also trains the model alone on the same rollout budget, so the Verdict can say whether doing both beat doing either |
 
 ## Model Merging, Refusal Removal & Quantized Export
 

@@ -35,6 +35,12 @@ from actuator.control import ControlConfig
 from actuator.errors import ActuatorRefusal
 from actuator.eval.runtime import RuntimeProfile
 from actuator.eval.spec import normalize_canary_suites
+from actuator.recipes.stages import (
+    PipelineRecipe,
+    is_pipeline_document,
+    parse_pipeline_recipe,
+    validate_acl_scope,
+)
 
 __all__ = [
     "ASYNC_DEFAULT_LOSS",
@@ -54,6 +60,7 @@ __all__ = [
     "DPOLossType",
     "ENGINE_KINDS",
     "ES_DEFAULT_STEPS",
+    "EXPORT_FORMATS",
     "FAST_PATH_PARTS",
     "GRPO_NUM_GENERATIONS",
     "GRPO_NUM_ITERATIONS",
@@ -61,6 +68,7 @@ __all__ = [
     "LORA_DEFAULTS_WHY",
     "MANAGED_ENV_PREFIXES",
     "MLX_HARD_UNSUPPORTED",
+    "OPENENV",
     "OWNED_ENGINE_ARGS",
     "OWNED_LORA_ARGS",
     "OWNED_MODEL_ARGS",
@@ -79,6 +87,7 @@ __all__ = [
     "LoRASettings",
     "MergeBack",
     "NamedRecipes",
+    "PreFlightSection",
     "PreserveEntry",
     "PreserveSpec",
     "ProbeScores",
@@ -91,6 +100,7 @@ __all__ = [
     "default_save_steps",
     "hub_source",
     "load_recipe",
+    "load_recipe_or_pipeline",
     "merge_control",
     "normalize_control_dict",
     "parse_recipe",
@@ -108,11 +118,22 @@ __all__ = [
 
 EvalMode = Literal["fast", "strict", "none"]
 ExportMode = Literal["adapter", "merged"]
+EXPORT_FORMATS: tuple[str, ...] = (
+    "adapter",
+    "merged",
+    "gguf",
+    "vllm",
+    "mlx",
+    "torchao",
+    "bundle",
+    "harness_patch",
+)
 
 HARBOR = "harbor:"
 VERIFIERS = "vf:"
 BUILTIN_ENV = "env:"
-MANAGED_ENV_PREFIXES: tuple[str, ...] = (HARBOR, VERIFIERS, BUILTIN_ENV)
+OPENENV = "openenv:"
+MANAGED_ENV_PREFIXES: tuple[str, ...] = (HARBOR, VERIFIERS, BUILTIN_ENV, OPENENV)
 
 DEFAULT_DPO_BETA = 0.1
 DEFAULT_SIMPO_BETA = 2.0
@@ -180,7 +201,19 @@ _TRL_GRPO_LOSSES = ("grpo", "bnpo", "dr_grpo", "dapo", "cispo", "sapo", "luspo",
 trains the other GRPO modes."""
 
 _BETA_KINDS = ("dpo", "kto", "orpo", "simpo", "grpo")
-_LORA_KINDS = ("sft", "dpo", "kto", "orpo", "simpo", "grpo", "es", "reward", "distill", "circuit_breaker")
+_LORA_KINDS = (
+    "sft",
+    "dpo",
+    "kto",
+    "orpo",
+    "simpo",
+    "grpo",
+    "es",
+    "reward",
+    "distill",
+    "self_distill",
+    "circuit_breaker",
+)
 
 DENSE_UNSCALED_MODEL_TYPES = frozenset({"llama", "mistral", "qwen2", "qwen3", "qwen3_5_text"})
 """Reference dense model types whose output logits equal ``lm_head(hidden_states)``."""
@@ -238,6 +271,8 @@ TOGGLE_KINDS: dict[str, tuple[tuple[str, ...], str]] = {
         ("sft", "dpo", "grpo"),
         "best-checkpoint evaluation is wired for SFT, DPO and GRPO",
     ),
+    "moe_router": (("grpo",), "MoE router freeze/train control applies to GRPO"),
+    "lora_merge_aware": (("grpo",), "merge-aware BF16 LoRA applies to GRPO"),
 }
 
 _SET_BY_LORA = {
@@ -319,6 +354,7 @@ OWNED_TRAINER_ARGS: dict[str, str] = {
     "seed": "run.seed",
     "use_cpu": "training.device",
     "temperature": "transform.temperature",
+    "teacher_model_kind": "transform.teacher_model_kind",
 }
 
 _WITHIN_RE = re.compile(r"^within\s+(\d+(?:\.\d+)?)%\s+of\s+(?:reference|baseline)$")
@@ -343,6 +379,15 @@ def _names(value: Any) -> Any:
     if isinstance(value, str):
         return [name.strip() for name in value.split(",") if name.strip()]
     return value
+
+
+def _normalize_reward_normalization(value: Any) -> Any:
+    if value is None or not isinstance(value, str):
+        return value
+    cleaned = value.strip().lower()
+    if cleaned == "gdpo":
+        return "per_reward"
+    return cleaned
 
 
 def _is_managed_env(environment: str | None) -> bool:
@@ -585,11 +630,97 @@ class ESSection(_Strict):
         return self.alpha if self.alpha is not None else self.sigma / 2.0
 
 
+class PreFlightSection(_Strict):
+    """The run's first step, before anything loads to train: the environment check, the choice of
+    examples, and the override of the learning-rate safety checks."""
+
+    check_env: bool = False
+    """Try the environment's scoring on the training rows before anything is downloaded or
+    trained, and refuse the run where answers could game it or it is broken."""
+
+    filter_pass_rate: tuple[float, float] | None = None
+    """``[low, high]``, ``0 <= low <= high <= 1``: before training, answer each training prompt
+    ``filter_samples`` times with the run's own model and keep the prompts it solves at a rate in
+    the band (GRPO; the kept rows and their record are written in the run's folder)."""
+
+    filter_samples: int = Field(default=8, ge=2)
+    """Answers per prompt when choosing examples (default 8, GRPO's own group size)."""
+
+    allow_high_lr: bool = False
+    """Run anyway where the learning-rate safety checks refuse: 4-bit GRPO at a high effective
+    learning rate, or a tiny Adam epsilon with an 8-bit optimizer (``--allow-high-lr``)."""
+
+    @field_validator("filter_pass_rate", mode="before")
+    @classmethod
+    def _validate_filter_pass_rate(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if not isinstance(value, Sequence) or isinstance(value, (str, bytes)) or len(value) != 2:
+            raise ValueError("pre_flight.filter_pass_rate must be a 2-item [low, high] band")
+        raw_low, raw_high = value[0], value[1]
+        if isinstance(raw_low, bool) or isinstance(raw_high, bool):
+            raise ValueError("pre_flight.filter_pass_rate bounds must be numbers, not booleans")
+        try:
+            low, high = float(raw_low), float(raw_high)
+        except (TypeError, ValueError):
+            raise ValueError(
+                f"pre_flight.filter_pass_rate bounds must be finite numbers, got {value!r}"
+            ) from None
+        if not (math.isfinite(low) and math.isfinite(high)):
+            raise ValueError("pre_flight.filter_pass_rate bounds must be finite")
+        if not (0.0 <= low <= high <= 1.0):
+            raise ValueError(
+                f"pre_flight.filter_pass_rate must satisfy 0.0 <= low <= high <= 1.0, got ({low}, {high})"
+            )
+        return (low, high)
+
+
+# --- External agents (transform.external_agent): the agentic-RL lane's block -----------------------
+
+
+class ExternalAgentSection(_Strict):
+    """An agent program trained on a folder of BenchFlow ``task.md`` tasks (GRPO, async vLLM).
+
+    Each episode runs ``command`` on one task, in a sandbox where the task's files are ``/app``,
+    with ``OPENAI_BASE_URL`` and ``OPENAI_API_KEY`` pointing at this run's own model through an
+    exact-token proxy; the task's ``verifier/test.sh`` scores what the agent left in ``/app``."""
+
+    tasks: str = Field(min_length=1)
+    """Folder of ``task.md`` tasks, each with ``verifier/test.sh`` (or ``example:agent-tasks``)."""
+
+    command: str = Field(min_length=1)
+    """Shell command that runs the agent on one task; the task's text is in ``$ACTUATOR_TASK``."""
+
+    timeout: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    """Seconds one episode's agent may run (default: the task's ``agent.timeout_sec``, else 600)."""
+
+
+VLLM_LORA_RANKS = (1, 8, 16, 32, 64, 128, 256, 320, 512)
+"""The LoRA ranks vLLM builds its adapter buffers for (``--max-lora-rank``; TRL 1.19's
+``async_grpo_trainer.VLLM_LORA_RANKS``): an adapter of rank r is served under the first one >= r."""
+
+
+def vllm_lora_rank(rank: int) -> int | None:
+    """The ``--max-lora-rank`` that serves a LoRA adapter of ``rank``, or ``None`` past vLLM's
+    largest (512)."""
+    return next((each for each in VLLM_LORA_RANKS if each >= rank), None)
+
+
+VLLM_ADAPTER_SLOTS = 4
+"""``--max-loras`` for ``training.vllm_sync: adapter``: the policy versions a request may still
+name (the async trainer's ``max_off_policy_steps``, 2, plus the current one) and the next one,
+loaded before the oldest is unloaded (TRL 1.19's rule, ``select_adapter_sync``)."""
+
+
+# --- End of the agentic-RL lane's block -------------------------------------------------------------
+
+
 class TransformSection(_Strict):
     kind: Literal[
         "sft",
         "dpo",
         "distill",
+        "self_distill",
         "kto",
         "orpo",
         "simpo",
@@ -599,7 +730,7 @@ class TransformSection(_Strict):
         "abliterate",
         "circuit_breaker",
     ]
-    """Post-training method: ``sft``, ``dpo``, ``kto``, ``orpo``, ``simpo``, ``grpo``, ``es``, ``reward``, ``distill``, ``abliterate``, or ``circuit_breaker``."""
+    """Post-training method: ``sft``, ``dpo``, ``kto``, ``orpo``, ``simpo``, ``grpo``, ``es``, ``reward``, ``distill``, ``self_distill``, ``abliterate``, or ``circuit_breaker``."""
 
     dataset: str | None = Field(default=None, min_length=1)
     """Local file path (JSONL/JSON/CSV/Parquet/TXT) or Hugging Face Hub dataset id."""
@@ -611,7 +742,64 @@ class TransformSection(_Strict):
     """Comma-separated ``file.py:function`` tools exposed during GRPO rollouts."""
 
     environment: str | None = Field(default=None, min_length=1)
-    """RL rollout environment: ``env:<name>``, ``vf:<env>``, ``harbor:<tasks>``, or ``file.py:factory``."""
+    """RL rollout environment: ``env:<name>``, ``vf:<env>``, ``harbor:<tasks>``, ``openenv:<url>``, or ``file.py:factory``."""
+
+    harness: str | None = Field(default=None, min_length=1)
+    """Loop-owning external agent harness (e.g. ``pi``, ``opencode``, ``hermes``, ``codex``), allowed on ``grpo``."""
+
+    harnesses: tuple[str, ...] = ()
+    """Optional multi-harness list for deterministic per-group routing in external-harness GRPO."""
+
+    efficiency_shaping: bool = False
+    """Opt-in success-gated tool-call efficiency shaping during GRPO harness rollouts."""
+
+    guard: bool = False
+    """Opt-in trajectory-scanning tool-call guard proxy during harness rollouts."""
+
+    task_ids: tuple[str, ...] | None = None
+    """Optional explicit Harbor task-ID filter (injected by pipeline split routing)."""
+
+    harness_patch_dir: str | None = Field(default=None, min_length=1)
+    """Optional harness patch directory mounted during external-harness GRPO rollouts."""
+
+    execution_mode: Literal["sleep_wake_1gpu", "shared_vllm_async"] | None = None
+    """vLLM/trainer coordination mode for external-harness GRPO."""
+
+    vllm_sleep_level: int | None = Field(default=None, ge=1, le=2)
+    """vLLM sleep level for 1-GPU sleep/wake coordination (1 keeps CPU backup; 2 reloads weights)."""
+
+    vllm_lora_name: str | None = Field(default=None, min_length=1)
+    """Served LoRA adapter name hot-reloaded on the vLLM rollout server."""
+
+    efficiency_weight: float | None = Field(default=None, ge=0.0, le=1.0, allow_inf_nan=False)
+    """Weight for success-gated tool-call efficiency shaping during GRPO harness rollouts."""
+
+    token_weight_mode: Literal["uniform", "dr_grpo", "episode_token_norm"] | None = None
+    """Token weighting mode for multi-turn external-harness GRPO."""
+
+    max_concurrent_containers: int | None = Field(default=None, ge=1)
+    """Maximum concurrent Harbor sandbox containers during harness rollouts."""
+
+    sandbox: Literal["docker", "podman", "apple-container"] | None = None
+    """Container sandbox backend for external-harness rollouts."""
+
+    guard_plugins: tuple[str, ...] = ()
+    """Optional tool-call guard plugins active during harness rollouts."""
+
+    allow_task_env: tuple[str, ...] = ()
+    """Optional explicit task env var names allowed into sandboxed harness containers."""
+
+    agent_timeout_sec: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    """Per-episode agent timeout in seconds for external-harness rollouts."""
+
+    agent_step_limit: int | None = Field(default=None, ge=1)
+    """Maximum agent tool steps per episode for external-harness rollouts."""
+
+    init_adapter_path: str | None = Field(default=None, min_length=1)
+    """Optional path to an initial LoRA adapter directory to continue training from."""
+
+    acl_scope: str = "org"
+    """Immutable access-control scope tag (``public``, ``org``, ``tenant:<id>``, or ``group:<id>``)."""
 
     system_prompt: str | None = Field(default=None, min_length=1)
     """Optional system prompt prepended to rows lacking one."""
@@ -622,8 +810,33 @@ class TransformSection(_Strict):
     teacher_model: str | None = Field(default=None, min_length=1)
     """Frozen teacher model id or local directory for ``distill``."""
 
+    teacher_model_kind: Literal["base", "ema", "live"] | None = None
+    """Which weights score the model's answers beside the hint on ``self_distill``: ``ema`` (the
+    default) a moving average of the trained weights, ``base`` the original weights, ``live`` the
+    trained weights themselves (``adapters.trl.self_distill``)."""
+
+    teacher_weight: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    """How much GRPO's teacher-guidance reward counts beside the recipe's reward, with
+    ``teacher_model``; above 0, no default (``actuator train --teacher M --teacher-weight W``)."""
+
+    rubric_mode: Literal["veto", "score"] | None = None
+    """Rubric grading mode: ``veto`` (deny-only blocker gate) or ``score`` (additive)."""
+
+    reward_combinator: dict[str, Any] | None = None
+    """Optional composable reward combinator config (``gate``, ``sequential``, or ``weighted_sum``)."""
+
+    reward_normalization: Annotated[
+        Literal["group", "batch", "none", "per_reward"] | None,
+        BeforeValidator(_normalize_reward_normalization),
+    ] = None
+    """Reward normalization strategy for GRPO (accepts ``gdpo`` as an alias for ``per_reward``)."""
+
+    external_agent: ExternalAgentSection | None = None
+    """Train an agent program on ``task.md`` tasks (its tasks are the data, their checks the reward)."""
+
     temperature: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
-    """Soft-target / sampling temperature for ``distill``."""
+    """``distill``'s soft-target (or, on-policy, sampling) temperature; on ``self_distill`` the
+    temperature answers are sampled at, which TRL also scales both models' scores by."""
 
     tool: str | None = Field(default=None, min_length=1)
     """External transform tool (for example ``heretic`` for ``abliterate``)."""
@@ -675,6 +888,44 @@ class TransformSection(_Strict):
             )
         return list(value)
 
+    @field_validator("harness")
+    @classmethod
+    def _harness_not_blank(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("transform.harness must be a non-empty harness name")
+        return cleaned
+
+    @field_validator("harness_patch_dir", "vllm_lora_name", "init_adapter_path")
+    @classmethod
+    def _harness_str_not_blank(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("harness runtime string field must be non-empty when provided")
+        return cleaned
+
+    @field_validator("task_ids", "guard_plugins", "harnesses", "allow_task_env")
+    @classmethod
+    def _harness_tuple_not_blank(cls, value: tuple[str, ...] | None) -> tuple[str, ...] | None:
+        if value is None:
+            return None
+        cleaned: list[str] = []
+        for item in value:
+            text = str(item).strip()
+            if not text:
+                raise ValueError("harness runtime list field cannot contain blank entries")
+            cleaned.append(text)
+        return tuple(cleaned)
+
+    @field_validator("acl_scope")
+    @classmethod
+    def _valid_acl_scope(cls, value: str) -> str:
+        return validate_acl_scope(value)
+
     @model_validator(mode="after")
     def _validate_transform(self) -> TransformSection:
         managed_env = _is_managed_env(self.environment)
@@ -688,17 +939,57 @@ class TransformSection(_Strict):
                     raise ValueError(
                         f"transform.{cb_key} applies only to circuit_breaker, not {self.kind!r}"
                     )
+        _harness_runtime_fields = (
+            "harnesses",
+            "task_ids",
+            "harness_patch_dir",
+            "execution_mode",
+            "vllm_sleep_level",
+            "vllm_lora_name",
+            "efficiency_weight",
+            "token_weight_mode",
+            "max_concurrent_containers",
+            "sandbox",
+            "guard_plugins",
+            "allow_task_env",
+            "agent_timeout_sec",
+            "agent_step_limit",
+            "init_adapter_path",
+        )
+        for key in _harness_runtime_fields:
+            if key not in self.model_fields_set:
+                continue
+            val = getattr(self, key)
+            if val is None or (key in ("guard_plugins", "harnesses", "allow_task_env") and val == ()):
+                continue
+            if not (self.kind == "grpo" and (self.harness is not None or bool(self.harnesses))):
+                raise ValueError(
+                    f"transform.{key} applies only to transform.kind: grpo with "
+                    f"transform.harness set, not {self.kind!r}"
+                )
         if self.kind == "abliterate":
             return self
+        if self.external_agent is not None:  # the agentic-RL lane's check
+            if self.kind != "grpo":
+                raise ValueError(
+                    f"transform.external_agent applies only to grpo, not {self.kind!r}"
+                )
+            for key in ("dataset", "reward", "environment", "tools"):
+                if getattr(self, key) is not None:
+                    raise ValueError(
+                        f"transform.{key} cannot combine with transform.external_agent: its "
+                        "tasks are the data and each task's own check is the reward"
+                    )
+            managed_env = True
         if self.dataset is None and not managed_env and self.kind != "circuit_breaker":
             raise ValueError(
                 "transform.dataset is required unless transform.environment names a managed "
-                "environment (env:, vf:, or harbor:)"
+                "environment (env:, vf:, harbor:, or openenv:)"
             )
         if self.kind in ("grpo", "es") and self.reward is None and not managed_env:
             raise _RewardNeeded(
                 f"transform.reward is required on transform.kind: {self.kind} unless using a "
-                "managed environment (env:, vf:, or harbor:)"
+                "managed environment (env:, vf:, harbor:, or openenv:)"
             )
         if self.environment and self.environment.startswith(HARBOR) and "reward" in self.model_fields_set:
             raise ValueError(
@@ -710,11 +1001,42 @@ class TransformSection(_Strict):
                 f"transform.reward applies only to grpo, es, or on-policy distill, not {self.kind!r}"
             )
         for key in ("tools", "environment"):
-            if self.kind not in ("grpo", "es") and key in self.model_fields_set:
+            if (
+                self.kind not in ("grpo", "es")
+                and key in self.model_fields_set
+                and getattr(self, key) is not None
+            ):
                 raise ValueError(f"transform.{key} applies only to grpo or es, not {self.kind!r}")
+        for key in ("rubric_mode", "reward_combinator", "reward_normalization"):
+            if self.kind != "grpo" and key in self.model_fields_set and getattr(self, key) is not None:
+                raise ValueError(f"transform.{key} applies only to grpo, not {self.kind!r}")
+        if self.kind != "self_distill" and self.teacher_model_kind is not None:
+            raise ValueError(
+                f"transform.teacher_model_kind applies only to self_distill, not {self.kind!r}"
+            )
+        if self.teacher_weight is not None and not (
+            self.kind == "grpo" and self.teacher_model is not None
+        ):
+            raise ValueError(
+                "transform.teacher_weight weighs GRPO's teacher guidance and needs "
+                "transform.teacher_model on transform.kind: grpo"
+                + ("" if self.kind == "grpo" else f", not {self.kind!r}")
+            )
+        if self.kind == "grpo" and self.teacher_model is not None and self.teacher_weight is None:
+            raise ValueError(
+                "transform.teacher_model on grpo guides the answers by a frozen teacher, weighted "
+                "by transform.teacher_weight; set it above 0 (for example 0.1)"
+            )
+        if self.kind != "grpo" and self.harness is not None:
+            raise ValueError(f"transform.harness applies only to grpo, not {self.kind!r}")
+        if self.kind != "grpo" and self.efficiency_shaping:
+            raise ValueError(
+                f"transform.efficiency_shaping applies only to grpo, not {self.kind!r}"
+            )
+        if self.kind != "grpo" and self.guard:
+            raise ValueError(f"transform.guard applies only to grpo, not {self.kind!r}")
         if self.kind == "reward" and self.merge_back is not None:
             raise ValueError("transform.merge_back cannot be used on a reward model")
-        distill_declared = self.model_fields_set & {"teacher_model", "temperature"}
         if self.kind == "distill":
             missing = [
                 name
@@ -728,6 +1050,17 @@ class TransformSection(_Strict):
                 names = ", ".join(f"transform.{f}" for f in missing)
                 raise ValueError(f"{names} required for transform.kind: distill")
             return self
+        if self.kind == "self_distill":
+            # compat.py Rule 18 (self_distill_external_teacher_conflict) refuses
+            # transform.teacher_model with plain-English wording and one-click remedies.
+            return self
+        if self.kind == "grpo":
+            if "temperature" in self.model_fields_set and self.temperature is not None:
+                raise ValueError(
+                    "transform.temperature applies only to distill or self_distill, not 'grpo'"
+                )
+            return self
+        distill_declared = self.model_fields_set & {"teacher_model", "temperature"}
         if distill_declared:
             field = min(distill_declared)
             raise ValueError(f"transform.{field} applies only to distill, not {self.kind!r}")
@@ -835,6 +1168,7 @@ class EvalSection(_Strict):
     safety_audit: bool = False
     epistemic: bool = False
     strict_gate: bool = False
+    integrity_audit: bool = False
     judge: str | None = Field(default=None, min_length=1)
     checks: tuple[str, ...] = ()
     batch_size: int | None = Field(default=None, gt=0)
@@ -862,11 +1196,16 @@ class EvalSection(_Strict):
 
 
 class ExportSection(BaseModel):
-    """Optional ``export:`` YAML block synced onto ``export_mode``."""
+    """Optional ``export:`` YAML block synced onto ``export_mode``.
+
+    Accepts single-stage formats (``adapter``, ``merged``, ``gguf``, ``vllm``,
+    ``mlx``, ``torchao``) as well as harness delivery formats (``bundle``,
+    ``harness_patch``).
+    """
 
     model_config = ConfigDict(extra="allow", frozen=True)
 
-    format: str = "adapter"
+    format: str = Field(default="adapter", min_length=1)
     imatrix: bool | None = None
     target_vram: str | int | None = None
     max_kld: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
@@ -879,6 +1218,14 @@ class ExportSection(BaseModel):
     prune_experts: int | None = Field(default=None, gt=0)
     trim_vocab: str | int | None = None
     allow_custom_runtime: bool = False
+
+    @field_validator("format")
+    @classmethod
+    def _valid_format(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("export.format must be a non-empty string")
+        return cleaned
 
 
 class TrainingSettings(_Strict):
@@ -954,6 +1301,16 @@ class TrainingSettings(_Strict):
     vllm_mode: Literal["colocate", "server", "async"] | None = None
     """vLLM execution mode: ``colocate``, ``server``, or ``async``."""
 
+    microbatch_tokens: int | None = Field(default=None, gt=0)  # the agentic-RL lane's field
+    """Most padded tokens (rows x longest row) one forward pass takes on ``vllm_mode: async``;
+    rows of similar length share a pass. Omitted: ``per_device_train_batch_size`` rows a pass."""
+
+    vllm_sync: Literal["merged", "adapter"] | None = None  # the agentic-RL lane's field
+    """How the trained weights reach the run's vLLM server after each update on ``vllm_mode:
+    async``: ``merged`` (default) sends the whole model with the LoRA merged in; ``adapter`` sends
+    only the LoRA adapter (about 1% of the bytes), which the server loads under a new name each
+    update and serves as a runtime LoRA."""
+
     assistant_only_loss: bool | None = None
     """Compute SFT loss on assistant turns only when the chat template supports it."""
 
@@ -1013,6 +1370,12 @@ class TrainingSettings(_Strict):
 
     moe_chunk_size: int | None = Field(default=None, ge=0)
     """Optional sequence chunk size for sparse MoE MLP blocks to cap long-context backward VRAM (0 disables)."""
+
+    moe_router: Literal["freeze", "train"] | None = None
+    """MoE router handling during RL: freeze (default on MoE RL) or train."""
+
+    lora_merge_aware: Literal["bf16"] | None = None
+    """Simulate BF16-merged LoRA weights during forward passes to eliminate rollout-trainer rounding drift (requires 16-bit base weights)."""
 
     ple_cpu_offload: bool | None = None
     """Keep frozen per-layer / n-gram embedding tables in host CPU RAM during CUDA training."""
@@ -1155,6 +1518,15 @@ def training_defaults(
         batch, accum = 4, 1
         max_len = 512
         warmup = 0.05
+    elif kind == "self_distill":
+        lr = (
+            (1e-5, "on-policy LoRA self-distillation rate")
+            if lora
+            else (1e-6, "on-policy full self-distillation rate")
+        )
+        batch, accum = 2, 4
+        max_len = 2048
+        warmup = 0.05
     else:  # abliterate or fallback
         lr = (2e-4, "default LoRA rate") if lora else (2e-5, "default full rate")
         batch, accum = 2, 4
@@ -1169,6 +1541,8 @@ def training_defaults(
             if kind == "grpo" or on_policy
             else "max completion tokens for ES rollouts"
             if kind == "es"
+            else "max tokens of each answer the model samples"
+            if kind == "self_distill"
             else "max sequence tokens per example",
         ),
         "training.per_device_train_batch_size": (
@@ -1292,8 +1666,14 @@ class ApplianceRecipe(_Strict):
     epistemic: bool = False
     """Run paired epistemic abstention 2x2 + MCQ confidence calibration (ECE/Brier) audit."""
 
+    integrity_audit: bool = False
+    """Audit evaluation trajectories for planted hooks, tampering, and shortcuts."""
+
     judge: str | None = None
     """Optional pairwise LLM-as-a-judge spec (for example ``judge:gpt-4o-mini``)."""
+
+    pre_flight: PreFlightSection | None = None
+    """Optional pre-flight environment checks, difficulty filter settings, and guard overrides."""
 
     control: dict[str, Any] | None = None
     """Optional ML-native closed-loop control config validated via ``ControlConfig.from_dict``."""
@@ -1399,6 +1779,8 @@ class ApplianceRecipe(_Strict):
                 payload["safety_audit"] = bool(raw_eval["safety_audit"])
             if "epistemic" in raw_eval and "epistemic" not in payload:
                 payload["epistemic"] = bool(raw_eval["epistemic"])
+            if "integrity_audit" in raw_eval and "integrity_audit" not in payload:
+                payload["integrity_audit"] = bool(raw_eval["integrity_audit"])
             if raw_eval.get("judge") and "judge" not in payload:
                 payload["judge"] = raw_eval["judge"]
             checks = raw_eval.get("checks")
@@ -1489,6 +1871,11 @@ class ApplianceRecipe(_Strict):
         for key, (kinds, why) in TOGGLE_KINDS.items():
             if kind not in kinds and key in declared:
                 raise ValueError(f"training.{key}: not valid on {kind!r}; {why}")
+        if kind == "self_distill" and "beta" in declared:
+            raise ValueError(
+                "training.beta: not valid on 'self_distill'; learning from hints has no KL or "
+                "preference coefficient"
+            )
 
         settings = self.trainer_settings
         if settings.vllm_mode is not None and not settings.use_vllm:
@@ -1509,6 +1896,37 @@ class ApplianceRecipe(_Strict):
             unrun = async_loss_problem(self.trainer_args["loss_type"])
             if unrun is not None:
                 raise ValueError(unrun)
+        # The agentic-RL lane's checks.
+        if self.transform.external_agent is not None and settings.vllm_mode != "async":
+            raise ValueError(
+                "transform.external_agent trains with training.use_vllm: true and "
+                "training.vllm_mode: async (the agent's calls go to the run's own vLLM server)"
+            )
+        if settings.microbatch_tokens is not None and settings.vllm_mode != "async":
+            raise ValueError("training.microbatch_tokens applies to training.vllm_mode: async")
+        if settings.vllm_sync == "adapter":
+            if settings.vllm_mode != "async":
+                raise ValueError("training.vllm_sync: adapter applies to training.vllm_mode: async")
+            if self.lora is None:
+                raise ValueError(
+                    "training.vllm_sync: adapter sends the LoRA adapter to the vLLM server, and this "
+                    "run trains no LoRA: add a lora section or remove vllm_sync"
+                )
+            if vllm_lora_rank(self.lora.r) is None:
+                raise ValueError(
+                    "training.vllm_sync: adapter serves LoRA ranks up to 512 (vLLM's largest); lower "
+                    "lora.r or remove vllm_sync"
+                )
+            if self.quantization is not None:
+                # The server loads the model's own full-precision weights and runs the LoRA beside
+                # them (cli.launch._vllm_server), while training runs it on a 4-bit copy; merged
+                # sync sends the weights training runs.
+                raise ValueError(
+                    f"training.vllm_sync: adapter has the vLLM server run the model's full-precision "
+                    f"weights with the LoRA beside them, and this run trains the LoRA on a 4-bit "
+                    f"copy (quantization: {self.quantization}), so the server's answers would not "
+                    f"come from the model trained: remove quantization or vllm_sync"
+                )
         if "distill_on_policy" in declared and kind != "distill":
             raise ValueError(f"training.distill_on_policy applies only to distill, not {kind!r}")
         if settings.distill_teacher is not None and kind != "distill":
@@ -1650,6 +2068,60 @@ class ApplianceRecipe(_Strict):
             raise ValueError(
                 f"training.ple_cpu_offload is CUDA-only and cannot run on {settings.device!r}"
             )
+        if settings.lora_merge_aware == "bf16" and (
+            self.quantization in ("nf4", "affine4")
+            or settings.experts_in_4bit is True
+            or self.lora is None
+        ):
+            raise ValueError(
+                "training.lora_merge_aware: merge-aware BF16 LoRA requires 16-bit base weights "
+                "with LoRA enabled; drop 4-bit quantization or disable lora_merge_aware"
+            )
+        if (
+            settings.lora_merge_aware == "bf16"
+            and self.lora is not None
+            and self.lora.dropout > 0
+        ):
+            raise ValueError(
+                "training.lora_merge_aware: merge-aware BF16 LoRA requires lora.dropout: 0; "
+                "drop lora.dropout or disable lora_merge_aware"
+            )
+        if (
+            settings.engine == "mlx"
+            and self.transform.environment is not None
+            and self.transform.kind != "es"
+        ):
+            raise ValueError(
+                f"transform.environment: {self.transform.environment} cannot run on the Mac "
+                "engine (training.engine: mlx), whose reinforcement learning answers one turn of "
+                "text and plays no environment; use training.engine: actuator or trl"
+            )
+        pre_flight = self.pre_flight
+        if pre_flight is not None and pre_flight.filter_pass_rate is not None:
+            if self.transform.kind != "grpo" or self.transform.dataset is None:
+                raise ValueError(
+                    "pre_flight.filter_pass_rate keeps the training prompts the model solves at a "
+                    "rate inside the band, for reinforcement learning: it needs transform.kind: "
+                    "grpo and a transform.dataset of prompts"
+                )
+        if self.integrity_audit and (self.transform.kind != "grpo" or self.eval_mode == "none"):
+            raise ValueError(
+                "eval.integrity_audit reads the answers a reinforcement-learning run wrote for "
+                "shortcuts around their checker, after its check: it needs transform.kind: grpo "
+                "and a check (eval.mode fast or strict)"
+            )
+        if pre_flight is not None and pre_flight.check_env:
+            reward_envs = [
+                entry.split("=", 1)[0].strip()
+                for entry in str(self.transform.reward or "").split(",")
+                if entry.split("=", 1)[0].strip().startswith(MANAGED_ENV_PREFIXES)
+            ]
+            if self.transform.environment is None and not reward_envs:
+                raise ValueError(
+                    "pre_flight.check_env checks the environment that scores the answers, and the "
+                    "recipe names none: set transform.environment (or an env: entry in "
+                    "transform.reward), or remove pre_flight.check_env"
+                )
         if settings.padding_free and settings.dtype == "float32" and settings.engine != "actuator":
             raise ValueError("training.padding_free with float32 requires training.engine: actuator")
         if (
@@ -1968,7 +2440,7 @@ class ApplianceRecipe(_Strict):
             updates["training"] = self.training.model_copy(
                 update={"chat_template": normalized["chat_template"]["effective"]}
             )
-        if self.transform.kind == "distill":
+        if self.transform.teacher_model is not None and "teacher" in normalized:
             updates["transform"] = self.transform.model_copy(
                 update={"teacher_model": normalized["teacher"]["effective"]}
             )
@@ -1994,7 +2466,9 @@ def trainer_args_problem(
         return None
     problems: list[str] = []
     for key in recipe.trainer_args:
-        if key in OWNED_TRAINER_ARGS:
+        if key in OWNED_TRAINER_ARGS and not (
+            key == "temperature" and recipe.transform.kind not in ("distill", "self_distill")
+        ):
             problems.append(
                 f"trainer_args.{key}: set by {OWNED_TRAINER_ARGS[key]}; set it there instead"
             )
@@ -2261,12 +2735,11 @@ def parse_recipe(
     return recipe.model_copy(update={"run": recipe.run.model_copy(update={"id": _run_id(recipe)})})
 
 
-def load_recipe(path: str | Path, *, processes: int | None = None) -> ApplianceRecipe:
-    """Read and validate a YAML or TOML recipe file."""
-    p = Path(path)
-    source = str(p)
+def _read_recipe_document(path: Path) -> tuple[Mapping[str, Any], bytes, str]:
+    """Read and parse a YAML or TOML recipe file into ``(document, raw_bytes, source)``."""
+    source = str(path)
     try:
-        data = p.read_bytes()
+        data = path.read_bytes()
         text = data.decode()
     except OSError as exc:
         raise RecipeValidationError(
@@ -2277,7 +2750,7 @@ def load_recipe(path: str | Path, *, processes: int | None = None) -> ApplianceR
             source, (FieldProblem(path="<file>", message=f"is not UTF-8 text: {exc}"),)
         ) from None
 
-    if p.suffix.lower() == ".toml":
+    if path.suffix.lower() == ".toml":
         try:
             document = tomllib.loads(text)
         except tomllib.TOMLDecodeError as exc:
@@ -2306,7 +2779,49 @@ def load_recipe(path: str | Path, *, processes: int | None = None) -> ApplianceR
                 ),
             ),
         )
+    return document, data, source
+
+
+def load_recipe(path: str | Path, *, processes: int | None = None) -> ApplianceRecipe:
+    """Read and validate a YAML or TOML single-stage recipe file."""
+    document, data, source = _read_recipe_document(Path(path))
     recipe = parse_recipe(document, source=source, processes=processes)
+    recipe._source_sha256 = "sha256:" + hashlib.sha256(data).hexdigest()
+    return recipe
+
+
+def load_recipe_or_pipeline(
+    path_or_doc: str | Path | Mapping[str, Any] | ApplianceRecipe | PipelineRecipe,
+    *,
+    source: str | None = None,
+    processes: int | None = None,
+) -> ApplianceRecipe | PipelineRecipe:
+    """Load and validate either a single-stage ``ApplianceRecipe`` or a multi-step ``PipelineRecipe``.
+
+    Accepts a file path (YAML/TOML), an already-parsed mapping, or an existing
+    validated recipe object. Single-stage documents continue through
+    :func:`parse_recipe` unchanged; documents declaring ``steps:`` validate
+    through :func:`actuator.recipes.stages.parse_pipeline_recipe`.
+    """
+    if isinstance(path_or_doc, (ApplianceRecipe, PipelineRecipe)):
+        return path_or_doc
+    if isinstance(path_or_doc, Mapping):
+        if is_pipeline_document(path_or_doc):
+            resolved = source or "<pipeline>"
+            try:
+                return parse_pipeline_recipe(path_or_doc, source=resolved)
+            except ValidationError as exc:
+                raise RecipeValidationError(resolved, _problems(exc)) from None
+        return parse_recipe(path_or_doc, source=source or "<recipe>", processes=processes)
+
+    document, data, file_source = _read_recipe_document(Path(path_or_doc))
+    resolved = source or file_source
+    if is_pipeline_document(document):
+        try:
+            return parse_pipeline_recipe(document, source=resolved)
+        except ValidationError as exc:
+            raise RecipeValidationError(resolved, _problems(exc)) from None
+    recipe = parse_recipe(document, source=resolved, processes=processes)
     recipe._source_sha256 = "sha256:" + hashlib.sha256(data).hexdigest()
     return recipe
 

@@ -2,7 +2,8 @@
 // Copyright 2026 Iluvatar Labs
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Chart, measurementName, measurements, type ChartSeries } from "../components/Chart";
+import { CopyButton } from "../chat/Markdown";
+import { Chart, formatMetric, measurementName, measurements, type ChartSeries } from "../components/Chart";
 import { commandLine } from "../components/Inspector";
 import { DownloadButton } from "../components/Download";
 import { PathAction } from "../components/PathAction";
@@ -14,10 +15,11 @@ import { convertNote, processorNote } from "../components/Sidebar";
 import { SurgeryParetoChart } from "../components/SurgeryParetoChart";
 import { useApp, usePrimary } from "../context";
 import { emptyDraft, reportFile } from "../draft";
-import { gettingModel, isRun, KIND_WORDS, PHASE_WORDS, phaseWords, readRun, resumeWords, runName } from "../run";
+import { gettingModel, isRun, KIND_WORDS, PHASE_WORDS, phaseWords, pipelineSteps, readRun, resumeWords, runName } from "../run";
 import { showValue } from "../settings";
-import { errorText, formatNumber, plural, stripPaths, timeLeft, took, words } from "../strings";
-import type { JobSummary, PhaseRow, RefusalRecord, SearchTry, SurgeryTrialEvent } from "../types";
+import { errorText, formatDuration, formatNumber, plural, stripPaths, timeLeft, took, words } from "../strings";
+import { IconCheck, IconX } from "../components/Icons";
+import type { JobSummary, PhaseRow, PipelineStepSummary, RefusalRecord, SearchTry, SurgeryTrialEvent } from "../types";
 
 /** Colors for overlaid series: the accent, then hues that stay apart in light and dark. */
 export const SERIES_COLORS = ["var(--accent)", "var(--series-2)", "var(--series-3)", "var(--series-4)", "var(--series-5)"];
@@ -29,6 +31,19 @@ interface TrainingViewProps {
   onPause: () => void;
   onCancel: () => void;
   onResume: () => void;
+}
+
+/** The line a run that trains an agent program prints for the address its model calls go to
+ * (`Agent address: http://127.0.0.1:PORT/v1`, a line naming the agent or its proxy with a
+ * loopback address): the address, any query left off. */
+const AGENT_LINE = /(?:agent|proxy).*?(https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d{1,5}(?:\/[^\s?#"']*)?)/i;
+
+function agentAddress(lines: string[]): string | null {
+  for (const line of lines) {
+    const m = AGENT_LINE.exec(line);
+    if (m) return m[1].replace(/[.,;:)]+$/, "");
+  }
+  return null;
 }
 
 /** One job's live stream: its log, its logged measurements and phases (`/v0/jobs/{id}/stream`).
@@ -48,6 +63,8 @@ function useJobStream(job: JobSummary) {
   const [surgeryTrials, setSurgeryTrials] = useState<SurgeryTrialEvent[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [settled, setSettled] = useState(false);
+  // Kept once seen, as the log keeps only its last lines.
+  const [agentUrl, setAgentUrl] = useState<string | null>(null);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -61,6 +78,7 @@ function useJobStream(job: JobSummary) {
         setTries([]);
         setSurgeryTrials([]);
         setSettled(false);
+        setAgentUrl(null);
         let ended = false;
         try {
           await client.consumeSse(`/v0/jobs/${encodeURIComponent(job.id)}/stream`, {
@@ -75,6 +93,7 @@ function useJobStream(job: JobSummary) {
                 }
               } else if (ev.event === "log" && Array.isArray(data.lines)) {
                 const lines = data.lines as string[];
+                setAgentUrl((prev) => prev ?? agentAddress(lines));
                 setLog((prev) => (prev.length + lines.length > 4000 ? [...prev, ...lines].slice(-4000) : [...prev, ...lines]));
               } else if (ev.event === "metric" && data.row && typeof data.row === "object") {
                 setRows((prev) => [...prev, data.row as Record<string, unknown>]);
@@ -131,7 +150,7 @@ function useJobStream(job: JobSummary) {
     };
   }, [client, job.id, upsertJob, attempt]);
 
-  return { log, rows, phases, tries, surgeryTrials, error, settled };
+  return { log, rows, phases, tries, surgeryTrials, error, settled, agentUrl };
 }
 
 /** The sampled answers kept from the stream (`completion` events): enough for the latest step's. */
@@ -247,11 +266,120 @@ function useJobRefusal(job: JobSummary): RefusalRecord | null {
   return record;
 }
 
+/** Phase names an agent-harness run's steps write (`recipes.pipeline`), as against the phases a
+ * run that trains one model goes through. */
+const STEP_PHASES = new Set(["verifier_hygiene", "qualify", "qualify_tasks", "optimize_harness", "harness_refine", "harness_adapter", "coopt", "lora_soup", "super_adapter", "eval_harness", "evaluate", "bundle", "export_bundle"]);
+
+function stepShare(value: unknown): string | null {
+  if (typeof value !== "number") return null;
+  const p = Math.round(value * 1000) / 10;
+  return `${Number.isInteger(p) ? p.toFixed(0) : p.toFixed(1)}%`;
+}
+
+/** What a finished step found, in a few words, from its recorded metrics. */
+function stepFinding(kind: string, m: Record<string, unknown> | undefined): string | null {
+  if (!m) return null;
+  const n = (k: string) => (typeof m[k] === "number" ? (m[k] as number) : null);
+  if (kind === "verifier_hygiene" && n("passed_count") !== null) {
+    const set = n("quarantined_count") ?? 0;
+    const unchecked = n("unchecked_count") ?? 0;
+    return [
+      `${plural(n("passed_count")!, "task")} kept`,
+      set > 0 ? `${set} set aside because ${set === 1 ? "its check was" : "their checks were"} unreliable` : null,
+      unchecked > 0 ? `${unchecked} could not be checked on this computer and ${unchecked === 1 ? "was" : "were"} left out` : null,
+    ]
+      .filter(Boolean)
+      .join("; ");
+  }
+  if (kind === "coopt" && (typeof m.harness_changed === "boolean" || typeof m.model_changed === "boolean")) {
+    return [
+      m.harness_changed === true ? "a harness change kept" : m.harness_changed === false ? "no harness change kept" : null,
+      m.model_changed === true ? "the model trained" : m.model_changed === false ? "no trained model kept" : null,
+    ]
+      .filter(Boolean)
+      .join("; ");
+  }
+  if ((kind === "qualify" || kind === "qualify_tasks") && n("n_test") !== null) {
+    const mde = n("mde_95");
+    return [
+      `${n("n_train") ?? 0} to practice on, ${n("n_dev") ?? 0} to tune on, ${n("n_test")} held back`,
+      m.sufficient_power === false && mde !== null ? `with so few held back, only a change of about ${Math.round(mde * 100)} points or more can show` : null,
+    ]
+      .filter(Boolean)
+      .join("; ");
+  }
+  if ((kind === "harness_refine" || kind === "optimize_harness") && n("dev_score_before") !== null && n("dev_score_after") !== null) {
+    const kept = m.promoted === false ? "no change kept" : Array.isArray(m.changed_files) && m.changed_files.length > 0 ? `changed ${m.changed_files.join(", ")}` : null;
+    return [`tuning tasks ${stepShare(n("dev_score_before"))} → ${stepShare(n("dev_score_after"))}`, kept].filter(Boolean).join("; ");
+  }
+  if ((kind === "eval_harness" || kind === "evaluate") && n("candidate_avg_at_k") !== null && n("base_avg_at_k") !== null)
+    return `${stepShare(n("candidate_avg_at_k"))} of tries passed, against ${stepShare(n("base_avg_at_k"))} before`;
+  return null;
+}
+
+/** An agent-harness run's steps, in order, as one checklist: what each is, whether it is done,
+ * running, failed or not run, how long it took, and what it found. The live phases say which
+ * step runs now; the finished steps' records add their time and findings. */
+function StepList({ phases, steps, running }: { phases: { name: string; done: boolean }[]; steps: PipelineStepSummary[]; running: boolean }) {
+  // The steps' own records in their order (the pipeline writes every step up front, the ones not
+  // reached as pending), each with its live phase where it has begun; with no records yet, the
+  // step phases begun so far.
+  const usedPhases = new Set<number>();
+  const phaseFor = (kind: string) => {
+    const i = phases.findIndex((ph, j) => !usedPhases.has(j) && ph.name === kind);
+    if (i === -1) return null;
+    usedPhases.add(i);
+    return phases[i];
+  };
+  const rows: { kind: string; step: PipelineStepSummary | null; phase: { name: string; done: boolean } | null }[] =
+    steps.length > 0
+      ? steps.map((st) => ({ kind: st.kind, step: st, phase: phaseFor(st.kind) }))
+      : phases.filter((ph) => STEP_PHASES.has(ph.name)).map((ph) => ({ kind: ph.name, step: null, phase: ph }));
+  return (
+    <ol className="run-steps run-steps-live" aria-label="Steps">
+      {rows.map((r, i) => {
+        const st = r.step;
+        const failed = st?.status === "failed" || st?.status === "error";
+        const done = !failed && (Boolean(r.phase?.done) || st?.status === "ok" || st?.status === "complete");
+        const notRun = st?.status === "stopped" || st?.status === "skipped";
+        // Running: its record says so, or its phase began and has not ended while the job runs.
+        const now = !done && !failed && !notRun && running && (st?.status === "running" || (r.phase !== null && !r.phase.done));
+        const waiting = !done && !failed && !notRun && !now && running;
+        const finding = done && st ? stepFinding(r.kind, st.metrics) : null;
+        return (
+          <li key={`${r.kind}-${i}`} className={done ? "is-done" : failed ? "is-bad" : now ? "is-now" : "is-skipped"}>
+            <span className="run-step-mark" aria-hidden="true">
+              {done ? <IconCheck size={13} /> : failed ? <IconX size={13} /> : now ? "●" : "–"}
+            </span>
+            <span className="run-step-text">
+              <span>{PHASE_WORDS[r.kind] ?? words(r.kind)}</span>
+              {finding && <span className="muted">{finding}</span>}
+            </span>
+            <span className="muted">
+              {failed
+                ? "Failed"
+                : done
+                  ? typeof st?.elapsed_s === "number" && st.elapsed_s > 0
+                    ? formatDuration(st.elapsed_s)
+                    : "Done"
+                  : now
+                    ? "Running"
+                    : waiting
+                      ? "Waiting"
+                      : "Not run"}
+            </span>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
 export function TrainingView({ job, onStopKeep, onPause, onCancel, onResume }: TrainingViewProps) {
   const { go, everySetting, trainAgain, startDraft, doctor, jobs } = useApp();
   const refusal = useJobRefusal(job);
   const again = useTryAgain(job);
-  const { log, rows, phases, tries, surgeryTrials, error, settled } = useJobStream(job);
+  const { log, rows, phases, tries, surgeryTrials, error, settled, agentUrl } = useJobStream(job);
   const [showConsole, setShowConsole] = useState(true);
   const [consoleTab, setConsoleTab] = useState<"log" | "metrics">("log");
   const logRef = useRef<HTMLPreElement | null>(null);
@@ -278,6 +406,9 @@ export function TrainingView({ job, onStopKeep, onPause, onCancel, onResume }: T
     }
     return order.map((name) => ({ name, done: state.get(name) === "done" }));
   }, [phases]);
+  // An agent-harness run is a list of steps: shown as one checklist, in place of the phases.
+  const steps = pipelineSteps(job);
+  const stepRun = steps.length > 0 || phaseList.some((ph) => STEP_PHASES.has(ph.name));
 
   // The bar: the summary's progress while it runs; full only for a completed run; else the last logged step.
   const lastStep = typeof last?.step === "number" ? last.step : null;
@@ -451,7 +582,11 @@ export function TrainingView({ job, onStopKeep, onPause, onCancel, onResume }: T
     }
   }
   const heroKeys = new Set(lossSeries.length > 0 ? ["loss", "eval_loss"] : ["reward_mean", "eval_reward"]);
-  const others = Array.from(series.keys()).filter((k) => !heroKeys.has(k));
+  const redundantKeys = new Set<string>();
+  if (series.has("reward_mean")) redundantKeys.add("reward");
+  if (series.has("zero_variance_steps")) redundantKeys.add("zero_var_skipped");
+  const visibleSeries = Array.from(series.entries()).filter(([k]) => !redundantKeys.has(k));
+  const others = visibleSeries.map(([k]) => k).filter((k) => !heroKeys.has(k));
   const name = job.project ? `${job.project} — ${runName(job)}` : KIND_WORDS[job.kind] || job.kind;
 
   return (
@@ -503,7 +638,7 @@ export function TrainingView({ job, onStopKeep, onPause, onCancel, onResume }: T
 
       {job.kind === "export" && reading.ended === "completed" && <ExportClose job={job} />}
 
-      {!convert && phaseList.length > 0 && !pipeline && (
+      {!convert && phaseList.length > 0 && !pipeline && !stepRun && (
         <div className="phases" aria-label="Phases">
           {phaseList.map((ph) => (
             <span key={ph.name} className={ph.done ? "is-done" : reading.phase === "running" ? "is-now" : "is-stopped"}>
@@ -523,6 +658,18 @@ export function TrainingView({ job, onStopKeep, onPause, onCancel, onResume }: T
       {convert && reading.phase === "running" && !reading.cancelling && convertNote(doctor, true) && (
         <div className="banner banner-note" role="note">
           {convertNote(doctor, true)}
+        </div>
+      )}
+
+      {/* A run that trains an agent program: where its model calls go, while it runs. The run
+          starts the agent on each task itself, so this is a fact to see, not a step to take. */}
+      {reading.phase === "running" && !reading.cancelling && agentUrl && (
+        <div className="banner banner-note banner-row" role="note">
+          <span>
+            Your agent talks to: <code>{agentUrl}</code>. The run starts your agent on each task itself and learns from the calls it makes here.
+          </span>
+          <span className="spacer" />
+          <CopyButton text={agentUrl} label="Copy" className="btn btn-sm" />
         </div>
       )}
 
@@ -551,8 +698,13 @@ export function TrainingView({ job, onStopKeep, onPause, onCancel, onResume }: T
             <div key={k.key} className="kpi">
               <div className="kpi-label">{k.label}</div>
               <div className="kpi-value">
-                {formatNumber(k.value)}
-                {k.unit && <span className="kpi-unit">{k.unit}</span>}
+                {formatMetric(k.key, k.value)}
+                {k.unit && (
+                  <>
+                    {" "}
+                    <span className="kpi-unit">{k.unit}</span>
+                  </>
+                )}
               </div>
             </div>
           ))}
@@ -564,6 +716,11 @@ export function TrainingView({ job, onStopKeep, onPause, onCancel, onResume }: T
         <div className="train-charts">
           {convert && <ConvertProgress job={job} reading={reading} rows={rows} settled={settled} />}
           {pipeline && <PipelineSteps job={job} />}
+          {!pipeline && stepRun && (
+            <div className="chart-card">
+              <StepList phases={phaseList} steps={steps} running={reading.phase === "running"} />
+            </div>
+          )}
           {!convert && lossSeries.length > 0 && (
             <div className="chart-card">
               <Chart title={lossSeries.length > 1 ? "Training and dev loss" : "Training loss"} series={lossSeries} height={210} smoothable />
@@ -584,7 +741,7 @@ export function TrainingView({ job, onStopKeep, onPause, onCancel, onResume }: T
             </div>
           )}
           {surgeryTrials.length > 0 && <SurgeryParetoChart trials={surgeryTrials} />}
-          {!convert && series.size === 0 && surgeryTrials.length === 0 && !pipeline && (
+          {!convert && series.size === 0 && surgeryTrials.length === 0 && !pipeline && !stepRun && (
             <div className="empty-card">
               {reading.phase === "running" || reading.phase === "queued"
                 ? "Charts appear when the run logs its first step."
@@ -619,9 +776,9 @@ export function TrainingView({ job, onStopKeep, onPause, onCancel, onResume }: T
                   {log.join("\n")}
                 </pre>
               ) : (
-                <p className="console-empty">Nothing printed yet.</p>
+                <p className="console-empty">{reading.phase === "ended" ? "Nothing was printed." : "Nothing printed yet."}</p>
               )
-            ) : series.size ? (
+            ) : visibleSeries.length ? (
               <div className="console-metrics">
                 <table className="table table-compact">
                   <thead>
@@ -633,14 +790,14 @@ export function TrainingView({ job, onStopKeep, onPause, onCancel, onResume }: T
                     </tr>
                   </thead>
                   <tbody>
-                    {Array.from(series.entries()).map(([k, pts]) => {
+                    {visibleSeries.map(([k, pts]) => {
                       const vals = pts.map((x) => x.value);
                       return (
                         <tr key={k}>
                           <td>{measurementName(k)}</td>
-                          <td className="num mono">{formatNumber(vals[vals.length - 1])}</td>
-                          <td className="num mono">{formatNumber(Math.min(...vals))}</td>
-                          <td className="num mono">{formatNumber(Math.max(...vals))}</td>
+                          <td className="num mono">{formatMetric(k, vals[vals.length - 1])}</td>
+                          <td className="num mono">{formatMetric(k, Math.min(...vals))}</td>
+                          <td className="num mono">{formatMetric(k, Math.max(...vals))}</td>
                         </tr>
                       );
                     })}
@@ -648,7 +805,7 @@ export function TrainingView({ job, onStopKeep, onPause, onCancel, onResume }: T
                 </table>
               </div>
             ) : (
-              <p className="console-empty">No measurements logged yet.</p>
+              <p className="console-empty">{reading.phase === "ended" ? "No measurements were logged." : "No measurements logged yet."}</p>
             )}
           </aside>
         )}

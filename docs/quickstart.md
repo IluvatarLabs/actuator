@@ -42,12 +42,12 @@ Add optional features anytime without rebuilding your environment:
 | `cuda` | Core PyTorch/Transformers/TRL/PEFT training stack (`[trl]`) + Triton kernels, 4-bit NF4 (`bitsandbytes`), `flash-linear-attention`, `torchao` |
 | `mlx` | Native Apple Silicon training and evaluation (`mlx-lm`, `mlx-lm-lora`) plus the core runtime stack (`[trl]`) for tokenization, chat, and export |
 | `rl` | vLLM rollout generation, `math-verify`, and agentic RL environments |
+| `harness` | Agent-harness tasks (`[harbor]`), tool-call safety guard (`[safeagents]`), and harness optimizers (`[optimize]`) — Linux + Docker 28+, Python 3.12+ |
 | `documents` | PDF, DOCX, Markdown, and text extraction (`markitdown`) |
-| `unsloth` | Optional Unsloth engine (`--engine unsloth`, text and vision) |
 | `merge` | Model merging (`actuator merge` via `mergekit`) |
 | `app` | Pulls in `actuator-studio` (**AGPL-3.0-only**): FastAPI + SSE local server and browser Web UI (`actuator ui`) |
 
-Refusal removal (`actuator abliterate`) and vLLM export (`actuator export --vllm`) run heretic and llm-compressor from environments of their own beside Actuator: the desktop app installs them as add-ons, and the guided script below makes an Actuator environment that has them when given `--with-heretic` and `--with-llmcompressor`.
+Refusal removal (`actuator abliterate`), vLLM export (`actuator export --vllm`) and the Unsloth engine (`--engine unsloth`, text and vision) run heretic, llm-compressor and Unsloth from environments of their own beside Actuator: the desktop app installs them as add-ons, and the guided script below makes an Actuator environment that has them when given `--with-heretic`, `--with-llmcompressor` and `--with-unsloth`.
 
 Prefer a single guided script that detects CUDA, ROCm, or Apple Silicon automatically?
 
@@ -190,7 +190,8 @@ actuator resume runs/my-first-run --out runs/my-first-run-cont
 
 ## Next Steps
 
-- Browse 29 production YAML configs in the [Recipes & YAML Guide](recipes.md).
+- Browse 60 production YAML configs in the [Recipes & YAML Guide](recipes.md).
 - Train reasoning and tool-using agents in the [Reinforcement Learning Guide](rl.md).
+- Improve an agent in Pi, OpenCode, Hermes or Codex (the model, the harness, or both — Linux + Docker 28+) in the [Agent Harnesses Guide](harness.md).
 - Ship to Ollama, LM Studio, vLLM, or Hugging Face in the [Export & Transform Guide](export.md).
 - Prefer point-and-click? Read the [Desktop App & Web UI Guide](desktop.md).

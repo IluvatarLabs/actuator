@@ -753,12 +753,14 @@ fn uv_file_name() -> &'static str {
     }
 }
 
-/// GUI apps on macOS get launchd's bare PATH, so the usual install folders are checked as well.
+/// GUI apps on macOS get launchd's bare PATH, so the usual install folders are checked as well
+/// (`.docker/bin`: Docker Desktop's command-line tools when installed for this user only, which
+/// agent tasks run their containers with).
 pub fn extra_bin_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(home) = logs::home_dir() {
         let h = PathBuf::from(home);
-        for rel in [".local/bin", ".cargo/bin", "anaconda3/bin", "miniconda3/bin", "miniforge3/bin"] {
+        for rel in [".local/bin", ".cargo/bin", "anaconda3/bin", "miniconda3/bin", "miniforge3/bin", ".docker/bin"] {
             dirs.push(h.join(rel));
         }
     }

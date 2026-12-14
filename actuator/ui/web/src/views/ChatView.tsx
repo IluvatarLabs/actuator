@@ -8,7 +8,7 @@ import { IconChat } from "../components/Icons";
 import { SteeringToolbar } from "../components/SteeringToolbar";
 import { AppContext } from "../context";
 import { errorText } from "../strings";
-import type { JobSummary, SteeringChatInfo } from "../types";
+import type { ChatThreadSummary, JobSummary, LocalModelItem, ProviderCliItem, SteeringChatInfo } from "../types";
 import "../chat/chat.css";
 import { Composer } from "../chat/Composer";
 import { resolveSettings, SettingsPanel } from "../chat/Settings";
@@ -20,12 +20,15 @@ import {
   getModel,
   markWarm,
   newChat,
+  replaceConversation,
+  setBackendFor,
   setFolderFor,
   stop,
   updateConversation,
   updateModel,
   updateTurn,
   useConversation,
+  useExternalBackend,
   useFolder,
   useModel,
   type ChatSettings,
@@ -107,8 +110,21 @@ export function ChatView({
   const app = useContext(AppContext);
   const jobId = job?.id ?? null;
   const folder = useFolder(jobId);
-  const key = folder ? `folder:${folder}` : jobId ? `job:${jobId}` : null;
-  const target: Target | null = folder ? { artifact: folder } : jobId ? { job_id: jobId } : null;
+  const externalBackend = useExternalBackend(jobId);
+  const key = externalBackend
+    ? `backend:${externalBackend}`
+    : folder
+      ? `folder:${folder}`
+      : jobId
+        ? `job:${jobId}`
+        : null;
+  const target: Target | null = externalBackend
+    ? { backend: externalBackend }
+    : folder
+      ? { artifact: folder }
+      : jobId
+        ? { job_id: jobId }
+        : null;
   const convo = useConversation(key);
   const model = useModel(key);
   const { info } = model;
@@ -122,6 +138,15 @@ export function ChatView({
   const [paneShown, setPaneShown] = useState<"original" | "mine">("mine");
   const switcher = usePopover();
   const settingsPop = usePopover();
+  const threadsPop = usePopover();
+  const backendPop = usePopover();
+  const [savedThreads, setSavedThreads] = useState<ChatThreadSummary[]>([]);
+  const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
+  const [threadsError, setThreadsError] = useState<string | null>(null);
+  const [ollamaModels, setOllamaModels] = useState<LocalModelItem[]>([]);
+  const [cliProviders, setCliProviders] = useState<ProviderCliItem[]>([]);
+  const [customBackendInput, setCustomBackendInput] = useState("");
+  const lastSavedKeyRef = useRef<string>("");
   const instructionsRef = useRef<HTMLTextAreaElement | null>(null);
   const exampleIndex = useRef(0);
   const prefillTaken = useRef<string | null>(null);
@@ -137,14 +162,36 @@ export function ChatView({
   const jobState = job?.status;
   const jobOutcome = job?.outcome;
 
+  const refreshThreads = useCallback(() => {
+    client
+      .chatThreads()
+      .then((res) => {
+        setSavedThreads(res.threads || []);
+        setThreadsError(null);
+      })
+      .catch((err) => setThreadsError(errorText(err)));
+  }, [client]);
+
+  useEffect(() => {
+    refreshThreads();
+    client
+      .localModels()
+      .then((res) => setOllamaModels(res.ollama || []))
+      .catch(() => setOllamaModels([]));
+    client
+      .providersClis()
+      .then((res) => setCliProviders(res.clis || []))
+      .catch(() => setCliProviders([]));
+  }, [client, refreshThreads]);
+
   // What the model is, from the server, each time the chat opens on it.
   useEffect(() => {
     if (!key || !target) return;
-    if (!folder && jobState && jobState !== "finished") {
-      updateModel(key, { info: null, loading: false, error: { text: "This run hasn't finished yet. You can chat with it when it does.", remedy: "switch" } });
+    if (!externalBackend && !folder && jobState && jobState !== "finished") {
+      updateModel(key, { info: null, loading: false, error: { text: "This run hasn't finished yet. You can chat with it when it does, or pick an external backend.", remedy: "switch" } });
       return;
     }
-    if (!folder && typeof ended === "string" && !ENDED_WITH_MODEL.includes(ended)) {
+    if (!externalBackend && !folder && typeof ended === "string" && !ENDED_WITH_MODEL.includes(ended)) {
       updateModel(key, { info: null, loading: false, error: { text: "This run ended without a model to chat with.", remedy: "switch" } });
       return;
     }
@@ -153,7 +200,7 @@ export function ChatView({
     chatInfo(client, target)
       .then((next) => active && updateModel(key, { info: next, error: null, loading: false }))
       .catch((err) => active && updateModel(key, { info: null, error: plainError(err, words), loading: false }));
-    if (!folder && jobId && getModel(key).heldBack === null) {
+    if (!externalBackend && !folder && jobId && getModel(key).heldBack === null) {
       if (jobOutcome === "unverified") updateModel(key, { heldBack: [] });
       else
         client
@@ -164,7 +211,46 @@ export function ChatView({
     return () => {
       active = false;
     };
-  }, [client, key, jobState, ended, jobOutcome, reload]);
+  }, [client, key, externalBackend, folder, jobState, ended, jobOutcome, reload]);
+
+  // Persist active conversation to disk when a turn completes.
+  useEffect(() => {
+    if (!key || convo.busy || convo.turns.length === 0) return;
+    const doneTurns = convo.turns.filter((t) => t.mine.status === "done" || t.mine.status === "stopped");
+    if (doneTurns.length === 0) return;
+    const fingerprint = `${activeThreadId ?? "new"}:${key}:${doneTurns.length}:${doneTurns[doneTurns.length - 1]?.mine.text.length ?? 0}`;
+    if (fingerprint === lastSavedKeyRef.current) return;
+    lastSavedKeyRef.current = fingerprint;
+    const messages: Record<string, unknown>[] = [];
+    if (convo.settings.instructions.trim()) {
+      messages.push({ role: "system", content: convo.settings.instructions.trim() });
+    }
+    for (const turn of doneTurns) {
+      messages.push({ role: "user", content: turn.text });
+      if (turn.mine.text) messages.push({ role: "assistant", content: turn.mine.text });
+    }
+    client
+      .saveChatThread({
+        ...(activeThreadId ? { id: activeThreadId } : {}),
+        title: doneTurns[0].text.slice(0, 80),
+        backend: externalBackend || info?.backend || "transformers",
+        artifact: externalBackend || folder || info?.artifact || null,
+        job_id: externalBackend || folder ? null : jobId,
+        messages,
+        turns: doneTurns,
+        settings: convo.settings,
+      })
+      .then((saved) => {
+        if (saved.id && saved.id !== activeThreadId) {
+          lastSavedKeyRef.current = `${saved.id}:${key}:${doneTurns.length}:${doneTurns[doneTurns.length - 1]?.mine.text.length ?? 0}`;
+          setActiveThreadId(saved.id);
+        }
+        refreshThreads();
+      })
+      .catch(() => {
+        // Non-blocking: chat stays usable even if persistence fails.
+      });
+  }, [activeThreadId, client, convo.busy, convo.settings, convo.turns, externalBackend, folder, info?.artifact, info?.backend, jobId, key, refreshThreads]);
 
   const steeringArtifact = steeringInfo?.artifact ?? null;
   const steeringDefault = steeringInfo?.default_strength ?? 1.0;
@@ -174,16 +260,22 @@ export function ChatView({
   }, [steeringArtifact, steeringDefault]);
 
   const settings = convo.settings;
-  const canCompare = Boolean(info && (info.is_adapter || info.base_model || steeringInfo || settings.compareModel.trim()));
+  const isExternal = Boolean(externalBackend || info?.external);
+  const canCompare = Boolean(!isExternal && info && (info.is_adapter || info.base_model || steeringInfo || settings.compareModel.trim()));
   const compare = convo.compare && canCompare;
   const resolved = resolveSettings(settings, info, compare);
   const blocked = resolved.errors.temperature || resolved.errors.maxTokens ? "Check Chat Settings" : null;
 
   const runLabel = job ? `${job.project || "Default Project"}${runNumber ? ` · Run ${runNumber}` : ""}` : null;
-  const label = folder ? folderName(folder) : (runLabel ?? "Choose a Model");
+  const label = externalBackend
+    ? externalBackend
+    : folder
+      ? folderName(folder)
+      : (runLabel ?? "Choose a Model");
   const baseId = modelName(settings.compareModel.trim() || info?.base_model);
   const baseShort = shortName(baseId);
   const warm = Boolean(info?.warm);
+  const deviceTag = !isExternal && info?.device ? `${info.device}${info.dtype ? ` · ${info.dtype}` : ""}` : null;
 
   const optionsFor = useCallback(
     (asCompare: boolean, temperature?: number, includeSteering = true) => {
@@ -411,35 +503,278 @@ export function ChatView({
   const used = lastDone ? Math.max(usedOf(lastDone.mine.usage) ?? -1, usedOf(lastDone.original?.usage) ?? -1) : -1;
   const contextLength = typeof info?.context_length === "number" && info.context_length > 0 ? info.context_length : null;
 
-  const switcherEl = (
-    <ModelSwitcher
-      label={label}
-      warm={warm}
-      runs={finishedRuns}
-      currentJobId={jobId}
-      folder={folder}
-      canPickRun={Boolean(onSelectJob)}
-      onPickRun={(run) => {
-        setFolderFor(jobId, null);
-        if (run.id !== jobId) onSelectJob?.(run);
-      }}
-      onPickFolder={(path) => setFolderFor(jobId, path)}
-      onUnload={
-        warm
-          ? () => {
-              // Whether it unloaded is read back from the server either way.
-              void unloadChat(client)
-                .then(() => markWarm(null))
-                .catch(() => setReload((n) => n + 1));
-            }
-          : null
+  const openSavedThread = useCallback(
+    async (threadId: string) => {
+      try {
+        const record = await client.chatThread(threadId);
+        let nextKey = key;
+        const isExternalArtifact = Boolean(
+          record.artifact &&
+            (/^(ollama:|ollama\/|cli:|openai:|openai\/|anthropic:|anthropic\/|openrouter:|openrouter\/|vllm:|vllm\/|https?:\/\/)/i.test(
+              record.artifact,
+            ) ||
+              /@https?:\/\//i.test(record.artifact) ||
+              (record.backend && record.backend !== "transformers")),
+        );
+        if (isExternalArtifact && record.artifact) {
+          setBackendFor(jobId, record.artifact);
+          nextKey = `backend:${record.artifact}`;
+        } else if (record.job_id) {
+          setBackendFor(jobId, null);
+          setFolderFor(jobId, null);
+          const matched = finishedRuns.find((r) => r.id === record.job_id);
+          if (matched && onSelectJob) onSelectJob(matched);
+          nextKey = `job:${record.job_id}`;
+        } else if (record.artifact) {
+          setBackendFor(jobId, null);
+          setFolderFor(jobId, record.artifact);
+          nextKey = `folder:${record.artifact}`;
+        }
+        if (nextKey) {
+          const restoredTurns: Turn[] = Array.isArray(record.turns) && record.turns.length > 0
+            ? (record.turns as unknown as Turn[])
+            : (() => {
+                const rebuilt: Turn[] = [];
+                const msgs = Array.isArray(record.messages) ? record.messages : [];
+                for (let i = 0; i < msgs.length; i += 1) {
+                  const msg = msgs[i];
+                  if (msg?.role !== "user") continue;
+                  const next = msgs[i + 1];
+                  const replyText = next?.role === "assistant" && typeof next.content === "string" ? next.content : "";
+                  rebuilt.push({
+                    id: `saved-${threadId}-${i}`,
+                    text: typeof msg.content === "string" ? msg.content : "",
+                    compare: false,
+                    mine: { text: replyText, status: "done" },
+                  });
+                }
+                return rebuilt;
+              })();
+          replaceConversation(nextKey, restoredTurns, (record.settings || {}) as Partial<ChatSettings>);
+          setActiveThreadId(record.id);
+          lastSavedKeyRef.current = `${record.id}:${nextKey}:${restoredTurns.length}:${restoredTurns[restoredTurns.length - 1]?.mine.text.length ?? 0}`;
+        }
+        threadsPop.setOpen(false);
+      } catch (err) {
+        setThreadsError(errorText(err));
       }
-      popover={switcher}
-    />
+    },
+    [client, finishedRuns, jobId, key, onSelectJob, threadsPop],
+  );
+
+  const deleteSavedThread = useCallback(
+    async (threadId: string) => {
+      try {
+        await client.deleteChatThread(threadId);
+        if (activeThreadId === threadId) {
+          if (key) newChat(key);
+          lastSavedKeyRef.current = "";
+          setActiveThreadId(null);
+        }
+        refreshThreads();
+      } catch (err) {
+        setThreadsError(errorText(err));
+      }
+    },
+    [activeThreadId, client, key, refreshThreads],
+  );
+
+  const switcherEl = (
+    <div className="cv-switcher-group">
+      <ModelSwitcher
+        label={label}
+        warm={warm}
+        runs={finishedRuns}
+        currentJobId={jobId}
+        folder={folder}
+        canPickRun={Boolean(onSelectJob)}
+        onPickRun={(run) => {
+          setBackendFor(jobId, null);
+          setFolderFor(jobId, null);
+          setActiveThreadId(null);
+          if (run.id !== jobId) onSelectJob?.(run);
+        }}
+        onPickFolder={(path) => {
+          setBackendFor(jobId, null);
+          setFolderFor(jobId, path);
+          setActiveThreadId(null);
+        }}
+        onUnload={
+          warm
+            ? () => {
+                // Whether it unloaded is read back from the server either way.
+                void unloadChat(client)
+                  .then(() => markWarm(null))
+                  .catch(() => setReload((n) => n + 1));
+              }
+            : null
+        }
+        popover={switcher}
+      />
+      <div className="cv-switcher" ref={backendPop.ref}>
+        <button
+          type="button"
+          className={`cv-pill ${externalBackend ? "is-active" : ""}`}
+          aria-haspopup="menu"
+          aria-expanded={backendPop.open}
+          title="Switch to Ollama, a local CLI, or an API chat backend (works while training runs)"
+          onClick={() => backendPop.setOpen((v) => !v)}
+        >
+          <span>{externalBackend ? "External" : "Backend"}</span>
+        </button>
+        {backendPop.open && (
+          <div className="cv-menu cv-backend-menu" role="menu">
+            <div className="cv-menu-heading">Assistant Backends (usable while training)</div>
+            {externalBackend && (
+              <button
+                type="button"
+                role="menuitem"
+                className="cv-menu-item"
+                onClick={() => {
+                  setBackendFor(jobId, null);
+                  setActiveThreadId(null);
+                  backendPop.setOpen(false);
+                }}
+              >
+                <span className="cv-menu-check" />
+                <span>Back to Local Trained Model</span>
+              </button>
+            )}
+            {ollamaModels.length > 0 && (
+              <div className="cv-menu-group">
+                <div className="cv-menu-heading">Ollama (Local)</div>
+                {ollamaModels.map((m) => {
+                  const spec = `ollama:${m.id}`;
+                  return (
+                    <button
+                      key={spec}
+                      type="button"
+                      role="menuitem"
+                      className="cv-menu-item"
+                      onClick={() => {
+                        setBackendFor(jobId, spec);
+                        setActiveThreadId(null);
+                        backendPop.setOpen(false);
+                      }}
+                    >
+                      <span className="cv-menu-check">{externalBackend === spec ? "✓" : ""}</span>
+                      <span>{m.id}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            {cliProviders.some((c) => c.available) && (
+              <div className="cv-menu-group">
+                <div className="cv-menu-heading">Local CLIs</div>
+                {cliProviders
+                  .filter((c) => c.available)
+                  .map((c) => (
+                    <button
+                      key={c.spec}
+                      type="button"
+                      role="menuitem"
+                      className="cv-menu-item"
+                      disabled={c.usable === false}
+                      title={c.isolation_note || undefined}
+                      onClick={() => {
+                        setBackendFor(jobId, c.spec);
+                        setActiveThreadId(null);
+                        backendPop.setOpen(false);
+                      }}
+                    >
+                      <span className="cv-menu-check">{externalBackend === c.spec ? "✓" : ""}</span>
+                      <span>{c.name}</span>
+                      {c.usable === false && <span className="cv-menu-aside">Opt-in</span>}
+                    </button>
+                  ))}
+              </div>
+            )}
+            <div className="cv-menu-rule" />
+            <form
+              className="cv-menu-folder"
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!customBackendInput.trim()) return;
+                setBackendFor(jobId, customBackendInput.trim());
+                setActiveThreadId(null);
+                setCustomBackendInput("");
+                backendPop.setOpen(false);
+              }}
+            >
+              <input
+                className="cv-field"
+                placeholder="ollama:llama3.2, cli:claude, openai:gpt-4o-mini"
+                aria-label="External chat backend spec"
+                value={customBackendInput}
+                onChange={(e) => setCustomBackendInput(e.target.value)}
+              />
+              <button type="submit" className="cv-button" disabled={!customBackendInput.trim()}>
+                Use
+              </button>
+            </form>
+          </div>
+        )}
+      </div>
+      {deviceTag && <span className="cv-device-tag">{deviceTag}</span>}
+    </div>
   );
   const actionsEl = (
     <div className="cv-toolbar-actions">
-      <NewChatButton disabled={!key || (convo.turns.length === 0 && !convo.busy)} onClick={() => key && newChat(key)} />
+      <div className="cv-switcher" ref={threadsPop.ref}>
+        <button
+          type="button"
+          className="cv-pill"
+          aria-haspopup="menu"
+          aria-expanded={threadsPop.open}
+          onClick={() => {
+            refreshThreads();
+            threadsPop.setOpen((v) => !v);
+          }}
+        >
+          <span>History{savedThreads.length > 0 ? ` (${savedThreads.length})` : ""}</span>
+        </button>
+        {threadsPop.open && (
+          <div className="cv-menu cv-threads-menu" role="menu">
+            <div className="cv-menu-heading">Saved Threads</div>
+            {threadsError && <div className="cv-menu-note">{threadsError}</div>}
+            {savedThreads.length === 0 ? (
+              <div className="cv-menu-note">No saved chats yet. Conversations save automatically after each reply.</div>
+            ) : (
+              savedThreads.map((t) => (
+                <div key={t.id} className="cv-thread-row">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className={`cv-menu-item cv-thread-open ${activeThreadId === t.id ? "is-current" : ""}`}
+                    onClick={() => void openSavedThread(t.id)}
+                  >
+                    <span className="truncate">{t.title || "Untitled chat"}</span>
+                    <span className="cv-menu-aside">{t.message_count}</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="cv-thread-del"
+                    title="Delete saved thread"
+                    aria-label={`Delete ${t.title || "thread"}`}
+                    onClick={() => void deleteSavedThread(t.id)}
+                  >
+                    ×
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+      </div>
+      <NewChatButton
+        disabled={!key || (convo.turns.length === 0 && !convo.busy)}
+        onClick={() => {
+          if (key) newChat(key);
+          setActiveThreadId(null);
+          lastSavedKeyRef.current = "";
+        }}
+      />
     </div>
   );
   let toolbar: ReactNode;

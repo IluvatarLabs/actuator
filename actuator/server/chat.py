@@ -15,13 +15,19 @@ inspect behavior directly.
 from __future__ import annotations
 
 import json
+import os
+import re
+import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterator
+import uuid
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +38,242 @@ USAGE_KEYS = ("prompt_tokens", "completion_tokens", "tokens_per_second", "first_
 """A reply's ``usage`` in the done event of both chat streams, per side: the prompt's tokens,
 the reply's, the reply's tokens per second after its first (Ollama's ``eval_count /
 eval_duration``), and the seconds until its first token; each ``None`` where not measured."""
+
+_THREAD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+MAX_THREAD_BYTES = 4 * 1024 * 1024  # 4 MiB serialized JSON cap
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+_EXTERNAL_PREFIXES = (
+    "ollama:",
+    "ollama/",
+    "ollama://",
+    "cli:",
+    "openai:",
+    "openai/",
+    "anthropic:",
+    "anthropic/",
+    "openrouter:",
+    "openrouter/",
+    "vllm:",
+    "vllm/",
+    "vllm://",
+    "http://",
+    "https://",
+)
+
+
+def is_external_chat_backend(spec: str | None) -> bool:
+    """Return True when ``spec`` names a non-transformers chat backend (Ollama, local CLI, or HTTP API)."""
+    if not isinstance(spec, str):
+        return False
+    cleaned = spec.strip()
+    if not cleaned:
+        return False
+    lower = cleaned.lower()
+    if lower.startswith(_EXTERNAL_PREFIXES):
+        return True
+    return "@http://" in lower or "@https://" in lower
+
+
+def normalize_chat_backend_spec(spec: str) -> str:
+    """Normalize colon-prefixed API specs (``openai:<model>``, ``anthropic:<model>``) to provider syntax."""
+    cleaned = spec.strip()
+    lower = cleaned.lower()
+    for prefix in ("openai:", "anthropic:", "openrouter:", "vllm:"):
+        if lower.startswith(prefix):
+            rest = cleaned[len(prefix) :].strip()
+            return f"{prefix[:-1]}/{rest}"
+    return cleaned
+
+
+def inspect_external_backend(
+    spec: str,
+    *,
+    allow_unisolated_cli: bool = False,
+) -> dict[str, Any]:
+    """Validate and describe an external chat backend without touching PyTorch or the GPU."""
+    from actuator.eval.providers import (
+        parse_provider_spec,
+        require_capability,
+        require_cli_isolation,
+        validate_provider_url,
+    )
+
+    normalized = normalize_chat_backend_spec(spec)
+    parsed = parse_provider_spec(normalized)
+    if parsed.kind == "local_hf":
+        raise ActuatorRefusal(
+            f"{spec!r} resolves to a local model rather than an external chat backend.",
+            code="refused",
+        )
+    if parsed.kind in ("ollama", "vllm", "anthropic", "openai_compat"):
+        validate_provider_url(parsed.base_url, allow_loopback=True)
+    require_capability(parsed.raw_spec, "generation", context="chat")
+    if parsed.kind == "cli":
+        require_cli_isolation(
+            parsed,
+            allow_unisolated_cli=allow_unisolated_cli,
+            context="chat",
+        )
+    return {
+        "artifact": spec.strip(),
+        "backend": parsed.kind,
+        "provider": parsed.as_dict(),
+        "is_adapter": False,
+        "base_model": None,
+        "images": False,
+        "thinking": {"offered": False, "trained": None},
+        "steering": None,
+        "reversible_surgery": False,
+        "external": True,
+        "device": "external",
+        "dtype": None,
+    }
+
+
+def _extract_text_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") == "text":
+                parts.append(str(item.get("text") or ""))
+        return "\n".join(p for p in parts if p)
+    return str(content or "")
+
+
+def _messages_to_system_and_prompt(messages: list[dict[str, Any]]) -> tuple[str | None, str]:
+    """Collapse multi-turn chat messages into ``(system_prompt, prompt_text)`` for text providers."""
+    system_parts: list[str] = []
+    convo: list[tuple[str, str]] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "user").strip().lower()
+        text = _extract_text_content(msg.get("content"))
+        if role == "system":
+            if text.strip():
+                system_parts.append(text.strip())
+        elif role in ("user", "assistant"):
+            convo.append((role, text))
+    system_prompt = "\n\n".join(system_parts) if system_parts else None
+    if len(convo) == 1 and convo[0][0] == "user":
+        return system_prompt, convo[0][1]
+    transcript_lines = [
+        f"{'User' if role == 'user' else 'Assistant'}: {text}" for role, text in convo
+    ]
+    return system_prompt, "\n\n".join(transcript_lines)
+
+
+def _ollama_chat_endpoint(base_url: str) -> str:
+    cleaned = base_url.strip().rstrip("/")
+    if cleaned.endswith("/v1"):
+        cleaned = cleaned[:-3].rstrip("/")
+    return f"{cleaned}/api/chat"
+
+
+def _stream_ollama_loopback(
+    *,
+    base_url: str,
+    model: str,
+    messages: list[dict[str, Any]],
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+    cancel_event: threading.Event | None = None,
+    timeout: float = 120.0,
+) -> tuple[Iterator[str], dict[str, Any]]:
+    """Stream tokens from a loopback Ollama server via ``/api/chat`` (proxies bypassed)."""
+    from actuator.eval.providers import _NoRedirectHandler, validate_provider_url
+
+    url = _ollama_chat_endpoint(base_url)
+    validate_provider_url(url, allow_loopback=True, require_dns=True)
+    wire_messages = [
+        {
+            "role": str(m.get("role") or "user"),
+            "content": _extract_text_content(m.get("content")),
+        }
+        for m in messages
+        if isinstance(m, dict)
+    ]
+    options: dict[str, Any] = {}
+    if temperature is not None:
+        options["temperature"] = float(temperature)
+    if max_tokens is not None:
+        options["num_predict"] = int(max_tokens)
+    payload: dict[str, Any] = {
+        "model": model,
+        "messages": wire_messages,
+        "stream": True,
+    }
+    if options:
+        payload["options"] = options
+
+    usage_box: dict[str, Any] = _no_usage()
+
+    def _gen() -> Iterator[str]:
+        validate_provider_url(url, allow_loopback=True, require_dns=True)
+        body = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            headers={"Content-Type": "application/json", "Accept": "application/x-ndjson"},
+            method="POST",
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
+        started = time.monotonic()
+        first_at: float | None = None
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                for raw_line in resp:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return
+                    line = raw_line.decode("utf-8", "replace").strip()
+                    if not line:
+                        continue
+                    chunk = json.loads(line)
+                    if isinstance(chunk, dict) and chunk.get("error"):
+                        raise RuntimeError(f"Ollama error: {chunk['error']}")
+                    msg = chunk.get("message") if isinstance(chunk, dict) else None
+                    delta = str(msg.get("content") or "") if isinstance(msg, dict) else ""
+                    if delta:
+                        if first_at is None:
+                            first_at = time.monotonic()
+                        yield delta
+                    if isinstance(chunk, dict) and chunk.get("done"):
+                        prompt_tokens = chunk.get("prompt_eval_count")
+                        completion_tokens = chunk.get("eval_count")
+                        eval_ns = chunk.get("eval_duration")
+                        tps = (
+                            float(completion_tokens) / (float(eval_ns) / 1e9)
+                            if isinstance(completion_tokens, int)
+                            and isinstance(eval_ns, int)
+                            and eval_ns > 0
+                            else None
+                        )
+                        usage_box.update(
+                            {
+                                "prompt_tokens": prompt_tokens if isinstance(prompt_tokens, int) else None,
+                                "completion_tokens": completion_tokens if isinstance(completion_tokens, int) else None,
+                                "tokens_per_second": tps,
+                                "first_token_seconds": None if first_at is None else first_at - started,
+                            }
+                        )
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", "replace")[:300]
+            raise RuntimeError(f"Ollama HTTP {exc.code} from {url}: {detail}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            raise RuntimeError(f"Could not reach Ollama at {url}: {exc}") from exc
+
+    return _gen(), usage_box
 
 
 def _carries_image(messages: Any) -> bool:
@@ -453,6 +695,8 @@ class _LoadedModel:
     tokenizer: Any
     is_steering_only: bool = False
     steering_root: Path | None = None
+    device: str | None = None
+    dtype: str | None = None
     last_usage: dict[str, Any] | None = None
     """The usage of the last reply :meth:`stream_tokens` finished (:data:`USAGE_KEYS`)."""
 
@@ -726,39 +970,80 @@ def _default_loader(artifact: str, *, base_model: str | None = None) -> _LoadedM
     # A model named owner/repo@revision (a run's pinned original) loads at that revision.
     source, revision = hub_source(str(load_base))
 
-    dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else (
-        torch.float16 if torch.cuda.is_available() else torch.float32
+    cuda_ok = torch.cuda.is_available()
+    mps_ok = (
+        not cuda_ok
+        and getattr(torch.backends, "mps", None) is not None
+        and torch.backends.mps.is_available()
     )
-    device_map = "auto" if torch.cuda.is_available() else None
-    hybrid = _bind_hybrid_kernels(str(load_base))
-    place = None
-    if not is_adapter and hybrid and device_map is None and torch.backends.mps.is_available():
-        # A hybrid on a Mac's graphics, in bfloat16: as the conversion's own checks run it. On
-        # the processor in float32 its linear-attention layers write a reply many times slower
-        # than a dense model's (seen: a 0.6B one at a fraction of a token a second against
-        # 30 for the model it was made from), which is no way to see how it turned out.
-        dtype, place = torch.bfloat16, "mps"
+    if cuda_ok:
+        dtype = torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16
+        device_map: str | None = "auto"
+        place: str | None = None
+    elif mps_ok:
+        hybrid = _bind_hybrid_kernels(str(load_base))
+        # Load on Apple Silicon MPS in bfloat16/float16 rather than float32 CPU.
+        dtype = torch.bfloat16 if hybrid else torch.float16
+        device_map = None
+        place = "mps"
+    else:
+        _bind_hybrid_kernels(str(load_base))
+        dtype = torch.float32
+        device_map = None
+        place = None
+    if cuda_ok:
+        _bind_hybrid_kernels(str(load_base))
+
     if not steering_only and (path / "tokenizer_config.json").is_file():
         tokenizer = AutoTokenizer.from_pretrained(artifact)
     else:
         tokenizer = AutoTokenizer.from_pretrained(source, revision=revision)
-    model = AutoModelForCausalLM.from_pretrained(
-        source,
-        revision=revision,
-        torch_dtype=dtype,
-        device_map=device_map,
-    )
-    if place is not None:
-        model.to(place)
-    if is_adapter:
+
+    def _load_weights(target_dtype: Any, target_place: str | None) -> Any:
+        loaded = AutoModelForCausalLM.from_pretrained(
+            source,
+            revision=revision,
+            torch_dtype=target_dtype,
+            device_map=device_map,
+        )
+        if target_place is not None:
+            loaded = loaded.to(target_place)
+        if is_adapter:
+            try:
+                from peft import PeftModel
+            except ModuleNotFoundError:
+                raise ActuatorRefusal(
+                    "peft is required to load a LoRA adapter for instant adapter-toggled chat."
+                ) from None
+            loaded = PeftModel.from_pretrained(loaded, artifact)
+            if target_place is not None:
+                loaded = loaded.to(target_place)
+        return loaded
+
+    resolved_dtype = dtype
+    resolved_place = place
+    if place == "mps":
         try:
-            from peft import PeftModel
-        except ModuleNotFoundError:
-            raise ActuatorRefusal(
-                "peft is required to load a LoRA adapter for instant adapter-toggled chat."
-            ) from None
-        model = PeftModel.from_pretrained(model, artifact)
+            model = _load_weights(dtype, "mps")
+        except (RuntimeError, ValueError, TypeError, OSError):
+            alt_dtype = torch.float16 if dtype == torch.bfloat16 else torch.bfloat16
+            try:
+                model = _load_weights(alt_dtype, "mps")
+                resolved_dtype = alt_dtype
+            except (RuntimeError, ValueError, TypeError, OSError):
+                # Safe CPU float32 fallback if MPS cannot load this model/adapter.
+                resolved_dtype = torch.float32
+                resolved_place = "cpu"
+                model = _load_weights(torch.float32, None)
+    else:
+        model = _load_weights(dtype, place)
+
     model.eval()
+    actual_device = str(
+        getattr(model, "device", None) or resolved_place or ("cuda" if cuda_ok else "cpu")
+    )
+    actual_dtype_obj = getattr(model, "dtype", None) or resolved_dtype
+    actual_dtype = str(actual_dtype_obj).removeprefix("torch.")
     return _LoadedModel(
         key=artifact,
         artifact=artifact,
@@ -767,6 +1052,8 @@ def _default_loader(artifact: str, *, base_model: str | None = None) -> _LoadedM
         model=model,
         tokenizer=tokenizer,
         is_steering_only=steering_only,
+        device=actual_device,
+        dtype=actual_dtype,
     )
 
 
@@ -779,11 +1066,13 @@ class ChatSessionManager:
         has_active_jobs: Callable[[], bool],
         *,
         loader: Callable[..., Any] | None = None,
+        external_completer: Callable[..., tuple[str, dict[str, int]]] | None = None,
         allowed_steering_root: Path | str | None = None,
     ) -> None:
         self._lock = admission_lock
         self._has_active_jobs = has_active_jobs
         self._loader = loader or _default_loader
+        self._external_completer = external_completer
         self._images = _image_loader if loader is None else None
         self.allowed_steering_root: Path | None = (
             Path(allowed_steering_root).resolve() if allowed_steering_root is not None else None
@@ -794,6 +1083,14 @@ class ChatSessionManager:
     @property
     def warm_artifact(self) -> str | None:
         return None if self._warm is None else getattr(self._warm, "artifact", None)
+
+    @property
+    def warm_device(self) -> str | None:
+        return None if self._warm is None else getattr(self._warm, "device", None)
+
+    @property
+    def warm_dtype(self) -> str | None:
+        return None if self._warm is None else getattr(self._warm, "dtype", None)
 
     def _validate_request(
         self,
@@ -806,15 +1103,43 @@ class ChatSessionManager:
         max_tokens: int | None = None,
         thinking: bool | None = None,
         steering: dict[str, Any] | None = None,
+        allow_unisolated_cli: bool = False,
     ) -> dict[str, Any]:
-        self.refuse_without_engine()
-        from actuator.adapters.inference.chat import chosen_thinking, require_settings
-
-        require_settings(temperature=temperature, max_tokens=max_tokens, thinking=thinking)
         if not isinstance(messages, list) or not messages:
             raise ActuatorRefusal(
                 "give messages, the conversation so far, oldest first, ending with the user's turn"
             )
+        if is_external_chat_backend(artifact):
+            if temperature is not None:
+                if isinstance(temperature, bool) or not isinstance(temperature, (int, float)) or temperature < 0:
+                    raise ActuatorRefusal("temperature must be a non-negative number")
+            if max_tokens is not None:
+                if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
+                    raise ActuatorRefusal("max_tokens must be a positive integer")
+            if compare:
+                raise ActuatorRefusal(
+                    "Side-by-side adapter Compare Chat requires a local model or trained run; "
+                    "turn off Compare to chat with an external backend.",
+                    code="compare_unsupported",
+                )
+            if _carries_image(messages):
+                raise ActuatorRefusal(
+                    f"{artifact} accepts text messages only; send without an image.",
+                    code="images_unsupported",
+                )
+            if steering is not None:
+                raise ActuatorRefusal(
+                    "Live steering vectors require a local transformers model, not an external backend.",
+                    code="steering_invalid",
+                )
+            info = inspect_external_backend(artifact, allow_unisolated_cli=allow_unisolated_cli)
+            info["thinking_chosen"] = None
+            return info
+
+        self.refuse_without_engine()
+        from actuator.adapters.inference.chat import chosen_thinking, require_settings
+
+        require_settings(temperature=temperature, max_tokens=max_tokens, thinking=thinking)
         info = inspect_chat_artifact(artifact)
         try:
             info["thinking_chosen"] = chosen_thinking(
@@ -919,6 +1244,128 @@ class ChatSessionManager:
                 chunks.append(token)
                 yield {"event": "delta", "data": {"side": side, "delta": token}}
 
+    def _stream_external_reply(
+        self,
+        info: dict[str, Any],
+        messages: list[dict[str, Any]],
+        *,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        allow_unisolated_cli: bool = False,
+        mask_pii: bool = False,
+        cancel_event: threading.Event | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Stream a reply from an external backend (Ollama, local CLI, or HTTP API).
+
+        External backends never load local GPU weights into this process, so they remain
+        usable while a training or export job runs.
+        """
+        if self._closed:
+            yield {
+                "event": "error",
+                "data": coded(
+                    ActuatorRefusal(
+                        "the server is stopping; start it again to chat",
+                        code="chat_busy",
+                        facts={"stopping": True},
+                    )
+                ),
+            }
+            return
+        if cancel_event is not None and cancel_event.is_set():
+            return
+
+        provider_info = info["provider"]
+        backend_kind = str(info.get("backend") or provider_info.get("kind") or "external")
+        normalized_spec = normalize_chat_backend_spec(str(info["artifact"]))
+        yield {
+            "event": "meta",
+            "data": {
+                "artifact": info["artifact"],
+                "backend": backend_kind,
+                "external": True,
+                "is_adapter": False,
+                "base_model": None,
+                "device": "external",
+                "dtype": None,
+                "mode": "single",
+            },
+        }
+        chunks: list[str] = []
+        usage: dict[str, Any] = _no_usage()
+        try:
+            use_ollama_stream = (
+                self._external_completer is None
+                and backend_kind == "ollama"
+                and not bool(provider_info.get("is_remote", False))
+                and not mask_pii
+                and bool(provider_info.get("model"))
+            )
+            if use_ollama_stream:
+                token_iter, usage_box = _stream_ollama_loopback(
+                    base_url=str(provider_info.get("base_url") or "http://127.0.0.1:11434/v1"),
+                    model=str(provider_info["model"]),
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    cancel_event=cancel_event,
+                )
+                with _closing_iter(token_iter) as tokens:
+                    for token in tokens:
+                        if cancel_event is not None and cancel_event.is_set():
+                            return
+                        chunks.append(token)
+                        yield {"event": "delta", "data": {"side": "trained", "delta": token}}
+                usage = usage_box
+            else:
+                from actuator.eval.providers import complete_text_with_usage
+
+                system_prompt, prompt_text = _messages_to_system_and_prompt(messages)
+                completer = self._external_completer or complete_text_with_usage
+                started = time.monotonic()
+                text, raw_usage = completer(
+                    normalized_spec,
+                    prompt_text,
+                    system_prompt=system_prompt,
+                    temperature=0.0 if temperature is None else float(temperature),
+                    max_tokens=1024 if max_tokens is None else int(max_tokens),
+                    mask_pii=mask_pii,
+                    emit_notice=False,
+                    required_capability="generation",
+                    allow_unisolated_cli=allow_unisolated_cli,
+                )
+                elapsed = time.monotonic() - started
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                if text:
+                    chunks.append(text)
+                    yield {"event": "delta", "data": {"side": "trained", "delta": text}}
+                p_tok = raw_usage.get("prompt_tokens") if isinstance(raw_usage, Mapping) else None
+                c_tok = raw_usage.get("completion_tokens") if isinstance(raw_usage, Mapping) else None
+                usage = {
+                    "prompt_tokens": p_tok if isinstance(p_tok, int) and p_tok > 0 else None,
+                    "completion_tokens": c_tok if isinstance(c_tok, int) and c_tok > 0 else None,
+                    "tokens_per_second": (
+                        float(c_tok) / elapsed
+                        if isinstance(c_tok, int) and c_tok > 0 and elapsed > 0
+                        else None
+                    ),
+                    "first_token_seconds": elapsed,
+                }
+        except Exception as exc:  # noqa: BLE001
+            yield {"event": "error", "data": coded(exc)}
+            return
+
+        if cancel_event is not None and cancel_event.is_set():
+            return
+        yield {
+            "event": "done",
+            "data": {
+                "message": {"role": "assistant", "content": "".join(chunks)},
+                "usage": usage,
+            },
+        }
+
     def stream_reply(
         self,
         artifact: str,
@@ -928,12 +1375,14 @@ class ChatSessionManager:
         max_tokens: int | None = None,
         thinking: bool | None = None,
         steering: dict[str, Any] | None = None,
+        allow_unisolated_cli: bool = False,
+        mask_pii: bool = False,
         cancel_event: threading.Event | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Yield SSE event dicts for a single streaming turn: ``meta``, ``delta`` (side
         ``trained``), then ``done`` with the ``message`` and its flat ``usage``; or ``error``
-        with its ``code`` and ``reason``. A conversation with a picture is answered by the
-        model's image-text chat, as ``actuator chat --image`` answers it."""
+        with its ``code`` and ``reason``. External backends (Ollama, local CLI, HTTP API) run
+        without acquiring GPU memory and remain usable while a training job runs."""
         info = self._validate_request(
             artifact,
             messages,
@@ -941,7 +1390,19 @@ class ChatSessionManager:
             max_tokens=max_tokens,
             thinking=thinking,
             steering=steering,
+            allow_unisolated_cli=allow_unisolated_cli,
         )
+        if info.get("external"):
+            yield from self._stream_external_reply(
+                info,
+                messages,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                allow_unisolated_cli=allow_unisolated_cli,
+                mask_pii=mask_pii,
+                cancel_event=cancel_event,
+            )
+            return
         resolved = info["artifact"]
         chosen = info["thinking_chosen"]
         settings = {"temperature": temperature, "max_tokens": max_tokens, "thinking": chosen}
@@ -959,8 +1420,12 @@ class ChatSessionManager:
                 return
             meta_data: dict[str, Any] = {
                 "artifact": resolved,
+                "backend": "transformers",
+                "external": False,
                 "is_adapter": bool(getattr(session, "is_adapter", info["is_adapter"])),
                 "base_model": info["base_model"],
+                "device": getattr(session, "device", None),
+                "dtype": getattr(session, "dtype", None),
                 "mode": "single",
             }
             if steering is not None:
@@ -1069,7 +1534,11 @@ class ChatSessionManager:
             )
             meta_data: dict[str, Any] = {
                 "artifact": resolved,
+                "backend": "transformers",
+                "external": False,
                 "base_model": base_id,
+                "device": getattr(session, "device", None),
+                "dtype": getattr(session, "dtype", None),
                 "mode": mode_label,
                 "instant_toggle": instant_toggle,
             }
@@ -1228,8 +1697,12 @@ def detect_local_models(*, ollama_endpoint: str = "http://127.0.0.1:11434") -> d
     ollama_models: list[dict[str, Any]] = []
     ollama_reachable = False
     try:
-        req = urllib.request.Request(f"{ollama_endpoint.rstrip('/')}/api/tags")
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        from actuator.eval.providers import _NoRedirectHandler, validate_provider_url
+
+        tags_url = f"{ollama_endpoint.rstrip('/')}/api/tags"
+        validate_provider_url(tags_url, allow_loopback=True, require_dns=True)
+        req = urllib.request.Request(tags_url)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
         with opener.open(req, timeout=0.8) as resp:
             payload = json.loads(resp.read().decode("utf-8", "replace"))
             ollama_reachable = True
@@ -1280,3 +1753,228 @@ def detect_local_models(*, ollama_endpoint: str = "http://127.0.0.1:11434") -> d
         "cached_hf": cached_hf,
         "recommended": recommended,
     }
+
+
+def validate_thread_id(raw: Any) -> str:
+    """Validate a persistent chat thread id (alphanumeric/hyphen/underscore, zero path traversal)."""
+    if not isinstance(raw, str):
+        raise ActuatorRefusal(
+            "thread_id must be a string made of letters, digits, hyphens, or underscores.",
+            code="invalid_thread_id",
+        )
+    cleaned = raw.strip()
+    if (
+        not cleaned
+        or ".." in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or "\x00" in cleaned
+        or not _THREAD_ID_RE.fullmatch(cleaned)
+        or cleaned.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES
+    ):
+        raise ActuatorRefusal(
+            f"Invalid thread_id {raw!r}; only letters, digits, hyphens, and underscores (1-64 chars, "
+            "excluding reserved system names) are allowed.",
+            code="invalid_thread_id",
+        )
+    return cleaned
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class ChatThreadStore:
+    """Persistent disk store for chat threads under ``<root>/chats/<thread_id>.json``."""
+
+    def __init__(self, root: Path | str) -> None:
+        self._root = Path(root).resolve()
+        self._chats_dir = self._root / "chats"
+        self._lock = threading.Lock()
+
+    @property
+    def chats_dir(self) -> Path:
+        return self._chats_dir
+
+    def _ensure_dir(self) -> Path:
+        if self._chats_dir.is_symlink():
+            raise ActuatorRefusal(
+                "Chats folder cannot be a symbolic link.",
+                code="invalid_thread_id",
+            )
+        self._chats_dir.mkdir(parents=True, exist_ok=True)
+        resolved = self._chats_dir.resolve()
+        if not resolved.is_relative_to(self._root):
+            raise ActuatorRefusal(
+                "Chats folder must stay inside the server's data directory.",
+                code="invalid_thread_id",
+            )
+        return resolved
+
+    def _thread_path(self, thread_id: str) -> Path:
+        valid_id = validate_thread_id(thread_id)
+        base = self._ensure_dir()
+        candidate = base / f"{valid_id}.json"
+        if candidate.is_symlink():
+            raise ActuatorRefusal(
+                f"Chat thread {valid_id!r} cannot be a symbolic link.",
+                code="invalid_thread_id",
+            )
+        resolved = candidate.resolve(strict=False)
+        if not resolved.is_relative_to(base) or resolved.parent != base:
+            raise ActuatorRefusal(
+                f"Chat thread path for {valid_id!r} escaped the chats directory.",
+                code="invalid_thread_id",
+            )
+        return resolved
+
+    def _read_thread_file(self, path: Path) -> dict[str, Any] | None:
+        if path.is_symlink() or not path.is_file():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    @staticmethod
+    def _summary(thread: Mapping[str, Any]) -> dict[str, Any]:
+        messages = thread.get("messages")
+        turns = thread.get("turns")
+        if isinstance(turns, list) and turns:
+            count = len(turns)
+        elif isinstance(messages, list):
+            count = len(messages)
+        else:
+            count = 0
+        return {
+            "id": str(thread.get("id") or ""),
+            "title": str(thread.get("title") or "Untitled chat"),
+            "backend": thread.get("backend"),
+            "artifact": thread.get("artifact"),
+            "job_id": thread.get("job_id"),
+            "message_count": count,
+            "created_at": thread.get("created_at"),
+            "updated_at": thread.get("updated_at"),
+        }
+
+    def list_threads(self) -> list[dict[str, Any]]:
+        with self._lock:
+            if not self._chats_dir.is_dir() or self._chats_dir.is_symlink():
+                return []
+            base = self._chats_dir.resolve()
+            if not base.is_relative_to(self._root):
+                return []
+            items: list[dict[str, Any]] = []
+            for entry in base.glob("*.json"):
+                if entry.is_symlink() or not _THREAD_ID_RE.fullmatch(entry.stem):
+                    continue
+                data = self._read_thread_file(entry)
+                if data is None:
+                    continue
+                if not data.get("id"):
+                    data["id"] = entry.stem
+                items.append(self._summary(data))
+            items.sort(key=lambda item: str(item.get("updated_at") or ""), reverse=True)
+            return items
+
+    def get_thread(self, thread_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            path = self._thread_path(thread_id)
+            return self._read_thread_file(path)
+
+    def save_thread(self, body: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+        if not isinstance(body, Mapping):
+            raise ActuatorRefusal("Chat thread payload must be a JSON object.")
+        raw_id = body.get("id")
+        if raw_id is None or (isinstance(raw_id, str) and not raw_id.strip()):
+            thread_id = f"chat-{uuid.uuid4().hex[:12]}"
+        else:
+            thread_id = validate_thread_id(raw_id)
+
+        title_raw = body.get("title")
+        if title_raw is not None and not isinstance(title_raw, str):
+            raise ActuatorRefusal("title must be a string")
+        messages = body.get("messages")
+        if messages is not None and not isinstance(messages, list):
+            raise ActuatorRefusal("messages must be a list")
+        turns = body.get("turns")
+        if turns is not None and not isinstance(turns, list):
+            raise ActuatorRefusal("turns must be a list")
+        settings = body.get("settings")
+        if settings is not None and not isinstance(settings, dict):
+            raise ActuatorRefusal("settings must be an object")
+
+        with self._lock:
+            path = self._thread_path(thread_id)
+            existing = self._read_thread_file(path)
+            created = existing is None
+            now = _utc_now_iso()
+            created_at = (
+                existing.get("created_at")
+                if isinstance(existing, dict) and isinstance(existing.get("created_at"), str)
+                else now
+            )
+
+            derived_title = (title_raw or "").strip()
+            if not derived_title and isinstance(turns, list) and turns:
+                first_turn = turns[0]
+                if isinstance(first_turn, dict) and isinstance(first_turn.get("text"), str):
+                    derived_title = first_turn["text"].strip()[:64]
+            if not derived_title and isinstance(messages, list):
+                for msg in messages:
+                    if isinstance(msg, dict) and msg.get("role") == "user":
+                        text = _extract_text_content(msg.get("content")).strip()
+                        if text:
+                            derived_title = text[:64]
+                            break
+            if not derived_title:
+                derived_title = (
+                    str(existing.get("title"))
+                    if isinstance(existing, dict) and existing.get("title")
+                    else "Untitled chat"
+                )
+
+            record: dict[str, Any] = {
+                "id": thread_id,
+                "title": derived_title[:120],
+                "backend": body.get("backend", existing.get("backend") if existing else None),
+                "artifact": body.get("artifact", existing.get("artifact") if existing else None),
+                "job_id": body.get("job_id", existing.get("job_id") if existing else None),
+                "messages": list(messages)
+                if messages is not None
+                else list(existing.get("messages", [])) if existing else [],
+                "turns": list(turns)
+                if turns is not None
+                else list(existing.get("turns", [])) if existing else [],
+                "settings": dict(settings)
+                if settings is not None
+                else dict(existing.get("settings", {})) if existing else {},
+                "created_at": created_at,
+                "updated_at": now,
+            }
+
+            encoded = json.dumps(record, indent=2, ensure_ascii=False) + "\n"
+            if len(encoded.encode("utf-8")) > MAX_THREAD_BYTES:
+                raise ActuatorRefusal(
+                    f"Chat thread exceeds the {MAX_THREAD_BYTES // (1024 * 1024)} MiB size limit.",
+                    code="payload_too_large",
+                )
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{thread_id}.", suffix=".tmp", dir=str(path.parent))
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(encoded)
+                os.replace(tmp_name, path)
+            except BaseException:
+                with suppress(OSError):
+                    os.unlink(tmp_name)
+                raise
+            return record, created
+
+    def delete_thread(self, thread_id: str) -> bool:
+        with self._lock:
+            path = self._thread_path(thread_id)
+            if not path.is_file():
+                return False
+            path.unlink()
+            return True

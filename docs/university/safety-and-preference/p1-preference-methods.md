@@ -26,7 +26,7 @@ Actuator keeps the fast **logprob margin** always on — and pairs it with **`--
 | **`orpo`** | `(prompt, chosen, rejected)` pairs | **No** (reference-free odds ratio + SFT) | NVIDIA CUDA & Apple Silicon MLX | Single-stage alignment from a base or lightly tuned model, including Apple Silicon Macs |
 | **`simpo`** | `(prompt, chosen, rejected)` pairs | **No** (reference-free length-normalized margin) | NVIDIA CUDA | Strong defense against verbosity hacking; zero reference pass; composes cleanly with `--preserve-safety` |
 
-> **Full TRL DPO loss catalog:** In addition to `sigmoid`, `ipo`, `apo_zero`, and `robust`, Actuator exposes and validates TRL's typed DPO losses directly via `--loss-type` (or YAML `training.dpo_loss_type`): `hinge`, `exo_pair`, `nca_pair`, `bco_pair`, `sppo_hard`, `aot`, `aot_pair`, `discopop`, `apo_down`, and `sft`.
+> **Full DPO loss catalog:** In addition to `sigmoid`, `ipo`, `apo_zero`, and `robust`, Actuator supports typed DPO losses directly via `--loss-type` (or YAML `training.dpo_loss_type`): `hinge`, `exo_pair`, `nca_pair`, `bco_pair`, `sppo_hard`, `aot`, `aot_pair`, `discopop`, `apo_down`, and `sft`.
 
 ---
 
@@ -99,7 +99,7 @@ actuator train nvidia/HelpSteer3 \
 
 ## Step 2: Run Preference Alignment Natively on an Apple Silicon Mac (`mlx`)
 
-On an Apple Silicon Mac (`Apple M1`–`Apple M4`), Actuator ships native MLX preference recipes for **`dpo`** and **`orpo`** (`mlx-lm-lora` in unified memory):
+On an Apple Silicon Mac (`Apple M1`–`Apple M4`), Actuator ships native MLX preference recipes for **`dpo`** and **`orpo`** running directly in unified memory:
 
 ```bash
 # Native MLX DPO on Apple Silicon
@@ -127,42 +127,17 @@ actuator train nvidia/HelpSteer3 \
 
 ---
 
-## Reading the Blind Pairwise Verdict
+## What to Check in Your Verdict
 
-```bash
-actuator explain runs/hs3-simpo --plain
-```
+Compare `actuator explain <run_dir> --plain` (or `receipt.json`) across whichever preference methods you run on your NVIDIA GPU (`dpo`, `ipo`/`apo_zero`, `kto`, `orpo`, `simpo`) or Apple Silicon Mac (`mlx` `dpo` and `orpo`):
 
-Check four numbers together before picking a winner:
-1. **Blind Pairwise Win Rate (`win_rate` / `win_or_tie_rate`) & `p`-value:** Did the trained model's actual generated answers beat Base on unseen prompts?
-2. **Length-Controlled Win Rate:** If raw win rate jumped mostly because responses doubled in word count, length-controlled win rate exposes verbosity hacking immediately.
-3. **`position_consistency`:** Confirms the judge gave consistent verdicts when `(Base, Trained)` was swapped to `(Trained, Base)`.
-4. **General Performance Axis (`format-invariants` + EOS/loop sanity):** Ensures preference tuning did not break JSON/structured formatting or induce endless repetition.
-
----
-
-## Measured Results
-
-*Hardware, timings, memory, and scores will be populated after end-to-end verification runs on shipped code.*
-
-### 1× 24 GB NVIDIA GPU (`Qwen/Qwen3-8B`, `nvidia/HelpSteer3`)
-
-| Method | Hardware | Wall-Clock Time | Peak VRAM | Logprob Margin | Blind Pairwise Win Rate (vs. Base) | Length-Controlled Win Rate | `position_consistency` | Axis 3 — Performance (`format-invariants` / EOS Sanity) |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| **Base (`Qwen3-8B`)** | UNVERIFIED — pending end-to-end verification run | — | — | `0.000` | `50.0%` (ref) | `50.0%` (ref) | — | UNVERIFIED — pending end-to-end verification run |
-| **DPO (`sigmoid`)** | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
-| **DPO (`ipo` / `apo_zero`)** | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
-| **KTO** | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
-| **ORPO** | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
-| **SimPO** | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
-
-### Apple Silicon Mac (`Qwen/Qwen3-4B`, `--engine mlx`, `nvidia/HelpSteer3`)
-
-| Method | Hardware | Wall-Clock Time | Peak Unified Memory | Logprob Margin | Blind Pairwise Win Rate (vs. Base) | Length-Controlled Win Rate | `position_consistency` | Axis 3 — Performance (`format-invariants` / EOS Sanity) |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| **Base (`Qwen3-4B`)** | UNVERIFIED — pending end-to-end verification run | — | — | `0.000` | `50.0%` (ref) | `50.0%` (ref) | — | UNVERIFIED — pending end-to-end verification run |
-| **MLX DPO** | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
-| **MLX ORPO** | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
+| Metric | Where to Look | What a Healthy Winner Looks Like |
+| --- | --- | --- |
+| **Logprob margin** | `receipt.json` (held-out preference check) | Positive margin above the `0.000` base reference, confirming chosen completions score above rejected ones |
+| **Blind pairwise win rate (vs. Base)** | `receipt.json` (`--judge` pairwise verdict) | Generated replies beat untouched Base (`>50%`, statistically significant `p`-value and 95% CI) across the full held-out split |
+| **Length-controlled win rate** | `receipt.json` (`--judge` pairwise verdict) | Win rate stays strong after controlling for response length, proving the model improved quality rather than padding verbosity |
+| **`position_consistency`** | `receipt.json` (`--judge` pairwise verdict) | High agreement when `(Base, Trained)` is order-swapped to `(Trained, Base)`, confirming a reliable judge signal |
+| **Axis 3 — General performance** | `receipt.json` (`format-invariants` & EOS checks) | Structured formatting and clean termination hold steady with zero repetition loops |
 
 ---
 

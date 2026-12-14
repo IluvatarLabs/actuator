@@ -183,14 +183,54 @@ class ActuatorDistillTrainer(SFTTrainer):
                 "labels mask defines which next-token positions enter KL."
             )
 
-        supervised, outputs = super().compute_loss(
+        if not model.training and not return_outputs:
+            return super().compute_loss(
+                model,
+                inputs,
+                return_outputs=False,
+                num_items_in_batch=num_items_in_batch,
+            )
+
+        # Call base HF Trainer.compute_loss directly so the model runs a single
+        # differentiable forward pass (fused_lm_head=False) producing both the
+        # supervised NLL loss and full student logits. TRL 1.19's SFTTrainer.compute_loss
+        # recomputes logits inside torch.no_grad() when return_outputs=True, which would
+        # detach student logits and zero out distillation gradients.
+        fwd_inputs = dict(inputs)
+        fwd_inputs["use_cache"] = False
+        if getattr(self, "aux_loss_enabled", False):
+            fwd_inputs["output_router_logits"] = True
+        supervised, outputs = super(SFTTrainer, self).compute_loss(
             model,
-            inputs,
+            fwd_inputs,
             return_outputs=True,
             num_items_in_batch=num_items_in_batch,
         )
+        mode = "train" if model.training else "eval"
+        metrics_by_mode = getattr(self, "_metrics", None)
+        if isinstance(metrics_by_mode, Mapping) and mode in metrics_by_mode:
+            if mode == "train" and "attention_mask" in inputs:
+                num_tokens_in_batch = (
+                    self.accelerator.gather_for_metrics(inputs["attention_mask"].sum()).sum().item()
+                )
+                self._total_train_tokens = getattr(self, "_total_train_tokens", 0) + (
+                    num_tokens_in_batch // getattr(self, "_tp_size", 1)
+                )
+            metrics_by_mode[mode]["num_tokens"] = [getattr(self, "_total_train_tokens", 0)]
         if not model.training:
             return (supervised, outputs) if return_outputs else supervised
+
+        student_logits = getattr(outputs, "logits", None)
+        if outputs is None or student_logits is None:
+            raise RuntimeError(
+                "ActuatorDistillTrainer requires full student logits from forward(), "
+                f"got {type(outputs).__name__} without logits."
+            )
+        if torch.is_grad_enabled() and not student_logits.requires_grad:
+            raise RuntimeError(
+                "ActuatorDistillTrainer received detached student logits "
+                "(requires_grad=False); gradients would not flow through distillation KL."
+            )
 
         state = self.actuator_distill
         state.last_step = int(self.state.global_step)
@@ -208,7 +248,7 @@ class ActuatorDistillTrainer(SFTTrainer):
                 )
             train_kl = masked_kl(
                 teacher_outputs.logits[..., :-1, :],
-                outputs.logits[..., :-1, :],
+                student_logits[..., :-1, :],
                 labels=labels[..., 1:],
                 temperature=state.temperature,
                 t_squared=True,

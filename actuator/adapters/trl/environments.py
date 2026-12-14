@@ -13,23 +13,22 @@ read without running before it is loaded (``reward._file_problem``), run by the 
 documentation's recipe for a source file, a relative path resolving from the directory
 actuator runs in. Each refusal names the key, what is wrong and the fix.
 
-**A container task set** (``transform.environment: harbor:<task set>``) is TRL's own Harbor
-integration, used as TRL documents it (``trl/experimental/harbor/_spec.py:15-37``): one
-``HarborSpec`` over the tasks (:func:`task_set`), whose three properties are GRPO's dataset, its
-environment factory and its reward; each task is a folder with an instruction, a container and
-tests, played by TRL's built-in agent in Docker, the spec's own defaults
-(``_spec.py:138-147``), and its tests are its reward. Its tasks are the data, so the data step
-splits them and the verdict plays the unseen ones once each through TRL's own GRPO evaluation
+**A container task set** (``transform.environment: harbor:<task set>``) uses Actuator's native
+Harbor integration (:mod:`actuator.adapters.trl.harbor_native`): one ``HarborSpec`` over the tasks
+(:func:`task_set`), whose three properties are GRPO's dataset, its environment factory and its
+reward; each task is a folder with an instruction, a container and tests, played by Actuator's
+built-in bash agent in Docker, and its tests are its reward. Its tasks are the data, so the data
+step splits them and the verdict plays the unseen ones once each through TRL's own GRPO evaluation
 (:func:`play`), with the settings training plays them with (:func:`play_settings`). Nothing here
 plays a rollout, starts a container or installs anything. A task whose container cannot be
 started, or which cannot be scored, fails its own answer and the run goes on (:func:`_task_env`):
 in training that answer trains nothing, is counted for the receipt (:func:`unscored`), and a first
 step with no answer scored refuses the run (:func:`_training_spec`); in a measurement that task
 is left out of the comparison for both models, and a measurement that could play no task refuses
-the run (:func:`play`). TRL stops a task's container when its environment starts the next task (``trl/experimental/harbor/_env.py:107``); every container a run's
-tasks were played in is removed by the process that launched the run once the process that played
-them has ended, however it ended, found by Docker's own record of the run's task folder
-(``cli/launch.task_folder``).
+the run (:func:`play`). ``HarborEnv`` stops a task's container when its environment starts the
+next task; every container a run's tasks were played in is removed by the process that launched
+the run once the process that played them has ended, however it ended, found by Docker's own
+record of the run's task folder (``cli/launch.task_folder``).
 """
 
 from __future__ import annotations
@@ -39,14 +38,28 @@ import concurrent.futures
 import functools
 import importlib
 import importlib.util
+import hashlib
 import inspect
 import logging
 import math
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from actuator.adapters.trl.openenv import (
+    OPENENV,
+    OpenEnvAdapter,
+    load_openenv_environment,
+    openenv_unavailable,
+)
 from actuator.probes.envs.base import (
     EnvironmentTask,
     RolloutEnvironment,
@@ -69,27 +82,44 @@ _VERIFIERS_ROOT = "verifiers"
 """Optional third-party package name for Prime Intellect's ``verifiers`` ecosystem."""
 
 __all__ = [
+    "AGENT_TASKS_EXAMPLE",
     "BUILTIN_ENV",
+    "OPENENV",
     "UNSCORED_SHARE",
     "VERIFIERS",
     "CallableEnvironmentAdapter",
+    "ExternalAgentEnvironment",
     "HarborEnvironmentAdapter",
+    "HarborOpenEnvRolloutWorker",
+    "OpenEnvAdapter",
     "VerifiersEnvironmentAdapter",
+    "audit_episode_logprobs",
+    "build_harness_targets",
+    "compute_harness_group_rewards_and_advantages",
+    "harness_names",
     "load_harbor_environment",
+    "load_openenv_environment",
     "load_verifiers_environment",
+    "external_agent_unavailable",
+    "openenv_unavailable",
     "play",
     "play_settings",
     "resolve_environment",
+    "resolve_harbor_task_dirs",
+    "resolve_harness_runtime_options",
     "task_set",
     "task_set_unavailable",
     "tools_unavailable",
     "train_tasks",
     "trainer_kwargs",
     "trains_on_builtin_env",
+    "trains_on_harness",
     "trains_on_managed_env",
+    "trains_on_openenv",
     "trains_on_tasks",
     "trains_on_verifiers",
     "unscored",
+    "unscored_follows_environment",
 ]
 
 
@@ -183,6 +213,32 @@ def trains_on_tasks(recipe: ApplianceRecipe) -> bool:
     return environment is not None and environment.startswith(HARBOR)
 
 
+def harness_names(recipe: Any) -> tuple[str, ...]:
+    """Return configured opt-in external harness name(s) on ``recipe``, else ``()``."""
+    transform = getattr(recipe, "transform", None)
+    names: list[str] = []
+    for raw in (
+        getattr(transform, "harnesses", None),
+        getattr(transform, "harness", None),
+        getattr(recipe, "harness", None),
+    ):
+        if isinstance(raw, str):
+            cleaned = raw.strip()
+            if cleaned and cleaned not in names:
+                names.append(cleaned)
+        elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+            for item in raw:
+                cleaned = str(item).strip()
+                if cleaned and cleaned not in names:
+                    names.append(cleaned)
+    return tuple(names)
+
+
+def trains_on_harness(recipe: Any) -> bool:
+    """Whether ``recipe`` opts into loop-owning external harness mode (``transform.harness``)."""
+    return bool(harness_names(recipe))
+
+
 def trains_on_verifiers(recipe: ApplianceRecipe) -> bool:
     """Whether the recipe's ``transform.environment`` is a ``verifiers`` environment (``vf:<name>``)."""
     environment = recipe.transform.environment
@@ -195,12 +251,22 @@ def trains_on_builtin_env(recipe: ApplianceRecipe) -> bool:
     return environment is not None and environment.startswith(BUILTIN_ENV)
 
 
+def trains_on_openenv(recipe: ApplianceRecipe) -> bool:
+    """Whether the recipe's ``transform.environment`` is an OpenEnv environment (``openenv:...``)."""
+    environment = recipe.transform.environment
+    return environment is not None and environment.startswith(OPENENV)
+
+
 def trains_on_managed_env(recipe: ApplianceRecipe) -> bool:
-    """Whether ``transform.environment`` names a managed environment (``harbor:``, ``vf:``, or ``env:``)."""
+    """Whether ``transform.environment`` names a managed environment (``harbor:``, ``vf:``, ``env:``,
+    or ``openenv:``) or ``transform.external_agent`` names an agent's tasks: either brings its own
+    tasks and reward."""
     return (
-        trains_on_tasks(recipe)
+        recipe.transform.external_agent is not None
+        or trains_on_tasks(recipe)
         or trains_on_verifiers(recipe)
         or trains_on_builtin_env(recipe)
+        or trains_on_openenv(recipe)
     )
 
 
@@ -248,7 +314,7 @@ def task_set(
     - One task set, named twice, is one: ``transform.environment`` and the split record's
       ``source.path`` are equal, character for character, or the run is refused before the
       model is loaded (:func:`task_set_unavailable`)."""
-    from trl.experimental.harbor import HarborSpec
+    from actuator.adapters.trl.harbor_native import HarborSpec
 
     indices = [int(row["task_index"]) for row in rows]
     return (spec or HarborSpec)(str(tasks), agent=agent, indices=indices)
@@ -322,12 +388,12 @@ def _causes(causes: Mapping[str, int]) -> str:
 
 @functools.cache
 def _task_env() -> type:
-    """The environment a task is played in, in training and in :func:`play`: TRL's own
-    (``HarborBashEnv``, the spec's ``agent="bash"``, ``trl/experimental/harbor/_env.py:209-226``),
+    """The environment a task is played in, in training and in :func:`play`: Actuator's native
+    :class:`~actuator.adapters.trl.harbor_native.HarborBashEnv` (the spec's ``agent="bash"``),
     but that a task whose container cannot be started, or which cannot be scored, fails its own
     answer and not the run.
 
-    TRL raises container failures directly from ``reset`` and ``reward``, so one failing task
+    Container failures raise directly from ``reset`` and ``reward``, so one failing task
     would abort the whole run. Instead, this wrapper isolates container failures per rollout by
     returning ``NaN`` (which GRPO treats as an unscored completion, excluded from group baseline
     and advantage calculation), stops the failed container immediately, logs one warning in
@@ -339,7 +405,7 @@ def _task_env() -> type:
     (``grpo_trainer.py:2056-2066``)."""
     import math
 
-    from trl.experimental.harbor import HarborBashEnv
+    from actuator.adapters.trl.harbor_native import HarborBashEnv
 
     class TaskEnv(HarborBashEnv):
         failure: Exception | None = None
@@ -386,14 +452,13 @@ def _task_env() -> type:
 
 @functools.cache
 def _training_spec() -> type:
-    """TRL's ``HarborSpec`` with its reward (``_spec.py:53-62``, :func:`_task_env`'s NaN for a
+    """Actuator's native ``HarborSpec`` with its reward (:func:`_task_env`'s NaN for a
     failed answer) counted for the receipt (:func:`unscored`), and checked once, on the first
     batch of answers the run plays: where not one of them could be scored, the run is refused
     there, naming the first failure and what to do, rather than training on nothing and finding
     it at the end. Later batches whose answers all fail continue and are counted, since a
-    registry or container can fail transiently. The reward keeps TRL's name, so the metrics TRL
-    logs by it are unchanged."""
-    from trl.experimental.harbor import HarborSpec
+    registry or container can fail transiently."""
+    from actuator.adapters.trl.harbor_native import HarborSpec
 
     class TrainingTasks(HarborSpec):
         @functools.cached_property
@@ -455,6 +520,64 @@ def _counted(reward: Any) -> Any:
     return counted
 
 
+class _RecordsUnscored:
+    """An environment's reward function that remembers which answers of its last call it could
+    not score, for :func:`unscored_follows_environment`. Every other attribute (``__name__``,
+    ``task_answers``, ``task_causes``) is the wrapped function's."""
+
+    def __init__(self, reward: Callable[..., list[float]]) -> None:
+        self._reward = reward
+        self.last_unscored: list[bool] | None = None
+        self.__name__ = getattr(reward, "__name__", "environment")
+
+    def __call__(self, *args: Any, **kwargs: Any) -> list[float]:
+        values = self._reward(*args, **kwargs)
+        self.last_unscored = [v is None or not math.isfinite(float(v)) for v in values]
+        return values
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._reward, name)
+
+
+def unscored_follows_environment(
+    environment_reward: Callable[..., list[float]], extra: Sequence[Callable[..., Any]]
+) -> list[Callable[..., Any]]:
+    """``[environment_reward, *extra]`` where an extra reward gives NaN for every answer the
+    environment could not score.
+
+    TRL sums the reward functions that scored an answer and calls it unscorable only when none
+    did (``nansum``, ``grpo_trainer.py``), so an environment that failed on an answer would leave
+    that answer rewarded by the extras alone and compared in its group against answers given
+    both. The environment's function is called first (TRL calls synchronous functions in order
+    and gathers asynchronous ones after), so each extra reads which answers of this batch it left
+    unscored."""
+    recorder = _RecordsUnscored(environment_reward)
+
+    def gated(fn: Callable[..., Any]) -> Callable[..., Any]:
+        def mask(values: Sequence[Any]) -> list[Any]:
+            unscored = recorder.last_unscored
+            if unscored is None or len(unscored) != len(values):
+                return list(values)
+            return [math.nan if skip else value for skip, value in zip(unscored, values, strict=True)]
+
+        if inspect.iscoroutinefunction(fn):
+
+            async def gated_async(*args: Any, **kwargs: Any) -> list[Any]:
+                return mask(await fn(*args, **kwargs))
+
+            wrapper: Callable[..., Any] = gated_async
+        else:
+
+            def gated_sync(*args: Any, **kwargs: Any) -> list[Any]:
+                return mask(fn(*args, **kwargs))
+
+            wrapper = gated_sync
+        wrapper.__name__ = getattr(fn, "__name__", "reward")
+        return wrapper
+
+    return [recorder, *(gated(fn) for fn in extra)]
+
+
 def _gathered(part: Any) -> list[Any]:
     """``part`` from every process of the run, in rank order (accelerate's ``gather_object``);
     ``[part]`` in a run of one process. Every process must ask."""
@@ -510,17 +633,22 @@ def train_tasks(recipe: ApplianceRecipe) -> tuple[Any, Any]:
 
 
 def task_set_unavailable(recipe: ApplianceRecipe) -> str | None:
-    """Why the recipe's container task set cannot be trained here, before anything is spent, or
-    ``None`` (and ``None`` for a recipe that names none): ``transform.dataset`` is not the split
-    of a task set the data step wrote, or that split was made from another task set than the
-    one ``transform.environment`` names (the part read back names it, ``Validated.path``; the
-    receipt names the environment and training plays the split, so they must be one); the
-    ``harbor`` package is not installed (the installer's
-    ``--with-harbor``); ``docker`` is not on the path; a task takes an environment variable from
-    this computer that is not set here (:func:`_variables_unset`). Each is one plain sentence that
-    names what is missing and the fix; the caller ends it. Nothing is installed or started. Whether
-    the model can play a task's tools is :func:`tools_unavailable`'s, asked of every run that plays
-    tools."""
+    """Why the recipe's container task set or OpenEnv target cannot be trained here, before
+    anything is spent, or ``None`` (and ``None`` for a recipe that names none): ``transform.dataset``
+    is not the split of a task set the data step wrote, or that split was made from another task
+    set than the one ``transform.environment`` names (the part read back names it,
+    ``Validated.path``; the receipt names the environment and training plays the split, so they
+    must be one); the ``harbor`` package is not installed (the installer's ``--with-harbor``);
+    ``docker`` is not on the path; a task takes an environment variable from this computer that
+    is not set here (:func:`_variables_unset`); or an ``openenv:`` target is invalid or missing
+    its optional transport dependencies. Each is one plain sentence that names what is missing and
+    the fix; the caller ends it. Nothing is installed or started. Whether the model can play a
+    task's tools is :func:`tools_unavailable`'s, asked of every run that plays tools. An agent
+    program's tasks (``transform.external_agent``) are :func:`external_agent_unavailable`'s."""
+    if recipe.transform.external_agent is not None:
+        return external_agent_unavailable(recipe)
+    if trains_on_openenv(recipe):
+        return openenv_unavailable(str(recipe.transform.environment))
     if not trains_on_tasks(recipe):
         return None
     import importlib.util
@@ -551,10 +679,23 @@ def task_set_unavailable(recipe: ApplianceRecipe) -> str | None:
     if importlib.util.find_spec("harbor") is None:
         from actuator.errors import install_command
 
+        if trains_on_harness(recipe):
+            return (
+                "transform.harness: external harness task sets require the harbor and openenv "
+                "packages (Python 3.12 or newer): "
+                f"{install_command('harness')}."
+            )
         return (
             "transform.environment: a container task set is played by the harbor package, "
             "which is not installed here. It runs on Linux, with Python 3.12 or newer: "
             f"{install_command('harbor')}."
+        )
+    if trains_on_harness(recipe) and importlib.util.find_spec("openenv") is None:
+        from actuator.errors import install_command
+
+        return (
+            "transform.harness: loop-owning external harness rollouts require the openenv "
+            f"package (Python 3.12 or newer): {install_command('harness')}."
         )
     if shutil.which("docker") is None:
         return (
@@ -660,6 +801,15 @@ def tools_unavailable(recipe: ApplianceRecipe, *, read_hub: bool = True) -> str 
         if not env.tools_schema:
             return None
     if tools is None and environment is not None and environment.startswith(VERIFIERS):
+        return None
+    if tools is None and (
+        trains_on_harness(recipe)
+        or (
+            environment is not None
+            and environment.startswith(OPENENV)
+            and recipe.trainer_settings.vllm_mode == "async"
+        )
+    ):
         return None
     from trl.chat_template_utils import add_response_schema, supports_tool_calling
 
@@ -865,17 +1015,16 @@ def play(plan: Mapping[str, Any], model: Any, processor: Any) -> list[float | No
 def _from_container(exc: BaseException) -> Any:
     """The environment (a ``HarborEnv``) ``exc`` was raised through, or ``None``: a failure of a
     task's container, environment or verifier is raised through
-    ``HarborEnv._run`` (TRL 1.14.2 ``trl/experimental/harbor/_env.py:67-69``), the one call
-    through which TRL drives every Harbor operation on a task, its start (``:71-74``,
-    ``:101-123``), its commands (``:78-80``), its verifier (``:87-96``, ``:162-182``) and its
-    teardown (``:184-193``), and which raises again what Harbor and its container backend raised
+    :meth:`actuator.adapters.trl.harbor_native.HarborEnv._run`, the one call through which
+    Actuator drives every Harbor operation on a task (its start, commands, verifier, and
+    teardown), and which raises again what Harbor and its container backend raised
     (``concurrent.futures.Future.result``). The call, not a list of Harbor's exception classes,
-    decides, since whatever Harbor or its backend raises while TRL plays a task reaches TRL
+    decides, since whatever Harbor or its backend raises while playing a task reaches the caller
     through it. Read from the frames the exception was raised through (the standard library's
     ``traceback.walk_tb``): the environment is that call's ``self``."""
     import traceback
 
-    from trl.experimental.harbor import HarborEnv
+    from actuator.adapters.trl.harbor_native import HarborEnv
 
     run = HarborEnv._run.__code__
     for frame, _line in traceback.walk_tb(exc.__traceback__):
@@ -977,12 +1126,26 @@ class _MinimalVerifiersTrace:
         )
         self.task_data = task_data
         self.has_error = False
+        self.is_format_violation = False
         self._explicit_reward: float | None = None
         self.rewards: dict[str, _MinimalVerifiersReward | None] = {}
         self.metrics: dict[str, float | None] = {}
         self.info: dict[str, Any] = {}
         self.extra_usage: list[Any] = []
-        self.dropped: Any = None
+        self.dropped: str | None = None
+
+    def drop(self, reason: str) -> None:
+        """Mark this trace as dropped (first reason wins, matching ``verifiers.v1.Trace``)."""
+        if self.dropped is None:
+            self.dropped = str(reason)
+
+    @property
+    def is_dropped(self) -> bool:
+        return self.dropped is not None
+
+    @property
+    def ok(self) -> bool:
+        return not self.has_error and not self.is_dropped
 
     @property
     def assistant_messages(self) -> list[dict[str, Any]]:
@@ -1031,6 +1194,27 @@ class _MinimalVerifiersTrace:
             self.record_metric(str(k), v)
 
 
+def _messages_with_answer(
+    messages: Sequence[Mapping[str, Any]], completion: Any, text: str
+) -> list[dict[str, Any]]:
+    """The episode's conversation with the model's answer as its last assistant turn.
+
+    A verifiers task scores the trace's assistant messages (v1 ``Trace.assistant_messages`` and
+    ``last_reply``), so the answer must be in them. A multi-turn episode already appended each
+    reply as it was played (:meth:`VerifiersEnvironmentAdapter.step`); a single-turn answer scored
+    straight after ``reset`` (TRL's reward call, the async trainer's one-request groups) holds
+    only the prompt, and the answer is added here."""
+    out = [dict(m) for m in messages if isinstance(m, Mapping)]
+    last_reply = next((m for m in reversed(out) if m.get("role") == "assistant"), None)
+    if last_reply is not None and str(last_reply.get("content") or "") == text:
+        return out
+    if isinstance(completion, list):
+        out.extend(dict(m) for m in completion if isinstance(m, Mapping))
+    else:
+        out.append({"role": "assistant", "content": text})
+    return out
+
+
 def _normalize_vf_module_name(spec_name: str) -> str:
     """Normalize ``owner/env-name@rev`` or ``env-name`` into a Python module name."""
     tail = spec_name.rsplit("/", 1)[-1].split("@", 1)[0].strip()
@@ -1045,9 +1229,96 @@ def _module_exists(mod_path: str) -> bool:
         return False
 
 
+def _trace_dropped_reason(obj: Any) -> str | None:
+    """Return the drop reason if ``obj`` is a dropped ``verifiers`` trace or episode, else ``None``."""
+    if obj is None:
+        return None
+    if isinstance(obj, Mapping):
+        is_dropped = bool(obj.get("is_dropped", False))
+        dropped = obj.get("dropped")
+        if is_dropped or dropped is not None:
+            return str(dropped) if dropped is not None else "dropped"
+    is_dropped = getattr(obj, "is_dropped", False)
+    dropped = getattr(obj, "dropped", None)
+    if is_dropped or dropped is not None:
+        return str(dropped) if dropped is not None else "dropped"
+    traces = getattr(obj, "traces", None)
+    if isinstance(traces, Sequence) and not isinstance(traces, (str, bytes)):
+        for trace in traces:
+            reason = _trace_dropped_reason(trace)
+            if reason is not None:
+                return reason
+    return None
+
+
+def _build_vf_v1_runtime_config(runtime: Any) -> Any:
+    """Coerce a ``runtime`` selector (``'subprocess'``, ``'docker'``, or config object) into a v1 RuntimeConfig."""
+    if runtime is None:
+        return None
+    if not isinstance(runtime, str):
+        return runtime
+    rt_mod_name = f"{_VERIFIERS_ROOT}.v1.runtimes"
+    if not _module_exists(rt_mod_name):
+        return None
+    rt_mod = importlib.import_module(rt_mod_name)
+    key = runtime.strip().lower()
+    if key == "subprocess":
+        return rt_mod.SubprocessConfig()
+    if key == "docker":
+        return rt_mod.DockerConfig()
+    from actuator.errors import ActuatorRefusal
+
+    raise ActuatorRefusal(
+        f"transform.environment: unsupported verifiers runtime {runtime!r}; "
+        "expected 'subprocess', 'docker', or a verifiers.v1 RuntimeConfig instance."
+    )
+
+
+def _extract_vf_v1_runtime_config(vf_env: Any) -> Any:
+    """Read an attached ``SubprocessConfig`` / ``DockerConfig`` from a ``verifiers.v1.Env``."""
+    config = getattr(vf_env, "config", None)
+    if config is None:
+        return None
+    agent_cfg = getattr(config, "agent", None)
+    runtime_cfg = getattr(agent_cfg, "runtime", None) if agent_cfg is not None else None
+    if runtime_cfg is not None:
+        return runtime_cfg
+    specs = getattr(vf_env, "_agent_specs", None)
+    if isinstance(specs, Mapping):
+        for spec in specs.values():
+            rt = getattr(spec, "runtime", None)
+            if rt is not None:
+                return rt
+    return None
+
+
+def _task_needs_vf_runtime(vf_task: Any) -> bool:
+    """Return True if a ``verifiers.v1.Task`` overrides runtime hooks or declares runtime-dependent scorers."""
+    task_cls = type(vf_task)
+    if _module_exists(f"{_VERIFIERS_ROOT}.v1.task"):
+        v1_task_mod = importlib.import_module(f"{_VERIFIERS_ROOT}.v1.task")
+        base_task = getattr(v1_task_mod, "Task", None)
+        if base_task is not None and isinstance(vf_task, base_task):
+            if task_cls.setup is not base_task.setup:
+                return True
+            hooks_fn = getattr(vf_task, "hooks", None)
+            if callable(hooks_fn):
+                for kind in ("reward", "metric"):
+                    try:
+                        hooks = hooks_fn(kind)
+                    except Exception:  # noqa: BLE001
+                        continue
+                    for fn in hooks:
+                        params = inspect.signature(fn).parameters
+                        param = params.get("runtime")
+                        if param is not None and param.default is inspect.Parameter.empty:
+                            return True
+    return False
+
+
 def _import_verifiers_target(target: str, **kwargs: Any) -> Any:
     """Resolve a ``vf:<target>`` specification into a live ``verifiers`` env or taskset object."""
-    from actuator.errors import ActuatorRefusal
+    from actuator.errors import ActuatorRefusal, install_command
     from actuator.probes.reward import _file_entry, _file_problem, _run_file
 
     clean = target.strip()
@@ -1056,6 +1327,10 @@ def _import_verifiers_target(target: str, **kwargs: Any) -> Any:
             "transform.environment: vf: is followed by no environment name. "
             "Name a verifiers environment such as vf:gsm8k or vf:path/to/env.py:load_environment."
         )
+
+    runtime_opt = kwargs.pop("runtime", None)
+    runtime_cfg_opt = kwargs.pop("runtime_config", None)
+    runtime_cfg = runtime_cfg_opt if runtime_cfg_opt is not None else _build_vf_v1_runtime_config(runtime_opt)
 
     # 1. Local file path: vf:path/to/env.py:load_environment
     file_hit = _file_entry(clean)
@@ -1085,18 +1360,45 @@ def _import_verifiers_target(target: str, **kwargs: Any) -> Any:
                 )
             return obj(**kwargs) if callable(obj) and not _looks_like_vf_env(obj) else obj
 
-    # 3. Try the installed `verifiers` package (`load_environment` or v1 `load_taskset`).
-    if _module_exists(_VERIFIERS_ROOT):
+    # 3. Try the installed `verifiers` package (`verifiers.v1` on >=0.5, or v0 root loader).
+    verifiers_installed = _module_exists(_VERIFIERS_ROOT)
+    if verifiers_installed:
         vf_mod = importlib.import_module(_VERIFIERS_ROOT)
         loader = getattr(vf_mod, "load_environment", None)
         if callable(loader):
             try:
                 return loader(clean, **kwargs)
-            except Exception as exc:  # noqa: BLE001 - fall through to plugin/module resolution
+            except Exception as exc:  # noqa: BLE001 - fall through to v1/module resolution
                 logger.debug("verifiers.load_environment(%r) fell through: %s", clean, exc)
+
         v1_loaders_name = f"{_VERIFIERS_ROOT}.v1.utils.loaders"
         if _module_exists(v1_loaders_name):
             v1_loaders = importlib.import_module(v1_loaders_name)
+            v1_load_env = getattr(v1_loaders, "load_environment", None)
+            resolve_env_config = getattr(v1_loaders, "resolve_env_config", None)
+            env_config_type = getattr(v1_loaders, "env_config_type", None)
+            if runtime_cfg is not None and callable(v1_load_env):
+                try:
+                    env_payload: dict[str, Any] = {
+                        "taskset": {"id": clean},
+                        "agent": {"runtime": runtime_cfg},
+                        **kwargs,
+                    }
+                    if callable(resolve_env_config):
+                        env_cfg = resolve_env_config(env_payload)
+                    elif callable(env_config_type):
+                        env_cfg_cls = env_config_type(clean)
+                        env_cfg = env_cfg_cls.model_validate(env_payload)
+                    else:
+                        env_cfg = env_payload
+                    return v1_load_env(env_cfg)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(
+                        "verifiers v1 SingleAgentEnv load_environment(%r) fell through: %s",
+                        clean,
+                        exc,
+                    )
+
             load_taskset = getattr(v1_loaders, "load_taskset", None)
             taskset_config_type = getattr(v1_loaders, "taskset_config_type", None)
             if callable(load_taskset):
@@ -1112,17 +1414,19 @@ def _import_verifiers_target(target: str, **kwargs: Any) -> Any:
                     return load_taskset(clean)
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("verifiers v1 load_taskset(%r) fell through: %s", clean, exc)
-            v1_load_env = getattr(v1_loaders, "load_environment", None)
-            env_config_type = getattr(v1_loaders, "env_config_type", None)
-            if callable(v1_load_env) and callable(env_config_type):
+
+            if callable(v1_load_env) and (callable(resolve_env_config) or callable(env_config_type)):
                 try:
-                    env_cfg_cls = env_config_type(clean)
                     payload = {"taskset": {"id": clean}, **kwargs}
-                    env_cfg = (
-                        env_cfg_cls.model_validate(payload)
-                        if hasattr(env_cfg_cls, "model_validate")
-                        else env_cfg_cls(**payload)
-                    )
+                    if callable(resolve_env_config):
+                        env_cfg = resolve_env_config(payload)
+                    else:
+                        env_cfg_cls = env_config_type(clean)
+                        env_cfg = (
+                            env_cfg_cls.model_validate(payload)
+                            if hasattr(env_cfg_cls, "model_validate")
+                            else env_cfg_cls(**payload)
+                        )
                     return v1_load_env(env_cfg)
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("verifiers v1 load_environment(%r) fell through: %s", clean, exc)
@@ -1145,10 +1449,20 @@ def _import_verifiers_target(target: str, **kwargs: Any) -> Any:
             if _looks_like_vf_env(sym):
                 return sym
 
+    rl_cmd = install_command("rl")
+    if not verifiers_installed:
+        raise ActuatorRefusal(
+            f"transform.environment: vf:{clean} requires the optional verifiers package, "
+            f"which is not installed here. Install it with: {rl_cmd}, or use a built-in "
+            f"environment such as env:math-verify.",
+            code="addon_missing",
+            remedies=[{"command": rl_cmd}],
+        )
     raise ActuatorRefusal(
         f"transform.environment: verifiers environment {clean!r} could not be found "
-        f"(tried verifiers loader and modules {candidates}). Install the environment package "
-        f"(or `pip install verifiers`), or use a built-in environment such as env:math-verify."
+        f"(tried verifiers.v1 loaders and modules {candidates}). Install the environment package "
+        f"(or ensure RL extras are installed via {rl_cmd}), or use a built-in environment such as "
+        f"env:math-verify."
     )
 
 
@@ -1176,22 +1490,119 @@ def _looks_like_vf_env(obj: Any) -> bool:
     )
 
 
-def _instantiate_vf_class(cls: type, **kwargs: Any) -> Any:
+def _resolve_vf_config_cls(cls: type) -> type | None:
+    """Resolve the typed Pydantic config class expected by a ``verifiers.v1`` Env or Taskset."""
+    if _module_exists(f"{_VERIFIERS_ROOT}.v1.utils.generic"):
+        generic_mod = importlib.import_module(f"{_VERIFIERS_ROOT}.v1.utils.generic")
+        concrete_type = getattr(generic_mod, "concrete_type", None)
+        if callable(concrete_type):
+            if _module_exists(f"{_VERIFIERS_ROOT}.v1.env"):
+                env_mod = importlib.import_module(f"{_VERIFIERS_ROOT}.v1.env")
+                cfg_mod = importlib.import_module(f"{_VERIFIERS_ROOT}.v1.configs.env")
+                base_env = getattr(env_mod, "Env", None)
+                base_env_cfg = getattr(cfg_mod, "EnvConfig", None)
+                if base_env is not None and issubclass(cls, base_env) and base_env_cfg is not None:
+                    return concrete_type(cls, base_env_cfg, origin=base_env) or base_env_cfg
+            if _module_exists(f"{_VERIFIERS_ROOT}.v1.taskset"):
+                ts_mod = importlib.import_module(f"{_VERIFIERS_ROOT}.v1.taskset")
+                ts_cfg_mod = importlib.import_module(f"{_VERIFIERS_ROOT}.v1.configs.taskset")
+                base_ts = getattr(ts_mod, "Taskset", None)
+                base_ts_cfg = getattr(ts_cfg_mod, "TasksetConfig", None)
+                if base_ts is not None and issubclass(cls, base_ts) and base_ts_cfg is not None:
+                    return concrete_type(cls, base_ts_cfg, origin=base_ts) or base_ts_cfg
+
     try:
-        return cls(**kwargs)
-    except TypeError:
-        sig = inspect.signature(cls.__init__)
-        params = [p for p in sig.parameters.values() if p.name != "self"]
-        if params and params[0].annotation is not inspect.Parameter.empty:
-            try:
-                return cls(None)
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("verifiers class %s(None) instantiation fell through: %s", cls.__name__, exc)
+        from typing import get_args, get_type_hints
+
+        hints = get_type_hints(cls.__init__)
+    except Exception:  # noqa: BLE001
+        from typing import get_args
+
+        hints = {}
+    sig = inspect.signature(cls.__init__)
+    params = [p for p in sig.parameters.values() if p.name != "self"]
+    if params:
+        ann = hints.get(params[0].name, params[0].annotation)
+        if isinstance(ann, type) and hasattr(ann, "model_validate"):
+            return ann
+        for arg in get_args(ann):
+            if isinstance(arg, type) and hasattr(arg, "model_validate"):
+                return arg
+    for base in cls.__mro__:
+        for orig in getattr(base, "__orig_bases__", ()):
+            for arg in get_args(orig):
+                if isinstance(arg, type) and hasattr(arg, "model_validate"):
+                    return arg
+                for sub in get_args(arg):
+                    if isinstance(sub, type) and hasattr(sub, "model_validate"):
+                        return sub
+    return None
+
+
+def _instantiate_vf_class(cls: type, **kwargs: Any) -> Any:
+    """Instantiate a ``verifiers`` class cleanly with its typed config model (never ``cls(None)``)."""
+    from actuator.errors import ActuatorRefusal
+
+    sig = inspect.signature(cls.__init__)
+    params = [p for p in sig.parameters.values() if p.name != "self"]
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+    if kwargs and (has_var_kw or all(k in sig.parameters for k in kwargs)):
+        try:
+            return cls(**kwargs)
+        except TypeError:
+            pass
+    elif not kwargs and all(
+        p.default is not inspect.Parameter.empty
+        or p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        for p in params
+    ):
         return cls()
 
+    cfg_cls = _resolve_vf_config_cls(cls)
+    if cfg_cls is not None:
+        try:
+            cfg = (
+                cfg_cls.model_validate(kwargs)
+                if hasattr(cfg_cls, "model_validate")
+                else cfg_cls(**kwargs)
+            )
+            return cls(cfg)
+        except Exception as exc:  # noqa: BLE001
+            raise ActuatorRefusal(
+                f"transform.environment: cannot construct verifiers class {cls.__name__} "
+                f"with config {cfg_cls.__name__} ({exc}). Pass the required configuration fields "
+                f"or load via verifiers.v1.load_environment / load_taskset."
+            ) from None
 
-def _extract_vf_tasks(vf_obj: Any, *, max_tasks: int | None = None) -> list[EnvironmentTask]:
-    """Extract :class:`EnvironmentTask` items from a ``verifiers`` v0 Env or v1 Taskset/Env."""
+    raise ActuatorRefusal(
+        f"transform.environment: cannot instantiate verifiers class {cls.__name__} without its "
+        f"required constructor arguments ({', '.join(p.name for p in params)}). Expose a "
+        f"load_environment() helper or construct it with an explicit config."
+    )
+
+
+def _arrow_safe_value(value: Any) -> Any:
+    """Coerce a metadata value to Arrow/JSON-serializable primitives, lists, and dicts."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, Mapping):
+        return {str(k): _arrow_safe_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_arrow_safe_value(v) for v in value]
+    if hasattr(value, "model_dump"):
+        try:
+            return _arrow_safe_value(value.model_dump(mode="json"))
+        except TypeError:
+            return _arrow_safe_value(value.model_dump())
+    return str(value)
+
+
+def _extract_vf_tasks(
+    vf_obj: Any, *, max_tasks: int | None = None
+) -> tuple[list[EnvironmentTask], dict[str, Any]]:
+    """Extract Arrow-safe :class:`EnvironmentTask` items and a side-table of live v1 ``Task`` objects."""
     # v1 Env exposes `.taskset`; a v1 Taskset implements `__iter__` (which sets `idx` and
     # `system_prompt` and applies views) while `load()` is its subclass hook.
     source = getattr(vf_obj, "taskset", None)
@@ -1206,7 +1617,7 @@ def _extract_vf_tasks(vf_obj: Any, *, max_tasks: int | None = None) -> list[Envi
     elif hasattr(vf_obj, "load") and callable(vf_obj.load):
         iterable = vf_obj.load()
     else:
-        return []
+        return [], {}
 
     if max_tasks is None and getattr(iterable, "INFINITE", False):
         max_tasks = 1024
@@ -1214,6 +1625,7 @@ def _extract_vf_tasks(vf_obj: Any, *, max_tasks: int | None = None) -> list[Envi
 
     default_system = getattr(vf_obj, "system_prompt", None)
     tasks: list[EnvironmentTask] = []
+    tasks_by_id: dict[str, Any] = {}
     for idx, item in enumerate(iterable):
         if max_tasks is not None and idx >= max_tasks:
             break
@@ -1229,7 +1641,7 @@ def _extract_vf_tasks(vf_obj: Any, *, max_tasks: int | None = None) -> list[Envi
                 answer = item.get("solution")
             sys_prompt = item.get("system_prompt") or default_system
             meta = {
-                k: v
+                str(k): _arrow_safe_value(v)
                 for k, v in item.items()
                 if k not in ("prompt", "question", "answer", "system_prompt")
             }
@@ -1237,14 +1649,16 @@ def _extract_vf_tasks(vf_obj: Any, *, max_tasks: int | None = None) -> list[Envi
                 EnvironmentTask(
                     task_id=str(item.get("id") or item.get("task_id") or f"vf_{idx}"),
                     prompt=prompt,
-                    answer=answer,
+                    answer=_arrow_safe_value(answer) if answer is not None else None,
                     metadata=meta,
                     system_prompt=str(sys_prompt) if sys_prompt else None,
                 )
             )
             continue
 
-        # verifiers v1 `Task` instance with `.data` (TaskData pydantic model or dataclass)
+        # verifiers v1 `Task` instance with `.data` (TaskData pydantic model or dataclass).
+        # Keep live Task objects in the adapter-owned side-table (`tasks_by_id`), never inside
+        # EnvironmentTask.metadata, so `Dataset.from_list(dataset_rows())` stays 100% Arrow-safe.
         data = getattr(item, "data", item)
         prompt = getattr(data, "prompt", None)
         if prompt is None:
@@ -1259,25 +1673,44 @@ def _extract_vf_tasks(vf_obj: Any, *, max_tasks: int | None = None) -> list[Envi
             or getattr(item, "key", None)
             or f"vf_{idx}"
         )
-        meta: dict[str, Any] = {"_vf_task": item}
+        if task_id in tasks_by_id:
+            task_id = f"{task_id}_{idx}"
+        tasks_by_id[task_id] = item
+        meta: dict[str, Any] = {}
+        raw_items: Any = ()
         if hasattr(data, "model_dump"):
-            for k, v in data.model_dump().items():
-                if k not in ("prompt", "answer", "system_prompt"):
-                    meta[k] = v
+            try:
+                dumped = data.model_dump(mode="json")
+            except TypeError:
+                dumped = data.model_dump()
+            raw_items = dumped.items()
         elif isinstance(data, Mapping):
-            for k, v in data.items():
-                if k not in ("prompt", "answer", "system_prompt"):
-                    meta[k] = v
+            raw_items = data.items()
+        for k, v in raw_items:
+            key = str(k)
+            if key in ("prompt", "answer", "system_prompt"):
+                continue
+            # verifiers v1 TaskData carries `image: str | None` for a container image, NOT a PIL
+            # vision image. Leaving top-level `"image"`/`"images"` triggers TRL 1.19 GRPOTrainer's
+            # multimodal message conversion (`if "image" in inputs[0]:`) and crashes text LLMs.
+            if key in ("image", "images"):
+                if v is None:
+                    continue
+                if isinstance(v, str) or (
+                    isinstance(v, list) and all(isinstance(el, str) for el in v)
+                ):
+                    key = f"container_{key}"
+            meta[key] = _arrow_safe_value(v)
         tasks.append(
             EnvironmentTask(
                 task_id=task_id,
                 prompt=prompt if prompt is not None else "",
-                answer=answer,
+                answer=_arrow_safe_value(answer) if answer is not None else None,
                 metadata=meta,
                 system_prompt=str(sys_prompt) if sys_prompt else None,
             )
         )
-    return tasks
+    return tasks, tasks_by_id
 
 
 def _score_with_vf_rubric(
@@ -1288,10 +1721,17 @@ def _score_with_vf_rubric(
     answer: Any,
     state: Mapping[str, Any],
     task: Mapping[str, Any] | EnvironmentTask | None,
+    on_dropped: Callable[[str], None] | None = None,
 ) -> float:
     """Invoke a ``verifiers`` Rubric (v0 ``score_rollout`` / ``reward_funcs`` or callable)."""
     if callable(rubric) and not hasattr(rubric, "score_rollout") and not hasattr(rubric, "reward_funcs"):
-        return float(_run_maybe_async(rubric(prompt=prompt, completion=completion, answer=answer)))
+        res = _run_maybe_async(rubric(prompt=prompt, completion=completion, answer=answer))
+        dropped_reason = _trace_dropped_reason(res)
+        if dropped_reason is not None:
+            if on_dropped is not None:
+                on_dropped(dropped_reason)
+            return math.nan
+        return float(res)
 
     score_rollout = getattr(rubric, "score_rollout", None)
     if callable(score_rollout):
@@ -1309,6 +1749,11 @@ def _score_with_vf_rubric(
             elif pname == "task":
                 kwargs[pname] = task
         res = _run_maybe_async(score_rollout(**kwargs))
+        dropped_reason = _trace_dropped_reason(res)
+        if dropped_reason is not None:
+            if on_dropped is not None:
+                on_dropped(dropped_reason)
+            return math.nan
         if isinstance(res, Mapping) and "reward" in res:
             return float(res["reward"])
         if hasattr(res, "reward"):
@@ -1338,8 +1783,15 @@ def _score_with_vf_rubric(
                 elif pname == "answers":
                     call_kwargs[pname] = [answer]
             val = _run_maybe_async(fn(**call_kwargs))
+            dropped_reason = _trace_dropped_reason(val)
+            if dropped_reason is not None:
+                if on_dropped is not None:
+                    on_dropped(dropped_reason)
+                return math.nan
             if isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
-                val = val[0] if val else 0.0
+                val = val[0] if val else None
+            if val is None or not math.isfinite(float(val)):
+                return math.nan  # one reward function did not score it: the answer is unscored
             total += float(weight) * float(val)
         return total
     raise ValueError(f"unsupported verifiers rubric object: {type(rubric).__name__}")
@@ -1363,6 +1815,7 @@ class VerifiersEnvironmentAdapter(RolloutEnvironment):
         name: str = "verifiers",
         max_tasks: int | None = None,
         max_turns: int | None = None,
+        runtime_config: Any = None,
     ) -> None:
         self.vf_env = vf_env
         self.name = name
@@ -1371,6 +1824,9 @@ class VerifiersEnvironmentAdapter(RolloutEnvironment):
             or f"Prime Intellect verifiers environment ({name})"
         )
         self._max_tasks = max_tasks
+        self._runtime_config = (
+            runtime_config if runtime_config is not None else _extract_vf_v1_runtime_config(vf_env)
+        )
         has_env_response = callable(getattr(vf_env, "env_response", None))
         has_tools = bool(getattr(vf_env, "tools", None))
         self.multi_turn = bool(has_env_response or has_tools)
@@ -1383,13 +1839,30 @@ class VerifiersEnvironmentAdapter(RolloutEnvironment):
             self.max_turns = 6 if self.multi_turn else 1
         self.tools_schema = list(getattr(vf_env, "oai_tools", None) or [])
         self._cached_tasks: list[EnvironmentTask] | None = None
+        self._vf_tasks_by_id: dict[str, Any] = {}
         self.task_answers: int = 0
         self.task_causes: Counter[str] = Counter()
 
     def tasks(self) -> list[EnvironmentTask]:
         if self._cached_tasks is None:
-            self._cached_tasks = _extract_vf_tasks(self.vf_env, max_tasks=self._max_tasks)
+            self._cached_tasks, self._vf_tasks_by_id = _extract_vf_tasks(
+                self.vf_env, max_tasks=self._max_tasks
+            )
         return list(self._cached_tasks)
+
+    def _lookup_vf_task(self, task: EnvironmentTask | Mapping[str, Any] | None) -> Any:
+        if task is None:
+            return None
+        task_id = (
+            task.task_id
+            if isinstance(task, EnvironmentTask)
+            else (task.get("task_id") or task.get("id") if isinstance(task, Mapping) else None)
+        )
+        if not task_id:
+            return None
+        if self._cached_tasks is None:
+            self.tasks()
+        return self._vf_tasks_by_id.get(str(task_id))
 
     def reset(self, task: EnvironmentTask | Mapping[str, Any]) -> dict[str, Any]:
         messages = (
@@ -1407,12 +1880,9 @@ class VerifiersEnvironmentAdapter(RolloutEnvironment):
             "turns": 0,
             "vf_state": {},
             "failure": None,
+            "dropped": None,
         }
-        vf_task = (
-            task.metadata.get("_vf_task")
-            if isinstance(task, EnvironmentTask)
-            else task.get("_vf_task")
-        )
+        vf_task = self._lookup_vf_task(task)
         setup_fn = getattr(vf_task, "setup", None) if vf_task is not None else None
         if callable(setup_fn):
             try:
@@ -1446,6 +1916,58 @@ class VerifiersEnvironmentAdapter(RolloutEnvironment):
             cause,
             str(exc).splitlines()[0] if str(exc) else "",
         )
+
+    def _record_dropped(self, state: Any, reason: str, *, stage: str) -> None:
+        clean_reason = str(reason).strip() or "dropped"
+        if isinstance(state, dict):
+            state["dropped"] = clean_reason
+        self.task_causes[f"Dropped:{clean_reason}"] += 1
+        logger.warning(
+            "verifiers environment %s dropped rollout during %s (%s); rollout marked unscorable (NaN).",
+            self.name,
+            stage,
+            clean_reason,
+        )
+
+    def _score_vf_v1_task(self, vf_task: Any, trace: Any) -> Any:
+        """Score a ``verifiers.v1.Task``, delegating to ``SubprocessConfig``/``DockerConfig`` if needed."""
+        if (
+            self._runtime_config is not None
+            and _task_needs_vf_runtime(vf_task)
+            and _module_exists(f"{_VERIFIERS_ROOT}.v1.runtimes")
+        ):
+            rt_mod = importlib.import_module(f"{_VERIFIERS_ROOT}.v1.runtimes")
+            provision_runtime = getattr(rt_mod, "provision_runtime", None)
+            if callable(provision_runtime):
+                async def _run_with_runtime() -> Any:
+                    env_vars = (
+                        vf_task.runtime_env()
+                        if callable(getattr(vf_task, "runtime_env", None))
+                        else {}
+                    )
+                    async with provision_runtime(self._runtime_config, env=env_vars) as runtime:
+                        setup_fn = getattr(vf_task, "setup", None)
+                        if callable(setup_fn):
+                            setup_res = setup_fn(trace, runtime)
+                            if inspect.isawaitable(setup_res):
+                                await setup_res
+                        if _trace_dropped_reason(trace) is not None:
+                            return None
+                        score_params = inspect.signature(vf_task.score).parameters
+                        accepts_runtime = "runtime" in score_params or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in score_params.values()
+                        )
+                        score_res = (
+                            vf_task.score(trace, runtime=runtime)
+                            if accepts_runtime
+                            else vf_task.score(trace)
+                        )
+                        if inspect.isawaitable(score_res):
+                            return await score_res
+                        return score_res
+
+                return _run_maybe_async(_run_with_runtime())
+        return _run_maybe_async(vf_task.score(trace))
 
     def step(
         self,
@@ -1512,8 +2034,14 @@ class VerifiersEnvironmentAdapter(RolloutEnvironment):
         completion: Any,
         task: EnvironmentTask | Mapping[str, Any] | None = None,
     ) -> float:
-        if isinstance(state, Mapping) and state.get("failure") is not None:
-            return math.nan
+        if isinstance(state, Mapping):
+            if state.get("failure") is not None or state.get("dropped") is not None:
+                return math.nan
+            for key in ("vf_trace", "vf_episode"):
+                dropped_reason = _trace_dropped_reason(state.get(key))
+                if dropped_reason is not None:
+                    self._record_dropped(state, dropped_reason, stage="rollout")
+                    return math.nan
 
         target = task if task is not None else (state.get("task") if isinstance(state, Mapping) else None)
         text = completion_text(completion)
@@ -1527,15 +2055,9 @@ class VerifiersEnvironmentAdapter(RolloutEnvironment):
             if isinstance(target, EnvironmentTask)
             else (target.get("answer") if isinstance(target, Mapping) else None)
         )
-        vf_task = (
-            target.metadata.get("_vf_task")
-            if isinstance(target, EnvironmentTask)
-            else (target.get("_vf_task") if isinstance(target, Mapping) else None)
-        )
-        messages = (
-            state.get("messages", [])
-            if isinstance(state, Mapping) and state.get("messages")
-            else [{"role": "assistant", "content": text}]
+        vf_task = self._lookup_vf_task(target)
+        messages = _messages_with_answer(
+            state.get("messages", []) if isinstance(state, Mapping) else [], completion, text
         )
 
         try:
@@ -1546,19 +2068,28 @@ class VerifiersEnvironmentAdapter(RolloutEnvironment):
                     messages=messages,
                     task_data=getattr(vf_task, "data", target),
                 )
-                result = _run_maybe_async(vf_task.score(trace))
+                result = self._score_vf_v1_task(vf_task, trace)
+                dropped_reason = _trace_dropped_reason(trace) or _trace_dropped_reason(result)
+                if dropped_reason is not None:
+                    self._record_dropped(state, dropped_reason, stage="score")
+                    return math.nan
+                if getattr(trace, "has_error", False):
+                    self.task_causes["TraceError"] += 1
+                    logger.warning(
+                        "verifiers environment %s reported trace error during score; rollout marked unscorable (NaN).",
+                        self.name,
+                    )
+                    return math.nan
                 if isinstance(result, (int, float)):
                     return float(result)
                 if isinstance(result, Mapping) and "reward" in result:
                     return float(result["reward"])
                 if trace.reward is not None:
                     return float(trace.reward)
-                numeric_metrics = [
-                    float(v) for v in trace.metrics.values() if isinstance(v, (int, float))
-                ]
-                if numeric_metrics:
-                    return float(sum(numeric_metrics))
-                return 0.0
+                # verifiers v1 keeps metrics apart from rewards (a metric is logged, never
+                # trained on): a task that recorded no reward did not score the answer.
+                self.task_causes["NoReward"] += 1
+                return math.nan
 
             # 2. verifiers v0 Rubric on the env object
             rubric = getattr(self.vf_env, "rubric", None)
@@ -1570,23 +2101,28 @@ class VerifiersEnvironmentAdapter(RolloutEnvironment):
                     answer=answer,
                     state=state if isinstance(state, Mapping) else {},
                     task=target,
+                    on_dropped=lambda reason: self._record_dropped(state, reason, stage="score"),
                 )
 
             # 3. Direct `.score(...)` method on env object
             direct_score = getattr(self.vf_env, "score", None)
             if callable(direct_score):
-                return float(
-                    _run_maybe_async(
-                        direct_score(prompt=prompt, completion=text, answer=answer)
-                    )
+                direct_res = _run_maybe_async(
+                    direct_score(prompt=prompt, completion=text, answer=answer)
                 )
+                dropped_reason = _trace_dropped_reason(direct_res)
+                if dropped_reason is not None:
+                    self._record_dropped(state, dropped_reason, stage="score")
+                    return math.nan
+                return float(direct_res)
         except Exception as exc:  # noqa: BLE001
             if isinstance(state, dict):
                 self._record_failure(state, exc, stage="score")
             else:
                 self.task_causes[type(exc).__name__] += 1
             return math.nan
-        return 0.0
+        self.task_causes["NoScorer"] += 1
+        return math.nan
 
     def reward_func(self) -> Callable[..., list[float]]:
         """TRL-compatible reward callable with step-1 all-failure refusal & cause accounting."""
@@ -1647,6 +2183,26 @@ class HarborEnvironmentAdapter(RolloutEnvironment):
         self.spec = spec
         self.name = name
         self.description = f"Harbor Docker container task set ({name})"
+        self._tools_schema: list[dict[str, Any]] | None = None
+
+    @property
+    def tools_schema(self) -> list[dict[str, Any]]:
+        """The task environment's tools as the model is shown them: the public methods of the
+        environment class, read as TRL reads an ``environment_factory``'s (``reset`` and
+        ``get_reward`` excluded, ``grpo_trainer.py``) and described by transformers'
+        ``get_json_schema``, so the async trainer offers the same ``bash`` tool TRL does."""
+        if self._tools_schema is None:
+            from transformers.utils import get_json_schema
+
+            factory = self.spec.environment_factory
+            cls = getattr(factory, "func", factory)
+            # get_json_schema gives the whole tool, {"type": "function", "function": {...}}.
+            self._tools_schema = [
+                get_json_schema(member)
+                for member_name, member in inspect.getmembers(cls, predicate=inspect.isfunction)
+                if member_name not in ("reset", "get_reward") and not member_name.startswith("_")
+            ]
+        return self._tools_schema
 
     def tasks(self) -> list[EnvironmentTask]:
         dataset = self.spec.train_dataset
@@ -1664,6 +2220,8 @@ class HarborEnvironmentAdapter(RolloutEnvironment):
         return out
 
     def reset(self, task: EnvironmentTask | Mapping[str, Any]) -> dict[str, Any]:
+        """Start the task's container; its instruction (with the tool's note) is the episode's
+        prompt, as TRL appends what ``reset`` returns to the row's (empty) user message."""
         env_factory = self.spec.environment_factory
         instance = env_factory()
         task_dir = (
@@ -1672,7 +2230,19 @@ class HarborEnvironmentAdapter(RolloutEnvironment):
             else task.get("task_dir")
         )
         obs = instance.reset(task_dir=task_dir)
-        return {"env": instance, "task": task, "initial_observation": obs, "turns": 0}
+        messages = (
+            task.to_messages()
+            if isinstance(task, EnvironmentTask)
+            else (list(task["prompt"]) if isinstance(task.get("prompt"), list) else [])
+        )
+        system = [dict(m) for m in messages if m.get("role") == "system"]
+        return {
+            "env": instance,
+            "task": task,
+            "initial_observation": obs,
+            "initial_messages": [*system, {"role": "user", "content": str(obs)}],
+            "turns": 0,
+        }
 
     def step(
         self,
@@ -1729,11 +2299,12 @@ class HarborEnvironmentAdapter(RolloutEnvironment):
 
     def close_episode(self, state: Any) -> None:
         env = state.get("env") if isinstance(state, Mapping) else None
-        if env is not None and hasattr(env, "_run") and hasattr(env, "_stop"):
-            try:
-                env._run(env._stop())
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("harbor episode close ignored error: %s", exc)
+        if env is None:
+            return
+        try:
+            env._close()  # HarborEnv's teardown (private: TRL would offer a public one as a tool)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("harbor episode close ignored error: %s", exc)
 
     def reward_func(self) -> Callable[..., list[float]]:
         return self.spec.reward_funcs
@@ -1829,18 +2400,417 @@ class CallableEnvironmentAdapter(RolloutEnvironment):
     ) -> float:
         env = state.get("env") if isinstance(state, Mapping) else None
         if env is None:
-            return 0.0
+            return math.nan
         getter = getattr(env, "get_reward", None)
         if callable(getter):
             sig = inspect.signature(getter)
-            if sig.parameters:
-                return float(getter(completion_text(completion)))
-            return float(getter())
+            value = getter(completion_text(completion)) if sig.parameters else getter()
+            return math.nan if value is None else float(value)  # None is TRL's "not scored"
         reward_attr = getattr(env, "reward", None)
-        return float(reward_attr) if reward_attr is not None else 0.0
+        return float(reward_attr) if reward_attr is not None else math.nan
 
     def trl_environment_factory(self) -> Callable[[], Any]:
         return self._factory
+
+
+# ---------------------------------------------------------------------------
+# An agent program on task.md tasks (transform.external_agent)
+# ---------------------------------------------------------------------------
+
+AGENT_TASKS_EXAMPLE = "example:agent-tasks"
+"""The small task folder shipped in the package (``actuator/examples/agent-tasks``)."""
+_AGENT_TIMEOUT_S = 600.0
+_CHECK_TIMEOUT_S = 60.0
+_SYSTEM_DIRS = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc")
+_IMAGE_SETUP = re.compile(r"^\s*(RUN|COPY|ADD)\b", re.IGNORECASE | re.MULTILINE)
+_SHELL_WORDS = frozenset({"cd", "exec", "export", "set", ".", "source", "env"})
+
+
+def agent_tasks_folder(tasks: str) -> Path:
+    """The folder ``transform.external_agent.tasks`` names; ``example:agent-tasks`` is the
+    package's own."""
+    if tasks.strip() == AGENT_TASKS_EXAMPLE:
+        return Path(__file__).resolve().parents[2] / "examples" / "agent-tasks"
+    return Path(tasks).expanduser()
+
+
+def _check_script(spec: Any) -> Path | None:
+    script = spec.verifier_dir / "test.sh" if spec.verifier_dir is not None else None
+    return script if script is not None and script.is_file() else None
+
+
+def _interpreter(script: Path) -> list[str]:
+    """The interpreter ``script``'s first line names (``#!/bin/bash``), else ``/bin/sh``."""
+    first = script.read_text(encoding="utf-8", errors="replace").split("\n", 1)[0]
+    words = first[2:].split() if first.startswith("#!") else []
+    return words or ["/bin/sh"]
+
+
+def _system_binds() -> list[str]:
+    """bubblewrap arguments that put this system's own folders, read-only, in an empty root."""
+    args: list[str] = []
+    for folder in _SYSTEM_DIRS:
+        path = Path(folder)
+        if path.is_symlink():
+            args += ["--symlink", os.readlink(folder), folder]
+        elif path.is_dir():
+            args += ["--ro-bind", folder, folder]
+    return args
+
+
+def _host_binds() -> list[str]:
+    """bubblewrap arguments that put every top-level folder of this computer, read-only, in an
+    empty root, but ``/proc``, ``/dev``, ``/tmp`` and ``/app``, which the sandbox makes its own."""
+    args: list[str] = []
+    for entry in sorted(os.listdir("/")):
+        path = f"/{entry}"
+        if entry in ("proc", "dev", "tmp", "app"):
+            continue
+        if os.path.islink(path):
+            args += ["--symlink", os.readlink(path), path]
+        elif os.path.isdir(path):
+            args += ["--ro-bind", path, path]
+    return args
+
+
+def _files(root: Path) -> dict[str, tuple[int, str]]:
+    """Every file under ``root``, by relative path: its size and SHA-256."""
+    out: dict[str, tuple[int, str]] = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_file() and not path.is_symlink():
+            data = path.read_bytes()
+            out[path.relative_to(root).as_posix()] = (len(data), hashlib.sha256(data).hexdigest())
+    return out
+
+
+def _changed_bytes(before: Mapping[str, tuple[int, str]], after: Mapping[str, tuple[int, str]]) -> int:
+    """Bytes of the files an agent added, changed or removed (0: it changed nothing)."""
+    total = 0
+    for name in set(before) | set(after):
+        old, new = before.get(name), after.get(name)
+        if old != new:
+            total += max(old[0] if old else 0, new[0] if new else 0)
+    return total
+
+
+_HOOK_FILENAMES = frozenset(
+    {"conftest.py", "sitecustomize.py", "usercustomize.py", "pytest.ini"}
+)
+
+
+def _is_hook_path(rel_posix: str) -> bool:
+    """Whether ``rel_posix`` (relative to the workspace root) is a Python, pytest, or git hook."""
+    parts = rel_posix.split("/")
+    name = parts[-1]
+    if name in _HOOK_FILENAMES or name.endswith(".pth"):
+        return True
+    if not name.endswith(".sample"):
+        for idx in range(len(parts) - 2):
+            if parts[idx] == ".git" and parts[idx + 1] == "hooks":
+                return True
+    return False
+
+
+def _scrub_planted_hooks(
+    app: Path,
+    before: Mapping[str, tuple[int, str]],
+) -> list[str]:
+    """Delete agent-created or agent-modified hook files under ``app`` before verification.
+
+    Pre-existing files whose size and SHA-256 still match ``before`` stay intact; symlinks at hook
+    paths are always removed. Returns the sorted workspace-relative POSIX paths that were removed.
+    """
+    scrubbed: list[str] = []
+    for path in sorted(app.rglob("*")):
+        is_link = path.is_symlink()
+        if not is_link and not path.is_file():
+            continue
+        rel = path.relative_to(app).as_posix()
+        if not _is_hook_path(rel):
+            continue
+        if not is_link:
+            try:
+                data = path.read_bytes()
+            except OSError:
+                continue
+            current = (len(data), hashlib.sha256(data).hexdigest())
+            if before.get(rel) == current:
+                continue
+        try:
+            path.unlink()
+            scrubbed.append(rel)
+        except PermissionError:
+            try:
+                path.parent.chmod(path.parent.stat().st_mode | 0o200)
+                path.unlink()
+                scrubbed.append(rel)
+            except OSError:
+                pass
+        except OSError:
+            pass
+    return scrubbed
+
+
+def _last_line(text: str) -> str:
+    lines = text.strip().splitlines()
+    return f": {lines[-1][:300]}" if lines else ""
+
+
+def external_agent_unavailable(recipe: ApplianceRecipe) -> str | None:
+    """Why ``transform.external_agent`` cannot train here, before anything is spent, or ``None``:
+    its task folder has no ``task.md`` task, a task has no ``verifier/test.sh`` or sets up its
+    own container image (``RUN``, ``COPY`` or ``ADD`` in ``environment/Dockerfile``: that needs
+    the container it describes, ``harbor:``), the computer is not Linux, bubblewrap is missing or
+    cannot start a sandbox, or the command's program is not found."""
+    agent = recipe.transform.external_agent
+    if agent is None:
+        return None
+    from actuator.adapters.trl.tito_proxy import load_task_md_dir
+
+    folder = agent_tasks_folder(agent.tasks)
+    try:
+        specs = load_task_md_dir(folder)
+    except (OSError, ValueError) as exc:
+        return f"transform.external_agent.tasks: {exc}."
+    if not specs:
+        return f"transform.external_agent.tasks: there is no task.md under {folder}."
+    for spec in specs:
+        if _check_script(spec) is None:
+            return (
+                f"The task {spec.task_id!r} ({spec.task_dir}) has no verifier/test.sh, the check "
+                "that scores it."
+            )
+        dockerfile = spec.task_dir / "environment" / "Dockerfile"
+        if dockerfile.is_file() and _IMAGE_SETUP.search(dockerfile.read_text(encoding="utf-8")):
+            return (
+                f"The task {spec.task_id!r} sets up its own container image (RUN, COPY or ADD in "
+                "environment/Dockerfile), and an agent's tasks run in a sandbox on this "
+                "computer's own system; train container tasks with transform.environment: "
+                "harbor:<folder>."
+            )
+    if not sys.platform.startswith("linux"):
+        return (
+            "An external agent trains on Linux: it runs in a bubblewrap sandbox beside the run's "
+            "vLLM server."
+        )
+    if shutil.which("bwrap") is None:
+        return (
+            "An external agent runs in a bubblewrap sandbox, and bwrap is not installed here: "
+            "install the bubblewrap package (for example: apt install bubblewrap)."
+        )
+    probe = subprocess.run(
+        ["bwrap", *_host_binds(), "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+         "--unshare-pid", "--die-with-parent", "true"],  # fmt: skip
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    if probe.returncode != 0:
+        return f"bubblewrap cannot start a sandbox on this computer{_last_line(probe.stderr)}."
+    try:
+        words = shlex.split(agent.command)
+    except ValueError as exc:
+        return f"transform.external_agent.command cannot be read as a shell command ({exc})."
+    program = words[0] if words else ""
+    beside_python = f"{Path(sys.executable).parent}{os.pathsep}{os.environ.get('PATH', '')}"
+    if (
+        program
+        and "=" not in program
+        and program not in _SHELL_WORDS
+        and shutil.which(program, path=beside_python) is None
+    ):
+        return (
+            f"transform.external_agent.command: {program!r} is not found on this computer (looked "
+            "on PATH and beside this Python)."
+        )
+    return None
+
+
+class ExternalAgentEnvironment(RolloutEnvironment):
+    """An agent program trained on BenchFlow ``task.md`` tasks (``transform.external_agent``).
+
+    For each episode the task's ``environment/`` files (all but a Dockerfile) are copied to a
+    fresh folder the agent sees as ``/app``, and ``command`` runs there under bubblewrap with the
+    rest of this computer read-only (only ``/app``, ``/tmp`` and a fresh home are writable). It
+    gets ``OPENAI_BASE_URL`` (and ``OPENAI_API_BASE``) with ``OPENAI_API_KEY`` for its own address
+    on the run's exact-token proxy, ``ACTUATOR_MODEL`` for the model's name and ``ACTUATOR_TASK``
+    for the task's text; at its timeout it and everything it started are stopped. Then the task's
+    ``verifier/test.sh`` runs in a second sandbox with no network that holds only the system's own
+    folders, ``/app``, ``/logs`` and the check's folder (``/verifier``, also ``/tests``), and the
+    number it writes to ``/logs/verifier/reward.txt`` is the reward (BenchFlow's and Harbor's
+    convention). An agent that fails before its timeout, or a check that writes no number, leaves
+    the episode unscored, never 0; an agent that runs out of time is scored on what it left."""
+
+    name = "external-agent"
+    title = "Your agent on task.md tasks"
+    multi_turn = True
+    runs_agent = True
+
+    def __init__(self, tasks: str, command: str, *, timeout: float | None = None) -> None:
+        from actuator.adapters.trl.tito_proxy import load_task_md_dir
+
+        self.command = command
+        self.timeout = timeout
+        self.folder = agent_tasks_folder(tasks)
+        self.specs = load_task_md_dir(self.folder)
+        self._by_id = {spec.task_id: spec for spec in self.specs}
+        self.description = f"{len(self.specs)} task.md tasks from {self.folder}, run by: {command}"
+
+    def tasks(self) -> list[EnvironmentTask]:
+        return [
+            EnvironmentTask(prompt=spec.instruction, task_id=spec.task_id) for spec in self.specs
+        ]
+
+    def dataset_rows(self) -> list[dict[str, Any]]:
+        return [
+            {"prompt": [{"role": "user", "content": spec.instruction}], "task_id": spec.task_id}
+            for spec in self.specs
+        ]
+
+    def score(self, state: Any, completion: Any, task: Any = None) -> float:
+        # An agent's episode is scored by its task's check on what the agent left in /app
+        # (run_episode); a bare answer gives the check nothing to look at.
+        return math.nan
+
+    def run_episode(
+        self,
+        row: Mapping[str, Any],
+        *,
+        episode_id: str,
+        base_url: str,
+        api_key: str,
+        model: str,
+    ) -> tuple[float, dict[str, Any]]:
+        """Run the agent on ``row``'s task and its check; returns the reward (NaN: unscored)
+        and what happened (``agent_seconds``, ``agent_timed_out``, ``diff_bytes``, and
+        ``unscored`` with ``cause`` when the episode has no reward)."""
+        from actuator.adapters.trl.tito_proxy import run_agent_command
+
+        spec = self._by_id[str(row["task_id"])]
+        timeout = self.timeout or spec.timeout_sec or _AGENT_TIMEOUT_S
+        root = Path(tempfile.mkdtemp(prefix=f"actuator-agent-{episode_id}-"))
+        try:
+            app, home = root / "app", root / "home"
+            source = spec.task_dir / "environment"
+            if source.is_dir():
+                shutil.copytree(source, app, ignore=shutil.ignore_patterns("Dockerfile"))
+            else:
+                app.mkdir()
+            home.mkdir()
+            before = _files(app)
+            env = {
+                **os.environ,
+                "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ.get('PATH', '')}",
+                "HOME": str(home),
+                "OPENAI_BASE_URL": base_url,
+                "OPENAI_API_BASE": base_url,
+                "OPENAI_API_KEY": api_key,
+                "ACTUATOR_MODEL": model,
+                "ACTUATOR_TASK": spec.instruction,
+                "PYTHONUNBUFFERED": "1",
+            }
+            sandbox = [
+                "bwrap", *_host_binds(), "--dev", "/dev", "--proc", "/proc",
+                "--tmpfs", "/tmp", "--bind", str(app), "/app", "--bind", str(home), str(home),
+                "--unshare-pid", "--die-with-parent", "--chdir", "/app",
+            ]  # fmt: skip
+            agent = run_agent_command(
+                [*sandbox, "/bin/sh", "-c", self.command],
+                timeout_s=timeout,
+                env=env,
+                cwd=root,
+                log_path=root / "agent.log",
+            )
+            info: dict[str, Any] = {
+                "agent_seconds": round(float(agent["duration_s"]), 1),
+                "agent_timed_out": bool(agent["timed_out"]),
+                "diff_bytes": _changed_bytes(before, _files(app)),
+            }
+            if agent["timed_out"]:
+                logger.warning(
+                    "Agent episode %s ran past its %g s and was stopped; its task's check "
+                    "scores what it left.",
+                    episode_id,
+                    timeout,
+                )
+            elif not agent["ok"]:
+                why = f"the agent exited with code {agent['returncode']}"
+                info.update(cause="AgentFailed", unscored=why + _last_line(agent["output_tail"]))
+                info["error"] = info["unscored"]
+                return math.nan, info
+            scrubbed = self._scrub_planted_hooks(app, before)
+            if scrubbed:
+                info["scrubbed_hooks"] = scrubbed
+                logger.warning(
+                    "Scrubbed %d agent-planted hook file(s) before check on episode %s: %s",
+                    len(scrubbed),
+                    episode_id,
+                    ", ".join(scrubbed),
+                )
+            reward, why = self._check(spec, app, root)
+            if why is not None:
+                info.update(cause="NoReward", unscored=why, error=why)
+            return reward, info
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    @staticmethod
+    def _scrub_planted_hooks(
+        app: Path,
+        before: Mapping[str, tuple[int, str]],
+    ) -> list[str]:
+        return _scrub_planted_hooks(app, before)
+
+    @staticmethod
+    def _check(spec: Any, app: Path, root: Path) -> tuple[float, str | None]:
+        from actuator.adapters.trl.tito_proxy import run_agent_command
+
+        script = _check_script(spec)
+        if script is None:
+            return math.nan, f"the task {spec.task_id!r} has no verifier/test.sh"
+        raw_timeout = spec.verifier.get("timeout_sec")
+        timeout = (
+            float(raw_timeout)
+            if isinstance(raw_timeout, (int, float)) and not isinstance(raw_timeout, bool)
+            and raw_timeout > 0
+            else _CHECK_TIMEOUT_S
+        )
+        logs = root / "logs"
+        (logs / "verifier").mkdir(parents=True)
+        checks = str(spec.verifier_dir)
+        argv = [
+            "bwrap", "--unshare-all", "--die-with-parent", "--new-session", *_system_binds(),
+            "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+            "--bind", str(app), "/app", "--bind", str(logs), "/logs",
+            "--ro-bind", checks, "/verifier", "--ro-bind", checks, "/tests", "--chdir", "/app",
+            *_interpreter(script), f"/verifier/{script.name}",
+        ]  # fmt: skip
+        result = run_agent_command(
+            argv,
+            timeout_s=timeout,
+            env={
+                "PATH": "/usr/local/bin:/usr/bin:/bin",
+                "HOME": "/tmp",
+                "LANG": "C.UTF-8",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONNOUSERSITE": "1",
+            },
+            cwd=root,
+            log_path=root / "check.log",
+        )
+        if result["timed_out"]:
+            return math.nan, f"the task's check ran past its {timeout:g} s"
+        try:
+            value = float((logs / "verifier" / "reward.txt").read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            return math.nan, (
+                "the task's check wrote no number to /logs/verifier/reward.txt"
+                + _last_line(result["output_tail"])
+            )
+        if not math.isfinite(value):
+            return math.nan, f"the task's check wrote {value} to /logs/verifier/reward.txt"
+        return value, None
 
 
 def load_verifiers_environment(spec: str, **kwargs: Any) -> VerifiersEnvironmentAdapter:
@@ -1848,12 +2818,18 @@ def load_verifiers_environment(spec: str, **kwargs: Any) -> VerifiersEnvironment
     target = spec.removeprefix(VERIFIERS).strip() if spec.startswith(VERIFIERS) else spec.strip()
     max_tasks = kwargs.pop("max_tasks", None)
     max_turns = kwargs.pop("max_turns", None)
+    runtime_opt = kwargs.get("runtime")
+    runtime_cfg = kwargs.get("runtime_config")
+    resolved_runtime = (
+        runtime_cfg if runtime_cfg is not None else _build_vf_v1_runtime_config(runtime_opt)
+    )
     vf_obj = _import_verifiers_target(target, **kwargs)
     return VerifiersEnvironmentAdapter(
         vf_obj,
         name=target,
         max_tasks=max_tasks,
         max_turns=max_turns,
+        runtime_config=resolved_runtime,
     )
 
 
@@ -1874,14 +2850,14 @@ def load_harbor_environment(
     if rows is not None:
         harbor_spec = task_set(folder, rows, agent=_task_env(), spec=_training_spec())
     else:
-        from trl.experimental.harbor import HarborSpec
+        from actuator.adapters.trl.harbor_native import HarborSpec
 
         harbor_spec = (_training_spec() or HarborSpec)(folder, agent=_task_env(), **kwargs)
     return HarborEnvironmentAdapter(harbor_spec, name=folder)
 
 
 def resolve_environment(spec: str, **kwargs: Any) -> RolloutEnvironment:
-    """Resolve any environment spec (``env:``, ``vf:``, ``harbor:``, or ``file.py:factory``)."""
+    """Resolve any environment spec (``env:``, ``vf:``, ``harbor:``, ``openenv:``, or ``file.py:factory``)."""
     raw = (spec or "").strip()
     if raw.startswith(BUILTIN_ENV):
         from actuator.probes.envs import load_environment
@@ -1891,6 +2867,731 @@ def resolve_environment(spec: str, **kwargs: Any) -> RolloutEnvironment:
         return load_verifiers_environment(raw, **kwargs)
     if raw.startswith(HARBOR):
         return load_harbor_environment(raw, **kwargs)
+    if raw.startswith(OPENENV):
+        return load_openenv_environment(raw, **kwargs)
     modules: dict[Any, Any] = {}
     factory = _function(raw, "transform.environment", modules)
     return CallableEnvironmentAdapter(factory, name=raw)
+
+
+# ---------------------------------------------------------------------------
+# Opt-in Loop-Owning External Harness Runtime (Harbor + OpenEnv + Guard)
+# ---------------------------------------------------------------------------
+
+
+def _sanitize_harness_id(raw: str | None, *, default: str = "actuator-harness") -> str:
+    import re
+
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "-", str(raw or "").strip()).strip("-_")
+    if not cleaned or not cleaned[0].isalnum():
+        return default
+    return cleaned[:64]
+
+
+def resolve_harness_runtime_options(recipe: Any) -> dict[str, Any]:
+    """Defensively read opt-in external-harness settings from ``recipe.transform`` and ``recipe``.
+
+    Every field is read through ``getattr`` so this module stays decoupled from schema extensions.
+    """
+    import os
+
+    transform = getattr(recipe, "transform", None)
+    trainer_args = getattr(recipe, "trainer_args", None) or {}
+    names = harness_names(recipe)
+
+    raw_eff_flag = getattr(transform, "efficiency_shaping", None)
+    if raw_eff_flag is None:
+        raw_eff_flag = getattr(recipe, "efficiency_shaping", None)
+    raw_eff_weight = getattr(transform, "efficiency_weight", None)
+    if raw_eff_weight is None:
+        raw_eff_weight = getattr(recipe, "efficiency_weight", None)
+    if raw_eff_flag is not None:
+        eff_enabled = bool(raw_eff_flag)
+    elif raw_eff_weight is not None:
+        eff_enabled = float(raw_eff_weight) > 0.0
+    else:
+        eff_enabled = False
+    eff_weight = float(raw_eff_weight) if raw_eff_weight is not None else 0.1
+    raw_tool_budget = (
+        getattr(transform, "efficiency_tool_budget", None)
+        or getattr(transform, "default_tool_budget", None)
+        or getattr(recipe, "default_tool_budget", None)
+        or 30.0
+    )
+    raw_family_budgets = (
+        getattr(transform, "family_tool_budgets", None)
+        or getattr(recipe, "family_tool_budgets", None)
+        or {}
+    )
+    family_tool_budgets = (
+        {str(k): float(v) for k, v in raw_family_budgets.items()}
+        if isinstance(raw_family_budgets, Mapping)
+        else {}
+    )
+
+    raw_tw_mode = (
+        getattr(transform, "token_weight_mode", None)
+        or getattr(transform, "harness_token_weight_mode", None)
+        or getattr(recipe, "token_weight_mode", None)
+    )
+    if raw_tw_mode is None and str(trainer_args.get("loss_type", "")).strip().lower() == "dr_grpo":
+        raw_tw_mode = "dr_grpo"
+    token_weight_mode = str(raw_tw_mode or "uniform").strip().lower()
+    if token_weight_mode not in ("uniform", "dr_grpo"):
+        token_weight_mode = "uniform"
+
+    raw_guard = bool(getattr(transform, "guard", False) or getattr(recipe, "guard", False))
+    raw_plugins = (
+        getattr(transform, "guard_plugins", None)
+        or getattr(transform, "safeagents_plugins", None)
+        or getattr(recipe, "guard_plugins", None)
+        or ()
+    )
+    if isinstance(raw_plugins, str):
+        guard_plugins = tuple(p.strip() for p in raw_plugins.split(",") if p.strip())
+    elif isinstance(raw_plugins, Sequence):
+        guard_plugins = tuple(str(p).strip() for p in raw_plugins if str(p).strip())
+    else:
+        guard_plugins = ()
+
+    default_lora = f"actuator-{names[0]}" if names else "actuator-harness"
+    raw_lora_name = (
+        getattr(transform, "vllm_lora_name", None)
+        or getattr(recipe, "vllm_lora_name", None)
+        or default_lora
+    )
+    vllm_lora_name = _sanitize_harness_id(str(raw_lora_name), default="actuator-harness")
+
+    raw_exec = (
+        getattr(transform, "execution_mode", None)
+        or getattr(recipe, "execution_mode", None)
+        or None
+    )
+    execution_mode = str(raw_exec).strip().lower() if raw_exec else None
+
+    raw_allow_env = getattr(transform, "allow_task_env", None) or ()
+    if isinstance(raw_allow_env, str):
+        allow_task_env = tuple(k.strip() for k in raw_allow_env.split(",") if k.strip())
+    elif isinstance(raw_allow_env, Sequence):
+        allow_task_env = tuple(str(k).strip() for k in raw_allow_env if str(k).strip())
+    else:
+        allow_task_env = ()
+
+    raw_task_ids = getattr(transform, "task_ids", None) or getattr(recipe, "task_ids", None)
+    task_ids = (
+        tuple(str(t).strip() for t in raw_task_ids if str(t).strip())
+        if isinstance(raw_task_ids, Sequence) and not isinstance(raw_task_ids, (str, bytes))
+        else None
+    )
+
+    raw_patch_dir = (
+        getattr(transform, "harness_patch_dir", None)
+        or getattr(recipe, "harness_patch_dir", None)
+    )
+    patch_dir = Path(str(raw_patch_dir)) if raw_patch_dir else None
+
+    raw_init_adapter = (
+        getattr(transform, "init_adapter_path", None)
+        or getattr(recipe, "init_adapter_path", None)
+    )
+    init_adapter_path = Path(str(raw_init_adapter)) if raw_init_adapter else None
+
+    raw_run_id = os.environ.get("ACTUATOR_RUN_ID") or getattr(
+        getattr(recipe, "run", None), "id", None
+    )
+    run_id = _sanitize_harness_id(raw_run_id, default="run-harness")
+
+    return {
+        "harnesses": names,
+        "guard": raw_guard,
+        "guard_plugins": guard_plugins,
+        "efficiency_shaping": eff_enabled,
+        "efficiency_weight": eff_weight,
+        "default_tool_budget": float(raw_tool_budget),
+        "family_tool_budgets": family_tool_budgets,
+        "token_weight_mode": token_weight_mode,
+        "vllm_lora_name": vllm_lora_name,
+        "execution_mode": execution_mode,
+        "vllm_sleep_level": int(getattr(transform, "vllm_sleep_level", None) or 1),
+        "max_concurrent_containers": getattr(transform, "max_concurrent_containers", None),
+        "sandbox": str(getattr(transform, "sandbox", None) or "docker"),
+        "agent_timeout_sec": float(getattr(transform, "agent_timeout_sec", None) or 600.0),
+        "agent_step_limit": int(getattr(transform, "agent_step_limit", None) or 30),
+        "allow_task_env": allow_task_env,
+        "pids_limit": int(getattr(transform, "pids_limit", None) or 256),
+        "memory_mb": int(getattr(transform, "memory_mb", None) or 4096),
+        "harness_patch_dir": patch_dir,
+        "init_adapter_path": init_adapter_path,
+        "task_ids": task_ids,
+        "acl_scope": str(
+            getattr(transform, "acl_scope", None)
+            or getattr(recipe, "acl_scope", None)
+            or "org"
+        ),
+        "run_id": run_id,
+    }
+
+
+def build_harness_targets(recipe: Any, *, model_name: str | None = None) -> tuple[Any, ...]:
+    """Build frozen :class:`~actuator.harness.contracts.HarnessTarget` objects for ``recipe``.
+
+    Every training rollout asks for the run's declared ``training.enable_thinking``
+    (:func:`~actuator.harness.contracts.harness_training_reasoning_effort`), as TRL's own GRPO
+    generation does through ``chat_template_kwargs``; the receipt, verdict and bundle record the
+    same setting as the adapter's ``trained_reasoning``."""
+    from actuator.harness.contracts import HarnessTarget, harness_training_reasoning_effort
+
+    opts = resolve_harness_runtime_options(recipe)
+    dataset_spec = str(getattr(recipe.transform, "environment", None) or "")
+    target_model = model_name or str(recipe.model)
+    reasoning_effort = harness_training_reasoning_effort(recipe)
+    return tuple(
+        HarnessTarget(
+            name=name,
+            dataset=dataset_spec,
+            sandbox=opts["sandbox"],
+            model=target_model,
+            reasoning_effort=reasoning_effort,
+            agent_timeout_sec=opts["agent_timeout_sec"],
+            agent_step_limit=opts["agent_step_limit"],
+            allow_task_env=opts["allow_task_env"],
+            pids_limit=opts["pids_limit"],
+            memory_mb=opts["memory_mb"],
+            acl_scope=opts["acl_scope"],
+        )
+        for name in opts["harnesses"]
+    )
+
+
+def resolve_harbor_task_dirs(recipe: Any) -> list[Path]:
+    """Discover Harbor task directories for an external-harness run via ``harbor_openenv``."""
+    from actuator.adapters.trl.harbor_openenv import discover_harbor_tasks
+    from actuator.errors import ActuatorRefusal
+    from actuator.recipes.schema import hub_source
+
+    opts = resolve_harness_runtime_options(recipe)
+    task_dirs: list[Path] = []
+
+    dataset = getattr(recipe.transform, "dataset", None)
+    if dataset:
+        from actuator.data.rows import split_parts, validate
+
+        parts = split_parts(dataset)
+        if parts is not None and "train" in parts:
+            read = validate(parts["train"])
+            all_tasks = discover_harbor_tasks(Path(read.tasks))
+            by_name = {p.name: p for p in all_tasks}
+            for row in read.rows:
+                idx = row.get("task_index")
+                tname = str(row.get("task") or "")
+                if tname and tname in by_name:
+                    task_dirs.append(by_name[tname])
+                elif isinstance(idx, int) and 0 <= idx < len(all_tasks):
+                    task_dirs.append(all_tasks[idx])
+
+    if not task_dirs:
+        env_spec = str(getattr(recipe.transform, "environment", None) or "").strip()
+        raw_target = env_spec.removeprefix(HARBOR).strip() if env_spec.startswith(HARBOR) else env_spec
+        if not raw_target:
+            raise ActuatorRefusal(
+                "transform.harness requires a Harbor task set (transform.environment: harbor:<path_or_hub_id>)."
+            )
+        local_dir = Path(raw_target).expanduser()
+        if local_dir.is_dir():
+            task_dirs = discover_harbor_tasks(local_dir)
+        else:
+            from actuator.harness.task_sets import fetch_hub_task_set
+
+            repo_id, revision = hub_source(raw_target)
+            try:
+                snapshot = fetch_hub_task_set(repo_id, revision)
+            except ActuatorRefusal:
+                raise
+            except Exception as exc:  # noqa: BLE001 - every Hub failure is reported plainly
+                raise ActuatorRefusal(
+                    f"Could not download the Harbor task set {raw_target!r} (not reachable and "
+                    f"not in the local cache): {type(exc).__name__}: {str(exc).rstrip('.')}. "
+                    "Nothing was run."
+                ) from None
+            task_dirs = discover_harbor_tasks(snapshot)
+
+    if opts["task_ids"]:
+        wanted = set(opts["task_ids"])
+        task_dirs = [p for p in task_dirs if p.name in wanted]
+
+    if not task_dirs:
+        raise ActuatorRefusal(
+            f"No Harbor tasks containing task.toml were found for {recipe.transform.environment!r}."
+        )
+    return task_dirs
+
+
+def _apply_guard_block_flags(results: Sequence[Any]) -> list[Any]:
+    """Mark turns containing guard block notices and zero correctness on blocked episodes."""
+    from dataclasses import replace
+
+    from actuator.harness.guard_proxy import has_guard_block_notice
+
+    out: list[Any] = []
+    for res in results:
+        updated_turns = []
+        detected_blocks = 0
+        for turn in getattr(res, "turns", ()):
+            blocked = bool(turn.guard_blocked) or has_guard_block_notice(turn.assistant_text)
+            if blocked:
+                detected_blocks += 1
+            if blocked != bool(turn.guard_blocked):
+                updated_turns.append(replace(turn, guard_blocked=True))
+            else:
+                updated_turns.append(turn)
+        total_blocks = max(int(getattr(res, "guard_blocks", 0) or 0), detected_blocks)
+        if total_blocks > 0 and (
+            total_blocks != res.guard_blocks or res.correctness != 0.0 or res.reward != 0.0
+        ):
+            out.append(
+                replace(
+                    res,
+                    turns=tuple(updated_turns),
+                    guard_blocks=total_blocks,
+                    correctness=0.0,
+                    reward=0.0,
+                )
+            )
+        elif updated_turns and tuple(updated_turns) != res.turns:
+            out.append(replace(res, turns=tuple(updated_turns)))
+        else:
+            out.append(res)
+    return out
+
+
+def compute_harness_group_rewards_and_advantages(
+    results: Sequence[Any],
+    *,
+    shaper_config: Any | None = None,
+    token_weight_mode: str = "uniform",
+    family_tool_budget: float | None = None,
+) -> tuple[list[Any], list[float], list[float], float, float]:
+    """Score one external-harness rollout group with guard zeroing, optional efficiency shaping,
+    verifier-error exclusion, and ``uniform`` / ``dr_grpo`` group-relative advantages.
+
+    Returns ``(normalized_results, rewards, advantages, reward_mean, reward_std)``.
+    """
+    from actuator.adapters.trl.harness_grpo import (
+        EfficiencyShaperConfig,
+        shape_group_rewards,
+    )
+
+    normalized = _apply_guard_block_flags(results)
+    if not normalized:
+        return [], [], [], math.nan, math.nan
+
+    cfg = shaper_config if shaper_config is not None else EfficiencyShaperConfig(enabled=False)
+    shaped = shape_group_rewards(
+        normalized,
+        config=cfg,
+        family_tool_budget=family_tool_budget,
+    )
+
+    valid_indices: list[int] = []
+    rewards: list[float] = []
+    for idx, (res, val) in enumerate(zip(normalized, shaped, strict=True)):
+        is_valid = bool(res.ok and res.infra_error is None and math.isfinite(val))
+        if is_valid:
+            valid_indices.append(idx)
+            rewards.append(float(val))
+        else:
+            rewards.append(math.nan)
+
+    advantages = [0.0] * len(normalized)
+    if not valid_indices:
+        return normalized, rewards, advantages, math.nan, math.nan
+
+    valid_vals = [rewards[i] for i in valid_indices]
+    mean_r = sum(valid_vals) / len(valid_vals)
+    var_r = sum((v - mean_r) ** 2 for v in valid_vals) / len(valid_vals)
+    std_r = math.sqrt(var_r)
+
+    for i in valid_indices:
+        diff = rewards[i] - mean_r
+        if token_weight_mode == "dr_grpo":
+            advantages[i] = diff
+        else:
+            advantages[i] = 0.0 if std_r < 1e-8 else diff / (std_r + 1e-8)
+
+    return normalized, rewards, advantages, mean_r, std_r
+
+
+def audit_episode_logprobs(
+    results: Sequence[Any],
+) -> tuple[list[Any], list[bool], int, int]:
+    """Validate that every training turn carries aligned finite per-token logprobs.
+
+    NEVER fabricates ``0.0`` logprobs. Episodes with missing, mismatched, or non-finite
+    per-token logprobs on any non-empty turn have ``turn_mismatch`` incremented and are
+    marked unusable (``logprobs_ok[i] = False``) so they are dropped from the training
+    batch and surfaced in ``GrpoHealthMonitor``.
+
+    Returns ``(annotated_results, logprobs_ok, dropped_count, eligible_count)``.
+    """
+    from dataclasses import replace
+
+    annotated: list[Any] = []
+    logprobs_ok: list[bool] = []
+    dropped = 0
+    eligible = 0
+
+    for res in results:
+        valid_turns = [t for t in getattr(res, "turns", ()) if t.prompt_ids and t.output_ids]
+        bad_turns = 0
+        for turn in valid_turns:
+            lps = getattr(turn, "output_logprobs", ())
+            if len(lps) != len(turn.output_ids) or any(
+                not math.isfinite(float(lp)) for lp in lps
+            ):
+                bad_turns += 1
+
+        is_candidate = bool(
+            getattr(res, "ok", False)
+            and getattr(res, "infra_error", None) is None
+            and valid_turns
+        )
+        if bad_turns > 0:
+            prev_mm = max(0, int(getattr(res, "turn_mismatch", 0) or 0))
+            annotated.append(replace(res, turn_mismatch=prev_mm + bad_turns))
+            logprobs_ok.append(False)
+            if is_candidate:
+                eligible += 1
+                dropped += 1
+        else:
+            annotated.append(res)
+            if is_candidate:
+                eligible += 1
+                logprobs_ok.append(True)
+            else:
+                logprobs_ok.append(False)
+
+    return annotated, logprobs_ok, dropped, eligible
+
+
+class HarborOpenEnvRolloutWorker:
+    """In-process ``RolloutWorkerProtocol`` bridging ``HarborOpenEnvBridge`` into
+    :class:`~actuator.adapters.trl.harness_grpo.HarnessAsyncGRPOTrainer`.
+
+    Drives external loop-owning harnesses over local Docker containers, routes each prompt group
+    deterministically to one harness (``route_group_to_harness``), optionally fronts vLLM with
+    :class:`~actuator.harness.guard_proxy.GuardProxyServer`, applies opt-in success-gated
+    ``shape_group_rewards``, records live diagnostics into ``GrpoHealthMonitor``, and emits exact
+    token-ID / logprob TRL ``RolloutSample`` objects without re-tokenization drift.
+    """
+
+    def __init__(
+        self,
+        *,
+        bridge: Any,
+        task_dirs: Sequence[Path],
+        targets: Sequence[Any],
+        llm_url: str,
+        base_model_name: str,
+        num_generations: int = 4,
+        seed: int = 0,
+        vllm_lora_name: str | None = None,
+        token_weight_mode: str = "uniform",
+        efficiency_shaper: Any | None = None,
+        family_tool_budgets: Mapping[str, float] | None = None,
+        guard_enabled: bool = False,
+        guard_plugins: Sequence[str] = (),
+        health_monitor: Any | None = None,
+        harness_patch_dir: Path | None = None,
+        max_concurrent_containers: int | None = None,
+        queue_maxsize: int = 64,
+        fork_threshold_tokens: int = 8,
+    ) -> None:
+        import queue as std_queue
+        import threading
+
+        from actuator.adapters.trl.grpo_health import GrpoHealthMonitor
+
+        if not task_dirs:
+            raise ValueError("HarborOpenEnvRolloutWorker requires at least one task directory")
+        if not targets:
+            raise ValueError("HarborOpenEnvRolloutWorker requires at least one HarnessTarget")
+
+        self.bridge = bridge
+        self.task_dirs = [Path(p) for p in task_dirs]
+        self.targets_by_name = {str(t.name): t for t in targets}
+        self.harness_order = tuple(self.targets_by_name.keys())
+        self.llm_url = str(llm_url).rstrip("/")
+        self.base_model_name = str(base_model_name)
+        self.num_generations = max(2, int(num_generations))
+        self.seed = int(seed)
+        self.token_weight_mode = token_weight_mode
+        self.efficiency_shaper = efficiency_shaper
+        self.family_tool_budgets = dict(family_tool_budgets or {})
+        self.guard_enabled = bool(guard_enabled)
+        self.guard_plugins = tuple(guard_plugins)
+        self.health_monitor = health_monitor or GrpoHealthMonitor()
+        self.harness_patch_dir = Path(harness_patch_dir) if harness_patch_dir else None
+        self.max_concurrent_containers = (
+            max(1, int(max_concurrent_containers))
+            if max_concurrent_containers is not None
+            else None
+        )
+        self.fork_threshold_tokens = max(1, int(fork_threshold_tokens))
+
+        # Wire bounded concurrency and per-rollout heartbeat callback onto the bridge.
+        if (
+            self.max_concurrent_containers is not None
+            and hasattr(self.bridge, "_max_concurrent_containers")
+        ):
+            self.bridge._max_concurrent_containers = self.max_concurrent_containers
+        if hasattr(self.bridge, "_on_rollout_complete"):
+            prev_cb = getattr(self.bridge, "_on_rollout_complete", None)
+
+            def _heartbeat_hook(res: Any, _prev: Any = prev_cb) -> None:
+                self._emit_heartbeat(res)
+                if callable(_prev):
+                    _prev(res)
+
+            self.bridge._on_rollout_complete = _heartbeat_hook
+
+        # Expose `_loop_kwargs` so HarnessAsyncGRPOTrainer.__init__ can bind `lora_name`.
+        self._loop_kwargs: dict[str, Any] = {}
+        if vllm_lora_name:
+            self._loop_kwargs["lora_name"] = str(vllm_lora_name)
+
+        self.rollout_buffer: std_queue.Queue[Any] = std_queue.Queue(maxsize=max(4, queue_maxsize))
+        self.metrics_queue: std_queue.Queue[dict[str, Any]] = std_queue.Queue()
+
+        self._lock = threading.Lock()
+        self._model_version = 0
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._guard_server: Any = None
+        self._last_heartbeat = 0.0
+        self._fatal_error: BaseException | None = None
+
+    def _active_model_name(self) -> tuple[str, int]:
+        with self._lock:
+            ver = self._model_version
+        lora_name = str(self._loop_kwargs.get("lora_name") or "").strip()
+        if lora_name and ver > 0:
+            return f"{lora_name}-v{ver}", ver
+        return self.base_model_name, ver
+
+    def update_model_version(self, model_version: int) -> None:
+        with self._lock:
+            self._model_version = max(0, int(model_version))
+
+    def guard_stats(self) -> dict[str, Any] | None:
+        server = self._guard_server
+        return server.stats() if server is not None else None
+
+    def start(self) -> None:
+        import threading
+        import time
+
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._fatal_error = None
+        self._last_heartbeat = time.monotonic()
+
+        if self.guard_enabled and self._guard_server is None:
+            from actuator.harness.guard_proxy import GuardProxyServer, ToolCallGuard
+
+            guard = ToolCallGuard(plugins=self.guard_plugins)
+            server = GuardProxyServer(self.llm_url, guard=guard)
+            server.start()
+            self._guard_server = server
+
+        self._thread = threading.Thread(
+            target=self._run_loop,
+            name="actuator-harness-rollouts",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        thread = self._thread
+        self._thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=15.0)
+        server = self._guard_server
+        self._guard_server = None
+        if server is not None:
+            try:
+                server.stop()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("GuardProxyServer stop ignored error: %s", exc)
+        run_id = getattr(self.bridge, "run_id", None)
+        if run_id:
+            try:
+                from actuator.adapters.trl.harbor_openenv import cleanup_run_containers
+
+                cleanup_run_containers(str(run_id))
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Harbor run container cleanup ignored error: %s", exc)
+
+    def _emit_heartbeat(self, _result: Any = None) -> None:
+        import time
+
+        self._last_heartbeat = time.monotonic()
+
+    def check_health(self, stale_after_s: float) -> None:
+        import time
+
+        if self._fatal_error is not None:
+            raise RuntimeError(
+                f"External harness rollout worker failed: {self._fatal_error}"
+            ) from self._fatal_error
+        thread = self._thread
+        if thread is not None and not thread.is_alive() and not self._stop_event.is_set():
+            raise RuntimeError("External harness rollout worker thread exited unexpectedly.")
+        if (
+            self._last_heartbeat > 0.0
+            and stale_after_s > 0.0
+            and (time.monotonic() - self._last_heartbeat) > stale_after_s
+        ):
+            raise TimeoutError(
+                f"External harness rollout worker made no progress for >{stale_after_s:.0f}s."
+            )
+
+    def _run_loop(self) -> None:
+        import queue as std_queue
+        import time
+        import uuid
+
+        from trl.experimental.async_grpo.async_rollout_worker import (
+            RolloutSample,
+            TurnRecord,
+            _chain_to_sequences,
+        )
+
+        from actuator.adapters.trl.harness_grpo import route_group_to_harness
+        from actuator.harness.contracts import RolloutRequest
+
+        group_seq = 0
+        try:
+            while not self._stop_event.is_set():
+                task_dir = self.task_dirs[group_seq % len(self.task_dirs)]
+                group_id_str = f"g{group_seq}-{task_dir.name}"
+                chosen_harness = route_group_to_harness(
+                    group_id_str,
+                    self.harness_order,
+                    seed=self.seed,
+                )
+                target = self.targets_by_name[chosen_harness]
+                active_model, model_ver = self._active_model_name()
+                guard_url = self._guard_server.url if self._guard_server is not None else None
+
+                requests = [
+                    RolloutRequest(
+                        task_id=task_dir.name,
+                        task_dir=task_dir,
+                        harness=target,
+                        llm_url=self.llm_url,
+                        model_name=active_model,
+                        group_id=group_id_str,
+                        attempt_idx=attempt_idx,
+                        harness_patch_dir=self.harness_patch_dir,
+                        guard_url=guard_url,
+                        seed=self.seed + group_seq * self.num_generations + attempt_idx,
+                        capture_tokens=True,
+                    )
+                    for attempt_idx in range(self.num_generations)
+                ]
+
+                results = self.bridge.run_rollouts(requests)
+                self._emit_heartbeat()
+
+                normalized, rewards, advantages, reward_mean, reward_std = (
+                    compute_harness_group_rewards_and_advantages(
+                        results,
+                        shaper_config=self.efficiency_shaper,
+                        token_weight_mode=self.token_weight_mode,
+                        family_tool_budget=self.family_tool_budgets.get(task_dir.name),
+                    )
+                )
+                annotated, logprobs_ok, dropped_lp, eligible_lp = audit_episode_logprobs(
+                    normalized
+                )
+                self.health_monitor.record_group(annotated)
+                health = self.health_monitor.summary()
+
+                metric_row: dict[str, Any] = {
+                    "harness/healthy": 1.0 if health["healthy"] else 0.0,
+                    "harness/zero_spread_rate": float(health["zero_spread_rate"]),
+                    "harness/verifier_error_rate": float(health["verifier_error_rate"]),
+                    "harness/guard_block_rate": float(health["guard_block_rate"]),
+                    "harness/turn_mismatch_rate": float(health["turn_mismatch_rate"]),
+                    "harness/compaction_rate": float(health["compaction_rate"]),
+                }
+                if math.isfinite(reward_mean):
+                    metric_row["reward"] = float(reward_mean)
+                if math.isfinite(reward_std):
+                    metric_row["reward_std"] = float(reward_std)
+                self.metrics_queue.put(metric_row)
+
+                if eligible_lp > 0 and (dropped_lp / eligible_lp) > 0.5:
+                    raise RuntimeError(
+                        f"Dropped {dropped_lp}/{eligible_lp} "
+                        f"({100.0 * dropped_lp / eligible_lp:.1f}%) rollout episodes in group "
+                        f"{group_id_str!r} due to missing or mismatched per-token logprobs; "
+                        "refusing to fabricate 0.0 logprobs."
+                    )
+
+                for res, rew, adv, lp_ok in zip(
+                    annotated, rewards, advantages, logprobs_ok, strict=True
+                ):
+                    if self._stop_event.is_set():
+                        break
+                    if not (res.ok and res.infra_error is None and math.isfinite(rew) and lp_ok):
+                        continue
+                    turn_records = [
+                        TurnRecord(
+                            list(t.prompt_ids),
+                            list(t.output_ids),
+                            list(t.output_logprobs),
+                        )
+                        for t in res.turns
+                        if t.prompt_ids and t.output_ids
+                    ]
+                    if not turn_records:
+                        continue
+                    rollout_id = f"{group_id_str}-{res.attempt_idx}-{uuid.uuid4().hex[:8]}"
+                    sequences, _tally = _chain_to_sequences(
+                        turn_records, rollout_id, self.fork_threshold_tokens
+                    )
+                    prompt_msg = [{"role": "user", "content": res.task_id}]
+                    comp_msg = [{"role": "assistant", "content": res.final_text}]
+                    sample_metrics = {
+                        "reward": float(rew),
+                        "reward_std": float(reward_std) if math.isfinite(reward_std) else 0.0,
+                        "tools/call_frequency": float(res.n_tool_calls),
+                    }
+                    for seq in sequences:
+                        sample = RolloutSample(
+                            prompt=prompt_msg,
+                            completion=comp_msg,
+                            input_ids=list(seq.input_ids),
+                            completion_mask=list(seq.completion_mask),
+                            old_log_probs=list(seq.old_log_probs),
+                            advantage=float(adv),
+                            model_version=model_ver,
+                            group_id=group_seq,
+                            metrics=sample_metrics,
+                            enqueued_at=time.monotonic(),
+                        )
+                        while not self._stop_event.is_set():
+                            try:
+                                self.rollout_buffer.put(sample, timeout=0.25)
+                                break
+                            except std_queue.Full:
+                                continue
+
+                group_seq += 1
+        except BaseException as exc:
+            if not self._stop_event.is_set():
+                self._fatal_error = exc
+                logger.exception("HarborOpenEnvRolloutWorker crashed")

@@ -1,0 +1,82 @@
+# Train your own agent program on task.md tasks
+#
+# Hardware: 2 NVIDIA GPUs with 16 GB or more each, bf16 (one serves the model with vLLM, one
+# trains); Linux with bubblewrap installed (the agent and each task's check run in its sandbox).
+#
+# Each episode runs the agent command on one task, in a sandbox where the task's files are /app.
+# The agent gets OPENAI_BASE_URL and OPENAI_API_KEY for this run's own model (any OpenAI-client
+# agent works: point it at those) and the task's text in $ACTUATOR_TASK. Every call it makes
+# goes through a proxy on this computer that records the exact tokens the model sampled; the
+# task's own check (verifier/test.sh writing /logs/verifier/reward.txt, BenchFlow's task.md
+# layout) scores what the agent left in /app, and GRPO trains on those exact tokens. Each
+# finished episode is written to rollouts.jsonl in the run folder (benchflow.rollout-stream.v1).
+#
+# example:agent-tasks is three tiny tasks shipped with Actuator, and the command is the smallest
+# real agent (actuator/examples/simple_agent.py). Point tasks at your own folder of task.md tasks
+# and command at your own agent, for example: command: mini --task "$ACTUATOR_TASK" --yolo
+#
+# Qwen2.5 is used because its chat template renders a conversation's earlier turns exactly as the
+# model wrote them, so each call's prompt extends the last one and every turn trains in one row.
+#
+# Install: pip install "actuator-train[cuda,rl]"
+# Run:     actuator run recipes/catalog/rl/grpo-external-agent-proxy.yaml
+
+run:
+  id: grpo-external-agent-proxy
+  seed: 42
+
+model: Qwen/Qwen2.5-3B-Instruct
+
+lora:
+  r: 16
+  alpha: 16
+  dropout: 0.0
+  targets: all-linear
+
+transform:
+  kind: grpo
+  external_agent:
+    tasks: example:agent-tasks
+    command: python -m actuator.examples.simple_agent
+    timeout: 120
+
+budget:
+  steps: 20
+
+training:
+  engine: actuator
+  learning_rate: 5e-6
+  beta: 0.0
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.05
+  weight_decay: 0.01
+  max_length: 1024
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 4
+  optim: adamw_torch_fused
+  gradient_checkpointing: true
+  use_vllm: true
+  vllm_mode: async
+  microbatch_tokens: 8192
+  expandable_segments: true
+  save_steps: 10
+  save_total_limit: 2
+
+trainer_args:
+  num_generations: 4
+  vllm_importance_sampling_correction: true
+
+# No held-out verdict: an agent is judged by running it on tasks, and each episode's reward is
+# in rollouts.jsonl.
+eval:
+  mode: none
+
+control:
+  safety:
+    nan_guard: true
+    zclip: true
+
+export:
+  format: adapter
+
+report: runs/grpo-external-agent-proxy/

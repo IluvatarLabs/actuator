@@ -39,26 +39,67 @@ function smoothed(points: ChartSeries["points"], weight: number): ChartSeries["p
 
 const PAD = { left: 48, right: 12, top: 10, bottom: 24 };
 
-function ticks(min: number, max: number, count: number): number[] {
+/** Integer-valued counters formatted without decimal places (e.g. "2", "32", "4"). */
+export const INTEGER_METRICS = new Set([
+  "es_iterations",
+  "zero_variance_steps",
+  "zero_var_skipped",
+  "total_rollouts",
+  "reward_timeouts",
+  "valid_candidates",
+]);
+
+export function formatMetric(key: string, value: number): string {
+  if (INTEGER_METRICS.has(key)) return Math.round(value).toLocaleString();
+  return formatNumber(value);
+}
+
+function ticks(min: number, max: number, count: number, integerOnly = false): number[] {
   if (!Number.isFinite(min) || !Number.isFinite(max)) return [0, 1];
-  const span = max - min || Math.abs(max) * 0.1 || 1;
+  const span = max - min || (integerOnly ? 1 : Math.abs(max) * 0.1 || 1);
   const raw = span / count;
   const pow = Math.pow(10, Math.floor(Math.log10(raw)));
   const unit = raw / pow;
-  const step = (unit <= 1 ? 1 : unit <= 2 ? 2 : unit <= 5 ? 5 : 10) * pow;
+  let step = (unit <= 1 ? 1 : unit <= 2 ? 2 : unit <= 5 ? 5 : 10) * pow;
+  if (integerOnly && step < 1) step = 1;
   const lo = Math.floor(min / step) * step;
   const hi = Math.ceil(max / step) * step;
   // Rounded to the step's own decimals: a fixed six digits made every tick of a curve that barely
   // moves (a loss of 11.93216 to 11.93218) the same number, drawn on one line.
-  const decimals = Math.min(20, Math.max(0, -Math.floor(Math.log10(step))));
+  const decimals = integerOnly ? 0 : Math.min(20, Math.max(0, -Math.floor(Math.log10(step))));
   const out: number[] = [];
   for (let i = 0; lo + i * step <= hi + step / 2; i += 1) out.push(Number((lo + i * step).toFixed(decimals)));
   return out.length >= 2 ? out : [lo, lo + step];
 }
 
+/** Integer step ticks for the horizontal axis (never fractional steps like 1.2, 1.4). */
+function stepTicks(minStep: number, maxStep: number, maxCount: number): number[] {
+  if (!Number.isFinite(minStep) || !Number.isFinite(maxStep)) return [0, 1];
+  const lo = Math.ceil(minStep);
+  const hi = Math.floor(maxStep);
+  if (hi <= lo) return [lo];
+  const span = hi - lo;
+  if (span <= maxCount) {
+    const out: number[] = [];
+    for (let s = lo; s <= hi; s += 1) out.push(s);
+    return out;
+  }
+  const raw = span / Math.max(1, maxCount);
+  const pow = Math.pow(10, Math.floor(Math.log10(raw)));
+  const unit = raw / pow;
+  const step = Math.max(1, (unit <= 1 ? 1 : unit <= 2 ? 2 : unit <= 5 ? 5 : 10) * pow);
+  const first = Math.ceil(lo / step) * step;
+  const out: number[] = [];
+  for (let s = first; s <= hi; s += step) out.push(s);
+  if (out.length === 0 || out[0] > lo) out.unshift(lo);
+  if (out[out.length - 1] < hi && hi - out[out.length - 1] >= step * 0.5) out.push(hi);
+  return Array.from(new Set(out));
+}
+
 /** Axis labels that tell the ticks apart: the app's usual figures, or, where two of them read the
  * same (a curve that barely moves), as many significant digits as it takes. */
-function tickLabels(values: number[]): string[] {
+function tickLabels(values: number[], integerOnly = false): string[] {
+  if (integerOnly) return values.map((v) => Math.round(v).toLocaleString());
   let labels = values.map(formatNumber);
   for (let digits = 4; new Set(labels).size < labels.length && digits <= 12; digits += 1) {
     labels = values.map((v) => (v === 0 ? "0" : String(Number(v.toPrecision(digits)))));
@@ -85,6 +126,7 @@ export function Chart({ title, series, height = 180, smoothable = false }: Chart
   }, []);
 
   const drawn = useMemo(() => series.filter((s) => s.points.length > 0), [series]);
+  const integerOnly = drawn.length > 0 && drawn.every((s) => INTEGER_METRICS.has(s.id));
   const scale = useMemo(() => {
     const all = drawn.flatMap((s) => s.points);
     if (all.length === 0) return null;
@@ -92,9 +134,9 @@ export function Chart({ title, series, height = 180, smoothable = false }: Chart
     const values = all.map((p) => p.value);
     const minStep = Math.min(...steps);
     const maxStep = Math.max(...steps);
-    const y = ticks(Math.min(...values), Math.max(...values), 3);
-    return { minStep, maxStep: maxStep === minStep ? minStep + 1 : maxStep, y, yLabels: tickLabels(y) };
-  }, [drawn]);
+    const y = ticks(Math.min(...values), Math.max(...values), 3, integerOnly);
+    return { minStep, maxStep: maxStep === minStep ? minStep + 1 : maxStep, y, yLabels: tickLabels(y, integerOnly) };
+  }, [drawn, integerOnly]);
 
   const latest = drawn.map((s) => ({ s, p: s.points[s.points.length - 1] }));
   // Offered once there are at least six points to smooth.
@@ -115,11 +157,7 @@ export function Chart({ title, series, height = 180, smoothable = false }: Chart
   const nearest = (s: ChartSeries, step: number) =>
     s.points.reduce((best, p) => (Math.abs(p.step - step) < Math.abs(best.step - step) ? p : best), s.points[0]);
 
-  const xTicks = scale
-    ? Array.from(new Set(ticks(scale.minStep, scale.maxStep, Math.max(2, Math.floor(plotW / 90))).filter(
-        (t) => t >= scale.minStep && t <= scale.maxStep,
-      )))
-    : [];
+  const xTicks = scale ? stepTicks(scale.minStep, scale.maxStep, Math.max(2, Math.floor(plotW / 90))) : [];
 
   return (
     <figure className="chart" aria-label={title}>
@@ -130,7 +168,7 @@ export function Chart({ title, series, height = 180, smoothable = false }: Chart
             <span key={s.id} className="chart-legend-item">
               <span className={`chart-swatch ${s.dashed ? "is-dashed" : ""}`} style={{ color: s.color }} />
               {drawn.length > 1 && <span>{s.label}</span>}
-              <strong>{formatNumber(p.value)}</strong>
+              <strong>{formatMetric(s.id, p.value)}</strong>
             </span>
           ))}
           {hover !== null && scale && <span className="chart-step">step {Math.round(hover)}</span>}
@@ -249,9 +287,11 @@ const MEASURE_WORDS: Record<string, string> = {
   reward_max: "Maximum reward",
   eval_reward: "Eval reward",
   gen_len_mean: "Mean answer length (tokens)",
-  zero_variance_steps: "Zero-variance skipped",
-  zero_var_skipped: "Zero-variance skipped",
+  zero_variance_steps: "Cumulative zero-variance steps",
+  zero_var_skipped: "Zero-variance skipped (step)",
   total_rollouts: "Total rollouts",
+  reward_timeouts: "Reward timeouts",
+  valid_candidates: "Valid candidates",
 };
 
 export function measurementName(key: string): string {

@@ -1339,7 +1339,9 @@ def judge_export(
     long_context_doc: dict[str, Any] | None = None
     agent_verdict_doc: dict[str, Any] | None = None
     # Beside the files, on their disk: a 16-bit file made here is as large as the model.
-    with tempfile.TemporaryDirectory(prefix=".actuator-judge-", dir=out) as work:
+    with tempfile.TemporaryDirectory(
+        prefix=".actuator-judge-", dir=out, ignore_cleanup_errors=True
+    ) as work:
         corpus, logits = (Path(work) / name for name in ("unseen.txt", "base.kld"))
         started = Path(work) / "tools"  # where every tool starts: empty, and only this one's
         started.mkdir()
@@ -2099,7 +2101,9 @@ def _vllm_greedy_rollouts(
     names its error lines (the root cause is printed by vLLM's engine process well above the
     last traceback) and the file."""
     kv_cache_dtype = _vllm_kv_cache_dtype(kv_quant)
-    with tempfile.TemporaryDirectory(prefix="actuator-vllm-") as work_str:
+    with tempfile.TemporaryDirectory(
+        prefix="actuator-vllm-", ignore_cleanup_errors=True
+    ) as work_str:
         work = Path(work_str)
         spec_file = work / "spec.json"
         out_file = work / "out.json"
@@ -2876,7 +2880,9 @@ def _judge_torch_or_vllm(
         )
     vocab_size = _vocab_size_for_model(reference_path, tokenizer)
 
-    with tempfile.TemporaryDirectory(prefix=".actuator-judge-", dir=out_dir) as work_str:
+    with tempfile.TemporaryDirectory(
+        prefix=".actuator-judge-", dir=out_dir, ignore_cleanup_errors=True
+    ) as work_str:
         work = Path(work_str)
         _preflight_logit_cache_disk(
             work,

@@ -1,0 +1,91 @@
+# Coding RL with a Judge That Can Only Take Points Away
+# The tests score each solution first (`env:python-exec`): a solution that fails them
+# scores 0 and the judge is never called. A solution that passes is read by an AI judge,
+# which can take its points away (a hardcoded answer, a shortcut around the tests) or
+# lower them, and can never raise them above what the tests gave.
+#
+# The judge works with any OpenAI-compatible endpoint (local Ollama, local vLLM, or an
+# API key): set OPENAI_BASE_URL / OPENAI_API_KEY, or point the judge at Ollama.
+# `veto_rubric` can name a JSON/YAML rubric file with several criteria (rules marked
+# `blocker: true` take all the points away), judged in one call. For open-ended answers
+# with no tests, use rl/grpo-llm-judge-rubric.yaml, where the judge's score is the reward.
+#
+# Before training, the tests are checked: a solution the task carries must pass them, and
+# empty or cheating answers must not (`pre_flight.check_env`). After training, the trained
+# model's answers are read for shortcuts around the tests (`eval.integrity_audit`).
+#
+# Run:
+#   actuator run recipes/catalog/rl/grpo-coding-judge-veto.yaml
+
+run:
+  id: grpo-coding-judge-veto
+  seed: 42
+
+model: Qwen/Qwen3-4B
+quantization: nf4
+
+lora:
+  r: 16
+  alpha: 16
+  dropout: 0.0
+  targets: all-linear
+
+transform:
+  kind: grpo
+  environment: env:python-exec
+  rubric_mode: veto
+  reward_combinator:
+    mode: gate
+    primary: env:python-exec
+    threshold: 0.5
+    veto_rubric: >-
+      judge:openai/gpt-4o-mini?rubric=Reject hardcoded test answers or shortcut hacks
+      as a blocker; otherwise score general algorithmic correctness and clarity and
+      adherence to prompt constraints from 0.0 to 1.0.
+
+pre_flight:
+  check_env: true
+
+budget:
+  steps: 200
+
+training:
+  engine: actuator
+  learning_rate: 5e-6
+  beta: 0.04
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.05
+  weight_decay: 0.01
+  max_length: 2048
+  enable_thinking: false
+  per_device_train_batch_size: 4
+  gradient_accumulation_steps: 2
+  optim: paged_adamw_8bit
+  gradient_checkpointing: true
+  use_vllm: false
+  expandable_segments: true
+  save_steps: 50
+  save_total_limit: 2
+
+trainer_args:
+  num_generations: 4
+
+eval:
+  mode: fast
+  generation_samples: 8
+  strict_gate: false
+  integrity_audit: true
+
+control:
+  safety:
+    nan_guard: true
+    zclip: true
+  adaptive_kl:
+    target: 0.06
+    factor: 1.25
+    bounds: [0.01, 0.4]
+
+export:
+  format: adapter
+
+report: runs/grpo-coding-judge-veto/

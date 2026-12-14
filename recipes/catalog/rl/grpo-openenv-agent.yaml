@@ -1,0 +1,81 @@
+# Train an agent on an OpenEnv environment
+#
+# Hardware: 1 NVIDIA GPU with 24 GB (RTX 3090 or 4090), the model held in 4 bits. Or 2 GPUs: remove
+# quantization, set optim: adamw_torch_fused, use_vllm: true and vllm_mode: async (one GPU serves
+# the model with vLLM, one trains).
+#
+# GRPO against any OpenEnv server: it plays each episode over the server's WebSocket, calls its
+# tools, and the server's reward is the score. Point transform.environment at your environment:
+#   - a Hugging Face Space:  openenv:https://openenv-coding-env.hf.space
+#   - a server you run:      openenv:http://127.0.0.1:8000   (add ?split=train where it lists tasks)
+#   - a Docker image:        openenv:docker://registry.hf.space/openenv-coding-env:latest
+#
+# Before anything is downloaded, pre_flight.check_env plays the environment with empty and cheating
+# answers and refuses the run if they score; after training, eval.integrity_audit reads the trained
+# model's episodes for ways around the checker and writes what it found in the receipt.
+#
+# A server plays a limited number of episodes at once (MAX_CONCURRENT_ENVS where you start it):
+# give it at least the answers one step writes (per_device_train_batch_size x
+# gradient_accumulation_steps, here 8) plus a few.
+#
+# Install: pip install "actuator-train[cuda,openenv]"
+# Run:     actuator run recipes/catalog/rl/grpo-openenv-agent.yaml
+
+run:
+  id: grpo-openenv-agent
+  seed: 42
+
+model: Qwen/Qwen3-4B
+quantization: nf4
+
+lora:
+  r: 16
+  alpha: 16
+  dropout: 0.0
+  targets: all-linear
+
+pre_flight:
+  check_env: true
+
+transform:
+  kind: grpo
+  environment: openenv:https://openenv-coding-env.hf.space
+
+budget:
+  steps: 100
+
+training:
+  engine: actuator
+  learning_rate: 1.0e-5
+  beta: 0.0
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.05
+  weight_decay: 0.01
+  max_length: 2048
+  enable_thinking: false
+  per_device_train_batch_size: 4
+  gradient_accumulation_steps: 2
+  optim: paged_adamw_8bit
+  gradient_checkpointing: true
+  use_vllm: false
+  expandable_segments: true
+  save_steps: 25
+  save_total_limit: 2
+
+trainer_args:
+  num_generations: 8
+
+eval:
+  mode: fast
+  strict_gate: false
+  integrity_audit: true
+
+control:
+  safety:
+    nan_guard: true
+    zclip: true
+
+export:
+  format: adapter
+
+report: runs/grpo-openenv-agent/

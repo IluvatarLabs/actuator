@@ -2,7 +2,7 @@
 
 Runnable Python scripts, `mergekit` configurations, and built-in sample data for Actuator's Python SDK, ML-native closed-loop training control, custom RL environments, and model merging.
 
-For full end-to-end guides, see the [Quickstart](../docs/quickstart.md), [Recipes & YAML Guide](../docs/recipes.md), [Reinforcement Learning Guide](../docs/rl.md), [Export & Transform Guide](../docs/export.md), and [Python SDK Guide](../docs/python-sdk.md).
+For full end-to-end guides, see the [Quickstart](../docs/quickstart.md), [Recipes & YAML Guide](../docs/recipes.md), [Reinforcement Learning Guide](../docs/rl.md), [Agent Harnesses Guide](../docs/harness.md), [Export & Transform Guide](../docs/export.md), and [Python SDK Guide](../docs/python-sdk.md).
 
 ---
 
@@ -38,5 +38,5 @@ actuator train example:tiny-sft --model Qwen/Qwen3-4B --out runs/tiny-sft
 
 ## Production Recipes & Notebooks
 
-- **29 ready-to-run training YAML recipes** (SFT, Vision, DPO/KTO/ORPO, GRPO/Agentic RL, and Distillation — every file runnable with `actuator run`): run `actuator recipes list` or browse [recipes/catalog/](../recipes/catalog/README.md).
-- **11 free 1-click Colab notebooks**: browse [notebooks/](../notebooks/README.md).
+- **34 ready-to-run YAML recipes** (SFT, Vision, DPO/KTO/ORPO, GRPO/Agentic RL, Distillation, and Agent Harnesses — every file runnable with `actuator run`): run `actuator recipes list` or browse [recipes/catalog/](../recipes/catalog/README.md).
+- **12 free 1-click Colab notebooks**: browse [notebooks/](../notebooks/README.md).

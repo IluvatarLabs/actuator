@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 Iluvatar Labs
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { useApp } from "../context";
 import { examplesName, keyFlag, SAMPLE_SPEC } from "../draft";
 import { readRun, runName } from "../run";
-import { groupOptions, groupTitle, isSetting, optionForMachine, optionHelp, optionLabel, optionMap, showValue } from "../settings";
+import { formatSettingValue, groupOptions, groupTitle, isSetting, optionForMachine, optionHelp, optionLabel, optionMap, showValue } from "../settings";
 import { errorText, formatGib, words } from "../strings";
 import type { JobSummary, SetupDraft, TrainOption, TrainPreviewResponse, ValidateResponse } from "../types";
 import { Failure, RecipeCheck, type Where } from "./Refusal";
@@ -105,25 +105,67 @@ export function Inspector(props: InspectorProps) {
         {draft && shown === "settings" && <DraftSettings {...props} draft={draft} />}
         {draft && shown === "recipe" && <PlanText title="Recipe" text={props.preview?.recipe ?? null} empty="The recipe appears once the examples are chosen." />}
         {draft && shown === "command" && (
-          <PlanText title="Command" text={props.preview?.command ?? null} empty="The command appears once the examples are chosen." />
+          <PlanText title="Command" text={props.preview?.command ?? null} empty="The command appears once the examples are chosen." command />
         )}
         {!draft && job && shown === "settings" && <RunSettings job={job} />}
         {!draft && job && shown === "recipe" && <RunRecipe job={job} />}
-        {!draft && job && shown === "command" && <PlanText title="Command" text={job.command?.length ? commandLine(job.command) : null} empty="This job has no command." />}
+        {!draft && job && shown === "command" && <PlanText title="Command" text={job.command?.length ? commandLine(job.command) : null} empty="This job has no command." command />}
         {!draft && job && shown === "activity" && <Activity job={job} />}
       </div>
     </aside>
   );
 }
 
-function PlanText({ title, text, empty }: { title: string; text: string | null; empty: string }) {
+/** Split a shell command string into whitespace-separated tokens while respecting single quotes. */
+function commandTokens(text: string): string[] {
+  const tokens: string[] = [];
+  let cur = "";
+  let inSingle = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === "'" && !inSingle) {
+      inSingle = true;
+      cur += ch;
+    } else if (ch === "'" && inSingle) {
+      inSingle = false;
+      cur += ch;
+    } else if (/\s/.test(ch) && !inSingle) {
+      if (cur) {
+        tokens.push(cur);
+        cur = "";
+      }
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+function PlanText({ title, text, empty, command = false }: { title: string; text: string | null; empty: string; command?: boolean }) {
+  const tokens = command && text ? commandTokens(text) : null;
   return (
     <section className="card">
       <div className="card-head">
         <span>{title}</span>
         {text && <CopyButton text={text} />}
       </div>
-      {text ? <pre className="code">{text}</pre> : <p className="muted">{empty}</p>}
+      {text ? (
+        tokens ? (
+          <pre className="code code-command">
+            {tokens.map((tok, i) => (
+              <Fragment key={i}>
+                {i > 0 ? " " : ""}
+                <span className={tok.length <= 32 ? "cmd-token" : undefined}>{tok}</span>
+              </Fragment>
+            ))}
+          </pre>
+        ) : (
+          <pre className="code">{text}</pre>
+        )
+      ) : (
+        <p className="muted">{empty}</p>
+      )}
     </section>
   );
 }
@@ -162,7 +204,8 @@ function DraftSettings({ draft, setDraft, preview, focus, onFocused }: Inspector
   if (!options) return <p className="muted">Actuator did not list its training settings, so none can be changed here.</p>;
 
   const q = query.trim().toLowerCase();
-  const match = (o: TrainOption) => !q || `${optionLabel(o)} ${o.flag} ${optionHelp(o)} ${o.help}`.toLowerCase().includes(q);
+  const match = (o: TrainOption) =>
+    !q || `${optionLabel(o)} ${o.flag} ${groupTitle(o.group || "")} ${optionHelp(o)} ${o.help}`.toLowerCase().includes(q);
   const groups = groupOptions(options.filter(match));
   const set = (name: string, value: unknown) =>
     setDraft((d) => {
@@ -264,7 +307,16 @@ function RunSettings({ job }: { job: JobSummary }) {
       if (from) return runName(from);
     }
     if (k === "source_hub" && typeof v === "string") return examplesName(v);
-    return showValue(v);
+    return formatSettingValue(k, v, listed.get(k));
+  };
+  const labelFor = (k: string, v: unknown, opt: TrainOption | undefined) => {
+    if (opt && isSetting(opt)) return optionLabel(opt);
+    if (k === "source_hub" && typeof v === "string") {
+      if (v === SAMPLE_SPEC) return REQUEST_WORDS.source_name;
+      if (v.startsWith("env:")) return "Built-in environment";
+      if (v.startsWith("vf:") || v.startsWith("harbor:")) return "Environment";
+    }
+    return REQUEST_WORDS[k] ?? words(k);
   };
   return (
     <div className="stack">
@@ -281,7 +333,7 @@ function RunSettings({ job }: { job: JobSummary }) {
               return (
                 <div key={k} className="kv-row">
                   <dt>
-                    {opt && isSetting(opt) ? optionLabel(opt) : k === "source_hub" && v === SAMPLE_SPEC ? REQUEST_WORDS.source_name : REQUEST_WORDS[k] ?? words(k)}
+                    {labelFor(k, v, opt)}
                     {everySetting && opt && <code className="kv-flag">{opt.flag}</code>}
                   </dt>
                   <dd>{shown(k, v)}</dd>

@@ -201,7 +201,12 @@ def dequantize(module: Any) -> Any:
             return _decode(_KERNEL, module, slot.buffer)
     _count_call(torch.compiler.is_compiling(), "bitsandbytes")
     import bitsandbytes.functional
+    from bitsandbytes.nn.modules import fix_4bit_weight_quant_state_from_module
 
+    # Under FSDP2 the gathered weight is a new parameter that has lost its quant_state;
+    # bitsandbytes' own Linear4bit.forward puts it back from the module before it decodes
+    # (bitsandbytes 0.50.2 nn/modules.py:487-501, :610), and so does this decode.
+    fix_4bit_weight_quant_state_from_module(module)
     return bitsandbytes.functional.dequantize_4bit(module.weight, module.weight.quant_state)
 
 

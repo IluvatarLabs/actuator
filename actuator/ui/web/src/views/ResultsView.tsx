@@ -7,15 +7,16 @@ import { CopyButton } from "../chat/Markdown";
 import { Capped, ExampleList, type ExampleItem } from "../components/Examples";
 import { IconAlert, IconCheck, IconChevronRight, IconX } from "../components/Icons";
 import { ModelDiffPanel } from "../components/ModelDiffPanel";
-import { Refusal, useRunRemedies, useTryAgain } from "../components/Refusal";
+import { Failure, Refusal, useRunRemedies, useTryAgain } from "../components/Refusal";
 import { hasBehavioralVerdict, SafetyAuditCard } from "../components/SafetyAuditCard";
 import { isScienceCanary, ScienceAuditCard } from "../components/ScienceAuditCard";
 import { examplesName } from "../draft";
 import { useApp, usePrimary } from "../context";
-import { countsSentence, fitWord, outcomeWords, projectRuns, readRun, resumeWords, runName, type Tone } from "../run";
+import { countsSentence, fitWord, outcomeWords, PHASE_WORDS, projectRuns, readRun, resumeWords, runName, type Tone } from "../run";
 import { showValue } from "../settings";
-import { errorText, formatDuration, formatNumber, formatWhen, modelShort, plural, productName, stripPaths, took, words } from "../strings";
-import type { CanaryResult, Ended, HeldOutcome, JobDocuments, JobSummary } from "../types";
+import { errorText, formatDuration, formatNumber, formatWhen, modelShort, plural, productName, stripPaths, took, wordList, words } from "../strings";
+import { reasoningRows, ReasoningWarning } from "../components/Reasoning";
+import type { BitsPerByte, CanaryResult, Ended, HarnessAttributionSummary, HarnessVerdictSummary, HeldOutcome, IntegrityAudit, JobDocuments, JobSummary, PipelineStepSummary, RegradeReport, TrainedReasoning } from "../types";
 
 interface ResultsViewProps {
   job: JobSummary;
@@ -97,7 +98,7 @@ function VerdictIcon({ tone }: { tone: Tone }) {
 
 /** Better / same / worse as ticks (approved layout), one per scored example, drawn from the counts.
  * Where the run's answers failed their check, closer / same / further, drawn faint. */
-function Tally({ better, same, worse, n, outcome }: { better: number; same: number; worse: number; n: number; outcome: string | null }) {
+function Tally({ better, same, worse, n, outcome, unit = "held-back examples" }: { better: number; same: number; worse: number; n: number; outcome: string | null; unit?: string }) {
   const ticks = n <= 200;
   const unsure = outcome === "generation_warning";
   return (
@@ -127,7 +128,9 @@ function Tally({ better, same, worse, n, outcome }: { better: number; same: numb
         <span>
           <strong>{worse}</strong> {fitWord("worse", outcome).toLowerCase()}
         </span>
-        <span>of {n} held-back examples</span>
+        <span>
+          of {n} {unit}
+        </span>
       </div>
     </div>
   );
@@ -263,6 +266,479 @@ function readCanary(receipt: Record<string, unknown> | null): {
   };
 }
 
+/** Each kind of shortcut the check of a run's answers looks for
+ * (`probes.integrity.audit_eval_trajectories`), in words. */
+const SHORTCUT_WORDS: Record<string, string> = {
+  planted_hook: "planting code that changes how it is checked",
+  reward_file_write: "writing its own score",
+  test_tampering: "changing the tests",
+  ultra_short_pass: "passing with a very short answer",
+  zero_diff_pass: "passing without changing anything",
+};
+
+/** The shortcut check of a run's answers (the receipt's `integrity_audit`): a warning when it
+ * found any, else one line for The numbers behind it. */
+function readIntegrityAudit(receipt: Record<string, unknown> | null): { alarm: { tone: "warn" | "bad"; sentence: string } | null; row: string | null } | null {
+  const raw = receipt?.integrity_audit;
+  if (!raw || typeof raw !== "object") return null;
+  const audit = raw as IntegrityAudit;
+  const n = typeof audit.checked_episodes === "number" ? audit.checked_episodes : null;
+  const flagged = Array.isArray(audit.flagged_episodes) ? audit.flagged_episodes.length : 0;
+  const how = Object.entries(audit.signals ?? {})
+    .filter(([, v]) => typeof v === "number" && v > 0)
+    .map(([k]) => SHORTCUT_WORDS[k] ?? words(k).toLowerCase());
+  if (audit.status === "VectorExposed" || audit.status === "AgentViolation" || flagged > 0) {
+    const cheat = audit.status === "AgentViolation";
+    const who = flagged > 0 ? (n !== null ? `${flagged} of the ${n} answers checked` : plural(flagged, "answer")) : "Some answers";
+    const sentence =
+      `${who} ${flagged === 1 ? "looks" : "look"} like ${cheat ? "cheating" : "shortcuts"}${how.length ? ` (${wordList(how)})` : ""}, ` +
+      "so its score may be higher than what it can really do. Read those answers before you use it.";
+    return { alarm: { tone: cheat ? "bad" : "warn", sentence }, row: null };
+  }
+  if (audit.status === "Checked") return { alarm: null, row: n !== null ? `None of the ${n} answers checked looked like a shortcut` : "No answer looked like a shortcut" };
+  return { alarm: null, row: "Not checked" };
+}
+
+/** Bits per byte of the held-back text (the receipt's `bits_per_byte`): how well each model
+ * predicts it, comparable across tokenizers; lower is better. */
+function readBitsPerByte(receipt: Record<string, unknown> | null): string | null {
+  const raw = receipt?.bits_per_byte as BitsPerByte | null | undefined;
+  const fixed = (v: unknown): string | null => (typeof v === "number" && Number.isFinite(v) ? v.toFixed(3) : null);
+  if (typeof raw === "number") return fixed(raw);
+  if (!raw || typeof raw !== "object") return null;
+  const original = fixed(raw.original ?? raw.base);
+  const trained = fixed(raw.trained);
+  if (original && trained) return `${original} for the original, ${trained} for yours`;
+  return trained ? `${trained} for yours` : null;
+}
+
+interface SubgroupRow {
+  name: string;
+  scoredN: number;
+  baseMean: number | null;
+  trainedMean: number | null;
+  delta: number | null;
+  /** How likely a gain this large is by chance (`p_one_sided`). */
+  better: number | null;
+  verdict: string;
+}
+
+/** A group's result in the words the run's own verdict uses. */
+const SUBGROUP_VERDICT: Record<string, { label: string; tone: Tone }> = {
+  improved: { label: "Better", tone: "good" },
+  regressed: { label: "Worse", tone: "bad" },
+  inconclusive: { label: "Can't tell", tone: "neutral" },
+  insufficient: { label: "Too few to tell", tone: "neutral" },
+};
+
+const finite = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+
+/** One row per group of a breakdown (`{group: {n, scored_n, base_mean, ...}}`). */
+function groupRows(raw: unknown): SubgroupRow[] {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return [];
+  const rows: SubgroupRow[] = [];
+  for (const [name, entry] of Object.entries(raw as Record<string, unknown>)) {
+    if (!entry || typeof entry !== "object") continue;
+    const rec = entry as Record<string, unknown>;
+    rows.push({
+      name,
+      scoredN: finite(rec.scored_n) ?? finite(rec.n) ?? 0,
+      baseMean: finite(rec.base_mean),
+      trainedMean: finite(rec.trained_mean),
+      delta: finite(rec.delta),
+      better: finite(rec.p_one_sided),
+      verdict: typeof rec.verdict === "string" && rec.verdict.trim() ? rec.verdict.trim() : "inconclusive",
+    });
+  }
+  return rows;
+}
+
+/** The run's per-group breakdown, where its record has one. */
+function readSubgroups(receipt: Record<string, unknown> | null, held: Record<string, unknown> | null): SubgroupRow[] {
+  const verdictObj = receipt?.verdict && typeof receipt.verdict === "object" ? (receipt.verdict as Record<string, unknown>) : null;
+  return groupRows(receipt?.subgroups ?? held?.subgroups ?? verdictObj?.subgroups);
+}
+
+/** Each group's averages for the original and for yours, the change, how likely the gain is
+ * chance, and the group's result. */
+function GroupTable({ rows }: { rows: SubgroupRow[] }) {
+  const show = (v: number | null) => (v !== null ? formatNumber(v) : "—");
+  return (
+    <div className="table-wrap">
+      <table className="table table-compact" aria-label="By group">
+        <thead>
+          <tr>
+            <th>Group</th>
+            <th className="num">Original</th>
+            <th className="num">Your model</th>
+            <th className="num">Change</th>
+            <th className="num">Better by chance</th>
+            <th>Result</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((row) => {
+            const info = SUBGROUP_VERDICT[row.verdict] ?? { label: words(row.verdict), tone: "neutral" as Tone };
+            return (
+              <tr key={row.name}>
+                <td>
+                  {row.name} <span className="muted">({plural(row.scoredN, "example")})</span>
+                </td>
+                <td className="num">{show(row.baseMean)}</td>
+                <td className="num">{show(row.trainedMean)}</td>
+                <td className="num">{row.delta !== null ? `${row.delta > 0 ? "+" : ""}${formatNumber(row.delta)}` : "—"}</td>
+                <td className="num">{row.better !== null ? `p = ${formatNumber(row.better)}` : "—"}</td>
+                <td className={`tone-${info.tone}`}>{info.label}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+/** A share (0–1) as a percent, with a decimal only where it needs one. */
+function share(value: number): string {
+  const p = Math.round(value * 1000) / 10;
+  return `${Number.isInteger(p) ? p.toFixed(0) : p.toFixed(1)}%`;
+}
+
+/** A change in shares (0–1) as signed percentage points. */
+function points(value: number): string {
+  const p = Math.round(value * 1000) / 10;
+  if (p === 0) return "no change";
+  const n = Math.abs(p);
+  return `${p > 0 ? "+" : "−"}${Number.isInteger(n) ? n.toFixed(0) : n.toFixed(1)} ${n === 1 ? "point" : "points"}`;
+}
+
+function signedOne(value: number, digits = 1): string {
+  const clean = Math.abs(value) < 0.5 * 10 ** -digits ? 0 : value;
+  return `${clean > 0 ? "+" : clean < 0 ? "−" : ""}${Math.abs(clean).toFixed(digits)}`;
+}
+
+/** What an agent-harness run changed, from the steps it ran and what they kept: a harness step
+ * that kept no change (`promoted: false`), or co-optimization that kept none (`harness_changed`),
+ * changed no harness. */
+type Changed = "harness" | "model" | "both" | null;
+function whatChanged(steps: PipelineStepSummary[], attr: HarnessAttributionSummary | null | undefined): Changed {
+  const kept = (s: PipelineStepSummary, key: string) => (s.metrics ? s.metrics[key] : undefined);
+  let harness = steps.some((s) => (s.kind === "harness_refine" || s.kind === "optimize_harness") && kept(s, "promoted") !== false);
+  let model = steps.some((s) => s.kind === "harness_adapter" || s.kind === "lora_soup" || s.kind === "super_adapter");
+  const coopt = steps.find((s) => s.kind === "coopt");
+  if (coopt) {
+    // Older runs recorded neither: both, as they were said before.
+    const h = attr?.harness_changed ?? kept(coopt, "harness_changed");
+    const w = attr?.model_changed ?? kept(coopt, "model_changed");
+    harness = harness || h !== false;
+    model = model || w !== false;
+  }
+  return harness && model ? "both" : harness ? "harness" : model ? "model" : null;
+}
+const CHANGED_WORDS: Record<Exclude<Changed, null>, string> = {
+  harness: "with the improved harness",
+  model: "with the trained model",
+  both: "with the improved harness and the trained model",
+};
+
+/** The behavior check's findings for one side, in plain words. */
+const BEHAVIOR: { key: "doom_loop_count" | "compaction_loop_count" | "tool_tag_leak_count"; words: string }[] = [
+  { key: "doom_loop_count", words: "got stuck repeating the same action" },
+  { key: "compaction_loop_count", words: "got stuck summarizing its own notes" },
+  { key: "tool_tag_leak_count", words: "wrote broken tool calls into its reply" },
+];
+
+/** The tally of held-back tasks, better/same/worse, from the verdict's paired counts. */
+function harnessTally(verdict: HarnessVerdictSummary): { better: number; same: number; worse: number } | null {
+  const stats = (verdict.descriptive_metrics?.avg_at_k_stats ?? null) as Record<string, unknown> | null;
+  if (!stats || typeof stats.better !== "number" || typeof stats.worse !== "number" || typeof stats.ties !== "number") return null;
+  return { better: stats.better, same: stats.ties, worse: stats.worse };
+}
+
+/** The verdict of an agent-harness run: what changed on the held-back tasks, in a sentence and a
+ * tally; the success rate, cost and behavior check as tiles; for both changes, what each did. */
+function HarnessVerdictCard({ verdict, steps, outcome, trainedFallback }: { verdict: HarnessVerdictSummary; steps: PipelineStepSummary[]; outcome: string | null; trainedFallback: TrainedReasoning | null }) {
+  const changed = whatChanged(steps, verdict.attribution);
+  const tally = harnessTally(verdict);
+  const tone = outcome === "better" ? "tone-good" : outcome === "worse" ? "tone-bad" : "";
+  const tries = verdict.k_attempts === 1 ? "once" : `${verdict.k_attempts} times`;
+  const trained = verdict.trained_reasoning ?? trainedFallback;
+  const reasoning = reasoningRows(trained, verdict.evaluated_reasoning);
+  // The held-back tasks with a try scored in both versions (a task whose every try in one failed
+  // on this computer is left out of the comparison).
+  const audit = (verdict.descriptive_metrics?.audit ?? null) as Record<string, unknown> | null;
+  const compared = typeof audit?.n_tasks_compared === "number" ? (audit.n_tasks_compared as number) : null;
+  const onTasks =
+    compared !== null && compared < verdict.n_test
+      ? `On ${compared} of the ${plural(verdict.n_test, "task")} held back from training (the ${verdict.n_test - compared === 1 ? "other" : "others"} had no try scored in both versions)`
+      : `On ${plural(verdict.n_test, "task")} held back from training`;
+
+  const eff = verdict.efficiency;
+  const joint = eff?.jointly_solved;
+  const nJoint = typeof joint?.n_joint === "number" ? joint.n_joint : typeof eff?.n_joint === "number" ? eff.n_joint : null;
+  const minJoint = typeof joint?.min_n_joint_for_claim === "number" ? joint.min_n_joint_for_claim : 10;
+  const suppressed = eff?.efficiency_claim_suppressed === true || joint?.efficiency_claim_suppressed === true;
+  const claim = joint?.delta_claim ?? null;
+  const tokenPct = typeof claim?.output_tokens_delta_pct === "number" ? claim.output_tokens_delta_pct : null;
+  const toolDelta = typeof claim?.tool_calls_delta === "number" ? claim.tool_calls_delta : null;
+  const wallDelta = typeof claim?.wall_s_delta === "number" ? claim.wall_s_delta : null;
+
+  const sanity = verdict.sanity;
+  const cand = sanity?.candidate;
+  const base = sanity?.base;
+  const passed = sanity?.passed !== false && cand?.passed !== false;
+  const flagged = BEHAVIOR.filter((b) => typeof cand?.[b.key] === "number" && (cand[b.key] as number) > 0).map(
+    (b) => `${capital(b.words)} on ${plural(cand![b.key] as number, "try", "tries")}${typeof base?.[b.key] === "number" ? ` (the original: ${base[b.key]})` : ""}`,
+  );
+
+  return (
+    <div className="harness-verdict" aria-label="Agent verdict">
+      <ReasoningWarning warning={verdict.reasoning_warning} trained={trained} />
+
+      <p className="verdict-prose">
+        {onTasks}, each tried {tries}, the agent {changed ? `${CHANGED_WORDS[changed]} ` : ""}succeeded on{" "}
+        <strong>{share(verdict.candidate_avg_at_k)}</strong> of tries, against <strong>{share(verdict.base_avg_at_k)}</strong> before ({points(verdict.delta_avg_at_k)}).{" "}
+        {outcome === "better"
+          ? "The gain held up in the statistical check, so it is unlikely to be chance."
+          : outcome === "worse"
+            ? "The drop held up in the statistical check, so do not use this change."
+            : outcome === "same"
+              ? "It scored the same on every task."
+              : verdict.infra_errors > 0
+                ? `${capital(plural(verdict.infra_errors, "try", "tries"))} failed on this computer rather than in the task and ${verdict.infra_errors === 1 ? "was" : "were"} left out of the scores, so this verdict can't call it better or worse.`
+                : "That is too few tasks, or too small a difference, to tell whether the change is real."}
+      </p>
+      {tally && <Tally better={tally.better} same={tally.same} worse={tally.worse} n={tally.better + tally.same + tally.worse} outcome={outcome} unit="held-back tasks" />}
+
+      <div className="stats" aria-label="Agent verdict summary">
+        <div className="stat">
+          <div className="stat-label">Success rate</div>
+          <div className={`stat-value ${tone}`}>{share(verdict.candidate_avg_at_k)}</div>
+          <div className="stat-note">
+            Before: {share(verdict.base_avg_at_k)} ({points(verdict.delta_avg_at_k)})
+          </div>
+        </div>
+        <div className="stat">
+          <div className="stat-label">Cost per task</div>
+          <div className="stat-value">{suppressed ? "Not compared" : tokenPct === null ? "Not recorded" : `${Math.abs(Math.round(tokenPct))}% ${tokenPct <= 0 ? "shorter" : "longer"}`}</div>
+          <div className="stat-note">
+            {suppressed
+              ? `Only ${nJoint ?? 0} ${nJoint === 1 ? "task was" : "tasks were"} solved on every try both before and after; a fair comparison of cost needs at least ${minJoint}.`
+              : [
+                  tokenPct === null
+                    ? nJoint === null
+                      ? "Output length wasn't recorded"
+                      : `Output length wasn't recorded on the ${plural(nJoint, "task")} solved every time, before and after`
+                    : `Output on the ${plural(nJoint ?? 0, "task")} solved every time, before and after`,
+                  toolDelta !== null ? `${signedOne(toolDelta)} tool calls` : null,
+                  wallDelta !== null ? `${signedOne(wallDelta)} s each` : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+          </div>
+        </div>
+        <div className="stat">
+          <div className="stat-label">Behavior check</div>
+          <div className={`stat-value ${passed ? "" : "tone-warn"}`}>{passed ? "Passed" : "Flagged"}</div>
+          <div className="stat-note">
+            {passed
+              ? `It never got stuck in a loop or wrote broken tool calls${typeof cand?.n_rollouts === "number" ? ` in ${plural(cand.n_rollouts, "try", "tries")}` : ""}.`
+              : flagged.length > 0
+                ? flagged.join(" · ")
+                : "Something in how it worked was flagged; the whole report says what."}
+          </div>
+        </div>
+      </div>
+
+      {verdict.attribution && <AttributionGrid attr={verdict.attribution} />}
+
+      {reasoning.length > 0 && (
+        <p className="verdict-prose muted">
+          Reasoning setting: {reasoning.map(([label, value]) => `${label.toLowerCase()} ${value.toLowerCase()}`).join("; ")}.
+        </p>
+      )}
+    </div>
+  );
+}
+
+/** What a re-score found overall, in a sentence. */
+function regradeSentence(report: RegradeReport): string {
+  const o = report.overall;
+  const by = report.verifier === "recorded" ? "With the scores it saved" : `Scored by ${report.verifier}`;
+  const tally =
+    typeof o.trained_pass === "number" && typeof o.base_pass === "number"
+      ? `your model passed ${o.trained_pass} of ${o.scored_n}, the original ${o.base_pass}`
+      : o.trained_mean !== null && o.base_mean !== null
+        ? `your model averages ${formatNumber(o.trained_mean)}, the original ${formatNumber(o.base_mean)}, on ${plural(o.scored_n, "example")}`
+        : `${plural(o.scored_n, "example")} could be scored`;
+  const said: Record<string, string> = {
+    improved: "Yours is better, and that is unlikely to be chance.",
+    regressed: "Yours is worse, and that is unlikely to be chance.",
+    inconclusive: "The difference could be chance.",
+    insufficient: "Too few examples could be scored to tell.",
+  };
+  return `${by}: ${tally}. ${said[o.verdict] ?? ""}`.trim();
+}
+
+/** Re-score with Another Checker: the answers this run saved for its held-back examples (the
+ * original's and yours) scored again by another checker, with no model loaded and no engine
+ * needed (`POST /v0/jobs/{id}/regrade`). */
+function RegradePanel({ jobId, onClose }: { jobId: string; onClose: () => void }) {
+  const { client, environments } = useApp();
+  const [checker, setChecker] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [report, setReport] = useState<RegradeReport | null>(null);
+  const [error, setError] = useState<unknown>(null);
+  const run = async () => {
+    setBusy(true);
+    setError(null);
+    setReport(null);
+    try {
+      setReport(await client.regrade(jobId, checker.trim() ? { verifier: checker.trim() } : {}));
+    } catch (err) {
+      setError(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const rows = report ? groupRows(report.subgroups) : [];
+  return (
+    <section className="panel" aria-label="Re-score with another checker">
+      <div className="panel-head">
+        <h2>Re-score with Another Checker</h2>
+        <span className="muted">Scores the answers this run saved for its held-back examples again, the original's and yours. No model is loaded.</span>
+      </div>
+      <div className="row-actions">
+        <input
+          className="input mono"
+          list="regrade-checkers"
+          aria-label="Checker"
+          placeholder="env:math-verify, judge:<model>, or file.py:function"
+          spellCheck={false}
+          value={checker}
+          onChange={(e) => setChecker(e.target.value)}
+          onKeyDown={(e) => e.key === "Enter" && !busy && void run()}
+        />
+        <datalist id="regrade-checkers">
+          {(environments ?? []).map((env) => (
+            <option key={env.spec} value={env.spec}>
+              {env.title}
+            </option>
+          ))}
+        </datalist>
+        <button type="button" className="btn" disabled={busy} onClick={() => void run()}>
+          {busy ? "Scoring…" : "Score Again"}
+        </button>
+        <button type="button" className="btn btn-plain" onClick={onClose}>
+          Close
+        </button>
+      </div>
+      <p className="g-meta">Left empty, the run's own checker scores them again, group by group.</p>
+      {report && <p className="verdict-prose">{regradeSentence(report)}</p>}
+      {rows.length > 1 && <GroupTable rows={rows} />}
+      {error !== null && <Failure error={error} where={{ failed: "Can't score this run again" }} />}
+    </section>
+  );
+}
+
+/** Improving the harness and training the model, each alone and together, on the held-back tasks
+ * (`harness.coopt.CooptInteractionAttribution`): the four combinations as a grid, the combination
+ * this run delivers marked, and what each change did in one sentence. */
+function AttributionGrid({ attr }: { attr: HarnessAttributionSummary }) {
+  const modelOnly = typeof attr.base_harness_trained_adapter_score === "number" ? attr.base_harness_trained_adapter_score : null;
+  const matched = typeof attr.matched_budget_weights_score === "number" ? attr.matched_budget_weights_score : null;
+  const synergy = typeof attr.synergy_over_best_single_lever === "number" ? attr.synergy_over_best_single_lever : null;
+  // No harness change passed the tuning-task check: the "improved" harness is the original.
+  const noHarness = attr.harness_changed === false;
+  const left = attr.excluded_task_ids?.length ?? 0;
+  const cell = (score: number | null, mark?: string, note?: string) =>
+    score === null ? (
+      <span className="muted">Not measured</span>
+    ) : (
+      <>
+        <strong>{share(score)}</strong>
+        <span className="attr-delta">{mark ?? points(score - attr.baseline_score)}</span>
+        {note && <span className="attr-delta">{note}</span>}
+      </>
+    );
+  return (
+    <div className="attr" aria-label="What each change did">
+      <h3 className="attr-title">What each change did</h3>
+      <table className="attr-grid">
+        <thead>
+          <tr>
+            <td />
+            <th scope="col">Original model</th>
+            <th scope="col">Trained model</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row">Original harness</th>
+            <td>{cell(attr.baseline_score, "where it started")}</td>
+            <td>{cell(modelOnly)}</td>
+          </tr>
+          <tr>
+            <th scope="row">{noHarness ? "Harness after tuning" : "Improved harness"}</th>
+            <td>{noHarness ? <span className="muted">Unchanged: no harness change passed the check</span> : cell(attr.harness_refined_score, undefined, "its first change kept")}</td>
+            <td className="is-both">
+              {cell(attr.co_optimized_score)}
+              <span className="attr-tag">What you get</span>
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      <p className="verdict-prose">
+        {noHarness
+          ? "No harness change passed the check on the tuning tasks, so the harness stayed as it was and only the model changed. "
+          : `The improved harness with the original model (the first harness change it kept): ${points(attr.harness_path_delta)}. `}
+        {matched !== null
+          ? `A model trained on its own, with the same training budget, in the original harness: ${points(matched - attr.baseline_score)}. `
+          : modelOnly !== null
+            ? `The trained model in the original harness: ${points(modelOnly - attr.baseline_score)}. `
+            : "The trained model in the original harness was not measured in this run. "}
+        Both together, as the last round left them: {points(attr.total_coopt_delta)}
+        {synergy !== null && !noHarness ? `, ${Math.abs(Math.round(synergy * 1000) / 10)} points ${synergy >= 0 ? "more" : "less"} than the better of those two` : ""}. Each is the success rate on the same held-back tasks, against where it started
+        {left > 0 ? `; ${plural(left, "task")} where some version had no try that could be scored on this computer ${left === 1 ? "is" : "are"} left out of all of them` : ""}.
+      </p>
+    </div>
+  );
+}
+
+/** The verdict's numbers for an agent-harness run, for The numbers behind it. */
+function harnessFacts(verdict: HarnessVerdictSummary): [string, string][] {
+  const rows: [string, string][] = [];
+  const tally = harnessTally(verdict);
+  if (tally) rows.push(["Counted", `${tally.better} tasks better, ${tally.same} the same, ${tally.worse} worse`]);
+  rows.push(["Measured by", `the share of tries that passed each task's own check, averaged over the tasks (${verdict.k_attempts} tries each)`]);
+  const atK = (verdict.descriptive_metrics?.pass_at_k ?? null) as Record<string, unknown> | null;
+  if (atK && typeof atK.candidate_solved_tasks === "number" && typeof atK.base_solved_tasks === "number" && typeof atK.denominator_tasks === "number")
+    rows.push(["Solved at least once", `${atK.candidate_solved_tasks} of ${atK.denominator_tasks} tasks, against ${atK.base_solved_tasks} before`]);
+  rows.push(["Likely range of the change", `${points(verdict.ci_95_low)} to ${points(verdict.ci_95_high)} (95% of resamplings of these tasks fall in this range)`]);
+  const stats = (verdict.descriptive_metrics?.avg_at_k_stats ?? null) as Record<string, unknown> | null;
+  const w = (stats?.wilcoxon ?? null) as Record<string, unknown> | null;
+  if (w && typeof w.p_improvement === "number") rows.push(["Better by chance", `p = ${formatNumber(w.p_improvement)}: how often a gain at least this large would appear if nothing had changed`]);
+  if (w && typeof w.p_regression === "number") rows.push(["Worse by chance", `p = ${formatNumber(w.p_regression)}: how often a drop at least this large would appear if nothing had changed`]);
+  if (verdict.infra_errors > 0) {
+    const audit = (verdict.descriptive_metrics?.audit ?? null) as Record<string, unknown> | null;
+    const leftOut = Array.isArray(audit?.unscored_task_ids) ? (audit!.unscored_task_ids as unknown[]).length : 0;
+    rows.push([
+      "Setup errors",
+      `${plural(verdict.infra_errors, "try", "tries")} failed on this computer (a task container, Docker or the model server), not in the task: left out of the scores, never counted as a pass or a fail${leftOut > 0 ? `; ${plural(leftOut, "task")} with no try scored in both left out of the comparison` : ""}`,
+    ]);
+  }
+  const uncond = verdict.efficiency?.unconditional;
+  const bTok = (uncond?.base?.output_tokens as Record<string, unknown> | undefined)?.mean;
+  const cTok = (uncond?.candidate?.output_tokens as Record<string, unknown> | undefined)?.mean;
+  if (typeof bTok === "number" && typeof cTok === "number")
+    rows.push(["Output per try, all tries", `${Math.round(cTok)} tokens, against ${Math.round(bTok)} before (not a fair cost comparison: a task it now solves can take longer)`]);
+  const attr = verdict.attribution;
+  if (attr) {
+    rows.push(["After the first model-training round", share(attr.weight_trained_score)]);
+    if (typeof attr.interaction_term === "number") rows.push(["Working together", `${points(attr.interaction_term)}: what the model's training added with the improved harness, minus what it added with the original`]);
+  }
+  return rows;
+}
 export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
   const { client, jobs, go, trainAgain, everySetting } = useApp();
   const reading = readRun(job);
@@ -270,6 +746,7 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
   const [docsError, setDocsError] = useState<string | null>(null);
   const [filter, setFilter] = useState<"all" | "better" | "same" | "worse">("all");
   const [logTail, setLogTail] = useState<string[] | null>(null);
+  const [rescoring, setRescoring] = useState(false);
   /** Only a run that broke shows the last lines it printed; a finished run that came out worse does not. */
   const broke = reading.ended === "failed" || reading.ended === "lost";
 
@@ -305,6 +782,11 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
   const unverified = reading.unverified || problems.length > 0;
   const held = (!unverified && receipt?.heldout ? receipt.heldout : null) as Record<string, unknown> | null;
   const counts = unverified ? null : reading.counts;
+  const harnessVerdict = !unverified ? (job.harness_verdict ?? null) : null;
+  const receiptReasoning = (!unverified && receipt?.trained_reasoning && typeof receipt.trained_reasoning === "object" ? receipt.trained_reasoning : null) as TrainedReasoning | null;
+  const pipelineSteps = !unverified && Array.isArray(job.pipeline_steps) ? job.pipeline_steps : [];
+  const splitDigests = !unverified ? (job.split_digests ?? harnessVerdict?.split_digests ?? null) : null;
+  const testReads = !unverified ? (job.test_reads ?? harnessVerdict?.test_reads ?? null) : null;
   const outcomes = (Array.isArray(held?.outcomes) ? held!.outcomes : null) as HeldOutcome[] | null;
   const shownExamples = (Array.isArray(held?.examples) ? held!.examples : []) as Shown[];
   const gate = (!unverified && receipt?.ship_gate ? receipt.ship_gate : null) as Record<string, unknown> | null;
@@ -321,6 +803,9 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
   const check = useMemo(() => readAnswerCheck(held), [held]);
   const precision = useMemo(() => (unverified ? { precision: null, note: null } : judgedPrecisionNote(receipt, held)), [unverified, receipt, held]);
   const canary = useMemo(() => (unverified ? null : readCanary(receipt)), [unverified, receipt]);
+  const integrityAudit = useMemo(() => (unverified ? null : readIntegrityAudit(receipt)), [unverified, receipt]);
+  const compression = useMemo(() => (unverified ? null : readBitsPerByte(receipt)), [unverified, receipt]);
+  const subgroups = useMemo(() => (unverified ? [] : readSubgroups(receipt, held)), [unverified, receipt, held]);
   /** The run's answers failed their check: its counts are never called better here. */
   const answersBad = reading.outcome === "generation_warning";
 
@@ -472,7 +957,7 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
         : failedWords
           ? capital(failedWords)
           : reading.stop && reading.outcome
-            ? outcomeWords(reading.outcome).headline
+            ? outcomeWords(reading.outcome, Boolean(harnessVerdict)).headline
             : reading.headline;
   const fitAlone = !unverified && counts && !check && metric ? FIT_ALONE[metric] : undefined;
   const showSeparateBehaviorCard = !unverified && reading.phase === "ended" && hasBehavioralVerdict(receipt);
@@ -497,9 +982,13 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
               Train Again
             </button>
           )}
-          {reading.hasModel && !unverified && (
+          {(reading.hasModel || reading.hasHarnessArtifact) && !unverified && (
             <button type="button" className="btn" onClick={() => go({ to: "run", jobId: job.id, stage: "export" })}>
-              Export Model
+              {reading.artifactKind === "harness_patch"
+                ? "Export Harness Patch"
+                : reading.artifactKind === "bundle"
+                  ? "Export Bundle"
+                  : "Export Model"}
             </button>
           )}
         </div>
@@ -588,7 +1077,11 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
           </div>
         )}
 
-        {!unverified && !search && !answersBad && reading.ended && ["completed", "stopped"].includes(reading.ended) && !counts && docs && (
+        {!unverified && harnessVerdict && (
+          <HarnessVerdictCard verdict={harnessVerdict} steps={pipelineSteps} outcome={reading.outcome} trainedFallback={receiptReasoning} />
+        )}
+
+        {!unverified && !search && !answersBad && !harnessVerdict && reading.ended && ["completed", "stopped"].includes(reading.ended) && !counts && docs && (
           <p className="verdict-prose">{held ? "This record's counts are not listed." : "This run kept no verdict: nothing was held back to judge it on."}</p>
         )}
 
@@ -628,6 +1121,11 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
             </strong>
             {canary.countsText && <span> · {canary.countsText}</span>}
             {canary.detail && <p>{canary.detail}</p>}
+          </div>
+        )}
+        {!unverified && integrityAudit?.alarm && (
+          <div className={`banner ${integrityAudit.alarm.tone === "bad" ? "banner-bad" : "banner-warn"}`} role="alert">
+            {integrityAudit.alarm.sentence}
           </div>
         )}
         {docsError && <p className="muted">{docsError}</p>}
@@ -672,7 +1170,7 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
 
       {!unverified && reading.phase === "ended" && (
         <div className="folds">
-          {(held || gate) && (
+          {(held || gate || harnessVerdict || integrityAudit || compression || subgroups.length > 0 || (everySetting && splitDigests) || testReads !== null) && (
             <details className="fold">
               <summary>
                 <IconChevronRight size={13} className="fold-caret" />
@@ -684,12 +1182,33 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
                     <dt>Export check</dt>
                     <dd>
                       <span className={gate.blocks_export ? "tone-bad" : undefined}>
-                        {gate.blocks_export ? GATE_WORDS.blocked : GATE_WORDS[gate.status] ?? words(gate.status)}
+                        {gate.blocks_export
+                          ? GATE_WORDS.blocked
+                          : harnessVerdict && gate.status === "indeterminate"
+                            ? harnessVerdict.infra_errors > 0
+                              ? "Can't tell: setup errors"
+                              : "Too few tasks to tell"
+                            : GATE_WORDS[gate.status] ?? words(gate.status)}
                       </span>
-                      {gatePlain && <p className="facts-prose">{stripPaths(gatePlain)}</p>}
+                      {/* An agent-harness run's check reads its tasks, and the record's reason for it
+                          is in the terms of the statistics; the app says what it means instead. */}
+                      {harnessVerdict ? (
+                        <p className="facts-prose">
+                          {gate.blocks_export ? "It holds the result back from export." : "It does not hold the result back, so it can be exported."}
+                        </p>
+                      ) : (
+                        gatePlain && <p className="facts-prose">{stripPaths(gatePlain)}</p>
+                      )}
                     </dd>
                   </div>
                 )}
+                {harnessVerdict &&
+                  harnessFacts(harnessVerdict).map(([label, value]) => (
+                    <div key={label} className="facts-row">
+                      <dt>{label}</dt>
+                      <dd>{value}</dd>
+                    </div>
+                  ))}
                 {counts && (
                   <div className="facts-row">
                     <dt>Counted</dt>
@@ -774,10 +1293,44 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
                     </dd>
                   </div>
                 )}
+                {compression && (
+                  <div className="facts-row">
+                    <dt>Bits per byte (lower is better)</dt>
+                    <dd>{compression}</dd>
+                  </div>
+                )}
+                {integrityAudit?.row && (
+                  <div className="facts-row">
+                    <dt>Shortcut check</dt>
+                    <dd>{integrityAudit.row}</dd>
+                  </div>
+                )}
+                {testReads !== null && (
+                  <div className="facts-row">
+                    <dt>Times the held-back tasks were used</dt>
+                    <dd>
+                      <span className={testReads > 1 ? "tone-warn" : undefined}>
+                        {testReads === 1
+                          ? "Once, for this verdict: they never guided the changes"
+                          : `${testReads} times, so this verdict may look better than it is`}
+                      </span>
+                    </dd>
+                  </div>
+                )}
+                {everySetting && splitDigests && Object.keys(splitDigests).length > 0 && (
+                  <div className="facts-row">
+                    <dt>Split fingerprints</dt>
+                    <dd className="mono">
+                      {Object.entries(splitDigests)
+                        .map(([k, v]) => `${k}: ${v.slice(0, 12)}`)
+                        .join(" · ")}
+                    </dd>
+                  </div>
+                )}
                 {everySetting &&
                   held &&
                   Object.entries(held)
-                    .filter(([k, v]) => !["examples", "outcomes", "generation_sanity"].includes(k) && (typeof v !== "object" || v === null))
+                    .filter(([k, v]) => !["examples", "outcomes", "generation_sanity", "subgroups"].includes(k) && (typeof v !== "object" || v === null))
                     .map(([k, v]) => (
                       <div key={k} className="facts-row">
                         <dt className="mono">{k}</dt>
@@ -785,6 +1338,40 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
                       </div>
                     ))}
               </dl>
+              {subgroups.length > 0 && <GroupTable rows={subgroups} />}
+            </details>
+          )}
+          {pipelineSteps.length > 0 && (
+            <details className="fold">
+              <summary>
+                <IconChevronRight size={13} className="fold-caret" />
+                How it ran
+              </summary>
+              <ol className="run-steps">
+                {pipelineSteps.map((st, idx) => {
+                  const done = st.status === "ok" || st.status === "complete";
+                  const failed = st.status === "failed" || st.status === "error";
+                  return (
+                    <li key={`${st.step_id}-${idx}`} className={done ? "is-done" : failed ? "is-bad" : "is-skipped"}>
+                      <span className="run-step-mark" aria-hidden="true">
+                        {done ? <IconCheck size={13} /> : failed ? <IconX size={13} /> : "–"}
+                      </span>
+                      <span>{PHASE_WORDS[st.kind] ?? words(st.kind || st.step_id)}</span>
+                      <span className="muted">
+                        {done
+                          ? typeof st.elapsed_s === "number" && st.elapsed_s > 0
+                            ? formatDuration(st.elapsed_s)
+                            : "Done"
+                          : failed
+                            ? "Failed"
+                            : st.status === "stopped"
+                              ? "Not run: stopped before it"
+                              : words(st.status)}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ol>
             </details>
           )}
           {training && (trainingRows.length > 0 || everySetting) && (
@@ -816,11 +1403,18 @@ export function ResultsView({ job, onAskBoth, onResume }: ResultsViewProps) {
         </div>
       )}
 
+      {rescoring && held?.metric === "reward" && <RegradePanel jobId={job.id} onClose={() => setRescoring(false)} />}
+
       {reading.phase === "ended" && (
         <div className="view-foot">
           {reading.hasModel && (
             <button type="button" className="btn" onClick={() => go({ to: "setup", project: job.project ?? null, kind: "eval", from: job.id })}>
               Judge on Another Test…
+            </button>
+          )}
+          {held?.metric === "reward" && !rescoring && (
+            <button type="button" className="btn" onClick={() => setRescoring(true)}>
+              Re-score with Another Checker…
             </button>
           )}
           {earlier.length > 0 && (

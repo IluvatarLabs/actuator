@@ -115,8 +115,8 @@ images and :attr:`Validated.content` is the digest of their bytes.
 
 A container task set, ``harbor:<task set>`` (:func:`hub_validated`), is a Hub dataset id,
 optionally ``@<revision>``, or a folder on this computer, of tasks: each a folder with an
-instruction, a container and tests (TRL's ``HarborSpec``, ``trl/experimental/harbor/_spec.py:
-114-136``). Its tasks are its rows, ``{"task_index", "task"}``, listed by ``HarborSpec`` itself
+instruction, a container and tests (:class:`~actuator.adapters.trl.harbor_native.HarborSpec`).
+Its tasks are its rows, ``{"task_index", "task"}``, listed by ``HarborSpec`` itself
 (:func:`_task_set`), the shape ``tasks``, which GRPO trains.
 """
 
@@ -151,6 +151,7 @@ __all__ = [
     "TARGETS",
     "DataRefusal",
     "Validated",
+    "auto_map_columns",
     "contamination",
     "conversational",
     "dataset_parts",
@@ -165,6 +166,7 @@ __all__ = [
     "mix",
     "near_duplicates",
     "parse_columns",
+    "parse_qa_text",
     "preview",
     "prompted",
     "rows_as_trained",
@@ -178,11 +180,11 @@ __all__ = [
 _SFT = ("sft", "distill")
 SHAPES: dict[str, tuple[str, ...]] = {
     "text": _SFT,
-    "messages": _SFT,
-    "prompt-completion": ("sft", "distill", "es"),
+    "messages": (*_SFT, "self_distill"),
+    "prompt-completion": (*_SFT, "es", "self_distill"),
     "preference": ("dpo", "orpo", "simpo", "kto", "reward"),
     "unpaired-preference": ("kto",),
-    "prompt-only": ("grpo", "es"),
+    "prompt-only": ("grpo", "es", "self_distill"),
     "tasks": ("grpo", "es"),
 }
 """Shape -> the ``transform.kind`` values that train on it."""
@@ -193,6 +195,9 @@ GOAL_KINDS = {
     "distill": "distill",
     "reward": "reward",
     "es": "es",
+    "self-distill": "self_distill",
+    "sdft": "self_distill",
+    "opsd": "self_distill",
 }
 """A goal (``actuator train --goal``, a train job's ``goal``) -> the method it trains; ``auto``,
 absent here, leaves the method to the data. The one table ``train`` and :func:`preview` read."""
@@ -281,13 +286,14 @@ _TOOL_CALL = "function_call"
 TARGETS = (
     "prompt", "completion", "messages", "chosen", "rejected", "label", "text", "input",
     "instruction", "output", "system", "history", "context", "response", "conversations", "tools",
-    "answer", "check", "solution", "image", "images",
+    "answer", "check", "solution", "hint", "reference", "demonstration", "image", "images",
 )
 """The names a ``columns`` mapping may give a column: TRL's (``prompt`` … ``text``); ``input``,
 the context a prompt is about (a passage, a table), joined after the prompt; the recognised
 formats' own field names, so a mapping can name a whole format (Alpaca's, Dolly's, ShareGPT's
 ``conversations`` and its ``system`` and ``tools``); the columns a reward reads (``answer``
-and ``check`` for the probe packs' rubrics, ``solution`` for TRL's ``accuracy_reward``); and
+and ``check`` for the probe packs' rubrics, ``solution`` for TRL's ``accuracy_reward``);
+self-distillation hint columns (``hint``, ``reference``, ``demonstration``, ``solution``); and
 TRL's columns of a row's images, ``image`` (one) and ``images`` (a list), so a column of images
 under another name is read as them (``--columns photo=image``). Any column may also be named as
 itself; a field of another form is still left out (:data:`_TRL_KEYS`)."""
@@ -302,9 +308,207 @@ SPLIT_SCHEMA = "actuator.data-split/v1"
 """``split.json``'s schema, written by :func:`write_split` (``actuator data split``,
 ``actuator train``) and read by :func:`split_parts`."""
 
-SUFFIXES = (".jsonl", ".json", ".csv", ".parquet", ".txt")
+SUFFIXES = (".jsonl", ".json", ".csv", ".parquet", ".txt", ".md")
 """The files the data step reads; `recipes/pipeline.py` (a path-shaped `--data`) and the Job
 API's pasted-file names (`server/jobs.py`) read this list rather than their own."""
+
+_QA_QUESTION_RE = re.compile(
+    r"^\s*(?:[#>*\-]+\s*)?(?:\*\*|__)?(?:Q|Question)(?:\s*\d+)?(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*(.*)$",
+    re.IGNORECASE,
+)
+_QA_ANSWER_RE = re.compile(
+    r"^\s*(?:[#>*\-]+\s*)?(?:\*\*|__)?(?:A|Answer)(?:\s*\d+)?(?:\*\*|__)?\s*:\s*(?:\*\*|__)?\s*(.*)$",
+    re.IGNORECASE,
+)
+
+_PREFERENCE_ALIAS_PAIRS: tuple[tuple[str, str], ...] = (
+    ("chosen_response", "rejected_response"),
+    ("accepted", "rejected"),
+    ("preferred", "dispreferred"),
+    ("better", "worse"),
+    ("good_response", "bad_response"),
+)
+
+_QA_ALIAS_PAIRS: tuple[tuple[str, str], ...] = (
+    ("question", "answer"),
+    ("query", "response"),
+    ("instruction", "output"),
+    ("input", "output"),
+    ("user", "assistant"),
+    ("prompt", "response"),
+    ("question", "response"),
+    ("query", "answer"),
+    ("instruction", "response"),
+    ("human", "assistant"),
+    ("input", "target"),
+    ("source", "target"),
+)
+
+_PROMPT_ALIAS_NAMES: tuple[str, ...] = (
+    "prompt",
+    "question",
+    "query",
+    "instruction",
+    "input",
+    "user",
+)
+
+
+_MD_HEADING_RE = re.compile(r"^\s*#{1,6}\s+\S")
+
+
+def parse_qa_text(text: str) -> list[dict[str, str]]:
+    """Split ``Q:/A:`` or ``Question:/Answer:`` plain-text or Markdown blocks into
+    ``prompt-completion`` rows.
+
+    Supports multi-line questions and answers as well as common Markdown wrappers such as
+    ``**Q:**`` or ``### Question 1:``. Returns an empty list unless the document as a whole
+    follows Q/A structure (no prose preamble before the first question, and single-pair files
+    must not trail off into unrelated prose or heading sections) so plain line-per-row text
+    files continue to load as ``text`` rows.
+    """
+    rows: list[dict[str, str]] = []
+    state: str | None = None
+    q_lines: list[str] = []
+    a_lines: list[str] = []
+    total_nonblank = 0
+    saw_non_qa_heading_after_a = False
+    a_saw_blank = False
+    a_lines_after_blank = 0
+
+    def _flush() -> None:
+        nonlocal q_lines, a_lines
+        prompt = "\n".join(q_lines).strip()
+        completion = "\n".join(a_lines).strip()
+        if prompt and completion:
+            rows.append({"prompt": prompt, "completion": completion})
+        q_lines = []
+        a_lines = []
+
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if stripped:
+            total_nonblank += 1
+        q_match = _QA_QUESTION_RE.match(raw_line)
+        if q_match:
+            if state == "a":
+                _flush()
+            else:
+                q_lines = []
+                a_lines = []
+            state = "q"
+            a_saw_blank = False
+            a_lines_after_blank = 0
+            first = q_match.group(1).strip()
+            if first:
+                q_lines.append(first)
+            continue
+        a_match = _QA_ANSWER_RE.match(raw_line)
+        if a_match and state == "q":
+            state = "a"
+            a_saw_blank = False
+            a_lines_after_blank = 0
+            first = a_match.group(1).strip()
+            if first:
+                a_lines.append(first)
+            continue
+        if state is None:
+            if stripped and not _MD_HEADING_RE.match(raw_line):
+                return []
+            continue
+        if state == "q":
+            q_lines.append(raw_line.rstrip())
+        elif state == "a":
+            if not stripped:
+                if a_lines:
+                    a_saw_blank = True
+                a_lines.append("")
+            else:
+                if _MD_HEADING_RE.match(raw_line):
+                    saw_non_qa_heading_after_a = True
+                if a_saw_blank:
+                    a_lines_after_blank += 1
+                a_lines.append(raw_line.rstrip())
+
+    if state == "a":
+        _flush()
+    if not rows:
+        return []
+    if len(rows) == 1:
+        if saw_non_qa_heading_after_a:
+            return []
+        if a_lines_after_blank >= 4 and a_lines_after_blank > total_nonblank * 0.5:
+            return []
+    return rows
+
+
+def auto_map_columns(
+    columns: Sequence[str], *, prefer: str | None = None
+) -> dict[str, str]:
+    """Infer a column mapping from common alias names when standard TRL names are absent.
+
+    Recognizes preference aliases (``chosen_response``/``rejected_response``, etc.) and
+    prompt-completion aliases (``question``/``answer``, ``query``/``response``,
+    ``instruction``/``output``, ``input``/``output``, ``user``/``assistant``,
+    ``prompt``/``response``, etc.) case-insensitively while preserving the original column names.
+    Never maps an alias onto a target key (``prompt``, ``completion``, ``chosen``, ``rejected``)
+    that is already present in ``columns``. Returns ``{}`` when no known alias pair matches.
+    """
+    existing = set(columns)
+    by_lower: dict[str, str] = {}
+    for col in columns:
+        lower = col.strip().lower()
+        if lower not in by_lower or col == lower:
+            by_lower[lower] = col
+
+    def _can_map(src: str, target: str) -> bool:
+        return src == target or target not in existing
+
+    def _match_preference() -> dict[str, str]:
+        for chosen_alias, rejected_alias in _PREFERENCE_ALIAS_PAIRS:
+            if chosen_alias in by_lower and rejected_alias in by_lower:
+                c_col = by_lower[chosen_alias]
+                r_col = by_lower[rejected_alias]
+                if not _can_map(c_col, "chosen") or not _can_map(r_col, "rejected"):
+                    continue
+                mapping: dict[str, str] = {}
+                if c_col != "chosen":
+                    mapping[c_col] = "chosen"
+                if r_col != "rejected":
+                    mapping[r_col] = "rejected"
+                if "prompt" not in existing:
+                    for p_alias in _PROMPT_ALIAS_NAMES:
+                        if p_alias in by_lower:
+                            p_col = by_lower[p_alias]
+                            if p_col not in (c_col, r_col) and _can_map(p_col, "prompt"):
+                                if p_col != "prompt":
+                                    mapping[p_col] = "prompt"
+                                break
+                if mapping:
+                    return mapping
+        return {}
+
+    def _match_qa() -> dict[str, str]:
+        for prompt_alias, comp_alias in _QA_ALIAS_PAIRS:
+            if prompt_alias in by_lower and comp_alias in by_lower:
+                p_col = by_lower[prompt_alias]
+                c_col = by_lower[comp_alias]
+                if not _can_map(p_col, "prompt") or not _can_map(c_col, "completion"):
+                    continue
+                mapping: dict[str, str] = {}
+                if p_col != "prompt":
+                    mapping[p_col] = "prompt"
+                if c_col != "completion":
+                    mapping[c_col] = "completion"
+                if mapping:
+                    return mapping
+        return {}
+
+    if prefer in ("dpo", "orpo", "simpo", "kto", "reward"):
+        return _match_preference() or _match_qa()
+    if prefer in ("sft", "distill", "es"):
+        return _match_qa() or _match_preference()
+    return _match_preference() or _match_qa()
 
 _IMAGE_COLUMNS = ("image", "images")
 """TRL's columns of a row's images (``sft_trainer.py:1052-1054`` at 1.14.2)."""
@@ -406,6 +610,10 @@ class Validated:
     (:func:`_from_tables`): each table they came from (a Parquet file's path, or the Hub
     dataset as ``datasets`` keeps it on disk) with its columns of images (:func:`_image_sources`).
     Empty for rows whose images are all files."""
+    quality: Mapping[str, Any] = field(default_factory=dict)
+    """Structural, PII/secrets, and near-duplicate quality summary recorded by :func:`validate`."""
+    auto_mapped: Mapping[str, str] = field(default_factory=dict)
+    """Rule-based column alias mapping inferred automatically when standard names were absent."""
 
     @property
     def methods(self) -> tuple[str, ...]:
@@ -418,6 +626,7 @@ def validate(
     *,
     columns: Mapping[str, str] | None = None,
     prefer: str | None = None,
+    check_quality: bool = True,
 ) -> Validated:
     """Read ``path``, read its columns through ``columns`` when given (``{"your column":
     "prompt", ...}``: exactly the columns it names), map every row to one shape by the format
@@ -441,33 +650,45 @@ def validate(
     if record is None:
         rows = _validated(path, digest, raw, kind, columns, prefer, base=path.parent)
         held = rows.images and path.suffix.lower() == ".parquet"  # images it may hold as bytes
-        return replace(rows, tables=((path.resolve(), keys),)) if held else rows
-    shape = record["shape"]
-    if not raw and record.get(path.stem) == []:  # written empty: the run held nothing back
-        raise DataRefusal(
-            f"{path}: holds no examples, since the run that wrote this split held none back for "
-            f"it; name a file that holds examples"
+        result = replace(rows, tables=((path.resolve(), keys),)) if held else rows
+    else:
+        shape = record["shape"]
+        if not raw and record.get(path.stem) == []:  # written empty: the run held nothing back
+            raise DataRefusal(
+                f"{path}: holds no examples, since the run that wrote this split held none back for "
+                f"it; name a file that holds examples"
+            )
+        if not all(isinstance(row, dict) for row in raw) or not raw:
+            raise DataRefusal(f"{path}: a split part whose rows are not the records it wrote")
+        if kind is not None and kind not in SHAPES[shape]:
+            raise DataRefusal(
+                f"{path}: its rows are {shape}, which {list(SHAPES[shape])} train on, not {kind!r}"
+            )
+        result = Validated(
+            Path(record["source"]["path"]) if shape == "tasks" else path,
+            digest,
+            shape,
+            raw,
+            tuple(record.get("unused_columns", ())),
+            images=record.get("images", 0),
+            tasks=record.get("tasks"),
+            content=record.get("content"),
+            # each file the split holds is named by its bytes' SHA-256 (write_split)
+            digests=tuple(
+                tuple(Path(file).stem for file in row.get("images") or ()) for row in raw
+            )
+            if record.get("images")
+            else (),
         )
-    if not all(isinstance(row, dict) for row in raw) or not raw:
-        raise DataRefusal(f"{path}: a split part whose rows are not the records it wrote")
-    if kind is not None and kind not in SHAPES[shape]:
-        raise DataRefusal(
-            f"{path}: its rows are {shape}, which {list(SHAPES[shape])} train on, not {kind!r}"
+    if check_quality and result.rows:
+        from actuator.data.quality import quality_report
+
+        q_summary = quality_report(
+            result.rows,
+            check_near_duplicates=len(result.rows) <= 5000,
         )
-    return Validated(
-        Path(record["source"]["path"]) if shape == "tasks" else path,
-        digest,
-        shape,
-        raw,
-        tuple(record.get("unused_columns", ())),
-        images=record.get("images", 0),
-        tasks=record.get("tasks"),
-        content=record.get("content"),
-        # each file the split holds is named by its bytes' SHA-256 (write_split)
-        digests=tuple(tuple(Path(file).stem for file in row.get("images") or ()) for row in raw)
-        if record.get("images")
-        else (),
-    )
+        result = replace(result, quality=q_summary)
+    return result
 
 
 def rows_as_trained(path: str | Path, kind: str | None) -> tuple[list[Any], bool]:
@@ -539,15 +760,18 @@ def _iter_raw(path: Path) -> Iterator[Any]:
         except (OSError, UnicodeDecodeError) as exc:
             raise DataRefusal(f"{path}: cannot be read as UTF-8 text: {exc}") from None
         return
-    if suffix == ".txt":
+    if suffix in (".txt", ".md"):
         try:
-            with path.open("r", encoding="utf-8-sig") as stream:
-                for line in stream:
-                    cleaned = line.rstrip("\r\n")
-                    if cleaned.strip():
-                        yield {"text": cleaned}
+            text = path.read_text(encoding="utf-8-sig")
         except (OSError, UnicodeDecodeError) as exc:
             raise DataRefusal(f"{path}: cannot be read as UTF-8 text: {exc}") from None
+        qa_rows = parse_qa_text(text)
+        if qa_rows:
+            yield from qa_rows
+            return
+        for line in text.splitlines():
+            if line.strip():
+                yield {"text": line}
         return
     try:
         with path.open("r", encoding="utf-8-sig", newline="\n") as stream:
@@ -629,7 +853,22 @@ def iter_rows_as_trained(path: str | Path, kind: str | None) -> Iterator[Any]:
             yield row
             continue
         try:
-            _, mapped, _ = _map(row, target, number, kind, {k: k for k in row})
+            row_keys = list(row)
+            row_key_set = set(row_keys)
+            native = [entry for entry in _FORMATS if entry[2] <= row_key_set]
+            only_prompt = len(native) == 1 and native[0][0] == "prompt-only"
+            inferred = (
+                auto_map_columns(row_keys, prefer=kind)
+                if (not native or (only_prompt and kind not in ("grpo", "es")))
+                else {}
+            )
+            if inferred:
+                read_row = {inferred.get(k, k): v for k, v in row.items()}
+                origin_map = {inferred.get(k, k): k for k in row}
+            else:
+                read_row = row
+                origin_map = {k: k for k in row}
+            _, mapped, _ = _map(read_row, target, number, kind, origin_map)
             for col in _IMAGE_COLUMNS:
                 if row.get(col) not in (None, "", []):
                     mapped[col] = row[col]
@@ -693,6 +932,7 @@ def _validated(
     if not raw:
         raise DataRefusal(f"{path}: contains no rows")
     rename = _checked_columns(columns or {}, path)
+    auto_mapped: dict[str, str] = {}
     parts: dict[str, list[str]] = {}  # a mapping's source -> the columns it reads
     if rename:  # a named column a row lacks is absent there (datasets' JSON loader: null)
         found = list(dict.fromkeys(key for row in raw if isinstance(row, dict) for key in row))
@@ -702,6 +942,16 @@ def _validated(
             raise DataRefusal(
                 f"{path}: has no column {', '.join(missing)} (its columns: {', '.join(found)})"
             )
+    else:
+        found = list(dict.fromkeys(key for row in raw if isinstance(row, dict) for key in row))
+        found_set = set(found)
+        native = [entry for entry in _FORMATS if entry[2] <= found_set]
+        effective_prefer = prefer or kind
+        only_prompt = len(native) == 1 and native[0][0] == "prompt-only"
+        if not native or (only_prompt and effective_prefer not in ("grpo", "es")):
+            inferred = auto_map_columns(found, prefer=effective_prefer)
+            if inferred:
+                auto_mapped = inferred
     shape, rows, unused, fields = None, [], {}, {}
     pictured: dict[str, str] = {}  # an image column read (image, images) -> its source column
     digests: list[tuple[str, ...]] = []  # each row's images' SHA-256s (none: empty), in order
@@ -719,6 +969,13 @@ def _validated(
                 for source, names in present
             }
             origin = {target: source for source, target in rename.items()}
+        elif auto_mapped:
+            read = {}
+            origin = {}
+            for key, value in row.items():
+                target = auto_mapped.get(key, key)
+                read[target] = value
+                origin[target] = key
         else:
             read, origin = row, {key: key for key in row}
         blank = {origin["tools"]} if "tools" in read and not read["tools"] else set()
@@ -777,6 +1034,7 @@ def _validated(
         images=pictures,
         content=images_digest(digests) if pictures else None,
         digests=tuple(digests) if pictures else (),
+        auto_mapped=auto_mapped,
     )
 
 
@@ -1455,25 +1713,23 @@ def hub_validated(
 
 def _task_set(spec: str, kind: str | None, columns: Mapping[str, str] | None) -> Validated:
     """A container task set's tasks as rows of the shape ``tasks``: ``{"task_index", "task"}``
-    each, the task's place in the set and its folder's name, exactly as TRL's ``HarborSpec``
-    lists them (``train_dataset``, ``trl/experimental/harbor/_spec.py:159-202`` at 1.14.2: the
-    folders holding a ``task.toml``, sorted, ``task_index`` their position), so that an index
-    in the split names the same task to the trainer, which builds its spec over the same folder
-    with those indices (``:130-133``, ``:174-175``).
+    each, the task's place in the set and its folder's name, exactly as Actuator's native
+    :class:`~actuator.adapters.trl.harbor_native.HarborSpec` lists them (the folders holding a
+    ``task.toml``, sorted, ``task_index`` their position), so that an index in the split names
+    the same task to the trainer, which builds its spec over the same folder with those indices.
 
     ``spec`` is ``harbor:`` and a folder on this computer (one that exists, or a path by the
     product's one rule, ``flows.looks_like_local_dataset_path``), used where it is, or a Hub
     dataset id, optionally ``@<revision>``, whose task tree is fetched here at that revision or
     at the current one's commit (:func:`_fetch_tasks`), since ``HarborSpec`` fetches a Hub id
-    with no revision (``:168-172``). Either way ``HarborSpec`` is handed a folder, which must
-    hold tasks as it reads them (a ``tasks`` folder, or task folders, ``:162-166``), else it
-    would look the folder's path up on the Hub. :attr:`Validated.path` is the source resolved,
-    ``harbor:<Hub id>@<commit>`` or ``harbor:<absolute folder>``, which :func:`write_split`
-    records; :attr:`Validated.tasks` is that folder and :attr:`Validated.content` the SHA-256 over
-    each listed task's files, by their names under the folder of tasks and their bytes, in the
-    list's order. Listing reads folders: no container starts and neither Docker nor the
-    ``harbor`` package is needed (``_env.py:101-105``); TRL comes with the trl extra and its
-    ``trl.experimental.harbor`` imports no torch, imported here."""
+    with no revision. Either way ``HarborSpec`` is handed a folder, which must hold tasks as it
+    reads them (a ``tasks`` folder, or task folders), else it would look the folder's path up on
+    the Hub. :attr:`Validated.path` is the source resolved, ``harbor:<Hub id>@<commit>`` or
+    ``harbor:<absolute folder>``, which :func:`write_split` records; :attr:`Validated.tasks` is
+    that folder and :attr:`Validated.content` the SHA-256 over each listed task's files, by their
+    names under the folder of tasks and their bytes, in the list's order. Listing reads folders:
+    no container starts and neither Docker, ``harbor``, nor ``torch`` is needed."""
+    from actuator.adapters.trl.harbor_native import HarborSpec
     from actuator.recipes.pipeline import looks_like_local_dataset_path
     from actuator.recipes.schema import HARBOR, hub_source
 
@@ -1487,13 +1743,6 @@ def _task_set(spec: str, kind: str | None, columns: Mapping[str, str] | None) ->
         raise DataRefusal(
             f"{spec}: its rows are tasks, which {list(SHAPES['tasks'])} train on, not {kind!r}"
         )
-    try:
-        from trl.experimental.harbor import HarborSpec
-    except ImportError:
-        raise DataRefusal(
-            f"{spec}: listing a task set's tasks needs TRL, which comes with the trl extra: pip "
-            f"install 'actuator-train[trl]'"
-        ) from None
     local = Path(task_set).expanduser()
     if local.exists() or looks_like_local_dataset_path(task_set):
         folder, verified = local.resolve(), True
@@ -1537,17 +1786,19 @@ def _task_set(spec: str, kind: str | None, columns: Mapping[str, str] | None) ->
 
 
 def _fetch_tasks(spec: str, name: str, revision: str | None) -> tuple[Path, bool]:
-    """``(the folder, whether the pinned revision is the one read)`` of a Hub task set's task
-    tree, fetched as ``HarborSpec`` fetches it (``snapshot_download``, the ``tasks/**`` pattern,
-    ``_spec.py:169-171``) but at ``revision``, under the rules :func:`_load_hub` applies to a Hub
-    dataset: the Hub's access check first, whose refusal is the refusal; when the Hub cannot be
-    asked, the copy already on this computer. The folder is the snapshot of one commit, named by
-    it (huggingface_hub 1.32.0 ``_snapshot_download.py:326``, ``:340``, ``:420``, ``:550``), so
-    the commit read is always known: the pin is unverified only where it names anything but that
-    full commit (a branch, a tag) and the Hub could not be asked or its offline switch is on,
-    since the copy's record of that name may be older than the Hub's (``:317-322``)."""
+    """``(the folder, whether the pinned revision is the one read)`` of a Hub task set at
+    ``revision``, fetched by the one loader every harness route shares
+    (:func:`actuator.harness.task_sets.fetch_hub_task_set`: the whole snapshot of one commit, as
+    real files rather than links into the cache, so a set whose task folders sit at its top and
+    not in ``tasks/`` is found too), under the rules :func:`_load_hub` applies to a Hub dataset:
+    the Hub's access check first, whose refusal is the refusal; when the Hub cannot be asked, the
+    copy already on this computer. The folder is named by the snapshot's commit (huggingface_hub
+    1.32.0 ``_snapshot_download.py:326``, ``:340``, ``:420``, ``:550``), so the commit read is
+    always known: the pin is unverified only where it names anything but that full commit (a
+    branch, a tag) and the Hub could not be asked or its offline switch is on, since the copy's
+    record of that name may be older than the Hub's (``:317-322``)."""
     try:
-        from huggingface_hub import HfApi, constants, snapshot_download
+        from huggingface_hub import HfApi, constants
         from huggingface_hub.errors import HfHubHTTPError
     except ImportError:
         from actuator import engine
@@ -1560,6 +1811,8 @@ def _fetch_tasks(spec: str, name: str, revision: str | None) -> tuple[Path, bool
             facts={"engine": None, "for": engine.for_words(), "part": True},
             remedies=({"addon": engine.ADDON}, {"command": engine.command()}),
         ) from None
+    from actuator.harness.task_sets import fetch_hub_task_set
+
     subject, named = f"the task set {name}", "owner/name, then @revision"
     unasked: Exception | None = None
     try:
@@ -1571,11 +1824,9 @@ def _fetch_tasks(spec: str, name: str, revision: str | None) -> tuple[Path, bool
     except Exception as exc:  # noqa: BLE001 - not asked (offline, no network): the copy decides
         unasked = exc
     try:
-        folder = Path(
-            snapshot_download(
-                name, repo_type="dataset", revision=revision, allow_patterns=["tasks/**"]
-            )
-        )
+        folder = fetch_hub_task_set(name, revision)
+    except ActuatorRefusal as exc:  # a link out of the cache: the loader's own sentence
+        raise DataRefusal(f"{spec}: {exc}") from None
     except Exception as exc:  # noqa: BLE001 - the fetch's every failure, by the one rule
         raise _fetch_refused(spec, exc, subject, unasked, named=named) from None
     cached = unasked is not None or constants.HF_HUB_OFFLINE
@@ -1654,6 +1905,7 @@ def preview(
         "read": dict(rows.read),
         "unused_columns": list(rows.unused_columns),
         "images": rows.images,
+        **({"auto_mapped": dict(rows.auto_mapped)} if rows.auto_mapped else {}),
     }
 
 
@@ -1702,7 +1954,10 @@ def _read(path: Path, keys: Collection[str]) -> tuple[str, list[Any]]:
     except (OSError, UnicodeDecodeError) as exc:
         raise DataRefusal(f"{path}: cannot be read as UTF-8 text: {exc}") from None
     digest = "sha256:" + hashlib.sha256(data).hexdigest()
-    if suffix == ".txt":  # the datasets text loader's lines
+    if suffix in (".txt", ".md"):  # Q:/A: blocks become prompt-completion; else text lines
+        qa_rows = parse_qa_text(text)
+        if qa_rows:
+            return digest, qa_rows
         return digest, [{"text": line} for line in text.splitlines() if line.strip()]
     if suffix == ".csv":
         return digest, list(csv.DictReader(io.StringIO(text)))

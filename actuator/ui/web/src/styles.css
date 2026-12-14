@@ -1580,6 +1580,13 @@ kbd {
   max-height: 420px;
   overflow: auto;
 }
+.code-command {
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+.cmd-token {
+  white-space: nowrap;
+}
 .log-short {
   max-height: 220px;
 }
@@ -2037,13 +2044,19 @@ tr.is-chosen td {
 .engine-card {
   margin-top: var(--s-5);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: var(--s-4);
+  gap: var(--s-3) var(--s-4);
   padding: var(--s-4) var(--s-5);
   border-radius: var(--radius-xl);
   border: 1px solid var(--accent-border);
   background: var(--accent-soft);
+}
+/* The words keep a readable width; where the buttons do not fit beside them, they go below. */
+.engine-card > div:first-child {
+  flex: 1 1 340px;
+  min-width: 0;
 }
 .engine-card h2 {
   font-size: var(--t-4);
@@ -3219,9 +3232,14 @@ line.chart-grid {
   .verdict-prose,
   .tally,
   .stats,
+  .harness-verdict,
   .verdict .refusal,
   .verdict .banner {
     margin-left: 0;
+  }
+  .attr-grid thead td,
+  .attr-grid tbody th {
+    width: 92px;
   }
 }
 
@@ -3913,4 +3931,502 @@ line.chart-grid {
 .table tr.table-check .banner,
 .table tr.table-check .refusal {
   margin: 0;
+}
+
+/* Main-screen Recipe Templates gallery */
+.template-gallery .panel-head {
+  align-items: center;
+  gap: var(--s-3);
+  flex-wrap: wrap;
+}
+.template-search {
+  max-width: 220px;
+}
+.template-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  gap: var(--s-3);
+  margin-top: var(--s-3);
+}
+.template-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+  padding: var(--s-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-l);
+  background: var(--surface-subtle);
+}
+.template-card-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  flex-wrap: wrap;
+}
+.template-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--ink);
+}
+.template-vram {
+  font-size: 11px;
+}
+.template-title {
+  margin: 0;
+  font-size: var(--t-3);
+  font-weight: 600;
+  line-height: 1.3;
+}
+.template-desc {
+  margin: 0;
+  font-size: var(--t-2);
+  color: var(--ink-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  flex: 1;
+}
+.template-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-2);
+  margin-top: auto;
+  padding-top: var(--s-1);
+}
+
+/* Describe What You Want modal */
+.describe-form,
+.describe-review {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-3);
+}
+.describe-field {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-1);
+}
+.describe-examples {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+}
+.describe-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: var(--s-2);
+}
+.describe-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: var(--s-2);
+}
+.describe-plan {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-m);
+  padding: var(--s-3);
+  background: var(--surface-subtle);
+}
+.describe-steps {
+  margin: var(--s-2) 0 0;
+  padding-left: 18px;
+  font-size: var(--t-2);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* Dataset Row Review & Golden Set editor */
+.review-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+  margin-top: var(--s-3);
+}
+.review-row {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-m);
+  padding: var(--s-3);
+  background: var(--surface-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+}
+.review-row.is-rejected {
+  opacity: 0.65;
+  border-style: dashed;
+}
+.review-row.is-golden {
+  border-color: var(--accent);
+}
+.review-row-head {
+  display: flex;
+  align-items: center;
+  gap: var(--s-2);
+  flex-wrap: wrap;
+}
+.review-badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+.review-badge.is-golden {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.review-badge.is-rejected {
+  color: var(--bad);
+  border-color: var(--bad);
+}
+.review-flag {
+  font-size: 11px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--ink-muted);
+  border: 1px solid var(--border);
+}
+.review-flag.is-warn {
+  color: var(--warn);
+}
+.review-row-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: var(--t-2);
+}
+.review-kv {
+  overflow-wrap: anywhere;
+}
+.review-edit-box {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+}
+.review-edit-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* ------------------------------------------------------------------ harness & co-opt */
+
+.source-tabs {
+  flex: none;
+}
+
+/* Setup's Agent Tasks: the ready-made recipes, then the task, harness and improvement rows. */
+.harness-intro {
+  margin: 0;
+  max-width: 72ch;
+  font-size: var(--t-3);
+  line-height: 1.5;
+}
+.harness-recipes-head {
+  padding: var(--s-3) var(--s-5) var(--s-2);
+  font-size: var(--t-2);
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+.harness-recipe {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-3);
+  padding: var(--s-2) var(--s-5);
+  border-top: 1px solid var(--border);
+}
+.harness-recipe-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.harness-recipe-name {
+  font-size: var(--t-3);
+  font-weight: 500;
+}
+.harness-recipe-note {
+  font-size: var(--t-2);
+}
+.harness-recipe .btn {
+  flex: none;
+}
+.seg-wrap {
+  flex-wrap: wrap;
+  max-width: 100%;
+}
+.harness-reflection {
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-2);
+  min-width: 0;
+}
+.harness-reflection > .g-meta {
+  margin-top: 0;
+}
+.well-foot-note {
+  display: block;
+  font-size: var(--t-2);
+}
+
+/* What this computer still needs before an agent-harness run can start, each with its fix. */
+.readiness {
+  margin-top: var(--s-4);
+  padding: var(--s-3) var(--s-4);
+  border-radius: var(--radius-lg);
+  border: 1px solid color-mix(in srgb, var(--warn) 28%, var(--border));
+  background: var(--warn-soft);
+}
+.readiness-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-3);
+}
+.readiness-head h2 {
+  font-size: var(--t-3);
+  font-weight: 650;
+}
+.readiness-list {
+  list-style: none;
+  margin: var(--s-2) 0 0;
+  padding: 0;
+}
+.readiness-item {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: var(--s-3);
+  padding: var(--s-2) 0;
+  border-top: 1px solid color-mix(in srgb, var(--warn) 20%, transparent);
+}
+.readiness-item:first-child {
+  border-top: none;
+}
+.readiness-mark {
+  padding-top: 3px;
+  color: var(--warn);
+}
+.readiness-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: var(--t-3);
+  line-height: 1.45;
+}
+.readiness-text .muted {
+  font-size: var(--t-2);
+}
+.compat-fix {
+  color: var(--ink-muted);
+}
+
+/* Run Preview's planned steps, in order, under their label. */
+.kv-row.is-stacked {
+  flex-direction: column;
+  gap: 4px;
+}
+.rp-steps {
+  margin: 0;
+  padding-left: 1.4em;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  text-align: left;
+  font-weight: 500;
+}
+
+/* An agent-harness run's steps as one checklist (Training, and the Verdict's How it ran). */
+.run-steps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  font-size: var(--t-3);
+}
+.run-steps li {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: var(--s-3);
+  padding: 7px 0;
+  border-top: 1px solid var(--border);
+}
+.run-steps li:first-child {
+  border-top: none;
+  padding-top: 0;
+}
+.run-steps li:last-child {
+  padding-bottom: 0;
+}
+.run-step-mark {
+  display: inline-flex;
+  justify-content: center;
+  padding-top: 2px;
+  color: var(--ink-muted);
+}
+.run-steps li.is-done .run-step-mark {
+  color: var(--good);
+}
+.run-steps li.is-bad,
+.run-steps li.is-bad .run-step-mark {
+  color: var(--bad);
+}
+.run-steps li.is-now {
+  color: var(--accent-text);
+  font-weight: 600;
+}
+.run-steps li.is-skipped {
+  color: var(--ink-muted);
+}
+.run-step-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.run-step-text .muted {
+  font-size: var(--t-2);
+  font-weight: 400;
+}
+
+/* The harness Verdict: sentence, tally and tiles under the headline, then what each change did. */
+.harness-verdict {
+  margin: var(--s-2) 0 0 38px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--s-3);
+}
+.harness-verdict .verdict-prose,
+.harness-verdict .tally,
+.harness-verdict .stats,
+.verdict .harness-verdict .banner {
+  margin: 0;
+}
+.harness-verdict .stats {
+  margin-top: var(--s-2);
+}
+.attr {
+  margin-top: var(--s-3);
+  max-width: 600px;
+}
+.attr-title {
+  margin: 0 0 var(--s-2);
+  font-size: var(--t-3);
+  font-weight: 650;
+}
+.attr-grid {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: var(--s-2);
+  margin-left: calc(var(--s-2) * -1);
+}
+.attr-grid th {
+  font-size: var(--t-2);
+  font-weight: 500;
+  color: var(--ink-muted);
+  text-align: left;
+}
+.attr-grid thead th {
+  padding: 0 var(--s-3);
+}
+.attr-grid thead td,
+.attr-grid tbody th {
+  width: 124px;
+}
+.attr-grid tbody th {
+  padding-right: var(--s-2);
+  text-align: right;
+  vertical-align: middle;
+}
+.attr-grid tbody td {
+  padding: var(--s-2) var(--s-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+  vertical-align: top;
+}
+.attr-grid tbody td strong {
+  display: block;
+  font-family: var(--font-display);
+  font-size: var(--t-4);
+  font-weight: 650;
+}
+.attr-delta {
+  display: block;
+  font-size: var(--t-2);
+  color: var(--ink-muted);
+}
+.attr-grid tbody td.is-both {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+.attr-tag {
+  display: block;
+  margin-top: 2px;
+  font-size: var(--t-1);
+  font-weight: 600;
+  color: var(--accent-text);
+}
+.attr .verdict-prose {
+  margin: var(--s-1) 0 0;
+}
+
+.diff-wrap {
+  margin-top: var(--s-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  background: var(--surface-input);
+}
+.diff-head {
+  padding: 6px var(--s-3);
+  border-bottom: 1px solid var(--border);
+  font-size: var(--t-1);
+  font-weight: 600;
+  color: var(--ink-muted);
+  background: var(--surface-subtle);
+}
+.diff-view {
+  margin: 0;
+  padding: var(--s-3);
+  max-height: 360px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: var(--t-2);
+  line-height: 1.45;
+  white-space: pre;
+}
+/* Lines as wide as the longest, so a changed line's color runs the full width when scrolled. */
+.diff-body {
+  display: inline-block;
+  min-width: 100%;
+}
+.diff-line {
+  display: block;
+}
+.diff-add {
+  color: var(--good);
+  background: color-mix(in srgb, var(--good) 10%, transparent);
+}
+.diff-del {
+  color: var(--bad);
+  background: color-mix(in srgb, var(--bad) 10%, transparent);
+}
+.diff-hunk {
+  color: var(--accent-text);
+}
+.diff-meta {
+  color: var(--ink-muted);
+  font-weight: 600;
 }

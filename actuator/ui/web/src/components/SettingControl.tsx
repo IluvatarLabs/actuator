@@ -2,8 +2,7 @@
 // Copyright 2026 Iluvatar Labs
 
 import { useEffect, useState } from "react";
-import { parseValue, showValue, switchDefaultOn } from "../settings";
-import { productName } from "../strings";
+import { choiceLabel, parseValue, showValue, switchDefaultOn } from "../settings";
 import type { TrainOption } from "../types";
 
 interface SettingControlProps {
@@ -37,20 +36,25 @@ export function SettingControl({ opt, value, onChange, id, label, placeholder, d
     );
   }
   if (opt.type === "choice" && opt.choices) {
-    const labelOf = (c: string | number) => (opt.name === "engine" ? productName(String(c)) : String(c));
+    // A value already set that the list leaves out (another name for a listed choice, from a run
+    // set up elsewhere) stays shown as it is, never replaced in silence.
+    const shown =
+      value !== undefined && value !== null && !opt.choices.some((c) => String(c) === String(value))
+        ? [...opt.choices, String(value)]
+        : opt.choices;
     return (
       <select
         id={id}
         className="select"
         aria-label={name}
         disabled={disabled}
-        value={value === undefined ? "" : String(value)}
+        value={value === undefined || value === null ? "" : String(value)}
         onChange={(e) => onChange(parseValue(opt, e.target.value))}
       >
-        <option value="">{opt.default != null ? `Default (${labelOf(showValue(opt.default))})` : "Default"}</option>
-        {opt.choices.map((c) => (
+        <option value="">{opt.default != null ? `Default (${choiceLabel(opt, showValue(opt.default))})` : "Default"}</option>
+        {shown.map((c) => (
           <option key={String(c)} value={String(c)}>
-            {labelOf(c)}
+            {choiceLabel(opt, c)}
           </option>
         ))}
       </select>

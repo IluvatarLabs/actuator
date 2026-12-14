@@ -1220,3 +1220,73 @@
     transition: none;
   }
 }
+
+.cv-switcher-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cv-device-tag {
+  font-size: 11px;
+  color: var(--ink-muted);
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  white-space: nowrap;
+}
+
+.cv-pill.is-active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.cv-backend-menu,
+.cv-threads-menu {
+  width: 290px;
+  max-height: 60vh;
+  overflow-y: auto;
+}
+
+.cv-threads-menu {
+  right: 0;
+  left: auto;
+}
+
+.cv-menu-note {
+  padding: 8px 10px;
+  font-size: var(--cv-text-s);
+  color: var(--ink-muted);
+}
+
+.cv-thread-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.cv-thread-open {
+  flex: 1;
+  min-width: 0;
+}
+
+.cv-thread-open.is-current {
+  font-weight: 600;
+}
+
+.cv-thread-del {
+  border: none;
+  background: transparent;
+  color: var(--ink-muted);
+  cursor: pointer;
+  padding: 4px 7px;
+  border-radius: 6px;
+  font-size: 14px;
+  line-height: 1;
+}
+
+.cv-thread-del:hover {
+  color: var(--bad);
+  background: var(--surface-subtle);
+}

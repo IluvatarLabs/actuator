@@ -26,9 +26,12 @@ import copy
 import threading
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from actuator.errors import ActuatorRefusal
+
+if TYPE_CHECKING:
+    from actuator.adapters.inference.episodic_memory import EpisodicMemory
 
 __all__ = [
     "MAX_NEW_TOKENS_FLOOR",
@@ -39,6 +42,7 @@ __all__ = [
     "load_chat",
     "load_chat_adapter_compare",
     "mps_available",
+    "prepare_memory_messages",
     "require_settings",
     "thinking_of",
 ]
@@ -302,6 +306,102 @@ def _left(model: str | Path, config: Any, prompt: int, asked: int) -> int:
     return left
 
 
+def _require_memory_window(memory_window_turns: Any) -> None:
+    if (
+        isinstance(memory_window_turns, bool)
+        or not isinstance(memory_window_turns, int)
+        or memory_window_turns < 1
+    ):
+        raise ActuatorRefusal(
+            f"--memory-window {memory_window_turns}: give the recent turn window as a whole "
+            f"number, 1 or more."
+        )
+
+
+def _extract_message_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            part["text"]
+            for part in content
+            if isinstance(part, Mapping)
+            and part.get("type") == "text"
+            and isinstance(part.get("text"), str)
+        )
+    return ""
+
+
+def prepare_memory_messages(
+    messages: list[dict[str, Any]],
+    memory: EpisodicMemory,
+    memory_window_turns: int,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """Build a shallow-copied bounded prompt with recalled episodic memories.
+
+    Leaves ``messages`` and ``memory`` untouched. Returns ``(model_messages, latest_user_text)``
+    where ``latest_user_text`` is ``None`` when no user message exists in ``messages`` and ``""``
+    when the latest user message has no text (for example, an empty or image-only turn).
+    """
+    _require_memory_window(memory_window_turns)
+    idx = 0
+    while idx < len(messages) and messages[idx].get("role") == "system":
+        idx += 1
+    system_msgs = [dict(m) for m in messages[:idx]]
+    conv_msgs = [dict(m) for m in messages[idx:]]
+
+    last_user_idx: int | None = None
+    for pos in range(len(conv_msgs) - 1, -1, -1):
+        if conv_msgs[pos].get("role") == "user":
+            last_user_idx = pos
+            break
+    if last_user_idx is None:
+        return [*system_msgs, *conv_msgs], None
+
+    prior_msgs = conv_msgs[:last_user_idx]
+    current_tail = conv_msgs[last_user_idx:]
+    user_text = _extract_message_text(conv_msgs[last_user_idx].get("content"))
+
+    user_positions = [i for i, m in enumerate(prior_msgs) if m.get("role") == "user"]
+    if len(user_positions) > memory_window_turns:
+        recent_prior = prior_msgs[user_positions[-memory_window_turns] :]
+    else:
+        recent_prior = prior_msgs
+
+    recalled = (
+        memory.recall(
+            user_text,
+            exclude_recent_turns=min(memory_window_turns, len(user_positions)),
+        )
+        if user_text.strip()
+        else []
+    )
+    if recalled:
+        formatted = memory.format_recalled(recalled)
+        recalled_block = (
+            "Recalled memory from prior turns (chronological; prefer CURRENT facts "
+            "unless the user asks about prior values):\n"
+            f"{formatted}"
+        )
+        if system_msgs:
+            target_sys = dict(system_msgs[-1])
+            existing_content = target_sys.get("content")
+            if isinstance(existing_content, list):
+                target_sys["content"] = [
+                    *existing_content,
+                    {"type": "text", "text": f"\n\n{recalled_block}"},
+                ]
+            elif isinstance(existing_content, str) and existing_content.strip():
+                target_sys["content"] = f"{existing_content.rstrip()}\n\n{recalled_block}"
+            else:
+                target_sys["content"] = recalled_block
+            system_msgs[-1] = target_sys
+        else:
+            system_msgs = [{"role": "system", "content": recalled_block}]
+
+    return [*system_msgs, *recent_prior, *current_tail], user_text
+
+
 def _make_answer_fn(
     model: Any,
     encoder: Any,
@@ -312,8 +412,13 @@ def _make_answer_fn(
     max_tokens: int | None,
     thinking: bool | None,
     adapter_active: bool | None = None,
+    memory: EpisodicMemory | None = None,
+    memory_window_turns: int = 6,
 ) -> Callable[[list[dict[str, Any]]], dict[str, Any]]:
     """Build an ``answer(messages)`` callable over ``model`` and ``encoder``."""
+    if memory is not None:
+        _require_memory_window(memory_window_turns)
+
     from transformers import pipeline
     from transformers.utils.chat_template_utils import Chat
 
@@ -337,9 +442,15 @@ def _make_answer_fn(
     ends = context(model.config) < float("inf")
 
     def answer(messages: list[dict[str, Any]]) -> dict[str, Any]:
+        prompt_messages = messages
+        pending_user_text: str | None = None
+        if memory is not None:
+            prompt_messages, pending_user_text = prepare_memory_messages(
+                messages, memory, memory_window_turns
+            )
         turn = settings
         if ends:
-            prompt = reply.preprocess(Chat(messages), **rendering)["input_ids"].shape[-1]
+            prompt = reply.preprocess(Chat(prompt_messages), **rendering)["input_ids"].shape[-1]
             left = _left(model_dir, model.config, prompt, settings.max_new_tokens)
             if left < settings.max_new_tokens:
                 turn = copy.deepcopy(settings)
@@ -353,9 +464,11 @@ def _make_answer_fn(
             # generate copies the config it is given (generation/utils.py:1798), so one serves every
             # turn; a new dict each turn, which the pipeline adds to (image_text_to_text.py:390-392).
             if images:
-                out = reply(text=messages, generate_kwargs={"generation_config": turn}, **rendering)
+                out = reply(
+                    text=prompt_messages, generate_kwargs={"generation_config": turn}, **rendering
+                )
             else:
-                out = reply(messages, generation_config=turn, **rendering)
+                out = reply(prompt_messages, generation_config=turn, **rendering)
             msg = dict(out[0]["generated_text"][-1])
             limit = getattr(turn, "max_new_tokens", None)
             tok = getattr(encoder, "tokenizer", encoder)
@@ -368,6 +481,8 @@ def _make_answer_fn(
                 answer.last_truncated = limit if n_tok >= limit else None  # type: ignore[attr-defined]
             else:
                 answer.last_truncated = None  # type: ignore[attr-defined]
+            if memory is not None and pending_user_text is not None:
+                memory.ingest_turn(pending_user_text, role="user")
             return msg
         finally:
             if toggle_off and hasattr(model, "enable_adapters"):
@@ -389,6 +504,8 @@ def load_chat(
     tokenizer: str | None = None,
     chat_template: str | None = None,
     model_args: Mapping[str, Any] | None = None,
+    memory: EpisodicMemory | None = None,
+    memory_window_turns: int = 6,
 ) -> Callable[[list[dict[str, Any]]], dict[str, Any]]:
     """``answer(messages) -> {"role": "assistant", "content": ...}`` for the model at
     ``model_dir``, or the Hub model it names at ``revision``. Raises ``OSError`` when no
@@ -458,7 +575,16 @@ def load_chat(
     puts it on once it has resolved the base (``load_adapter``, ``modeling_utils.py:4376-4383``).
 
     The returned ``answer`` sets ``answer.last_truncated`` after each reply: the longest reply it
-    was allowed, where the reply reached it (``actuator chat`` says so), else ``None``."""
+    was allowed, where the reply reached it (``actuator chat`` says so), else ``None``.
+
+    When ``memory`` (an :class:`~actuator.adapters.inference.episodic_memory.EpisodicMemory`) is
+    supplied, each turn recalls relevant prior facts outside the last ``memory_window_turns``
+    turns, passes a shallow-copied bounded prompt (keeping the caller's list untouched and letting
+    :func:`_left` size against the bounded prompt), and ingests the user turn after generation.
+    When omitted (``None``), nothing changes and zero overhead is added."""
+    if memory is not None:
+        _require_memory_window(memory_window_turns)
+
     from actuator.adapters.inference.transformers import adapter_base, model_config
     from actuator.recipes.schema import hub_source
 
@@ -525,6 +651,8 @@ def load_chat(
         temperature=temperature,
         max_tokens=max_tokens,
         thinking=thinking,
+        memory=memory,
+        memory_window_turns=memory_window_turns,
     )
 
 

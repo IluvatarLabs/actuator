@@ -1,0 +1,105 @@
+# Improve the Harness: Teach It Skills (Pi, Model Unchanged)
+# Writes and refines the Pi harness's skill notes from what happens on each task, while the model
+# stays as it is. A change is kept only when it does better on the tuning tasks and passes the
+# behavior check, and the run ends with a Verdict on tasks held back from all of it. Runs on Linux
+# with Docker (agent tasks run only on Linux in this release), against a model on a local server
+# or an API.
+#
+# Tasks: harness-hub/termgrade-train-harbor (Apache-2.0), pinned to one revision: 904 terminal
+# tasks on one public image, each with a reference solution and each declaring no internet
+# access. Some still try to download packages while they start; verifier hygiene finds those
+# and sets them aside before any model runs. The dataset card asks that the repository (it
+# holds the hidden tests and reference solutions) be kept private, so it may become
+# unavailable; if it does, point the dataset lines at another Harbor task set that runs offline.
+#
+# Install extras:
+#   pip install "actuator-train[harness]"
+# Run:
+#   actuator run recipes/catalog/harness/harness-only-skillopt.yaml
+
+run:
+  id: harness-only-skillopt
+  seed: 42
+
+model: Qwen/Qwen3-4B
+harness: pi
+# Exact harness releases installed into the task image before rollouts.
+harness_versions:
+  pi: "0.85.1"
+acl_scope: org
+
+steps:
+  - id: hygiene
+    kind: verifier_hygiene
+    config:
+      dataset: harbor:harness-hub/termgrade-train-harbor@151205e3714d8d1cec6b7d5770d344853e11d7aa
+      sandbox: docker
+      timeout_sec: 120
+
+  - id: qualify
+    kind: qualify
+    inputs:
+      quarantine:
+        from_step: hygiene
+        artifact: quarantine_report
+    config:
+      dataset: harbor:harness-hub/termgrade-train-harbor@151205e3714d8d1cec6b7d5770d344853e11d7aa
+      harness: pi
+      k_attempts: 3
+      train_fraction: 0.5
+      dev_fraction: 0.25
+      test_fraction: 0.25
+      sandbox: docker
+
+  - id: refine_skills
+    kind: harness_refine
+    inputs:
+      split:
+        from_step: qualify
+        artifact: qualified_split
+    config:
+      engine: skillopt
+      mode: online
+      harness: pi
+      weights_frozen: true
+      reflection_model: claude-sonnet-5-5
+      skill_token_budget: 1500
+      max_iterations: 6
+      rollout_budget: 120
+      editable_paths:
+        - skills
+        - system_prompt.md
+      semantic_floor: true
+      guard: true
+      sandbox: docker
+
+  - id: eval_harness
+    kind: eval_harness
+    inputs:
+      split:
+        from_step: qualify
+        artifact: qualified_split
+      harness_patch:
+        from_step: refine_skills
+        artifact: harness_patch
+    config:
+      harness: pi
+      k_attempts: 3
+      sandbox: docker
+      effort_frontier: off
+
+  - id: bundle
+    kind: bundle
+    inputs:
+      harness_patch:
+        from_step: refine_skills
+        artifact: harness_patch
+      verdict:
+        from_step: eval_harness
+        artifact: verdict
+    config:
+      format: harness_patch
+      include_verifiers_manifest: true
+
+deliver: bundle
+report: runs/harness-only-skillopt/

@@ -67,3 +67,31 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Optional dependencies for agentic RL, harness adapters, and Studio add-ons
+
+The optional Python extras declared in `pyproject.toml` (`[harbor]`, `[safeagents]`, `[optimize]`,
+`[harness]`, and `[rl]`) and Actuator Studio's on-demand add-on installer
+(`actuator/server/addons.py`) install the following direct third-party packages from PyPI into the
+user's environment rather than vendoring or bundling their source into `actuator-train` or
+`actuator-studio`. Each package remains governed by its own upstream licence and copyright notices
+shipped in its PyPI distribution:
+
+- **`harbor`** (<https://pypi.org/project/harbor/>) — Apache License 2.0 (`Apache-2.0`; full text
+  in `LICENSE`). Containerized task runner and verifier framework for `[harbor]` / `[harness]`.
+- **`openenv`** (<https://pypi.org/project/openenv/>) — BSD 3-Clause License (`BSD-3-Clause`; see
+  <https://opensource.org/license/bsd-3-clause> and the package's `LICENSE` metadata). Environment
+  and harness capture runtime for `[harbor]` / `[harness]`.
+- **`atif-scan`** (<https://pypi.org/project/atif-scan/>) — MIT License (`MIT`; see standard terms
+  above and the package's distribution metadata). Trajectory static scanner for `[safeagents]` /
+  `[harness]`.
+- **`gepa`** (<https://pypi.org/project/gepa/>) — MIT License (`MIT`; see standard terms above and
+  the package's distribution metadata). Reflective prompt optimizer for `[optimize]` / `[harness]`.
+- **`skillopt`** (<https://pypi.org/project/skillopt/>) — MIT License (`MIT`; see standard terms
+  above and the package's distribution metadata). Skill and instruction optimizer for `[optimize]` /
+  `[harness]`.
+- **`renderers`** (<https://pypi.org/project/renderers/>) — Apache License 2.0 (`Apache-2.0`; full
+  text in `LICENSE`). Prompt and trajectory renderer helpers used alongside agentic RL extras.
+- **`verifiers`** (<https://pypi.org/project/verifiers/>) — MIT License (`MIT`; see standard terms
+  above and the package's distribution metadata). Verifiable multi-turn RL environment runtime for
+  `[rl]`.

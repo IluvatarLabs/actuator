@@ -52,6 +52,7 @@ import argparse
 import contextlib
 import dataclasses
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -60,7 +61,12 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
-from actuator.actuators.export import export_backend_native
+from actuator.actuators.export import (
+    ExportRefused,
+    export_backend_native,
+    export_harness_bundle,
+    export_harness_patch,
+)
 from actuator.actuators.quantize import (
     EXPORT_LOG,
     GGUF_DEFAULT,
@@ -71,7 +77,14 @@ from actuator.actuators.quantize import (
 from actuator.cli._render import labelled
 from actuator.errors import ActuatorRefusal, install_command
 
-__all__ = ["BLOCKED_RECORD", "add_export_arguments", "add_push_arguments", "export", "push"]
+__all__ = [
+    "BLOCKED_RECORD",
+    "add_export_arguments",
+    "add_push_arguments",
+    "export",
+    "inspect_run_artifact",
+    "push",
+]
 
 BLOCKED_RECORD = "blocked-export.json"
 """The record ``actuator export --export-anyway`` writes beside the files it exports: that the
@@ -129,6 +142,32 @@ def add_export_arguments(parser: argparse.ArgumentParser) -> None:
         "--adapter",
         action="store_true",
         help="the LoRA adapter a run kept, unmerged, to load beside the original model",
+    )
+    form.add_argument(
+        "--bundle",
+        action="store_true",
+        help=(
+            "a coupled delivery bundle (<out>/bundle/) with adapter, harness patch, "
+            "verifiers manifest, verdict, and SHA-256 bundle_manifest.json"
+        ),
+    )
+    form.add_argument(
+        "--harness-patch",
+        dest="harness_patch",
+        action="store_true",
+        help=(
+            "a harness patch delivery bundle (<out>/bundle/) with harness patch diffs, "
+            "verifiers manifest, verdict, and SHA-256 bundle_manifest.json"
+        ),
+    )
+    parser.add_argument(
+        "--acl-scope",
+        default=None,
+        metavar="SCOPE",
+        help=(
+            "with --bundle or --harness-patch: ACL scope tag "
+            "(public, org, tenant:<id>, or group:<id>)"
+        ),
     )
     parser.add_argument(
         "--quant",
@@ -585,13 +624,285 @@ def _precheck_export_compat(args: Any, artifact_spec: str, *, cpu_moe: str | int
             print(f"  warning [{issue.block}]: {issue.message} ({issue.remedy})", file=sys.stderr)
 
 
+def _is_bundle_dir(path: Path) -> bool:
+    return (path / "bundle_manifest.json").is_file()
+
+
+def _is_harness_patch_dir(path: Path) -> bool:
+    return (
+        ((path / "patch_metadata.json").is_file() or (path / "patch.diff").is_file())
+        and not (path / "config.json").is_file()
+        and not (path / "adapter_config.json").is_file()
+    )
+
+
+def _read_json_mapping(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def inspect_run_artifact(path: str | Path) -> dict[str, Any]:
+    """Inspect a run, model, adapter, ``bundle``, or ``harness_patch`` directory.
+
+    Returns a structured summary recognizing ``bundle`` (``bundle_manifest.json``)
+    and ``harness_patch`` (``patch_metadata.json`` / ``patch.diff``) alongside
+    standard run, adapter, and full checkpoint directories.
+    """
+    target = Path(path).expanduser()
+    info: dict[str, Any] = {
+        "path": str(target),
+        "kind": "unknown",
+        "run_dir": None,
+        "bundle_dir": None,
+        "adapter_dir": None,
+        "harness_patch_dir": None,
+        "verifiers_manifest_path": None,
+        "verdict_path": None,
+        "receipt_path": None,
+        "acl_scope": None,
+    }
+    if not target.is_dir():
+        return info
+
+    if _is_bundle_dir(target):
+        manifest = _read_json_mapping(target / "bundle_manifest.json") or {}
+        kind = str(manifest.get("artifact_kind") or "bundle")
+        info["kind"] = kind if kind in ("bundle", "harness_patch") else "bundle"
+        info["bundle_dir"] = str(target)
+        if (target / "adapter" / "adapter_config.json").is_file():
+            info["adapter_dir"] = str(target / "adapter")
+        if (target / "harness_patch").is_dir():
+            info["harness_patch_dir"] = str(target / "harness_patch")
+        if (target / "verifiers" / "manifest.json").is_file():
+            info["verifiers_manifest_path"] = str(target / "verifiers" / "manifest.json")
+        if (target / "verdict.json").is_file():
+            info["verdict_path"] = str(target / "verdict.json")
+        if (target / "receipt.json").is_file():
+            info["receipt_path"] = str(target / "receipt.json")
+        elif (target.parent / "receipt.json").is_file():
+            info["run_dir"] = str(target.parent)
+            info["receipt_path"] = str(target.parent / "receipt.json")
+        if isinstance(manifest.get("acl_scope"), str):
+            info["acl_scope"] = manifest["acl_scope"]
+        return info
+
+    if _is_harness_patch_dir(target):
+        info["kind"] = "harness_patch"
+        info["harness_patch_dir"] = str(target)
+        if (target.parent / "receipt.json").is_file():
+            info["run_dir"] = str(target.parent)
+            info["receipt_path"] = str(target.parent / "receipt.json")
+            for name in ("harness_verdict.json", "verdict.json"):
+                if (target.parent / name).is_file():
+                    info["verdict_path"] = str(target.parent / name)
+                    break
+            if (target.parent / "verifiers" / "manifest.json").is_file():
+                info["verifiers_manifest_path"] = str(target.parent / "verifiers" / "manifest.json")
+        return info
+
+    if (target / "receipt.json").is_file():
+        receipt = _read_json_mapping(target / "receipt.json") or {}
+        info["run_dir"] = str(target)
+        info["receipt_path"] = str(target / "receipt.json")
+        if isinstance(receipt.get("acl_scope"), str):
+            info["acl_scope"] = receipt["acl_scope"]
+        bundle_dir = target / "bundle"
+        if _is_bundle_dir(bundle_dir):
+            info["bundle_dir"] = str(bundle_dir)
+            manifest = _read_json_mapping(bundle_dir / "bundle_manifest.json") or {}
+            if info["acl_scope"] is None and isinstance(manifest.get("acl_scope"), str):
+                info["acl_scope"] = manifest["acl_scope"]
+        for cand in (target / "export-adapter", target / "adapter", bundle_dir / "adapter"):
+            if (cand / "adapter_config.json").is_file():
+                info["adapter_dir"] = str(cand)
+                break
+        for cand in (target / "harness_patch", bundle_dir / "harness_patch"):
+            if cand.is_dir() and (
+                (cand / "patch_metadata.json").is_file() or (cand / "patch.diff").is_file()
+            ):
+                info["harness_patch_dir"] = str(cand)
+                break
+        for cand in (
+            target / "verifiers" / "manifest.json",
+            bundle_dir / "verifiers" / "manifest.json",
+        ):
+            if cand.is_file():
+                info["verifiers_manifest_path"] = str(cand)
+                break
+        for cand in (
+            target / "harness_verdict.json",
+            target / "verdict.json",
+            bundle_dir / "verdict.json",
+        ):
+            if cand.is_file():
+                info["verdict_path"] = str(cand)
+                break
+        rec_kind = str(receipt.get("artifact_kind") or "").strip()
+        if rec_kind in ("bundle", "harness_patch"):
+            info["kind"] = rec_kind
+        elif info["bundle_dir"]:
+            info["kind"] = "bundle"
+        elif info["harness_patch_dir"] and not info["adapter_dir"]:
+            info["kind"] = "harness_patch"
+        elif info["harness_patch_dir"] and info["adapter_dir"]:
+            info["kind"] = "bundle"
+        elif (target / "export-native" / "config.json").is_file():
+            info["kind"] = "model"
+        elif info["adapter_dir"]:
+            info["kind"] = "adapter"
+        else:
+            info["kind"] = "run"
+        return info
+
+    if (target / "adapter_config.json").is_file() and not (target / "config.json").is_file():
+        info["kind"] = "adapter"
+        info["adapter_dir"] = str(target)
+        cfg = _read_json_mapping(target / "adapter_config.json") or {}
+        if isinstance(cfg.get("acl_scope"), str):
+            info["acl_scope"] = cfg["acl_scope"]
+        if (target.parent / "receipt.json").is_file():
+            info["run_dir"] = str(target.parent)
+            info["receipt_path"] = str(target.parent / "receipt.json")
+        return info
+
+    if (target / "config.json").is_file():
+        info["kind"] = "model"
+        if (target.parent / "receipt.json").is_file():
+            info["run_dir"] = str(target.parent)
+            info["receipt_path"] = str(target.parent / "receipt.json")
+    return info
+
+
+def _export_bundle_or_patch(
+    args: Any,
+    candidate: Path,
+    *,
+    format_name: str,
+) -> int:
+    """Export a ``bundle`` or ``harness_patch`` into ``<out>/bundle/``."""
+    from actuator.actuators import quantize
+
+    out = Path(args.out)
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise ActuatorRefusal(
+            f"--out {out} already exists and is not an empty directory; export writes a "
+            f"new one and never replaces a model. Pass a new --out."
+        )
+
+    info = inspect_run_artifact(candidate)
+    run = Path(info["run_dir"]) if info["run_dir"] else None
+    blocked = False
+    if run is not None:
+        receipt_doc = _read_json_mapping(run / "receipt.json") or {}
+        if (receipt_doc.get("export") or {}).get("blocked"):
+            quantize.refuse_held(run, candidate, export_anyway=bool(args.export_anyway))
+            blocked = True
+    else:
+        held = quantize.held_back_by(candidate)
+        if held is not None:
+            quantize.refuse_held(held, candidate, export_anyway=bool(args.export_anyway))
+            run, blocked = held, True
+
+    if args.export_anyway and not blocked:
+        raise ActuatorRefusal(
+            f"--export-anyway exports an artifact a run's gate blocked, and {candidate} is not "
+            "one. Leave out --export-anyway. Nothing was exported."
+        )
+
+    adapter_dir = (
+        Path(info["adapter_dir"])
+        if format_name == "bundle" and info["adapter_dir"] is not None
+        else None
+    )
+    patch_dir = Path(info["harness_patch_dir"]) if info["harness_patch_dir"] is not None else None
+
+    if format_name == "harness_patch" and patch_dir is None:
+        raise ActuatorRefusal(
+            f"--harness-patch requires a harness_patch directory (patch_metadata.json or "
+            f"patch.diff), and none was found under {candidate}. Nothing was exported."
+        )
+    if format_name == "bundle" and adapter_dir is None and patch_dir is None:
+        raise ActuatorRefusal(
+            f"--bundle requires at least a LoRA adapter or harness_patch under {candidate}, "
+            "and neither was found. Nothing was exported."
+        )
+
+    verifiers_manifest: dict[str, Any] = {}
+    if info["verifiers_manifest_path"]:
+        verifiers_manifest = _read_json_mapping(Path(info["verifiers_manifest_path"])) or {}
+    elif run is not None:
+        for alt in (run / "hygiene_report.json", run / "qualified_tasks.json"):
+            loaded = _read_json_mapping(alt)
+            if loaded is not None:
+                verifiers_manifest = loaded
+                break
+
+    verdict: Any = None
+    if info["verdict_path"]:
+        verdict = Path(info["verdict_path"])
+    elif info["receipt_path"]:
+        receipt_doc = _read_json_mapping(Path(info["receipt_path"])) or {}
+        if isinstance(receipt_doc.get("harness_verdict"), dict):
+            verdict = receipt_doc["harness_verdict"]
+
+    receipt_path = Path(info["receipt_path"]) if info["receipt_path"] else None
+    acl_scope = getattr(args, "acl_scope", None) or info["acl_scope"] or "org"
+
+    try:
+        if format_name == "harness_patch":
+            artifact = export_harness_patch(
+                out,
+                harness_patch=patch_dir,
+                verifiers_manifest=verifiers_manifest,
+                verdict=verdict,
+                receipt_path=receipt_path,
+                acl_scope=acl_scope,
+            )
+        else:
+            artifact = export_harness_bundle(
+                out,
+                adapter_dir=adapter_dir,
+                harness_patch=patch_dir,
+                verifiers_manifest=verifiers_manifest,
+                verdict=verdict,
+                receipt_path=receipt_path,
+                acl_scope=acl_scope,
+            )
+    except ExportRefused as exc:
+        raise ActuatorRefusal(f"{exc}. Nothing was exported.") from exc
+
+    _record_blocked(out, run, candidate, blocked)
+    what = (
+        "your harness patch delivery bundle (SHA-256 verified)"
+        if format_name == "harness_patch"
+        else "your coupled delivery bundle (SHA-256 verified)"
+    )
+    if blocked:
+        what += f"; exported though the run's gate blocked it ({BLOCKED_RECORD} beside it says so)"
+    then = f"actuator push {artifact.path} --repo <owner/name>"
+    if args.verbose:
+        print(f"  wrote {artifact.path}")
+        print(f"    {artifact.format}, {len(artifact.files)} files, {artifact.digest}")
+        print(f"    manifest: {Path(artifact.path) / 'bundle_manifest.json'}")
+        print(f"  next: {then}")
+    else:
+        for line in [*labelled("Saved", [f"{artifact.path} ({what})"]), *labelled("Next", [then])]:
+            print(line)
+    return 0
+
+
 def export(args: Any) -> int:
     """Write ARTIFACT in the one format asked, into ``--out``. A run's folder stands for the model
     it kept (``quantize.kept_model``, the one rule push, chat, judging and the app find it by). A
     LoRA adapter (the one a run kept alone as its model, ``quantize.run_adapter``, or any other) is
     copied for ``--adapter`` and, for every other format, merged onto the model it started from
     first (``quantize.merged``), into a folder beside ``--out`` that is removed once the export
-    ends."""
+    ends. Recognizes ``bundle`` and ``harness_patch`` artifacts cleanly."""
     from actuator.cli import launch
 
     with launch.stops_on_sigterm():
@@ -601,6 +912,9 @@ def export(args: Any) -> int:
 def _export(args: Any) -> int:
     from actuator.actuators import quantize
 
+    want_bundle = bool(getattr(args, "bundle", False))
+    want_patch = bool(getattr(args, "harness_patch", False))
+    acl_scope = getattr(args, "acl_scope", None)
     raw_artifact = str(args.artifact)
     target_vram = getattr(args, "target_vram", None)
     max_kld = getattr(args, "max_kld", None)
@@ -649,10 +963,10 @@ def _export(args: Any) -> int:
         given_gguf["--calibration-mode assistant-only"] = True
     gguf_only = [flag for flag, value in given_gguf.items() if value not in (None, False, "")]
     if gguf_only and not args.gguf:
-        them = "it" if len(gguf_only) == 1 else "them"
+        one = len(gguf_only) == 1
         raise ActuatorRefusal(
-            f"{', '.join(gguf_only)} go with --gguf, and this export is not a GGUF. Leave {them} "
-            f"out, or export --gguf. Nothing was exported."
+            f"{', '.join(gguf_only)} {'goes' if one else 'go'} with --gguf, and this export is not "
+            f"a GGUF. Leave {'it' if one else 'them'} out, or export --gguf. Nothing was exported."
         )
     vllm_only = [
         flag
@@ -741,6 +1055,53 @@ def _export(args: Any) -> int:
             "--replace goes with --ollama NAME: it replaces the model of that name Ollama already "
             "has. Leave it out, or add --ollama NAME. Nothing was exported."
         )
+    if acl_scope is not None and not (want_bundle or want_patch):
+        raise ActuatorRefusal(
+            "--acl-scope goes with --bundle or --harness-patch. Leave it out, or export "
+            "--bundle / --harness-patch. Nothing was exported."
+        )
+
+    candidate = Path(args.artifact)
+    if want_bundle or want_patch:
+        return _export_bundle_or_patch(
+            args,
+            candidate,
+            format_name="harness_patch" if want_patch else "bundle",
+        )
+
+    if _is_bundle_dir(candidate):
+        bundle_adapter = candidate / "adapter"
+        if (bundle_adapter / "adapter_config.json").is_file():
+            candidate = bundle_adapter
+        else:
+            raise ActuatorRefusal(
+                f"{candidate} is a harness patch bundle without model weights; export it with "
+                "--harness-patch or --bundle. Nothing was exported."
+            )
+    elif _is_harness_patch_dir(candidate):
+        raise ActuatorRefusal(
+            f"{candidate} is a harness_patch artifact (no model weights); export it with "
+            "--harness-patch or --bundle. Nothing was exported."
+        )
+
+    if (candidate / "receipt.json").is_file():  # a run's folder: the model it kept
+        found = quantize.kept_model(candidate)
+        if found is None:
+            info = inspect_run_artifact(candidate)
+            if info["kind"] in ("bundle", "harness_patch"):
+                flag = "--bundle" if info["kind"] == "bundle" else "--harness-patch"
+                raise ActuatorRefusal(
+                    f"The run in {candidate} produced a {info['kind']} artifact rather than "
+                    f"standalone model weights; export it with `actuator export {candidate} "
+                    f"{flag} --out <dir>`. Nothing was exported."
+                )
+            raise ActuatorRefusal(
+                f"The run in {candidate} kept no model to export (`actuator explain {candidate}` "
+                f"says how it ended). Nothing was exported."
+            )
+        candidate = found[0]
+    kept = quantize.run_adapter(candidate, export_anyway=args.export_anyway)
+    model = candidate if kept is not None else _model_dir(str(candidate), "the artifact")
     if args.ollama:
         quantize.refuse_without_ollama()
     out = Path(args.out)

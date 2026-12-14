@@ -9,10 +9,17 @@
 
 import { ApiError, type ActuatorClient, type SseEvent } from "../api";
 
-export type Target = { job_id: string } | { artifact: string };
+export type Target =
+  | { job_id: string }
+  | { artifact: string }
+  | { backend: string; allow_unisolated_cli?: boolean };
 
 export interface ChatInfo {
   artifact: string;
+  backend?: string;
+  external?: boolean;
+  device?: string | null;
+  dtype?: string | null;
   is_adapter: boolean;
   base_model: string | null;
   images: boolean;

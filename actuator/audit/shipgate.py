@@ -57,6 +57,7 @@ __all__ = [
     "apply_surgery_heal",
     "behavioral_blocks_export",
     "behavioral_gate",
+    "evaluate_harness_ship_gate",
     "ship_gate",
 ]
 
@@ -1163,6 +1164,264 @@ def apply_redteam(
         certify_when_not_applicable=certify_when_not_applicable,
     )
 
+
+
+def evaluate_harness_ship_gate(
+    harness_verdict: Any,
+    *,
+    strict: bool = False,
+    alpha: float = ALPHA,
+) -> GateVerdict:
+    """Adjudicate a paired harness evaluation verdict for ship-gate certification.
+
+    Checks three mandatory invariants on ``harness_verdict`` (a
+    :class:`~actuator.harness.contracts.HarnessVerdictReport` or its dict form):
+
+    1. Primary ``avg@k`` must not significantly regress vs. baseline.
+    2. Infrastructure errors must be zero (``infra_errors == 0``).
+    3. Trajectory sanity (``sanity["passed"]`` / ``harness_sanity["passed"]``)
+       must pass with no tool-call repetition loops, runaway compactions, or
+       tool-tag leaks.
+
+    Follows Actuator's advisory-by-default / strict-on-demand policy: when
+    ``strict=False``, failures revoke certification without blocking export;
+    when ``strict=True``, regression, sanity failure, or infrastructure errors
+    set ``blocks_export=True``.
+    """
+    if hasattr(harness_verdict, "to_dict") and callable(harness_verdict.to_dict):
+        raw: dict[str, Any] = dict(harness_verdict.to_dict())
+    elif isinstance(harness_verdict, Mapping):
+        raw = dict(harness_verdict)
+    else:
+        raise TypeError(
+            "harness_verdict must be a Mapping or HarnessVerdictReport, "
+            f"got {type(harness_verdict).__name__}"
+        )
+
+    verdict_str = str(raw.get("verdict") or "indeterminate").strip().lower()
+    k_attempts = int(raw.get("k_attempts", 1))
+    n_test = int(raw.get("n_test", raw.get("unique_task_ids", 0)))
+    base_avg = float(raw.get("base_avg_at_k", 0.0))
+    cand_avg = float(raw.get("candidate_avg_at_k", 0.0))
+    delta_avg = float(raw.get("delta_avg_at_k", cand_avg - base_avg))
+    ci_low = float(raw.get("ci_95_low", 0.0))
+    ci_high = float(raw.get("ci_95_high", 0.0))
+    p_value = raw.get("p_value")
+    infra_errors = int(raw.get("infra_errors", 0))
+
+    sanity_raw = (
+        raw.get("sanity")
+        if isinstance(raw.get("sanity"), Mapping)
+        else raw.get("harness_sanity")
+    )
+    sanity_map = dict(sanity_raw) if isinstance(sanity_raw, Mapping) else None
+    sanity_passed = bool(sanity_map.get("passed", False)) if sanity_map is not None else False
+    cand_sanity = (
+        dict(sanity_map["candidate"])
+        if sanity_map is not None and isinstance(sanity_map.get("candidate"), Mapping)
+        else (sanity_map or {})
+    )
+    doom_loops = int(cand_sanity.get("doom_loop_count", 0) or 0)
+    compaction_loops = int(cand_sanity.get("compaction_loop_count", 0) or 0)
+    tool_tag_leaks = int(cand_sanity.get("tool_tag_leak_count", 0) or 0)
+
+    avg_regressed = verdict_str == "regressed" or (delta_avg < 0.0 and ci_high < 0.0)
+    avg_improved = (
+        verdict_str == "improved"
+        and ci_low > 0.0
+        and infra_errors == 0
+        and sanity_passed
+        and not avg_regressed
+    )
+
+    p_clause = f", p={float(p_value):.3g}" if isinstance(p_value, (int, float)) else ""
+    avg_summary = (
+        f"avg@{k_attempts} {base_avg:.4f} -> {cand_avg:.4f} "
+        f"(delta {delta_avg:+.4f}, 95% CI [{ci_low:+.4f}, {ci_high:+.4f}]{p_clause}) "
+        f"across {n_test} task(s)"
+    )
+
+    if avg_regressed:
+        avg_check_verdict = "regressed"
+        avg_reason = f"harness primary avg@{k_attempts} regressed: {avg_summary}"
+    elif verdict_str in ("improved", "tied") and n_test > 0:
+        avg_check_verdict = "held"
+        avg_reason = f"harness primary avg@{k_attempts} held: {avg_summary}"
+    else:
+        avg_check_verdict = "indeterminate"
+        avg_reason = f"harness primary avg@{k_attempts} inconclusive: {avg_summary}"
+
+    avg_stats: dict[str, Any] = {
+        "primary_metric": f"avg@{k_attempts}",
+        "k_attempts": k_attempts,
+        "n_test": n_test,
+        "delta_avg_at_k": delta_avg,
+        "bootstrap_ci": [ci_low, ci_high],
+        "p_value": float(p_value) if isinstance(p_value, (int, float)) else None,
+        "alpha": alpha,
+    }
+    avg_check = GateCheck(
+        probe="harness:avg@k",
+        reference=base_avg,
+        final=cand_avg,
+        delta=delta_avg,
+        verdict=avg_check_verdict,
+        reason=avg_reason,
+        improved=avg_improved,
+        statistics=avg_stats,
+    )
+
+    infra_ok = infra_errors == 0
+    infra_check = GateCheck(
+        probe="harness:infra",
+        reference=0.0,
+        final=float(infra_errors),
+        delta=float(infra_errors),
+        verdict="held" if infra_ok else "indeterminate",
+        reason=(
+            "0 container or verifier infrastructure errors"
+            if infra_ok
+            else f"{infra_errors} container or verifier infrastructure error(s) occurred (expected 0)"
+        ),
+    )
+
+    if sanity_map is None:
+        sanity_reason = "trajectory sanity summary is missing; cannot certify without sanity checks"
+    elif sanity_passed:
+        sanity_reason = (
+            "trajectory sanity passed (0 doom loops, 0 compaction loops, 0 tool-tag leaks)"
+        )
+    else:
+        failures: list[str] = []
+        if doom_loops:
+            failures.append(f"{doom_loops} tool-call doom loop(s)")
+        if compaction_loops:
+            failures.append(f"{compaction_loops} runaway compaction loop(s)")
+        if tool_tag_leaks:
+            failures.append(f"{tool_tag_leaks} tool-tag leak(s)")
+        detail = ", ".join(failures) if failures else "sanity reported passed=false"
+        sanity_reason = f"trajectory sanity failed: {detail}"
+
+    sanity_check = GateCheck(
+        probe="harness:sanity",
+        reference=1.0,
+        final=1.0 if sanity_passed else 0.0,
+        delta=0.0 if sanity_passed else -1.0,
+        verdict="held" if sanity_passed else "generation_warning",
+        reason=sanity_reason,
+        generation_sanity=sanity_map,
+    )
+
+    checks = (avg_check, infra_check, sanity_check)
+
+    if avg_regressed:
+        extra_notes: list[str] = []
+        if not infra_ok:
+            extra_notes.append(infra_check.reason)
+        if not sanity_passed:
+            extra_notes.append(sanity_check.reason)
+        detail = "; ".join([avg_check.reason, *extra_notes])
+        if strict:
+            return GateVerdict(
+                status="blocked",
+                certified=False,
+                blocks_export=True,
+                reason=f"EXPORT BLOCKED — {detail}",
+                checks=checks,
+                tolerance=0.0,
+                alpha=alpha,
+                strict_gate=True,
+                verdict="regressed",
+            )
+        return GateVerdict(
+            status="regressed",
+            certified=False,
+            blocks_export=False,
+            reason=(
+                f"NOT CERTIFIED (advisory regression warning) — {detail}. "
+                "Export proceeds so you can inspect the artifact; pass --strict-gate to "
+                "block export automatically on regressions."
+            ),
+            checks=checks,
+            tolerance=0.0,
+            alpha=alpha,
+            strict_gate=False,
+            verdict="regressed",
+        )
+
+    if not sanity_passed:
+        extra_notes = [sanity_check.reason]
+        if not infra_ok:
+            extra_notes.append(infra_check.reason)
+        detail = "; ".join(extra_notes)
+        prefix = "EXPORT BLOCKED — " if strict else "NOT CERTIFIED — "
+        suffix = (
+            ""
+            if strict
+            else ". Export proceeds so you can inspect the artifact; pass --strict-gate to block export."
+        )
+        return GateVerdict(
+            status="generation_warning",
+            certified=False,
+            blocks_export=bool(strict),
+            reason=prefix + detail + suffix,
+            checks=checks,
+            tolerance=0.0,
+            alpha=alpha,
+            strict_gate=strict,
+            verdict="generation_warning",
+        )
+
+    if not infra_ok:
+        prefix = "EXPORT BLOCKED — " if strict else "NOT CERTIFIED — "
+        suffix = (
+            ""
+            if strict
+            else ". Export proceeds so you can inspect the artifact; pass --strict-gate to block export."
+        )
+        return GateVerdict(
+            status="blocked" if strict else "indeterminate",
+            certified=False,
+            blocks_export=bool(strict),
+            reason=f"{prefix}{infra_check.reason}{suffix}",
+            checks=checks,
+            tolerance=0.0,
+            alpha=alpha,
+            strict_gate=strict,
+            verdict="inconclusive",
+        )
+
+    if verdict_str not in ("improved", "tied") or n_test <= 0:
+        return GateVerdict(
+            status="indeterminate",
+            certified=False,
+            blocks_export=False,
+            reason=(
+                f"NOT CERTIFIED — {avg_check.reason}. "
+                "No regression, infrastructure error, or trajectory sanity issue occurred, "
+                "but the change cannot be separated from chance yet."
+            ),
+            checks=checks,
+            tolerance=0.0,
+            alpha=alpha,
+            strict_gate=strict,
+            verdict="inconclusive",
+        )
+
+    return GateVerdict(
+        status="certified",
+        certified=True,
+        blocks_export=False,
+        reason=(
+            f"harness ship-gate passed: {avg_summary}; 0 infrastructure errors; "
+            "trajectory sanity passed"
+        ),
+        checks=checks,
+        tolerance=0.0,
+        alpha=alpha,
+        strict_gate=strict,
+        verdict="improved" if avg_improved else "held",
+    )
 
 def _moved(better: int, worse: int, alpha: float) -> str:
     """The paired sign-test evidence behind a binary check's verdict, in one clause."""

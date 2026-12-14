@@ -3,7 +3,8 @@
 
 """The person's settings for ``actuator serve``: Offline, the folder downloaded models are kept
 in, the folder projects and runs are kept in, whether refusal removal (abliteration) is enabled,
-and whether vocabulary trimming is enabled.
+whether vocabulary trimming is enabled, and whether local AI agents (MCP) may connect to
+``POST /mcp``.
 
 They are kept in ``settings.json`` beside the server's runtime folder (``cli.runtime_dir``).
 ``offline``, ``models_folder`` and ``runs_folder`` are read once, when the server starts
@@ -15,9 +16,10 @@ models; ``HF_HOME`` is left alone, so the saved Hugging Face sign-in stays where
 them). Jobs inherit the server's environment, so the server, chat and every run read one
 setting. A variable already set where the server was started, or ``--root``, decides instead of
 the file, and is named as what decided it. Changes to those three take effect when the server
-starts again. ``allow_abliteration`` and ``allow_vocab_trim`` (both default ``False``) are read
-live on every check without a restart (overridden only if ``ACTUATOR_ALLOW_ABLITERATION`` or
-``ACTUATOR_ALLOW_VOCAB_TRIM`` is set in the environment). Nothing
+starts again. ``allow_abliteration``, ``allow_vocab_trim``, and ``allow_mcp`` (all default
+``False``) are read live on every check without a restart (overridden only if
+``ACTUATOR_ALLOW_ABLITERATION``, ``ACTUATOR_ALLOW_VOCAB_TRIM``, or ``ACTUATOR_ALLOW_MCP`` is set
+in the environment). Nothing
 is ever moved, copied or deleted: a folder left behind keeps what it holds, and is listed again
 when it is chosen again. A saved folder that is not there when the server starts (a drive not
 connected) is not used; the default is, and the setting says so (``missing``).
@@ -30,6 +32,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -41,19 +44,28 @@ __all__ = [
     "VOCAB_TRIM_LOCKED_REASON",
     "abliteration_allowed",
     "apply",
+    "mcp_allowed",
     "offline_now",
     "save",
     "state",
     "vocab_trim_allowed",
 ]
 
-NAMES = ("offline", "models_folder", "runs_folder", "allow_abliteration", "allow_vocab_trim")
+NAMES = (
+    "offline",
+    "models_folder",
+    "runs_folder",
+    "allow_abliteration",
+    "allow_vocab_trim",
+    "allow_mcp",
+)
 VARIABLES: dict[str, tuple[str, ...]] = {
     "offline": ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"),
     "models_folder": ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME"),
     "runs_folder": ("ACTUATOR_HOME",),
     "allow_abliteration": ("ACTUATOR_ALLOW_ABLITERATION",),
     "allow_vocab_trim": ("ACTUATOR_ALLOW_VOCAB_TRIM",),
+    "allow_mcp": ("ACTUATOR_ALLOW_MCP",),
 }
 """Per setting, the variables that decide it where the server is started (huggingface_hub's own,
 ``constants.py``; ``HF_HOME`` moves downloaded models with the rest of its folder)."""
@@ -121,7 +133,7 @@ def apply(root: str | None) -> None:
                 os.environ["HF_HUB_OFFLINE"] = "1"
                 # So a refusal for want of a download names where it was turned on.
                 os.environ[errors.OFFLINE_SET_IN] = "Settings"
-        elif name in ("allow_abliteration", "allow_vocab_trim"):
+        elif name in ("allow_abliteration", "allow_vocab_trim", "allow_mcp"):
             pass  # Read live without requiring a server restart.
         elif value is not None:
             if Path(value).is_dir():
@@ -163,6 +175,16 @@ def vocab_trim_allowed() -> bool:
     return bool(saved().get("allow_vocab_trim", False))
 
 
+def mcp_allowed() -> bool:
+    """Whether local AI agent access (``POST /mcp``) is enabled in settings:
+    ``ACTUATOR_ALLOW_MCP`` if set in the environment, else ``allow_mcp`` saved in
+    ``settings.json`` (default ``False``). Takes effect immediately without a server restart."""
+    raw = os.environ.get("ACTUATOR_ALLOW_MCP")
+    if raw:
+        return raw.strip().upper() in _TRUE
+    return bool(saved().get("allow_mcp", False))
+
+
 def _models_now() -> str:
     try:
         from huggingface_hub import constants
@@ -180,13 +202,15 @@ def _models_now() -> str:
     return str(constants.HF_HUB_CACHE)
 
 
-def state(root: Path) -> dict[str, Any]:
+def state(root: Path, *, flags: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Each setting: ``value`` (in effect in this server now), ``saved`` (the person's choice,
     ``null`` for the default), ``set_by`` (the variable, or ``--root``, that decided it where the
     server was started, so the file is not read for it), ``missing`` (the saved folder was not
     there when the server started, so the default is in use) and ``pending`` (the saved choice
     takes effect when the server starts again; always ``false`` for ``allow_abliteration`` and
-    ``allow_vocab_trim``, which take effect immediately)."""
+    ``allow_vocab_trim``, and ``allow_mcp``, which take effect immediately). ``flags`` names a
+    switch the server was started with that turns a setting on for as long as it runs
+    (``{"allow_mcp": "--mcp"}``): that setting is on, and ``set_by`` is the flag."""
     chosen = saved()
     started = _started or {
         name: {"set_by": _set_by(name), "missing": False, "applied": None} for name in NAMES
@@ -197,15 +221,18 @@ def state(root: Path) -> dict[str, Any]:
         "runs_folder": str(root),
         "allow_abliteration": abliteration_allowed(),
         "allow_vocab_trim": vocab_trim_allowed(),
+        "allow_mcp": mcp_allowed(),
     }
+    flagged = dict(flags or {})
     shown: dict[str, Any] = {}
     for name in NAMES:
         mine = chosen.get(name)
-        if name in ("allow_abliteration", "allow_vocab_trim"):
+        if name in ("allow_abliteration", "allow_vocab_trim", "allow_mcp"):
+            flag = flagged.get(name)
             shown[name] = {
-                "value": now[name],
+                "value": True if flag else now[name],
                 "saved": mine,
-                "set_by": _set_by(name),
+                "set_by": flag or _set_by(name),
                 "missing": False,
                 "pending": False,
             }
@@ -258,16 +285,19 @@ def _folder(name: str, raw: Any) -> str:
     return str(folder)
 
 
-def save(changes: dict[str, Any], root: Path) -> dict[str, Any]:
-    """Save ``changes`` (``offline``, ``allow_abliteration``, ``allow_vocab_trim``: true or false;
-    ``models_folder``, ``runs_folder``: a folder's path; ``null`` returns a setting to its default)
-    and return :func:`state`. A setting a variable decides is refused, and so is a folder that is
+def save(
+    changes: dict[str, Any], root: Path, *, flags: Mapping[str, str] | None = None
+) -> dict[str, Any]:
+    """Save ``changes`` (``offline``, ``allow_abliteration``, ``allow_vocab_trim``, ``allow_mcp``:
+    true or false; ``models_folder``, ``runs_folder``: a folder's path; ``null`` returns a setting
+    to its default) and return :func:`state` (``flags`` as it takes them). A setting a variable or
+    a start-up flag decides is refused, and so is a folder that is
     not there, is not a folder, cannot be written in, or (for projects) already holds files that
     are not Actuator's."""
     unknown = sorted(set(changes) - set(NAMES))
     if unknown:
         raise ActuatorRefusal(f"{', '.join(unknown)}: not a setting; the settings are {', '.join(NAMES)}.")
-    current = state(root)
+    current = state(root, flags=flags)
     chosen = saved()
     for name, value in changes.items():
         if current[name]["set_by"] is not None:
@@ -277,7 +307,7 @@ def save(changes: dict[str, Any], root: Path) -> dict[str, Any]:
             )
         if value is None:
             chosen.pop(name, None)
-        elif name in ("offline", "allow_abliteration", "allow_vocab_trim"):
+        elif name in ("offline", "allow_abliteration", "allow_vocab_trim", "allow_mcp"):
             if not isinstance(value, bool):
                 raise ActuatorRefusal(f"{name} is true or false.")
             chosen[name] = value
@@ -293,4 +323,4 @@ def save(changes: dict[str, Any], root: Path) -> dict[str, Any]:
     except BaseException:
         Path(temporary).unlink(missing_ok=True)
         raise
-    return state(root)
+    return state(root, flags=flags)

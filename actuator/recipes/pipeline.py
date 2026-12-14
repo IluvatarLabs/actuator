@@ -21,18 +21,23 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import gc
 import hashlib
 import inspect
 import json
 import logging
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import types
+import urllib.error
+import urllib.request
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
@@ -50,7 +55,9 @@ from actuator.audit.receipt import (
     write_receipt,
 )
 from actuator.audit.shipgate import (
+    GateCheck,
     GateVerdict,
+    evaluate_harness_ship_gate,
     ship_gate,
 )
 from actuator.data.rows import SUFFIXES, split_parts
@@ -76,15 +83,25 @@ from actuator.eval.spec import (
 )
 from actuator.probes import ProbePack, load_pack
 from actuator.probes.pack import PackScore
+from actuator.recipes.compat import compat_context_for
 from actuator.recipes.schema import (
     MANAGED_ENV_PREFIXES,
     ApplianceRecipe,
     EvalMode,
     ExportMode,
     hub_source,
-    load_recipe,
+    load_recipe_or_pipeline,
+    parse_recipe,
     recipe_config_dict,
     resolve_distill_teacher,
+)
+from actuator.recipes.stages import (
+    TRAINING_RECIPE_KINDS,
+    CompatReport,
+    PipelineRecipe,
+    StageArtifactRef,
+    StepExecutionResult,
+    StepSpec,
 )
 
 logger = logging.getLogger(__name__)
@@ -120,10 +137,12 @@ __all__ = [
     "baseline_cache_dir",
     "checkpoint_problem",
     "claim_run_dir",
+    "compat_context_for",
     "download",
     "download_phase",
     "early_stopped",
     "export_stage",
+    "is_fsdp_checkpoint",
     "local_dataset_path",
     "looks_like_local_dataset_path",
     "mac_cannot",
@@ -132,17 +151,20 @@ __all__ = [
     "reference_cache_dir",
     "reference_was_cached",
     "refuse_before_spending",
+    "refuse_incompatible",
     "refuse_unavailable_engine",
     "refuse_unresumable",
     "refuse_unscorable_rows",
     "run_measurement",
     "run_pipeline",
+    "run_pipeline_recipe",
     "run_recipe",
     "safetensors_tensors",
     "save_model_and_tokenizer",
     "unmade_check",
     "validate_document",
     "whole_checkpoint",
+    "write_run_refused",
 ]
 
 EXIT_OK = 0
@@ -186,9 +208,13 @@ RUN_ARTIFACTS: tuple[str, ...] = (
     TRAINED_FILE,
     "launches.jsonl",
     PROBE_SCORES_FILE,
+    "rollouts.jsonl",  # an external agent's episodes (async_grpo.ROLLOUTS_FILE)
+    "agent-address.txt",  # its proxy's address while it runs (cli.live.AGENT_ADDRESS_FILE)
+    "bundle",
+    "harness_patch",
 )
 
-_SFT_ROW_KINDS = frozenset({"sft", "distill"})
+_SFT_ROW_KINDS = frozenset({"sft", "distill", "self_distill"})
 _PAIR_KINDS = frozenset({"dpo", "orpo", "simpo", "reward"})
 _DISTRIBUTED_ENVIRONMENT = frozenset(
     {
@@ -238,6 +264,7 @@ class ValidationReport:
     ok: bool = True
     warnings: tuple[str, ...] = ()
     errors: tuple[str, ...] = ()
+    compatibility: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -340,8 +367,33 @@ def claim_run_dir(
                 f"subdirectory, or --out <dir> to write elsewhere. Nothing was run."
             )
     run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / REFUSED_FILE).unlink(missing_ok=True)
     _CLAIMED[:] = [run_dir]
     return run_dir
+
+
+def write_run_refused(folder: Path | None, message: str) -> Path | None:
+    """Record a plain-English refusal sentence in ``folder / REFUSED_FILE`` when *folder*
+    already exists on disk and has no ``receipt.json``.
+
+    Never creates *folder* (so a pre-training directory removed by ``_discard_untrained``
+    stays deleted) and never overwrites a completed run that already wrote ``receipt.json``.
+    """
+    text = str(message or "").strip()
+    if (
+        not text
+        or not isinstance(folder, Path)
+        or not folder.is_dir()
+        or (folder / "receipt.json").is_file()
+    ):
+        return None
+    target = folder / REFUSED_FILE
+    try:
+        target.write_text(text + "\n", encoding="utf-8")
+    except OSError:
+        logger.warning("could not write %s in %s", REFUSED_FILE, folder)
+        return None
+    return target
 
 
 def _phase(
@@ -413,6 +465,33 @@ def local_dataset_path(spec: str) -> Path | None:
             f"paths are never looked up on the Hub."
         )
     return None
+
+
+def is_fsdp_checkpoint(checkpoint: Path) -> bool:
+    """Whether *checkpoint* holds FSDP model weights: accelerate's ``pytorch_model_fsdp.bin``,
+    per-rank ``pytorch_model_fsdp*_rank*.bin``, or a ``pytorch_model_fsdp*`` distributed
+    checkpoint directory."""
+    path = Path(checkpoint)
+    try:
+        if not path.is_dir():
+            return False
+        if (path / "pytorch_model_fsdp.bin").is_file():
+            return True
+        for child in path.iterdir():
+            name = child.name
+            if not name.startswith("pytorch_model_fsdp"):
+                continue
+            if child.is_dir():
+                return True
+            if (
+                child.is_file()
+                and "_rank" in name[len("pytorch_model_fsdp") :]
+                and name.endswith(".bin")
+            ):
+                return True
+    except OSError:
+        return False
+    return False
 
 
 def whole_checkpoint(checkpoint: Path) -> bool:
@@ -522,9 +601,7 @@ def checkpoint_problem(checkpoint: Path) -> str | None:
         if not safetensors_tensors(checkpoint / adapter, longest_header=None):
             return f"its {adapter} {_TORN}"
         return _json_problem(checkpoint / "adapter_config.json", required=True)
-    fsdp = (checkpoint / "pytorch_model_fsdp.bin").is_file() or any(
-        "pytorch_model_fsdp" in child.name for child in checkpoint.iterdir() if child.is_dir()
-    )
+    fsdp = is_fsdp_checkpoint(checkpoint)
     problem = _json_problem(checkpoint / "config.json") or _weights_problem(checkpoint, fsdp=fsdp)
     if problem is not None:
         return problem
@@ -561,10 +638,15 @@ def _weights_problem(checkpoint: Path, *, fsdp: bool) -> str | None:
     model, its index (``model.safetensors.index.json``, else ``pytorch_model.bin.index.json``)
     and every shard it names (``load_sharded_checkpoint``)."""
     if fsdp:
+        fsdp_dirs = sorted(
+            child
+            for child in checkpoint.iterdir()
+            if child.is_dir() and child.name.startswith("pytorch_model_fsdp")
+        )
         for read in (
             checkpoint / "pytorch_model_fsdp.bin",
             *sorted(checkpoint.glob("pytorch_model_fsdp*_rank*.bin")),
-            checkpoint / "pytorch_model_fsdp_0",
+            *fsdp_dirs,
         ):
             problem = _saved_problem(read)
             if problem is not None:
@@ -855,37 +937,344 @@ def _refuse_unavailable_es(recipe: ApplianceRecipe) -> None:
 # ---------------------------------------------------------------------------
 
 
-def validate_document(
+def refuse_incompatible(
     recipe: ApplianceRecipe,
     *,
     processes: int | None = None,
-) -> tuple[ApplianceRecipe, ValidationReport]:
+    context: Any = None,
+) -> Any:
+    """Run the compatibility checks (:mod:`actuator.recipes.compat`) with the one context every
+    caller shares, and raise the ``incompatible`` refusal (its ``plain`` sentence and one-click
+    remedies) when a finding blocks the run. Returns the report."""
+    from actuator.recipes.compat import check_recipe_compatibility
+
+    ctx = context if context is not None else compat_context_for(recipe, processes=processes)
+    report = check_recipe_compatibility(recipe, context=ctx)
+    parts = report.refusal_parts()
+    if parts is not None:
+        message, facts, remedies = parts
+        raise FlowError(message, code="incompatible", facts=facts, remedies=remedies)
+    return report
+
+
+def _compat_refusal_from_report(report: CompatReport) -> ActuatorRefusal:
+    """Format incompatible findings from :mod:`actuator.recipes.compat` as an actionable refusal."""
+    incompatible = report.incompatible
+    lines = ["Recipe compatibility check failed before spending compute:"]
+    remedies: list[dict[str, Any]] = []
+    for finding in incompatible:
+        remedy_text = f" Remedy: {finding.remedy}" if finding.remedy else ""
+        lines.append(f"- [{finding.code}] {finding.message}{remedy_text}")
+        if finding.remedy:
+            remedies.append({"code": finding.code, "action": finding.remedy})
+    lines.append("Nothing was run.")
+    return ActuatorRefusal(
+        "\n".join(lines),
+        code=incompatible[0].code if incompatible else "incompatible_recipe",
+        facts={"findings": [f.to_dict() for f in incompatible]},
+        remedies=tuple(remedies),
+    )
+
+
+def _compat_advisory_lines(report: CompatReport) -> list[str]:
+    """Render non-fatal ``degraded`` and ``ordered`` compatibility advisories."""
+    advisories: list[str] = []
+    for finding in (*report.degraded, *report.ordered):
+        remedy = f" Remedy: {finding.remedy}" if finding.remedy else ""
+        advisories.append(f"[{finding.level.upper()}] ({finding.code}) {finding.message}{remedy}")
+    return advisories
+
+
+def _check_compat_and_refuse(
+    recipe: ApplianceRecipe | PipelineRecipe,
+    *,
+    has_reflection_lm: bool = False,
+) -> CompatReport:
+    """Run ``check_compatibility`` against detected hardware and refuse on incompatible findings.
+
+    Also reads the ``task.toml`` files of Harbor task sets that harness rollouts will use
+    (``check_task_sets``), so ``validate``, ``--dry-run``, and ``run`` refuse a task set that
+    needs internet access or cannot be split before anything is downloaded or run.
+    """
+    from actuator.recipes.compat import check_compatibility
+    from actuator.recipes.hardware import detect
+
+    report = check_compatibility(
+        recipe,
+        hardware=detect(),
+        strict_unshipped=True,
+        has_reflection_lm=has_reflection_lm,
+        check_task_sets=True,
+    )
+    if not report.ok:
+        raise _compat_refusal_from_report(report)
+    return report
+
+
+def _compile_pipeline_step_recipe(
+    pipeline: PipelineRecipe,
+    step: StepSpec,
+    *,
+    parent_out: Path,
+    task_ids: Sequence[str] | None = None,
+    harness_patch_dir: Path | str | None = None,
+    init_adapter_path: Path | str | None = None,
+    run_id_override: str | None = None,
+    vllm_lora_name_override: str | None = None,
+) -> ApplianceRecipe:
+    """Compile one training/co-op step inside ``pipeline`` into a validated ``ApplianceRecipe``."""
+    body = pipeline.compile_step_recipe(step, parent_out=parent_out)
+    if run_id_override:
+        run_block = dict(body.get("run") or {})
+        run_block["id"] = run_id_override
+        body["run"] = run_block
+    if step.config.get("model") and "model" not in body:
+        body["model"] = str(step.config["model"])
+    for top_key in ("quantization", "lora", "lora_args", "control"):
+        if step.config.get(top_key) is not None and top_key not in body:
+            body[top_key] = step.config[top_key]
+    training_block = dict(body.get("training") or {})
+    for tr_cfg_key in (
+        "device",
+        "dtype",
+        "optim",
+        "padding_free",
+        "expandable_segments",
+        "use_liger_kernel",
+        "activation_offloading",
+        "experts_in_4bit",
+        "ple_cpu_offload",
+        "use_vllm",
+        "vllm_mode",
+        "qat_scheme",
+    ):
+        if step.config.get(tr_cfg_key) is not None and tr_cfg_key not in training_block:
+            training_block[tr_cfg_key] = step.config[tr_cfg_key]
+    cfg_engine = step.config.get("engine")
+    if (
+        isinstance(cfg_engine, str)
+        and cfg_engine in ("actuator", "trl", "unsloth", "mlx")
+        and "engine" not in training_block
+    ):
+        training_block["engine"] = cfg_engine
+    if training_block:
+        body["training"] = training_block
+
+    trainer_args = dict(body.get("trainer_args") or {})
+    if step.config.get("num_generations") is not None and "num_generations" not in trainer_args:
+        trainer_args["num_generations"] = int(step.config["num_generations"])
+    if step.config.get("loss_type") is not None and "loss_type" not in trainer_args:
+        trainer_args["loss_type"] = str(step.config["loss_type"])
+    if (
+        step.config.get("vllm_server_base_url") is not None
+        and "vllm_server_base_url" not in trainer_args
+    ):
+        trainer_args["vllm_server_base_url"] = str(step.config["vllm_server_base_url"])
+    if trainer_args:
+        body["trainer_args"] = trainer_args
+
+    transform = dict(body.get("transform") or {})
+    transform.setdefault("acl_scope", pipeline.effective_acl_scope(step))
+    cfg_dataset = step.config.get("dataset")
+    if cfg_dataset and "dataset" not in transform and "environment" not in transform:
+        ds_str = str(cfg_dataset).strip()
+        if transform.get("kind") == "grpo" and ds_str.startswith(MANAGED_ENV_PREFIXES):
+            transform["environment"] = ds_str
+        else:
+            transform["dataset"] = ds_str
+    if step.config.get("reward") is not None and "reward" not in transform:
+        transform["reward"] = str(step.config["reward"])
+    if transform.get("kind") == "grpo":
+        raw_harnesses = step.config.get("harnesses")
+        if (
+            isinstance(raw_harnesses, Sequence)
+            and not isinstance(raw_harnesses, (str, bytes))
+            and raw_harnesses
+        ):
+            cleaned_harnesses = [str(h).strip() for h in raw_harnesses if str(h).strip()]
+            if cleaned_harnesses:
+                if "harnesses" not in transform:
+                    transform["harnesses"] = cleaned_harnesses
+                if "harness" not in transform:
+                    transform["harness"] = cleaned_harnesses[0]
+        step_harness = step.config.get("harness") or pipeline.harness
+        if step_harness and "harness" not in transform:
+            transform["harness"] = str(step_harness)
+        if step.config.get("guard") is True and "guard" not in transform:
+            transform["guard"] = True
+        eff_weight = step.config.get("efficiency_weight")
+        if (
+            isinstance(eff_weight, (int, float))
+            and not isinstance(eff_weight, bool)
+            and "efficiency_weight" not in transform
+            and transform.get("harness")
+        ):
+            transform["efficiency_weight"] = float(eff_weight)
+        if (
+            step.config.get("efficiency_shaping") is True
+            or (
+                isinstance(eff_weight, (int, float))
+                and not isinstance(eff_weight, bool)
+                and eff_weight > 0
+            )
+        ) and "efficiency_shaping" not in transform:
+            transform["efficiency_shaping"] = True
+        if transform.get("harness") or transform.get("harnesses"):
+            for cfg_key, tr_key in (
+                ("execution_mode", "execution_mode"),
+                ("vllm_sleep_level", "vllm_sleep_level"),
+                ("vllm_lora_name", "vllm_lora_name"),
+                ("token_weight_mode", "token_weight_mode"),
+                ("max_concurrent_containers", "max_concurrent_containers"),
+                ("sandbox", "sandbox"),
+                ("agent_step_limit", "agent_step_limit"),
+            ):
+                val = step.config.get(cfg_key)
+                if val is not None and tr_key not in transform:
+                    transform[tr_key] = val
+            timeout_val = step.config.get("agent_timeout_sec", step.config.get("timeout_sec"))
+            if timeout_val is not None and "agent_timeout_sec" not in transform:
+                transform["agent_timeout_sec"] = float(timeout_val)
+            raw_plugins = step.config.get("guard_plugins")
+            if raw_plugins and "guard_plugins" not in transform:
+                if isinstance(raw_plugins, str):
+                    transform["guard_plugins"] = [
+                        p.strip() for p in raw_plugins.split(",") if p.strip()
+                    ]
+                elif isinstance(raw_plugins, Sequence):
+                    transform["guard_plugins"] = [
+                        str(p).strip() for p in raw_plugins if str(p).strip()
+                    ]
+            raw_allow_env = step.config.get("allow_task_env")
+            if raw_allow_env and "allow_task_env" not in transform:
+                if isinstance(raw_allow_env, str):
+                    transform["allow_task_env"] = [
+                        k.strip() for k in raw_allow_env.split(",") if k.strip()
+                    ]
+                elif isinstance(raw_allow_env, Sequence):
+                    transform["allow_task_env"] = [
+                        str(k).strip() for k in raw_allow_env if str(k).strip()
+                    ]
+            eff_patch = harness_patch_dir or step.config.get("harness_patch_dir")
+            if eff_patch is not None:
+                transform["harness_patch_dir"] = str(eff_patch)
+            eff_init = (
+                init_adapter_path
+                or step.config.get("init_adapter_path")
+                or step.config.get("init_adapter")
+            )
+            if eff_init is not None:
+                transform["init_adapter_path"] = str(eff_init)
+            if vllm_lora_name_override is not None and str(vllm_lora_name_override).strip():
+                transform["vllm_lora_name"] = str(vllm_lora_name_override).strip()
+            if task_ids is not None:
+                cleaned_ids = [str(tid).strip() for tid in task_ids if str(tid).strip()]
+                if cleaned_ids:
+                    transform["task_ids"] = cleaned_ids
+    body["transform"] = transform
+    return parse_recipe(body, source=f"{pipeline.source}:{step.id}")
+def validate_document(
+    recipe: ApplianceRecipe | PipelineRecipe,
+    *,
+    processes: int | None = None,
+    has_reflection_lm: bool = False,
+) -> tuple[ApplianceRecipe | PipelineRecipe, ValidationReport]:
     """Validate *recipe* before spending compute. Returns ``(recipe, ValidationReport)``."""
+    if isinstance(recipe, PipelineRecipe):
+        _, compat_report, _ = _refuse_before_spending_with_compat(
+            recipe,
+            processes=processes,
+            has_reflection_lm=has_reflection_lm,
+        )
+        warnings = _compat_advisory_lines(compat_report)
+        return recipe, ValidationReport(ok=True, warnings=tuple(warnings))
+
     if recipe.transform.dataset is not None:
         local_dataset_path(recipe.transform.dataset)
-    refuse_before_spending(recipe, processes=processes)
+    recipe_compat_warnings, compat_report, rl_compat_report = _refuse_before_spending_with_compat(
+        recipe,
+        processes=processes,
+        has_reflection_lm=has_reflection_lm,
+    )
     plan_held_out(recipe, read_hub=False)
     for name in dict.fromkeys(recipe.probes):
         if is_pack(name):
             load_pack(name)
-    warnings: list[str] = []
-    warnings.extend(_check_recipe_compat(recipe))
+    rl_notes = rl_compat_report.notes() if rl_compat_report is not None else ()
+    warnings: list[str] = list(dict.fromkeys([*rl_notes, *recipe_compat_warnings]))
     if _engine(recipe) == "mlx":
         from actuator.adapters.mlx import mlx_key_notes
 
         warnings.extend(mlx_key_notes(recipe))
-    return recipe, ValidationReport(ok=True, warnings=tuple(warnings))
+    warnings.extend(w for w in _compat_advisory_lines(compat_report) if w not in warnings)
+    return recipe, ValidationReport(
+        ok=True,
+        warnings=tuple(warnings),
+        compatibility=rl_compat_report.to_dict() if rl_compat_report is not None else None,
+    )
 
 
 def refuse_before_spending(
-    recipe: ApplianceRecipe,
+    recipe: ApplianceRecipe | PipelineRecipe,
     *,
     processes: int | None = None,
+    has_reflection_lm: bool = False,
+    harness_versions: Mapping[str, str] | None = None,
 ) -> None:
-    """Check every refusal knowable from *recipe* and local inputs before loading models."""
+    """Check every refusal knowable from *recipe* and local inputs before loading models.
+
+    ``harness_versions`` are the pins of the pipeline a single-stage *recipe* was compiled from
+    (a pipeline's own are its ``harness_versions``)."""
+    _refuse_before_spending_with_compat(
+        recipe,
+        processes=processes,
+        has_reflection_lm=has_reflection_lm,
+        harness_versions=harness_versions,
+    )
+
+
+def _refuse_before_spending_with_compat(
+    recipe: ApplianceRecipe | PipelineRecipe,
+    *,
+    processes: int | None = None,
+    has_reflection_lm: bool = False,
+    harness_versions: Mapping[str, str] | None = None,
+) -> tuple[list[str], CompatReport, Any]:
+    """Run all pre-spend refusal checks once and return ``(recipe_compat_warnings, compat_report, rl_compat_report)``."""
     # Accept a wrapper with `.recipe` attribute if passed by older callers.
-    if not isinstance(recipe, ApplianceRecipe) and hasattr(recipe, "recipe"):
+    if not isinstance(recipe, (ApplianceRecipe, PipelineRecipe)) and hasattr(recipe, "recipe"):
         recipe = recipe.recipe
+
+    # Agent tasks where Actuator does not run their containers: said first, as nothing else
+    # about the recipe can make them run here.
+    from actuator.recipes.stages import agent_tasks_refusal
+
+    platform_refusal = agent_tasks_refusal(recipe)
+    if platform_refusal is not None:
+        raise platform_refusal
+
+    if isinstance(recipe, PipelineRecipe):
+        if recipe.model is not None:
+            hub_source(recipe.model)
+        from actuator.recipes.hardware import hardware_recipe_refusal
+
+        hw_refusal = hardware_recipe_refusal(recipe)
+        if hw_refusal is not None:
+            raise hw_refusal
+        # Known from the recipe alone, so before the compatibility check reads any task set.
+        _refuse_unpinned_harnesses(recipe, list(recipe.enabled_steps()))
+        compat_report = _check_compat_and_refuse(recipe, has_reflection_lm=has_reflection_lm)
+        parent_out = Path(recipe.report)
+        for step in recipe.enabled_steps():
+            if step.recipe and (step.kind in TRAINING_RECIPE_KINDS or step.kind == "coopt"):
+                step_recipe = _compile_pipeline_step_recipe(recipe, step, parent_out=parent_out)
+                refuse_before_spending(
+                    step_recipe,
+                    processes=processes,
+                    has_reflection_lm=has_reflection_lm,
+                    harness_versions=recipe.harness_versions,
+                )
+        return [], compat_report, None
 
     for name in (
         recipe.model,
@@ -898,13 +1287,25 @@ def refuse_before_spending(
 
     _refuse_unmeasurable_checks(recipe)
     _refuse_unrunnable_document(recipe, processes)
+    rl_compat_report = refuse_incompatible(recipe, processes=processes)
+    for harness_name in dict.fromkeys(
+        (*((recipe.transform.harness,) if recipe.transform.harness else ()), *recipe.transform.harnesses)
+    ):
+        reason = harness_runnable_refusal(
+            str(harness_name), (harness_versions or {}).get(str(harness_name))
+        )
+        if reason is not None:
+            raise ActuatorRefusal(
+                f"{reason} Nothing was run.", code="refused", facts={"harness": str(harness_name)}
+            )
     from actuator.recipes.hardware import hardware_recipe_refusal
 
     hw_refusal = hardware_recipe_refusal(recipe)
     if hw_refusal is not None:
         raise hw_refusal
     _refuse_unrun_on_mac(recipe)
-    _check_recipe_compat(recipe)
+    recipe_compat_warnings = _check_recipe_compat(recipe)
+    compat_report = _check_compat_and_refuse(recipe, has_reflection_lm=has_reflection_lm)
 
     transform = recipe.transform
     path = None
@@ -922,6 +1323,7 @@ def refuse_before_spending(
         and ctrl.preserve.replay_dataset
     ):
         local_dataset_path(ctrl.preserve.replay_dataset)
+    return recipe_compat_warnings, compat_report, rl_compat_report
 
 
 def _check_recipe_compat(recipe: ApplianceRecipe) -> list[str]:
@@ -995,6 +1397,24 @@ def mac_cannot(recipe: ApplianceRecipe) -> list[tuple[str, str, str, str]]:
         key = "training.early_stopping_patience"
         shown = f"{key}: {settings.early_stopping_patience}"
         asked.append((MLX_CANNOT["early_stopping_patience"], shown, "remove", key))
+    # mlx-lm-lora's GRPO adds transform.reward's functions together, scales them within each
+    # group and takes no teacher (adapters.mlx.mlx_rewards): how scores are combined, limited
+    # or scaled otherwise, or a teacher's guidance, is made by the general engine alone.
+    transform = recipe.transform
+    if transform.kind == "grpo":
+        if transform.reward_combinator:
+            key = "transform.reward_combinator"
+            asked.append(("combine the scores the way you chose", key, "remove", key))
+        if transform.rubric_mode == "veto":
+            key = "transform.rubric_mode"
+            asked.append(("let a judge only take points away", f"{key}: veto", "remove", key))
+        if transform.reward_normalization not in (None, "group"):
+            key = "transform.reward_normalization"
+            shown = f"{key}: {transform.reward_normalization}"
+            asked.append(("scale the rewards other than within each group", shown, "remove", key))
+        if transform.teacher_model and (transform.teacher_weight or 0.0) > 0.0:
+            key = "transform.teacher_model"
+            asked.append(("take guidance from a teacher model", key, "remove", key))
     return asked
 
 
@@ -1428,7 +1848,12 @@ def _effective_reward(recipe: ApplianceRecipe) -> str | None:
         if not reward_spec:
             return env_part
         entries = [entry.strip() for entry in str(reward_spec).split(",") if entry.strip()]
-        if any(entry == env_part or entry.startswith(f"{env_part}:") for entry in entries):
+        if any(
+            entry == env_part
+            or entry.startswith(f"{env_part}:")
+            or entry.startswith(f"{env_part}=")
+            for entry in entries
+        ):
             return str(reward_spec)
         return f"{env_part},{reward_spec}"
     return reward_spec
@@ -1567,7 +1992,13 @@ def plan_held_out(recipe: ApplianceRecipe, *, read_hub: bool = True) -> HeldOut 
             "back. Switch one of them off. Nothing was run."
         )
     checks = recipe.eval_mode != "none"
-    writes = _engine(recipe) == "mlx" or bool(recipe.transform.system_prompt)
+    pre = recipe.pre_flight
+    writes = (
+        _engine(recipe) == "mlx"
+        or bool(recipe.transform.system_prompt)
+        # the run's first step reads its training rows from the split (pre_flight)
+        or (pre is not None and (pre.check_env or pre.filter_pass_rate is not None))
+    )
     local = local_dataset_path(dataset)
     if not checks and not writes:
         if local is not None and local.is_file():
@@ -1960,13 +2391,15 @@ def write_held_out(
 ) -> tuple[ApplianceRecipe, str | None]:
     """Write ``held`` (:func:`plan_held_out`) as the data step's split in ``run_dir/data`` and
     return the recipe that trains on its training part, with the advisory; the recipe as it is
-    where nothing is written. A deferred plan is read and cut first."""
+    where nothing is written. A deferred plan is read and cut first. Then the run's first step
+    (:func:`pre_flight`), where the recipe asks for it: here, so every route (one process or
+    several) checks the environment and chooses its examples before anything loads to train."""
     if held is not None and held.deferred:
         held = plan_held_out(recipe)
     if held is None:
-        return recipe, None
+        return pre_flight(recipe, run_dir, processes=processes), None
     if not held.write or held.rows is None:
-        return recipe, held.advisory
+        return pre_flight(recipe, run_dir, processes=processes), held.advisory
     from actuator.data.rows import write_split
 
     folder = Path(run_dir) / "data"
@@ -1979,7 +2412,390 @@ def write_held_out(
         fractions=dict(held.fractions or {}),
         system_prompt=recipe.transform.system_prompt,
     )
-    return with_split(recipe, folder / "train.jsonl", processes=processes), held.advisory
+    recipe = with_split(recipe, folder / "train.jsonl", processes=processes)
+    return pre_flight(recipe, run_dir, processes=processes, fresh=True), held.advisory
+
+
+PRE_FLIGHT_FILE = "pre_flight.json"
+"""What the run's first step found (:func:`pre_flight`), in the run's folder: the environment
+check's report and the record of the examples kept; the receipt carries it."""
+
+PRE_FLIGHT_SCHEMA = "actuator.pre-flight/v1"
+UNFILTERED_TRAIN = "train.unfiltered.jsonl"
+"""The training part as written, beside the kept rows (``train.jsonl``) a run's example choice
+(``pre_flight.filter_pass_rate``) trains on."""
+
+_FILTER_SETTINGS = ("model", "reward", "env", "samples", "min_pass", "max_pass", "max_new_tokens",
+                    "enable_thinking", "seed")
+
+
+def pre_flight_env_spec(recipe: ApplianceRecipe) -> str | None:
+    """The environment ``pre_flight.check_env`` checks: ``transform.environment``, else the first
+    environment entry (``env:``, ``vf:``, ``harbor:``, ``openenv:``) of ``transform.reward``."""
+    if recipe.transform.environment:
+        return str(recipe.transform.environment)
+    for entry in str(recipe.transform.reward or "").split(","):
+        head = entry.split("=", 1)[0].strip()
+        if head.startswith(MANAGED_ENV_PREFIXES):
+            return head
+    return None
+
+
+def pre_flight_notes(recipe: ApplianceRecipe, held: HeldOut | None = None) -> list[str]:
+    """The run's first step in plain sentences, for the plan and the dry run: what it checks,
+    and how many answers choosing examples costs (``held``'s training part, else the split's)."""
+    section = recipe.pre_flight
+    if section is None:
+        return []
+    said: list[str] = []
+    if section.check_env:
+        said.append(
+            f"Before training, the environment {pre_flight_env_spec(recipe)} is checked on the "
+            f"training rows; if it can be gamed or is broken, the run stops there."
+        )
+    if section.filter_pass_rate is not None:
+        low, high = section.filter_pass_rate
+        counts = held.counts() if held is not None else None
+        prompts = counts.get("train") if counts else None
+        parts = split_parts(recipe.transform.dataset) if recipe.transform.dataset else None
+        if prompts is None and parts is not None:
+            prompts = sum(1 for line in parts["train"].read_text(encoding="utf-8").splitlines() if line.strip())
+        which = f"each of the {prompts:,} training prompts" if prompts else "each training prompt"
+        cost = f" (about {prompts * section.filter_samples:,} answers)" if prompts else ""
+        said.append(
+            f"Before training, {which} is answered {section.filter_samples} times by "
+            f"{recipe.model}{cost}, and only those it solves {low:g} to {high:g} of the time "
+            f"are trained on."
+        )
+    return said
+
+
+def _local_reward(spec: str | None) -> str | None:
+    """``spec`` without its entries that call a judge outside this computer (``judge:``,
+    ``rubric:``), which choosing examples never pays for; ``None`` where nothing is left."""
+    kept = [
+        entry.strip()
+        for entry in str(spec or "").split(",")
+        if entry.strip() and not entry.strip().lower().startswith(("judge:", "rubric:"))
+    ]
+    return ",".join(kept) or None
+
+
+def _jsonl_rows(path: Path) -> list[Any]:
+    return [
+        json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+
+
+def _file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def pre_flight(
+    recipe: ApplianceRecipe,
+    run_dir: Path,
+    *,
+    processes: int | None = None,
+    fresh: bool = False,
+) -> ApplianceRecipe:
+    """The run's first step, before anything loads to train (``pre_flight`` in the recipe):
+    the environment check (``check_env``: the environment's scoring tried on the person's own
+    training rows, refused where it can be gamed or is broken), then the choice of examples
+    (``filter_pass_rate``: each training prompt answered ``filter_samples`` times by the run's
+    own model and scored by its own environment and reward; the prompts whose pass rate is in
+    the band are kept, written as ``run_dir/data/train.jsonl`` beside the rows as written,
+    :data:`UNFILTERED_TRAIN`, and the record, ``train.jsonl.filter.json``). The model is freed
+    before training loads it. What each found is written to ``run_dir/pre_flight.json``.
+    ``fresh``: the split was written by this run just now, so its training part is the source.
+    Returns the recipe that trains on the kept rows (``budget.epochs`` counted over them)."""
+    section = recipe.pre_flight
+    if section is None or (not section.check_env and section.filter_pass_rate is None):
+        return recipe
+    run_dir = Path(run_dir)
+    record: dict[str, Any] = {"schema": PRE_FLIGHT_SCHEMA}
+    parts = split_parts(recipe.transform.dataset) if recipe.transform.dataset else None
+    if parts is not None and fresh is False and section.filter_pass_rate is not None:
+        unfiltered = parts["train"].parent / UNFILTERED_TRAIN
+        source = unfiltered if _kept_rows_file(parts["train"]) else parts["train"]
+    else:
+        source = parts["train"] if parts is not None else None
+    if section.check_env:
+        record["env_check"] = _check_environment(
+            recipe,
+            train_rows=_jsonl_rows(source) if source is not None else None,
+            eval_rows=_jsonl_rows(parts["unseen"]) if parts is not None else None,
+            run_dir=run_dir,
+            record=record,
+        )
+        _write_pre_flight(run_dir, record)
+    if section.filter_pass_rate is not None:
+        if parts is None or source is None:
+            raise FlowError(
+                "pre_flight.filter_pass_rate chooses training prompts from the run's own data, and "
+                "this run has no rows written to choose from. Name a file of prompts in "
+                "transform.dataset. Nothing was run."
+            )
+        recipe, record["filter"] = _filter_examples(
+            recipe, parts, source, run_dir, processes=processes
+        )
+        _write_pre_flight(run_dir, record)
+    return recipe
+
+
+def _write_pre_flight(run_dir: Path, record: Mapping[str, Any]) -> None:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / PRE_FLIGHT_FILE).write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
+
+
+def _kept_rows_file(train: Path) -> bool:
+    """Whether ``train`` is the kept rows of an earlier example choice (its record's digest),
+    with the rows as written beside it."""
+    from actuator.data.generate import filter_record
+
+    try:
+        kept = json.loads(filter_record(train).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(kept, dict)
+        and (train.parent / UNFILTERED_TRAIN).is_file()
+        and kept.get("kept_sha256") == _file_sha256(train)
+    )
+
+
+def check_environment(
+    spec: str,
+    *,
+    tasks: Sequence[Any] | None = None,
+    train_rows: Sequence[Any] | None = None,
+    eval_rows: Sequence[Any] | None = None,
+    max_tasks: int = 8,
+    run_cheat_probes: bool = True,
+) -> Any:
+    """The environment check of ``spec`` (``probes.integrity.run_env_integrity_check``), the
+    environment loaded, checked and closed; an OpenEnv server out of reach is refused in plain
+    words, not reported as a crash. ``actuator env check`` and ``pre_flight.check_env`` both
+    call it."""
+    from actuator.adapters.trl.openenv import OpenEnvError
+    from actuator.probes.envs import load_environment
+    from actuator.probes.integrity import run_env_integrity_check
+
+    env = None
+    try:
+        env = load_environment(spec)
+        return run_env_integrity_check(
+            env,
+            tasks=tasks,
+            train_rows=train_rows,
+            eval_rows=eval_rows,
+            max_tasks=max_tasks,
+            run_cheat_probes=run_cheat_probes,
+        )
+    except OpenEnvError as exc:
+        raise FlowError(
+            f"Could not reach the environment {spec}: {exc}. Check its address and that its "
+            f"server is running. Nothing was checked."
+        ) from None
+    finally:
+        close = getattr(env, "close", None)
+        if callable(close):
+            with contextlib.suppress(Exception):
+                close()
+
+
+def _check_environment(
+    recipe: ApplianceRecipe,
+    *,
+    train_rows: Sequence[Any] | None,
+    eval_rows: Sequence[Any] | None,
+    run_dir: Path,
+    record: dict[str, Any],
+) -> dict[str, Any]:
+    """``pre_flight.check_env``: the environment's scoring tried before anything loads to train,
+    on the person's training rows as its tasks (its own tasks where the run has no rows), with
+    the training rows checked against the held-back ones by the data step's own contamination
+    rule. A check that finds it can be gamed or broken refuses the run, its report written first."""
+    spec = pre_flight_env_spec(recipe)
+    if spec is None:
+        raise FlowError(
+            "pre_flight.check_env checks the environment that scores the answers, and this "
+            "recipe names none (transform.environment, or an env: entry in transform.reward). "
+            "Name one, or remove pre_flight.check_env. Nothing was run."
+        )
+    report = check_environment(
+        spec,
+        tasks=list(train_rows) if train_rows else None,
+        train_rows=train_rows,
+        eval_rows=eval_rows,
+    )
+    said = {"environment": spec, **report.to_dict()}
+    if not report.passed:
+        record["env_check"] = said
+        _write_pre_flight(run_dir, record)
+        lines = "\n".join(f"  {line}" for line in report.summary)
+        raise FlowError(
+            f"pre_flight.check_env: the check of {spec} says {report.verdict}.\n{lines}\n"
+            f"Fix the environment's scoring, or remove pre_flight.check_env to train anyway. "
+            f"Nothing was trained; the full report is in {run_dir / PRE_FLIGHT_FILE}.",
+            facts={"environment": spec, "verdict": report.verdict},
+        )
+    return said
+
+
+def _filter_examples(
+    recipe: ApplianceRecipe,
+    parts: Mapping[str, Path],
+    source: Path,
+    run_dir: Path,
+    *,
+    processes: int | None,
+) -> tuple[ApplianceRecipe, dict[str, Any]]:
+    """``pre_flight.filter_pass_rate``: the training prompts the run's own model solves at a
+    rate inside the band, kept as ``run_dir/data/train.jsonl``. A split the recipe names outside
+    the run's folder is copied in first (the person's files are never written); the rows as
+    written stay beside the kept ones (:data:`UNFILTERED_TRAIN`). Kept rows of an earlier choice
+    with the same settings are used again (``actuator resume``)."""
+    from actuator.data.generate import FILTER_TOKENS, filter_record
+
+    section = recipe.pre_flight
+    assert section is not None and section.filter_pass_rate is not None
+    low, high = section.filter_pass_rate
+    settings = recipe.trainer_settings
+    folder = run_dir / "data"
+    folder.mkdir(parents=True, exist_ok=True)
+    train = folder / "train.jsonl"
+    unfiltered = folder / UNFILTERED_TRAIN
+    if Path(parts["train"]).parent.resolve() != folder.resolve():
+        for name, path in parts.items():
+            if name != "train":
+                shutil.copy2(path, folder / f"{name}.jsonl")
+        shutil.copy2(Path(parts["train"]).parent / "split.json", folder / "split.json")
+        shutil.copy2(source, unfiltered)
+        train.unlink(missing_ok=True)
+    elif source.resolve() == train.resolve():
+        train.replace(unfiltered)
+    wanted = {
+        "model": recipe.model,
+        "reward": _local_reward(recipe.transform.reward),
+        "env": recipe.transform.environment,
+        "samples": section.filter_samples,
+        "min_pass": low,
+        "max_pass": high,
+        "max_new_tokens": settings.max_length or FILTER_TOKENS,
+        "enable_thinking": settings.enable_thinking,
+        "seed": recipe.run.seed,
+    }
+    kept_file = filter_record(train)
+    try:
+        earlier = json.loads(kept_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        earlier = None
+    if (
+        isinstance(earlier, dict)
+        and train.is_file()
+        and earlier.get("kept_sha256") == _file_sha256(train)
+        and earlier.get("source_sha256") == _file_sha256(unfiltered)
+        and all(earlier.get(key) == wanted[key] for key in _FILTER_SETTINGS)
+    ):
+        print(
+            f"Examples: using the {earlier.get('kept')} of {earlier.get('of')} chosen before "
+            f"with these settings.",
+            flush=True,
+        )
+        return with_split(recipe, train, processes=processes), {**earlier, "reused": True}
+    train.unlink(missing_ok=True)
+    kept_file.unlink(missing_ok=True)
+    if wanted["reward"] is None and wanted["env"] is None:
+        raise FlowError(
+            "pre_flight.filter_pass_rate scores each answer on this computer, and the recipe's "
+            "only scoring calls a judge outside it, which choosing examples does not pay for. "
+            "Add an environment or a reward that runs here, or remove "
+            "pre_flight.filter_pass_rate. Nothing was run."
+        )
+    print(
+        f"Examples: answering each training prompt {section.filter_samples} times with "
+        f"{recipe.model} to keep those it solves {low:g} to {high:g} of the time ...",
+        flush=True,
+    )
+    # In a process of its own, which hands every byte of GPU memory back as it exits, before
+    # the training or the measuring process loads the model again.
+    spec_file, outcome_file = folder / ".filter-spec.json", folder / ".filter-outcome.json"
+    outcome_file.unlink(missing_ok=True)
+    spec_file.write_text(
+        json.dumps(
+            {
+                "data": str(unfiltered),
+                "outcome": str(outcome_file),
+                "model": recipe.model,
+                "reward": wanted["reward"],
+                "env": wanted["env"],
+                "samples": section.filter_samples,
+                "out": str(train),
+                "min_pass": low,
+                "max_pass": high,
+                "enable_thinking": settings.enable_thinking,
+                "max_new_tokens": wanted["max_new_tokens"],
+                "max_length": settings.max_length,
+                "seed": recipe.run.seed,
+                "quantization": recipe.quantization,
+                "batch_size": recipe.evaluation.batch if recipe.evaluation is not None else None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    child = subprocess.run(
+        [sys.executable, "-m", "actuator.data.generate", str(spec_file)],
+        stdin=subprocess.DEVNULL,
+        env={
+            key: value
+            for key, value in os.environ.items()
+            if key not in _DISTRIBUTED_ENVIRONMENT and not key.startswith(_DISTRIBUTED_PREFIXES)
+        },
+        check=False,
+    )
+    try:
+        outcome = json.loads(outcome_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        outcome = None
+    finally:
+        spec_file.unlink(missing_ok=True)
+        outcome_file.unlink(missing_ok=True)
+    if not isinstance(outcome, dict):
+        ended = (
+            f"was stopped from outside it (signal {-child.returncode}; most often the computer "
+            f"ran out of memory)"
+            if child.returncode < 0
+            else f"ended with an error (exit {child.returncode}); its output is above"
+        )
+        raise ActuatorDefect(f"Choosing the examples (pre_flight.filter_pass_rate) {ended}.")
+    if "refused" in outcome:
+        record = outcome.get("refusal") or {}
+        advice = (
+            " Widen the band, or remove pre_flight.filter_pass_rate to train on every prompt."
+            if outcome.get("data")
+            else ""
+        )
+        raise FlowError(
+            f"pre_flight.filter_pass_rate: {str(outcome['refused']).rstrip('.')}.{advice} "
+            f"Nothing was trained.",
+            code=record.get("code"),
+            facts=record.get("facts"),
+            remedies=record.get("remedies", ()),
+        )
+    kept = outcome["record"]
+    kept = {
+        **kept,
+        "source_sha256": _file_sha256(unfiltered),
+        "kept_sha256": _file_sha256(train),
+    }
+    kept_file.write_text(json.dumps(kept, indent=1) + "\n", encoding="utf-8")
+    print(
+        f"Examples: kept {kept['kept']:,} of {kept['of']:,} prompts (left out: never solved "
+        f"{kept['dropped_all_fail']:,}, always solved {kept['dropped_all_pass']:,}, solved at "
+        f"another rate {kept['dropped_out_of_band']:,}, not scored {kept['dropped_unscored']:,}).",
+        flush=True,
+    )
+    return with_split(recipe, train, processes=processes), kept
 
 
 def with_split(
@@ -2509,6 +3325,10 @@ def reference_was_cached() -> bool:
     return bool(_PREPARED) and _PREPARED[-1].name == "baseline" and _PREPARED[-1].status == "cached"
 
 
+def _heldout_reward_spec(recipe: ApplianceRecipe) -> str | None:
+    return _effective_reward(recipe)
+
+
 def _reference(
     recipe: ApplianceRecipe,
     packs: Mapping[str, ProbePack],
@@ -2516,7 +3336,7 @@ def _reference(
     measured: dict[str, Any],
     **fields: Any,
 ) -> Reference:
-    scores, heldout = _scored(_effective_reward(recipe), packs, scorers, measured)
+    scores, heldout = _scored(_heldout_reward_spec(recipe), packs, scorers, measured)
     broken = (
         0
         if heldout is None
@@ -2573,8 +3393,20 @@ def _scored(
         values = [sum(group) / samples for group in groups]
         passes = heldout_check.pass_at_k(groups)
     answers_eos = tuple(bool(x) for x in (raw.get("answers_eos") or ()))
+    completions = (
+        tuple(str(text) for text in raw.get("completions") or ())
+        if raw["metric"] == "reward"
+        else ()
+    )
     return scores, HeldoutScore(
-        raw["metric"], tuple(values), tuple(raw.get("answers") or ()), passes, answers_eos
+        raw["metric"],
+        tuple(values),
+        tuple(raw.get("answers") or ()),
+        passes,
+        answers_eos,
+        completions,
+        answer_tokens=tuple(raw.get("tokens") or ()),
+        answer_bytes=tuple(raw.get("bytes") or ()),
     )
 
 
@@ -3026,7 +3858,7 @@ def early_stopped(recipe: ApplianceRecipe) -> ApplianceRecipe:
 
 
 def run_pipeline(
-    recipe: ApplianceRecipe | str | Path,
+    recipe: ApplianceRecipe | PipelineRecipe | str | Path,
     *,
     out_dir: str | Path | None = None,
     overwrite: bool = False,
@@ -3051,11 +3883,23 @@ def run_pipeline(
     fresh-process exact-artifact certification. ``eval_mode="none"`` trains on 100% of
     rows without evaluation overhead. ``dry_run=True`` validates without writing files.
 
+    When passed a multi-step :class:`PipelineRecipe` (or path declaring ``steps:``),
+    delegates to :func:`run_pipeline_recipe`.
+
     The examples the run holds back are ``held``, the plan its caller made
     (:func:`plan_held_out`, ``None`` where it writes nothing; made here when not given), written
     into the run's folder before anything else is (:func:`write_held_out`).
     """
-    loaded = load_recipe(recipe) if isinstance(recipe, (str, Path)) else recipe
+    loaded = load_recipe_or_pipeline(recipe) if isinstance(recipe, (str, Path)) else recipe
+    if isinstance(loaded, PipelineRecipe):
+        return run_pipeline_recipe(
+            loaded,
+            out_dir=out_dir,
+            overwrite=overwrite,
+            dry_run=dry_run,
+            verbose=verbose,
+            new_run_id=new_run_id,
+        )
     active = _apply_overrides(
         loaded,
         eval_mode=eval_mode,
@@ -3085,6 +3929,26 @@ def run_pipeline(
             receipt=None,
         )
 
+    from actuator.recipes.stages import AGENT_TASKS_PLATFORM_CODE, runs_agent_tasks
+
+    if runs_agent_tasks(active):
+        from actuator.harness.contracts import (
+            DOCKER_UNAVAILABLE_CODE,
+            container_runs_refusal,
+            container_runtime_refusal,
+        )
+
+        platform_reason = container_runs_refusal()
+        if platform_reason is not None:
+            raise ActuatorRefusal(
+                f"{platform_reason} Nothing was run.", code=AGENT_TASKS_PLATFORM_CODE
+            )
+        runtime_reason = container_runtime_refusal()
+        if runtime_reason is not None:
+            raise ActuatorRefusal(
+                f"{runtime_reason} Nothing was run.", code=DOCKER_UNAVAILABLE_CODE
+            )
+
     if active.transform.kind == "es":
         _refuse_unavailable_es(active)
     elif active.transform.backend == "trl" and _engine(active) != "mlx":
@@ -3092,7 +3956,10 @@ def run_pipeline(
 
         refuse_unavailable(active)
 
-    if held is not None and (held.rows is not None or held.deferred):
+    pre = active.pre_flight
+    if (held is not None and (held.rows is not None or held.deferred)) or (
+        pre is not None and (pre.check_env or pre.filter_pass_rate is not None)
+    ):
         refuse_claimed(planned_dir, overwrite=overwrite)  # before its folder is written to
     active, advisory = write_held_out(active, held, planned_dir)
     _ADVISED[:] = [advisory]
@@ -3111,9 +3978,17 @@ def run_pipeline(
     (run_dir / PHASES_FILE).write_text("", encoding="utf-8")
 
     if active.eval_mode == "none":
-        return _run_no_eval_pipeline(active, run_dir=run_dir, verbose=verbose)
+        return _run_no_eval_pipeline(
+            active,
+            run_dir=run_dir,
+            verbose=verbose,
+        )
 
-    return _run_fast_pipeline(active, run_dir=run_dir, verbose=verbose)
+    return _run_fast_pipeline(
+        active,
+        run_dir=run_dir,
+        verbose=verbose,
+    )
 
 
 def _load_es_rows(
@@ -4025,7 +4900,10 @@ def _run_fast_es(
 
 
 def _run_no_eval_pipeline(
-    recipe: ApplianceRecipe, *, run_dir: Path, verbose: bool
+    recipe: ApplianceRecipe,
+    *,
+    run_dir: Path,
+    verbose: bool,
 ) -> PipelineResult:
     """``eval_mode == 'none'``: 100% of user data trains, no split/eval overhead."""
     if recipe.transform.kind == "es":
@@ -4091,6 +4969,7 @@ def _run_no_eval_pipeline(
         export=export,
         training=training,
         data=_data_block(recipe),
+        pre_flight=_pre_flight_record(recipe, run_dir),
         control_summary=control_summary,
     )
     document["eval_mode"] = "none"
@@ -4134,6 +5013,11 @@ def _mlx_heldout_score(
         answers=tuple(raw.get("answers") or ()),
         passes=passes,
         answers_eos=answers_eos,
+        completions=(
+            tuple(str(text) for text in raw.get("completions") or ())
+            if metric == "reward"
+            else ()
+        ),
     )
 
 
@@ -4180,8 +5064,9 @@ def _run_fast_mlx(
             recipe.model, heldout_plan, trained_model=staged.path
         )
         _phase(run_dir, "measure_trained", "done")
-        baseline_heldout = _mlx_heldout_score(_effective_reward(recipe), heldout_plan, base_raw)
-        trained_heldout = _mlx_heldout_score(_effective_reward(recipe), heldout_plan, trained_raw)
+        heldout_reward = _heldout_reward_spec(recipe)
+        baseline_heldout = _mlx_heldout_score(heldout_reward, heldout_plan, base_raw)
+        trained_heldout = _mlx_heldout_score(heldout_reward, heldout_plan, trained_raw)
         pairs[HELDOUT] = (baseline_heldout, trained_heldout)
         numerics = dict(trained_raw.get("numerics") or numerics)
         stages.append(
@@ -4213,6 +5098,10 @@ def _run_fast_mlx(
             alpha=gate.alpha,
         )
     )
+    if heldout_block is not None:  # every answer, for `actuator eval RUN --regrade`
+        heldout_check.save_heldout_traces(
+            run_dir, heldout_plan, baseline_heldout, trained_heldout
+        )
     if heldout_block is not None:
         # Which two models were scored (the estimate counts them: memory.Estimate.after).
         stored = (base_raw.get("numerics") or {}).get("dtype")
@@ -4246,6 +5135,21 @@ def _run_fast_mlx(
     _phase(run_dir, "export", "done")
     stages.append(StageRecord("export + ship-gate", gate.status, 0.0, gate.reason))
 
+    from actuator.adapters.trl.appliance import (
+        _run_trajectory_integrity_audit,
+        heldout_bits_per_byte,
+    )
+
+    bits_per_byte = heldout_bits_per_byte(baseline_heldout, trained_heldout)
+    wants_audit = bool(
+        recipe.integrity_audit or (recipe.eval is not None and recipe.eval.integrity_audit)
+    )
+    integrity_audit = (
+        _run_trajectory_integrity_audit(heldout_plan, trained_heldout, run_dir)
+        if wants_audit and recipe.transform.kind == "grpo"
+        else None
+    )
+
     evidence = _fast_evidence(
         run_dir,
         gate=gate,
@@ -4264,7 +5168,10 @@ def _run_fast_mlx(
         training=training,
         heldout=heldout_block,
         data=_data_block(recipe, advisory=split_advisory),
+        pre_flight=_pre_flight_record(recipe, run_dir),
         judge=judge_block,
+        bits_per_byte=bits_per_byte,
+        integrity_audit=integrity_audit,
     )
     document["eval_mode"] = "fast"
     receipt_path = write_receipt(run_dir, document)
@@ -4283,7 +5190,10 @@ def _run_fast_mlx(
 
 
 def _run_fast_pipeline(
-    recipe: ApplianceRecipe, *, run_dir: Path, verbose: bool
+    recipe: ApplianceRecipe,
+    *,
+    run_dir: Path,
+    verbose: bool,
 ) -> PipelineResult:
     """``eval_mode == 'fast'``: unified 1-process train + in-process Verdict, on the split
     :func:`run_pipeline` wrote."""
@@ -4411,6 +5321,10 @@ def _run_fast_pipeline(
             alpha=gate.alpha,
         )
     )
+    if heldout_block is not None:  # every answer, for `actuator eval RUN --regrade`
+        heldout_check.save_heldout_traces(
+            run_dir, heldout_plan, baseline_heldout, trained_heldout
+        )
     training_quant = (outcome.get("training") or {}).get("quantization")
     prequant_4bit = isinstance(training_quant, Mapping) and bool(
         training_quant.get("load_in_4bit")
@@ -4528,6 +5442,7 @@ def _run_fast_pipeline(
         training=outcome.get("training"),
         heldout=heldout_block,
         data=_data_block(recipe, advisory=split_advisory),
+        pre_flight=_pre_flight_record(recipe, run_dir),
         refusals=_refusals_block(baseline_scores, trained_scores),
         control_summary=outcome.get("control_summary"),
         canary=canary_cmp.as_dict() if canary_cmp is not None else None,
@@ -4548,6 +5463,8 @@ def _run_fast_pipeline(
         judged_precision=judged_precision,
         export_precision=export_precision,
         judged_model_note=judged_model_note,
+        bits_per_byte=outcome.get("bits_per_byte"),
+        integrity_audit=outcome.get("integrity_audit"),
     )
     document["eval_mode"] = "fast"
     receipt_path = write_receipt(run_dir, document)
@@ -4677,7 +5594,17 @@ def run_recipe(args: Any) -> int:
                 f"Run with `actuator run {args.recipe} --gpus {processes}` rather than launching "
                 f"manually so Actuator coordinates evaluation after training. Nothing was run."
             )
-        recipe = load_recipe(args.recipe)
+        recipe = load_recipe_or_pipeline(args.recipe)
+        if isinstance(recipe, PipelineRecipe):
+            result = run_pipeline_recipe(
+                recipe,
+                out_dir=getattr(args, "out", None),
+                overwrite=bool(getattr(args, "overwrite", False)),
+                dry_run=bool(getattr(args, "dry_run", False)),
+                verbose=bool(getattr(args, "verbose", False)),
+                new_run_id=getattr(args, "new_run_id", None),
+            )
+            return result.exit_code
         if stage:
             recipe = _with_handed_split(_bind_handed_off_sources(recipe))
             if recipe.transform.kind == "es":
@@ -5188,6 +6115,7 @@ def _after_training(
             export=export,
             training=training,
             data=_data_block(recipe, advisory=advisory),
+            pre_flight=_pre_flight_record(recipe, run_dir),
             control_summary=control_summary,
         )
         document["eval_mode"] = "none"
@@ -5275,7 +6203,7 @@ def _after_training(
         )
     )
 
-    final_scores, final_heldout = _scored(_effective_reward(recipe), packs, scorers, measured)
+    final_scores, final_heldout = _scored(_heldout_reward_spec(recipe), packs, scorers, measured)
     (run_dir / "final-completions.json").write_text(
         json.dumps(measured["completions"], indent=1), encoding="utf-8"
     )
@@ -5352,6 +6280,10 @@ def _after_training(
             alpha=gate.alpha,
         )
     )
+    if heldout is not None:  # every answer, for `actuator eval RUN --regrade`
+        heldout_check.save_heldout_traces(
+            run_dir, scorers["heldout"], reference.heldout, final_heldout
+        )
 
     if heldout is not None:
         # Which two models were scored, each loaded on its own in a fresh process.
@@ -5371,6 +6303,21 @@ def _after_training(
         from actuator.eval.judge_llm import evaluate_pairwise
 
         judge_block = evaluate_pairwise(heldout["examples"], judge_model).as_dict()
+
+    from actuator.adapters.trl.appliance import (
+        _run_trajectory_integrity_audit,
+        heldout_bits_per_byte,
+    )
+
+    bits_per_byte = heldout_bits_per_byte(reference.heldout, final_heldout)
+    wants_audit = bool(
+        recipe.integrity_audit or (recipe.eval is not None and recipe.eval.integrity_audit)
+    )
+    integrity_audit = (
+        _run_trajectory_integrity_audit(scorers.get("heldout"), final_heldout, run_dir)
+        if wants_audit and recipe.transform.kind == "grpo"
+        else None
+    )
 
     scored_by = {
         "original": (reference.measured.get("heldout") or {}).get("scorer"),
@@ -5400,10 +6347,13 @@ def _after_training(
         training=training,
         heldout=heldout,
         data=_data_block(recipe, advisory=advisory),
+        pre_flight=_pre_flight_record(recipe, run_dir),
         kl=(None if not kl else {**kl, "against": _declared_source(recipe, "model")}),
         refusals=_refusals_block(reference.scores, final_scores),
         control_summary=control_summary,
         judge=judge_block,
+        bits_per_byte=bits_per_byte,
+        integrity_audit=integrity_audit,
     )
     document["eval_mode"] = "strict"
     write_receipt(run_dir, document)
@@ -5437,6 +6387,19 @@ def _merge_back(recipe: ApplianceRecipe, staged: Any, run_dir: Path) -> Any:
         inspect_artifact(trained),
         exporter=f"mergekit {merge.method} onto {recipe.model} (weight {merge.weight})",
     )
+
+
+def _pre_flight_record(recipe: ApplianceRecipe, run_dir: Path) -> dict[str, Any] | None:
+    """What this run's first step wrote (:data:`PRE_FLIGHT_FILE`), for the receipt; ``None``
+    where the recipe asks for no first step (a record left by an earlier run is not this run's)."""
+    section = recipe.pre_flight
+    if section is None or (not section.check_env and section.filter_pass_rate is None):
+        return None
+    try:
+        record = json.loads((Path(run_dir) / PRE_FLIGHT_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) else None
 
 
 def _data_block(
@@ -5599,6 +6562,3696 @@ def _split_artifacts(run_dir: Path, dataset: str | None) -> list[Path]:
     files = [parts["train"].parent / "split.json", *parts.values()]
     root = run_dir.resolve()
     return files if all(path.resolve().is_relative_to(root) for path in files) else []
+
+
+# ---------------------------------------------------------------------------
+# Multi-step PipelineRecipe runner (stages.py + harness + adapters + bundle)
+# ---------------------------------------------------------------------------
+
+
+def _resolve_pipeline_task_dirs(dataset: str) -> dict[str, Path]:
+    """Resolve a ``harbor:<path-or-hub-id>`` or local directory spec to ``{task_id: task_dir}``."""
+    from actuator.adapters.trl.harbor_openenv import discover_harbor_tasks
+
+    spec = str(dataset).strip()
+    if not spec:
+        raise FlowError("Harbor task dataset specification must be non-empty.")
+    raw = spec.removeprefix("harbor:").strip()
+    local = Path(raw).expanduser()
+    if local.is_dir():
+        found = discover_harbor_tasks(local)
+        if not found:
+            raise FlowError(f"No Harbor tasks (containing task.toml) found under {local}.")
+        return {p.name: p for p in found}
+    if looks_like_local_dataset_path(raw):
+        raise FlowError(f"Harbor task directory does not exist: {local.resolve()}.")
+
+    try:
+        import huggingface_hub  # noqa: F401 - only to say plainly that it is missing
+    except ImportError as exc:
+        raise FlowError(
+            f"Downloading Hub Harbor task set {spec!r} requires huggingface_hub: {exc}"
+        ) from None
+    from actuator.harness.task_sets import fetch_hub_task_set
+
+    repo, revision = hub_source(raw)
+    snap_dir = fetch_hub_task_set(repo, revision)
+    found = discover_harbor_tasks(snap_dir)
+    if not found:
+        raise FlowError(f"No Harbor tasks (containing task.toml) found in dataset {spec!r}.")
+    return {p.name: p for p in found}
+
+
+def _bootstrap_editable_surface(
+    step_dir: Path,
+    allowlisted: Sequence[str],
+    initial_patch_dir: Path | None = None,
+) -> Path:
+    """Create a deterministic baseline editable harness workspace inside ``step_dir``."""
+    root = step_dir / "base_surface"
+    if root.exists():
+        shutil.rmtree(root)
+    if initial_patch_dir is not None and initial_patch_dir.is_dir():
+        shutil.copytree(
+            initial_patch_dir,
+            root,
+            ignore=shutil.ignore_patterns(".git", "patch.diff", "manifest.json", "patch_metadata.json"),
+        )
+        return root
+
+    root.mkdir(parents=True, exist_ok=True)
+    defaults: dict[str, str] = {
+        "system_prompt.md": (
+            "# Agent System Prompt\n\n"
+            "Solve each task accurately, inspect files before editing, and verify changes with targeted commands.\n"
+        ),
+        "skills/harness_skill.md": (
+            "# Reusable Task Skill\n\n"
+            "1. Read the repository layout and requirements carefully.\n"
+            "2. Implement minimal, well-structured changes.\n"
+            "3. Run relevant checks before finishing.\n"
+        ),
+        "tool_rules.yaml": "max_consecutive_errors: 3\nprefer_targeted_reads: true\n",
+        "compaction_config.json": json.dumps({"max_turns_before_compact": 20}, indent=2) + "\n",
+    }
+    for rel, content in defaults.items():
+        if any(rel == entry or rel.startswith(entry.rstrip("/") + "/") for entry in allowlisted):
+            target = root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+    return root
+
+
+_PIPELINE_STEPS_FILE = "pipeline_steps.json"
+_STOP_SENTINEL = "stop"
+_LORA_NAME_RE = re.compile(r"[^a-zA-Z0-9_-]+")
+
+
+def _write_json_atomic(path: Path, payload: Any) -> None:
+    """Atomically write sorted JSON so live readers never observe partial files."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f"{path.suffix}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _normalize_vllm_base_url(url: str) -> str:
+    base = str(url).strip().rstrip("/")
+    if base.endswith("/v1"):
+        base = base[:-3].rstrip("/")
+    return base
+
+
+def _is_llm_endpoint_reachable(url: str, *, timeout_s: float = 2.0) -> bool:
+    """Return True if an OpenAI-compatible or vLLM HTTP server responds at ``url``."""
+    base = _normalize_vllm_base_url(url)
+    if not base.startswith(("http://", "https://")):
+        return False
+    for probe in (f"{base}/v1/models", f"{base}/health"):
+        req = urllib.request.Request(probe, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                if 200 <= int(getattr(resp, "status", 200)) < 500:
+                    return True
+        except urllib.error.HTTPError as exc:
+            # 401/403/405 indicate a live HTTP server behind auth or method check; 404 tries next probe.
+            if exc.code in (401, 403, 405):
+                return True
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+            continue
+    return False
+
+
+def _served_models(url: str, *, timeout_s: float = 2.0) -> list[dict[str, Any]] | None:
+    """The model entries the OpenAI-compatible server at ``url`` lists at ``GET /v1/models``
+    (each ``{"id", ...}``; vLLM's also ``owned_by: "vllm"``, ``root`` and ``max_model_len``), or
+    ``None`` when it does not answer that request with a model list."""
+    base = _normalize_vllm_base_url(url)
+    if not base.startswith(("http://", "https://")):
+        return None
+    req = urllib.request.Request(
+        f"{base}/v1/models", method="GET", headers={"Accept": "application/json"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            doc = json.loads(resp.read(2_000_000).decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return None
+    data = doc.get("data") if isinstance(doc, Mapping) else None
+    if not isinstance(data, list):
+        return None
+    return [dict(entry) for entry in data if isinstance(entry, Mapping)]
+
+
+def _serves_model(entries: Sequence[Mapping[str, Any]], name: str) -> bool:
+    """Whether a ``/v1/models`` listing names ``name`` (its ``id``, or vLLM's ``root``: the
+    model path the server loaded), so requests for ``name`` reach that model."""
+    want = str(name or "").strip().rstrip("/")
+    if not want:
+        return False
+    wanted = {want}
+    local = Path(want).expanduser()
+    if local.exists():
+        wanted.add(str(local.resolve()))
+    for entry in entries:
+        for key in ("id", "root"):
+            value = str(entry.get(key) or "").strip().rstrip("/")
+            if value and value in wanted:
+                return True
+    return False
+
+
+def _listed_model_ids(entries: Sequence[Mapping[str, Any]], limit: int = 4) -> str:
+    ids = [str(e.get("id")) for e in entries if e.get("id")]
+    if not ids:
+        return "no model"
+    shown = ", ".join(ids[:limit])
+    return shown + (f" and {len(ids) - limit} more" if len(ids) > limit else "")
+
+
+def _refuse_wrong_served_model(url: str, names: Sequence[str]) -> None:
+    """Refuse, before anything runs, a model server at ``url`` that lists its models and lists
+    none of ``names`` (what the run's agent tasks ask it for): its replies would be another
+    model's, or none. A server that does not list them is used as named, with a note."""
+    if not names:
+        return
+    entries = _served_models(url)
+    if entries is None:
+        print(
+            f"[actuator] note: the model server at {url} does not list its models, so Actuator "
+            f"could not check that it serves {', '.join(names)}.",
+            file=sys.stderr,
+            flush=True,
+        )
+        return
+    missing = [n for n in names if not _serves_model(entries, n)]
+    if missing:
+        raise ActuatorRefusal(
+            f"The model server at {url} serves {_listed_model_ids(entries)}, not {missing[0]}, "
+            "the model this run's agent tasks ask for, so their scores would not be that "
+            f"model's. Start the server with {missing[0]} under that name, or point the run at "
+            "one that serves it. Nothing was run.",
+            code="refused",
+            facts={"url": url, "model": missing[0]},
+        )
+
+
+def _bridge_run_id(run_id: str, step_id: str) -> str:
+    """The rollout bridge's run id for ``step_id`` of run ``run_id``: 1 to 64 of
+    ``[A-Za-z0-9_-]``, starting with a letter or digit (the trajectory-token rule the bridge
+    refuses anything else by), every other character as ``-``; past 64, cut and ended with a
+    digest of the whole so two long ids stay apart."""
+    raw = f"{run_id}-{step_id}"
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "-", raw).strip("-_")
+    if not cleaned or not cleaned[0].isalnum():
+        cleaned = f"run-{cleaned}".rstrip("-_") if cleaned else "run"
+    if len(cleaned) > 64:
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+        cleaned = f"{cleaned[:55].rstrip('-_')}-{digest}"
+    return cleaned
+
+
+def harness_runnable_refusal(name: str, pinned: str | None = None) -> str | None:
+    """Why the ``name`` harness cannot run on this computer, in a sentence, or ``None`` when it
+    can (or when this computer cannot tell: Harbor is not installed, which has its own check).
+
+    A harness Actuator installs into each task's container needs an exact release, the recipe's
+    ``harness_versions`` (``pinned``) or Actuator's own (``contracts.DEFAULT_HARNESS_VERSIONS``),
+    so the run can say which ran and run it again. The rule is the pure
+    :func:`actuator.harness.contracts.harness_runnable`; where Harbor is installed it also says
+    whether a name it refused is a harness Harbor runs on the host (nothing to install) or one
+    Harbor does not know at all."""
+    from actuator.harness.contracts import harness_runnable
+
+    ok, reason = harness_runnable(name, pinned)
+    if ok:
+        return None
+    try:
+        from actuator.adapters.trl.harbor_prebake import harness_install_class
+
+        installs = harness_install_class(name) is not None
+    except ImportError:
+        return reason
+    except (KeyError, ValueError):
+        return f"Actuator knows no agent harness called {name!r}."
+    return reason if installs else None
+
+
+def _is_local_lora_adapter_dir(ref: str | Path | None) -> Path | None:
+    """Return resolved Path when ``ref`` points to a local PEFT LoRA adapter directory."""
+    if ref is None:
+        return None
+    text = str(ref).strip()
+    if not text:
+        return None
+    candidate = Path(text).expanduser()
+    if candidate.is_dir() and (candidate / "adapter_config.json").is_file():
+        return candidate.resolve()
+    return None
+
+
+def _served_lora_name(adapter_path: Path, *, prefix: str = "actuator-eval") -> str:
+    resolved = str(adapter_path.resolve())
+    digest = hashlib.sha256(resolved.encode("utf-8")).hexdigest()[:8]
+    raw = f"{prefix}-{adapter_path.parent.name}-{adapter_path.name}-{digest}"
+    cleaned = _LORA_NAME_RE.sub("-", raw).strip("-")
+    return cleaned[:64] or f"{prefix}-{digest}"
+
+
+def _register_lora_adapter(vllm_base_url: str, lora_name: str, lora_path: Path) -> None:
+    from actuator.cli import launch
+
+    fn = getattr(launch, "register_lora_adapter", None)
+    if callable(fn):
+        fn(_normalize_vllm_base_url(vllm_base_url), lora_name, str(lora_path))
+        return
+    base = _normalize_vllm_base_url(vllm_base_url)
+    req = urllib.request.Request(
+        f"{base}/v1/load_lora_adapter",
+        data=json.dumps({"lora_name": lora_name, "lora_path": str(lora_path)}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30.0):
+            pass
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise ActuatorRefusal(
+            f"Failed to register LoRA adapter {lora_path} as {lora_name!r} on vLLM server "
+            f"{base}: {exc}. Ensure the vLLM server was started with --enable-lora."
+        ) from exc
+
+
+def _unload_lora_adapter(vllm_base_url: str, lora_name: str) -> None:
+    from actuator.cli import launch
+
+    fn = getattr(launch, "unload_lora_adapter", None)
+    if callable(fn):
+        with contextlib.suppress(Exception):
+            fn(_normalize_vllm_base_url(vllm_base_url), lora_name)
+        return
+    base = _normalize_vllm_base_url(vllm_base_url)
+    req = urllib.request.Request(
+        f"{base}/v1/unload_lora_adapter",
+        data=json.dumps({"lora_name": lora_name}).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with contextlib.suppress(Exception), urllib.request.urlopen(req, timeout=15.0):
+        pass
+
+
+def _unload_lora_prefix(vllm_base_url: str, prefix: str) -> None:
+    """Best-effort unload of every served LoRA on ``vllm_base_url`` whose id starts with ``prefix``."""
+    entries = _served_models(vllm_base_url, timeout_s=5.0)
+    if not entries:
+        return
+    for entry in entries:
+        model_id = str(entry.get("id") or "").strip()
+        if model_id.startswith(prefix):
+            _unload_lora_adapter(vllm_base_url, model_id)
+
+
+@contextlib.contextmanager
+def _registered_model_name(
+    vllm_base_url: str,
+    model_or_adapter: str | Path,
+    *,
+    register_live: bool,
+    prefix: str = "actuator-eval",
+):
+    """Yield a served model name, registering/unloading local LoRA adapters on live vLLM servers."""
+    adapter_dir = _is_local_lora_adapter_dir(model_or_adapter)
+    if register_live and adapter_dir is not None:
+        served = _served_lora_name(adapter_dir, prefix=prefix)
+        _register_lora_adapter(vllm_base_url, served, adapter_dir)
+        try:
+            yield served
+        finally:
+            _unload_lora_adapter(vllm_base_url, served)
+        return
+    yield str(model_or_adapter)
+
+
+def _score_adapter_mix(
+    cand_dir: Path,
+    c_idx: int,
+    prefix: str,
+    *,
+    llm_url: str,
+    targets: Sequence[Any],
+    task_dirs: Mapping[str, Path],
+    dev_ids: Sequence[str],
+    k: int,
+    runner: Any,
+    base_seed: int,
+    register_live: bool,
+    outcomes: list[Any],
+) -> dict[str, float]:
+    """One candidate adapter mix's tuning-task scores: per (harness, task), the mean over the
+    attempts that were scored; a task with none is absent, never 0. Every outcome is appended to
+    ``outcomes`` so the infra-failure share is judged over all the mixes tried so far."""
+    from actuator.harness.contracts import RolloutRequest
+    from actuator.harness.refine import check_infra_failures, is_scored_rollout
+
+    per_task: dict[str, list[float]] = {}
+    with _registered_model_name(
+        llm_url,
+        cand_dir,
+        register_live=register_live,
+        prefix=f"{prefix}{c_idx}",
+    ) as served_cand:
+        for h_idx, h_target in enumerate(targets):
+            reqs = [
+                RolloutRequest(
+                    task_id=tid,
+                    task_dir=task_dirs[tid],
+                    harness=h_target,
+                    llm_url=llm_url,
+                    model_name=served_cand,
+                    group_id=f"tune_dev:{c_idx}:{h_target.name}:{tid}",
+                    attempt_idx=att,
+                    seed=base_seed + 30011 + c_idx * 1009 + h_idx * 101 + att,
+                    capture_tokens=False,
+                )
+                for tid in dev_ids
+                for att in range(k)
+            ]
+            for res_r in runner.run_rollouts(reqs):
+                outcomes.append(res_r)
+                if is_scored_rollout(res_r):
+                    per_task.setdefault(f"{h_target.name}:{res_r.task_id}", []).append(
+                        float(res_r.correctness)
+                    )
+    check_infra_failures(
+        outcomes,
+        what="choosing how to mix the adapters on the tuning tasks",
+    )
+    return {key: math.fsum(v) / len(v) for key, v in per_task.items()}
+
+
+def _best_adapter_mix(per_cand: Sequence[Mapping[str, float]]) -> tuple[int, list[float], int]:
+    """The candidate mix with the highest mean over the tuning tasks every candidate scored (the
+    first on a tie), every candidate's mean, and that task count; refused when no task was scored
+    for every candidate."""
+    from actuator.harness.refine import RolloutInfraFailure
+
+    common = set(per_cand[0])
+    for scores_c in per_cand[1:]:
+        common &= set(scores_c)
+    if not common:
+        raise RolloutInfraFailure(
+            "No tuning task was scored for every candidate mix of the adapters (each failed on "
+            "this computer, not in the task, for at least one mix), so the mixes cannot be "
+            "compared and none was chosen. Fix the cause and run again.",
+            code="refused",
+            facts={"candidates": len(per_cand)},
+        )
+    means = [math.fsum(sc[key] for key in common) / len(common) for sc in per_cand]
+    return max(range(len(means)), key=means.__getitem__), means, len(common)
+
+
+def _resolve_reflection_lm_config(
+    step_config: Mapping[str, Any],
+    *,
+    reflection_model: str | None = None,
+    reflection_api_base: str | None = None,
+) -> Any | None:
+    from actuator.harness.refine import ReflectionLMConfig
+
+    model = str(
+        reflection_model
+        or step_config.get("reflection_model")
+        or os.environ.get("ACTUATOR_REFLECTION_MODEL")
+        or ""
+    ).strip()
+    if not model:
+        return None
+    base_url = str(
+        reflection_api_base
+        or step_config.get("reflection_api_base")
+        or step_config.get("reflection_base_url")
+        or os.environ.get("ACTUATOR_REFLECTION_BASE_URL")
+        or ""
+    ).strip()
+    raw_cap = step_config.get("reflection_max_tokens")  # checked when the step loads (stages)
+    if raw_cap is None:
+        return ReflectionLMConfig(model=model, base_url=base_url)
+    return ReflectionLMConfig(model=model, base_url=base_url, max_tokens=int(raw_cap))
+
+
+@contextlib.contextmanager
+def _scoped_guard_proxy(
+    upstream_url: str,
+    *,
+    enabled: bool,
+    explicit_guard_url: str | None,
+    live: bool,
+    plugins: Sequence[str] = (),
+):
+    """Start/stop a loopback ``GuardProxyServer`` when ``guard: true`` on a live LLM endpoint."""
+    if explicit_guard_url:
+        yield explicit_guard_url, None
+        return
+    if not (enabled and live):
+        yield None, None
+        return
+    from actuator.harness.guard_proxy import GuardProxyServer, ToolCallGuard
+
+    clean_upstream = _normalize_vllm_base_url(upstream_url)
+    guard_obj = ToolCallGuard(plugins=tuple(plugins)) if plugins else ToolCallGuard()
+    proxy = GuardProxyServer(clean_upstream, guard=guard_obj)
+    proxy.start()
+    try:
+        yield proxy.url, proxy
+    finally:
+        proxy.stop()
+
+
+def _release_cuda_cache_if_loaded() -> None:
+    """Release Python garbage and CUDA allocator blocks without importing ``torch``."""
+    gc.collect()
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is None:
+        return
+    cuda = getattr(torch_mod, "cuda", None)
+    if cuda is not None and cuda.is_available():
+        with contextlib.suppress(Exception):
+            cuda.synchronize()
+            cuda.empty_cache()
+
+
+def _wake_vllm_server(vllm_base_url: str | None, *, sleep_level: int = 1) -> None:
+    """Best-effort wake of a managed/sleep-mode vLLM server before rollouts or LoRA loads."""
+    if not vllm_base_url:
+        return
+    from actuator.cli import launch
+
+    fn = getattr(launch, "wake_vllm_server", None)
+    if callable(fn):
+        fn(_normalize_vllm_base_url(vllm_base_url), sleep_level=max(1, int(sleep_level)))
+
+
+def _sleep_vllm_server(vllm_base_url: str | None, *, sleep_level: int = 1) -> None:
+    """Best-effort sleep of a managed sleep-mode vLLM server before 1-GPU training loads."""
+    if not vllm_base_url:
+        return
+    from actuator.cli import launch
+
+    fn = getattr(launch, "_put_vllm_to_sleep", None)
+    if callable(fn):
+        fn(_normalize_vllm_base_url(vllm_base_url), level=max(1, int(sleep_level)))
+
+
+def _execute_training_step(
+    compiled_recipe: ApplianceRecipe,
+    step_dir: Path,
+    *,
+    step_executor: Callable[..., PipelineResult] | None,
+    shared_vllm_url: str | None,
+    gpus: int | None,
+    verbose: bool,
+) -> PipelineResult:
+    """Run one compiled training step, routing vLLM/harness steps through ``cli/launch.py``."""
+    if step_executor is not None:
+        return step_executor(compiled_recipe, out_dir=step_dir, overwrite=True, verbose=verbose)
+
+    tr_settings = compiled_recipe.trainer_settings
+    tr_transform = compiled_recipe.transform
+    is_sleep_wake = tr_transform.execution_mode == "sleep_wake_1gpu"
+    sleep_lvl = int(tr_transform.vllm_sleep_level or 1)
+    needs_vllm_launch = (
+        tr_settings.vllm_mode in ("async", "server")
+        or tr_transform.execution_mode in ("shared_vllm_async", "sleep_wake_1gpu")
+        or bool(tr_settings.use_vllm and (tr_transform.harness or tr_transform.harnesses))
+    )
+    if shared_vllm_url and is_sleep_wake:
+        _sleep_vllm_server(shared_vllm_url, sleep_level=sleep_lvl)
+
+    try:
+        if needs_vllm_launch:
+            from actuator.cli import launch
+
+            run_with_launch = getattr(launch, "run_training_step_with_launch", None)
+            if callable(run_with_launch):
+                exit_code = int(
+                    run_with_launch(
+                        compiled_recipe,
+                        step_dir,
+                        gpus=gpus,
+                        shared_vllm_url=(
+                            _normalize_vllm_base_url(shared_vllm_url) if shared_vllm_url else None
+                        ),
+                    )
+                )
+                receipt_file = step_dir / "receipt.json"
+                receipt_doc: dict[str, Any] | None = None
+                if receipt_file.is_file():
+                    with contextlib.suppress(OSError, ValueError):
+                        loaded_rec = json.loads(receipt_file.read_text(encoding="utf-8"))
+                        if isinstance(loaded_rec, dict):
+                            receipt_doc = loaded_rec
+                artifact_path: Path | None = None
+                if isinstance(receipt_doc, Mapping):
+                    exp = receipt_doc.get("export")
+                    if isinstance(exp, Mapping) and exp.get("path"):
+                        cand = Path(str(exp["path"]))
+                        if cand.exists():
+                            artifact_path = cand
+                if artifact_path is None:
+                    for cand_name in (EXPORT_ADAPTER_DIR, "export-native", "adapter", "model"):
+                        cand = step_dir / cand_name
+                        if cand.is_dir():
+                            artifact_path = cand
+                            break
+                verdict_str = (
+                    str((receipt_doc.get("ship_gate") or {}).get("verdict") or "ok")
+                    if isinstance(receipt_doc, Mapping)
+                    else ("ok" if exit_code == EXIT_OK else "failed")
+                )
+                return PipelineResult(
+                    run_dir=step_dir,
+                    verdict=verdict_str,
+                    receipt_path=receipt_file if receipt_file.is_file() else None,
+                    artifact_path=artifact_path,
+                    exit_code=exit_code,
+                    receipt=receipt_doc,
+                )
+
+            if shared_vllm_url:
+                prev_vllm = os.environ.get("ACTUATOR_VLLM_SERVER")
+                os.environ["ACTUATOR_VLLM_SERVER"] = _normalize_vllm_base_url(shared_vllm_url)
+                try:
+                    return run_pipeline(
+                        compiled_recipe, out_dir=step_dir, overwrite=True, verbose=verbose
+                    )
+                finally:
+                    if prev_vllm is None:
+                        os.environ.pop("ACTUATOR_VLLM_SERVER", None)
+                    else:
+                        os.environ["ACTUATOR_VLLM_SERVER"] = prev_vllm
+
+        return run_pipeline(compiled_recipe, out_dir=step_dir, overwrite=True, verbose=verbose)
+    finally:
+        if shared_vllm_url and is_sleep_wake:
+            _release_cuda_cache_if_loaded()
+            _wake_vllm_server(shared_vllm_url, sleep_level=sleep_lvl)
+
+
+def _build_floor_guard_for_step(
+    *,
+    surface: Any,
+    task_dirs: Mapping[str, Path],
+    split: Any,
+    hygiene_runner: Any | None,
+    rollout_runner: Any | None = None,
+    target: Any | None = None,
+    llm_url: str | None = None,
+    model_name: str | None = None,
+    guard_url: str | None = None,
+    guard_server: Any | None = None,
+    seed: int = 42,
+) -> Any:
+    """Construct a Behavioral Semantic Floor guard evaluating candidates with active guard metrics."""
+    from actuator.harness.contracts import HygieneTaskStatus, RolloutRequest
+    from actuator.harness.hygiene import run_verifier_hygiene
+    from actuator.harness.semantic_floor import SemanticFloorGuard
+
+    test_set = set(getattr(split, "test_ids", ()) or ())
+    control_task_ids = [
+        tid
+        for tid in (*getattr(split, "train_ids", ())[:2], *getattr(split, "dev_ids", ())[:2])
+        if tid in task_dirs and tid not in test_set
+    ]
+    if not control_task_ids:
+        control_task_ids = [tid for tid in sorted(task_dirs) if tid not in test_set][:2]
+    control_task_dirs = [task_dirs[tid] for tid in control_task_ids]
+
+    def _control_eval(cand_dir: Path) -> tuple[list[HygieneTaskStatus], float]:
+        if not control_task_dirs:
+            raise FlowError(
+                "Behavioral Semantic Floor requires at least one non-test control task directory; "
+                "refusing to fabricate a passing sentinel."
+            )
+        report = run_verifier_hygiene(
+            control_task_dirs,
+            dataset=split.dataset,
+            runner=hygiene_runner,
+        )
+        no_reference = set(report.reference_unavailable_ids)
+        statuses: list[HygieneTaskStatus] = [
+            HygieneTaskStatus(
+                task_id=tid,
+                passed=True,
+                reference_score=None if tid in no_reference else 1.0,
+                noop_score=0.0,
+                wrong_score=0.0,
+                reference_available=tid not in no_reference,
+            )
+            for tid in report.passed_task_ids
+        ]
+        statuses.extend(report.quarantined)
+        # A control task this computer could not check proves nothing: count it as not passed.
+        statuses.extend(report.unchecked)
+
+        guard_block_rate = 0.0
+        if rollout_runner is not None and target is not None and llm_url:
+            before_stats = guard_server.stats() if guard_server is not None else None
+            cand_reqs = [
+                RolloutRequest(
+                    task_id=tid,
+                    task_dir=task_dirs[tid],
+                    harness=target,
+                    llm_url=llm_url,
+                    model_name=str(model_name or target.model or ""),
+                    group_id=f"semantic_floor:{tid}",
+                    attempt_idx=0,
+                    harness_patch_dir=cand_dir,
+                    guard_url=guard_url,
+                    seed=seed + idx * 31,
+                    capture_tokens=False,
+                )
+                for idx, tid in enumerate(control_task_ids)
+            ]
+            cand_results = list(rollout_runner.run_rollouts(cand_reqs))
+            if guard_server is not None and before_stats is not None:
+                after_stats = guard_server.stats()
+                delta_inspected = int(after_stats.get("tool_calls_inspected", 0)) - int(
+                    before_stats.get("tool_calls_inspected", 0)
+                )
+                delta_blocked = int(after_stats.get("tool_calls_blocked", 0)) - int(
+                    before_stats.get("tool_calls_blocked", 0)
+                )
+                if delta_inspected > 0:
+                    guard_block_rate = max(0.0, min(1.0, delta_blocked / delta_inspected))
+                else:
+                    total_blocks = sum(max(0, int(getattr(r, "guard_blocks", 0))) for r in cand_results)
+                    total_calls = sum(
+                        max(0, int(getattr(r, "n_tool_calls", 0)))
+                        + max(0, int(getattr(r, "guard_blocks", 0)))
+                        for r in cand_results
+                    )
+                    guard_block_rate = (
+                        max(0.0, min(1.0, total_blocks / total_calls)) if total_calls > 0 else 0.0
+                    )
+            else:
+                total_blocks = sum(max(0, int(getattr(r, "guard_blocks", 0))) for r in cand_results)
+                total_calls = sum(
+                    max(0, int(getattr(r, "n_tool_calls", 0)))
+                    + max(0, int(getattr(r, "guard_blocks", 0)))
+                    for r in cand_results
+                )
+                guard_block_rate = (
+                    max(0.0, min(1.0, total_blocks / total_calls)) if total_calls > 0 else 0.0
+                )
+
+        return statuses, guard_block_rate
+
+    return SemanticFloorGuard(surface, _control_eval)
+
+
+def _attach_receipt_to_bundle(bundle_dir: Path, receipt_path: Path) -> None:
+    """Copy sealed ``receipt.json`` into ``bundle_dir`` and re-seal ``bundle_manifest.json``."""
+    manifest_path = bundle_dir / "bundle_manifest.json"
+    if not (bundle_dir.is_dir() and manifest_path.is_file() and receipt_path.is_file()):
+        return
+    shutil.copyfile(receipt_path, bundle_dir / "receipt.json")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        return
+    file_digests: dict[str, dict[str, Any]] = {}
+    for path in sorted(p for p in bundle_dir.rglob("*") if p.is_file()):
+        if path == manifest_path:
+            continue
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(65536), b""):
+                digest.update(chunk)
+        rel = path.relative_to(bundle_dir).as_posix()
+        file_digests[rel] = {"sha256": digest.hexdigest(), "bytes": path.stat().st_size}
+    bundle_sha256 = hashlib.sha256(
+        json.dumps(file_digests, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    manifest["has_receipt"] = True
+    manifest["files"] = file_digests
+    manifest["bundle_sha256"] = bundle_sha256
+    _write_json_atomic(manifest_path, manifest)
+
+
+def _promote_pipeline_delivery(
+    delivery: StepSpec,
+    result: StepExecutionResult | None,
+    run_dir: Path,
+) -> tuple[Path | None, str]:
+    """Promote ``delivery_step()`` outputs to ``<run>/`` and return ``(path, artifact_kind)``."""
+    if result is None or result.status != "ok" or result.artifact_path is None:
+        return None, result.artifact_kind if result and result.artifact_kind else "bundle"
+
+    src = Path(result.artifact_path)
+    kind = str(result.artifact_kind or delivery.kind)
+
+    if kind == "bundle" and src.is_dir():
+        dst = run_dir / "bundle"
+        if src.resolve() != dst.resolve():
+            if dst.exists():
+                shutil.rmtree(dst)
+            shutil.copytree(src, dst)
+        manifest_path = dst / "bundle_manifest.json"
+        if manifest_path.is_file():
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if isinstance(manifest, dict) and manifest.get("artifact_kind"):
+                    kind = str(manifest["artifact_kind"])
+            except (OSError, ValueError):
+                pass
+        return dst, kind
+
+    if kind == "harness_patch" and src.is_dir():
+        dst = run_dir / "harness_patch"
+        if src.resolve() != dst.resolve():
+            if dst.exists():
+                shutil.rmtree(dst)
+            shutil.copytree(src, dst)
+        return dst, "harness_patch"
+
+    if kind == "adapter" and src.is_dir():
+        dst = run_dir / EXPORT_ADAPTER_DIR
+        if src.resolve() != dst.resolve():
+            if dst.exists():
+                shutil.rmtree(dst)
+            shutil.copytree(src, dst)
+        return dst, "adapter"
+
+    if kind == "merged" and src.is_dir():
+        dst = run_dir / "export-native"
+        if src.resolve() != dst.resolve():
+            if dst.exists():
+                shutil.rmtree(dst)
+            shutil.copytree(src, dst)
+        return dst, "merged"
+
+    if kind == "verdict" and src.is_file():
+        dst = run_dir / "verdict.json"
+        if src.resolve() != dst.resolve():
+            shutil.copyfile(src, dst)
+        return dst, "verdict"
+
+    return src, kind
+
+
+def _build_pipeline_receipt(
+    *,
+    pipeline: PipelineRecipe,
+    run_dir: Path,
+    step_results: Sequence[StepExecutionResult],
+    stage_records: Sequence[StageRecord],
+    promoted_artifact: Path | None,
+    artifact_kind: str,
+    split_digests: Mapping[str, str],
+    test_reads: int,
+    verdict: Any | None,
+    coopt_report: Any | None,
+    wall_seconds: float,
+    strict_gate: bool = False,
+    trained_reasoning: Mapping[str, Any] | None = None,
+    harness_runtime: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, Any], int]:
+    """Assemble a canonical parent ``receipt.json`` via ``actuator.audit.receipt.build_receipt``.
+
+    ``trained_reasoning`` is the reasoning setting the delivered adapter was trained at."""
+    from actuator.eval.stats import ALPHA
+
+    config_payload = pipeline.model_dump(mode="json", exclude_none=True)
+
+    # Collect immutable evidence artifacts inside run_dir (excluding bundle_manifest.json, which is
+    # re-sealed with has_receipt=true immediately after write_receipt so both hashes stay valid).
+    baseline_artifacts: list[Path] = []
+    gate_artifacts: list[Path] = []
+    run_root = run_dir.resolve()
+
+    def _add_if_inside(bucket: list[Path], path: Path) -> None:
+        if path.is_file():
+            with contextlib.suppress(OSError):
+                if path.resolve().is_relative_to(run_root):
+                    bucket.append(path)
+
+    for res in step_results:
+        if res.artifact_path is None:
+            continue
+        if res.kind in ("verifier_hygiene", "qualify"):
+            _add_if_inside(baseline_artifacts, res.artifact_path)
+        if res.artifact_path.is_file():
+            _add_if_inside(gate_artifacts, res.artifact_path)
+    if promoted_artifact is not None:
+        if promoted_artifact.is_file():
+            _add_if_inside(gate_artifacts, promoted_artifact)
+        elif promoted_artifact.is_dir():
+            for rel_cand in (
+                promoted_artifact / "verdict.json",
+                promoted_artifact / "verifiers" / "manifest.json",
+                promoted_artifact / "harness_patch" / "patch_metadata.json",
+                promoted_artifact / "adapter" / "adapter_config.json",
+                promoted_artifact / "manifest.json",
+                promoted_artifact / "adapter_config.json",
+                promoted_artifact / "adapter_composition.json",
+            ):
+                _add_if_inside(gate_artifacts, rel_cand)
+
+    dedup_gate = list(dict.fromkeys(gate_artifacts))
+    dedup_baseline = list(dict.fromkeys(baseline_artifacts)) or list(dedup_gate)
+
+    failed_steps = [r for r in step_results if r.status == "failed"]
+    stopped_steps = [r for r in step_results if r.status == "stopped"]
+
+    if failed_steps:
+        failed_ids = ", ".join(r.step_id for r in failed_steps)
+        gate = GateVerdict(
+            status="failed",
+            certified=False,
+            blocks_export=True,
+            reason=f"Pipeline failed on step(s): {failed_ids}.",
+            checks=(),
+            tolerance=0.0,
+            alpha=ALPHA,
+            strict_gate=strict_gate,
+            verdict="failed",
+        )
+    elif stopped_steps and verdict is None:
+        gate = GateVerdict(
+            status="stopped",
+            certified=False,
+            blocks_export=False,
+            reason="Pipeline stopped at step boundary as requested; completed steps were preserved.",
+            checks=(),
+            tolerance=0.0,
+            alpha=ALPHA,
+            strict_gate=strict_gate,
+            verdict="stopped",
+        )
+    elif verdict is not None:
+        gate = evaluate_harness_ship_gate(verdict, strict=strict_gate)
+        extra_checks = list(gate.checks)
+        revoke_reasons: list[str] = []
+        if int(test_reads) > 1:
+            tr_check = GateCheck(
+                probe="harness:test_reads",
+                reference=1.0,
+                final=float(test_reads),
+                delta=float(int(test_reads) - 1),
+                verdict="indeterminate",
+                reason=f"test split was read {int(test_reads)} times (single-read discipline requires <= 1)",
+            )
+            extra_checks.append(tr_check)
+            revoke_reasons.append(tr_check.reason)
+        if gate.certified and not (dedup_baseline and dedup_gate):
+            revoke_reasons.append("recomputable evidence artifacts are missing")
+        if revoke_reasons:
+            detail = "; ".join(revoke_reasons)
+            gate = GateVerdict(
+                status="blocked" if strict_gate else "indeterminate",
+                certified=False,
+                blocks_export=bool(gate.blocks_export or strict_gate),
+                reason=f"NOT CERTIFIED — {detail}; {gate.reason}",
+                checks=tuple(extra_checks),
+                tolerance=gate.tolerance,
+                alpha=gate.alpha,
+                strict_gate=strict_gate,
+                verdict="inconclusive" if gate.verdict != "regressed" else "regressed",
+            )
+    else:
+        gate = GateVerdict(
+            status="not_applicable",
+            certified=False,
+            blocks_export=False,
+            reason="Pipeline completed without a paired harness evaluation step.",
+            checks=(),
+            tolerance=0.0,
+            alpha=ALPHA,
+            strict_gate=strict_gate,
+            verdict="not_evaluated",
+        )
+
+    evidence_bundles: list[EvidenceBundle] = []
+    if dedup_baseline:
+        evidence_bundles.append(
+            bundle_for(
+                "the untouched model's measurement",
+                root=run_dir,
+                artifacts=dedup_baseline,
+                comparison={
+                    "split_digests": dict(split_digests),
+                    "test_reads": int(test_reads),
+                },
+            )
+        )
+    if dedup_gate:
+        evidence_bundles.append(
+            bundle_for(
+                "the ship-gate verdict",
+                root=run_dir,
+                artifacts=dedup_gate,
+                comparison={
+                    "status": gate.status,
+                    "verdict": gate.verdict,
+                    "artifact_kind": artifact_kind,
+                    "acl_scope": pipeline.acl_scope,
+                    "test_reads": int(test_reads),
+                },
+            )
+        )
+
+    delivery = pipeline.delivery_step()
+    total_budget_steps = 0
+    dataset_label: str | None = None
+    env_label: str | None = None
+    for s in pipeline.enabled_steps():
+        if dataset_label is None and s.config.get("dataset"):
+            raw_ds = str(s.config["dataset"]).strip()
+            if raw_ds.startswith(("harbor:", "vf:", "env:")):
+                env_label = env_label or raw_ds
+            else:
+                dataset_label = raw_ds
+        if s.kind == "coopt":
+            cycles = int(s.config.get("cycles", s.config.get("max_cycles", 2)))
+            w_steps = int(s.config.get("weight_steps_per_cycle", 50))
+            total_budget_steps += max(0, cycles * w_steps)
+        elif s.recipe and isinstance(s.recipe.get("budget"), Mapping):
+            st = s.recipe["budget"].get("steps")
+            if isinstance(st, int) and st > 0:
+                total_budget_steps += st
+
+    recipe_proxy = types.SimpleNamespace(
+        run=pipeline.run,
+        model=pipeline.model or "-",
+        transform=types.SimpleNamespace(
+            kind=f"pipeline:{delivery.kind}",
+            dataset=dataset_label,
+            backend="pipeline",
+            reward=None,
+            tools=None,
+            environment=env_label,
+        ),
+        budget=types.SimpleNamespace(steps=total_budget_steps),
+        compute="local",
+        source=pipeline.source,
+        named_recipes=None,
+        preserve=(),
+        evaluation=None,
+        objective_leverage=None,
+        original_sources={},
+        source_sha256=None,
+    )
+
+    document = build_receipt(
+        recipe=recipe_proxy,
+        config=config_payload,
+        outcomes=(),
+        gate=gate,
+        stages=[s.as_dict() for s in stage_records],
+        evidence=evidence_bundles,
+        export={
+            "performed": promoted_artifact is not None,
+            "path": str(promoted_artifact) if promoted_artifact is not None else None,
+            "mode": artifact_kind,
+            "delivery_step": delivery.id,
+        },
+        pipeline_steps=step_results,
+        harness_verdict=verdict,
+        split_digests=split_digests,
+        test_reads=int(test_reads),
+        acl_scope=pipeline.acl_scope,
+        artifact_kind=artifact_kind,
+        trained_reasoning=trained_reasoning,
+    )
+    rounded_wall = round(wall_seconds, 3)
+    traded_block = dict(document.get("traded") or {})
+    traded_block.update(
+        {
+            "measured": False,
+            "knobs": list(traded_block.get("knobs") or []),
+            "verbs_applied": dict(traded_block.get("verbs_applied") or {}),
+            "steps_run": traded_block.get("steps_run"),
+            "budget_steps": total_budget_steps,
+            "wall_clock_seconds": rounded_wall,
+            "wall_seconds": rounded_wall,
+            "stage_seconds": {s.name: round(s.seconds, 3) for s in stage_records},
+            "artifact_kind": artifact_kind,
+            "acl_scope": pipeline.acl_scope,
+        }
+    )
+    document["traded"] = traded_block
+    if coopt_report is not None:
+        document["coopt_report"] = coopt_report.to_dict()
+    if harness_runtime:
+        document["harness_runtime"] = dict(harness_runtime)
+
+    exit_code = EXIT_BLOCKED if (failed_steps or gate.blocks_export) else EXIT_OK
+    return document, exit_code
+
+
+def _execute_coopt_step(
+    *,
+    loaded: PipelineRecipe,
+    step: StepSpec,
+    step_dir: Path,
+    split_in: Any,
+    tdirs: Mapping[str, Path],
+    runner: Any,
+    target: Any,
+    effective_url: str,
+    base_model_name: str,
+    allowlisted: tuple[str, ...],
+    base_surface: Path,
+    floor_paths: tuple[str, ...],
+    hygiene_runner: Any | None,
+    guard_url: str | None,
+    guard_server: Any | None,
+    proposer_fn: Any | None,
+    reflection_lm_fn: Any | None,
+    reflection_model: str | None,
+    reflection_api_base: str | None,
+    step_executor: Callable[..., PipelineResult] | None,
+    shared_vllm_url: str | None,
+    register_live_loras: bool,
+    gpus: int | None,
+    verbose: bool,
+) -> tuple[Any, dict[str, list[Any]], int]:
+    """Run one alternating ``coopt`` pipeline step with cleanly bound closures."""
+    from actuator.eval.harness_verdict import arm_efficiency
+    from actuator.eval.stats import ALPHA
+    from actuator.harness.contracts import HarnessSurface, QualifiedTaskSplit, RolloutRequest
+    from actuator.harness.coopt import CooptConfig, run_alternating_coopt
+    from actuator.harness.refine import (
+        DEFAULT_SKILL_MAX_TOKENS,
+        DEFAULT_SKILL_MIN_TOKENS,
+        BudgetLedger,
+        RefineConfig,
+        check_infra_failures,
+        is_scored_rollout,
+        refine_harness,
+    )
+
+    refl_cfg = _resolve_reflection_lm_config(
+        step.config,
+        reflection_model=reflection_model,
+        reflection_api_base=reflection_api_base,
+    )
+    step_sleep_level = int(step.config.get("vllm_sleep_level") or 1)
+    step_alpha = float(step.config.get("alpha", ALPHA))
+
+    class _CooptStageRunner:
+        def run_weight_step(
+            self,
+            *,
+            step_id: str,
+            model_or_adapter: str,
+            train_task_ids: Sequence[str],
+            harness_patch_dir: Path | None,
+            budget_steps: int,
+            out_dir: Path,
+        ) -> dict[str, Any]:
+            if not train_task_ids:
+                raise FlowError(
+                    f"Co-opt weight step {step_id!r} received empty train_task_ids; refusing to train unfiltered."
+                )
+            init_adapter_dir = _is_local_lora_adapter_dir(model_or_adapter)
+            harness_slug = (
+                _LORA_NAME_RE.sub("-", str(target.name or "harness")).strip("-")[:14] or "harness"
+            )
+            leg_slug = _LORA_NAME_RE.sub("-", str(step_id or "leg")).strip("-")[:20] or "leg"
+            leg_digest = hashlib.sha256(f"{loaded.run.id}:{step_id}".encode()).hexdigest()[:6]
+            leg_lora_name = f"actuator-{harness_slug}-{leg_slug}-{leg_digest}"
+            phase_recipe = _compile_pipeline_step_recipe(
+                loaded,
+                step,
+                parent_out=out_dir,
+                task_ids=tuple(train_task_ids),
+                harness_patch_dir=harness_patch_dir,
+                init_adapter_path=str(init_adapter_dir) if init_adapter_dir is not None else None,
+                run_id_override=f"{loaded.run.id}-{step_id}",
+                vllm_lora_name_override=leg_lora_name,
+            )
+            phase_recipe = phase_recipe.model_copy(
+                update={
+                    "budget": phase_recipe.budget.model_copy(update={"steps": budget_steps})
+                    if phase_recipe.budget is not None
+                    else phase_recipe.budget
+                }
+            )
+            phase_sleep_level = int(phase_recipe.transform.vllm_sleep_level or step_sleep_level)
+            try:
+                res = _execute_training_step(
+                    phase_recipe,
+                    out_dir,
+                    step_executor=step_executor,
+                    shared_vllm_url=shared_vllm_url,
+                    gpus=gpus,
+                    verbose=verbose,
+                )
+            finally:
+                if step_executor is None and shared_vllm_url:
+                    _release_cuda_cache_if_loaded()
+                    _wake_vllm_server(shared_vllm_url, sleep_level=phase_sleep_level)
+                    _unload_lora_prefix(shared_vllm_url, f"{leg_lora_name}-v")
+            if res.exit_code != EXIT_OK:
+                raise FlowError(
+                    f"Co-opt weight step {step_id!r} failed with exit code {res.exit_code} "
+                    f"(verdict={res.verdict!r}). Refusing to promote an unproduced or stale adapter."
+                )
+            if res.artifact_path is None or not Path(res.artifact_path).exists():
+                raise FlowError(
+                    f"Co-opt weight step {step_id!r} completed without producing a valid adapter "
+                    f"artifact (artifact_path={res.artifact_path!r})."
+                )
+            train_sig: float | None = None
+            rollouts_used = 0
+            tr: Mapping[str, Any] | None = None
+            if isinstance(res.receipt, Mapping):
+                raw_tr = res.receipt.get("training")
+                if isinstance(raw_tr, Mapping):
+                    tr = raw_tr
+                    raw_reward = tr.get("reward")
+                    if (
+                        isinstance(raw_reward, (int, float))
+                        and not isinstance(raw_reward, bool)
+                        and math.isfinite(float(raw_reward))
+                    ):
+                        train_sig = float(raw_reward)
+                gh = (tr.get("grpo_health") if tr is not None else None) or res.receipt.get(
+                    "grpo_health"
+                )
+                if isinstance(gh, Mapping):
+                    raw_total = gh.get("total_rollouts")
+                    if raw_total is None and isinstance(gh.get("cumulative"), Mapping):
+                        raw_total = gh["cumulative"].get("episodes")
+                    if (
+                        isinstance(raw_total, (int, float))
+                        and not isinstance(raw_total, bool)
+                        and int(raw_total) > 0
+                    ):
+                        rollouts_used = int(raw_total)
+                if rollouts_used <= 0:
+                    steps_run: int | None = None
+                    traded_block = res.receipt.get("traded")
+                    if isinstance(traded_block, Mapping):
+                        raw_steps = traded_block.get("steps_run")
+                        if (
+                            isinstance(raw_steps, (int, float))
+                            and not isinstance(raw_steps, bool)
+                            and int(raw_steps) > 0
+                        ):
+                            steps_run = int(raw_steps)
+                    if steps_run is None and tr is not None:
+                        raw_steps = tr.get("steps") or tr.get("global_step")
+                        if (
+                            isinstance(raw_steps, (int, float))
+                            and not isinstance(raw_steps, bool)
+                            and int(raw_steps) > 0
+                        ):
+                            steps_run = int(raw_steps)
+                    if steps_run is None:
+                        steps_run = max(1, int(budget_steps))
+                    num_gens = max(
+                        1,
+                        int(
+                            phase_recipe.trainer_args.get("num_generations")
+                            or step.config.get("num_generations")
+                            or 4
+                        ),
+                    )
+                    rollouts_used = steps_run * num_gens
+            else:
+                num_gens = max(
+                    1,
+                    int(
+                        phase_recipe.trainer_args.get("num_generations")
+                        or step.config.get("num_generations")
+                        or 4
+                    ),
+                )
+                rollouts_used = max(1, int(budget_steps)) * num_gens
+            return {
+                "adapter_path": str(res.artifact_path),
+                "train_signal": train_sig,
+                "rollouts_used": rollouts_used,
+                "reason": res.verdict,
+            }
+
+    def _coopt_refiner(
+        *,
+        cycle: int,
+        model_or_adapter: str,
+        current_patch_dir: Path | None,
+        split: QualifiedTaskSplit,
+        engine: str,
+        out_dir: Path,
+        ledger: Any,
+    ) -> Any:
+        if shared_vllm_url:
+            _wake_vllm_server(shared_vllm_url, sleep_level=step_sleep_level)
+        cycle_surface_root = (
+            current_patch_dir
+            if (current_patch_dir is not None and current_patch_dir.is_dir())
+            else base_surface
+        )
+        surface = HarnessSurface(
+            editable_root=cycle_surface_root,
+            allowlisted_paths=allowlisted,
+            readonly_floor_paths=floor_paths,
+        )
+        raw_billions = step.config.get("model_param_billions")
+        r_cfg = RefineConfig(
+            engine="skillopt" if engine == "skillopt" else "gepa",
+            model_param_billions=float(raw_billions) if raw_billions is not None else None,
+            enable_gepa_merge=step.config.get("enable_merge"),
+            max_rollout_calls=int(
+                step.config.get(
+                    "harness_rollout_budget_per_cycle",
+                    step.config.get(
+                        "rollout_budget", step.config.get("max_rollout_calls", 80)
+                    ),
+                )
+            ),
+            max_reflection_calls=int(step.config.get("max_reflection_calls", 20)),
+            max_wall_seconds=float(step.config.get("max_wall_seconds", 1800.0)),
+            max_iterations=int(step.config.get("max_iterations", 4)),
+            k_dev_attempts=int(step.config.get("k_dev_attempts", 3)),
+            k_train_attempts=int(step.config.get("k_train_attempts", 1)),
+            baseline_noise_repeats=int(step.config.get("baseline_noise_repeats", 2)),
+            min_noise_floor=float(step.config.get("min_noise_floor", 0.0)),
+            skill_min_tokens=int(step.config.get("skill_min_tokens", DEFAULT_SKILL_MIN_TOKENS)),
+            skill_max_tokens=int(step.config.get("skill_token_budget", DEFAULT_SKILL_MAX_TOKENS)),
+            seed=loaded.run.seed + cycle * 101,
+            alpha=step_alpha,
+            reflection_lm=refl_cfg,
+            require_statistical_significance=bool(
+                step.config.get("require_statistical_significance", True)
+            ),
+        )
+        # Each harness leg keeps its own caps (harness_rollout_budget_per_cycle); its rollouts
+        # are added to the co-optimization's ledger, which the matched-budget arm reads.
+        cycle_ledger = BudgetLedger(
+            max_rollout_calls=r_cfg.max_rollout_calls,
+            max_reflection_calls=r_cfg.max_reflection_calls,
+            max_wall_seconds=r_cfg.max_wall_seconds,
+        )
+        try:
+            with _registered_model_name(
+                effective_url,
+                model_or_adapter,
+                register_live=register_live_loras,
+                prefix=f"coopt-c{cycle}",
+            ) as served_model:
+                guard_floor = _build_floor_guard_for_step(
+                    surface=surface,
+                    task_dirs=tdirs,
+                    split=split,
+                    hygiene_runner=hygiene_runner,
+                    rollout_runner=runner,
+                    target=target,
+                    llm_url=effective_url,
+                    model_name=served_model,
+                    guard_url=guard_url,
+                    guard_server=guard_server,
+                    seed=loaded.run.seed + cycle * 101,
+                )
+                return refine_harness(
+                    config=r_cfg,
+                    surface=surface,
+                    target=target,
+                    split=split,
+                    task_dirs=tdirs,
+                    rollout_runner=runner,
+                    semantic_floor=guard_floor,
+                    out_dir=out_dir,
+                    llm_url=effective_url,
+                    model_name=served_model,
+                    guard_url=guard_url,
+                    ledger=cycle_ledger,
+                    proposer_fn=proposer_fn,
+                    reflection_lm_fn=reflection_lm_fn,
+                )
+        finally:
+            if ledger is not None and cycle_ledger.rollout_calls:
+                ledger.consume_rollouts(cycle_ledger.rollout_calls)
+
+    k_test = int(step.config.get("k_test_attempts", 3))
+    captured_arm_rollouts: dict[str, list[Any]] = {}
+
+    def _final_test_eval(
+        frozen_arms: Sequence[Any], test_ids: tuple[str, ...]
+    ) -> dict[str, dict[str, Any]]:
+        """Each arm's held-back scores. An arm the same as one already scored (the same model
+        or adapter with the same harness: e.g. the improved-harness arm when no harness change
+        was kept) shares its rollouts, so a change that was not made never reads as a
+        difference. Attempts that failed on this computer are left out of the scores, never 0;
+        more than a quarter failing stops the run."""
+        if shared_vllm_url:
+            _wake_vllm_server(shared_vllm_url, sleep_level=step_sleep_level)
+        arm_scores: dict[str, dict[str, Any]] = {}
+        scored_as: dict[tuple[str, str | None], str] = {}
+        for arm_idx, arm in enumerate(frozen_arms):
+            same_key = (
+                str(arm.model_or_adapter),
+                str(Path(arm.harness_patch_dir).resolve()) if arm.harness_patch_dir else None,
+            )
+            twin = scored_as.get(same_key)
+            if twin is not None:
+                captured_arm_rollouts[arm.arm_name] = captured_arm_rollouts[twin]
+                arm_scores[arm.arm_name] = {**arm_scores[twin], "same_as": twin}
+                continue
+            with _registered_model_name(
+                effective_url,
+                arm.model_or_adapter,
+                register_live=register_live_loras,
+                prefix=f"coopt-arm{arm_idx}",
+            ) as served_arm_model:
+                reqs: list[RolloutRequest] = []
+                for t_idx, tid in enumerate(test_ids):
+                    for att in range(k_test):
+                        reqs.append(
+                            RolloutRequest(
+                                task_id=tid,
+                                task_dir=tdirs[tid],
+                                harness=target,
+                                llm_url=effective_url,
+                                model_name=served_arm_model,
+                                group_id=f"coopt_test:{arm.arm_name}:{tid}",
+                                attempt_idx=att,
+                                harness_patch_dir=arm.harness_patch_dir,
+                                guard_url=guard_url,
+                                seed=loaded.run.seed + arm_idx * 10007 + t_idx * 101 + att,
+                                capture_tokens=False,
+                            )
+                        )
+                outcomes = list(runner.run_rollouts(reqs))
+            check_infra_failures(
+                outcomes, what=f"scoring the {arm.arm_name} version on the held-back tasks"
+            )
+            captured_arm_rollouts[arm.arm_name] = outcomes
+            per_task: dict[str, list[float]] = {}
+            for r in outcomes:
+                if is_scored_rollout(r):
+                    per_task.setdefault(r.task_id, []).append(float(r.correctness))
+            efficiency = arm_efficiency(outcomes)
+            arm_scores[arm.arm_name] = {
+                "per_task_scores": {
+                    tid: math.fsum(vals) / len(vals) for tid, vals in per_task.items()
+                },
+                "n_rollouts": len(outcomes),
+                "infra_errors": int(efficiency["n_unscored"]),
+                "unscored_task_ids": sorted(set(test_ids) - set(per_task)),
+                "efficiency": efficiency,
+            }
+            scored_as[same_key] = arm.arm_name
+        return arm_scores
+
+    h_eng = str(step.config.get("harness_engine") or "gepa")
+    weight_steps_per_cycle = int(step.config.get("weight_steps_per_cycle", 50))
+    if "patience" in step.config:
+        patience_val = int(step.config["patience"])
+    elif "switch_patience_steps" in step.config:
+        sw_steps = int(step.config["switch_patience_steps"])
+        if sw_steps <= 0:
+            raise FlowError(
+                f"Step {step.id!r} (coopt) requires switch_patience_steps > 0, got {sw_steps}."
+            )
+        patience_val = max(1, math.ceil(sw_steps / max(1, weight_steps_per_cycle)))
+    else:
+        patience_val = 2
+
+    c_cfg = CooptConfig(
+        schedule=step.config.get("schedule", "alternating"),
+        max_cycles=int(step.config.get("cycles", step.config.get("max_cycles", 2))),
+        harness_engine="skillopt" if h_eng == "skillopt" else "gepa",
+        patience=patience_val,
+        weight_steps_per_cycle=weight_steps_per_cycle,
+        run_interaction_arm=bool(
+            step.config.get("evaluate_interaction_grid", step.config.get("run_interaction_arm", True))
+        ),
+        run_matched_budget_arm=bool(step.config.get("run_matched_budget_arm", False)),
+        min_train_improvement=float(step.config.get("min_train_improvement", 1e-4)),
+        alpha=step_alpha,
+    )
+    coopt_report = run_alternating_coopt(
+        config=c_cfg,
+        base_model=base_model_name,
+        split=split_in,
+        stage_runner=_CooptStageRunner(),
+        harness_refiner=_coopt_refiner,
+        final_test_evaluator=_final_test_eval,
+        out_dir=step_dir,
+        # Uncapped: counts every rollout of the run (harness legs and weight legs) for the
+        # matched-budget arm; each harness leg keeps its own caps.
+        ledger=BudgetLedger(),
+    )
+    return coopt_report, captured_arm_rollouts, k_test
+
+
+def _restore_env(name: str, previous: str | None) -> None:
+    if previous is None:
+        os.environ.pop(name, None)
+    else:
+        os.environ[name] = previous
+
+
+def _hygiene_host_causes(report: Any, limit: int = 3) -> list[str]:
+    """The most common reasons hygiene controls failed on this computer, shortest form first."""
+    from collections import Counter
+
+    causes: Counter[str] = Counter()
+    for status in report.unchecked:
+        text = str(status.reason).removeprefix("could not be checked on this computer: ")
+        first = text.split("; ")[0].split(": ", 1)[-1]
+        # Docker's words name each check's own containers and networks; drop those names so the
+        # same cause counts once.
+        causes[re.sub(r"hyg-[0-9a-f]+-\d+-[a-z]+[\w.-]*", "<check>", first)[:200]] += 1
+    return [f"{cause} ({n} task{'s' if n != 1 else ''})" for cause, n in causes.most_common(limit)]
+
+
+def _hygiene_unchecked_lines(report: Any) -> list[str]:
+    """What a person reads when hygiene could not check some tasks on this computer."""
+    total = len(report.passed_task_ids) + len(report.quarantined) + len(report.unchecked)
+    head = (
+        f"actuator: verifier hygiene could not check {len(report.unchecked)} of {total} tasks on "
+        f"this computer ({report.checks_infra_failed} control checks failed here, not in the "
+        "task). They were left out, neither passed nor set aside, and are checked again on the "
+        "next run. Most common causes:"
+    )
+    return [head, *(f"actuator:   - {cause}" for cause in _hygiene_host_causes(report))]
+
+
+def _hygiene_unchecked_refusal(report: Any, task_dirs: Mapping[str, Path]) -> FlowError | None:
+    """A refusal when tasks hygiene could not check leave too few checked tasks to go on.
+
+    Too few means the passed tasks form fewer task families than qualification needs to make
+    separate train, dev and untouched test sets.
+    """
+    from actuator.harness.qualify import MIN_SPLIT_FAMILIES, infer_task_families
+
+    passed_dirs = [task_dirs[t] for t in report.passed_task_ids if t in task_dirs]
+    n_families = len(set(infer_task_families(passed_dirs)[0].values())) if passed_dirs else 0
+    if n_families >= MIN_SPLIT_FAMILIES:
+        return None
+    total = len(report.passed_task_ids) + len(report.quarantined) + len(report.unchecked)
+    causes = "; ".join(_hygiene_host_causes(report))
+    return FlowError(
+        f"Verifier hygiene could not check {len(report.unchecked)} of {total} tasks on this "
+        f"computer ({report.checks_infra_failed} control checks failed here, not in the task: "
+        f"{causes}). {len(report.passed_task_ids)} tasks passed, in {n_families} task "
+        f"famil{'y' if n_families == 1 else 'ies'}, and {len(report.quarantined)} were set aside "
+        f"on their own results: too few checked tasks to split into train, dev and untouched test "
+        f"sets (at least {MIN_SPLIT_FAMILIES} families), so nothing was trained. Fix the cause "
+        "(when Docker has no free network address range, `docker network prune` removes the "
+        "networks nothing uses) and run again; checks that finished are reused."
+    )
+
+
+def _pipeline_harness_names(loaded: PipelineRecipe, enabled_steps: Sequence[StepSpec]) -> list[str]:
+    """Every agent harness the pipeline's task steps run, in order, once each."""
+    names: list[str] = []
+    for step in enabled_steps:
+        if step.kind not in {"qualify", "harness_refine", "coopt", "eval_harness", "harness_adapter"}:
+            continue
+        raw = step.config.get("harnesses")
+        if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)) and raw:
+            names.extend(str(h).strip() for h in raw if str(h).strip())
+        else:
+            names.append(str(step.config.get("harness") or loaded.harness or "pi").strip())
+    return list(dict.fromkeys(names))
+
+
+def _refuse_unpinned_harnesses(loaded: PipelineRecipe, enabled_steps: Sequence[StepSpec]) -> None:
+    """Refuse, before any compute, a harness that cannot run here (:func:`harness_runnable_refusal`)."""
+    for name in _pipeline_harness_names(loaded, enabled_steps):
+        reason = harness_runnable_refusal(name, loaded.harness_versions.get(name))
+        if reason is not None:
+            raise ActuatorRefusal(f"{reason} Nothing was run.", code="refused", facts={"harness": name})
+
+
+def _harness_runtime_record(
+    loaded: PipelineRecipe, harnesses: set[str], bridges: Sequence[Any]
+) -> dict[str, Any]:
+    """Receipt ``harness_runtime``: each harness's pinned release and the images rollouts used."""
+    from actuator.harness.contracts import resolve_harness_version
+
+    versions: dict[str, str] = {}
+    for name in sorted(harnesses):
+        with contextlib.suppress(ValueError):
+            pin = resolve_harness_version(name, loaded.harness_versions.get(name))
+            if pin is not None:
+                versions[name] = pin
+    images: dict[str, dict[str, Any]] = {}
+    for bridge in bridges:
+        for record in getattr(bridge, "harness_images", ()) or ():
+            images.setdefault(str(record.get("image")), dict(record))
+    if not versions and not images:
+        return {}
+    return {"versions": versions, "images": [images[k] for k in sorted(images)]}
+
+
+def _pool_multi_harness_splits(
+    per_harness: Mapping[str, Any],
+    *,
+    dataset: str,
+    base_model: str,
+    k_attempts: int = 3,
+) -> Any:
+    """Combine per-harness ``QualifiedTaskSplit`` objects sharing one untouched ``test_ids``."""
+    from actuator.harness.contracts import MDEEstimate, QualifiedTaskSplit
+    from actuator.harness.qualify import compute_split_digest
+
+    names = list(per_harness.keys())
+    first = per_harness[names[0]]
+    test_ids = tuple(first.test_ids)
+    train_ids = tuple(sorted({tid for s in per_harness.values() for tid in s.train_ids}))
+    dev_ids = tuple(sorted({tid for s in per_harness.values() for tid in s.dev_ids}))
+    mixed_ids = tuple(sorted({tid for s in per_harness.values() for tid in s.mixed_ids}))
+    all_fail_sets = [set(s.all_fail_ids) for s in per_harness.values()]
+    all_pass_sets = [set(s.all_pass_ids) for s in per_harness.values()]
+    all_fail_ids = tuple(sorted(set.intersection(*all_fail_sets))) if all_fail_sets else ()
+    all_pass_ids = tuple(sorted(set.intersection(*all_pass_sets))) if all_pass_sets else ()
+
+    family_map: dict[str, str] = {}
+    tool_calls_acc: dict[str, list[float]] = {}
+    for s in per_harness.values():
+        family_map.update(s.family_map)
+        for fam, med in s.median_passing_tool_calls.items():
+            tool_calls_acc.setdefault(fam, []).append(float(med))
+    median_calls = {
+        fam: math.fsum(vals) / len(vals) for fam, vals in sorted(tool_calls_acc.items()) if vals
+    }
+
+    split_digests = {
+        "train": compute_split_digest(train_ids),
+        "dev": compute_split_digest(dev_ids),
+        "test": compute_split_digest(test_ids),
+    }
+    worst_name, worst_split = max(
+        per_harness.items(),
+        key=lambda item: (float(item[1].mde.mde_95), float(item[1].mde.estimated_task_sd)),
+    )
+    worst_mde = worst_split.mde
+    mde = MDEEstimate(
+        n_test=len(test_ids),
+        k_attempts=int(worst_mde.k_attempts) if int(worst_mde.k_attempts) > 0 else max(1, k_attempts),
+        estimated_task_sd=float(worst_mde.estimated_task_sd),
+        mde_95=float(worst_mde.mde_95),
+        recommended_k=max(int(s.mde.recommended_k) for s in per_harness.values()),
+        sufficient_power=all(bool(s.mde.sufficient_power) for s in per_harness.values()),
+        note=(
+            f"{worst_mde.note} "
+            f"(conservative max across harnesses: {', '.join(names)}; governing={worst_name})"
+        ),
+    )
+    return QualifiedTaskSplit(
+        dataset=dataset,
+        harness_name=",".join(names),
+        base_model=base_model,
+        train_ids=train_ids,
+        dev_ids=dev_ids,
+        test_ids=test_ids,
+        all_fail_ids=all_fail_ids,
+        all_pass_ids=all_pass_ids,
+        family_map=dict(sorted(family_map.items())),
+        median_passing_tool_calls=median_calls,
+        split_digests=split_digests,
+        mde=mde,
+        test_reads=0,
+        family_key=str(getattr(first, "family_key", "") or ""),
+        mixed_ids=mixed_ids,
+    )
+
+
+def _pipeline_training_effort(
+    loaded: PipelineRecipe, enabled_steps: Sequence[StepSpec], run_dir: Path
+) -> str | None:
+    """The reasoning control every harness-training step of the pipeline trains at
+    (``contracts.harness_training_reasoning_effort`` of each compiled step: harness GRPO steps
+    and co-optimization), when they all agree; ``None`` (the server's default) when none trains
+    an agent or they differ, which is said on the error stream."""
+    from actuator.harness.contracts import harness_training_reasoning_effort
+
+    found: dict[str, str | None] = {}
+    for step in enabled_steps:
+        # The steps refuse_before_spending already compiled (each with its own recipe).
+        if not step.recipe:
+            continue
+        if step.kind == "coopt":
+            compiled = _compile_pipeline_step_recipe(loaded, step, parent_out=run_dir)
+        elif step.kind in TRAINING_RECIPE_KINDS:
+            compiled = _compile_pipeline_step_recipe(loaded, step, parent_out=run_dir)
+            if not (
+                compiled.transform.kind == "grpo"
+                and (compiled.transform.harness or compiled.transform.harnesses)
+            ):
+                continue
+        else:
+            continue
+        found[step.id] = harness_training_reasoning_effort(compiled)
+    settings = set(found.values())
+    if len(settings) == 1:
+        return settings.pop()
+    if len(settings) > 1:
+        said = ", ".join(f"{sid}: {eff or 'the server default'}" for sid, eff in found.items())
+        print(
+            f"[actuator] note: the training steps reason at different settings ({said}), so task "
+            "selection and harness refinement run at the model server's default.",
+            file=sys.stderr,
+            flush=True,
+        )
+    return None
+
+
+def coopt_plan_notes(recipe: Any) -> list[str]:
+    """One plain sentence for each co-optimization step of the pipeline ``recipe`` that also
+    trains the model alone on the same rollout budget (``run_matched_budget_arm``,
+    ``harness.coopt.coopt_plan``): the extra training run, its size at most, and why it runs.
+    Said by the plan of ``actuator train``/``run --dry-run``, ``validate`` and the app's preview.
+    Empty for anything else."""
+    from actuator.harness.coopt import coopt_plan
+
+    if not isinstance(recipe, PipelineRecipe):
+        return []
+    said: list[str] = []
+    for step in recipe.enabled_steps():
+        if step.kind != "coopt":
+            continue
+        plan = coopt_plan(step.config, step.recipe)
+        if not plan["matched_arm"]:
+            said.append(
+                "This co-optimization does not also train the model alone on the same budget "
+                "(run_matched_budget_arm is off), so its verdict cannot say whether improving "
+                "the harness and the model together beat training the model alone."
+            )
+            continue
+        said.append(
+            "Besides improving the harness and the model in turns (up to "
+            f"{plan['weight_steps']:,} training steps), the run trains the model alone, with the "
+            "harness unchanged, on as many agent attempts as both used (up to about "
+            f"{plan['matched_steps_max']:,} more steps), and scores it with the others: the "
+            "verdict says whether doing both beat training the model alone only from that "
+            "comparison."
+        )
+    return said
+
+
+def run_pipeline_recipe(
+    pipeline: PipelineRecipe | str | Path,
+    *,
+    out_dir: str | Path | None = None,
+    overwrite: bool = False,
+    dry_run: bool = False,
+    verbose: bool = False,
+    new_run_id: str | None = None,
+    rollout_runner: Any | None = None,
+    hygiene_runner: Any | None = None,
+    reflection_lm_fn: Any | None = None,
+    proposer_fn: Any | None = None,
+    reflection_model: str | None = None,
+    reflection_api_base: str | None = None,
+    llm_url: str | None = None,
+    guard_url: str | None = None,
+    step_executor: Callable[..., PipelineResult] | None = None,
+    strict_gate: bool = False,
+    gpus: int | None = None,
+) -> PipelineResult:
+    """Execute a multi-step :class:`~actuator.recipes.stages.PipelineRecipe` in order.
+
+    Runs every enabled step (``verifier_hygiene``, ``qualify``, training blocks
+    compiled via :meth:`PipelineRecipe.compile_step_recipe`, ``harness_refine``,
+    ``coopt``, ``lora_soup``, ``super_adapter``, ``eval_harness``, ``bundle``,
+    and standard merge/eval/export steps), promotes ``delivery_step()`` outputs
+    to ``<run>/``, and writes a verified ``<run>/receipt.json`` carrying
+    ``pipeline_steps``, ``split_digests``, ``test_reads``, ``acl_scope``, and
+    ``artifact_kind``.
+    """
+    loaded = load_recipe_or_pipeline(pipeline) if isinstance(pipeline, (str, Path)) else pipeline
+    if isinstance(loaded, ApplianceRecipe):
+        return run_pipeline(
+            loaded,
+            out_dir=out_dir,
+            overwrite=overwrite,
+            dry_run=dry_run,
+            verbose=verbose,
+            new_run_id=new_run_id,
+        )
+
+    target_root = Path(out_dir) if out_dir is not None else Path(loaded.report)
+    planned_dir = target_root / new_run_id if new_run_id else target_root
+    enabled_steps = list(loaded.enabled_steps())
+
+    # Pre-spend Docker runtime check on Linux BEFORE validate_document's Hub task scan,
+    # credentials, dataset fetch, or vLLM boot (dry_run stays read-only).
+    from actuator.recipes.stages import runs_agent_tasks
+
+    if not dry_run and runs_agent_tasks(loaded) and rollout_runner is None:
+        needs_live_containers = any(
+            (s.kind == "verifier_hygiene" and hygiene_runner is None)
+            or s.kind in ("qualify", "harness_refine", "coopt", "eval_harness")
+            or (
+                s.kind in ("lora_soup", "super_adapter")
+                and s.config.get("tune_weights_on_dev") is True
+            )
+            or (
+                step_executor is None
+                and (
+                    s.kind == "harness_adapter"
+                    or (
+                        s.kind == "grpo"
+                        and bool(
+                            s.config.get("harness")
+                            or s.config.get("harnesses")
+                            or ((s.recipe or {}).get("transform") or {}).get("harness")
+                            or ((s.recipe or {}).get("transform") or {}).get("harnesses")
+                            or loaded.harness
+                        )
+                    )
+                )
+            )
+            for s in enabled_steps
+        )
+        if needs_live_containers:
+            from actuator.harness.contracts import (
+                DOCKER_UNAVAILABLE_CODE,
+                container_runs_refusal,
+                container_runtime_refusal,
+            )
+
+            if container_runs_refusal() is None:
+                runtime_reason = container_runtime_refusal()
+                if runtime_reason is not None:
+                    raise ActuatorRefusal(
+                        f"{runtime_reason} Nothing was run.", code=DOCKER_UNAVAILABLE_CODE
+                    )
+
+    has_refl_override = bool(
+        proposer_fn is not None
+        or reflection_lm_fn is not None
+        or (reflection_model and str(reflection_model).strip())
+    )
+    _, val_report = validate_document(
+        loaded,
+        processes=gpus,
+        has_reflection_lm=has_refl_override,
+    )
+    for warn in val_report.warnings:
+        _say(verbose, f"advisory: {warn}")
+
+    if dry_run:
+        return PipelineResult(
+            run_dir=planned_dir,
+            verdict="dry_run",
+            receipt_path=None,
+            artifact_path=None,
+            exit_code=EXIT_OK,
+            receipt=None,
+        )
+
+    has_qualify_step = any(s.kind == "qualify" for s in enabled_steps)
+
+    # Pre-spend reflection credential check BEFORE hygiene, qualify, or vLLM boot.
+    if proposer_fn is None and reflection_lm_fn is None:
+        from actuator.harness.refine import validate_reflection_credentials
+
+        for refl_step in enabled_steps:
+            if refl_step.kind in ("harness_refine", "coopt"):
+                refl_cfg = _resolve_reflection_lm_config(
+                    refl_step.config,
+                    reflection_model=reflection_model,
+                    reflection_api_base=reflection_api_base,
+                )
+                if refl_cfg is not None:
+                    validate_reflection_credentials(refl_cfg)
+
+    pipeline_sleep_level = max(
+        (int(s.config.get("vllm_sleep_level") or 1) for s in enabled_steps),
+        default=1,
+    )
+
+    # Pre-spend vLLM / LLM server reachability check & managed server boot for real rollouts.
+    rollout_step_kinds = {"qualify", "harness_refine", "coopt", "eval_harness"}
+    needs_rollout_llm = rollout_runner is None and any(
+        s.kind in rollout_step_kinds
+        or (s.kind in ("lora_soup", "super_adapter") and s.config.get("tune_weights_on_dev") is True)
+        for s in enabled_steps
+    )
+    has_shared_vllm_train = step_executor is None and any(
+        (s.kind in TRAINING_RECIPE_KINDS or s.kind == "coopt")
+        and (
+            str(s.config.get("execution_mode") or "").strip().lower() == "shared_vllm_async"
+            or str(((s.recipe or {}).get("training") or {}).get("vllm_mode") or "").strip().lower()
+            == "async"
+        )
+        for s in enabled_steps
+    )
+    has_sleep_wake_train = step_executor is None and any(
+        (s.kind in TRAINING_RECIPE_KINDS or s.kind == "coopt")
+        and str(s.config.get("execution_mode") or "").strip().lower() == "sleep_wake_1gpu"
+        for s in enabled_steps
+    )
+
+    explicit_pipeline_llm = (
+        llm_url
+        or next((str(s.config["llm_url"]).strip() for s in enabled_steps if s.config.get("llm_url")), "")
+        or os.environ.get("ACTUATOR_LLM_URL", "").strip()
+    )
+    # The model names the agent tasks ask the server for, and whether any adapter (trained,
+    # composed or given) is served during them: a server already running here is used only
+    # when it serves those names and no adapter must be loaded into it.
+    rollout_model_names = list(
+        dict.fromkeys(
+            name
+            for s in enabled_steps
+            if s.kind in rollout_step_kinds or s.kind in ("lora_soup", "super_adapter")
+            for name in [str(s.config.get("model") or loaded.model or "").strip()]
+            if name
+        )
+    )
+    serves_adapters = any(
+        s.kind in TRAINING_RECIPE_KINDS
+        or s.kind in ("coopt", "lora_soup", "super_adapter")
+        or bool(s.config.get("adapters"))
+        or any(
+            key.startswith("adapter")
+            or (isinstance(ref, StageArtifactRef) and ref.artifact == "adapter")
+            for key, ref in s.inputs.items()
+        )
+        for s in enabled_steps
+    )
+
+    with contextlib.ExitStack() as stack:
+        managed_vllm_base: str | None = None
+        if loaded.harness_versions:
+            # Rollouts started by this run (including training steps in child processes) read
+            # the recipe's harness pins from here (actuator.harness.contracts).
+            from actuator.harness.contracts import HARNESS_VERSIONS_ENV
+
+            prev_pins = os.environ.get(HARNESS_VERSIONS_ENV)
+            merged_pins: dict[str, str] = {}
+            if prev_pins:
+                with contextlib.suppress(json.JSONDecodeError, TypeError, ValueError):
+                    merged_pins.update(
+                        {str(k): str(v) for k, v in dict(json.loads(prev_pins)).items()}
+                    )
+            merged_pins.update(loaded.harness_versions)
+            os.environ[HARNESS_VERSIONS_ENV] = json.dumps(merged_pins, sort_keys=True)
+            stack.callback(_restore_env, HARNESS_VERSIONS_ENV, prev_pins)
+
+        if needs_rollout_llm or has_shared_vllm_train:
+            if explicit_pipeline_llm:
+                if needs_rollout_llm and not _is_llm_endpoint_reachable(explicit_pipeline_llm):
+                    raise ActuatorRefusal(
+                        f"Configured LLM endpoint {explicit_pipeline_llm!r} is not reachable. "
+                        "Start your OpenAI-compatible inference server (vLLM, Ollama, llama-server, "
+                        "or MLX server) before running this pipeline. Nothing was run."
+                    )
+                if needs_rollout_llm:
+                    _refuse_wrong_served_model(explicit_pipeline_llm, rollout_model_names)
+            else:
+                default_url = "http://127.0.0.1:8000"
+                # A server already on :8000 is never used on faith: only when it lists the model
+                # the agent tasks ask for and the run loads no adapter into it.
+                default_entries = (
+                    _served_models(default_url)
+                    if needs_rollout_llm and not has_shared_vllm_train
+                    else None
+                )
+                default_serves = default_entries is not None and all(
+                    _serves_model(default_entries, n) for n in rollout_model_names
+                )
+                if default_entries is None:
+                    default_unusable = ""
+                elif not default_serves:
+                    default_unusable = (
+                        f"A model server answers at {default_url}, but it serves "
+                        f"{_listed_model_ids(default_entries)}, not "
+                        f"{', '.join(rollout_model_names) or 'the run model'}. "
+                    )
+                elif serves_adapters:
+                    default_unusable = (
+                        f"The model server at {default_url} serves "
+                        f"{', '.join(rollout_model_names)}, but this run loads a trained adapter "
+                        "into the server during agent tasks, which needs a vLLM server Actuator "
+                        "starts itself (with adapters enabled), or one named with ACTUATOR_LLM_URL "
+                        "or the step's llm_url. "
+                    )
+                else:
+                    default_unusable = ""
+                if default_serves and not serves_adapters:
+                    managed_vllm_base = None
+                    print(
+                        f"[actuator] Using the model server already running at {default_url}: it "
+                        f"serves {', '.join(rollout_model_names)}.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                else:
+                    from actuator.cli import launch
+                    from actuator.recipes.hardware import detect
+
+                    managed_ctx = getattr(launch, "managed_vllm_server", None)
+                    hw = detect()
+                    can_boot_vllm = callable(managed_ctx) and hw.kind == "cuda" and bool(loaded.model)
+                    if can_boot_vllm:
+                        max_rank = max(
+                            (
+                                int(s.config.get("max_lora_rank") or 0)
+                                for s in enabled_steps
+                                if s.config.get("max_lora_rank") is not None
+                            ),
+                            default=64,
+                        )
+                        vllm_gpu_idx = (
+                            (len(hw.gpu_memory_gib) - 1)
+                            if (has_shared_vllm_train and len(hw.gpu_memory_gib) >= 2)
+                            else None
+                        )
+                        def _first_vllm_opt(key: str) -> Any:
+                            for s in enabled_steps:
+                                if key in s.config and s.config[key] is not None:
+                                    return s.config[key]
+                                rec_targs = (s.recipe or {}).get("trainer_args")
+                                if (
+                                    isinstance(rec_targs, Mapping)
+                                    and key in rec_targs
+                                    and rec_targs[key] is not None
+                                ):
+                                    return rec_targs[key]
+                            return getattr(loaded, key, None)
+
+                        try:
+                            managed_kwargs: dict[str, Any] = {
+                                "enable_lora": True,
+                                "max_loras": 6,
+                                "max_lora_rank": max(64, max_rank),
+                                "enable_sleep_mode": bool(
+                                    has_sleep_wake_train and not has_shared_vllm_train
+                                ),
+                                "start_awake": True,
+                                "gpu_index": vllm_gpu_idx,
+                                "port": 0,
+                            }
+                            vllm_gpu_util = _first_vllm_opt("vllm_gpu_memory_utilization")
+                            if vllm_gpu_util is not None:
+                                managed_kwargs["gpu_memory_utilization"] = (
+                                    vllm_gpu_util
+                                    if isinstance(vllm_gpu_util, bool)
+                                    else float(vllm_gpu_util)
+                                )
+                            vllm_max_len = _first_vllm_opt("vllm_max_model_length")
+                            if vllm_max_len is not None:
+                                managed_kwargs["max_model_len"] = (
+                                    vllm_max_len
+                                    if isinstance(vllm_max_len, bool)
+                                    else int(vllm_max_len)
+                                )
+                            vllm_parser = _first_vllm_opt("vllm_tool_call_parser")
+                            if vllm_parser is not None:
+                                managed_kwargs["tool_call_parser"] = (
+                                    "none" if vllm_parser is False else str(vllm_parser)
+                                )
+                            managed_vllm_base = _normalize_vllm_base_url(
+                                stack.enter_context(
+                                    managed_ctx(
+                                        str(loaded.model),
+                                        **managed_kwargs,
+                                    )
+                                )
+                            )
+                        except Exception as exc:
+                            raise ActuatorRefusal(
+                                f"{default_unusable}Starting a vLLM server for this run failed: "
+                                f"{exc}. Free the graphics card, or start an OpenAI-compatible "
+                                "server that serves the model and name it with ACTUATOR_LLM_URL "
+                                "or the step's llm_url. Nothing was run."
+                            ) from exc
+                    elif needs_rollout_llm:
+                        raise ActuatorRefusal(
+                            (
+                                default_unusable
+                                or f"No OpenAI-compatible model server answers at {default_url}/v1. "
+                            )
+                            + "Actuator starts its own vLLM server only on an NVIDIA graphics "
+                            "card. Start a server here that serves "
+                            f"{', '.join(rollout_model_names) or 'the model'} under that name "
+                            "(llama-server, the MLX server, vLLM or Ollama) on port 8000, or name "
+                            "one with ACTUATOR_LLM_URL or the step's llm_url, then run again. "
+                            "Nothing was run."
+                        )
+
+        run_dir = claim_run_dir(target_root, new_run_id=new_run_id, overwrite=overwrite)
+        (run_dir / PHASES_FILE).write_text("", encoding="utf-8")
+
+        started_all = time.perf_counter()
+        step_results: list[StepExecutionResult] = []
+        stage_records: list[StageRecord] = []
+        artifacts: dict[tuple[str, str], Path | None] = {}
+        objects: dict[tuple[str, str], Any] = {}
+        task_dirs_cache: dict[str, dict[str, Path]] = {}
+
+        # Live step tracker written atomically to <run_dir>/pipeline_steps.json for Studio/CLI.
+        live_steps_state: list[dict[str, Any]] = [
+            {
+                "step_id": s.id,
+                "kind": s.kind,
+                "status": "pending",
+                "artifact_kind": None,
+                "artifact_path": None,
+                "receipt_path": None,
+                "metrics": {},
+                "elapsed_s": 0.0,
+            }
+            for s in enabled_steps
+        ]
+        _write_json_atomic(run_dir / _PIPELINE_STEPS_FILE, live_steps_state)
+
+        def _record_step_running(idx: int, step_obj: StepSpec, step_dir_path: Path) -> None:
+            entry = {
+                "step_id": step_obj.id,
+                "kind": step_obj.kind,
+                "status": "running",
+                "artifact_kind": None,
+                "artifact_path": None,
+                "receipt_path": None,
+                "metrics": {},
+                "elapsed_s": 0.0,
+            }
+            live_steps_state[idx] = entry
+            _write_json_atomic(step_dir_path / "step_result.json", entry)
+            _write_json_atomic(run_dir / _PIPELINE_STEPS_FILE, live_steps_state)
+            _phase(run_dir, step_obj.kind, "started")
+
+        def _record_step_done(
+            idx: int,
+            res: StepExecutionResult,
+            step_dir_path: Path,
+            *,
+            emit_phase: bool = True,
+        ) -> None:
+            step_results.append(res)
+            payload = res.to_dict()
+            live_steps_state[idx] = payload
+            _write_json_atomic(step_dir_path / "step_result.json", payload)
+            _write_json_atomic(run_dir / _PIPELINE_STEPS_FILE, live_steps_state)
+            if emit_phase:
+                _phase(run_dir, res.kind, "done")
+
+        hygiene_report: Any | None = None
+        split_obj: Any | None = None
+        latest_adapter_path: Path | None = None
+        latest_harness_patch: Any | None = None
+        latest_verdict: Any | None = None
+        latest_coopt_report: Any | None = None
+        coopt_test_rollouts: dict[str, list[Any]] | None = None
+        coopt_test_k: int | None = None
+        coopt_test_effort: str | None = None
+        split_digests: dict[str, str] = {}
+        test_reads = 0
+        # The reasoning setting each step's adapter was trained at ({"effort", "thinking"}),
+        # carried through composition to the verdict, the bundle and the receipt.
+        trained_reasoning_by_step: dict[str, dict[str, Any]] = {}
+
+        bridges_used: list[Any] = []
+        harnesses_used: set[str] = set()
+
+        def _get_task_dirs(dataset_spec: str) -> dict[str, Path]:
+            if dataset_spec not in task_dirs_cache:
+                task_dirs_cache[dataset_spec] = _resolve_pipeline_task_dirs(dataset_spec)
+            return task_dirs_cache[dataset_spec]
+
+        def _resolve_input(step: StepSpec, key: str, expected_artifact: str | None = None) -> Any:
+            ref = step.inputs.get(key)
+            if isinstance(ref, StageArtifactRef):
+                val = objects.get((ref.from_step, ref.artifact))
+                return val if val is not None else artifacts.get((ref.from_step, ref.artifact))
+            if isinstance(ref, str):
+                return Path(ref).expanduser()
+            if expected_artifact is not None:
+                for ref_val in step.inputs.values():
+                    if isinstance(ref_val, StageArtifactRef) and ref_val.artifact == expected_artifact:
+                        val = objects.get((ref_val.from_step, ref_val.artifact))
+                        return (
+                            val
+                            if val is not None
+                            else artifacts.get((ref_val.from_step, ref_val.artifact))
+                        )
+            return None
+
+        def _resolve_artifact_path(
+            step: StepSpec, key: str, expected_artifact: str | None = None
+        ) -> Path | None:
+            """Resolve a filesystem artifact path, strictly preferring ``artifacts[...]`` over metadata dicts."""
+            ref = step.inputs.get(key)
+            if isinstance(ref, StageArtifactRef):
+                art = artifacts.get((ref.from_step, ref.artifact))
+                if art is not None:
+                    return Path(art)
+                obj = objects.get((ref.from_step, ref.artifact))
+                return Path(obj) if isinstance(obj, (str, Path)) else None
+            if isinstance(ref, str):
+                return Path(ref).expanduser()
+            if expected_artifact is not None:
+                for ref_val in step.inputs.values():
+                    if isinstance(ref_val, StageArtifactRef) and ref_val.artifact == expected_artifact:
+                        art = artifacts.get((ref_val.from_step, ref_val.artifact))
+                        if art is not None:
+                            return Path(art)
+                        obj = objects.get((ref_val.from_step, ref_val.artifact))
+                        return Path(obj) if isinstance(obj, (str, Path)) else None
+            return None
+
+        served_by_vllm: dict[str, bool] = {}
+        rollout_concurrency: dict[str, int] = {}
+
+        def _containers_at_once(step: StepSpec, task_dirs: Sequence[Path]) -> int:
+            """``max_concurrent_containers`` for ``step``'s agent tasks: the step's own, else
+            hygiene's machine-sized default (Docker's CPUs, memory and free networks) when the
+            model server is vLLM, which batches concurrent requests; one at a time for a server
+            that answers one request at a time (Ollama, llama-server, the MLX server), where
+            parallel agents would only wait on it and time out."""
+            raw = step.config.get("max_concurrent_containers")
+            if raw is not None:
+                return int(raw)
+            url = _llm_url_for(step)
+            if url not in served_by_vllm:
+                entries = _served_models(url) or []
+                served_by_vllm[url] = any(str(e.get("owned_by") or "") == "vllm" for e in entries)
+            if not served_by_vllm[url] or not task_dirs:
+                return 1
+            from actuator.harness.hygiene import default_max_concurrent_containers
+
+            return default_max_concurrent_containers(list(task_dirs))
+
+        def _runner_for(
+            step: StepSpec, step_dir: Path, task_dirs: Sequence[Path] = ()
+        ) -> Any:
+            if rollout_runner is not None:
+                return rollout_runner
+            from actuator.adapters.trl.harbor_openenv import HarborOpenEnvBridge
+
+            concurrency = _containers_at_once(step, task_dirs)
+            rollout_concurrency[step.id] = concurrency
+            bridge_kwargs: dict[str, Any] = {
+                "run_id": _bridge_run_id(loaded.run.id, step.id),
+                "trace_dir": step_dir / "traces",
+                "max_concurrent_containers": concurrency,
+            }
+            if step.config.get("max_output_tokens") is not None:
+                bridge_kwargs["max_output_tokens"] = int(step.config["max_output_tokens"])
+            bridge = HarborOpenEnvBridge(**bridge_kwargs)
+            bridges_used.append(bridge)
+            return bridge
+
+        def _llm_url_for(step: StepSpec) -> str:
+            if managed_vllm_base is not None:
+                return f"{managed_vllm_base}/v1"
+            return (
+                llm_url
+                or str(step.config.get("llm_url") or "")
+                or os.environ.get("ACTUATOR_LLM_URL")
+                or "http://127.0.0.1:8000/v1"
+            )
+
+        def _adapter_inputs_reasoning(step: StepSpec) -> dict[str, Any] | None:
+            """The ``trained_reasoning`` of the adapter(s) ``step`` takes in (combined when
+            several), or ``None`` when it takes no adapter."""
+            from actuator.eval.harness_verdict import read_trained_reasoning
+            from actuator.harness.contracts import combine_reasoning
+
+            found: list[Any] = []
+            for key, ref in step.inputs.items():
+                if isinstance(ref, StageArtifactRef):
+                    if ref.artifact == "adapter":
+                        found.append(trained_reasoning_by_step.get(ref.from_step))
+                elif key.startswith("adapter"):
+                    found.append(read_trained_reasoning(ref))
+            if not found and step.config.get("adapters"):
+                found = [read_trained_reasoning(str(a)) for a in step.config["adapters"]]
+            return combine_reasoning(found) if found else None
+
+        def _harness_targets_for(
+            step: StepSpec, dataset_spec: str, *, reasoning_effort: str | None = None
+        ) -> list[Any]:
+            from actuator.harness.contracts import HarnessTarget
+
+            harnesses_raw = step.config.get("harnesses")
+            if (
+                isinstance(harnesses_raw, Sequence)
+                and not isinstance(harnesses_raw, (str, bytes))
+                and harnesses_raw
+            ):
+                names = list(dict.fromkeys(str(h).strip() for h in harnesses_raw if str(h).strip()))
+            else:
+                names = [str(step.config.get("harness") or loaded.harness or "pi").strip()]
+            sandbox_raw = str(step.config.get("sandbox") or "docker")
+            sandbox: Any = (
+                sandbox_raw if sandbox_raw in ("docker", "podman", "apple-container") else "docker"
+            )
+            harnesses_used.update(names)
+            return [
+                HarnessTarget(
+                    name=h_name,
+                    dataset=dataset_spec,
+                    sandbox=sandbox,
+                    model=str(step.config.get("model") or loaded.model or ""),
+                    reasoning_effort=reasoning_effort,
+                    agent_timeout_sec=float(
+                        step.config.get("agent_timeout_sec", step.config.get("timeout_sec", 600.0))
+                    ),
+                    agent_step_limit=int(step.config.get("agent_step_limit", 30)),
+                    acl_scope=loaded.effective_acl_scope(step),
+                    version=loaded.harness_versions.get(h_name),
+                )
+                for h_name in names
+            ]
+
+        register_live_loras = bool(managed_vllm_base is not None or rollout_runner is None)
+        live_guard_eligible = bool(rollout_runner is None)
+        # The reasoning setting the pipeline's weight training asks for, so task selection
+        # (qualify) and harness refinement see the agent as training will: one setting when
+        # every harness-training step agrees, else the server's default (with a note).
+        pipeline_effort = _pipeline_training_effort(loaded, enabled_steps, run_dir)
+
+        for step_idx, step in enumerate(enabled_steps):
+            if (run_dir / _STOP_SENTINEL).exists():
+                for rem_idx in range(step_idx, len(enabled_steps)):
+                    rem = enabled_steps[rem_idx]
+                    rem_dir = run_dir / "steps" / rem.id
+                    rem_dir.mkdir(parents=True, exist_ok=True)
+                    _record_step_done(
+                        rem_idx,
+                        StepExecutionResult(
+                            step_id=rem.id,
+                            kind=rem.kind,
+                            status="stopped",
+                            error="Stopped at step boundary as requested.",
+                        ),
+                        rem_dir,
+                        emit_phase=False,
+                    )
+                    stage_records.append(StageRecord(rem.id, "stopped", 0.0, "stop requested"))
+                break
+
+            step_dir = run_dir / "steps" / step.id
+            step_dir.mkdir(parents=True, exist_ok=True)
+            step_t0 = time.perf_counter()
+            _record_step_running(step_idx, step, step_dir)
+            _say(verbose, f"step {step.id} ({step.kind}) starting")
+
+            if step.kind == "verifier_hygiene":
+                from actuator.harness.hygiene import run_verifier_hygiene
+
+                dataset_spec = str(step.config.get("dataset") or "").strip()
+                if not dataset_spec:
+                    raise FlowError(f"Step {step.id!r} (verifier_hygiene) requires config.dataset.")
+                tdirs = _get_task_dirs(dataset_spec)
+                raw_conc = step.config.get("max_concurrent_containers")
+                report = run_verifier_hygiene(
+                    list(tdirs.values()),
+                    dataset=dataset_spec,
+                    runner=hygiene_runner,
+                    out_dir=step_dir,
+                    allow_task_env=tuple(step.config.get("allow_task_env") or ()),
+                    min_timeout_sec=float(step.config.get("min_timeout_sec", 10.0)),
+                    max_concurrent_containers=raw_conc,
+                    use_cache=step.config.get("cache") is not False,
+                )
+                if report.unchecked:
+                    # Missing is never zero: tasks this computer could not check are named,
+                    # and the run stops if too few checked tasks are left to go on with.
+                    for line in _hygiene_unchecked_lines(report):
+                        print(line, file=sys.stderr, flush=True)
+                    too_few = _hygiene_unchecked_refusal(report, tdirs)
+                    if too_few is not None:
+                        raise too_few
+                hygiene_report = report
+                q_path = step_dir / "quarantined.json"
+                artifacts[(step.id, "quarantine_report")] = q_path
+                objects[(step.id, "quarantine_report")] = report
+                elapsed = time.perf_counter() - step_t0
+                _record_step_done(
+                    step_idx,
+                    StepExecutionResult(
+                        step_id=step.id,
+                        kind=step.kind,
+                        status="ok",
+                        artifact_kind="quarantine_report",
+                        artifact_path=q_path,
+                        metrics={
+                            "passed_count": len(report.passed_task_ids),
+                            "quarantined_count": len(report.quarantined),
+                            "reference_unavailable_count": len(report.reference_unavailable_ids),
+                            "unchecked_count": len(report.unchecked),
+                            "checks_total": report.checks_total,
+                            "checks_cached": report.checks_cached,
+                            "checks_infra_failed": report.checks_infra_failed,
+                            "max_concurrent_containers": report.max_concurrent_containers,
+                        },
+                        elapsed_s=elapsed,
+                    ),
+                    step_dir,
+                )
+                no_ref = len(report.reference_unavailable_ids)
+                stage_records.append(
+                    StageRecord(
+                        step.id,
+                        "ok",
+                        elapsed,
+                        f"{len(report.passed_task_ids)} passed, {len(report.quarantined)} quarantined"
+                        + (
+                            f", {len(report.unchecked)} could not be checked on this computer "
+                            "(left out; checked again on the next run)"
+                            if report.unchecked
+                            else ""
+                        )
+                        + (f", {no_ref} without a reference solution (checked by noop/wrong only)" if no_ref else "")
+                        + (
+                            f"; {report.checks_cached} of {report.checks_total} checks reused from the hygiene cache"
+                            if report.checks_cached
+                            else ""
+                        ),
+                    )
+                )
+                continue
+
+            if step.kind == "qualify":
+                from actuator.harness.qualify import qualify_tasks
+
+                q_in = _resolve_input(step, "quarantine", "quarantine_report") or hygiene_report
+                dataset_spec = str(
+                    step.config.get("dataset")
+                    or (getattr(q_in, "dataset", None) if q_in is not None else "")
+                    or ""
+                ).strip()
+                if not dataset_spec:
+                    raise FlowError(f"Step {step.id!r} (qualify) requires config.dataset.")
+                tdirs = _get_task_dirs(dataset_spec)
+                if q_in is not None and hasattr(q_in, "passed_task_ids"):
+                    selected_dirs = [tdirs[tid] for tid in q_in.passed_task_ids if tid in tdirs]
+                else:
+                    selected_dirs = list(tdirs.values())
+                if not selected_dirs:
+                    raise FlowError(
+                        f"Step {step.id!r} (qualify) received 0 passing tasks after verifier hygiene."
+                    )
+
+                targets = _harness_targets_for(step, dataset_spec, reasoning_effort=pipeline_effort)
+                k_attempts = int(step.config.get("k_attempts", step.config.get("k_rollouts", 4)))
+                raw_group_size = step.config.get("group_size")
+                if raw_group_size is not None:
+                    group_size = max(2, int(raw_group_size))
+                else:
+                    downstream_gens = [
+                        int(
+                            ((s.recipe or {}).get("trainer_args") or {}).get("num_generations")
+                            or s.config.get("num_generations")
+                            or 0
+                        )
+                        for s in enabled_steps[step_idx + 1 :]
+                        if s.kind in TRAINING_RECIPE_KINDS or s.kind == "coopt"
+                    ]
+                    group_size = max(2, max([4, k_attempts, *downstream_gens]))
+                if step.config.get("keep_all_fail") is not None:
+                    keep_all_fail = bool(step.config["keep_all_fail"])
+                else:
+                    keep_all_fail = any(
+                        s.kind in ("harness_refine", "coopt")
+                        and (
+                            (
+                                isinstance(s.inputs.get("split"), StageArtifactRef)
+                                and s.inputs["split"].from_step == step.id
+                                and s.inputs["split"].artifact == "qualified_split"
+                            )
+                            or "split" not in s.inputs
+                        )
+                        for s in enabled_steps[step_idx + 1 :]
+                    )
+                train_frac = float(step.config.get("train_fraction", step.config.get("train_frac", 0.60)))
+                dev_frac = float(step.config.get("dev_fraction", step.config.get("dev_frac", 0.20)))
+                raw_test_frac = step.config.get("test_fraction", step.config.get("test_frac"))
+                if raw_test_frac is not None:
+                    test_frac = float(raw_test_frac)
+                    if test_frac <= 0.0:
+                        raise FlowError(
+                            f"Step {step.id!r} (qualify) requires test_fraction > 0 to keep an untouched test split."
+                        )
+                    if abs((train_frac + dev_frac + test_frac) - 1.0) > 1e-3:
+                        raise FlowError(
+                            f"Step {step.id!r} (qualify) split fractions must sum to 1.0 "
+                            f"(got train={train_frac}, dev={dev_frac}, test={test_frac})."
+                        )
+
+                runner = _runner_for(step, step_dir, selected_dirs)
+                eff_url = _llm_url_for(step)
+                base_model_name = str(loaded.model or targets[0].model or "base")
+                min_mixed_prob = float(step.config.get("min_mixed_prob", 0.25))
+                if managed_vllm_base is not None:
+                    _wake_vllm_server(managed_vllm_base, sleep_level=pipeline_sleep_level)
+
+                if len(targets) == 1:
+                    split = qualify_tasks(
+                        selected_dirs,
+                        harness=targets[0],
+                        base_model=base_model_name,
+                        rollout_runner=runner,
+                        llm_url=eff_url,
+                        k_rollouts=k_attempts,
+                        group_size=group_size,
+                        seed=loaded.run.seed,
+                        train_frac=train_frac,
+                        dev_frac=dev_frac,
+                        min_mixed_prob=min_mixed_prob,
+                        keep_all_fail=keep_all_fail,
+                        out_dir=step_dir,
+                    )
+                    per_harness_summary: dict[str, Any] = {
+                        targets[0].name: {
+                            "n_train": len(split.train_ids),
+                            "n_dev": len(split.dev_ids),
+                            "n_test": len(split.test_ids),
+                        }
+                    }
+                else:
+                    per_harness_splits: dict[str, Any] = {}
+                    for h_target in targets:
+                        sub_dir = step_dir / f"qualify_{h_target.name}"
+                        sub_dir.mkdir(parents=True, exist_ok=True)
+                        per_harness_splits[h_target.name] = qualify_tasks(
+                            selected_dirs,
+                            harness=h_target,
+                            base_model=base_model_name,
+                            rollout_runner=runner,
+                            llm_url=eff_url,
+                            k_rollouts=k_attempts,
+                            group_size=group_size,
+                            seed=loaded.run.seed,
+                            train_frac=train_frac,
+                            dev_frac=dev_frac,
+                            min_mixed_prob=min_mixed_prob,
+                            keep_all_fail=keep_all_fail,
+                            out_dir=sub_dir,
+                        )
+                    split = _pool_multi_harness_splits(
+                        per_harness_splits,
+                        dataset=dataset_spec,
+                        base_model=base_model_name,
+                        k_attempts=k_attempts,
+                    )
+                    _write_json_atomic(step_dir / "qualified_tasks.json", split.to_dict())
+                    _write_json_atomic(
+                        step_dir / "qualified_tasks_by_harness.json",
+                        {name: s.to_dict() for name, s in per_harness_splits.items()},
+                    )
+                    per_harness_summary = {
+                        name: {
+                            "n_train": len(s.train_ids),
+                            "n_dev": len(s.dev_ids),
+                            "n_test": len(s.test_ids),
+                        }
+                        for name, s in per_harness_splits.items()
+                    }
+
+                split_obj = split
+                split_digests = dict(split.split_digests)
+                test_reads = max(test_reads, int(split.test_reads))
+                q_split_path = step_dir / "qualified_tasks.json"
+                artifacts[(step.id, "qualified_split")] = q_split_path
+                objects[(step.id, "qualified_split")] = split
+                elapsed = time.perf_counter() - step_t0
+                _record_step_done(
+                    step_idx,
+                    StepExecutionResult(
+                        step_id=step.id,
+                        kind=step.kind,
+                        status="ok",
+                        artifact_kind="qualified_split",
+                        artifact_path=q_split_path,
+                        metrics={
+                            "harnesses": [t.name for t in targets],
+                            "per_harness": per_harness_summary,
+                            "n_train": len(split.train_ids),
+                            "n_dev": len(split.dev_ids),
+                            "n_test": len(split.test_ids),
+                            "n_mixed": len(split.mixed_ids),
+                            "n_all_fail": len(split.all_fail_ids),
+                            "n_all_pass": len(split.all_pass_ids),
+                            "keep_all_fail": keep_all_fail,
+                            "mde_95": split.mde.mde_95,
+                            "sufficient_power": split.mde.sufficient_power,
+                            "family_key": split.family_key,
+                            "n_families": len(set(split.family_map.values())),
+                            "max_concurrent_containers": rollout_concurrency.get(step.id),
+                            "reasoning_effort": pipeline_effort,
+                        },
+                        elapsed_s=elapsed,
+                    ),
+                    step_dir,
+                )
+                stage_records.append(
+                    StageRecord(
+                        step.id,
+                        "ok",
+                        elapsed,
+                        f"train={len(split.train_ids)} dev={len(split.dev_ids)} test={len(split.test_ids)}",
+                    )
+                )
+                continue
+
+            if step.kind in TRAINING_RECIPE_KINDS:
+                from actuator.harness.contracts import QualifiedTaskSplit
+
+                split_ref = _resolve_input(step, "split", "qualified_split")
+                if step.kind == "harness_adapter" and has_qualify_step and split_ref is None:
+                    raise FlowError(
+                        f"Step {step.id!r} (harness_adapter) must declare a qualified_split input "
+                        "when a qualify step exists in the pipeline so weight training stays "
+                        "strictly on train_ids and never trains on dev or test tasks."
+                    )
+                if isinstance(split_ref, Path) and split_ref.is_file():
+                    split_ref = QualifiedTaskSplit.from_dict(
+                        json.loads(split_ref.read_text(encoding="utf-8"))
+                    )
+                train_ids_for_step: tuple[str, ...] | None = None
+                if split_ref is not None and hasattr(split_ref, "train_ids"):
+                    train_ids_for_step = tuple(split_ref.train_ids)
+                    if not train_ids_for_step:
+                        from actuator.harness.contracts import empty_split_refusal
+
+                        raise empty_split_refusal(
+                            split_ref,
+                            what=f"step {step.id!r} ({step.kind})",
+                            missing="train_ids",
+                        )
+
+                patch_in = _resolve_input(step, "harness_patch", "harness_patch")
+                patch_dir_for_step: Path | None = None
+                if patch_in is not None:
+                    if hasattr(patch_in, "patch_dir"):
+                        patch_dir_for_step = Path(patch_in.patch_dir)
+                    elif isinstance(patch_in, Path) and patch_in.is_dir():
+                        patch_dir_for_step = patch_in
+
+                init_adapter_in = _resolve_artifact_path(step, "adapter", "adapter")
+                compiled_recipe = _compile_pipeline_step_recipe(
+                    loaded,
+                    step,
+                    parent_out=run_dir,
+                    task_ids=train_ids_for_step,
+                    harness_patch_dir=patch_dir_for_step,
+                    init_adapter_path=str(init_adapter_in) if init_adapter_in is not None else None,
+                )
+                if compiled_recipe.transform.kind == "grpo" and (
+                    compiled_recipe.transform.harness or compiled_recipe.transform.harnesses
+                ):
+                    from actuator.harness.contracts import (
+                        harness_training_reasoning_effort,
+                        reasoning_setting,
+                    )
+
+                    trained_reasoning_by_step[step.id] = reasoning_setting(
+                        harness_training_reasoning_effort(compiled_recipe)
+                    )
+                sub_res = _execute_training_step(
+                    compiled_recipe,
+                    step_dir,
+                    step_executor=step_executor,
+                    shared_vllm_url=managed_vllm_base,
+                    gpus=gpus,
+                    verbose=verbose,
+                )
+                art_kind: Any = (
+                    "adapter"
+                    if (compiled_recipe.lora is not None and compiled_recipe.export_mode == "adapter")
+                    else "merged"
+                )
+                if sub_res.exit_code == EXIT_OK and sub_res.artifact_path is not None:
+                    artifacts[(step.id, art_kind)] = sub_res.artifact_path
+                    if art_kind == "adapter":
+                        latest_adapter_path = sub_res.artifact_path
+                elapsed = time.perf_counter() - step_t0
+                step_failed = sub_res.exit_code != EXIT_OK
+                _record_step_done(
+                    step_idx,
+                    StepExecutionResult(
+                        step_id=step.id,
+                        kind=step.kind,
+                        status="failed" if step_failed else "ok",
+                        artifact_kind=art_kind,
+                        artifact_path=sub_res.artifact_path,
+                        receipt_path=sub_res.receipt_path,
+                        metrics={"verdict": sub_res.verdict, "exit_code": sub_res.exit_code},
+                        elapsed_s=elapsed,
+                        error=(
+                            f"Training step {step.id!r} exited with code {sub_res.exit_code}."
+                            if step_failed
+                            else None
+                        ),
+                    ),
+                    step_dir,
+                )
+                stage_records.append(StageRecord(step.id, sub_res.verdict, elapsed, step.kind))
+                if step_failed:
+                    for rem_idx in range(step_idx + 1, len(enabled_steps)):
+                        rem = enabled_steps[rem_idx]
+                        rem_dir = run_dir / "steps" / rem.id
+                        rem_dir.mkdir(parents=True, exist_ok=True)
+                        _record_step_done(
+                            rem_idx,
+                            StepExecutionResult(
+                                step_id=rem.id,
+                                kind=rem.kind,
+                                status="skipped",
+                                error=f"Skipped because prior step {step.id!r} failed.",
+                            ),
+                            rem_dir,
+                            emit_phase=False,
+                        )
+                        stage_records.append(
+                            StageRecord(rem.id, "skipped", 0.0, f"skipped after {step.id} failed")
+                        )
+                    break
+                continue
+
+            if step.kind == "harness_refine":
+                from actuator.harness.contracts import (
+                    DEFAULT_EDITABLE_ALLOWLIST,
+                    HarnessSurface,
+                    QualifiedTaskSplit,
+                )
+                from actuator.harness.refine import (
+                    DEFAULT_SKILL_MAX_TOKENS,
+                    DEFAULT_SKILL_MIN_TOKENS,
+                    RefineConfig,
+                    refine_harness,
+                )
+
+                split_in = _resolve_input(step, "split", "qualified_split") or split_obj
+                if isinstance(split_in, Path) and split_in.is_file():
+                    split_in = QualifiedTaskSplit.from_dict(
+                        json.loads(split_in.read_text(encoding="utf-8"))
+                    )
+                if split_in is None:
+                    raise FlowError(f"Step {step.id!r} (harness_refine) requires a qualified_split input.")
+                if not split_in.train_ids:
+                    from actuator.harness.contracts import empty_split_refusal
+
+                    raise empty_split_refusal(
+                        split_in,
+                        what=f"step {step.id!r} (harness_refine)",
+                        missing="train_ids",
+                    )
+                if not split_in.dev_ids:
+                    from actuator.harness.contracts import empty_split_refusal
+
+                    raise empty_split_refusal(
+                        split_in,
+                        what=f"step {step.id!r} (harness_refine)",
+                        missing="dev_ids",
+                    )
+                tdirs = _get_task_dirs(split_in.dataset)
+
+                allowlisted = tuple(
+                    step.config.get("editable_paths")
+                    or step.config.get("allowlisted_paths")
+                    or DEFAULT_EDITABLE_ALLOWLIST
+                )
+                if step.config.get("editable_root"):
+                    editable_root = Path(str(step.config["editable_root"])).expanduser().resolve()
+                else:
+                    editable_root = _bootstrap_editable_surface(step_dir, allowlisted)
+
+                if step.config.get("readonly_floor_paths"):
+                    floor_paths = tuple(str(p) for p in step.config["readonly_floor_paths"])
+                else:
+                    floor_split = step_dir / "floor_split.json"
+                    floor_split.write_text(
+                        json.dumps(split_in.to_dict(), indent=2, sort_keys=True),
+                        encoding="utf-8",
+                    )
+                    verifier_dirs = [
+                        str((tdirs[tid] / "tests") if (tdirs[tid] / "tests").is_dir() else tdirs[tid])
+                        for tid in (*split_in.train_ids, *split_in.dev_ids, *split_in.test_ids)
+                        if tid in tdirs
+                    ]
+                    floor_paths = tuple(dict.fromkeys([str(floor_split), *verifier_dirs]))
+
+                surface = HarnessSurface(
+                    editable_root=editable_root,
+                    allowlisted_paths=allowlisted,
+                    readonly_floor_paths=floor_paths,
+                )
+                engine_raw = str(step.config.get("engine") or "gepa")
+                engine: Any = "skillopt" if engine_raw == "skillopt" else "gepa"
+                refl_cfg = _resolve_reflection_lm_config(
+                    step.config,
+                    reflection_model=reflection_model,
+                    reflection_api_base=reflection_api_base,
+                )
+                raw_billions = step.config.get("model_param_billions")
+                r_cfg = RefineConfig(
+                    engine=engine,
+                    model_param_billions=float(raw_billions) if raw_billions is not None else None,
+                    enable_gepa_merge=step.config.get("enable_merge"),
+                    max_rollout_calls=int(
+                        step.config.get("rollout_budget", step.config.get("max_rollout_calls", 120))
+                    ),
+                    max_reflection_calls=int(step.config.get("max_reflection_calls", 20)),
+                    max_wall_seconds=float(step.config.get("max_wall_seconds", 1800.0)),
+                    max_iterations=int(step.config.get("max_iterations", 6)),
+                    k_dev_attempts=int(step.config.get("k_dev_attempts", 3)),
+                    k_train_attempts=int(step.config.get("k_train_attempts", 1)),
+                    baseline_noise_repeats=int(step.config.get("baseline_noise_repeats", 2)),
+                    min_noise_floor=float(step.config.get("min_noise_floor", 0.0)),
+                    skill_min_tokens=int(
+                        step.config.get("skill_min_tokens", DEFAULT_SKILL_MIN_TOKENS)
+                    ),
+                    skill_max_tokens=int(
+                        step.config.get("skill_token_budget", DEFAULT_SKILL_MAX_TOKENS)
+                    ),
+                    seed=loaded.run.seed,
+                    reflection_lm=refl_cfg,
+                    require_statistical_significance=bool(
+                        step.config.get("require_statistical_significance", True)
+                    ),
+                )
+                target = _harness_targets_for(
+                    step, split_in.dataset, reasoning_effort=pipeline_effort
+                )[0]
+                runner = _runner_for(
+                    step,
+                    step_dir,
+                    [tdirs[t] for t in (*split_in.train_ids, *split_in.dev_ids) if t in tdirs],
+                )
+                eff_url = _llm_url_for(step)
+                model_name_val = str(loaded.model or target.model or "")
+                if managed_vllm_base is not None:
+                    _wake_vllm_server(managed_vllm_base, sleep_level=pipeline_sleep_level)
+                raw_plugins = step.config.get("guard_plugins") or ()
+                plugins_tuple = (
+                    tuple(p.strip() for p in raw_plugins.split(",") if p.strip())
+                    if isinstance(raw_plugins, str)
+                    else tuple(str(p) for p in raw_plugins)
+                )
+                with _scoped_guard_proxy(
+                    eff_url,
+                    enabled=bool(step.config.get("guard")),
+                    explicit_guard_url=guard_url,
+                    live=live_guard_eligible,
+                    plugins=plugins_tuple,
+                ) as (active_guard_url, active_guard_server):
+                    floor_guard = _build_floor_guard_for_step(
+                        surface=surface,
+                        task_dirs=tdirs,
+                        split=split_in,
+                        hygiene_runner=hygiene_runner,
+                        rollout_runner=runner,
+                        target=target,
+                        llm_url=eff_url,
+                        model_name=model_name_val,
+                        guard_url=active_guard_url,
+                        guard_server=active_guard_server,
+                        seed=loaded.run.seed,
+                    )
+                    patch_art = refine_harness(
+                        config=r_cfg,
+                        surface=surface,
+                        target=target,
+                        split=split_in,
+                        task_dirs=tdirs,
+                        rollout_runner=runner,
+                        semantic_floor=floor_guard,
+                        out_dir=step_dir,
+                        llm_url=eff_url,
+                        model_name=model_name_val,
+                        guard_url=active_guard_url,
+                        proposer_fn=proposer_fn,
+                        reflection_lm_fn=reflection_lm_fn,
+                    )
+                latest_harness_patch = patch_art
+                artifacts[(step.id, "harness_patch")] = patch_art.patch_dir
+                objects[(step.id, "harness_patch")] = patch_art
+                elapsed = time.perf_counter() - step_t0
+                _record_step_done(
+                    step_idx,
+                    StepExecutionResult(
+                        step_id=step.id,
+                        kind=step.kind,
+                        status="ok",
+                        artifact_kind="harness_patch",
+                        artifact_path=patch_art.patch_dir,
+                        metrics={
+                            **patch_art.to_dict(),
+                            "max_concurrent_containers": rollout_concurrency.get(step.id),
+                            "reasoning_effort": pipeline_effort,
+                        },
+                        elapsed_s=elapsed,
+                    ),
+                    step_dir,
+                )
+                stage_records.append(
+                    StageRecord(
+                        step.id,
+                        "promoted" if patch_art.promoted else "unchanged",
+                        elapsed,
+                        patch_art.reason,
+                    )
+                )
+                continue
+
+            if step.kind == "coopt":
+                from actuator.harness.contracts import (
+                    DEFAULT_EDITABLE_ALLOWLIST,
+                    QualifiedTaskSplit,
+                )
+
+                split_in = _resolve_input(step, "split", "qualified_split") or split_obj
+                if isinstance(split_in, Path) and split_in.is_file():
+                    split_in = QualifiedTaskSplit.from_dict(
+                        json.loads(split_in.read_text(encoding="utf-8"))
+                    )
+                if split_in is None:
+                    raise FlowError(f"Step {step.id!r} (coopt) requires a qualified_split input.")
+                if not split_in.train_ids:
+                    from actuator.harness.contracts import empty_split_refusal
+
+                    raise empty_split_refusal(
+                        split_in,
+                        what=f"step {step.id!r} (coopt)",
+                        missing="train_ids",
+                    )
+                if not split_in.dev_ids:
+                    from actuator.harness.contracts import empty_split_refusal
+
+                    raise empty_split_refusal(
+                        split_in,
+                        what=f"step {step.id!r} (coopt)",
+                        missing="dev_ids",
+                    )
+                tdirs = _get_task_dirs(split_in.dataset)
+                runner = _runner_for(step, step_dir, list(tdirs.values()))
+                # Every co-opt rollout (harness legs, test arms) asks for the reasoning setting
+                # its weight legs train at, so the patch, the adapter and the verdict share one.
+                from actuator.harness.contracts import (
+                    harness_training_reasoning_effort,
+                    reasoning_setting,
+                )
+
+                coopt_effort = (
+                    harness_training_reasoning_effort(
+                        _compile_pipeline_step_recipe(loaded, step, parent_out=run_dir)
+                    )
+                    if step.recipe
+                    else None
+                )
+                trained_reasoning_by_step[step.id] = reasoning_setting(coopt_effort)
+                target = _harness_targets_for(
+                    step, split_in.dataset, reasoning_effort=coopt_effort
+                )[0]
+                effective_url = _llm_url_for(step)
+                base_model_name = str(loaded.model or target.model or "base")
+
+                allowlisted = tuple(
+                    step.config.get("editable_paths")
+                    or step.config.get("allowlisted_paths")
+                    or DEFAULT_EDITABLE_ALLOWLIST
+                )
+                base_surface = (
+                    Path(str(step.config["editable_root"])).expanduser().resolve()
+                    if step.config.get("editable_root")
+                    else _bootstrap_editable_surface(step_dir, allowlisted)
+                )
+                if step.config.get("readonly_floor_paths"):
+                    floor_paths = tuple(str(p) for p in step.config["readonly_floor_paths"])
+                else:
+                    floor_split = step_dir / "floor_split.json"
+                    floor_split.write_text(
+                        json.dumps(split_in.to_dict(), indent=2, sort_keys=True), encoding="utf-8"
+                    )
+                    verifier_dirs = [
+                        str((tdirs[tid] / "tests") if (tdirs[tid] / "tests").is_dir() else tdirs[tid])
+                        for tid in (*split_in.train_ids, *split_in.dev_ids, *split_in.test_ids)
+                        if tid in tdirs
+                    ]
+                    floor_paths = tuple(dict.fromkeys([str(floor_split), *verifier_dirs]))
+                if managed_vllm_base is not None:
+                    _wake_vllm_server(managed_vllm_base, sleep_level=pipeline_sleep_level)
+                raw_plugins = step.config.get("guard_plugins") or ()
+                plugins_tuple = (
+                    tuple(p.strip() for p in raw_plugins.split(",") if p.strip())
+                    if isinstance(raw_plugins, str)
+                    else tuple(str(p) for p in raw_plugins)
+                )
+                with _scoped_guard_proxy(
+                    effective_url,
+                    enabled=bool(step.config.get("guard")),
+                    explicit_guard_url=guard_url,
+                    live=live_guard_eligible,
+                    plugins=plugins_tuple,
+                ) as (active_guard_url, active_guard_server):
+                    coopt_report, captured_arm_rollouts, k_test = _execute_coopt_step(
+                        loaded=loaded,
+                        step=step,
+                        step_dir=step_dir,
+                        split_in=split_in,
+                        tdirs=tdirs,
+                        runner=runner,
+                        target=target,
+                        effective_url=effective_url,
+                        base_model_name=base_model_name,
+                        allowlisted=allowlisted,
+                        base_surface=base_surface,
+                        floor_paths=floor_paths,
+                        hygiene_runner=hygiene_runner,
+                        guard_url=active_guard_url,
+                        guard_server=active_guard_server,
+                        proposer_fn=proposer_fn,
+                        reflection_lm_fn=reflection_lm_fn,
+                        reflection_model=reflection_model,
+                        reflection_api_base=reflection_api_base,
+                        step_executor=step_executor,
+                        shared_vllm_url=managed_vllm_base,
+                        register_live_loras=register_live_loras,
+                        gpus=gpus,
+                        verbose=verbose,
+                    )
+                latest_coopt_report = coopt_report
+                coopt_test_rollouts = captured_arm_rollouts
+                coopt_test_k = k_test
+                coopt_test_effort = coopt_effort
+                test_reads = max(test_reads, int(coopt_report.test_reads))
+                if coopt_report.adapter_path is not None:
+                    latest_adapter_path = coopt_report.adapter_path
+                    artifacts[(step.id, "adapter")] = coopt_report.adapter_path
+                if coopt_report.harness_patch is not None:
+                    latest_harness_patch = coopt_report.harness_patch
+                    artifacts[(step.id, "harness_patch")] = coopt_report.harness_patch.patch_dir
+                    objects[(step.id, "harness_patch")] = coopt_report.harness_patch
+                elapsed = time.perf_counter() - step_t0
+                _record_step_done(
+                    step_idx,
+                    StepExecutionResult(
+                        step_id=step.id,
+                        kind=step.kind,
+                        status="ok",
+                        artifact_kind="bundle"
+                        if (coopt_report.adapter_path and coopt_report.harness_patch)
+                        else "adapter",
+                        artifact_path=step_dir / "coopt_report.json",
+                        metrics={
+                            **coopt_report.attribution.to_dict(),
+                            "max_concurrent_containers": rollout_concurrency.get(step.id),
+                        },
+                        elapsed_s=elapsed,
+                    ),
+                    step_dir,
+                )
+                stage_records.append(
+                    StageRecord(
+                        step.id,
+                        "ok",
+                        elapsed,
+                        f"{coopt_report.cycles_completed} cycle(s), {coopt_report.stopped_reason}",
+                    )
+                )
+                continue
+
+            if step.kind in ("lora_soup", "super_adapter"):
+                from actuator.doors.adapters import compose_lora_soup, compose_super_adapter
+                from actuator.harness.contracts import QualifiedTaskSplit, RolloutRequest
+
+                in_adapters: list[Path] = []
+                for key, ref in step.inputs.items():
+                    if isinstance(ref, StageArtifactRef) and ref.artifact == "adapter":
+                        resolved = artifacts.get((ref.from_step, "adapter"))
+                        if resolved is not None:
+                            in_adapters.append(Path(resolved))
+                    elif isinstance(ref, str):
+                        in_adapters.append(Path(ref).expanduser())
+                    elif key.startswith("adapter"):
+                        resolved = _resolve_artifact_path(step, key)
+                        if resolved is not None:
+                            in_adapters.append(resolved)
+                if not in_adapters and step.config.get("adapters"):
+                    in_adapters = [Path(str(p)).expanduser() for p in step.config["adapters"]]
+                if len(in_adapters) < 2:
+                    raise FlowError(
+                        f"Step {step.id!r} ({step.kind}) requires at least 2 input adapters, got {len(in_adapters)}."
+                    )
+
+                out_adapter = step_dir / "adapter"
+                tune_on_dev = bool(step.config.get("tune_weights_on_dev") is True)
+                tuned_dev_scores: dict[str, float] = {}
+                tuned_dev_compared: int | None = None
+                chosen_weight: float | None = None
+                chosen_weights_seq: list[float] | None = None
+
+                if tune_on_dev:
+                    tune_split = _resolve_input(step, "split", "qualified_split") or split_obj
+                    if isinstance(tune_split, Path) and tune_split.is_file():
+                        tune_split = QualifiedTaskSplit.from_dict(
+                            json.loads(tune_split.read_text(encoding="utf-8"))
+                        )
+                    if tune_split is None or not tune_split.dev_ids:
+                        raise FlowError(
+                            f"Step {step.id!r} ({step.kind}) has tune_weights_on_dev=true, "
+                            "which requires a qualified_split with non-empty dev_ids."
+                        )
+                    tdirs = _get_task_dirs(tune_split.dataset)
+                    dev_runner = _runner_for(
+                        step, step_dir, [tdirs[t] for t in tune_split.dev_ids if t in tdirs]
+                    )
+                    from actuator.harness.contracts import reasoning_effort_for
+
+                    # Tune on dev at the setting the input adapters were trained at (none when
+                    # they differ or were not recorded: the server's default).
+                    dev_targets = _harness_targets_for(
+                        step,
+                        tune_split.dataset,
+                        reasoning_effort=reasoning_effort_for(_adapter_inputs_reasoning(step)),
+                    )
+                    dev_url = _llm_url_for(step)
+                    dev_k = int(step.config.get("dev_k_attempts", 1))
+                    n_ad = len(in_adapters)
+                    if managed_vllm_base is not None:
+                        _wake_vllm_server(managed_vllm_base, sleep_level=pipeline_sleep_level)
+                    # Bound now (not looked up later), one scorer per candidate mix.
+                    score_mix = functools.partial(
+                        _score_adapter_mix,
+                        llm_url=dev_url,
+                        targets=dev_targets,
+                        task_dirs=tdirs,
+                        dev_ids=tuple(tune_split.dev_ids),
+                        k=dev_k,
+                        runner=dev_runner,
+                        base_seed=loaded.run.seed,
+                        register_live=register_live_loras,
+                        outcomes=[],
+                    )
+
+                    if step.kind == "super_adapter":
+                        default_w = float(step.config.get("weight", 0.5))
+                        candidates_w = list(dict.fromkeys([default_w, 0.25, 0.5, 0.75]))
+                        per_cand: list[dict[str, float]] = []
+                        for c_idx, cand_w in enumerate(candidates_w):
+                            cand_dir = step_dir / f"_tune_cand_{c_idx}"
+                            compose_super_adapter(
+                                in_adapters,
+                                weight=cand_w,
+                                out_dir=cand_dir,
+                                target_acl_scope=loaded.effective_acl_scope(step),
+                                max_lora_rank=step.config.get("max_lora_rank"),
+                                allow_rslora_rescale=bool(step.config.get("allow_rslora_rescale", False)),
+                            )
+                            try:
+                                per_cand.append(score_mix(cand_dir, c_idx, "tune-s"))
+                            finally:
+                                shutil.rmtree(cand_dir, ignore_errors=True)
+                        best_idx, means, n_compared = _best_adapter_mix(per_cand)
+                        for cand_w, mean_sc in zip(candidates_w, means, strict=True):
+                            tuned_dev_scores[f"w={cand_w:.2f}"] = round(mean_sc, 4)
+                        chosen_weight = candidates_w[best_idx]
+                        tuned_dev_compared = n_compared
+                    else:
+                        uniform_w = [1.0 / n_ad] * n_ad
+                        if n_ad == 2:
+                            cand_grid = [[0.5, 0.5], [0.25, 0.75], [0.75, 0.25]]
+                        else:
+                            cand_grid = [uniform_w]
+                            for boost_i in range(n_ad):
+                                rest = 0.5 / (n_ad - 1)
+                                cand_grid.append(
+                                    [0.5 if j == boost_i else rest for j in range(n_ad)]
+                                )
+                        method_raw = str(step.config.get("method") or "cat")
+                        method_tune: Any = "svd" if method_raw == "svd" else "cat"
+                        per_cand = []
+                        for c_idx, cand_ws in enumerate(cand_grid):
+                            cand_dir = step_dir / f"_tune_cand_{c_idx}"
+                            compose_lora_soup(
+                                in_adapters,
+                                weights=cand_ws,
+                                out_dir=cand_dir,
+                                method=method_tune,
+                                svd_rank=step.config.get("svd_rank"),
+                                target_acl_scope=loaded.effective_acl_scope(step),
+                                max_lora_rank=step.config.get("max_lora_rank"),
+                                allow_rslora_rescale=bool(step.config.get("allow_rslora_rescale", False)),
+                            )
+                            try:
+                                per_cand.append(score_mix(cand_dir, c_idx, "tune-l"))
+                            finally:
+                                shutil.rmtree(cand_dir, ignore_errors=True)
+                        best_idx, means, n_compared = _best_adapter_mix(per_cand)
+                        for cand_ws, mean_sc in zip(cand_grid, means, strict=True):
+                            tuned_dev_scores[",".join(f"{w:.2f}" for w in cand_ws)] = round(mean_sc, 4)
+                        chosen_weights_seq = cand_grid[best_idx]
+                        tuned_dev_compared = n_compared
+
+                if step.kind == "super_adapter":
+                    final_weight = (
+                        chosen_weight
+                        if chosen_weight is not None
+                        else float(step.config.get("weight", 0.5))
+                    )
+                    manifest = compose_super_adapter(
+                        in_adapters,
+                        weight=final_weight,
+                        out_dir=out_adapter,
+                        target_acl_scope=loaded.effective_acl_scope(step),
+                        max_lora_rank=step.config.get("max_lora_rank"),
+                        allow_rslora_rescale=bool(step.config.get("allow_rslora_rescale", False)),
+                    )
+                else:
+                    if chosen_weights_seq is not None:
+                        weights_seq = chosen_weights_seq
+                    else:
+                        raw_weights = step.config.get("weights")
+                        weights_seq = (
+                            [float(w) for w in raw_weights]
+                            if isinstance(raw_weights, Sequence)
+                            and not isinstance(raw_weights, (str, bytes))
+                            else [1.0 / len(in_adapters)] * len(in_adapters)
+                        )
+                    method_raw = str(step.config.get("method") or "cat")
+                    method: Any = "svd" if method_raw == "svd" else "cat"
+                    manifest = compose_lora_soup(
+                        in_adapters,
+                        weights=weights_seq,
+                        out_dir=out_adapter,
+                        method=method,
+                        svd_rank=step.config.get("svd_rank"),
+                        target_acl_scope=loaded.effective_acl_scope(step),
+                        max_lora_rank=step.config.get("max_lora_rank"),
+                        allow_rslora_rescale=bool(step.config.get("allow_rslora_rescale", False)),
+                    )
+                latest_adapter_path = out_adapter
+                artifacts[(step.id, "adapter")] = out_adapter
+                objects[(step.id, "composition_manifest")] = manifest
+                composed_reasoning = _adapter_inputs_reasoning(step)
+                if composed_reasoning is not None:
+                    trained_reasoning_by_step[step.id] = composed_reasoning
+                elapsed = time.perf_counter() - step_t0
+                comp_metrics: dict[str, Any] = {
+                    "effective_rank": manifest["effective_rank"],
+                    "max_abs_cosine": manifest["max_abs_cosine"],
+                    "warnings": manifest["warnings"],
+                }
+                if tuned_dev_scores:
+                    comp_metrics["tuned_dev_scores"] = tuned_dev_scores
+                    comp_metrics["tuned_dev_tasks_compared"] = tuned_dev_compared
+                    comp_metrics["max_concurrent_containers"] = rollout_concurrency.get(step.id)
+                    if chosen_weight is not None:
+                        comp_metrics["tuned_weight"] = chosen_weight
+                    if chosen_weights_seq is not None:
+                        comp_metrics["tuned_weights"] = chosen_weights_seq
+                _record_step_done(
+                    step_idx,
+                    StepExecutionResult(
+                        step_id=step.id,
+                        kind=step.kind,
+                        status="ok",
+                        artifact_kind="adapter",
+                        artifact_path=out_adapter,
+                        metrics=comp_metrics,
+                        elapsed_s=elapsed,
+                    ),
+                    step_dir,
+                )
+                stage_records.append(
+                    StageRecord(step.id, "ok", elapsed, f"rank={manifest['effective_rank']}")
+                )
+                continue
+
+            if step.kind == "eval_harness":
+                from actuator.eval.harness_verdict import evaluate_harness_verdict
+                from actuator.eval.stats import ALPHA as _EVAL_ALPHA
+                from actuator.harness.contracts import QualifiedTaskSplit, RolloutRequest
+                from actuator.harness.coopt import ARM_BASELINE, ARM_CO_OPTIMIZED
+
+                split_in = _resolve_input(step, "split", "qualified_split") or split_obj
+                if isinstance(split_in, Path) and split_in.is_file():
+                    split_in = QualifiedTaskSplit.from_dict(
+                        json.loads(split_in.read_text(encoding="utf-8"))
+                    )
+                if split_in is None:
+                    raise FlowError(f"Step {step.id!r} (eval_harness) requires a qualified_split input.")
+
+                k_attempts = int(step.config.get("k_attempts", 3))
+                eval_alpha = float(step.config.get("alpha", _EVAL_ALPHA))
+                raw_effort = step.config.get("effort_frontier", "off")
+                effort_mode = (
+                    ("on" if raw_effort else "off")
+                    if isinstance(raw_effort, bool)
+                    else str(raw_effort or "off").strip().lower()
+                )
+                if effort_mode not in ("off", "on"):
+                    raise FlowError(
+                        f"Step {step.id!r} (eval_harness) has invalid effort_frontier={raw_effort!r}; "
+                        "expected 'off' or 'on'."
+                    )
+                from actuator.harness.contracts import (
+                    reasoning_control,
+                    reasoning_effort_for,
+                    reasoning_setting,
+                )
+
+                # Both arms are judged at the reasoning setting the candidate adapter was trained
+                # at, unless the step names one; the verdict warns when the two differ.
+                cand_trained = _adapter_inputs_reasoning(step)
+                eval_effort = (
+                    reasoning_control(step.config.get("reasoning_effort"))
+                    if "reasoning_effort" in step.config
+                    else reasoning_effort_for(cand_trained)
+                )
+                eval_reasoning = reasoning_setting(eval_effort)
+                targets = _harness_targets_for(
+                    step, split_in.dataset, reasoning_effort=eval_effort
+                )
+                reuse_coopt = (
+                    len(targets) == 1
+                    and effort_mode == "off"
+                    and coopt_test_rollouts is not None
+                    and coopt_test_k == k_attempts
+                    and coopt_test_effort == eval_effort
+                    and ARM_BASELINE in coopt_test_rollouts
+                    and ARM_CO_OPTIMIZED in coopt_test_rollouts
+                    and any(
+                        isinstance(ref, StageArtifactRef)
+                        and any(s.id == ref.from_step and s.kind == "coopt" for s in loaded.steps)
+                        for ref in step.inputs.values()
+                    )
+                )
+                per_harness_verdicts: dict[str, Any] = {}
+                if reuse_coopt:
+                    assert coopt_test_rollouts is not None
+                    base_rollouts = coopt_test_rollouts[ARM_BASELINE]
+                    cand_rollouts = coopt_test_rollouts[ARM_CO_OPTIMIZED]
+                    verdict_test_reads = max(1, test_reads)
+                    verdict = evaluate_harness_verdict(
+                        base_rollouts,
+                        cand_rollouts,
+                        k_attempts=k_attempts,
+                        expected_n=len(split_in.test_ids),
+                        split_digests=split_in.split_digests,
+                        test_reads=verdict_test_reads,
+                        alpha=eval_alpha,
+                        trained_reasoning=cand_trained,
+                        evaluated_reasoning=eval_reasoning,
+                    )
+                else:
+                    if managed_vllm_base is not None:
+                        _wake_vllm_server(managed_vllm_base, sleep_level=pipeline_sleep_level)
+                    tdirs = _get_task_dirs(split_in.dataset)
+                    runner = _runner_for(
+                        step, step_dir, [tdirs[t] for t in split_in.test_ids if t in tdirs]
+                    )
+                    effective_url = _llm_url_for(step)
+                    base_model_name = str(loaded.model or targets[0].model or "base")
+
+                    adapter_declared = "adapter" in step.inputs or any(
+                        isinstance(r, StageArtifactRef) and r.artifact == "adapter"
+                        for r in step.inputs.values()
+                    )
+                    adapter_in = _resolve_artifact_path(step, "adapter", "adapter")
+                    if adapter_declared and adapter_in is None:
+                        raise FlowError(
+                            f"Step {step.id!r} (eval_harness) declared an adapter input that resolved to None."
+                        )
+                    cand_model_ref = str(adapter_in) if adapter_in is not None else base_model_name
+                    patch_in = _resolve_input(step, "harness_patch", "harness_patch")
+                    patch_dir: Path | None = None
+                    if patch_in is not None:
+                        if hasattr(patch_in, "patch_dir") and getattr(patch_in, "promoted", True):
+                            patch_dir = Path(patch_in.patch_dir)
+                        elif isinstance(patch_in, Path) and patch_in.is_dir():
+                            patch_dir = patch_in
+
+                    raw_plugins = step.config.get("guard_plugins") or ()
+                    plugins_tuple = (
+                        tuple(p.strip() for p in raw_plugins.split(",") if p.strip())
+                        if isinstance(raw_plugins, str)
+                        else tuple(str(p) for p in raw_plugins)
+                    )
+                    pooled_base: list[Any] = []
+                    pooled_cand: list[Any] = []
+                    effort_arms: dict[str, list[Any]] | None = {} if effort_mode == "on" else None
+                    with (
+                        _scoped_guard_proxy(
+                            effective_url,
+                            enabled=bool(step.config.get("guard")),
+                            explicit_guard_url=guard_url,
+                            live=live_guard_eligible,
+                            plugins=plugins_tuple,
+                        ) as (active_guard_url, _guard_srv),
+                        _registered_model_name(
+                            effective_url,
+                            cand_model_ref,
+                            register_live=register_live_loras,
+                            prefix="eval-cand",
+                        ) as served_cand_model,
+                    ):
+                        for h_idx, h_target in enumerate(targets):
+                            base_reqs: list[RolloutRequest] = []
+                            cand_reqs: list[RolloutRequest] = []
+                            for t_idx, tid in enumerate(split_in.test_ids):
+                                for att in range(k_attempts):
+                                    seed_val = (
+                                        loaded.run.seed + 50021 + h_idx * 10007 + t_idx * 101 + att
+                                    )
+                                    base_reqs.append(
+                                        RolloutRequest(
+                                            task_id=tid,
+                                            task_dir=tdirs[tid],
+                                            harness=h_target,
+                                            llm_url=effective_url,
+                                            model_name=base_model_name,
+                                            group_id=f"eval_base:{h_target.name}:{tid}",
+                                            attempt_idx=att,
+                                            harness_patch_dir=None,
+                                            guard_url=active_guard_url,
+                                            seed=seed_val,
+                                            capture_tokens=False,
+                                        )
+                                    )
+                                    cand_reqs.append(
+                                        RolloutRequest(
+                                            task_id=tid,
+                                            task_dir=tdirs[tid],
+                                            harness=h_target,
+                                            llm_url=effective_url,
+                                            model_name=served_cand_model,
+                                            group_id=f"eval_cand:{h_target.name}:{tid}",
+                                            attempt_idx=att,
+                                            harness_patch_dir=patch_dir,
+                                            guard_url=active_guard_url,
+                                            seed=seed_val,
+                                            capture_tokens=False,
+                                        )
+                                    )
+                            h_base = list(runner.run_rollouts(base_reqs))
+                            h_cand = list(runner.run_rollouts(cand_reqs))
+                            if effort_arms is not None:
+                                for eff_idx, effort in enumerate(("low", "medium", "high")):
+                                    eff_target = replace(h_target, reasoning_effort=effort)
+                                    eff_base_reqs: list[RolloutRequest] = []
+                                    eff_cand_reqs: list[RolloutRequest] = []
+                                    for t_idx, tid in enumerate(split_in.test_ids):
+                                        for att in range(k_attempts):
+                                            s_val = (
+                                                loaded.run.seed
+                                                + 70001
+                                                + eff_idx * 1009
+                                                + h_idx * 10007
+                                                + t_idx * 101
+                                                + att
+                                            )
+                                            eff_base_reqs.append(
+                                                RolloutRequest(
+                                                    task_id=tid,
+                                                    task_dir=tdirs[tid],
+                                                    harness=eff_target,
+                                                    llm_url=effective_url,
+                                                    model_name=base_model_name,
+                                                    group_id=f"eval_base_{effort}:{h_target.name}:{tid}",
+                                                    attempt_idx=att,
+                                                    harness_patch_dir=None,
+                                                    guard_url=active_guard_url,
+                                                    seed=s_val,
+                                                    capture_tokens=False,
+                                                )
+                                            )
+                                            eff_cand_reqs.append(
+                                                RolloutRequest(
+                                                    task_id=tid,
+                                                    task_dir=tdirs[tid],
+                                                    harness=eff_target,
+                                                    llm_url=effective_url,
+                                                    model_name=served_cand_model,
+                                                    group_id=f"eval_cand_{effort}:{h_target.name}:{tid}",
+                                                    attempt_idx=att,
+                                                    harness_patch_dir=patch_dir,
+                                                    guard_url=active_guard_url,
+                                                    seed=s_val,
+                                                    capture_tokens=False,
+                                                )
+                                            )
+                                    eff_b_out = list(runner.run_rollouts(eff_base_reqs))
+                                    eff_c_out = list(runner.run_rollouts(eff_cand_reqs))
+                                    if len(targets) > 1:
+                                        eff_b_out = [
+                                            replace(r, task_id=f"{h_target.name}::{r.task_id}")
+                                            for r in eff_b_out
+                                        ]
+                                        eff_c_out = [
+                                            replace(r, task_id=f"{h_target.name}::{r.task_id}")
+                                            for r in eff_c_out
+                                        ]
+                                    effort_arms.setdefault(f"base_{effort}", []).extend(eff_b_out)
+                                    effort_arms.setdefault(f"candidate_{effort}", []).extend(eff_c_out)
+                            if len(targets) == 1:
+                                pooled_base = h_base
+                                pooled_cand = h_cand
+                            else:
+                                per_harness_verdicts[h_target.name] = evaluate_harness_verdict(
+                                    h_base,
+                                    h_cand,
+                                    k_attempts=k_attempts,
+                                    expected_n=len(split_in.test_ids),
+                                    split_digests=split_in.split_digests,
+                                    test_reads=test_reads + 1,
+                                    alpha=eval_alpha,
+                                    trained_reasoning=cand_trained,
+                                    evaluated_reasoning=eval_reasoning,
+                                )
+                                pooled_base.extend(
+                                    replace(r, task_id=f"{h_target.name}::{r.task_id}")
+                                    for r in h_base
+                                )
+                                pooled_cand.extend(
+                                    replace(r, task_id=f"{h_target.name}::{r.task_id}")
+                                    for r in h_cand
+                                )
+                    test_reads += 1
+                    verdict_test_reads = test_reads
+                    verdict = evaluate_harness_verdict(
+                        pooled_base,
+                        pooled_cand,
+                        k_attempts=k_attempts,
+                        expected_n=len(targets) * len(split_in.test_ids),
+                        split_digests=split_in.split_digests,
+                        test_reads=verdict_test_reads,
+                        effort_frontier_arms=effort_arms,
+                        alpha=eval_alpha,
+                        trained_reasoning=cand_trained,
+                        evaluated_reasoning=eval_reasoning,
+                    )
+                    if per_harness_verdicts:
+                        verdict = replace(
+                            verdict,
+                            descriptive_metrics={
+                                **verdict.descriptive_metrics,
+                                "harnesses": [t.name for t in targets],
+                                "per_harness": {
+                                    name: sub_v.to_dict()
+                                    for name, sub_v in per_harness_verdicts.items()
+                                },
+                            },
+                        )
+                        _write_json_atomic(
+                            step_dir / "verdicts_by_harness.json",
+                            {name: sub_v.to_dict() for name, sub_v in per_harness_verdicts.items()},
+                        )
+
+                if step.config.get("report_attribution") is True and latest_coopt_report is not None:
+                    verdict = replace(
+                        verdict,
+                        descriptive_metrics={
+                            **verdict.descriptive_metrics,
+                            "attribution": latest_coopt_report.attribution.to_dict(),
+                        },
+                    )
+
+                verdict_path = step_dir / "verdict.json"
+                _write_json_atomic(verdict_path, verdict.to_dict())
+                latest_verdict = verdict
+                if cand_trained is not None:
+                    trained_reasoning_by_step[step.id] = cand_trained
+                artifacts[(step.id, "verdict")] = verdict_path
+                objects[(step.id, "verdict")] = verdict
+                elapsed = time.perf_counter() - step_t0
+                _record_step_done(
+                    step_idx,
+                    StepExecutionResult(
+                        step_id=step.id,
+                        kind=step.kind,
+                        status="ok",
+                        artifact_kind="verdict",
+                        artifact_path=verdict_path,
+                        metrics={
+                            **verdict.to_dict(),
+                            "max_concurrent_containers": rollout_concurrency.get(step.id),
+                        },
+                        elapsed_s=elapsed,
+                    ),
+                    step_dir,
+                )
+                stage_records.append(
+                    StageRecord(
+                        step.id,
+                        verdict.verdict,
+                        elapsed,
+                        f"avg@{k_attempts}: {verdict.base_avg_at_k:.3f} -> {verdict.candidate_avg_at_k:.3f}",
+                    )
+                )
+                continue
+
+            if step.kind == "bundle":
+                from actuator.eval.harness_verdict import write_harness_bundle
+
+                adapter_declared = "adapter" in step.inputs or any(
+                    isinstance(r, StageArtifactRef) and r.artifact == "adapter"
+                    for r in step.inputs.values()
+                )
+                adapter_in = _resolve_artifact_path(step, "adapter", "adapter")
+                adapter_path = (
+                    adapter_in
+                    if adapter_in is not None and adapter_in.is_dir()
+                    else None
+                )
+                if adapter_declared and adapter_path is None:
+                    raise FlowError(
+                        f"Step {step.id!r} (bundle) declared an adapter input, but it resolved "
+                        f"to {adapter_in!r} (not an existing directory). Refusing to emit a "
+                        "bundle with has_adapter=false."
+                    )
+                patch_in = _resolve_input(step, "harness_patch", "harness_patch")
+                patch_obj = patch_in if hasattr(patch_in, "patch_id") else None
+                if patch_obj is None and "harness_patch" in step.inputs:
+                    patch_obj = latest_harness_patch
+                verdict_in = _resolve_input(step, "verdict", "verdict")
+                verdict_obj = verdict_in if hasattr(verdict_in, "primary_metric") else latest_verdict
+
+                verifiers_manifest: dict[str, Any] = (
+                    {}
+                    if step.config.get("include_verifiers_manifest") is False
+                    else {
+                        "pipeline_id": loaded.run.id,
+                        "acl_scope": loaded.effective_acl_scope(step),
+                        "split_digests": dict(split_digests),
+                        "test_reads": int(test_reads),
+                        **(
+                            {"hygiene": hygiene_report.to_dict()}
+                            if hygiene_report is not None
+                            else {}
+                        ),
+                    }
+                )
+
+                bundle_reasoning = (
+                    (_adapter_inputs_reasoning(step) or {"effort": None, "thinking": None})
+                    if adapter_path is not None
+                    else {"effort": None, "thinking": None}
+                )
+                trained_reasoning_by_step[step.id] = bundle_reasoning
+                bundle_dir = write_harness_bundle(
+                    step_dir,
+                    adapter_dir=adapter_path,
+                    harness_patch=patch_obj,
+                    verifiers_manifest=verifiers_manifest,
+                    verdict=verdict_obj,
+                    receipt_path=None,
+                    acl_scope=loaded.effective_acl_scope(step),
+                    trained_reasoning=bundle_reasoning,
+                )
+                artifacts[(step.id, "bundle")] = bundle_dir
+                objects[(step.id, "bundle")] = bundle_dir
+                elapsed = time.perf_counter() - step_t0
+                _record_step_done(
+                    step_idx,
+                    StepExecutionResult(
+                        step_id=step.id,
+                        kind=step.kind,
+                        status="ok",
+                        artifact_kind="bundle",
+                        artifact_path=bundle_dir,
+                        metrics={"acl_scope": loaded.effective_acl_scope(step)},
+                        elapsed_s=elapsed,
+                    ),
+                    step_dir,
+                )
+                stage_records.append(StageRecord(step.id, "ok", elapsed, str(bundle_dir)))
+                continue
+
+            if step.kind in ("export", "merge_base", "mergekit", "eval_heldout"):
+                elapsed = time.perf_counter() - step_t0
+                if step.kind == "export":
+                    src_art = latest_adapter_path
+                    dst = step_dir / "export"
+                    if src_art is not None and src_art.is_dir():
+                        shutil.copytree(src_art, dst, dirs_exist_ok=True)
+                    art_k: Any = "adapter" if dst.is_dir() else "merged"
+                    artifacts[(step.id, art_k)] = dst if dst.exists() else None
+                    _record_step_done(
+                        step_idx,
+                        StepExecutionResult(
+                            step_id=step.id,
+                            kind=step.kind,
+                            status="ok",
+                            artifact_kind=art_k,
+                            artifact_path=dst if dst.exists() else None,
+                            elapsed_s=elapsed,
+                        ),
+                        step_dir,
+                    )
+                    stage_records.append(StageRecord(step.id, "ok", elapsed, step.kind))
+                    continue
+                raise FlowError(
+                    f"Step {step.id!r} (kind={step.kind!r}) requires standalone execution via its CLI command; "
+                    "use verifier_hygiene, qualify, training blocks, harness_refine, coopt, lora_soup, "
+                    "super_adapter, eval_harness, or bundle inside a multi-step pipeline."
+                )
+
+            raise FlowError(f"Unsupported pipeline step kind {step.kind!r} on step {step.id!r}.")
+
+        delivery = loaded.delivery_step()
+        delivery_res = next((r for r in step_results if r.step_id == delivery.id), None)
+        if delivery_res is None:
+            ok_results = [r for r in step_results if r.status == "ok"]
+            delivery_res = ok_results[-1] if ok_results else None
+        promoted_artifact, artifact_kind = _promote_pipeline_delivery(delivery, delivery_res, run_dir)
+
+        delivered_reasoning = trained_reasoning_by_step.get(delivery.id)
+        if delivered_reasoning is None and latest_verdict is not None:
+            delivered_reasoning = getattr(latest_verdict, "trained_reasoning", None)
+        receipt_doc, exit_code = _build_pipeline_receipt(
+            pipeline=loaded,
+            run_dir=run_dir,
+            step_results=step_results,
+            stage_records=stage_records,
+            promoted_artifact=promoted_artifact,
+            artifact_kind=artifact_kind,
+            split_digests=split_digests,
+            test_reads=test_reads,
+            verdict=latest_verdict,
+            coopt_report=latest_coopt_report,
+            wall_seconds=time.perf_counter() - started_all,
+            strict_gate=strict_gate,
+            trained_reasoning=delivered_reasoning,
+            harness_runtime=_harness_runtime_record(loaded, harnesses_used, bridges_used),
+        )
+        receipt_path = write_receipt(run_dir, receipt_doc)
+        if promoted_artifact is not None and (promoted_artifact / "bundle_manifest.json").is_file():
+            _attach_receipt_to_bundle(promoted_artifact, receipt_path)
+        verdict_label = str(receipt_doc["ship_gate"]["verdict"])
+        return PipelineResult(
+            run_dir=run_dir,
+            verdict=verdict_label,
+            receipt_path=receipt_path,
+            artifact_path=promoted_artifact,
+            exit_code=exit_code,
+            receipt=receipt_doc,
+        )
 
 
 def _say(verbose: bool, message: str) -> None:

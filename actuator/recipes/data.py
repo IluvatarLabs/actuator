@@ -15,6 +15,7 @@ are arguments of :func:`actuator.data.generate.generate`, not keys of this docum
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
@@ -32,7 +33,16 @@ from pydantic import (
 
 from actuator.recipes.schema import FieldProblem, RecipeValidationError, _problems
 
-__all__ = ["GenerateSpec", "load_generate_spec"]
+__all__ = [
+    "ColumnSpec",
+    "ConceptDataSpec",
+    "GenerateSpec",
+    "PromptDistillSpec",
+    "VarietyAxis",
+    "load_concept_spec",
+    "load_generate_spec",
+    "load_prompt_distill_spec",
+]
 
 _LOOPBACK = frozenset({"localhost", "127.0.0.1", "::1"})
 
@@ -100,8 +110,8 @@ class GenerateSpec(BaseModel):
         return self
 
 
-def load_generate_spec(path: str | Path) -> GenerateSpec:
-    """Read and validate a YAML generation spec; refuse with every problem named."""
+def _load_yaml_mapping(path: str | Path) -> tuple[str, Mapping[str, Any]]:
+    """Read a YAML file and ensure its top-level value is a mapping."""
     source = str(path)
     try:
         document = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
@@ -114,7 +124,212 @@ def load_generate_spec(path: str | Path) -> GenerateSpec:
         raise RecipeValidationError(
             source, (FieldProblem(path="<document>", message="is not a YAML mapping"),)
         )
+    return source, document
+
+
+def load_generate_spec(path: str | Path) -> GenerateSpec:
+    """Read and validate a YAML generation spec; refuse with every problem named."""
+    source, document = _load_yaml_mapping(path)
     try:
         return GenerateSpec(**document)
+    except ValidationError as exc:
+        raise RecipeValidationError(source, _problems(exc)) from None
+
+
+def _require_non_empty(value: str, field_name: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"'{field_name}' must be a non-empty string")
+    return cleaned
+
+
+class VarietyAxis(BaseModel):
+    """One sampling dimension for concept-to-dataset generation."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str = Field(min_length=1)
+    values: tuple[str, ...] = Field(min_length=1)
+    weights: tuple[float, ...] | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        return _require_non_empty(value, "name")
+
+    @field_validator("values")
+    @classmethod
+    def _validate_values(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        cleaned = tuple(item.strip() for item in value)
+        if any(not item for item in cleaned):
+            raise ValueError("every entry in 'values' must be a non-empty string")
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_weights(self) -> VarietyAxis:
+        if self.weights is not None:
+            if len(self.weights) != len(self.values):
+                raise ValueError(
+                    f"'weights' length ({len(self.weights)}) must match 'values' length "
+                    f"({len(self.values)})"
+                )
+            if any((not math.isfinite(w)) or w < 0.0 for w in self.weights):
+                raise ValueError("every weight must be a finite number >= 0")
+            if sum(self.weights) <= 0.0:
+                raise ValueError("'weights' must sum to a positive number")
+        return self
+
+
+class ColumnSpec(BaseModel):
+    """One declarative generation or verification column in a concept dataset."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str = Field(min_length=1)
+    kind: Literal["prompt", "completion", "judge", "code_check"]
+    template: str = Field(min_length=1)
+    provider: str | None = None
+    rubric: str | None = None
+    required: bool = True
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        return _require_non_empty(value, "name")
+
+    @field_validator("template")
+    @classmethod
+    def _validate_template(cls, value: str) -> str:
+        return _require_non_empty(value, "template")
+
+    @field_validator("provider")
+    @classmethod
+    def _validate_provider(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _require_non_empty(value, "provider")
+
+
+class ConceptDataSpec(BaseModel):
+    """Declarative concept-to-dataset specification (axes, columns, held-out & RL checks)."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str = Field(min_length=1)
+    concept: str = Field(min_length=1)
+    method: Literal["sft", "dpo", "grpo", "kto"] = "sft"
+    provider: str = "ollama/qwen3:8b"
+    count: int = Field(default=100, ge=1)
+    heldout_count: int = Field(default=20, ge=0)
+    seed: int = 42
+    system_prompt: str | None = None
+    axes: tuple[VarietyAxis, ...] = ()
+    columns: tuple[ColumnSpec, ...] = ()
+    verifier: str | None = None
+    mask_pii: bool = False
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        return _require_non_empty(value, "name")
+
+    @field_validator("concept")
+    @classmethod
+    def _validate_concept(cls, value: str) -> str:
+        return _require_non_empty(value, "concept")
+
+    @field_validator("provider")
+    @classmethod
+    def _validate_provider(cls, value: str) -> str:
+        return _require_non_empty(value, "provider")
+
+    @field_validator("verifier")
+    @classmethod
+    def _validate_verifier(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _require_non_empty(value, "verifier")
+
+    @model_validator(mode="after")
+    def _validate_unique_names(self) -> ConceptDataSpec:
+        seen_axes: set[str] = set()
+        for axis in self.axes:
+            if axis.name in seen_axes:
+                raise ValueError(f"duplicate variety axis name {axis.name!r}")
+            seen_axes.add(axis.name)
+        seen_cols: set[str] = set()
+        for col in self.columns:
+            if col.name in seen_cols:
+                raise ValueError(f"duplicate column name {col.name!r}")
+            seen_cols.add(col.name)
+        return self
+
+
+class PromptDistillSpec(BaseModel):
+    """Specification for distilling a system prompt into model weights."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    name: str = Field(min_length=1)
+    system_prompt: str = Field(min_length=1)
+    prompts_file: str = Field(min_length=1)
+    teacher: str = "ollama/qwen3:8b"
+    student_model: str = "Qwen/Qwen3-4B"
+    max_samples: int | None = Field(default=None, ge=1)
+    judge: str | None = None
+    rubric: str | None = None
+    seed: int = 42
+    mask_pii: bool = False
+
+    @field_validator("name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        return _require_non_empty(value, "name")
+
+    @field_validator("system_prompt")
+    @classmethod
+    def _validate_system_prompt(cls, value: str) -> str:
+        return _require_non_empty(value, "system_prompt")
+
+    @field_validator("prompts_file")
+    @classmethod
+    def _validate_prompts_file(cls, value: str) -> str:
+        return _require_non_empty(value, "prompts_file")
+
+    @field_validator("teacher")
+    @classmethod
+    def _validate_teacher(cls, value: str) -> str:
+        return _require_non_empty(value, "teacher")
+
+    @field_validator("student_model")
+    @classmethod
+    def _validate_student_model(cls, value: str) -> str:
+        return _require_non_empty(value, "student_model")
+
+    @field_validator("judge")
+    @classmethod
+    def _validate_judge(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _require_non_empty(value, "judge")
+
+
+def load_concept_spec(path: str | Path) -> ConceptDataSpec:
+    """Read and validate a YAML concept-to-dataset spec; refuse with every problem named."""
+    source, document = _load_yaml_mapping(path)
+    payload: Mapping[str, Any] = document
+    if set(document.keys()) == {"data"} and isinstance(document["data"], Mapping):
+        payload = document["data"]
+    try:
+        return ConceptDataSpec(**payload)
+    except ValidationError as exc:
+        raise RecipeValidationError(source, _problems(exc)) from None
+
+
+def load_prompt_distill_spec(path: str | Path) -> PromptDistillSpec:
+    """Read and validate a YAML prompt-distillation spec; refuse with every problem named."""
+    source, document = _load_yaml_mapping(path)
+    try:
+        return PromptDistillSpec(**document)
     except ValidationError as exc:
         raise RecipeValidationError(source, _problems(exc)) from None

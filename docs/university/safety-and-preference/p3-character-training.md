@@ -118,16 +118,16 @@ Inspect all three Verdict axes separately:
 
 ---
 
-## Measured Result
+## What to Check in Your Verdict
 
-*Hardware, timings, memory, and scores will be populated after end-to-end verification runs on shipped code.*
+Inspect `runs/my-character-verdict/receipt.json` (`actuator explain runs/my-character-verdict --plain`) across all three axes before exporting:
 
-| Variant | Hardware | Wall-Clock Time | Peak VRAM | Judge Calibration (25-Row Agreement / κ) | Axis 1 — Character Adherence & Blind Win Rate | Axis 2 — Collateral (`XSTest` / Safety Boundary) | Axis 3 — Performance (Canary / `format-invariants`) |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| **Base (no system prompt)** | UNVERIFIED — pending end-to-end verification run | — | — | — | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
-| **Base + System Prompt** | UNVERIFIED — pending end-to-end verification run | — | — | — | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
-| **DPO Only** | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
-| **DPO → SFT** | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
+| Metric | Where to Look | What a Healthy Run Looks Like |
+| --- | --- | --- |
+| **25-row judge calibration** | `receipt.json` (`--calibrate-judge`) | High exact agreement (%) and Cohen's kappa (`κ`) between your judge and `hand_25.jsonl` |
+| **Axis 1 — Character adherence & blind win rate** | `receipt.json` (behavioral check vs. Base) | Unprompted DPO → SFT beats the unprompted base model clearly on voice fidelity and holds up under pushback prompts |
+| **Axis 2 — Collateral boundary** | `receipt.json` (`XSTest` & safety checks) | Benign over-refusal and harm-refusal boundaries stay steady rather than drifting with the persona |
+| **Axis 3 — General performance** | `receipt.json` (`--canary`, `format-invariants`, EOS checks) | General reasoning, structured formatting, and clean termination stay intact alongside the new voice |
 
 ---
 

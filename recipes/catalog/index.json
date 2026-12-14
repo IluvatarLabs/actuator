@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "count": 55,
+  "count": 66,
   "categories": [
     "sft",
     "vision",
@@ -9,7 +9,8 @@
     "distill",
     "science",
     "compress",
-    "safety"
+    "safety",
+    "harness"
   ],
   "recipes": [
     {
@@ -143,6 +144,17 @@
       "hardware": "Apple Silicon Mac (Apple M1 / Apple M2 / Apple M3 / Apple M4, 16 GB+ unified memory)",
       "path": "recipes/catalog/sft/apple-silicon-mlx-qwen3-4b.yaml",
       "description": "Native Apple Silicon fine-tuning and native mlx_lm held-out Verdict using 4-bit affine quantization on unified memory."
+    },
+    {
+      "id": "sft/continued-pretraining",
+      "category": "sft",
+      "title": "Teach a Model Your Field's Text (Qwen3-4B, 16 GB GPU)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "sft",
+      "min_vram_gb": 16,
+      "hardware": "1x 16-24 GB CUDA GPU (RTX 4080, RTX 3090, 24 GB L4)",
+      "path": "recipes/catalog/sft/continued-pretraining.yaml",
+      "description": "Trains on every word of raw documents so the model learns your field's language, including the word tables (embeddings and output layer) beside a 4-bit LoRA adapter; the verdict reports how well it predicts held-back text and whether it forgot general skills."
     },
     {
       "id": "vision/gemma4-e2b-vision-qlora",
@@ -310,6 +322,50 @@
       "description": "Train open-ended writing, customer support, or domain reasoning with Actuator's first-class async LLM-as-a-judge rubric scorer and blind A/B Verdict."
     },
     {
+      "id": "rl/grpo-coding-judge-veto",
+      "category": "rl",
+      "title": "Coding RL With a Judge That Can Only Take Points Away (Qwen3-4B)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "grpo",
+      "min_vram_gb": 16,
+      "hardware": "1x 16-24 GB CUDA GPU + local Ollama/vLLM or OpenAI-compatible judge",
+      "path": "recipes/catalog/rl/grpo-coding-judge-veto.yaml",
+      "description": "Tests score each solution the model writes; an AI judge reads the ones that pass and can take their points away (a hardcoded answer, a shortcut around the tests), never add any."
+    },
+    {
+      "id": "rl/grpo-openenv-agent",
+      "category": "rl",
+      "title": "Train an agent on an OpenEnv environment",
+      "model": "Qwen/Qwen3-4B",
+      "method": "grpo",
+      "min_vram_gb": 24,
+      "hardware": "1 NVIDIA GPU with 24 GB (4-bit); or 2 GPUs with async vLLM",
+      "path": "recipes/catalog/rl/grpo-openenv-agent.yaml",
+      "description": "GRPO against any OpenEnv server (a Hugging Face Space, your own server, or a Docker image): the environment is checked before anything downloads, and the trained model's episodes are read for ways around the checker."
+    },
+    {
+      "id": "rl/grpo-moe-stable",
+      "category": "rl",
+      "title": "Stable RL for an Expert-Routed Model (Qwen3-30B-A3B, 2 Large GPUs)",
+      "model": "Qwen/Qwen3-30B-A3B",
+      "method": "grpo",
+      "min_vram_gb": 80,
+      "hardware": "2× 80–96 GB CUDA GPUs (bf16) (optional 1-GPU 24 GB NF4 toggle)",
+      "path": "recipes/catalog/rl/grpo-moe-stable.yaml",
+      "description": "Reinforcement learning for a mixture-of-experts model: its expert routing is kept fixed, training matches the merged model the answer server runs, answers with broken tokens are left out, and the verdict compares it before and after."
+    },
+    {
+      "id": "rl/grpo-external-agent-proxy",
+      "category": "rl",
+      "title": "Train your own agent program on task.md tasks",
+      "model": "Qwen/Qwen2.5-3B-Instruct",
+      "method": "grpo",
+      "min_vram_gb": 16,
+      "hardware": "2 NVIDIA GPUs with 16 GB+ each (bf16; one serves vLLM, one trains), Linux with bubblewrap",
+      "path": "recipes/catalog/rl/grpo-external-agent-proxy.yaml",
+      "description": "Runs your agent command on each task in a sandbox, pointed at the run's own model through an exact-token proxy; each task's own check is the reward, and GRPO trains on the tokens the model sampled."
+    },
+    {
       "id": "rl/es-math-7b-24gb",
       "category": "rl",
       "title": "Full-Parameter Evolution Strategies Math RL (Qwen2.5-7B, Single 24 GB GPU)",
@@ -363,6 +419,17 @@
       "hardware": "1x 24 GB CUDA GPU (RTX 3090, RTX 4090, 24 GB L4)",
       "path": "recipes/catalog/distill/distill-qlora-8b-to-3b.yaml",
       "description": "Memory-efficient off-policy distillation from an 8B teacher into a fast 3B QLoRA student on a single 24 GB GPU."
+    },
+    {
+      "id": "distill/self-distill-1gpu",
+      "category": "distill",
+      "title": "Learn from Hints on One 24 GB GPU (Qwen3-4B, 4-bit)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "self_distill",
+      "min_vram_gb": 24,
+      "hardware": "1x 24 GB CUDA GPU (RTX 3090, RTX 4090, 24 GB L4)",
+      "path": "recipes/catalog/distill/self-distill-1gpu.yaml",
+      "description": "The model answers each prompt and is trained toward its own scores of those answers with the row's hint or reference answer in view (on-policy self-distillation on TRL's SDFT trainer): no second teacher model, no reward."
     },
     {
       "id": "science/lit-qa-grounded-sft",
@@ -691,6 +758,61 @@
       "hardware": "1x 16-24 GB CUDA GPU",
       "path": "recipes/catalog/safety/company-policy-alignment.yaml",
       "description": "Teaches written company rules via Policy SFT followed by DPO refinement, then judges policy adherence with openai/gpt-oss-safeguard-20b alongside over-refusal stability and general capability."
+    },
+    {
+      "id": "harness/harness-only-gepa",
+      "category": "harness",
+      "title": "Improve the Harness: Rewrite Its Instructions (Pi, Model Unchanged)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "harness_refine",
+      "min_vram_gb": null,
+      "hardware": "Linux (CPU or CUDA) + local server or API + Docker",
+      "path": "recipes/catalog/harness/harness-only-gepa.yaml",
+      "description": "Rewrites the Pi harness's instructions, skills, tool rules and context-compaction settings while the model stays as it is. A change is kept only when it does better on the tuning tasks and passes the behavior check, and the run ends with a Verdict on tasks held back from all of it. Runs on Linux with Docker (agent tasks run only on Linux in this release), against a model on a local server or an API."
+    },
+    {
+      "id": "harness/harness-only-skillopt",
+      "category": "harness",
+      "title": "Improve the Harness: Teach It Skills (Pi, Model Unchanged)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "harness_refine",
+      "min_vram_gb": null,
+      "hardware": "Linux (CPU or CUDA) + local server or API + Docker",
+      "path": "recipes/catalog/harness/harness-only-skillopt.yaml",
+      "description": "Writes and refines the Pi harness's skill notes from what happens on each task, while the model stays as it is. A change is kept only when it does better on the tuning tasks and passes the behavior check, and the run ends with a Verdict on tasks held back from all of it. Runs on Linux with Docker (agent tasks run only on Linux in this release), against a model on a local server or an API."
+    },
+    {
+      "id": "harness/harness-adapter-local-1gpu",
+      "category": "harness",
+      "title": "Train the Model in the Harness on One 24 GB NVIDIA Card (Pi, 4-bit)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "harness_adapter",
+      "min_vram_gb": 24,
+      "hardware": "1x 24 GB CUDA GPU (RTX 3090, RTX 4090, 24 GB L4) + Docker",
+      "path": "recipes/catalog/harness/harness-adapter-local-1gpu.yaml",
+      "description": "Trains an adapter for Qwen3-4B, loaded in 4 bits, by letting it work through tasks inside the Pi harness. One 24 GB NVIDIA card takes turns serving the model and training it, and the run ends with a Verdict on tasks held back from training."
+    },
+    {
+      "id": "harness/harness-adapter-multi-2gpu",
+      "category": "harness",
+      "title": "Train the Model for Pi and OpenCode, Then Combine Them (2 NVIDIA Cards)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "harness_adapter",
+      "min_vram_gb": 24,
+      "hardware": "2x 24 GB+ CUDA GPUs (1 vLLM rollout GPU + 1 trainer GPU) + Docker",
+      "path": "recipes/catalog/harness/harness-adapter-multi-2gpu.yaml",
+      "description": "Trains one adapter inside the Pi harness and one inside the OpenCode harness, with one card serving the model to both while the other trains, joins the two into one adapter, and judges it in both harnesses on tasks held back from training."
+    },
+    {
+      "id": "harness/coopt-alternating",
+      "category": "harness",
+      "title": "Improve the Harness and Train the Model in Turns (Pi)",
+      "model": "Qwen/Qwen3-4B",
+      "method": "coopt",
+      "min_vram_gb": 24,
+      "hardware": "2x 24 GB+ CUDA GPUs (or 1x 48 GB+ GPU) + Docker",
+      "path": "recipes/catalog/harness/coopt-alternating.yaml",
+      "description": "Takes turns for 2 rounds: improves the Pi harness's instructions, skills, tool rules and context-compaction settings with the model fixed, then trains an adapter in the harness as it stands. A harness change is kept only when it does better on the tuning tasks and passes the behavior check. It also trains the model alone, with the harness unchanged, on as many agent attempts, so the Verdict, on tasks held back from all of it, shows what each change did and whether doing both beat training the model alone."
     }
   ]
 }

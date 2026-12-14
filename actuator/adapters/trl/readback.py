@@ -17,7 +17,10 @@ tokens on GRPO. ORPO logs none, so it is ``null`` with the reason under ``unmeas
 mean reward and of its spread across completions, the logged means weighted by the
 optimizer steps each covers (TRL records one value per generation batch, by default one
 per step). A ``reward_std`` of 0 means every step's rewards were equal, so no completion
-had an advantage to learn from. ``pairs_shortened`` and ``pairs_dropped`` are present on ORPO
+had an advantage to learn from. ``shortcuts``, also GRPO's, is what the run's watch for answers
+passing by a shortcut saw while it trained (``probes.integrity.OnlineShortcutMonitor.summary``:
+the answers watched, each sign's count, its warnings in words). ``pairs_shortened`` and
+``pairs_dropped`` are present on ORPO
 only: the training pairs with an answer cut to fit ``max_length`` and the pairs left out
 because their prompt alone fills it (``methods.pairs_within``, stamped on the trainer).
 """
@@ -155,14 +158,13 @@ def read_back(trainer: Any, method: str) -> dict[str, Any]:
 
     args, model = trainer.args, trainer.model
     engine = getattr(trainer, "actuator_engine", "trl")
+    max_length = getattr(args, "max_length", None) or getattr(args, "max_completion_length", None)
     training: dict[str, Any] = {
         "method": method,
         "learning_rate": args.learning_rate,
-        # The field the method's config holds it in: GRPOConfig and DistillationConfig have
-        # max_completion_length and no max_length (methods.build_method_trainer).
-        "max_length": args.max_length
-        if hasattr(args, "max_length")
-        else args.max_completion_length,
+        # The field the method's config holds it in: GRPOConfig, DistillationConfig and
+        # SDFTConfig have max_completion_length and no max_length (methods.build_method_trainer).
+        "max_length": max_length,
         "per_device_train_batch_size": per_device_batch(trainer),
         "gradient_accumulation_steps": args.gradient_accumulation_steps,
         # A run with control omitted has no contract section, so these two are the
@@ -184,6 +186,9 @@ def read_back(trainer: Any, method: str) -> dict[str, Any]:
         training["distill_weight"] = distill.start_weight
         if getattr(distill, "self_distill", False):
             training["self_distill"] = True
+    elif hasattr(args, "teacher_model_kind"):  # SDFTConfig (adapters.trl.self_distill)
+        training["teacher_model_kind"] = args.teacher_model_kind
+        training["temperature"] = args.temperature
     elif hasattr(args, "beta"):
         training["beta"] = args.beta
     for key in ("assistant_only_loss", "use_vllm", "vllm_mode"):  # where the config has them
@@ -207,6 +212,9 @@ def read_back(trainer: Any, method: str) -> dict[str, Any]:
         from actuator.adapters.trl.environments import unscored
 
         training.update(unscored(trainer))  # a container task set's answers not scored
+        watch = getattr(trainer, "actuator_shortcuts", None)  # progress.ShortcutsCallback's
+        if watch is not None:
+            training["shortcuts"] = watch.summary()
     tokens = next((row["num_tokens"] for row in reversed(history) if "num_tokens" in row), None)
     unmeasured = {}
     if tokens is None:

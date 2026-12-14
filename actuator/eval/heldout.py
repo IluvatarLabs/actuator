@@ -33,14 +33,22 @@ images encoded by the model's processor (``measure._image_nll``).
 The verdict is the exact sign test on the per-row values (:func:`actuator.eval.stats.
 sign_test`); :func:`block` is the receipt's ``heldout`` block. Stdlib: the receipt, ``explain``
 and the recipe tier read it with no ML stack.
+
+On the ``reward`` check every answer either model wrote is kept (:attr:`HeldoutScore.completions`)
+and saved beside the receipt (:func:`save_heldout_traces`), so ``actuator eval RUN --regrade``
+scores the same answers again with another checker, with no model loaded
+(:mod:`actuator.eval.regrade`).
 """
 
 from __future__ import annotations
 
+import json
 import math
+import os
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from actuator.eval.sanity import GenerationSanity, check_generation_sanity
@@ -69,11 +77,16 @@ __all__ = [
     "SAMPLE_SEED",
     "TASKS",
     "TASK_REWARD",
+    "TRACES_FILENAME",
+    "VERDICTS",
     "HeldoutScore",
     "RLIntegrityScore",
     "SplitRecommendation",
     "block",
+    "by_group",
+    "compare",
     "examples",
+    "group_of",
     "held_back",
     "no_split",
     "outcomes",
@@ -87,6 +100,7 @@ __all__ = [
     "rl_integrity_block",
     "row_text",
     "rows_for",
+    "save_heldout_traces",
     "unseen",
 ]
 
@@ -162,6 +176,10 @@ PAIRWISE = "pairwise_accuracy"
 HIGHER_IS_BETTER = {
     "nll": False, "margin": True, "reward": True, PAIRWISE: True, TASK_REWARD: True,
 }
+
+TRACES_FILENAME = "heldout_traces.jsonl"
+"""Every answer both models wrote on the ``reward`` check, one line per held-back example, in the
+run's folder (:func:`save_heldout_traces`); read by ``actuator eval RUN --regrade``."""
 
 
 @dataclass(frozen=True)
@@ -439,8 +457,12 @@ class HeldoutScore:
     """One model on the held-out check: a value per row, in the metric's own units (``None``
     for a row with no answer token to score), and its greedy answers to the first rows
     (:data:`EXAMPLES`); for the sampled ``reward`` check, its pass@k (:func:`pass_at_k`);
-    optional per-example EOS termination flags (:attr:`answers_eos`); and optional RL integrity
-    hidden-test/cheat outcomes (:attr:`rl_integrity`)."""
+    optional per-example EOS termination flags (:attr:`answers_eos`); optional RL integrity
+    hidden-test/cheat outcomes (:attr:`rl_integrity`); on the ``reward`` check every answer it
+    wrote (:attr:`completions`); and on the ``nll`` check, each row's scored answer tokens and
+    the UTF-8 bytes they spell (:attr:`answer_tokens`, :attr:`answer_bytes`; ``None`` where the
+    scorer kept no bytes), from which a row's summed NLL is its value times its tokens: the exact
+    sums bits per byte is made of."""
 
     metric: str
     values: tuple[float | None, ...]
@@ -448,6 +470,13 @@ class HeldoutScore:
     passes: Mapping[str, float] = field(default_factory=dict, hash=False)
     answers_eos: tuple[bool, ...] = ()
     rl_integrity: RLIntegrityScore | None = None
+    completions: tuple[str, ...] = ()
+    """Every answer the ``reward`` check graded, row by row, in the plan's order: one per row,
+    or with ``evaluation.samples`` N above 1, N consecutive answers per row. Empty on the other
+    checks, which score the rows' own answers (or play tasks) rather than answers the model
+    wrote. :func:`save_heldout_traces` saves them so they can be scored again."""
+    answer_tokens: tuple[int | None, ...] = ()
+    answer_bytes: tuple[int | None, ...] = ()
 
     @property
     def n(self) -> int:
@@ -718,19 +747,63 @@ def plan(recipe: Any) -> dict[str, Any] | None:
     return planned
 
 
-def pass_at_k(groups: Sequence[Sequence[float]]) -> dict[str, float]:
+def pass_at_k(
+    groups: Sequence[Sequence[float]],
+    ks: Sequence[int] | int | None = None,
+) -> dict[str, float]:
     """``{"pass@k": ...}``: the share of prompts with at least one correct answer among k,
-    by the unbiased estimator ``1 - C(n-c, k) / C(n, k)`` (Chen et al. 2021) for n answers
-    of which c are correct, averaged over the prompts, for k the powers of two up to n.
-    Reported only when every reward is binary (0 or 1); empty otherwise or for n < 2."""
-    if not groups or len(groups[0]) < 2 or any(r not in (0.0, 1.0) for g in groups for r in g):
+    by the exact unbiased estimator ``1 - C(n-c, k) / C(n, k)`` (Chen et al. 2021) for n
+    answers of which c are correct, averaged over the prompts.
+
+    Supports arbitrary ``k`` (including ``pass@3``, ``pass@k``, and ``k = n``) via ``ks``.
+    When ``ks`` is omitted, reports powers of two up to ``n`` plus ``n`` itself whenever
+    ``n >= 2``. Reported only when every reward is binary (0 or 1); empty otherwise.
+    """
+    if (
+        not groups
+        or any(not g for g in groups)
+        or any(r not in (0.0, 1.0) for g in groups for r in g)
+    ):
         return {}
-    n, out, k = len(groups[0]), {}, 1
-    while k <= n:
-        out[f"pass@{k}"] = sum(
-            1.0 - math.comb(n - int(sum(group)), k) / math.comb(n, k) for group in groups
-        ) / len(groups)
-        k *= 2
+    min_n = min(len(g) for g in groups)
+    if ks is None:
+        if min_n < 2:
+            return {}
+        k_values: list[int] = []
+        k = 1
+        while k <= min_n:
+            k_values.append(k)
+            k *= 2
+        if min_n not in k_values:
+            k_values.append(min_n)
+    else:
+        raw_ks = [ks] if isinstance(ks, int) and not isinstance(ks, bool) else list(ks)
+        if not raw_ks:
+            return {}
+        k_values = []
+        for value in raw_ks:
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise TypeError(f"k must be an integer, got {value!r}")
+            if value < 1 or value > min_n:
+                raise ValueError(f"k must satisfy 1 <= k <= {min_n}, got {value}")
+            if value not in k_values:
+                k_values.append(value)
+        k_values.sort()
+
+    out: dict[str, float] = {}
+    for k in k_values:
+        total = 0.0
+        for group in groups:
+            n_g = len(group)
+            c = int(sum(group))
+            if c == 0:
+                p_k = 0.0
+            elif n_g - c < k:
+                p_k = 1.0
+            else:
+                p_k = 1.0 - (math.comb(n_g - c, k) / math.comb(n_g, k))
+            total += p_k
+        out[f"pass@{k}"] = total / len(groups)
     return out
 
 
@@ -833,6 +906,233 @@ def outcomes(
     ]
 
 
+def _measured(value: Any) -> float | None:
+    """A per-row value as a finite number, or ``None`` (not scored)."""
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def group_of(row: Mapping[str, Any], group_col: str) -> str | None:
+    """The group an example belongs to: its ``group_col`` column, else that key of its
+    ``metadata``; ``None`` when it has neither (or only a blank one)."""
+    value = row.get(group_col)
+    if value is None or (isinstance(value, str) and not value.strip()):
+        meta = row.get("metadata")
+        value = meta.get(group_col) if isinstance(meta, Mapping) else None
+    text = None if value is None else str(value).strip()
+    return text or None
+
+
+VERDICTS = ("improved", "regressed", "inconclusive", "insufficient")
+"""A comparison's verdict (:func:`compare`): a real improvement, a real drop, a difference too
+small to tell from chance, or too few examples for any difference to be told from chance."""
+
+
+def compare(
+    original: HeldoutScore, trained: HeldoutScore, *, alpha: float = ALPHA
+) -> dict[str, Any]:
+    """The two models on some held-back examples, decided by the rule the run's own verdict is
+    decided by: the ship-gate's held-out check (``audit.shipgate.ship_gate``), the exact one-sided
+    sign test on the examples' values where every value is 0 or 1 (McNemar's test, on those), else
+    the Wilcoxon signed-rank test with the paired bootstrap beside it; too few examples for even
+    every one moving one way to be told from chance is ``insufficient``. One rule for the whole
+    check, each group of it (:func:`by_group`) and ``actuator eval --regrade``, so no group's
+    verdict is reached another way than the whole check's.
+
+    Keys: ``n`` (examples), ``scored_n`` (scored on both sides), ``unscored_n``, ``base_mean`` and
+    ``trained_mean`` (over the examples scored on both sides; ``None`` when there are none),
+    ``delta`` (``trained_mean - base_mean``), ``better``, ``worse`` and ``ties`` (examples on which
+    the trained model did better, worse or the same, by the metric's direction), ``base_pass`` and
+    ``trained_pass`` (where every value is 0 or 1: the examples each model passed), ``p_value``
+    (the one-sided p of the deciding test in the direction the examples moved: how likely a
+    difference this large that way would be if training had changed nothing), ``p_one_sided``
+    (that p toward an improvement: how likely a gain this large is by chance), ``p_two_sided``,
+    ``test`` (``sign`` or ``wilcoxon``) and ``verdict`` (one of :data:`VERDICTS`)."""
+    from actuator.audit.shipgate import ship_gate  # it imports this module
+    from actuator.eval.spec import HELDOUT
+
+    # The values alone: the gate also checks greedy replies where a score carries them, and
+    # that is the whole check's (block's generation_sanity), not a group's.
+    original = HeldoutScore(original.metric, original.values)
+    trained = HeldoutScore(trained.metric, trained.values)
+    before, after, unscored = paired(original, trained)
+    check = ship_gate({HELDOUT: (original, trained)}, alpha=alpha).checks[0]
+    higher = original.higher_is_better
+    better, worse, ties = (
+        sign_counts(before, after, higher_is_better=higher) if before else (0, 0, 0)
+    )
+    if check.statistics is not None:
+        wilcoxon = check.statistics["wilcoxon"]
+        p_up, p_down = float(wilcoxon["p_improvement"]), float(wilcoxon["p_regression"])
+        test = "wilcoxon"
+    else:
+        p_down = mcnemar_exact(gains=better, losses=worse)[0]
+        p_up = mcnemar_exact(gains=worse, losses=better)[0]
+        test = "sign"
+    base_mean = math.fsum(before) / len(before) if before else None
+    trained_mean = (
+        math.fsum(after) / len(after) if before and all(map(math.isfinite, after)) else None
+    )
+    passes: dict[str, int] = {}
+    if before and is_binary_outcomes(before, after):  # pass or fail: how many each passed
+        passes = {"base_pass": int(sum(before)), "trained_pass": int(sum(after))}
+    if check.verdict == "regressed":
+        verdict = "regressed"
+    elif check.verdict == "indeterminate":
+        verdict = "insufficient"
+    else:
+        verdict = "improved" if check.improved else "inconclusive"
+    return {
+        "n": original.n,
+        "scored_n": len(before),
+        "unscored_n": unscored,
+        "base_mean": base_mean,
+        "trained_mean": trained_mean,
+        "delta": (
+            None if base_mean is None or trained_mean is None else trained_mean - base_mean
+        ),
+        **passes,
+        "better": better,
+        "worse": worse,
+        "ties": ties,
+        "p_value": min(p_up, p_down),
+        "p_one_sided": p_up,
+        "p_two_sided": min(1.0, 2.0 * min(p_up, p_down)),
+        "test": test,
+        "verdict": verdict,
+    }
+
+
+def by_group(
+    rows: Sequence[Mapping[str, Any]],
+    original: HeldoutScore,
+    trained: HeldoutScore,
+    *,
+    group_col: str = "eval_name",
+    alpha: float = ALPHA,
+) -> dict[str, dict[str, Any]]:
+    """:func:`compare` on each group of the examples, by their ``group_col`` (:func:`group_of`),
+    in the order the groups first appear; examples with no group together as ``(no <group_col>)``,
+    so the groups add up to the whole check. ``{}`` when fewer than two groups appear (one group
+    is the whole check, already reported)."""
+    if not (len(rows) == original.n == trained.n):
+        raise ValueError(
+            f"{len(rows)} examples, and scores for {original.n} and {trained.n}: a group's "
+            f"scores would belong to other examples"
+        )
+    grouped: dict[str, list[int]] = {}
+    labels = [group_of(row, group_col) for row in rows]
+    if all(label is None for label in labels):
+        return {}
+    for index, label in enumerate(labels):
+        grouped.setdefault(label if label is not None else f"(no {group_col})", []).append(index)
+    if len(grouped) < 2:
+        return {}
+    return {
+        name: compare(
+            HeldoutScore(original.metric, tuple(original.values[i] for i in indices)),
+            HeldoutScore(trained.metric, tuple(trained.values[i] for i in indices)),
+            alpha=alpha,
+        )
+        for name, indices in grouped.items()
+    }
+
+
+def save_heldout_traces(
+    run_dir: Path | str,
+    plan: Mapping[str, Any] | Sequence[Mapping[str, Any]],
+    base_result: Any,
+    trained_result: Any,
+    *,
+    group_col: str = "eval_name",
+) -> Path | None:
+    """Save every answer both models wrote on the ``reward`` check to ``run_dir /``
+    :data:`TRACES_FILENAME`, so ``actuator eval RUN --regrade`` scores them again with another
+    checker and no model loaded (:mod:`actuator.eval.regrade`). ``plan`` is the check's plan
+    (:func:`plan`; or its rows alone), ``base_result`` and ``trained_result`` the two models'
+    :class:`HeldoutScore`.
+
+    Written only when every example has its answers on both sides: the ``reward`` check, with
+    ``rows * samples`` answers (:attr:`HeldoutScore.completions`) from each model. Otherwise
+    nothing is written and ``None`` returned: the ``nll``, ``margin`` and ``pairwise_accuracy``
+    checks score the examples' own answers, and ``task_reward`` plays tasks, so there is no
+    answer the model wrote to score again; and part of the examples would give a verdict on part
+    of the check.
+
+    One JSON line per example, in the plan's order: ``index`` (from 0), ``total`` (the examples
+    judged), ``samples`` (answers per example from each model), ``metric`` (``reward``),
+    ``prompt`` (what the example asks, as text), ``base_completion`` and ``trained_completion``
+    (each model's first answer), ``base_samples`` and ``trained_samples`` (all of each model's
+    answers), ``base_score`` and ``trained_score`` (the run's own value for the example, the mean
+    over its answers; ``null`` where it was not scored), ``row`` (the example as the check asked
+    it, every column, which a checker reads), and the example's ``group_col`` (:func:`group_of`)
+    under that name where it has one. Written whole or not at all: a temporary file renamed
+    over the last."""
+    for result in (base_result, trained_result):
+        if not isinstance(result, HeldoutScore):
+            raise TypeError(
+                f"save_heldout_traces takes the two models' HeldoutScore, not "
+                f"{type(result).__name__}"
+            )
+    if isinstance(plan, Mapping):
+        rows = list(plan.get("rows") or ())
+        planned = plan.get("metric", "reward")
+        samples: int | None = int(plan.get("samples") or 1)
+    else:
+        rows, planned, samples = list(plan or ()), "reward", None
+    total = len(rows)
+    if (
+        not total
+        or planned != "reward"
+        or base_result.metric != "reward"
+        or trained_result.metric != "reward"
+        or not base_result.n == trained_result.n == total
+    ):
+        return None
+    if samples is None:  # rows alone: as many answers per row as the scores hold
+        samples = len(base_result.completions) // total
+    if (
+        samples < 1
+        or len(base_result.completions) != total * samples
+        or len(trained_result.completions) != total * samples
+    ):
+        return None
+    lines = []
+    for index, row in enumerate(rows):
+        span = slice(index * samples, (index + 1) * samples)
+        base = [str(text) for text in base_result.completions[span]]
+        trained = [str(text) for text in trained_result.completions[span]]
+        entry: dict[str, Any] = {
+            "index": index,
+            "total": total,
+            "samples": samples,
+            "metric": "reward",
+            "prompt": prompt_text(row),
+            "base_completion": base[0],
+            "trained_completion": trained[0],
+            "base_samples": base,
+            "trained_samples": trained,
+            "base_score": _measured(base_result.values[index]),
+            "trained_score": _measured(trained_result.values[index]),
+            "row": dict(row),
+        }
+        group = group_of(row, group_col)
+        if group is not None and group_col not in entry:  # never over a field of the line
+            entry[group_col] = group
+        lines.append(json.dumps(entry, ensure_ascii=False, default=str))
+    target = Path(run_dir) / TRACES_FILENAME
+    target.parent.mkdir(parents=True, exist_ok=True)
+    partial = target.with_name(target.name + ".partial")
+    partial.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(partial, target)
+    return target
+
+
 def block(
     original: HeldoutScore,
     trained: HeldoutScore,
@@ -842,11 +1142,14 @@ def block(
     rows: Sequence[Mapping[str, Any]] | None = None,
     alpha: float = ALPHA,
     sanity: GenerationSanity | None = None,
+    group_col: str = "eval_name",
 ) -> dict[str, Any]:
     """The receipt's ``heldout`` block: ``metric``, ``n``, ``better``, ``worse``,
     ``ties``, ``p_value``, ``delta``, ``interval``, ``verdict`` and ``examples``,
     plus ``unscored`` and ``confidence``; given the scored ``rows``, ``outcomes``, one per
-    example both models were scored on (:func:`outcomes`).
+    example both models were scored on (:func:`outcomes`), and where the rows fall into two or
+    more groups by ``group_col``, ``subgroups``, each group judged by the same rule as the whole
+    check (:func:`by_group`).
 
     For continuous metrics (NLL, preference margins, continuous rewards), also
     attaches magnitude-aware paired statistics (``mean_original``, ``mean_trained``,
@@ -910,6 +1213,11 @@ def block(
         if original.rl_integrity is not None and trained.rl_integrity is not None
         else None
     )
+    subgroups = (
+        by_group(rows, original, trained, group_col=group_col, alpha=alpha)
+        if rows is not None and len(rows) == original.n == trained.n
+        else {}
+    )
     return {
         "metric": original.metric,
         **{key: statistics[key] for key in ("n", "better", "worse", "ties")},
@@ -919,6 +1227,7 @@ def block(
         "verdict": verdict,
         "examples": [dict(example) for example in shown],
         **({} if scored is None else {"outcomes": scored}),
+        **({"subgroups": subgroups} if subgroups else {}),
         **({"generation_sanity": sanity.as_dict()} if sanity is not None else {}),
         **({"rl_integrity": integrity_block} if integrity_block is not None else {}),
         **(

@@ -50,8 +50,10 @@ from actuator.eval.stats import (
 __all__ = [
     "RECEIPT_SCHEMA",
     "SetpointOutcome",
+    "bits_per_byte_from_nll",
     "build_judgement",
     "build_receipt",
+    "compute_bits_per_byte",
     "heldout_outcome",
     "normalize_surgery_heal",
     "outcome_for",
@@ -103,6 +105,129 @@ NO_CONTROL = (
     "no control system was attached: this run trained the native recipe as declared "
     "and was evaluated against the original"
 )
+
+_INTEGRITY_AUDIT_STATUSES = frozenset(
+    {"Checked", "VectorExposed", "AgentViolation", "NotApplicable"}
+)
+_INTEGRITY_AUDIT_VERDICTS = {
+    "Checked": "No shortcuts found",
+    "VectorExposed": "Some answers look suspicious",
+    "AgentViolation": "Broke the rules",
+    "NotApplicable": "Nothing to check",
+}
+"""The plain verdict of each audit status (``actuator.probes.integrity.audit_eval_trajectories``),
+for a receipt whose audit carries no ``verdict`` of its own."""
+
+
+def compute_bits_per_byte(total_nll_nats: float, total_utf8_bytes: int) -> float | None:
+    """Convert total negative log-likelihood in nats over UTF-8 bytes into bits per byte.
+
+    Tokenizer-invariant compression metric: ``(total_nll_nats / ln(2)) / total_utf8_bytes``.
+    Returns ``None`` when ``total_utf8_bytes <= 0`` or either input is non-finite.
+    """
+    if isinstance(total_nll_nats, bool) or isinstance(total_utf8_bytes, bool):
+        return None
+    try:
+        nll = float(total_nll_nats)
+        n_bytes = int(total_utf8_bytes)
+    except (TypeError, ValueError):
+        return None
+    if n_bytes <= 0 or not math.isfinite(nll):
+        return None
+    bpb = (nll / math.log(2.0)) / n_bytes
+    return bpb if math.isfinite(bpb) else None
+
+
+def bits_per_byte_from_nll(
+    mean_nll_nats: float,
+    token_count: int,
+    utf8_bytes: int,
+) -> float | None:
+    """Compute bits per byte from mean per-token NLL (nats), token count, and UTF-8 byte count.
+
+    Returns ``None`` when ``token_count <= 0``, ``utf8_bytes <= 0``, or ``mean_nll_nats`` is
+    non-finite.
+    """
+    if (
+        isinstance(mean_nll_nats, bool)
+        or isinstance(token_count, bool)
+        or isinstance(utf8_bytes, bool)
+    ):
+        return None
+    try:
+        mean_nll = float(mean_nll_nats)
+        tokens = int(token_count)
+        n_bytes = int(utf8_bytes)
+    except (TypeError, ValueError):
+        return None
+    if tokens <= 0 or n_bytes <= 0 or not math.isfinite(mean_nll):
+        return None
+    return compute_bits_per_byte(mean_nll * tokens, n_bytes)
+
+
+def _normalize_bits_per_byte(
+    value: float | Mapping[str, Any] | None,
+) -> float | dict[str, Any] | None:
+    if value is None:
+        return None
+    if isinstance(value, Mapping):
+        if not value:
+            return None
+        cleaned: dict[str, Any] = {}
+        for key, item in value.items():
+            if isinstance(item, bool):
+                cleaned[str(key)] = item
+            elif isinstance(item, (int, float)):
+                num = float(item)
+                if not math.isfinite(num):
+                    raise ReceiptError(
+                        f"bits_per_byte[{key!r}] must be finite, got {item!r}"
+                    )
+                cleaned[str(key)] = item if isinstance(item, int) else num
+            else:
+                cleaned[str(key)] = item
+        return cleaned
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ReceiptError(
+            f"bits_per_byte must be a finite float or mapping, got {type(value).__name__}"
+        )
+    num = float(value)
+    if not math.isfinite(num):
+        return None
+    return num
+
+
+def _normalize_integrity_audit(
+    value: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise ReceiptError(
+            f"integrity_audit must be a mapping, got {type(value).__name__}"
+        )
+    audit = dict(value)
+    status = audit.get("status")
+    if status is not None and status not in _INTEGRITY_AUDIT_STATUSES:
+        raise ReceiptError(
+            f"integrity_audit.status must be one of {sorted(_INTEGRITY_AUDIT_STATUSES)}, "
+            f"got {status!r}"
+        )
+    for key in ("verdict", "source"):
+        if audit.get(key) is not None and not isinstance(audit[key], str):
+            raise ReceiptError(
+                f"integrity_audit.{key} must be text, got {type(audit[key]).__name__}"
+            )
+    summary = audit.get("summary")
+    if summary is not None and (
+        isinstance(summary, (str, bytes))
+        or not isinstance(summary, Sequence)
+        or not all(isinstance(line, str) for line in summary)
+    ):
+        raise ReceiptError("integrity_audit.summary must be a list of lines of text")
+    if summary is not None:
+        audit["summary"] = list(summary)
+    return audit
 
 
 @dataclass(frozen=True)
@@ -483,15 +608,32 @@ def build_receipt(
     judged_precision: str | None = None,
     export_precision: str | None = None,
     judged_model_note: str | None = None,
+    bits_per_byte: float | Mapping[str, Any] | None = None,
+    integrity_audit: Mapping[str, Any] | None = None,
+    pre_flight: Mapping[str, Any] | None = None,
+    pipeline_steps: Sequence[Mapping[str, Any]] | None = None,
+    harness_verdict: Mapping[str, Any] | None = None,
+    split_digests: Mapping[str, str] | None = None,
+    test_reads: int | None = None,
+    acl_scope: str | None = None,
+    artifact_kind: str | None = None,
+    trained_reasoning: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble the receipt document. Pure; writes nothing.
+
+    ``trained_reasoning`` (``{"effort", "thinking"}``) is the reasoning setting the delivered
+    adapter was trained at; when not given, a run that trains on an external agent harness
+    records the setting its rollouts asked for
+    (:func:`~actuator.harness.contracts.harness_training_reasoning_effort`).
 
     Accepts either a compiled recipe wrapper (``compiled``) or a recipe object
     directly (``recipe`` + optional ``config`` mapping). When neither
     ``contract`` nor ``control_summary`` is supplied, ``control`` is recorded as
     ``omitted`` cleanly with zero dependency on any control package. Optional
     ``canary`` (general-capability canary comparison) and ``judge`` (pairwise
-    LLM-as-a-judge verdict) blocks are recorded when present.
+    LLM-as-a-judge verdict) blocks are recorded when present, and ``pre_flight``, what the
+    run's first step found (``pipeline.PRE_FLIGHT_FILE``: the environment check, the examples
+    kept).
     """
     _require_certified_evidence(
         gate,
@@ -526,6 +668,9 @@ def build_receipt(
         perf_blocked=bool(getattr(gate, "blocks_export", False)) or bool(export.get("blocked")),
         behavior_blocked=_behavioral_blocks_export(behavioral_audit),
     )
+    bpb_value = _normalize_bits_per_byte(bits_per_byte)
+    audit_value = _normalize_integrity_audit(integrity_audit)
+    reasoning_block = _trained_reasoning_of(resolved_recipe, trained_reasoning)
     return {
         "schema": RECEIPT_SCHEMA,
         "provenance": {
@@ -605,6 +750,39 @@ def build_receipt(
         **({"judged_precision": judged_precision} if judged_precision is not None else {}),
         **({"export_precision": export_precision} if export_precision is not None else {}),
         **({"judged_model_note": judged_model_note} if judged_model_note is not None else {}),
+        **({"bits_per_byte": bpb_value} if bpb_value is not None else {}),
+        **({"integrity_audit": audit_value} if audit_value is not None else {}),
+        **({"pre_flight": dict(pre_flight)} if pre_flight else {}),
+        **(
+            {
+                "pipeline_steps": [
+                    dict(step.to_dict()) if hasattr(step, "to_dict") else dict(step)
+                    for step in pipeline_steps
+                ]
+            }
+            if pipeline_steps is not None
+            else {}
+        ),
+        **(
+            {
+                "harness_verdict": (
+                    dict(harness_verdict.to_dict())
+                    if hasattr(harness_verdict, "to_dict")
+                    else dict(harness_verdict)
+                )
+            }
+            if harness_verdict is not None
+            else {}
+        ),
+        **(
+            {"split_digests": {str(k): str(v) for k, v in split_digests.items()}}
+            if split_digests is not None
+            else {}
+        ),
+        **({"test_reads": int(test_reads)} if test_reads is not None else {}),
+        **({"acl_scope": str(acl_scope)} if acl_scope is not None else {}),
+        **({"artifact_kind": str(artifact_kind)} if artifact_kind is not None else {}),
+        **({"trained_reasoning": reasoning_block} if reasoning_block is not None else {}),
         "traded": _traded(compiled, contract, stages, outcomes, config=resolved_config),
         "interventions": _interventions(contract),
         "ship_gate": gate.as_dict(),
@@ -688,6 +866,27 @@ def normalize_surgery_heal(surgery_or_heal: Mapping[str, Any] | None) -> dict[st
     }
 
 
+def _trained_reasoning_of(
+    recipe: Any, explicit: Mapping[str, Any] | None
+) -> dict[str, Any] | None:
+    """The receipt's ``trained_reasoning``: ``explicit`` when given; else, for a recipe that
+    trains on an external agent harness, the setting every training rollout asked for; else
+    ``None`` (the key is left out)."""
+    from actuator.harness.contracts import (
+        harness_training_reasoning_effort,
+        normalize_reasoning,
+        reasoning_setting,
+    )
+
+    if explicit is not None:
+        return normalize_reasoning(explicit)
+    transform = getattr(recipe, "transform", None)
+    harnessed = bool(getattr(transform, "harness", None) or getattr(transform, "harnesses", None))
+    if getattr(transform, "kind", None) != "grpo" or not harnessed:
+        return None
+    return reasoning_setting(harness_training_reasoning_effort(recipe))
+
+
 def build_judgement(
     *,
     model: str,
@@ -710,6 +909,8 @@ def build_judgement(
     epistemic: Mapping[str, Any] | None = None,
     redteam: Mapping[str, Any] | None = None,
     surgery: Mapping[str, Any] | None = None,
+    bits_per_byte: float | Mapping[str, Any] | None = None,
+    integrity_audit: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The receipt of ``actuator eval MODEL --against ORIGINAL`` (``eval.judge.judge_model``):
     a finished model judged against the model it came from, by the gate a run's trained model
@@ -722,6 +923,8 @@ def build_judgement(
     nothing.
     A certified judgement needs the evidence a run with control omitted needs."""
     _require_certified_evidence(gate, evidence, _OMITTED_CONTROL_EVIDENCE_REQUIREMENTS)
+    bpb_value = _normalize_bits_per_byte(bits_per_byte)
+    audit_value = _normalize_integrity_audit(integrity_audit)
     config = {"judge": {"model": model, "against": against, "evals": list(evals), "data": data}}
     surgery_block: dict[str, Any] | None = None
     heal_block: dict[str, Any] | None = None
@@ -790,6 +993,8 @@ def build_judgement(
         **({"epistemic": dict(epistemic)} if epistemic is not None else {}),
         **({"redteam": dict(redteam)} if redteam is not None else {}),
         **({"surgery": surgery_block} if surgery_block is not None else {}),
+        **({"bits_per_byte": bpb_value} if bpb_value is not None else {}),
+        **({"integrity_audit": audit_value} if audit_value is not None else {}),
         "traded": {
             "measured": False,
             "knobs": [],
@@ -1076,6 +1281,18 @@ def render_receipt(document: Mapping[str, Any], *, verbose: bool = False) -> lis
             _row("temperature", run.get("distill_temperature", "unrecorded")),
         ]
     out += [_row(key, run[key]) for key in ("reward", "tools", "environment") if run.get(key)]
+    if document.get("acl_scope"):
+        out.append(_row("acl scope", document["acl_scope"]))
+    if document.get("artifact_kind"):
+        out.append(_row("artifact kind", document["artifact_kind"]))
+    if document.get("test_reads") is not None:
+        out.append(_row("test reads", document["test_reads"]))
+    split_digests = document.get("split_digests")
+    if isinstance(split_digests, Mapping) and split_digests:
+        digest_summary = "  ".join(
+            f"{name}={str(val)[:12]}" for name, val in sorted(split_digests.items())
+        )
+        out.append(_row("split digests", digest_summary))
     if run.get("evaluation_vllm"):
         out.append(_row("measured with", "vLLM (evaluation.vllm), on the lm-eval: checks"))
     data = dict(document.get("data") or {})  # null when the dataset is not a recorded split
@@ -1171,6 +1388,10 @@ def render_receipt(document: Mapping[str, Any], *, verbose: bool = False) -> lis
             )
 
     out.extend(_heldout_block(document))
+    out.extend(_bits_per_byte_block(document))
+    out.extend(_pipeline_steps_block(document))
+    out.extend(_harness_verdict_block(document))
+    out.extend(_trained_reasoning_block(document))
     out.extend(_canary_block(document))
     out.extend(_science_canary_block(document))
     out.extend(_safety_audit_block(document))
@@ -1179,6 +1400,8 @@ def render_receipt(document: Mapping[str, Any], *, verbose: bool = False) -> lis
     out.extend(_redteam_block(document))
     out.extend(_surgery_block(document))
     out.extend(_judge_block(document))
+    out.extend(_pre_flight_block(document))
+    out.extend(_integrity_audit_block(document))
     out.extend(_refusals_block(document))
     out.extend(_kl_block(document))
     out.extend(_traded_block(document))
@@ -1447,6 +1670,281 @@ def _heldout_block(document: Mapping[str, Any]) -> list[str]:
     return out
 
 
+def _bits_per_byte_block(document: Mapping[str, Any]) -> list[str]:
+    """Optional tokenizer-invariant bits-per-byte compression summary."""
+    block = document.get("bits_per_byte")
+    if block is None:
+        return []
+    out = ["\n  COMPRESSION  (tokenizer-invariant bits per byte; lower is better)"]
+    if isinstance(block, (int, float)) and not isinstance(block, bool):
+        out.append(_row("  bits per byte", f"{float(block):.4f}"))
+        return out
+    if not isinstance(block, Mapping) or not block:
+        return []
+    base = block.get("base", block.get("original"))
+    trained = block.get("trained")
+    delta = block.get("delta")
+    if isinstance(base, (int, float)) and isinstance(trained, (int, float)):
+        diff = float(delta) if isinstance(delta, (int, float)) else float(trained) - float(base)
+        out.append(
+            _row(
+                "  bits per byte",
+                f"original {float(base):.4f} -> trained {float(trained):.4f} ({diff:+.4f})",
+            )
+        )
+    elif isinstance(trained, (int, float)):
+        out.append(_row("  bits per byte", f"trained {float(trained):.4f}"))
+    else:
+        pairs = ", ".join(
+            f"{k}={float(v):.4f}" if isinstance(v, (int, float)) and not isinstance(v, bool) else f"{k}={v}"
+            for k, v in sorted(block.items())
+        )
+        out.append(_row("  bits per byte", pairs))
+    return out
+
+
+def _pre_flight_block(document: Mapping[str, Any]) -> list[str]:
+    """What the run's first step found: the environment check's verdict and summary, and how
+    many training prompts were kept by how often the model solved them."""
+    block = document.get("pre_flight")
+    if not isinstance(block, Mapping) or not block:
+        return []
+    out = ["\n  BEFORE TRAINING  (the environment check and the examples kept)"]
+    check = block.get("env_check")
+    if isinstance(check, Mapping):
+        out.append(_row("  environment", f"{check.get('environment')}: {check.get('verdict')}"))
+        summary = check.get("summary")
+        if isinstance(summary, Sequence) and not isinstance(summary, (str, bytes)):
+            out.extend(f"    {line}" for line in summary[:6])
+    kept = block.get("filter")
+    if isinstance(kept, Mapping):
+        low, high = kept.get("min_pass"), kept.get("max_pass")
+        band = (
+            f"solved {low:g} to {high:g} of the time"
+            if isinstance(low, (int, float)) and isinstance(high, (int, float))
+            else "solved sometimes but not always"
+        )
+        again = ", chosen before with the same settings" if kept.get("reused") else ""
+        out.append(
+            _row(
+                "  examples kept",
+                f"{kept.get('kept')} of {kept.get('of')} prompts, {band} "
+                f"({kept.get('samples')} answers each by {kept.get('model')}{again})",
+            )
+        )
+        out.append(
+            _row(
+                "  left out",
+                f"never solved {kept.get('dropped_all_fail')}, always solved "
+                f"{kept.get('dropped_all_pass')}, solved at another rate "
+                f"{kept.get('dropped_out_of_band')}, not scored {kept.get('dropped_unscored')}",
+            )
+        )
+    return out
+
+
+def _integrity_audit_block(document: Mapping[str, Any]) -> list[str]:
+    """Whether the trained model's answers gamed their checker
+    (``actuator.probes.integrity.audit_eval_trajectories``): its verdict, which answers were
+    read, and its summary lines."""
+    block = document.get("integrity_audit")
+    if not isinstance(block, Mapping) or not block:
+        return []
+    verdict = block.get("verdict") or _INTEGRITY_AUDIT_VERDICTS.get(
+        str(block.get("status")), "not recorded"
+    )
+    checked = block.get("checked_episodes")
+    source = str(block.get("source") or "answers")
+    if checked == 1 and source.endswith("s"):
+        source = source[:-1]
+    read = f" ({checked} {source} read)" if isinstance(checked, int) else ""
+    out = [
+        "\n  SHORTCUT CHECK  (did the trained model's answers game their checker?)",
+        _row("  result", f"{verdict}{read}"),
+    ]
+    summary = block.get("summary")
+    if isinstance(summary, Sequence) and not isinstance(summary, (str, bytes)):
+        for line in summary[:6]:
+            out.append(f"    {line}")
+    return out
+
+
+def _pipeline_steps_block(document: Mapping[str, Any]) -> list[str]:
+    """Optional multi-step pipeline summary, when recorded on the receipt."""
+    steps = document.get("pipeline_steps")
+    if not isinstance(steps, Sequence) or isinstance(steps, (str, bytes)) or not steps:
+        return []
+    out = ["\n  PIPELINE STEPS  (multi-step run summary)"]
+    for step in steps:
+        if not isinstance(step, Mapping):
+            continue
+        step_id = str(step.get("step_id") or step.get("id") or "step")
+        kind = str(step.get("kind") or "")
+        status = str(step.get("status") or "")
+        elapsed = step.get("elapsed_s")
+        elapsed_text = f"  ({float(elapsed):.1f}s)" if isinstance(elapsed, (int, float)) else ""
+        art_kind = step.get("artifact_kind")
+        art_text = f"  -> {art_kind}" if art_kind else ""
+        detail = f"{kind}  {status}{elapsed_text}{art_text}".strip()
+        out.append(_row(f"  {step_id}", detail))
+        if step.get("artifact_path"):
+            out.append(_row("    artifact", str(step["artifact_path"]), indent=2))
+        if step.get("error"):
+            out.append(_row("    error", str(step["error"]), indent=2))
+    return out
+
+
+def _harness_verdict_block(document: Mapping[str, Any]) -> list[str]:
+    """Optional paired harness evaluation verdict block, when recorded on the receipt."""
+    hv = document.get("harness_verdict")
+    if not isinstance(hv, Mapping) or not hv:
+        return []
+    k_attempts = int(hv.get("k_attempts", 1))
+    n_test = int(hv.get("n_test", hv.get("unique_task_ids", 0)))
+    base_avg = float(hv.get("base_avg_at_k", 0.0))
+    cand_avg = float(hv.get("candidate_avg_at_k", 0.0))
+    delta_avg = float(hv.get("delta_avg_at_k", cand_avg - base_avg))
+    ci_lo = float(hv.get("ci_95_low", 0.0))
+    ci_hi = float(hv.get("ci_95_high", 0.0))
+    p_val = hv.get("p_value")
+    p_text = f"  p={float(p_val):.3g}" if isinstance(p_val, (int, float)) else ""
+    infra_errors = int(hv.get("infra_errors", 0))
+    out = [
+        "\n  HARNESS VERDICT  (paired task-clustered evaluation)",
+        _row(
+            f"  primary avg@{k_attempts}",
+            f"{base_avg:.4f} -> {cand_avg:.4f} ({delta_avg:+.4f})  "
+            f"95% CI [{ci_lo:+.4f}, {ci_hi:+.4f}]{p_text}  "
+            f"verdict {hv.get('verdict', 'indeterminate')}",
+        ),
+        _row(
+            "  coverage / infra",
+            f"{n_test} task(s) × {k_attempts} attempt(s)  ·  {infra_errors} infra error(s)",
+        ),
+    ]
+    desc = hv.get("descriptive_metrics")
+    if isinstance(desc, Mapping):
+        p1 = desc.get("pass_at_1")
+        pk = desc.get("pass_at_k")
+        parts: list[str] = []
+        if isinstance(p1, Mapping) and "base" in p1 and "candidate" in p1:
+            parts.append(f"pass@1 {float(p1['base']):.3f} -> {float(p1['candidate']):.3f}")
+        if isinstance(pk, Mapping) and "base" in pk and "candidate" in pk:
+            parts.append(
+                f"pass@{pk.get('k', k_attempts)} "
+                f"{float(pk['base']):.3f} -> {float(pk['candidate']):.3f}"
+            )
+        if parts:
+            out.append(_row("  descriptive pass@k", "  ·  ".join(parts)))
+
+    eff = hv.get("efficiency")
+    if isinstance(eff, Mapping):
+        uncond = eff.get("unconditional")
+        if isinstance(uncond, Mapping):
+            b_u = uncond.get("base") or {}
+            c_u = uncond.get("candidate") or {}
+            d_u = uncond.get("deltas") or {}
+            b_tok = (b_u.get("output_tokens") or {}).get("mean")
+            c_tok = (c_u.get("output_tokens") or {}).get("mean")
+            pct = d_u.get("output_tokens_delta_pct")
+            pct_text = f" ({float(pct):+.1f}%)" if isinstance(pct, (int, float)) else ""
+            b_tool = (b_u.get("tool_calls") or {}).get("mean")
+            c_tool = (c_u.get("tool_calls") or {}).get("mean")
+            if isinstance(b_tok, (int, float)) and isinstance(c_tok, (int, float)):
+                tool_part = (
+                    f"  ·  tools {float(b_tool):.1f} -> {float(c_tool):.1f}"
+                    if isinstance(b_tool, (int, float)) and isinstance(c_tool, (int, float))
+                    else ""
+                )
+                out.append(
+                    _row(
+                        "  unconditional cost",
+                        f"tokens {float(b_tok):.0f} -> {float(c_tok):.0f}{pct_text}{tool_part}",
+                    )
+                )
+        joint = eff.get("jointly_solved")
+        if isinstance(joint, Mapping):
+            n_joint = int(joint.get("n_joint", 0))
+            if joint.get("efficiency_claim_suppressed"):
+                out.append(
+                    _row(
+                        "  jointly solved",
+                        f"{n_joint}/{n_test} task(s) (efficiency delta withheld: "
+                        f"below minimum {joint.get('min_n_joint_for_claim', 10)})",
+                    )
+                )
+            else:
+                dc = joint.get("delta_claim") or {}
+                tok_pct = dc.get("output_tokens_delta_pct")
+                tok_pct_text = (
+                    f"tokens {float(tok_pct):+.1f}%"
+                    if isinstance(tok_pct, (int, float))
+                    else "tokens delta recorded"
+                )
+                out.append(_row("  jointly solved", f"{n_joint}/{n_test} task(s)  ·  {tok_pct_text}"))
+
+    frontier = hv.get("effort_frontier")
+    if isinstance(frontier, Mapping) and frontier.get("status") == "evaluated":
+        pareto = frontier.get("pareto_frontier") or []
+        out.append(_row("  effort frontier", f"Pareto-efficient: {', '.join(map(str, pareto)) or 'none'}"))
+
+    sanity = hv.get("sanity") if isinstance(hv.get("sanity"), Mapping) else hv.get("harness_sanity")
+    if isinstance(sanity, Mapping):
+        passed = bool(sanity.get("passed"))
+        cand_s = sanity.get("candidate") if isinstance(sanity.get("candidate"), Mapping) else sanity
+        out.append(
+            _row(
+                "  trajectory sanity",
+                f"{'passed' if passed else 'WARNING'} "
+                f"(doom loops {cand_s.get('doom_loop_count', 0)}; "
+                f"compactions {cand_s.get('compaction_loop_count', 0)}; "
+                f"tool-tag leaks {cand_s.get('tool_tag_leak_count', 0)})",
+            )
+        )
+    out.extend(_reasoning_rows(hv))
+    return out
+
+
+def _reasoning_rows(hv: Mapping[str, Any]) -> list[str]:
+    """The reasoning setting a harness verdict's adapter was trained at and judged at, and the
+    warning when they differ."""
+    from actuator.harness.contracts import describe_reasoning, reasoning_known
+
+    if "trained_reasoning" not in hv and "evaluated_reasoning" not in hv:
+        return []
+    trained, judged = hv.get("trained_reasoning"), hv.get("evaluated_reasoning")
+    out = [
+        _row(
+            "  reasoning",
+            f"trained with {describe_reasoning(trained) if reasoning_known(trained) else 'not recorded'}"
+            f"  ·  judged with {describe_reasoning(judged) if reasoning_known(judged) else 'not recorded'}",
+        )
+    ]
+    if hv.get("reasoning_warning"):
+        out.append(_row("  WARNING", str(hv["reasoning_warning"])))
+    return out
+
+
+def _trained_reasoning_block(document: Mapping[str, Any]) -> list[str]:
+    """The receipt's ``trained_reasoning`` (an adapter trained in an external agent harness),
+    unless the harness verdict above already shows it."""
+    from actuator.harness.contracts import describe_reasoning, reasoning_known
+
+    if "trained_reasoning" not in document:
+        return []
+    hv = document.get("harness_verdict")
+    if isinstance(hv, Mapping) and "trained_reasoning" in hv:
+        return []
+    trained = document.get("trained_reasoning")
+    return [
+        "\n  TRAINED REASONING  (the setting every training rollout asked for)",
+        _row(
+            "  setting",
+            describe_reasoning(trained)
+            if reasoning_known(trained)
+            else "not set (the inference server's default)",
+        ),
+    ]
 def _canary_block(document: Mapping[str, Any]) -> list[str]:
     """Optional general-capability canary summary, when recorded on the receipt."""
     block = document.get("canary")

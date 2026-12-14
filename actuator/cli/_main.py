@@ -37,11 +37,14 @@ from actuator.cli import compress as compress_cli
 from actuator.cli import diff_cli, steer_cli
 from actuator.cli._render import (
     explain_plain,
+    heading,
     labelled,
     render_account,
     render_plan,
     render_refusal,
     render_validation,
+    row,
+    rule,
 )
 from actuator.data import cli as data_cli
 from actuator.data import rows
@@ -120,6 +123,15 @@ serve_cli = _load_optional_cli(
         'Install it with: pip install actuator-studio  (or pip install "actuator-train[app]").'
     ),
 )
+mcp_cli = _load_optional_cli(
+    "actuator.server.mcp_stdio",
+    "mcp",
+    "connect an AI coding assistant on this computer (Claude Code, Codex) to the running Actuator",
+    missing_hint=(
+        "requires Actuator Studio (licensed under AGPL-3.0-only), which is not installed. "
+        'Install it with: pip install actuator-studio  (or pip install "actuator-train[app]").'
+    ),
+)
 
 __all__ = [
     "COMMANDS",
@@ -185,7 +197,9 @@ MORE_COMMANDS: tuple[tuple[str, str], ...] = (
     (diff_cli.COMMAND, diff_cli.HELP),
     (compress_cli.COMMAND, compress_cli.HELP),
     (data_cli.COMMAND, data_cli.HELP),
+    ("env", "inspect and run pre-flight integrity checks on RL environments"),
     (serve_cli.COMMAND, serve_cli.HELP),
+    (mcp_cli.COMMAND, mcp_cli.HELP),
     ("stop", "ask a running job to stop after the current step, keep its model, and judge it"),
     ("resume", "continue training from a run's latest rolling checkpoint"),
     ("explain", "verify and print the Verdict and receipt of a run (--plain/--md/--json)"),
@@ -555,7 +569,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     data_help = (
         f"a local {_FILES} file, example:<name> (e.g. example:tiny-sft), a Hub dataset id, "
-        f"or an RL environment (env:<name>, vf:<env>, harbor:<dataset>); pass several to mix"
+        f"or an RL environment (env:<name>, vf:<env>, harbor:<dataset>, openenv:<url>); pass several to mix"
     )
     train.add_argument("data", nargs="*", default=[], metavar="DATA", help=data_help)
     train.add_argument(
@@ -602,7 +616,8 @@ def build_parser() -> argparse.ArgumentParser:
         help=(
             "auto (default) detects method from data: preference -> DPO, labels -> KTO, "
             "prompts -> GRPO, else SFT; es runs backprop-free Evolution Strategies; "
-            "circuit-breaker hardens safety guardrails"
+            "circuit-breaker hardens safety guardrails; self-distill (aliases: sdft, opsd) "
+            "learns from a hint or reference answer in each row"
         ),
     )
     train.add_argument(
@@ -629,7 +644,56 @@ def build_parser() -> argparse.ArgumentParser:
             const=name,
             help=f"--recipe {name}: {about_text}",
         )
-    train.add_argument("--teacher", default=None, help="frozen teacher model (for --goal distill)")
+    train.add_argument(
+        "--teacher",
+        default=None,
+        help=(
+            "frozen teacher model: --goal distill learns from its answers; on prompts alone "
+            "(GRPO) it guides the run when --teacher-weight is also given"
+        ),
+    )
+    train.add_argument(
+        "--teacher-weight",
+        type=float,
+        default=None,
+        metavar="FLOAT",
+        help="how much the frozen --teacher's guidance counts beside the reward on GRPO, above 0 "
+        "(for example 0.1)",
+    )
+    train.add_argument(
+        "--teacher-model-kind",
+        choices=("base", "ema", "live"),
+        default=None,
+        help="which weights score answers beside the hint on --goal self-distill: ema, a "
+        "moving average of the trained weights (default); base, the original weights; live, the "
+        "trained weights themselves",
+    )
+    train.add_argument(
+        "--allow-high-lr",
+        action="store_true",
+        help=(
+            "run anyway where the learning-rate safety checks refuse (4-bit GRPO at a high "
+            "learning rate; a tiny Adam epsilon with an 8-bit optimizer); recipe key "
+            "pre_flight.allow_high_lr"
+        ),
+    )
+    train.add_argument(
+        "--rubric-mode",
+        choices=("veto", "score"),
+        default=None,
+        help=(
+            "GRPO with a judge beside a checker: veto, the judge can only take points away from "
+            "what the checker gives; score, the judge's own score counts"
+        ),
+    )
+    train.add_argument(
+        "--reward-normalization",
+        type=lambda value: "per_reward" if value == "gdpo" else value,  # the paper's name, unlisted
+        choices=("group", "batch", "none", "per_reward"),
+        default=None,
+        help="how GRPO scales its rewards: group, batch, none, or per_reward (each reward "
+        "balanced on its own before they are added)",
+    )
     train.add_argument(
         "--full-finetuning",
         action="store_true",
@@ -725,6 +789,55 @@ def build_parser() -> argparse.ArgumentParser:
         help="with --dry-run: print structured JSON preview (recipe, settings, estimate, refusal)",
     )
     _add_v2_execution_flags(train, is_train=True)
+    harness_group = train.add_argument_group("agent harness & co-optimization")
+    harness_group.add_argument(
+        "--harness",
+        default=None,
+        metavar="NAME",
+        help="external agent harness owning the tool loop (e.g. pi, opencode, hermes, codex)",
+    )
+    harness_group.add_argument(
+        "--coopt",
+        choices=("off", "alternating"),
+        default="off",
+        help=(
+            "harness-model co-optimization schedule (off or alternating); alternating also "
+            "trains the model alone on the same rollout budget, one more training run, so the "
+            "verdict can say whether doing both beat either alone"
+        ),
+    )
+    harness_group.add_argument(
+        "--harness-opt",
+        dest="harness_opt",
+        choices=("gepa", "skillopt"),
+        default=None,
+        help="harness refinement engine (gepa or skillopt); frozen-weight unless paired with --coopt alternating",
+    )
+    harness_group.add_argument(
+        "--reflection-model",
+        dest="reflection_model",
+        default=None,
+        metavar="MODEL",
+        help="reflection LM used by GEPA/SkillOpt to propose harness refinements (overrides recipe/env)",
+    )
+    harness_group.add_argument(
+        "--reflection-api-base",
+        dest="reflection_api_base",
+        default=None,
+        metavar="URL",
+        help="OpenAI-compatible API base URL for --reflection-model",
+    )
+    harness_group.add_argument(
+        "--guard",
+        action="store_true",
+        help="enable the ATIF tool-call guard proxy during harness rollouts",
+    )
+    harness_group.add_argument(
+        "--efficiency-shaping",
+        dest="efficiency_shaping",
+        action="store_true",
+        help="enable success-gated tool-call efficiency shaping for GRPO harness runs",
+    )
     named_mod.add_flags(train)
 
     run = sub.add_parser("run", help=help_of["run"], allow_abbrev=False)
@@ -765,6 +878,28 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="for pipeline recipes: allow consuming a model whose run gate blocked export",
     )
+    run.add_argument(
+        "--allow-high-lr",
+        action="store_true",
+        help=(
+            "run anyway where the learning-rate safety checks refuse (sets the recipe's "
+            "pre_flight.allow_high_lr)"
+        ),
+    )
+    run.add_argument(
+        "--reflection-model",
+        dest="reflection_model",
+        default=None,
+        metavar="MODEL",
+        help="override reflection LM for harness_refine / coopt pipeline steps",
+    )
+    run.add_argument(
+        "--reflection-api-base",
+        dest="reflection_api_base",
+        default=None,
+        metavar="URL",
+        help="OpenAI-compatible API base URL for --reflection-model",
+    )
     _add_v2_execution_flags(run, is_train=False)
 
     chat_cli.add_arguments(sub.add_parser(chat_cli.COMMAND, help=help_of[chat_cli.COMMAND]))
@@ -772,22 +907,52 @@ def build_parser() -> argparse.ArgumentParser:
     eval_cli = _eval_cli()
     evaluate = sub.add_parser("eval", help=help_of["eval"])
     eval_cli.add_arguments(evaluate)
+    evaluate.add_argument(
+        "--regrade",
+        action="store_true",
+        help="rescore saved held-out generations in RUN without loading a model or GPU",
+    )
+    evaluate.add_argument(
+        "--verifier",
+        default=None,
+        metavar="SPEC",
+        help=(
+            "with --regrade: what scores the saved answers again (default: the run's own reward), "
+            "e.g. env:math-verify, gsm8k-mini, judge:<model>, rubric:FILE@<model>, or "
+            "path/to/file.py:function"
+        ),
+    )
+    evaluate.add_argument(
+        "--group-col",
+        default="eval_name",
+        metavar="COL",
+        help="with --regrade: column or metadata field used for per-group paired stats (default: eval_name)",
+    )
     artifact_cli.add_push_arguments(sub.add_parser("push", help=help_of["push"]))
     merge = sub.add_parser(merge_cli.COMMAND, help=help_of[merge_cli.COMMAND])
     merge_cli.add_arguments(merge)
 
     recipes = sub.add_parser("recipes", help=help_of["recipes"])
+    recipes.add_argument(
+        "--category",
+        default=None,
+        metavar="CAT",
+        help="filter by category (sft, vision, preference, rl, distill, science, safety, compress, harness)",
+    )
+    recipes.add_argument("--json", dest="as_json", action="store_true", help="emit JSON")
     recipes_sub = recipes.add_subparsers(dest="recipes_action", metavar="{list,fetch}")
     recipes_list = recipes_sub.add_parser("list", help="list production YAML recipes in the catalog")
     recipes_list.add_argument(
         "--category",
         "--tag",
         dest="category",
-        default=None,
+        default=argparse.SUPPRESS,
         metavar="CAT",
-        help="filter by category (sft, vision, preference, rl, distill, science, compress)",
+        help="filter by category (sft, vision, preference, rl, distill, science, safety, compress, harness)",
     )
-    recipes_list.add_argument("--json", dest="as_json", action="store_true", help="emit JSON")
+    recipes_list.add_argument(
+        "--json", dest="as_json", action="store_true", default=argparse.SUPPRESS, help="emit JSON"
+    )
     recipes_fetch = recipes_sub.add_parser("fetch", help="print or copy a catalog YAML recipe")
     recipes_fetch.add_argument("recipe_id", metavar="ID", help="catalog recipe id (e.g. sft/qwen3-4b-qlora)")
     recipes_fetch.add_argument("--out", default=None, metavar="PATH", help="write YAML to PATH instead of stdout")
@@ -811,8 +976,56 @@ def build_parser() -> argparse.ArgumentParser:
     compress_cli.add_arguments(compress)
     data = sub.add_parser(data_cli.COMMAND, help=help_of[data_cli.COMMAND])
     data_cli.add_arguments(data)
+
+    env_parser = sub.add_parser("env", help=help_of["env"])
+    env_sub = env_parser.add_subparsers(dest="env_action", metavar="{check}")
+    env_check = env_sub.add_parser(
+        "check",
+        help="check that an RL environment scores correct answers and cannot be gamed",
+    )
+    env_check.add_argument(
+        "env_spec",
+        metavar="ENV",
+        help="environment identifier (e.g. env:math-verify, env:python-exec, vf:<name>, openenv:<url>)",
+    )
+    env_check.add_argument(
+        "--data",
+        default=None,
+        metavar="FILE",
+        help=(
+            "your training rows (JSONL/JSON/CSV/Parquet): checked as the environment's tasks, "
+            "and against --eval-data for copies"
+        ),
+    )
+    env_check.add_argument(
+        "--eval-data",
+        default=None,
+        metavar="FILE",
+        help="your held-back rows: any that copy a training row are reported",
+    )
+    env_check.add_argument(
+        "--probes",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="also try known cheating answers on the environment's scoring (default: on)",
+    )
+    env_check.add_argument(
+        "--max-tasks",
+        type=int,
+        default=8,
+        metavar="N",
+        help="most tasks to check (default: 8)",
+    )
+    env_check.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="emit structured JSON integrity report",
+    )
+
     serve = sub.add_parser(serve_cli.COMMAND, help=help_of[serve_cli.COMMAND])
     serve_cli.add_arguments(serve)
+    mcp_cli.add_arguments(sub.add_parser(mcp_cli.COMMAND, help=help_of[mcp_cli.COMMAND]))
 
     stop = sub.add_parser("stop", help=help_of["stop"])
     stop.add_argument("run", metavar="RUN", help="the run's directory (--out)")
@@ -1268,7 +1481,7 @@ def _command(argv: list[str] | None) -> int:
         "run": _cmd_run,
         chat_cli.COMMAND: chat_cli.run,
         "export": artifact_cli.export,
-        "eval": lambda a: _eval_cli().run(a),
+        "eval": _cmd_eval,
         "push": artifact_cli.push,
         merge_cli.COMMAND: merge_cli.run,
         "recipes": _cmd_recipes,
@@ -1279,7 +1492,9 @@ def _command(argv: list[str] | None) -> int:
         diff_cli.COMMAND: diff_cli.run,
         compress_cli.COMMAND: compress_cli.run,
         "data": data_cli.run,
+        "env": _cmd_env,
         "serve": serve_cli.run,
+        mcp_cli.COMMAND: mcp_cli.run,
         "stop": _cmd_stop,
         "resume": _cmd_resume,
         "explain": _cmd_explain,
@@ -1294,6 +1509,10 @@ def _command(argv: list[str] | None) -> int:
             for line in render_refusal(exc, verbose=verbose):
                 print(line, file=sys.stderr)
             _record(exc)
+            if args.command in _STOPPED_BY_CTRL_C and not launch.inside_launch():
+                from actuator.recipes.pipeline import write_run_refused
+
+                write_run_refused(getattr(args, "claimed", None), str(exc))
             _kept_after_out_of_memory(args, exc)
             return EXIT_REFUSED
         except (KeyboardInterrupt, SystemExit):
@@ -1307,6 +1526,10 @@ def _command(argv: list[str] | None) -> int:
                     traceback.print_exc()
                 print(f"error: {plain}", file=sys.stderr)
                 _record(exc)
+                if args.command in _STOPPED_BY_CTRL_C and not launch.inside_launch():
+                    from actuator.recipes.pipeline import write_run_refused
+
+                    write_run_refused(getattr(args, "claimed", None), plain)
                 _kept_after_out_of_memory(args, exc)
                 return EXIT_REFUSED
             traceback.print_exc()
@@ -1578,12 +1801,14 @@ def _fetch_catalog_text(recipe_id: str) -> tuple[str, str]:
 def _cmd_recipes(args: Any) -> int:
     """``actuator recipes [list [--category CAT] | fetch ID [--out PATH]]``."""
     action = getattr(args, "recipes_action", None)
-    if action == "list":
-        entries, categories = _list_catalog_entries(getattr(args, "category", None))
-        if getattr(args, "as_json", False):
+    category = getattr(args, "category", None)
+    as_json = bool(getattr(args, "as_json", False))
+    if action == "list" or (action is None and (category is not None or as_json)):
+        entries, categories = _list_catalog_entries(category)
+        if as_json:
             print(json.dumps({"count": len(entries), "categories": categories, "recipes": entries}, indent=2))
             return EXIT_OK
-        cat_label = f" (category: {args.category})" if getattr(args, "category", None) else ""
+        cat_label = f" (category: {category})" if category else ""
         print(f"Production YAML recipes{cat_label} ({len(entries)} total):")
         if not entries:
             print("  (none)")
@@ -1630,7 +1855,10 @@ def _cmd_recipes(args: Any) -> int:
             f"{key}={named_mod.as_yaml(value)}" for key, value in named_mod.read(name).items()
         )
         print(f"    {name:<{width}}  {named_mod.about(name)}  [{keys}]")
-    print("  production catalog: actuator recipes list [--category sft|vision|preference|rl|distill|science|compress]")
+    print(
+        "  production catalog: actuator recipes list "
+        "[--category sft|vision|preference|rl|distill|science|safety|compress|harness]"
+    )
     print("  fetch a recipe:     actuator recipes fetch <id> [--out recipe.yaml]")
     return EXIT_OK
 
@@ -1812,6 +2040,157 @@ def _validate_pipeline(
     return EXIT_OK
 
 
+def _cmd_eval(args: Any) -> int:
+    """Dispatch ``actuator eval`` to ``eval/cli.run``: ``--regrade`` (the answers a run saved,
+    scored again with no model loaded) or a model's evaluation."""
+    return _eval_cli().run(args)
+
+
+def _cmd_env(args: Any) -> int:
+    """``actuator env check <env-spec>`` — pre-flight RL environment integrity check."""
+    if getattr(args, "env_action", None) != "check":
+        raise ActuatorRefusal(
+            "Usage: actuator env check <env-spec> [--data FILE] [--eval-data FILE] "
+            "[--probes|--no-probes] [--max-tasks 8] [--json]"
+        )
+    max_tasks = int(getattr(args, "max_tasks", 8))
+    if max_tasks < 1:
+        raise ActuatorRefusal(f"--max-tasks must be >= 1, got {max_tasks}.")
+
+    def _load_optional_rows(raw_path: str | None, flag_name: str) -> list[Any] | None:
+        if raw_path is None:
+            return None
+        path = Path(raw_path).expanduser()
+        if not path.is_file():
+            raise ActuatorRefusal(f"{flag_name}: {path} does not exist.")
+        try:
+            return list(rows.rows_as_trained(path, "grpo")[0])
+        except rows.DataRefusal as exc:
+            raise ActuatorRefusal(f"{flag_name}: {exc}") from None
+
+    train_rows = _load_optional_rows(getattr(args, "data", None), "--data")
+    eval_rows = _load_optional_rows(getattr(args, "eval_data", None), "--eval-data")
+
+    from actuator.recipes.pipeline import check_environment
+
+    report = check_environment(
+        str(args.env_spec),
+        tasks=train_rows,
+        train_rows=train_rows,
+        eval_rows=eval_rows,
+        max_tasks=max_tasks,
+        run_cheat_probes=bool(getattr(args, "probes", True)),
+    )
+    if getattr(args, "as_json", False):
+        print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
+    else:
+        if not report.env_name:
+            print(f"{args.env_spec}: {report.verdict}")
+            for line in report.summary:
+                print(f"  {line}")
+        else:
+            for line in report.plain_lines():
+                print(line)
+    return EXIT_OK if report.passed else EXIT_REFUSED
+
+
+def _pipeline_mde_line(pipeline: Any) -> str | None:
+    """Compute a deterministic pre-spend MDE power estimate for a ``PipelineRecipe``."""
+    from actuator.harness.qualify import estimate_mde
+
+    enabled = tuple(pipeline.enabled_steps()) if hasattr(pipeline, "enabled_steps") else ()
+    eval_step = next((s for s in enabled if s.kind == "eval_harness"), None)
+    qualify_step = next((s for s in enabled if s.kind == "qualify"), None)
+    if eval_step is None and qualify_step is None:
+        return None
+
+    k_eval = int(
+        (eval_step.config.get("k_attempts") if eval_step else None)
+        or (qualify_step.config.get("k_attempts") if qualify_step else None)
+        or 3
+    )
+    test_frac = float(
+        (qualify_step.config.get("test_fraction") if qualify_step else None) or 0.2
+    )
+
+    n_test: int | None = None
+    basis = "assumed 20-task test split (dataset not yet downloaded)"
+    for step in (qualify_step, eval_step):
+        if step is None:
+            continue
+        raw_n = step.config.get("n_test") or step.config.get("expected_n")
+        if isinstance(raw_n, int) and raw_n > 0:
+            n_test = raw_n
+            basis = f"configured N_test={n_test}"
+            break
+    if n_test is None and qualify_step is not None:
+        ds = str(qualify_step.config.get("dataset") or "").strip()
+        local_ds = ds.removeprefix("harbor:") if ds.startswith("harbor:") else ds
+        ds_path = Path(local_ds).expanduser() if local_ds else None
+        if ds_path is not None and ds_path.is_dir():
+            task_dirs = [p for p in ds_path.iterdir() if p.is_dir() and not p.name.startswith(".")]
+            if task_dirs:
+                n_test = max(1, round(len(task_dirs) * test_frac))
+                basis = f"{len(task_dirs)} local tasks ({test_frac:.0%} test -> N_test={n_test})"
+
+    effective_n = n_test if n_test is not None else 20
+    est = estimate_mde([], n_test=effective_n, k_attempts=k_eval)
+    return (
+        f"pre-spend MDE ({basis}, k={est.k_attempts}): "
+        f"+/-{est.mde_95 * 100:.1f} pts at 95% CI (recommended k={est.recommended_k}; {est.note})"
+    )
+
+
+def _render_pipeline_validation(
+    pipeline: Any,
+    *,
+    report: Any = None,
+    mde_line: str | None = None,
+) -> list[str]:
+    """Deterministic ``actuator validate`` output for a modular ``PipelineRecipe``."""
+    out: list[str] = [
+        rule(),
+        "  Actuator — pipeline recipe validation (read-only, nothing was run)",
+        rule(),
+        row("recipe", getattr(pipeline, "source", "<pipeline>")),
+        row("run id / seed", f"{pipeline.run.id}  ·  seed {pipeline.run.seed}"),
+        row("model", getattr(pipeline, "model", None) or "-"),
+    ]
+    if getattr(pipeline, "harness", None):
+        out.append(row("harness", pipeline.harness))
+    out.append(row("acl scope", getattr(pipeline, "acl_scope", "org")))
+    out.append(row("deliver", pipeline.delivery_step().id))
+    out.append(row("report", getattr(pipeline, "report", "runs/pipeline")))
+
+    out.append(heading("  PIPELINE STEPS"))
+    for idx, step in enumerate(pipeline.steps):
+        state = "" if step.enabled else " [disabled]"
+        out.append(row(f"  [{idx}] {step.id}", f"{step.kind}{state}"))
+
+    if mde_line:
+        out.append(heading("  PRE-SPEND POWER"))
+        out.append(row("estimate", mde_line))
+
+    from actuator.recipes.pipeline import coopt_plan_notes
+
+    for note in coopt_plan_notes(pipeline):
+        out.append(row("co-optimization", note))
+
+    warnings = list(getattr(report, "warnings", ()) or ()) if report is not None else []
+    errors = list(getattr(report, "errors", ()) or ()) if report is not None else []
+    ok = getattr(report, "ok", True) if report is not None else not errors
+    out.append(heading("  COMPATIBILITY & STATUS"))
+    out.append(row("verdict", "valid" if ok and not errors else "invalid"))
+    if not warnings and not errors:
+        out.append(row("compat", "clean (0 incompatible, 0 degraded)"))
+    for warning in warnings:
+        out.append(row("advisory", warning))
+    for error in errors:
+        out.append(row("error", error))
+    out.append(rule())
+    return out
+
+
 def _cmd_validate(args: Any) -> int:
     """``actuator validate RECIPE.yaml`` — read-only recipe check without loading torch. A
     mergekit configuration (the catalog's merge files) is checked as ``actuator merge`` reads
@@ -1880,17 +2259,21 @@ def _validate(args: Any, result: dict[str, Any] | None = None) -> int:
         )
 
     from actuator.recipes.hardware import hardware_recipe_refusal
-    from actuator.recipes.pipeline import validate_document
-    from actuator.recipes.schema import load_recipe
+    from actuator.recipes.pipeline import refuse_incompatible, validate_document
+    from actuator.recipes.schema import load_recipe_or_pipeline
+    from actuator.recipes.stages import PipelineRecipe
 
-    recipe = load_recipe(recipe_path)
+    recipe = load_recipe_or_pipeline(recipe_path)
+    if not isinstance(recipe, PipelineRecipe):
+        refuse_incompatible(recipe)
     hw_refusal = hardware_recipe_refusal(recipe)
     if hw_refusal is not None:
         raise hw_refusal
     _, report = validate_document(recipe)
 
     ok = getattr(report, "ok", True) if report is not None else True
-    notes = _processor_note(recipe) if ok else []  # no note under a failed check
+    is_steps_pipe = isinstance(recipe, PipelineRecipe)
+    notes = [] if is_steps_pipe else (_processor_note(recipe) if ok else [])  # no note under a failed check
     if result is not None:
         errors = [str(error) for error in getattr(report, "errors", ())] or (
             [] if ok else ["Validation failed."]
@@ -1903,7 +2286,8 @@ def _validate(args: Any, result: dict[str, Any] | None = None) -> int:
             warnings=[*(str(w) for w in getattr(report, "warnings", ())), *notes],
             summary={
                 "model": recipe.model,
-                "method": recipe.transform.kind,
+                "method": "pipeline" if is_steps_pipe else recipe.transform.kind,
+                **({"steps": [s.kind for s in recipe.steps]} if is_steps_pipe else {}),
                 "keys": sorted(map(str, parsed)),
             }
             if ok
@@ -1913,7 +2297,15 @@ def _validate(args: Any, result: dict[str, Any] | None = None) -> int:
         if refusal is not None:
             _record(refusal)
         return EXIT_OK if ok else EXIT_REFUSED
-    for line in render_validation(recipe, report=report, notes=notes):
+    if is_steps_pipe:
+        lines = _render_pipeline_validation(
+            recipe,
+            report=report,
+            mde_line=_pipeline_mde_line(recipe) if ok else None,
+        )
+    else:
+        lines = render_validation(recipe, report=report, notes=notes)
+    for line in lines:
         print(line)
     if getattr(args, "verbose", False):
         print("\n  PARSED RECIPE")
@@ -2037,7 +2429,7 @@ def _train(args: Any, preview: dict[str, Any] | None = None) -> int:
     if not args.data and effective_goal != "circuit-breaker":
         raise ActuatorRefusal(
             f"Name the data to train on: actuator train DATA, where DATA is a {_FILES} file, "
-            f"example:tiny-sft, a Hub dataset id, or an RL environment (env:/vf:/harbor:). "
+            f"example:tiny-sft, a Hub dataset id, or an RL environment (env:/vf:/harbor:/openenv:). "
             f"Nothing was written."
         )
 
@@ -2163,46 +2555,60 @@ def _train(args: Any, preview: dict[str, Any] | None = None) -> int:
                 vllm_unavailable=_vllm_unavailable,
                 notices=notices,
             )
-            document = _inject_v2_document_fields(
-                document,
-                eval_mode=eval_mode,
-                strict_gate=strict_gate,
-                export_mode=export_mode,
-                canary=canary,
-                judge=judge,
-                control=control,
-                safety_audit=safety_audit,
-                epistemic=epistemic,
-            )
-            parsed_transform = dict(document["transform"])
-            if parsed_transform.get("dataset") is not None or (
-                local is not None and Path(local).is_file()
-            ):
-                parsed_transform["dataset"] = str(local)
-            recipe = parse_recipe(
-                {**document, "transform": parsed_transform},
-                source=str(path),
-            )
-            if validate_document is not None:
-                validate_document(recipe, processes=args.gpus)
-            _refuse_unavailable(recipe)
-            try:
-                launch.check(recipe, args.gpus, fsdp_offload=args.fsdp_offload)
-            except ActuatorRefusal as exc:
-                raise _written(exc) from None
+            from actuator.recipes.hardware import hardware_recipe_refusal
+            from actuator.recipes.schema import load_recipe_or_pipeline
+            from actuator.recipes.stages import PipelineRecipe, is_pipeline_document
+
+            is_pipe = is_pipeline_document(document)
+            if is_pipe:
+                recipe = load_recipe_or_pipeline(document, source=str(path))
+                hw_refusal = hardware_recipe_refusal(recipe)
+                if hw_refusal is not None:
+                    raise _written(hw_refusal) from None
+                if validate_document is not None:
+                    validate_document(recipe, processes=args.gpus)
+            else:
+                document = _inject_v2_document_fields(
+                    document,
+                    eval_mode=eval_mode,
+                    strict_gate=strict_gate,
+                    export_mode=export_mode,
+                    canary=canary,
+                    judge=judge,
+                    control=control,
+                    safety_audit=safety_audit,
+                    epistemic=epistemic,
+                )
+                parsed_transform = dict(document["transform"])
+                if parsed_transform.get("dataset") is not None or (
+                    local is not None and Path(local).is_file()
+                ):
+                    parsed_transform["dataset"] = str(local)
+                recipe = parse_recipe(
+                    {**document, "transform": parsed_transform},
+                    source=str(path),
+                )
+                if validate_document is not None:
+                    validate_document(recipe, processes=args.gpus)
+                _refuse_unavailable(recipe)
+                try:
+                    launch.check(recipe, args.gpus, fsdp_offload=args.fsdp_offload)
+                except ActuatorRefusal as exc:
+                    raise _written(exc) from None
         if detail:
             if chosen_out:
                 print(f"# The run directory is {out} (no --out was given; --out DIR chooses one).\n")
             if one_card:
                 print(f"# {one_card}\n")
-            for line in _processor_note(recipe):
-                print(f"# {line}\n")
-            try:
-                print(memory.describe(document, gpus=args.gpus), end="")
-            except Exception as exc:  # noqa: BLE001
-                reason = " ".join(str(exc).split())
-                print(f"# memory estimate unavailable: {type(exc).__name__}: {reason}\n")
-        text = render_recipe(document, comments, path=path, written=True, split=True)
+            if not isinstance(recipe, PipelineRecipe):
+                for line in _processor_note(recipe):
+                    print(f"# {line}\n")
+                try:
+                    print(memory.describe(document, gpus=args.gpus), end="")
+                except Exception as exc:  # noqa: BLE001
+                    reason = " ".join(str(exc).split())
+                    print(f"# memory estimate unavailable: {type(exc).__name__}: {reason}\n")
+        text = render_recipe(document, comments, path=path, written=True, split=not is_pipe)
         try:
             with path.open("x", encoding="utf-8") as stream:
                 stream.write(text)
@@ -2212,11 +2618,22 @@ def _train(args: Any, preview: dict[str, Any] | None = None) -> int:
             ) from None
     except BaseException:
         _discard(out, created=created)
+        args.claimed = None
         raise
 
     if detail:
         print(text, end="")
         print(f"\n  wrote {path}")
+    elif isinstance(recipe, PipelineRecipe):
+        step_chain = " -> ".join(f"{s.id} ({s.kind})" for s in recipe.enabled_steps())
+        for line in [
+            *labelled("Folder", [str(out)]),
+            *labelled("Pipeline", [step_chain]),
+            *labelled("Recipe", [f"{path} (every setting, with the reason for it)"]),
+        ]:
+            print(line)
+        if one_card:
+            print(one_card)
     else:
         from actuator.recipes import pipeline as _pipeline
 
@@ -2255,7 +2672,9 @@ def _train(args: Any, preview: dict[str, Any] | None = None) -> int:
             verbose=args.verbose,
             gpus=args.gpus,
             fsdp_offload=args.fsdp_offload,
-            owned={"dir": str(out), "created": created},
+            reflection_model=getattr(args, "reflection_model", None),
+            reflection_api_base=getattr(args, "reflection_api_base", None),
+            owned={"dir": str(out), "created": created, "parent": args},
             by_train=True,
         )
     )
@@ -2302,60 +2721,102 @@ def _train_dry_run(
             }
             if "dry_run" in inspect.signature(compile_train).parameters:
                 compile_kwargs["dry_run"] = True
+            from actuator.recipes.hardware import hardware_recipe_refusal
+            from actuator.recipes.pipeline import coopt_plan_notes
+            from actuator.recipes.schema import load_recipe_or_pipeline
+            from actuator.recipes.stages import PipelineRecipe, is_pipeline_document
+
+            val_report: Any = None
             with contextlib.redirect_stdout(sys.stderr):
                 document, comments, local = compile_train(args, **compile_kwargs)
-                document = _inject_v2_document_fields(
-                    document,
-                    eval_mode=eval_mode,
-                    strict_gate=strict_gate,
-                    export_mode=export_mode,
-                    canary=canary,
-                    judge=judge,
-                    control=control,
-                    safety_audit=bool(getattr(args, "safety_audit", False)),
-                    epistemic=bool(getattr(args, "epistemic", False)),
-                )
-                # Point the runnable YAML at the user's real dataset & requested report dir
-                runnable_transform = dict(document["transform"])
-                if runnable_transform.get("dataset") is not None and len(args.data) == 1:
-                    runnable_transform["dataset"] = args.data[0]
-                elif runnable_transform.get("dataset") is not None:
-                    # Several datasets: the mixed split the run writes into OUT/data first.
-                    runnable_transform["dataset"] = str(out / "data" / "train.jsonl")
-                runnable_doc = {
-                    **document,
-                    "report": str(out),
-                    "transform": runnable_transform,
-                }
-                parsed_transform = dict(document["transform"])
-                if parsed_transform.get("dataset") is not None and local is not None and Path(local).is_file():
-                    parsed_transform["dataset"] = str(local)
-                recipe = parse_recipe(
-                    {**document, "transform": parsed_transform},
-                    source=str(out / recipe_filename),
-                )
-                if validate_document is not None:
-                    _, val_report = validate_document(recipe, processes=args.gpus)
-                    for warning in getattr(val_report, "warnings", ()) or ():
-                        notices.append((warning, warning))
-                _refuse_unavailable(recipe, runs=False)
-                fit = None
-                try:
-                    cards = launch.check(recipe, args.gpus, fsdp_offload=args.fsdp_offload)
-                    if preview is not None:
-                        # The run's own start-up check, whose verdict the preview shows.
-                        fit = launch.check_before_download(
-                            recipe, cards, args.gpus, offload=args.fsdp_offload, eval_mode=eval_mode
-                        )
-                except ActuatorRefusal as exc:
-                    raise _written(exc) from None
+                is_pipe = is_pipeline_document(document)
+                if is_pipe:
+                    runnable_doc = {**document, "report": str(out)}
+                    recipe = load_recipe_or_pipeline(
+                        runnable_doc,
+                        source=str(out / recipe_filename),
+                    )
+                    hw_refusal = hardware_recipe_refusal(recipe)
+                    if hw_refusal is not None:
+                        raise _written(hw_refusal) from None
+                    if validate_document is not None:
+                        _, val_report = validate_document(recipe, processes=args.gpus)
+                        for warning in getattr(val_report, "warnings", ()) or ():
+                            notices.append((warning, warning))
+                    fit = None
+                else:
+                    document = _inject_v2_document_fields(
+                        document,
+                        eval_mode=eval_mode,
+                        strict_gate=strict_gate,
+                        export_mode=export_mode,
+                        canary=canary,
+                        judge=judge,
+                        control=control,
+                        safety_audit=bool(getattr(args, "safety_audit", False)),
+                        epistemic=bool(getattr(args, "epistemic", False)),
+                    )
+                    # Point the runnable YAML at the user's real dataset & requested report dir
+                    runnable_transform = dict(document["transform"])
+                    if runnable_transform.get("dataset") is not None and len(args.data) == 1:
+                        runnable_transform["dataset"] = args.data[0]
+                    elif runnable_transform.get("dataset") is not None:
+                        # Several datasets: the mixed split the run writes into OUT/data first.
+                        runnable_transform["dataset"] = str(out / "data" / "train.jsonl")
+                    runnable_doc = {
+                        **document,
+                        "report": str(out),
+                        "transform": runnable_transform,
+                    }
+                    parsed_transform = dict(document["transform"])
+                    if (
+                        parsed_transform.get("dataset") is not None
+                        and local is not None
+                        and Path(local).is_file()
+                    ):
+                        parsed_transform["dataset"] = str(local)
+                    recipe = parse_recipe(
+                        {**document, "transform": parsed_transform},
+                        source=str(out / recipe_filename),
+                    )
+                    if validate_document is not None:
+                        _, val_report = validate_document(recipe, processes=args.gpus)
+                        for warning in getattr(val_report, "warnings", ()) or ():
+                            notices.append((warning, warning))
+                    _refuse_unavailable(recipe, runs=False)
+                    fit = None
+                    try:
+                        cards = launch.check(recipe, args.gpus, fsdp_offload=args.fsdp_offload)
+                        if preview is not None:
+                            # The run's own start-up check, whose verdict the preview shows.
+                            fit = launch.check_before_download(
+                                recipe, cards, args.gpus, offload=args.fsdp_offload, eval_mode=eval_mode
+                            )
+                    except ActuatorRefusal as exc:
+                        raise _written(exc) from None
 
             target_path = out / recipe_filename
             rendered = render_recipe(runnable_doc, comments, path=target_path, written=False, split=False)
+            compat_warnings = list(getattr(val_report, "warnings", ()) or ())
             if preview is not None:
                 chosen = settings_fn(runnable_doc, comments)
                 if getattr(args, "full_finetuning", False):
                     chosen.append({"key": "full_finetuning", "value": True, "why": full_why})
+                plan_data = (
+                    {
+                        "engine": "pipeline",
+                        "engine_installed": True,
+                        "steps": _pipeline_planned_steps(recipe),
+                        "pipeline_steps": [s.kind for s in recipe.enabled_steps()],
+                        "quant_4bit": None,
+                        "notes": [
+                            *(plain for _, plain in notices),
+                            *coopt_plan_notes(recipe),
+                        ],
+                    }
+                    if isinstance(recipe, PipelineRecipe)
+                    else _preview_plan(recipe, notices, split_counts, processes=args.gpus)
+                )
                 preview.update(
                     recipe=rendered,
                     settings=chosen,
@@ -2366,8 +2827,8 @@ def _train_dry_run(
                         + (["--fsdp-offload"] if args.fsdp_offload else [])
                     ),
                     out=str(out),
-                    estimate=_estimate(runnable_doc, fit),
-                    plan=_preview_plan(recipe, notices, split_counts),
+                    estimate=None if isinstance(recipe, PipelineRecipe) else _estimate(runnable_doc, fit),
+                    plan=plan_data,
                 )
                 return EXIT_OK
 
@@ -2375,14 +2836,31 @@ def _train_dry_run(
                 print(f"# Suggested output directory: {out} (--out DIR chooses another).\n")
             if one_card:
                 print(f"# {one_card}\n")
-            for line in _processor_note(recipe):
-                print(f"# {line}\n")
-            try:
-                print(memory_mod.describe(runnable_doc, gpus=args.gpus), end="")
-            except Exception as exc:  # noqa: BLE001
-                reason = " ".join(str(exc).split())
-                print(f"# memory estimate unavailable: {type(exc).__name__}: {reason}\n")
+            if not isinstance(recipe, PipelineRecipe):
+                for line in _processor_note(recipe):
+                    print(f"# {line}\n")
+                try:
+                    print(memory_mod.describe(runnable_doc, gpus=args.gpus), end="")
+                except Exception as exc:  # noqa: BLE001
+                    reason = " ".join(str(exc).split())
+                    print(f"# memory estimate unavailable: {type(exc).__name__}: {reason}\n")
             print(rendered, end="")
+            if isinstance(recipe, PipelineRecipe):
+                chain = " -> ".join(f"{s.id} ({s.kind})" for s in recipe.enabled_steps())
+                print(f"# Pipeline steps: {chain}")
+                for note in coopt_plan_notes(recipe):
+                    print(f"# {note}")
+                if compat_warnings:
+                    for warning in compat_warnings:
+                        print(f"# Compatibility: {warning}")
+                else:
+                    print("# Compatibility: clean (0 incompatible, 0 degraded)")
+                mde_line = _pipeline_mde_line(recipe)
+                if mde_line:
+                    print(f"# {mde_line}")
+            elif compat_warnings:
+                for warning in compat_warnings:
+                    print(f"# Compatibility: {warning}")
             if len(args.data) > 1:
                 print(
                     "# Dry run (read-only): nothing was written to disk. The run mixes the "
@@ -2399,8 +2877,68 @@ def _train_dry_run(
             args.out = orig_out
 
 
+def _pipeline_planned_steps(recipe: Any) -> int | None:
+    """Return total planned optimizer steps across enabled training/coopt pipeline steps, or None.
+    A co-optimization step counts its weight legs and, where it runs it, the matched-budget arm
+    at most (``harness.coopt.coopt_plan``)."""
+    from actuator.harness.coopt import coopt_plan
+
+    total = 0
+    found = False
+    for step in recipe.enabled_steps():
+        if step.kind == "coopt":
+            plan = coopt_plan(step.config, step.recipe)
+            if plan["weight_steps"] > 0:
+                total += plan["weight_steps"] + plan["matched_steps_max"]
+                found = True
+        elif isinstance(step.recipe, Mapping):
+            budget = step.recipe.get("budget")
+            if isinstance(budget, Mapping):
+                st = budget.get("steps")
+                if isinstance(st, int) and not isinstance(st, bool) and st > 0:
+                    total += st
+                    found = True
+    return total if found else None
+
+
+def _apply_pipeline_reflection_overrides(
+    recipe: Any,
+    reflection_model: str | None,
+    reflection_api_base: str | None,
+) -> Any:
+    """Apply CLI ``--reflection-model`` / ``--reflection-api-base`` overrides to a ``PipelineRecipe``."""
+    refl_m = str(reflection_model).strip() if reflection_model and str(reflection_model).strip() else None
+    refl_b = (
+        str(reflection_api_base).strip()
+        if reflection_api_base and str(reflection_api_base).strip()
+        else None
+    )
+    if not refl_m and not refl_b:
+        return recipe
+    updated_steps = []
+    changed = False
+    for step in recipe.steps:
+        if step.kind in ("harness_refine", "coopt"):
+            cfg = dict(step.config)
+            if refl_m:
+                cfg["reflection_model"] = refl_m
+                if not refl_b:
+                    cfg.pop("reflection_api_base", None)
+            if refl_b:
+                cfg["reflection_api_base"] = refl_b
+            updated_steps.append(step.model_copy(update={"config": cfg}))
+            changed = True
+        else:
+            updated_steps.append(step)
+    return recipe.model_copy(update={"steps": tuple(updated_steps)}) if changed else recipe
+
+
 def _preview_plan(
-    recipe: Any, notices: Sequence[tuple[str, str]], split: Mapping[str, int] | None = None
+    recipe: Any,
+    notices: Sequence[tuple[str, str]],
+    split: Mapping[str, int] | None = None,
+    *,
+    processes: int | None = None,
 ) -> dict[str, Any]:
     """The Job API preview's ``plan``: the engine this run uses here (the recipe's
     ``training.engine``; unset is TRL), its step count where the recipe sets one, the 4-bit
@@ -2417,11 +2955,23 @@ def _preview_plan(
         quant = "affine4"
     else:
         quant = "nf4" if hardware.detect().kind == "cuda" else None
+    from actuator.recipes import pipeline
+    from actuator.recipes.compat import check_recipe_compatibility
+    from actuator.recipes.schema import ApplianceRecipe
+
+    compat_dict: dict[str, Any] | None = None
+    if isinstance(recipe, ApplianceRecipe):
+        compat_report = check_recipe_compatibility(
+            recipe, context=pipeline.compat_context_for(recipe, processes=processes)
+        )
+        compat_dict = compat_report.to_dict()
+
     return {
         "engine": engine,
         "engine_installed": engines.unavailable(named) is None,
         "steps": steps if isinstance(steps, int) and not isinstance(steps, bool) else None,
         "quant_4bit": quant,
+        **({"compatibility": compat_dict} if compat_dict is not None else {}),
         # and every call to a service outside this computer, with about how many
         "notes": [
             *(plain for _, plain in notices),
@@ -2486,8 +3036,15 @@ def _discard(out: Path, *, created: bool) -> None:
 
 
 def _default_out(data: str) -> Path:
+    if data.startswith("openenv:"):
+        # An address's dots and colons would read as a file suffix (runs/127.0.0-...).
+        from actuator.adapters.trl.openenv import parse_openenv_spec
+
+        with contextlib.suppress(ActuatorRefusal):
+            name = parse_openenv_spec(data).run_name
+            return Path("runs") / f"{name}-{time.strftime('%Y%m%d-%H%M%S')}"
     cleaned = data
-    for prefix in (_EXAMPLE_PREFIX, "env:", "vf:", "harbor:"):
+    for prefix in (_EXAMPLE_PREFIX, "env:", "vf:", "harbor:", "openenv:"):
         cleaned = cleaned.removeprefix(prefix)
     name = re.sub(r"[^\w.-]+", "-", Path(cleaned.rstrip("/")).stem) or "data"
     return Path("runs") / f"{name}-{time.strftime('%Y%m%d-%H%M%S')}"
@@ -2570,8 +3127,8 @@ def _processes_of(checkpoint: Path) -> int:
     no ``--gpus`` is given: an ES checkpoint records ``num_workers`` and ``tp_size`` in
     ``es_state.json`` (restoring ``num_workers * tp_size`` GPUs); a TRL multi-process save writes
     one ``rng_state_<k>.pth`` for each process ``k`` (``pipeline.random_state_ranks``), while a
-    single-process save writes none of them."""
-    from actuator.recipes.pipeline import random_state_ranks
+    single-process save writes none of them (an FSDP checkpoint always needs at least 2)."""
+    from actuator.recipes.pipeline import is_fsdp_checkpoint, random_state_ranks
 
     es_topo = _es_checkpoint_topology(checkpoint)
     if es_topo is not None:
@@ -2579,7 +3136,9 @@ def _processes_of(checkpoint: Path) -> int:
         return max(1, workers * tp)
 
     ranks = random_state_ranks(checkpoint)
-    return max(ranks[-1] + 1, 2) if ranks else 1
+    if ranks:
+        return max(ranks[-1] + 1, 2)
+    return 2 if is_fsdp_checkpoint(checkpoint) else 1
 
 
 def resume_point(run: Path) -> Path:
@@ -2725,9 +3284,39 @@ def _cmd_resume(args: Any) -> int:
         )
     written = run / _RECIPE_FILENAME
     checkpoint = resume_point(run)
+    from actuator.recipes.pipeline import is_fsdp_checkpoint
+
+    fsdp_checkpoint = is_fsdp_checkpoint(checkpoint)
+    if fsdp_checkpoint and args.gpus == 1:
+        raise ActuatorRefusal(
+            f"{checkpoint} is an FSDP checkpoint, which can only resume under FSDP on 2 or more "
+            f"GPUs (--gpus 2 or more). Remove --gpus 1 or pass --gpus 2 (or more). Nothing was run."
+        )
     gpus = _processes_of(checkpoint) if args.gpus is None else args.gpus
-    launch.check_gpus(gpus, fsdp_offload=args.fsdp_offload)
+    fsdp_offload = bool(getattr(args, "fsdp_offload", False))
+    launch.check_gpus(gpus, fsdp_offload=fsdp_offload)
     document = yaml.safe_load(written.read_text(encoding="utf-8"))
+    fsdp_note: str | None = None
+    if fsdp_checkpoint and not fsdp_offload and gpus >= 2:
+        training_doc = document.get("training") or {}
+        trainer_args_doc = document.get("trainer_args") or {}
+        transform_doc = document.get("transform") or {}
+        offload_incompatible = (
+            training_doc.get("engine") == "unsloth"
+            or bool(training_doc.get("use_liger_kernel"))
+            or (
+                transform_doc.get("kind") == "sft"
+                and trainer_args_doc.get("loss_type") == "chunked_nll"
+            )
+        )
+        if not offload_incompatible:
+            fsdp_offload = True
+            args.fsdp_offload = True
+            fsdp_note = (
+                f"auto-detected FSDP checkpoint ({checkpoint.name}); enabling --fsdp-offload"
+            )
+        else:
+            fsdp_note = f"auto-detected FSDP checkpoint ({checkpoint.name}); resuming with FSDP2"
     again = f"{written}" + (
         ", with its training.resume_from_checkpoint removed"
         if (document.get("training") or {}).get("resume_from_checkpoint")
@@ -2776,6 +3365,7 @@ def _cmd_resume(args: Any) -> int:
             stream.write(text)
     except BaseException:
         _discard(out, created=created)
+        args.claimed = None
         raise
     step = checkpoint.name.split("-")[-1]
     passed = [
@@ -2785,10 +3375,14 @@ def _cmd_resume(args: Any) -> int:
     if args.verbose:
         print(text, end="")
         print(f"\n  wrote {path}, resuming from step {step} on {gpus} GPU{'s' if gpus > 1 else ''}")
+        if fsdp_note:
+            print(f"  {fsdp_note}")
         for line in passed:
             print(f"  skipped {line}")
     else:
         print(labelled("Resuming", [f"{run} from step {step}; {run} is left as it was"])[0])
+        if fsdp_note:
+            print(labelled("FSDP", [fsdp_note])[0])
         for line in labelled("Skipped", passed):
             print(line)
     return _cmd_run(
@@ -2801,8 +3395,8 @@ def _cmd_resume(args: Any) -> int:
             overwrite=overwrite,
             verbose=args.verbose,
             gpus=gpus,
-            fsdp_offload=args.fsdp_offload,
-            owned={"dir": str(out), "created": created},
+            fsdp_offload=fsdp_offload,
+            owned={"dir": str(out), "created": created, "parent": args},
             again=again,
         )
     )
@@ -2814,8 +3408,20 @@ def _cmd_resume(args: Any) -> int:
 
 
 def _unsloth_unavailable() -> str | None:
+    from actuator import engine
+    from actuator.adapters.trl.unsloth import REPAIR
+
+    if engine.machine() != "cuda":  # nothing to install here: its installer refuses this machine
+        return (
+            "the unsloth engine trains on an NVIDIA GPU, and this computer has none: train on "
+            "Actuator's own engine (training.engine: actuator)"
+        )
     if importlib.util.find_spec("torch") is None or importlib.util.find_spec("trl") is None:
-        return f"the trl extra is not installed here: {install_command('trl', 'unsloth')}"
+        # Actuator's own engine measures and judges an unsloth run; Unsloth trains in its own.
+        return (
+            f"the trl extra is not installed here: {install_command('trl')}; Unsloth then trains "
+            f"in an environment of its own: {REPAIR}"
+        )
     from actuator.adapters.trl.unsloth import unsloth_unavailable
 
     return unsloth_unavailable()
@@ -2943,6 +3549,7 @@ def _apply_cli_overrides_to_recipe(
     early_stop: bool = False,
     safety_audit: bool = False,
     epistemic: bool = False,
+    allow_high_lr: bool = False,
 ) -> Any:
     """Return recipe updated with explicit CLI v2 flags when supported."""
     from actuator.eval.spec import normalize_canary_suites
@@ -2965,6 +3572,14 @@ def _apply_cli_overrides_to_recipe(
         updates["judge"] = judge
     if control is not None:
         updates["control"] = control
+    if allow_high_lr:
+        from actuator.recipes.schema import PreFlightSection
+
+        existing_pf = getattr(recipe, "pre_flight", None)
+        if existing_pf is not None and hasattr(existing_pf, "model_copy"):
+            updates["pre_flight"] = existing_pf.model_copy(update={"allow_high_lr": True})
+        else:
+            updates["pre_flight"] = PreFlightSection(allow_high_lr=True)
     if early_stop:
         from actuator.recipes.pipeline import early_stopped
 
@@ -3233,6 +3848,7 @@ def _cmd_run(args: Any) -> int:
     )
     epistemic = bool(getattr(args, "epistemic", False))
     early_stop = bool(getattr(args, "early_stop", False))
+    allow_high_lr = bool(getattr(args, "allow_high_lr", False))
     control = getattr(args, "control", None)
     if control is None and (
         any(getattr(args, name, None) not in (None, False) for name in _CONTROL_FLAGS)
@@ -3270,17 +3886,91 @@ def _cmd_run(args: Any) -> int:
             early_stop=early_stop,
             safety_audit=safety_audit,
             epistemic=epistemic,
+            allow_high_lr=allow_high_lr,
         )
 
     from actuator.cli import launch
-    from actuator.recipes.schema import load_recipe
+    from actuator.recipes.schema import load_recipe_or_pipeline
+    from actuator.recipes.stages import PipelineRecipe
 
     raw_gpus = getattr(args, "gpus", None)
     gpus = 1 if raw_gpus is None else raw_gpus
     if not launch.inside_launch() and gpus < 1:
         launch.check_gpus(raw_gpus)
     processes = None if launch.inside_launch() else gpus
-    recipe = load_recipe(args.recipe, processes=processes)
+    recipe = load_recipe_or_pipeline(args.recipe, processes=processes)
+    if isinstance(recipe, PipelineRecipe):
+        from actuator.recipes import pipeline
+        from actuator.recipes.hardware import hardware_recipe_refusal
+
+        refl_model = getattr(args, "reflection_model", None)
+        refl_base = getattr(args, "reflection_api_base", None)
+        recipe = _apply_pipeline_reflection_overrides(recipe, refl_model, refl_base)
+        hw_refusal = hardware_recipe_refusal(recipe)
+        if hw_refusal is not None:
+            raise hw_refusal
+        from actuator.recipes.stages import runs_agent_tasks
+
+        if runs_agent_tasks(recipe):
+            from actuator.harness.contracts import (
+                DOCKER_UNAVAILABLE_CODE,
+                container_runs_refusal,
+                container_runtime_refusal,
+            )
+
+            if container_runs_refusal() is None:
+                runtime_reason = container_runtime_refusal()
+                if runtime_reason is not None:
+                    raise ActuatorRefusal(
+                        f"{runtime_reason} Nothing was run.", code=DOCKER_UNAVAILABLE_CODE
+                    )
+        pipeline.validate_document(
+            recipe,
+            processes=gpus,
+            has_reflection_lm=bool(refl_model and str(refl_model).strip()),
+        )
+        run_dir = Path(args.out) if args.out is not None else Path(recipe.report)
+        if getattr(args, "new_run_id", None):
+            run_dir = run_dir / str(args.new_run_id)
+        args.claimed = run_dir
+        owned = getattr(args, "owned", None)
+        plain = not (getattr(args, "verbose", False) or launch.inside_launch())
+        by_train = bool(getattr(args, "by_train", False))
+        # A SIGTERM (the app's Cancel) is raised through the pipeline like Ctrl-C, so what it
+        # started (its vLLM server, task containers and their networks, the guard proxy, a
+        # training child) is stopped on the way out, and the process still ends by SIGTERM.
+        with launch.stops_on_sigterm():
+            try:
+                pipe_result = pipeline.run_pipeline_recipe(
+                    recipe,
+                    out_dir=run_dir,
+                    overwrite=bool(getattr(args, "overwrite", False)),
+                    dry_run=False,
+                    verbose=bool(getattr(args, "verbose", False)),
+                    new_run_id=None,
+                    reflection_model=refl_model,
+                    reflection_api_base=refl_base,
+                    strict_gate=strict_gate,
+                    gpus=gpus,
+                )
+            except BaseException:
+                if owned is not None:
+                    _discard_untrained(owned, run_dir)
+                raise
+        if plain:
+            from actuator.audit.receipt import RECEIPT_FILENAME, read_receipt
+
+            if (run_dir / RECEIPT_FILENAME).is_file():
+                document = read_receipt(run_dir)
+                account = render_account(
+                    document,
+                    run_dir,
+                    typed_flags=by_train,
+                    recipe=getattr(args, "again", None),
+                )
+                for line in [*account, *_copies_line(document)]:
+                    print(line)
+        return EXIT_BLOCKED if getattr(pipe_result, "exit_code", 0) != 0 else EXIT_OK
     recipe = _apply_cli_overrides_to_recipe(
         recipe,
         eval_mode=eval_mode,
@@ -3292,12 +3982,14 @@ def _cmd_run(args: Any) -> int:
         early_stop=early_stop,
         safety_audit=safety_audit,
         epistemic=epistemic,
+        allow_high_lr=allow_high_lr,
     )
     owned = getattr(args, "owned", None)
     plain = not (getattr(args, "verbose", False) or launch.inside_launch())
     by_train = bool(getattr(args, "by_train", False))
     run_dir = launch.report_dir(args, recipe)
-    args.claimed = run_dir
+    if by_train:
+        args.claimed = run_dir
     if not launch.inside_launch():
         from actuator.recipes import pipeline
 
@@ -3322,12 +4014,20 @@ def _cmd_run(args: Any) -> int:
             code = _run(args, recipe)
         except BaseException as exc:
             if owned is not None and not isinstance(exc, launch.LoggedRefusal):
-                _discard_untrained(owned, run_dir)
+                if _discard_untrained(owned, run_dir):
+                    args.claimed = None
+                    if owned.get("parent") is not None:
+                        owned["parent"].claimed = None
             raise
+    if getattr(args, "claimed", None) is None:
+        args.claimed = run_dir
     if code == EXIT_REFUSED:
         relay_refusal()
     if owned is not None and code == EXIT_REFUSED:
-        _discard_untrained(owned, run_dir)
+        if _discard_untrained(owned, run_dir):
+            args.claimed = None
+            if owned.get("parent") is not None:
+                owned["parent"].claimed = None
     if plain:
         from actuator.audit.receipt import RECEIPT_FILENAME, read_receipt
 
@@ -3361,8 +4061,12 @@ def _refuse_typed_checks(
     if not suites and not safety_audit and not epistemic and mode_as is None:
         return
     from actuator.recipes import pipeline
-    from actuator.recipes.schema import load_recipe
+    from actuator.recipes.schema import load_recipe_or_pipeline
+    from actuator.recipes.stages import PipelineRecipe
 
+    loaded = load_recipe_or_pipeline(args.recipe)
+    if isinstance(loaded, PipelineRecipe):
+        return
     update: dict[str, Any] = {"eval_mode": eval_mode} if eval_mode is not None else {}
     if suites:
         update["canary"] = True if suites == ("general",) else ",".join(suites)
@@ -3371,7 +4075,7 @@ def _refuse_typed_checks(
     if epistemic:
         update["epistemic"] = True
     refusal = pipeline.unmade_check(
-        load_recipe(args.recipe).model_copy(update=update),
+        loaded.model_copy(update=update),
         canary_as=format_canary_suites(suites) if suites else None,
         mode_as=mode_as,
         safety_as=(
@@ -3432,10 +4136,11 @@ def _refuse_typed_on_mac(
         return
     from actuator.adapters.mlx import MLX_CANNOT, mlx_refusal
     from actuator.recipes import pipeline
-    from actuator.recipes.schema import load_recipe
+    from actuator.recipes.schema import load_recipe_or_pipeline
+    from actuator.recipes.stages import PipelineRecipe
 
-    recipe = load_recipe(args.recipe)
-    if recipe.trainer_settings.engine != "mlx":
+    recipe = load_recipe_or_pipeline(args.recipe)
+    if isinstance(recipe, PipelineRecipe) or recipe.trainer_settings.engine != "mlx":
         return
     mode = eval_mode or recipe.eval_mode
     typed = [
@@ -3483,6 +4188,7 @@ def _cmd_run_dry_run(
     early_stop: bool = False,
     safety_audit: bool = False,
     epistemic: bool = False,
+    allow_high_lr: bool = False,
 ) -> int:
     """Strictly read-only ``actuator run RECIPE.yaml --dry-run`` (zero disk mutation)."""
     import yaml
@@ -3495,6 +4201,68 @@ def _cmd_run_dry_run(
     raw = yaml.safe_load(recipe_path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ActuatorRefusal(f"{recipe_path}: recipe YAML must be a mapping at the top level.")
+
+    from actuator.cli import launch
+    from actuator.recipes import pipeline
+    from actuator.recipes.hardware import hardware_recipe_refusal
+    from actuator.recipes.schema import load_recipe_or_pipeline, parse_recipe
+    from actuator.recipes.stages import is_pipeline_document
+
+    raw_gpus = getattr(args, "gpus", None)
+    gpus = 1 if raw_gpus is None else raw_gpus
+    offload = bool(getattr(args, "fsdp_offload", False))
+    if gpus < 1:
+        try:
+            launch.check_gpus(raw_gpus)
+        except ActuatorRefusal as exc:
+            raise _written(exc) from None
+
+    if is_pipeline_document(raw):
+        if args.out is not None:
+            raw["report"] = str(args.out)
+        refl_model = getattr(args, "reflection_model", None)
+        refl_base = getattr(args, "reflection_api_base", None)
+        if refl_model or refl_base:
+            raw_steps = []
+            for st in raw.get("steps") or ():
+                if isinstance(st, dict) and st.get("kind") in ("harness_refine", "coopt"):
+                    cfg = dict(st.get("config") or {})
+                    if refl_model:
+                        cfg["reflection_model"] = str(refl_model).strip()
+                        if not refl_base:
+                            cfg.pop("reflection_api_base", None)
+                    if refl_base:
+                        cfg["reflection_api_base"] = str(refl_base).strip()
+                    st = {**st, "config": cfg}
+                raw_steps.append(st)
+            raw = {**raw, "steps": raw_steps}
+        pipe_recipe = load_recipe_or_pipeline(raw, source=str(recipe_path), processes=gpus)
+        with contextlib.redirect_stdout(sys.stderr):
+            hw_refusal = hardware_recipe_refusal(pipe_recipe)
+            if hw_refusal is not None:
+                raise _written(hw_refusal) from None
+            _, report = pipeline.validate_document(
+                pipe_recipe,
+                processes=gpus,
+                has_reflection_lm=bool(refl_model and str(refl_model).strip()),
+            )
+        print(yaml.safe_dump(raw, sort_keys=False), end="")
+        chain = " -> ".join(f"{s.id} ({s.kind})" for s in pipe_recipe.enabled_steps())
+        print(f"# Pipeline steps: {chain}")
+        for note in pipeline.coopt_plan_notes(pipe_recipe):
+            print(f"# {note}")
+        warnings = list(getattr(report, "warnings", ()) or ())
+        if warnings:
+            for warning in warnings:
+                print(f"# Compatibility: {warning}")
+        else:
+            print("# Compatibility: clean (0 incompatible, 0 degraded)")
+        mde_line = _pipeline_mde_line(pipe_recipe)
+        if mde_line:
+            print(f"# {mde_line}")
+        print("# Dry run (read-only): nothing was written to disk.")
+        return EXIT_OK
+
     if eval_mode is not None:
         raw["eval_mode"] = eval_mode
     if strict_gate:
@@ -3512,6 +4280,10 @@ def _cmd_run_dry_run(
         raw["judge"] = judge
     if control is not None:
         raw["control"] = control
+    if allow_high_lr:
+        pf_block = dict(raw.get("pre_flight") or {})
+        pf_block["allow_high_lr"] = True
+        raw["pre_flight"] = pf_block
     if early_stop:
         training_block = dict(raw.get("training") or {})
         training_block.setdefault("select_best", True)
@@ -3521,28 +4293,17 @@ def _cmd_run_dry_run(
         raw["report"] = str(args.out)
 
     said: list[str] = []
-    from actuator.cli import launch
-    from actuator.recipes import pipeline
-    from actuator.recipes.schema import parse_recipe
-
-    raw_gpus = getattr(args, "gpus", None)
-    gpus = 1 if raw_gpus is None else raw_gpus
-    offload = bool(getattr(args, "fsdp_offload", False))
-    if gpus < 1:
-        try:
-            launch.check_gpus(raw_gpus)
-        except ActuatorRefusal as exc:
-            raise _written(exc) from None
     recipe = parse_recipe(raw, source=str(recipe_path), processes=gpus)
     # Every refusal the run makes before its download, in the run's order
-    # (launch._run_single_process, launch._relaunch): this machine's launch and memory fit,
-    # the document, then the engine's own checks (trainer_args against the method's TRL
-    # config, the levers, the device), without downloading Hub datasets or kernels, as
-    # `actuator train --dry-run` makes them (_train_dry_run), its notes on stderr so that
-    # stdout is the YAML.
+    # (launch._run_single_process, launch._relaunch): compatibility, hardware, this machine's
+    # launch and memory fit, the document, then the engine's own checks (trainer_args against
+    # the method's TRL config, the levers, the device), without downloading Hub datasets or
+    # kernels, as `actuator train --dry-run` makes them (_train_dry_run), its notes on stderr
+    # so that stdout is the YAML.
     with contextlib.redirect_stdout(sys.stderr):
         from actuator.recipes.hardware import hardware_recipe_refusal
 
+        compat_report = pipeline.refuse_incompatible(recipe, processes=gpus)
         hw_refusal = hardware_recipe_refusal(recipe)
         if hw_refusal is not None:
             raise _written(hw_refusal) from None
@@ -3557,10 +4318,13 @@ def _cmd_run_dry_run(
     # the run starts.
     held = pipeline.plan_held_out(recipe, read_hub=False)
     said = [
+        *compat_report.notes(),
         *pipeline.check_summary(recipe, held),
+        *pipeline.pre_flight_notes(recipe, held),
         *pipeline.outside_calls(recipe, held),
         *(f"warning: {w}" for w in (getattr(val_report, "warnings", ()) or ())),
         *_processor_note(recipe),
+        *(f"Compatibility: {w}" for w in getattr(val_report, "warnings", ()) or ()),
     ]
 
     print(yaml.safe_dump(raw, sort_keys=False), end="")
@@ -3657,6 +4421,7 @@ def _plan(
     if hasattr(recipe, "transform"):
         from actuator.recipes import pipeline
 
+        notes += pipeline.pre_flight_notes(recipe, held)
         notes += pipeline.outside_calls(recipe, held)
     if getattr(settings, "engine", None) == "mlx" or getattr(settings, "device", None) == "mps":
         where = "this Mac"
@@ -3685,7 +4450,7 @@ def _run(args: Any, recipe: Any) -> int:
     return run_recipe(args)
 
 
-def _discard_untrained(owned: dict[str, Any], run_dir: Path) -> None:
+def _discard_untrained(owned: dict[str, Any], run_dir: Path) -> bool:
     from actuator.recipes.pipeline import RUN_ARTIFACTS
 
     if (
@@ -3693,6 +4458,8 @@ def _discard_untrained(owned: dict[str, Any], run_dir: Path) -> None:
         and not (run_dir / "checkpoints").exists()
     ):
         _discard(Path(owned["dir"]), created=bool(owned["created"]))
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -3746,6 +4513,7 @@ def _doctor(*, models: bool = True) -> dict[str, Any]:
     import platform
 
     from actuator.adapters.mlx import mlx_unavailable
+    from actuator.harness.contracts import container_runs_refusal, container_runtime_refusal
     from actuator.recipes import hardware
 
     def version(name: str) -> str | None:
@@ -3753,6 +4521,10 @@ def _doctor(*, models: bool = True) -> dict[str, Any]:
             from actuator import version as own
 
             return own()
+        if name == "unsloth":  # in Unsloth's own environment beside this one, where it is there
+            from actuator.adapters.trl.unsloth import installed_version
+
+            return installed_version()
         try:
             return importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
@@ -3822,6 +4594,10 @@ def _doctor(*, models: bool = True) -> dict[str, Any]:
             "machine": platform.machine(),
         },
         "device": machine.kind,
+        # Why this OS cannot run agent-task containers at all (None on Linux), and whether the
+        # Docker runtime (>= 28) is currently ready (None when ready).
+        "agent_tasks": container_runs_refusal(),
+        "agent_tasks_runtime": container_runtime_refusal(),
         "other_gpu": hardware.other_gpu_accelerator() if machine.kind == "cpu" else None,
         "gpus": [
             {"id": card, "name": names.get(card), "memory_gib": gib}
@@ -3914,6 +4690,10 @@ def _doctor_plain(report: Mapping[str, Any]) -> dict[str, dict[str, str]]:
             )
         if missing:
             return "The Unsloth add-on is not installed on this computer yet."
+        from actuator.adapters.trl.unsloth import environment_problem
+
+        if environment_problem() is not None:  # left beside a newer TRL, or another version's
+            return "The Unsloth add-on needs installing again for this version of Actuator."
         return "Installed, but it cannot use this computer's NVIDIA graphics card."
 
     def vllm() -> str:
@@ -3992,6 +4772,10 @@ def _cmd_doctor(args: Any) -> int:
     print("Copy-paste the following information when reporting an issue:\n")
     for key in ("actuator", "python", "platform", "device"):
         print(f"- {key}: {shown(report[key])}")
+    if report.get("agent_tasks"):
+        print(f"- agent tasks: {report['agent_tasks']}")
+    elif report.get("agent_tasks_runtime"):
+        print(f"- agent tasks: {report['agent_tasks_runtime']}")
     for card in report["gpus"]:
         print(f"- GPU {card['id']}: {shown(card['memory_gib'])} GiB")
     for section in ("packages", "engines", "tools", "hugging_face", "telemetry"):
@@ -4333,6 +5117,481 @@ def _render_pipeline_lines(document: Mapping[str, Any], *, markdown: bool = Fals
     return lines
 
 
+def _resolve_explain_bundle_dir(path: Path) -> Path | None:
+    """Return the exported bundle directory when ``path`` points at one, else ``None``.
+
+    Normal run directories (which hold a top-level ``receipt.json`` alongside an optional
+    ``bundle/`` output subdirectory) stay on the standard ``verify_receipt`` path.
+    """
+    if path.is_file() and path.name == "bundle_manifest.json":
+        return path.parent
+    if (path / "bundle_manifest.json").is_file():
+        return path
+    if (
+        not (path / "receipt.json").is_file()
+        and (path / "bundle" / "bundle_manifest.json").is_file()
+    ):
+        return path / "bundle"
+    return None
+
+
+def _render_bundle_plain(
+    document: Mapping[str, Any],
+    receipt_doc: Mapping[str, Any] | None = None,
+) -> list[str]:
+    """Plain-English explanation for an exported harness/model delivery bundle."""
+    from actuator.audit import narrate
+
+    kind = str(document.get("artifact_kind") or "bundle").replace("_", " ")
+    acl = document.get("acl_scope") or "unspecified"
+    sha = str(document.get("bundle_sha256") or "")
+    sha_clause = f", SHA-256 {sha[:16]}..." if sha else ""
+    parts: list[str] = []
+    if document.get("has_adapter"):
+        parts.append("model adapter")
+    if document.get("has_harness_patch"):
+        parts.append("harness patch")
+    if document.get("has_verdict"):
+        parts.append("paired verdict")
+    if document.get("has_receipt"):
+        parts.append("bundled receipt")
+    contents = ", ".join(parts) if parts else "manifest files"
+    total = int(document.get("file_count") or 0)
+    verified = int(document.get("verified_file_count") or 0)
+    problems = list(document.get("integrity_problems") or ())
+    if not problems:
+        verify_clause = f"{verified} of {total} file(s) verified against bundle_manifest.json"
+    else:
+        verify_clause = (
+            f"{verified} of {total} file(s) verified against bundle_manifest.json "
+            f"({len(problems)} integrity problem(s))"
+        )
+    out = [
+        (
+            f"Exported {kind} bundle (access scope '{acl}'{sha_clause}): "
+            f"contains {contents}; {verify_clause}."
+        )
+    ]
+
+    model = document.get("model")
+    run_id = document.get("run_id")
+    if model or run_id:
+        identity = (
+            f"run '{run_id}' on model '{model}'"
+            if (run_id and model)
+            else (f"model '{model}'" if model else f"run '{run_id}'")
+        )
+        out.append(f"Bundled provenance records {identity}.")
+
+    hv = document.get("harness_verdict")
+    receipt_has_hv = bool(
+        isinstance(receipt_doc, Mapping) and isinstance(receipt_doc.get("harness_verdict"), Mapping)
+    )
+    reasoning_said = False
+    if isinstance(receipt_doc, Mapping):
+        try:
+            out.extend(narrate.render_receipt_plain(receipt_doc))
+            receipt_hv = receipt_doc.get("harness_verdict")
+            reasoning_said = "trained_reasoning" in receipt_doc or (
+                isinstance(receipt_hv, Mapping) and "trained_reasoning" in receipt_hv
+            )
+        except (KeyError, TypeError, ValueError):
+            gate = document.get("ship_gate")
+            if isinstance(gate, Mapping):
+                status = str(gate.get("status") or "unknown").upper()
+                reason = str(gate.get("reason") or "").strip()
+                out.append(
+                    f"Bundled ship-gate verdict: {status}" + (f" ({reason})." if reason else ".")
+                )
+
+    if isinstance(hv, Mapping) and not receipt_has_hv:
+        out.extend(narrate.plain_harness_verdict(hv))
+        reasoning_said = reasoning_said or "trained_reasoning" in hv
+    elif not isinstance(hv, Mapping) and isinstance(document.get("verdict_summary"), Mapping):
+        vs = document["verdict_summary"]
+        metric = vs.get("primary_metric") or "avg@k"
+        verdict = vs.get("verdict") or "indeterminate"
+        base_v = vs.get("base_avg_at_k")
+        cand_v = vs.get("candidate_avg_at_k")
+        delta_v = vs.get("delta_avg_at_k")
+        if all(isinstance(v, (int, float)) for v in (base_v, cand_v, delta_v)):
+            out.append(
+                f"Bundled harness verdict ({metric}): {float(base_v):.3f} -> "
+                f"{float(cand_v):.3f} (delta {float(delta_v):+.3f}, verdict: {verdict})."
+            )
+    if not reasoning_said:
+        if document.get("reasoning_warning"):
+            out.append(f"Warning: {document['reasoning_warning']}")
+        elif document.get("has_adapter"):
+            from actuator.harness.contracts import reasoning_advice
+
+            advice = reasoning_advice(document.get("trained_reasoning"))
+            if advice:
+                out.append(advice)
+    return out
+
+
+def _explain_bundle_dir(
+    bundle_dir: Path,
+    *,
+    as_md: bool = False,
+    verbose: bool = False,
+) -> tuple[list[str], dict[str, Any], Mapping[str, Any] | None, int]:
+    """Verify and render an exported delivery bundle directory using ``bundle_manifest.json``."""
+    from actuator.audit.receipt import EVIDENCE_NOT_VERIFIED, WIDTH, ReceiptError, read_receipt
+    from actuator.eval.harness_verdict import verify_harness_bundle
+
+    verified_ok, problems = verify_harness_bundle(bundle_dir)
+
+    manifest: dict[str, Any] = {}
+    manifest_path = bundle_dir / "bundle_manifest.json"
+    with contextlib.suppress(OSError, json.JSONDecodeError):
+        loaded_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if isinstance(loaded_manifest, dict):
+            manifest = loaded_manifest
+
+    raw_files = manifest.get("files")
+    files_map = raw_files if isinstance(raw_files, dict) else {}
+    file_count = len(files_map)
+    if verified_ok:
+        verified_file_count = file_count
+    else:
+        failed_files = {
+            rel
+            for rel in files_map
+            if any(
+                prob == f"Missing bundle file: {rel}"
+                or prob.startswith(f"SHA256 mismatch for {rel}:")
+                for prob in problems
+            )
+        }
+        verified_file_count = max(0, file_count - len(failed_files))
+
+    artifact_kind = str(manifest.get("artifact_kind") or "bundle")
+    acl_scope = (
+        str(manifest["acl_scope"]).strip()
+        if isinstance(manifest.get("acl_scope"), str) and manifest["acl_scope"].strip()
+        else None
+    )
+    bundle_sha256 = (
+        str(manifest["bundle_sha256"]).strip()
+        if isinstance(manifest.get("bundle_sha256"), str) and manifest["bundle_sha256"].strip()
+        else None
+    )
+    has_adapter = bool(manifest.get("has_adapter"))
+    has_harness_patch = bool(manifest.get("has_harness_patch"))
+    has_verdict = bool(manifest.get("has_verdict"))
+    has_receipt = bool(manifest.get("has_receipt"))
+
+    verdict_doc: dict[str, Any] | None = None
+    verdict_path = bundle_dir / "verdict.json"
+    if verdict_path.is_file():
+        with contextlib.suppress(OSError, json.JSONDecodeError):
+            loaded_v = json.loads(verdict_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_v, dict):
+                verdict_doc = loaded_v
+
+    receipt_doc: dict[str, Any] | None = None
+    if (bundle_dir / "receipt.json").is_file():
+        with contextlib.suppress(ReceiptError, OSError, json.JSONDecodeError, ValueError):
+            receipt_doc = read_receipt(bundle_dir)
+
+    run_info = (
+        dict(receipt_doc.get("run") or {})
+        if isinstance(receipt_doc, Mapping) and isinstance(receipt_doc.get("run"), Mapping)
+        else {}
+    )
+    model = str(run_info["model"]).strip() if run_info.get("model") else None
+    if model is None and (bundle_dir / "adapter" / "adapter_config.json").is_file():
+        with contextlib.suppress(OSError, json.JSONDecodeError):
+            cfg = json.loads((bundle_dir / "adapter" / "adapter_config.json").read_text(encoding="utf-8"))
+            if isinstance(cfg, dict) and isinstance(cfg.get("base_model_name_or_path"), str):
+                cand_model = cfg["base_model_name_or_path"].strip()
+                if cand_model:
+                    model = cand_model
+    run_id = str(run_info["id"]).strip() if run_info.get("id") else None
+    transform = str(run_info["transform"]).strip() if run_info.get("transform") else None
+    ship_gate = (
+        dict(receipt_doc["ship_gate"])
+        if isinstance(receipt_doc, Mapping) and isinstance(receipt_doc.get("ship_gate"), Mapping)
+        else None
+    )
+    heldout = (
+        dict(receipt_doc["heldout"])
+        if isinstance(receipt_doc, Mapping) and isinstance(receipt_doc.get("heldout"), Mapping)
+        else None
+    )
+    harness_verdict = verdict_doc or (
+        dict(receipt_doc["harness_verdict"])
+        if isinstance(receipt_doc, Mapping)
+        and isinstance(receipt_doc.get("harness_verdict"), Mapping)
+        else None
+    )
+    verdict_summary = (
+        dict(manifest["verdict_summary"])
+        if isinstance(manifest.get("verdict_summary"), Mapping)
+        else None
+    )
+    from actuator.harness.contracts import describe_reasoning, normalize_reasoning, reasoning_known
+
+    reasoning_sources = (
+        manifest,
+        harness_verdict or {},
+        receipt_doc if isinstance(receipt_doc, Mapping) else {},
+    )
+    trained_reasoning = next(
+        (
+            normalize_reasoning(src["trained_reasoning"])
+            for src in reasoning_sources
+            if isinstance(src.get("trained_reasoning"), Mapping)
+        ),
+        None,
+    )
+    evaluated_reasoning = (
+        normalize_reasoning(harness_verdict["evaluated_reasoning"])
+        if isinstance(harness_verdict, Mapping)
+        and isinstance(harness_verdict.get("evaluated_reasoning"), Mapping)
+        else None
+    )
+    reasoning_warning = next(
+        (
+            str(src["reasoning_warning"])
+            for src in (harness_verdict or {}, verdict_summary or {})
+            if src.get("reasoning_warning")
+        ),
+        None,
+    )
+
+    document: dict[str, Any] = {
+        "schema": "actuator.bundle_explain/v1",
+        "bundle_dir": str(bundle_dir),
+        "manifest_schema": manifest.get("schema"),
+        "artifact_kind": artifact_kind,
+        "acl_scope": acl_scope,
+        "bundle_sha256": bundle_sha256,
+        "has_adapter": has_adapter,
+        "has_harness_patch": has_harness_patch,
+        "has_verdict": has_verdict,
+        "has_receipt": has_receipt,
+        "verified": verified_ok,
+        "file_count": file_count,
+        "verified_file_count": verified_file_count,
+        "integrity_problems": list(problems),
+        "model": model,
+        "run_id": run_id,
+        "transform": transform,
+        "ship_gate": ship_gate,
+        "heldout": heldout,
+        "harness_verdict": harness_verdict,
+        "verdict_summary": verdict_summary,
+        "trained_reasoning": trained_reasoning,
+        "evaluated_reasoning": evaluated_reasoning,
+        "reasoning_warning": reasoning_warning,
+    }
+
+    def _reasoning_text(setting: Mapping[str, Any] | None) -> str:
+        return describe_reasoning(setting) if reasoning_known(setting) else "not recorded"
+
+    code = (
+        EXIT_BLOCKED
+        if isinstance(ship_gate, Mapping) and ship_gate.get("blocks_export")
+        else EXIT_OK
+    )
+
+    def _kv(label: str, value: object) -> str:
+        return f"  {label:<30} {value}"
+
+    if as_md:
+        lines: list[str] = [
+            f"# Exported bundle, explained — `{artifact_kind}`",
+            "",
+            (
+                "*Compiled from `bundle_manifest.json` by `actuator explain --md`. "
+                "Deterministic: every digest is re-computed from the bundled files.*"
+            ),
+            "",
+            "| | |",
+            "|---|---|",
+            f"| bundle dir | `{bundle_dir}` |",
+            f"| artifact kind | `{artifact_kind}` |",
+            f"| acl scope | `{acl_scope or 'unspecified'}` |",
+            f"| bundle sha256 | `{bundle_sha256 or 'unrecorded'}` |",
+            f"| has adapter | {'yes' if has_adapter else 'no'} |",
+            f"| has harness patch | {'yes' if has_harness_patch else 'no'} |",
+            f"| has verdict | {'yes' if has_verdict else 'no'} |",
+            f"| has receipt | {'yes' if has_receipt else 'no'} |",
+            f"| verified files | {verified_file_count} / {file_count} |",
+        ]
+        if run_id:
+            lines.append(f"| run id | `{run_id}` |")
+        if model:
+            lines.append(f"| model | `{model}` |")
+        if transform:
+            lines.append(f"| transform | `{transform}` |")
+        lines.append("")
+
+        if ship_gate is not None:
+            lines += [
+                "## Ship-gate",
+                "",
+                (
+                    f"* verdict: **{str(ship_gate.get('status', '')).upper()}**, "
+                    f"certified `{ship_gate.get('certified')}`, "
+                    f"blocks export `{ship_gate.get('blocks_export')}`"
+                ),
+            ]
+            if ship_gate.get("reason"):
+                lines += ["", f"> {ship_gate['reason']}", ""]
+            else:
+                lines.append("")
+
+        hv_display = harness_verdict or verdict_summary
+        if isinstance(hv_display, Mapping):
+            lines += [
+                "## Harness verdict",
+                "",
+                f"* verdict: **{str(hv_display.get('verdict', 'indeterminate')).upper()}**",
+            ]
+            if "base_avg_at_k" in hv_display and "candidate_avg_at_k" in hv_display:
+                k_att = hv_display.get("k_attempts", 1)
+                base_v = float(hv_display["base_avg_at_k"])
+                cand_v = float(hv_display["candidate_avg_at_k"])
+                delta_v = float(hv_display.get("delta_avg_at_k", cand_v - base_v))
+                lines.append(
+                    f"* avg@{k_att}: `{base_v:.4f}` -> `{cand_v:.4f}` (delta `{delta_v:+.4f}`)"
+                )
+            lines.append("")
+
+        if trained_reasoning is not None or reasoning_warning:
+            lines += [
+                "## Reasoning setting",
+                "",
+                f"* trained with: {_reasoning_text(trained_reasoning)}",
+                *(
+                    [f"* judged with: {_reasoning_text(evaluated_reasoning)}"]
+                    if evaluated_reasoning is not None
+                    else []
+                ),
+                *(["", f"> **WARNING:** {reasoning_warning}"] if reasoning_warning else []),
+                "",
+            ]
+
+        lines += ["## Evidence integrity", ""]
+        if problems:
+            lines += [f"**MISMATCH.** {EVIDENCE_NOT_VERIFIED}:", ""]
+            lines += [f"* {problem}" for problem in problems]
+        else:
+            lines.append(
+                f"All {verified_file_count} bundled file(s) and `bundle_sha256` match "
+                "`bundle_manifest.json`."
+            )
+        lines.append("")
+        return lines, document, receipt_doc, code
+
+    lines = [
+        "=" * WIDTH,
+        "  Actuator — exported bundle",
+        "=" * WIDTH,
+        _kv("bundle dir", bundle_dir),
+        _kv("artifact kind", artifact_kind),
+        _kv("acl scope", acl_scope or "unspecified"),
+        _kv("bundle sha256", bundle_sha256 or "unrecorded"),
+        _kv(
+            "contents",
+            (
+                f"adapter={'yes' if has_adapter else 'no'}  ·  "
+                f"harness_patch={'yes' if has_harness_patch else 'no'}  ·  "
+                f"verdict={'yes' if has_verdict else 'no'}  ·  "
+                f"receipt={'yes' if has_receipt else 'no'}"
+            ),
+        ),
+        _kv("verified files", f"{verified_file_count} / {file_count}"),
+    ]
+    if run_id or model:
+        identity = (
+            f"{run_id}  on  {model}" if (run_id and model) else (model or run_id or "")
+        )
+        lines.append(_kv("run / model", identity))
+    if transform:
+        lines.append(_kv("transform", transform))
+
+    if ship_gate is not None:
+        lines.append("\n  SHIP-GATE  (from bundled receipt.json)")
+        lines.append(_kv("verdict", str(ship_gate.get("status", "")).upper()))
+        lines.append(_kv("certified", ship_gate.get("certified")))
+        lines.append(_kv("blocks export", ship_gate.get("blocks_export")))
+        if ship_gate.get("reason"):
+            lines.append(_kv("reason", ship_gate["reason"]))
+
+    if isinstance(heldout, Mapping) and heldout.get("n"):
+        lines.append("\n  HELDOUT  (from bundled receipt.json)")
+        lines.append(
+            _kv(
+                "counts",
+                (
+                    f"better {heldout.get('better', 0)} · worse {heldout.get('worse', 0)} · "
+                    f"ties {heldout.get('ties', 0)} of {heldout.get('n')}"
+                ),
+            )
+        )
+
+    hv_display = harness_verdict or verdict_summary
+    if isinstance(hv_display, Mapping):
+        lines.append("\n  HARNESS VERDICT")
+        lines.append(_kv("verdict", str(hv_display.get("verdict", "indeterminate")).upper()))
+        if "base_avg_at_k" in hv_display and "candidate_avg_at_k" in hv_display:
+            k_att = hv_display.get("k_attempts", 1)
+            base_v = float(hv_display["base_avg_at_k"])
+            cand_v = float(hv_display["candidate_avg_at_k"])
+            delta_v = float(hv_display.get("delta_avg_at_k", cand_v - base_v))
+            lines.append(
+                _kv(
+                    f"avg@{k_att}",
+                    f"{base_v:.4f} -> {cand_v:.4f}  (delta {delta_v:+.4f})",
+                )
+            )
+        if "n_test" in hv_display:
+            lines.append(
+                _kv(
+                    "tasks / infra errors",
+                    f"{hv_display.get('n_test')} task(s)  ·  "
+                    f"infra_errors={hv_display.get('infra_errors', 0)}",
+                )
+            )
+
+    if trained_reasoning is not None or reasoning_warning:
+        lines.append("\n  REASONING SETTING")
+        lines.append(_kv("trained with", _reasoning_text(trained_reasoning)))
+        if evaluated_reasoning is not None:
+            lines.append(_kv("judged with", _reasoning_text(evaluated_reasoning)))
+        if reasoning_warning:
+            lines.append(_kv("WARNING", reasoning_warning))
+
+    if verbose and files_map:
+        lines.append("\n  BUNDLED FILES")
+        for rel, info in sorted(files_map.items()):
+            digest = info.get("sha256", "") if isinstance(info, Mapping) else ""
+            lines.append(_kv(f"  {rel}", f"{str(digest)[:23]}…"))
+
+    lines.append("\n  EVIDENCE INTEGRITY")
+    if problems:
+        for problem in problems:
+            lines.append(_kv("  MISMATCH", problem))
+        lines.append(
+            f"  {EVIDENCE_NOT_VERIFIED}. "
+            "Its numbers and verdict are not established by these files."
+        )
+    else:
+        lines.append(
+            _kv(
+                "status",
+                f"verified ({verified_file_count} file(s) match bundle_manifest.json)",
+            )
+        )
+    lines.append("=" * WIDTH)
+    return lines, document, receipt_doc, code
+
+
 def _cmd_explain(args: Any) -> int:
     """``actuator explain RUN [--plain|--md|--json]`` — deterministic Verdict & integrity check."""
     as_json, as_md, as_plain = (
@@ -4347,6 +5606,7 @@ def _cmd_explain(args: Any) -> int:
     from actuator.audit import narrate
 
     run_dir = Path(args.run_dir)
+    bundle_dir = _resolve_explain_bundle_dir(run_dir)
     has_receipt = (run_dir / "receipt.json").is_file()
     where_json = "integrity_problems in the emitted document"
     pipeline_doc = _read_pipeline_receipt(run_dir) if has_receipt else None
@@ -4360,6 +5620,17 @@ def _cmd_explain(args: Any) -> int:
         subject, code = "the pipeline", EXIT_OK
         payload, plainly = document, _render_pipeline_plain
         lines = _render_pipeline_lines(document, markdown=as_md)
+    elif bundle_dir is not None:
+        lines, document, bundled_receipt, code = _explain_bundle_dir(
+            bundle_dir,
+            as_md=as_md,
+            verbose=getattr(args, "verbose", False),
+        )
+        subject = "the bundle"
+        payload = document
+
+        def plainly(doc: Mapping[str, Any]) -> list[str]:
+            return _render_bundle_plain(doc, bundled_receipt)
     elif not has_receipt and (run_dir / "search.json").is_file():
         from actuator.search.document import explain_search_dir, render_search_plain
 
@@ -4405,7 +5676,7 @@ def _cmd_explain(args: Any) -> int:
         print("\n".join(lines))
         where = (
             "the Evidence integrity section above"
-            if as_md and subject in ("the run", "the pipeline")
+            if as_md and subject in ("the run", "the pipeline", "the bundle")
             else "the MISMATCH lines above"
         )
     if document.get("integrity_problems"):

@@ -1,11 +1,18 @@
-# Reinforcement Learning & Agentic Training
+# Reinforcement Learning, Self-Distillation & Agentic Training
 
-Train reasoning, coding, and multi-turn tool-using models on **one GPU with 4-bit QLoRA** or scale across **multiple GPUs with decoupled asynchronous rollouts** — no hosted accounts required.
+Train reasoning, coding, and multi-turn tool-using models on **one GPU with 4-bit QLoRA** or scale across **multiple GPUs with decoupled asynchronous rollouts** — using composable, opt-in building blocks or preconfigured YAML recipes, with no hosted accounts required.
 
-Install the RL extra first:
+Install the RL extra (or the lightweight OpenEnv-only client):
 
 ```bash
+# Full RL stack (vLLM, Verifiers, OpenEnv)
 pip install "actuator-train[cuda,rl]"
+
+# Lightweight OpenEnv transport only (websockets + httpx; zero torch, gradio, or fastmcp)
+pip install "actuator-train[cuda,openenv]"
+
+# Optional Harbor Docker coding sandboxes (Linux, Python 3.12+)
+pip install "actuator-train[cuda,rl,harbor]"
 ```
 
 ---
@@ -14,26 +21,14 @@ pip install "actuator-train[cuda,rl]"
 
 | Setup | Command | Architecture |
 | --- | --- | --- |
-| **1 GPU (`--gpus 1`)** | `actuator train trl-lib/DeepMath-103K --reward trl:accuracy_reward` | **Single-GPU `ActuatorGRPOTrainer`**: zero-advantage group dropping, skipped redundant old-policy forwards, and chunked fp32 LoRA fold into colocated vLLM for bf16 LoRA (4-bit QLoRA uses native `transformers` generation unless `vllm-bnb-plugin` is installed). Fits 4B–8B QLoRA on a single 15–24 GB card. |
-| **2+ GPUs (`--gpus 2` or `--vllm-mode async`)** *(experimental)* | `actuator train vf:math-python --gpus 2` | **Decoupled Async Rollout Orchestrator** *(experimental — unit-tested; not yet multi-GPU end-to-end live-verified)*: dedicated vLLM inference GPU(s) + concurrent `asyncio` multi-turn rollout pool + `AdvRangeGate` dynamic oversampling + token-level trajectory stitching ↔ DDP/FSDP2 trainer with clipped importance-sampling correction. Requires bf16/fp16 weights (not 4-bit `nf4`). |
+| **1 GPU (`--gpus 1`)** | `actuator train trl-lib/DeepMath-103K --reward trl:accuracy_reward` | **Single-GPU `ActuatorGRPOTrainer`** (on TRL 1.19 + fused output layer): zero-advantage group dropping, skipped redundant old-policy forwards, and chunked fp32 LoRA fold into colocated vLLM for bf16 LoRA (4-bit QLoRA uses native `transformers` generation unless `vllm-bnb-plugin` is installed). Fits 4B–8B QLoRA on a single 15–24 GB card. |
+| **2+ GPUs (`--gpus 2` or `--vllm-mode async`)** | `actuator train vf:math-python --gpus 2` | **Decoupled Async Rollout Orchestrator:** dedicated vLLM inference GPU(s) with version-salted prefix caching (`cache_salt`) + concurrent `asyncio` multi-turn rollout pool + `AdvRangeGate` dynamic oversampling + token-level trajectory stitching ↔ DDP/FSDP2 trainer with clipped importance-sampling correction, token-budget dynamic microbatching (`training.microbatch_tokens`), and optional HTTP-LoRA adapter sync (`training.vllm_sync: adapter`). Requires bf16/fp16 weights (not 4-bit `nf4`). |
 
 ---
 
-## 2. Quick Start: Math Reasoning on One GPU
+## 2. GRPO Loss Variants, Multi-Reward Balancing & RL Stability Blocks
 
-GRPO is selected automatically whenever your dataset is prompt-only (such as `trl-lib/DeepMath-103K`, or GSM8K mapped with `--columns question=prompt,answer=answer`) or when you pass an RL environment (`env:`, `vf:`, `harbor:`) — there is no `--goal grpo` flag.
-
-```bash
-actuator train trl-lib/DeepMath-103K \
-  --model Qwen/Qwen3-4B \
-  --reward trl:accuracy_reward \
-  --max-length 2048 \
-  --no-enable-thinking \
-  --low-memory \
-  --out runs/qwen3-4b-math
-```
-
-Or run on GSM8K directly using Actuator's built-in `env:math-verify` scorer (which parses `#### <answer>` solutions cleanly):
+Actuator selects GRPO automatically whenever your dataset is prompt-only (such as `trl-lib/DeepMath-103K`, or GSM8K mapped with `--columns question=prompt,answer=answer`) or when you pass an RL environment (`env:`, `openenv:`, `vf:`, `harbor:`) or `transform.external_agent` — there is no `--goal grpo` flag.
 
 ```bash
 actuator train openai/gsm8k/main/train \
@@ -46,11 +41,53 @@ actuator train openai/gsm8k/main/train \
   --out runs/qwen3-4b-gsm8k
 ```
 
-Actuator evaluates the untouched base model and the RL-trained model on held-out math problems using an exact paired **McNemar Verdict** alongside greedy generation health checks.
+### Supported GRPO Loss Types
+
+- **Standard TRL 1.19 GRPO trainer (`colocate`, `server`, or native generation):** set `trainer_args.loss_type` to `grpo`, `bnpo`, `dr_grpo`, `dapo`, `cispo`, `sapo`, `luspo`, or `vespo` (for GSPO-style sequence-level importance sampling, set `trainer_args.importance_sampling_level: sequence`).
+- **Async GRPO trainer (`training.vllm_mode: async`):** defaults to `icepop` and accepts `icepop`, `ipo`, `ppo`, `cispo`, `dapo`, or `dr_grpo` in `trainer_args.loss_type`.
+
+### Balancing Multiple Rewards Separately (`per_reward`)
+
+When combining rewards with mismatched scales, set `--reward-normalization per_reward` (or YAML `transform.reward_normalization: per_reward`, alias `gdpo`). On the standard GRPO trainer, Actuator maps this directly to TRL 1.19's `multi_objective_aggregation: normalize_then_sum` — standardizing each reward function within its prompt group before weighted summation. Pre-run compatibility checks refuse `per_reward` alongside `loss_type: dr_grpo` (`scale_rewards: none`) or `vllm_mode: async`.
+
+### Built-In RL Stability & MoE Blocks
+
+- **MoE router default-freeze (`training.moe_router: freeze`):** Default on MoE GRPO runs (automatic no-op on dense models; set `train` to opt out), paired with an FP32 MoE router GEMM guard and automatic structural exclusion of `shared_expert_gate` and QSA indexer weights from `all-linear` LoRA targets.
+- **Merge-aware BF16 LoRA (`training.lora_merge_aware: bf16`):** Simulates BF16-merged LoRA weights during forward passes to eliminate rounding drift between vLLM rollouts and trainer updates. Requires 16-bit base weights (refused with 4-bit `nf4` or `training.vllm_sync: adapter`), and automatically disables `fused_lora` on adapted layers. See [rl/grpo-moe-stable.yaml](../recipes/catalog/rl/grpo-moe-stable.yaml).
+- **Async transport & drift guards:** Automatic version-salted `cache_salt` on `vllm_mode: async`, catastrophic-token sequence veto, rollout-vs-trainer drift telemetry (`kl_sample_train`), token-budget dynamic microbatching (`training.microbatch_tokens`), and adapter-only HTTP-LoRA sync (`training.vllm_sync: adapter`, sending only the LoRA adapter to vLLM instead of full merged weights).
+- **Consumer-GPU optimizer safety guards:** Pre-run compatibility checks refuse `adam_epsilon < 1e-10` under 8-bit/4-bit optimizers (preventing variance underflow spikes) and high effective learning rates (`lr * (alpha / r) >= 5e-5`) on small-batch 4-bit NF4 GRPO unless you explicitly pass `--allow-high-lr` (`pre_flight.allow_high_lr: true`).
 
 ---
 
-## 3. Built-In Starter RL Environments (Zero Config)
+## 3. Single-GPU On-Policy Self-Distillation (`--goal self-distill`) & Teacher Guidance
+
+When each row carries a prompt plus a hint or reference answer — and you want the model to learn on-policy from its own sampled answers without hosting a second teacher model or writing a reward — use `--goal self-distill` (aliases `sdft`, `opsd`; YAML `transform.kind: self_distill`):
+
+```bash
+actuator train trl-lib/tldr \
+  --model Qwen/Qwen3-4B \
+  --goal self-distill \
+  --teacher-model-kind ema \
+  --low-memory \
+  --canary \
+  --out runs/qwen3-4b-self-distill
+```
+
+- **How it works:** Runs on TRL 1.19's `SDFTTrainer` (`trl.experimental.sdft`). On each step the student samples one on-policy answer per prompt; the same model, shown the prompt together with the row's hint, scores those exact answer token IDs, and the student trains toward the hint-informed distribution (Shenfeld et al., 2026).
+- **Accepted hint columns:** Reads the first non-empty column from `hint`, `reference`, `demonstration`, `solution`, falling back to `completion` or `answer`, or the assistant turns of a conversation.
+- **Teacher modes (`--teacher-model-kind` / `transform.teacher_model_kind`):**
+  - `ema` *(default)* — moving-average teacher kept as a second small LoRA adapter (persisted with checkpoints and restored on resume; under full fine-tuning, TRL loads a frozen copy).
+  - `base` — the untouched starting weights (`disable_adapter()` on LoRA).
+  - `live` — the model's live weights themselves.
+- **Pre-run checks:** Refused up front if combined with an external `--teacher`, missing hint columns, `mlx`/`unsloth`, or multi-GPU setups. See [distill/self-distill-1gpu.yaml](../recipes/catalog/distill/self-distill-1gpu.yaml).
+
+### Orthogonal Teacher Guidance During GRPO
+
+To combine a frozen external teacher model with GRPO rewards, pass `--teacher MODEL --teacher-weight FLOAT` (`transform.teacher_model` + `transform.teacher_weight > 0`). Actuator adds the standardized per-token log-probability gap between the frozen teacher and the policy as a weighted reward bonus alongside your primary reward.
+
+---
+
+## 4. Built-In Starter RL Environments (Zero Config)
 
 Start training agents immediately without writing environment glue:
 
@@ -92,48 +129,110 @@ ACTUATOR_PYTHON_EXEC_DOCKER=1 actuator train env:python-exec \
   --model Qwen/Qwen3-4B --low-memory --out runs/python-agent-docker
 ```
 
-In Docker mode, each scored solution runs inside a fresh disposable container (`docker run --rm --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 65534:65534 --pids-limit=32 --memory=512m --memory-swap=512m`) with a small `noexec,nosuid` `/tmp` tmpfs and **no host file mounts** (job input travels over stdin and plain-data results return over a bounded stdout channel; timed-out containers are forcibly removed with `docker rm -f`). Because the container holds neither your host files nor Actuator's source tree, the code cannot reach your files, the network, or the built-in tasks' expected answers. When Docker isolation is explicitly requested (`ACTUATOR_PYTHON_EXEC_DOCKER=1` or `isolation="docker"`) and Docker is not installed, the daemon is unreachable, or the container image cannot start, Actuator **refuses loudly** and never falls back to local execution. Use Docker isolation here for single-file assert-line coding tasks; use `harbor:` (below) for full multi-file repository task sets that ship their own container images and test suites.
+In Docker mode, each scored solution runs inside a fresh disposable container (`docker run --rm --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user 65534:65534 --pids-limit=32 --memory=512m --memory-swap=512m`) with a small `noexec,nosuid` `/tmp` tmpfs and **no host file mounts** (job input travels over stdin and plain-data results return over a bounded stdout channel; timed-out containers are forcibly removed with `docker rm -f`). When Docker isolation is explicitly requested and unavailable, Actuator **refuses loudly** and never falls back to local execution.
 
 ---
 
-## 4. Prime Intellect `verifiers` Environments (`vf:`) *(Experimental)*
+## 5. OpenEnv (`openenv:`), Verifiers (`vf:`), Harbor (`harbor:`) & External Agents
 
-> **Status:** `vf:` loading (both `verifiers` v1 `Taskset`/`Task` and v0 `Rubric`/`Env`) and multi-GPU `AsyncAgenticGRPOTrainer` are **experimental** — unit-tested against upstream `verifiers` APIs, with multi-GPU async rollout runs not yet end-to-end live-verified at scale. Multi-GPU `vllm_mode: async` requires full-precision LoRA/weights (not 4-bit `nf4`), and container-backed `verifiers` tasks that require an external `Runtime` need `verifiers`' own runtime harness.
+### OpenEnv Protocol Client (`openenv:`)
 
-Actuator loads `verifiers`-compatible single-turn and multi-turn environments via the `vf:` prefix:
+Actuator speaks the OpenEnv wire protocol natively (`websockets` + `httpx`, via `[openenv]` or `[rl]`) with zero `gradio`, `fastmcp`, or `openenv` package dependencies — supporting persistent `/ws` sessions, HTTP `/mcp` JSON-RPC 2.0 tool calls, REST Task API splits, and optional local Docker launch:
+
+```bash
+# Hugging Face Space, local HTTP/WS server, or Docker image
+actuator train openenv:https://openenv-coding-env.hf.space --model Qwen/Qwen3-4B --low-memory --out runs/openenv-agent
+actuator train openenv:http://127.0.0.1:8000?split=train --model Qwen/Qwen3-4B --low-memory --out runs/openenv-local
+actuator train openenv:docker://registry.hf.space/openenv-coding-env:latest --model Qwen/Qwen3-4B --low-memory --out runs/openenv-docker
+```
+
+- An episode where the model never calls a tool scores `0.0` (a legitimate model failure), whereas transport drops or server capacity limits surface loudly as unscored (`NaN`) or a capacity refusal rather than silent zeroes.
+- If a remote server exposes no enumerable task split, held-out evaluation runs fixed-seed pre/post rollouts and notes this in the plan.
+- See [rl/grpo-openenv-agent.yaml](../recipes/catalog/rl/grpo-openenv-agent.yaml).
+
+### Prime Intellect `verifiers` Environments (`vf:`)
+
+Actuator loads `verifiers` (`>=0.5.0,<0.6`) single-turn and multi-turn environments (`SingleAgentEnv`, `SubprocessConfig`/`DockerConfig`) via the `vf:` prefix:
 
 ```bash
 actuator train vf:math-python --model Qwen/Qwen3-8B --gpus 2 --out runs/vf-math-python
 ```
 
-Under the hood, Actuator's async rollout orchestrator runs concurrent `asyncio` episodes against your vLLM inference worker, stitches token IDs and logprobs directly (preventing re-tokenization drift across tool turns), filters zero-variance prompt groups via `AdvRangeGate`, and synchronizes updated weights to vLLM asynchronously.
+Dropped rollouts (`trace.dropped`) map cleanly to unscored (`NaN`), never silently penalized as `0.0`. Multi-GPU `vllm_mode: async` requires 16-bit weights (`bf16`/`fp16`). See [rl/grpo-verifiers-env.yaml](../recipes/catalog/rl/grpo-verifiers-env.yaml).
 
-See [rl/grpo-verifiers-env.yaml](../recipes/catalog/rl/grpo-verifiers-env.yaml).
+### Harbor Docker Container Sandboxes (`harbor:`)
 
----
-
-## 5. Harbor Docker Container Sandboxes (`harbor:`) *(Experimental)*
-
-> **Status:** `harbor:` container sandboxes are **experimental** and require Docker plus the `[harbor]` extra. Harbor runs use per-batch container episodes (`vllm_mode: colocate` or `transformers` generation on bf16/QLoRA, or explicit `vllm_mode: async` with bf16 weights on 2+ GPUs).
-
-Train software-engineering agents inside real Docker containers rewarded by each task's own test suite:
+Train software-engineering agents inside isolated Docker containers rewarded by each task's own test suite using the direct `harbor` package (`pip install "actuator-train[cuda,rl,harbor]"`):
 
 ```bash
-pip install "actuator-train[cuda,rl,harbor]"
 actuator train harbor:terminal-bench-sample --model Qwen/Qwen3-8B --gpus 2 --out runs/harbor-agent
 ```
 
-Container timeouts and transient failures are isolated per episode so a single bad container never crashes a multi-hour run. See [rl/grpo-harbor-coding-agent.yaml](../recipes/catalog/rl/grpo-harbor-coding-agent.yaml).
+Before running each task's verifier, Actuator scrubs planted hooks (such as `conftest.py`, `sitecustomize.py`, `.pth`, and git hooks) inside the task workspace and guarantees container teardown on normal exit, `Ctrl-C`, or `SIGTERM`. See [rl/grpo-harbor-coding-agent.yaml](../recipes/catalog/rl/grpo-harbor-coding-agent.yaml).
+
+### External Agent Exact-Token Proxy (`transform.external_agent`)
+
+Train your own external coding agent (such as `mini-swe-agent` or a custom script) directly on a folder of `task.md` tasks (each with `verifier/test.sh`):
+
+```yaml
+transform:
+  kind: grpo
+  external_agent:
+    tasks: example:agent-tasks            # or path/to/your/task-md-folder
+    command: python -m actuator.examples.simple_agent
+    timeout: 120
+```
+
+Each episode runs your agent command inside a bubblewrap sandbox (Linux) with `OPENAI_BASE_URL` and `OPENAI_API_KEY` pointed at Actuator's loopback exact-token proxy in front of the run's async vLLM server (`2+ GPUs`, `bf16`, `vllm_mode: async`). The proxy captures engine-native `prompt_token_ids`, `completion_token_ids`, and per-token logprobs, validates prefix extension across turns, scrubs planted hooks before `verifier/test.sh` runs, and writes finished episodes to `<run>/rollouts.jsonl` (`benchflow.rollout-stream.v1`). See [rl/grpo-external-agent-proxy.yaml](../recipes/catalog/rl/grpo-external-agent-proxy.yaml).
+
+On this route the model itself is the agent: it runs shell commands in the container through TRL's own tool loop. To train a model for an existing agent harness instead (**Pi**, **OpenCode**, **Hermes** or **Codex**, which runs the tool loop itself), add `--harness NAME`; to improve the harness's instructions and skills with the model unchanged, or both in turns, see the [Agent Harnesses guide](harness.md). That route runs on **Linux with Docker 28 or newer** in an isolated offline relay sandbox (no internet or host access; cleanly refused on macOS and Windows in this release), screens tasks with verifier hygiene (including a bundled pre-screened seed pack for the default task set), and ends with a paired Verdict on held-back tasks.
 
 ---
 
-## 6. Rewards: Verifiers, Custom Python & LLM-as-a-Judge
+## 6. Pre-Flight Integrity Checks & Difficulty-Band Filtering
+
+### Check an Environment Before Spending GPU Time (`actuator env check`)
+
+```bash
+actuator env check env:python-exec --data train.jsonl --eval-data eval.jsonl
+```
+
+Runs four pre-flight controls before any weights download (also available inline in YAML via `pre_flight.check_env: true`):
+
+1. **Oracle check:** reference answers must score `1.0`.
+2. **Empty check:** empty/placeholder answers must score `0.0`.
+3. **Cheating probes (`--probes`, on by default):** tests `look`, `shadow-import`, and `write-reward` exploits against the scorer (`0.0` required; marked `NotApplicable` honestly on remote servers).
+4. **Train/eval leakage check:** when both `--data` and `--eval-data` are given, flags held-back items with high 8-gram overlap against training rows.
+
+Exits `0` (`Passed` or `Partly checked`) or `2` (`Can be gamed` or `Broken`).
+
+### Difficulty-Band Prompt Filtering (`actuator data filter` & `pre_flight.filter_pass_rate`)
+
+GRPO learns nothing from prompts the base model already solves 100% of the time or never solves (0%):
+
+```bash
+# Offline filtering (writes kept.jsonl and kept.jsonl.filter.json)
+actuator data filter prompts.jsonl \
+  --model Qwen/Qwen3-4B \
+  --reward env:math-verify \
+  --samples 8 \
+  --min-pass 0.125 \
+  --max-pass 0.875 \
+  --no-enable-thinking \
+  --out kept.jsonl
+```
+
+Pass `--env SPEC` to score through an environment or `--use-vllm` (with optional `--vllm-url`) for faster sampling. The sibling `<out>.filter.json` records `model_id`, `max_length`, `enable_thinking`, and the pass-count histogram; pre-run compatibility checks warn if you later train on a filtered file using a different base model or truncation budget. To filter automatically as a pre-flight stage inside a recipe, set `pre_flight.filter_pass_rate: [0.125, 0.875]` and `pre_flight.filter_samples: 8`.
+
+---
+
+## 7. Rewards, Composable Combinators & Deny-Only Veto Rubrics
 
 Actuator supports four composable reward sources (combine multiple with `name1=0.7,name2=0.3`):
 
 1. **Built-in / TRL verifiers:** `trl:accuracy_reward` (`math-verify`), `format-invariants`.
-2. **Environment rewards:** Automatic when using `env:*`, `vf:*`, or `harbor:*`.
-3. **First-class LLM-as-a-Judge (`judge:`):** Works with any OpenAI-compatible endpoint — local vLLM, local Ollama, or a cloud API key (`OPENAI_BASE_URL` / `OPENAI_API_KEY`) — with async retries, structured rubric parsing, and token/cost accounting:
+2. **Environment rewards:** Automatic when using `env:*`, `openenv:*`, `vf:*`, `harbor:*` (with or without `--harness`), or `transform.external_agent`.
+3. **First-class LLM-as-a-Judge (`judge:` / `rubric:`):** Works with any OpenAI-compatible endpoint — local vLLM, local Ollama, or a cloud API key (`OPENAI_BASE_URL` / `OPENAI_API_KEY`) — with async retries, structured multi-criteria `RubricJudge` parsing, and token/cost accounting:
 
 ```bash
 actuator train my-prompts.jsonl \
@@ -142,7 +241,6 @@ actuator train my-prompts.jsonl \
   --eval judge:openai/gpt-4o-mini \
   --out runs/rubric-rl
 ```
-
 4. **Custom Python function (`FILE.py:FUNCTION`):**
 
 ```python
@@ -159,13 +257,41 @@ def concise_json_reward(completions, **kwargs) -> list[float]:
     return scores
 ```
 
-```bash
-actuator train prompts.jsonl --reward rewards.py:concise_json_reward
+### Deny-Only Veto Rubrics (`rubric_mode: veto`)
+
+To prevent reward hacking when pairing unit tests with an AI judge, set `transform.rubric_mode: veto` (`--rubric-mode veto`) with a `reward_combinator` (`gate`, `sequential`, or `weighted_sum`):
+
+```yaml
+transform:
+  kind: grpo
+  environment: env:python-exec
+  rubric_mode: veto
+  reward_combinator:
+    mode: gate
+    primary: env:python-exec
+    threshold: 0.5
+    veto_rubric: "judge:openai/gpt-4o-mini?rubric=Reject hardcoded answers or test shortcuts as a blocker."
 ```
+
+A solution that fails the deterministic check scores `0.0` without calling the judge; a passing solution is reviewed by the judge, which can lower or zero its score (blocking shortcuts) and can **never** raise it above what the deterministic check awarded. Pre-run compatibility checks refuse `rubric_mode: veto` unless a deterministic verifier is present. See [rl/grpo-coding-judge-veto.yaml](../recipes/catalog/rl/grpo-coding-judge-veto.yaml).
 
 ---
 
-## 7. Optional RL Stability & KL Control
+## 8. Shortcut Watch, Integrity Audit & Zero-GPU `--regrade`
+
+- **Online shortcut watch:** Both single-GPU and async GRPO trainers monitor scored training answers for sudden pass-rate spikes, ultra-short passing answers, and zero-diff passes, logging warnings in the run console and sealing summaries into `receipt.json`.
+- **Post-eval integrity audit (`eval.integrity_audit: true`):** Audits held-out trajectories for planted hooks, reward-file writes, test tampering, ultra-short passes, and zero-diff passes, sealing `Checked`, `VectorExposed`, or `AgentViolation` into `receipt.json` (surfaced in `actuator explain` and the Studio Verdict).
+- **Zero-GPU re-scoring (`actuator eval RUN --regrade`):** Held-out generations are saved with the run so you can re-score both original and trained answers under a stricter verifier, a new rubric, or a subgroup column without loading any model or touching a GPU:
+
+```bash
+actuator eval runs/my-rl-run --regrade --verifier env:math-verify --group-col eval_name
+```
+
+Per-subgroup paired statistics (`eval_name` by default) are printed alongside the overall Verdict and recorded in the report.
+
+---
+
+## 9. Optional RL Stability & KL Control
 
 Enable Actuator's optional ML-native RL controls in YAML to stabilize long GRPO runs and prevent policy drift:
 

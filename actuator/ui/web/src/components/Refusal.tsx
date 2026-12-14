@@ -4,11 +4,11 @@
 import type { ReactNode } from "react";
 import { ApiError } from "../api";
 import { useApp } from "../context";
-import { draftFromJob, emptyDraft, keyFlag, withRemedy } from "../draft";
+import { draftFromJob, keyFlag, withRemedy } from "../draft";
 import { BIND, optionForFlag, optionLabel, optionMap, showValue } from "../settings";
 import { errorText, stripPaths } from "../strings";
-import type { AddonInfo, JobSummary, RefusalRecord, RemedyItem, TrainOption, ValidateResponse } from "../types";
-import { compatNotes, compatRefusal } from "../compat";
+import type { AddonInfo, CompatFinding, JobSummary, RefusalRecord, RemedyItem, TrainOption, ValidateResponse } from "../types";
+import { compatNotes, compatRefusal, findingSays } from "../compat";
 import { installLabel } from "./AddonSheet";
 import { IconCheck } from "./Icons";
 
@@ -50,6 +50,7 @@ const CAUSES: Record<string, string> = {
   addon_missing: "a required add-on is not installed",
   runtime_failed: "the step failed while running",
   in_use: "another run still uses its files",
+  incompatible: "these choices don't work together",
 };
 
 /** The command the core names for signing in to Hugging Face; the app signs in from Settings. */
@@ -81,7 +82,7 @@ export function refusalTitle(record: RefusalRecord, where: Where): string {
  * compatibility finding (`compatRefusal`), else `message`. */
 function refusalSentence(record: RefusalRecord): string {
   const said = record.plain || compatRefusal(record)?.plain || record.message || record.reason || "";
-  return stripPaths(said.trim());
+  return stripPaths(said.replace(/\bValue error,\s*/g, "").trim());
 }
 
 /** A remedy that changes what is being set up, in the design's words; null for one the screens
@@ -91,7 +92,10 @@ function remedyLabel(remedy: RemedyItem, options: TrainOption[] | null): string 
   if (entries.length === 1 && typeof entries[0][1] === "boolean") {
     const [key, value] = entries[0];
     const opt = optionForFlag(options, keyFlag(key)) ?? optionMap(options).get(key) ?? null;
-    if (opt?.type === "switch") return `Turn ${value ? "On" : "Off"} ${titleCase(optionLabel(opt))}`;
+    if (opt?.type === "switch") {
+      if (typeof remedy.label === "string" && remedy.label.trim()) return remedy.label.trim();
+      return `Turn ${value ? "On" : "Off"} ${titleCase(optionLabel(opt))}`;
+    }
   }
   if (remedy.choose === "model") return "Choose Another Model";
   if (remedy.choose === "data") return "Choose Other Examples";
@@ -99,11 +103,22 @@ function remedyLabel(remedy: RemedyItem, options: TrainOption[] | null): string 
   if (remedy.recipe) return `Use ${remedy.recipe.split(/[-_]+/).map((w) => (w ? w[0].toUpperCase() + w.slice(1) : w)).join(" ")}`;
   if (remedy.set) {
     const listed = optionMap(options);
-    const parts = Object.entries(remedy.set).map(([key, value]) => {
+    const resolved: [TrainOption, unknown][] = [];
+    for (const [key, value] of Object.entries(remedy.set)) {
       const opt = optionForFlag(options, keyFlag(key)) ?? listed.get(key) ?? null;
-      return opt ? `${optionLabel(opt)} to ${showValue(value)}` : null;
-    });
-    return parts.length > 0 && parts.every(Boolean) ? `Set ${parts.join(", ")}` : null;
+      if (!opt) return null;
+      resolved.push([opt, value]);
+    }
+    if (resolved.length === 0) return null;
+    if (typeof remedy.label === "string" && remedy.label.trim()) return remedy.label.trim();
+    if (resolved.every(([, value]) => value !== null && value !== undefined)) {
+      return `Set ${resolved.map(([opt, value]) => `${optionLabel(opt)} to ${showValue(value)}`).join(", ")}`;
+    }
+    return resolved
+      .map(([opt, value]) =>
+        value === null || value === undefined ? `Clear ${optionLabel(opt)}` : `Set ${optionLabel(opt)} to ${showValue(value)}`,
+      )
+      .join(", ");
   }
   return null;
 }
@@ -231,6 +246,45 @@ export function Refusal({ record, where, act, retry, labelFor, children }: Refus
   );
 }
 
+/** A finding's sentence for a person: its `plain` sentence, else the screens' words by `code`,
+ * else the command line's `message`. */
+export function compatSentence(finding: CompatFinding): string {
+  const said = finding.plain || (typeof finding.code === "string" ? findingSays(finding) : finding.message) || "";
+  return stripPaths(said.trim());
+}
+
+/** A finding said as one quiet line among the plan's notes: a change Actuator makes to the run
+ * by itself, with nothing for the person to do. */
+export function compatQuiet(finding: CompatFinding): boolean {
+  return finding.state !== "degraded" && finding.state !== "incompatible" && !(finding.remedies && finding.remedies.length > 0);
+}
+
+/** A finding a person should weigh (`compatibility.findings`, not {@link compatQuiet}): its
+ * sentence in a warning, and each of its remedies as the one button that applies it, as a
+ * refusal's are. */
+export function CompatWarning({ finding, act }: { finding: CompatFinding; act?: (remedy: RemedyItem) => (() => void) | null }) {
+  const { options } = useApp();
+  const sentence = compatSentence(finding);
+  if (!sentence) return null;
+  const actions: ReactNode[] = [];
+  (finding.remedies || []).forEach((remedy, i) => {
+    const label = remedyLabel(remedy, options);
+    const run = label && act ? act(remedy) : null;
+    if (label && run)
+      actions.push(
+        <button key={i} type="button" className="btn btn-sm" onClick={run}>
+          {label}
+        </button>,
+      );
+  });
+  return (
+    <div className="banner banner-warn" role="status">
+      {sentence}
+      {actions.length > 0 && <div className="refusal-actions">{actions}</div>}
+    </div>
+  );
+}
+
 /** Focus the field a remedy names once it is on the page: Setup draws some fields (how answers
  * are scored) only after it has read the examples again, so it is looked for a few seconds. */
 export function focusWhenShown(id: string, within = 3000): void {
@@ -284,8 +338,8 @@ export function useRunRemedies(job: JobSummary): (remedy: RemedyItem) => (() => 
     if (remedy.choose === "reward")
       return listed.has(BIND.reward) ? () => (trainAgain(job), focusWhenShown("setup-reward")) : null;
     // Offered only where it changes the run's own setup (turning off a switch it had on counts).
-    const own = draftFromJob(job, options).values;
-    if (JSON.stringify(withRemedy({ ...emptyDraft(), values: own }, remedy, options, null).values) === JSON.stringify(own)) return null;
+    const before = draftFromJob(job, options);
+    if (JSON.stringify(withRemedy(before, remedy, options, null).values) === JSON.stringify(before.values)) return null;
     return () => trainAgain(job, (d) => withRemedy(d, remedy, options, null));
   };
 }
@@ -306,14 +360,21 @@ export function Failure({ error, where, act, retry }: { error: unknown; where: W
  * other problem the check found listed under it. */
 export function RecipeCheck({ result }: { result: ValidateResponse }) {
   if (result.ok) {
-    // What its blocks' check found that does not stop it, in the screens' words, then the rest.
-    const notes = [...compatNotes(result.compatibility), ...result.warnings.map(stripPaths)];
+    // How its choices go together, in the same plain words the preview gives, then the rest, each once.
+    const compatLines = (result.compatibility?.findings ?? [])
+      .filter((f) => !f.blocking && !f.blocks_run && f.state !== "compatible" && f.level !== "compatible")
+      .map(compatSentence);
+    const lines = [
+      ...compatLines,
+      ...compatNotes(result.compatibility),
+      ...result.warnings.map(stripPaths),
+    ].filter((line, i, all) => line && all.indexOf(line) === i);
     return (
       <div className="banner banner-good" role="status">
         The recipe is valid.
-        {notes.length > 0 && (
+        {lines.length > 0 && (
           <ul>
-            {notes.map((w) => (
+            {lines.map((w) => (
               <li key={w}>{w}</li>
             ))}
           </ul>

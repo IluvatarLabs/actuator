@@ -25,6 +25,7 @@ never by importing torch here.
 from __future__ import annotations
 
 import math
+import os
 import re
 import textwrap
 from collections.abc import Callable, Mapping, Sequence
@@ -93,8 +94,11 @@ __all__ = [
     "settings",
 ]
 
+_SELF_DISTILL_ALIASES = frozenset({"self-distill", "self_distill", "sdft", "opsd"})
 _GOAL_MAP = {**GOAL_KINDS, "simpo": "simpo", "circuit-breaker": "circuit_breaker", "es": "es"}
-GOALS = ("auto", *GOAL_KINDS, "simpo", "circuit-breaker")  # --goal: auto, or a goal the data step's one table names
+GOALS = tuple(
+    dict.fromkeys(("auto", *GOAL_KINDS, "simpo", "circuit-breaker", "es", "self-distill", "sdft", "opsd"))
+)  # --goal: auto, data step goals, self-distillation, simpo, es, circuit-breaker
 _CIRCUIT_BREAKER_STEPS = 80
 _CIRCUIT_BREAKER_STEPS_WHY = "80 optimizer steps for LoRA Circuit Breaker representation rerouting"
 _ES_STEPS = 100
@@ -152,6 +156,11 @@ _PREFERENCE_BEST_PASSES = 2
 _TRL_PASSES_WHY = "3 passes for {kind} (standard GRPO budget)"
 _TASK_SET_STEPS = 50
 _TASK_SET_STEPS_WHY = "50 optimizer steps for interactive RL environment episodes"
+_HARNESS_CONTEXT_LARGE = 16384
+_HARNESS_CONTEXT_SMALL = 8192
+_HARNESS_LARGE_CARD_GIB = 20.0
+_COOPT_MODES = ("off", "alternating")
+_HARNESS_OPT_ENGINES = ("gepa", "skillopt")
 _TASK_SET_PLAY: dict[str, tuple[Any, str]] = {
     "training.max_length": (2048, "room for multi-turn tool calls and answers"),
     "training.enable_thinking": (False, "direct tool-calling turns without hidden reasoning"),
@@ -171,7 +180,7 @@ _OFF_MLX_PLAIN = (
 Note = tuple[str, str]
 """A note for the short account: the command line's sentence, then the app's, which names no
 flag, command or library (``compile_train``'s ``notices``)."""
-_MANAGED_ENV_PREFIXES = ("env:", "vf:")
+_MANAGED_ENV_PREFIXES = ("env:", "vf:", "openenv:")
 """The start of the short account's note where ``train`` writes TRL on an Apple Silicon Mac in
 place of the mlx engine (``compile_train``'s ``notices``); the reason and what to do follow."""
 # The refusals a non-technical user can reach through `actuator train`, in plain words.
@@ -187,9 +196,11 @@ _PLAIN_SHAPE = {
 _PLAIN_GOAL = {
     "sft": "learning from examples",
     "preference": "learning from preference pairs",
+    "simpo": "learning from preference pairs without a reference model",
     "distill": "learning from a teacher model",
+    "self-distill": "learning from hints in your examples",
     "reward": "learning to score answers (a reward model)",
-    "es": "Evolution Strategies (backprop-free RL)",
+    "es": "Evolution Strategies (ES)",
     "circuit-breaker": "hardening safety guardrails (circuit breaker)",
 }
 GOAL_WORDS = {"auto": "chosen from your examples", **_PLAIN_GOAL}
@@ -209,6 +220,13 @@ def compile_train(
     vllm_unavailable: Callable[[], str | None],
     notices: list[Note] | None = None,
     split_counts: dict[str, int] | None = None,
+    harness: str | None = None,
+    coopt: str | None = None,
+    harness_opt: str | None = None,
+    guard: bool | None = None,
+    efficiency_shaping: bool | None = None,
+    reflection_model: str | None = None,
+    reflection_api_base: str | None = None,
 ) -> tuple[dict[str, Any], list[str], Path]:
     """``(recipe document, one comment per default, the training split as written)``.
 
@@ -233,7 +251,8 @@ def compile_train(
     ``vllm_unavailable()`` why this
     machine cannot run vLLM, or ``None``. ``train`` never chooses the unsloth engine: a typed
     ``--engine unsloth`` is written as typed and checked with every other lever by the
-    appliance's ``refuse_unavailable``. Where ``train`` chooses the
+    appliance's ``refuse_unavailable``, its vLLM asked of the environment Unsloth trains in
+    (``adapters/trl/unsloth.vllm_problem``). Where ``train`` chooses the
     mlx engine, the engine is then asked about the document itself (``mlx_unavailable(recipe)``)
     and, where it would refuse it, ``training.engine: trl`` is written with its reason; a model
     with vision or audio parts is refused there instead (``adapters/mlx.parts_refusal``), with
@@ -262,15 +281,80 @@ def compile_train(
     own (a managed environment).
     """
     raw_method = getattr(args, "method", None)
-    effective_goal = args.goal
+    raw_goal = getattr(args, "goal", "auto") or "auto"
+    effective_goal = raw_goal
     if raw_method:
         norm_method = str(raw_method).strip().lower()
-        if args.goal not in ("auto", norm_method):
+        if raw_goal not in ("auto", norm_method):
             raise ActuatorRefusal(
-                f"--goal {args.goal} conflicts with --method {raw_method}: pass one of them. "
+                f"--goal {raw_goal} conflicts with --method {raw_method}: pass one of them. "
                 f"Nothing was written."
             )
         effective_goal = norm_method
+        raw_goal = effective_goal
+    is_self_distill = effective_goal in _SELF_DISTILL_ALIASES
+    raw_harness = harness if harness is not None else getattr(args, "harness", None)
+    eff_harness = str(raw_harness).strip() if raw_harness is not None and str(raw_harness).strip() else None
+    raw_coopt = coopt if coopt is not None else getattr(args, "coopt", None)
+    eff_coopt = str(raw_coopt).strip().lower() if raw_coopt is not None and str(raw_coopt).strip() else "off"
+    if eff_coopt not in _COOPT_MODES:
+        raise ActuatorRefusal(
+            f"--coopt {raw_coopt!r} is not supported; choose one of {', '.join(_COOPT_MODES)}. "
+            f"Nothing was written."
+        )
+    raw_hopt = harness_opt if harness_opt is not None else getattr(args, "harness_opt", None)
+    eff_harness_opt = (
+        str(raw_hopt).strip().lower() if raw_hopt is not None and str(raw_hopt).strip() else None
+    )
+    if eff_harness_opt is not None and eff_harness_opt not in _HARNESS_OPT_ENGINES:
+        raise ActuatorRefusal(
+            f"--harness-opt {raw_hopt!r} is not supported; choose one of "
+            f"{', '.join(_HARNESS_OPT_ENGINES)}. Nothing was written."
+        )
+    eff_guard = bool(guard if guard is not None else getattr(args, "guard", False))
+    eff_efficiency_shaping = bool(
+        efficiency_shaping
+        if efficiency_shaping is not None
+        else getattr(args, "efficiency_shaping", False)
+    )
+    raw_refl_model = (
+        reflection_model
+        if reflection_model is not None
+        else getattr(args, "reflection_model", None)
+    )
+    eff_reflection_model = (
+        str(raw_refl_model).strip()
+        if raw_refl_model is not None and str(raw_refl_model).strip()
+        else None
+    )
+    raw_refl_base = (
+        reflection_api_base
+        if reflection_api_base is not None
+        else getattr(args, "reflection_api_base", None)
+    )
+    eff_reflection_api_base = (
+        str(raw_refl_base).strip()
+        if raw_refl_base is not None and str(raw_refl_base).strip()
+        else None
+    )
+    wants_harness_pipeline = eff_coopt == "alternating" or eff_harness_opt is not None
+    if wants_harness_pipeline and eff_harness is None:
+        flag = "--coopt alternating" if eff_coopt == "alternating" else f"--harness-opt {eff_harness_opt}"
+        raise ActuatorRefusal(
+            f"{flag} requires naming the external agent harness with --harness NAME "
+            f"(for example --harness pi). Nothing was written."
+        )
+    if eff_harness is not None:
+        # Every harness route runs agent tasks in containers: refused before anything is read
+        # where Actuator does not run them (the one platform rule).
+        from actuator.harness.contracts import container_runs_refusal
+        from actuator.recipes.stages import AGENT_TASKS_PLATFORM_CODE
+
+        platform_reason = container_runs_refusal()
+        if platform_reason is not None:
+            raise ActuatorRefusal(
+                f"{platform_reason} Nothing was written.", code=AGENT_TASKS_PLATFORM_CODE
+            )
     head: list[str] = []
     typed = named.typed(args)  # the recipe keys the user typed: they replace what follows
     typed_distill_teacher = typed.get("training.distill_teacher")
@@ -281,15 +365,62 @@ def compile_train(
                 f"{typed_distill_teacher!r}: pass one of them. Nothing was written."
             )
     raw_teacher = args.teacher if args.teacher is not None else typed_distill_teacher
-    if (effective_goal == "distill") != bool(raw_teacher):
-        flag_name = "--distill-teacher" if typed_distill_teacher is not None else "--teacher"
+    if is_self_distill and raw_teacher:
         raise ActuatorRefusal(
-            f"--goal {effective_goal} with{'' if raw_teacher else 'out'} {flag_name}: "
-            f"--teacher / --distill-teacher is required by --goal distill and used by nothing "
-            f"else. Distillation trains toward a frozen teacher (pass --distill-teacher self "
-            f"to distill from the frozen base model). Nothing was written."
+            f"--goal {raw_goal} with --teacher: self-distillation uses the model's own weights "
+            f"in memory (--teacher-model-kind base|ema|live) rather than an external --teacher. "
+            f"Leave out --teacher, or use --goal distill with --teacher. Nothing was written.",
+            code="incompatible",
+            facts={
+                "rules": ["self_distill_external_teacher_conflict"],
+                "plain": (
+                    "Learning from hints uses the model as its own teacher, so it cannot also "
+                    "take a separate teacher model. Remove the teacher model, or switch the goal "
+                    "to learning from a teacher."
+                ),
+            },
+            remedies=(
+                {"set": {"teacher": None}, "label": "Remove the teacher model"},
+                {"set": {"goal": "distill"}, "label": "Learn from a teacher model"},
+            ),
+        )
+    if effective_goal == "distill" and not raw_teacher:
+        raise ActuatorRefusal(
+            "--goal distill without --teacher: --teacher / --distill-teacher is required by "
+            "--goal distill. Distillation trains toward a frozen teacher (pass --distill-teacher "
+            "self to distill from the frozen base model). Nothing was written."
+        )
+    if typed_distill_teacher is not None and effective_goal != "distill":
+        raise ActuatorRefusal(
+            f"--goal {effective_goal} with --distill-teacher: --distill-teacher is required by "
+            f"--goal distill and used by nothing else. Distillation trains toward a frozen teacher "
+            f"(pass --distill-teacher self to distill from the frozen base model). Nothing was written."
+        )
+    if args.teacher and effective_goal not in ("distill", "auto"):
+        raise ActuatorRefusal(
+            f"--goal {effective_goal} with --teacher: --teacher is used with --goal distill (learn "
+            f"from the teacher's answers), or on prompts alone (--goal auto, which trains GRPO) "
+            f"together with --teacher-weight, for GRPO guided by the teacher. Nothing was written."
+        )
+    raw_weight = getattr(args, "teacher_weight", None)
+    if raw_weight is not None and not (
+        isinstance(raw_weight, (int, float))
+        and not isinstance(raw_weight, bool)
+        and math.isfinite(float(raw_weight))
+        and float(raw_weight) > 0
+    ):
+        raise ActuatorRefusal(
+            f"--teacher-weight {raw_weight}: the teacher's weight must be a number above 0 (for "
+            f"example 0.1). Nothing was written."
         )
     self_teacher = isinstance(raw_teacher, str) and raw_teacher.strip().lower() == "self"
+    if typed.get("training.engine") == "unsloth":  # vLLM is asked of where Unsloth trains
+        from actuator.adapters.trl.unsloth import vllm_problem
+
+        vllm_here = vllm_unavailable
+
+        def vllm_unavailable() -> str | None:
+            return vllm_problem(vllm_here)
     gpus = int(getattr(args, "gpus", 1) or 1)
     machine = hardware.detect()
     apple = machine.kind == "mps"
@@ -509,9 +640,34 @@ def compile_train(
     if eval_mode == "fast" and is_pack(eval_spec):
         gate = f"--eval {eval_spec}"
         mac_lacks.append((mlx_cannot_check(eval_spec), gate, "leave out", gate))
+    # GRPO's scoring choices the Mac engine does not make (pipeline.mac_cannot, as typed).
+    if getattr(args, "rubric_mode", None) == "veto":
+        mac_lacks.append(
+            ("let a judge only take points away", "--rubric-mode veto", "leave out", "--rubric-mode")
+        )
+    typed_norm = getattr(args, "reward_normalization", None)
+    if typed_norm not in (None, "group"):
+        mac_lacks.append(
+            (
+                "scale the rewards other than within each group",
+                f"--reward-normalization {typed_norm}",
+                "leave out",
+                "--reward-normalization",
+            )
+        )
+    if args.teacher and getattr(args, "teacher_weight", None) is not None:
+        mac_lacks.append(("take guidance from a teacher model", "--teacher", "leave out", "--teacher"))
     if mac_lacks and typed.get("training.engine") == "mlx":
         raise ActuatorRefusal(
             mlx_refusal(mac_lacks, engine="Leave out --engine mlx", ends="Nothing was written.")
+        )
+
+    if eff_harness is not None and typed.get("training.engine") == "mlx":
+        raise ActuatorRefusal(
+            f"--harness {eff_harness} cannot run with --engine mlx: the MLX engine does not "
+            "support external agent harness RL. Use frozen-weight --harness-opt gepa|skillopt "
+            "against a local server, or run weight training on an NVIDIA CUDA host. "
+            "Nothing was written."
         )
 
     env_flag = getattr(args, "environment", None)
@@ -519,15 +675,45 @@ def compile_train(
     managed_env: str | None = None
     if env_flag:
         managed_env = str(env_flag)
-    elif len(raw_data) == 1 and str(raw_data[0]).startswith(_MANAGED_ENV_PREFIXES):
+    elif len(raw_data) == 1 and (
+        str(raw_data[0]).startswith(_MANAGED_ENV_PREFIXES)
+        or (
+            (eff_harness is not None or wants_harness_pipeline)
+            and str(raw_data[0]).startswith(HARBOR)
+        )
+    ):
         managed_env = str(raw_data[0])
         raw_data = []
+    elif (eff_harness is not None or wants_harness_pipeline) and len(raw_data) == 1:
+        local_candidate = Path(str(raw_data[0])).expanduser()
+        if local_candidate.is_dir() and any(local_candidate.rglob("task.toml")):
+            managed_env = f"{HARBOR}{local_candidate.resolve()}"
+            raw_data = []
+
+    if eff_harness is not None or wants_harness_pipeline:
+        is_harbor_env = managed_env is not None and managed_env.startswith(HARBOR)
+        if not is_harbor_env:
+            active_flags = [
+                flag
+                for flag, on in (
+                    (f"--harness {eff_harness}", eff_harness is not None),
+                    (f"--coopt {eff_coopt}", eff_coopt == "alternating"),
+                    (f"--harness-opt {eff_harness_opt}", eff_harness_opt is not None),
+                )
+                if on
+            ]
+            shown_src = " and ".join(raw_data) if raw_data else str(managed_env or "<none>")
+            raise ActuatorRefusal(
+                f"{', '.join(active_flags)} requires a verifiable Harbor task dataset "
+                f"(harbor:<owner/repo> or a local directory containing task.toml folders), "
+                f"not {shown_src!r}. Nothing was written."
+            )
 
     data = [_example(spec) for spec in raw_data]
     shown = " and ".join(raw_data) if raw_data else str(managed_env or "safety-calibration")
     weights = _mix_weights(getattr(args, "mix_weights", None), len(data))
     columns = parse_columns(args.columns) if getattr(args, "columns", None) else None
-    goal = _GOAL_MAP.get(effective_goal)
+    goal = None if is_self_distill else _GOAL_MAP.get(effective_goal)
     locals_ = [local_dataset_path(spec) for spec in data]
     sources = [
         validate(local, columns=columns, prefer=None if goal == "circuit_breaker" else goal)
@@ -536,6 +722,12 @@ def compile_train(
         for spec, local in zip(data, locals_, strict=True)
     ]
     if managed_env is not None and not sources:
+        if is_self_distill:
+            raise ActuatorRefusal(
+                f"--goal {raw_goal} trains on a dataset of prompts with hints or references, "
+                f"not a standalone RL environment ({managed_env}). Pass a dataset with --goal "
+                f"self-distill, or use --goal auto for RL environments. Nothing was written."
+            )
         rows = Validated(path=Path(managed_env), sha256="", shape="tasks", rows=[])
         tasks = True
         images = False
@@ -580,10 +772,16 @@ def compile_train(
         images = any(source.images for source in sources)
         unused = tuple(dict.fromkeys(c for source in sources for c in source.unused_columns))
         kind = (
-            ("es" if goal == "es" else "grpo")
+            "self_distill"
+            if is_self_distill
+            else ("es" if goal == "es" else "grpo")
             if managed_env is not None
             else (goal or _AUTO.get(rows.shape, "sft"))
         )
+        if kind == "self_distill":  # what it learns from (adapters.trl.self_distill)
+            from actuator.adapters.trl.self_distill import ANSWER_COLUMNS, HINT_COLUMNS
+
+            unused = tuple(c for c in unused if c not in (*HINT_COLUMNS, *ANSWER_COLUMNS))
         trl_rows = (
             None
             if (kind == "es" and not images)
@@ -614,7 +812,14 @@ def compile_train(
             f"student's own answers (--distill-on-policy) requires prompt rows.{mapping} "
             f"Nothing was written."
         )
-    if (
+    if kind == "self_distill":
+        if rows.shape not in ("prompt-only", "messages", "prompt-completion"):
+            raise ActuatorRefusal(
+                f"Your data ({shown}) holds {_PLAIN_SHAPE[rows.shape]}, which --goal {raw_goal} "
+                f"cannot train on. Provide prompt, conversation, or prompt-completion rows with "
+                f"a hint or reference column.{mapping} Nothing was written."
+            )
+    elif (
         managed_env is None
         and kind != "circuit_breaker"
         and kind not in rows.methods
@@ -632,6 +837,54 @@ def compile_train(
         )
     if kind == "circuit_breaker" and eval_mode == "fast":
         safety_audit = True
+    teacher_weight = getattr(args, "teacher_weight", None)
+    teacher_model_kind_arg = getattr(args, "teacher_model_kind", None)
+    rubric_mode = getattr(args, "rubric_mode", None)
+    reward_normalization = getattr(args, "reward_normalization", None)
+    allow_high_lr = bool(getattr(args, "allow_high_lr", False))
+    if args.teacher and kind not in ("distill", "grpo"):
+        raise ActuatorRefusal(
+            f"--teacher is used with distillation (--goal distill) or with GRPO on prompts alone "
+            f"(--goal auto with --teacher-weight), and this data trains {kind}. Leave out "
+            f"--teacher, or pass --goal distill. Nothing was written."
+        )
+    if args.teacher and kind == "grpo" and teacher_weight is None:
+        # As 0.2.5: --teacher alone means learning from the teacher's answers, never a GRPO
+        # run that a teacher steers without the person choosing it (--teacher-weight).
+        raise ActuatorRefusal(
+            f"--teacher on prompts alone: your data ({shown}) trains GRPO, and --teacher alone "
+            f"is for learning from the teacher's answers (--goal distill). For GRPO guided by "
+            f"the teacher, also pass --teacher-weight (for example 0.1); otherwise leave out "
+            f"--teacher. Nothing was written."
+        )
+    if teacher_model_kind_arg is not None and kind != "self_distill":
+        raise ActuatorRefusal(
+            f"--teacher-model-kind {teacher_model_kind_arg} is only used with --goal self-distill "
+            f"(not {kind}). Leave out --teacher-model-kind or pass --goal self-distill. "
+            f"Nothing was written."
+        )
+    if teacher_weight is not None and kind != "grpo":
+        raise ActuatorRefusal(
+            f"--teacher-weight {teacher_weight} weighs GRPO's teacher guidance (--teacher on "
+            f"prompts with a reward), and this run trains {kind}. Leave out --teacher-weight. "
+            f"Nothing was written."
+        )
+    if kind == "grpo" and teacher_weight is not None and float(teacher_weight) > 0 and not args.teacher:
+        raise ActuatorRefusal(
+            f"--teacher-weight {teacher_weight} on GRPO requires --teacher <model> for "
+            f"advantage-level teacher guidance. Pass --teacher <model> or leave out "
+            f"--teacher-weight. Nothing was written."
+        )
+    if rubric_mode is not None and kind != "grpo":
+        raise ActuatorRefusal(
+            f"--rubric-mode {rubric_mode} is only used with GRPO runs (not {kind}). "
+            f"Leave out --rubric-mode. Nothing was written."
+        )
+    if reward_normalization is not None and kind != "grpo":
+        raise ActuatorRefusal(
+            f"--reward-normalization {reward_normalization} is only used with GRPO runs "
+            f"(not {kind}). Leave out --reward-normalization. Nothing was written."
+        )
     if images and kind != "sft":
         chose = "" if args.goal in ("auto", "sft") else f", not --goal {args.goal}"
         raise ActuatorRefusal(
@@ -642,6 +895,21 @@ def compile_train(
         raise ActuatorRefusal(
             f"Your rows ({shown}) have images: name a vision-language model with --model. "
             f"Nothing was written."
+        )
+    if (eff_harness is not None or eff_guard or eff_efficiency_shaping) and kind != "grpo":
+        flags = [
+            f
+            for f, on in (
+                (f"--harness {eff_harness}", eff_harness is not None),
+                ("--guard", eff_guard),
+                ("--efficiency-shaping", eff_efficiency_shaping),
+            )
+            if on
+        ]
+        raise ActuatorRefusal(
+            f"{', '.join(flags)} only apply to GRPO / interactive environment runs, and this "
+            f"run compiles to {kind!r}. Pass a harbor:/env:/vf: environment or prompt-only "
+            f"data with --reward. Nothing was written."
         )
     reward, picked = args.reward, None
     if tasks and managed_env is None and args.reward:
@@ -762,7 +1030,47 @@ def compile_train(
         if es_backend == "mlx" and not apple:
             raise ActuatorRefusal(
                 "--es-backend mlx requires an Apple Silicon Mac. Use --es-backend auto, vllm, or "
-                "torch. Nothing was written."
+                "torch. Nothing was written.",
+                code="hardware_unsupported",
+                facts={"backend": "mlx"},
+                remedies=({"set": {"es_backend": "auto"}},),
+            )
+        if es_backend == "vllm":
+            if no_cuda is not None:
+                fallback = (
+                    "auto, mlx, or torch" if apple else "auto or torch"
+                )
+                raise ActuatorRefusal(
+                    f"--es-backend vllm requires an NVIDIA CUDA GPU, and {no_cuda}. "
+                    f"Use --es-backend {fallback}. Nothing was written.",
+                    code="hardware_unsupported",
+                    facts={"backend": "vllm"},
+                    remedies=({"set": {"es_backend": "auto"}},),
+                )
+            why_vllm = vllm_unavailable()
+            if why_vllm is not None:
+                raise ActuatorRefusal(
+                    f"--es-backend vllm requires vLLM, which is not available here ({why_vllm}). "
+                    'Install vLLM (pip install "actuator-train[vllm]") or use --es-backend auto '
+                    "or torch. Nothing was written.",
+                    code="addon_missing",
+                    facts={"addon": "vllm"},
+                    remedies=({"addon": "vllm"}, {"set": {"es_backend": "auto"}}),
+                )
+        if (
+            es_population is not None
+            and not es_no_antithetic
+            and es_population >= 2
+            and es_population % 2 != 0
+        ):
+            raise ActuatorRefusal(
+                f"Population size must be an even number when antithetic mirrored pairs are on "
+                f"(got {es_population}). Choose an even number or turn off antithetic pairs "
+                f"(--es-no-antithetic). Nothing was written.",
+                remedies=(
+                    {"set": {"es_population": es_population + 1}},
+                    {"set": {"es_antithetic": False}},
+                ),
             )
         if not es_lora_flag:
             es_lora_flags = sorted(
@@ -881,8 +1189,12 @@ def compile_train(
     unpinned: list[Note] = []  # the short account's sentence for each model given without a pin
     teacher = (
         None
-        if (kind != "distill" or self_teacher)
-        else _model("teacher", str(raw_teacher), head, unpinned)
+        if (kind == "distill" and self_teacher)
+        else (
+            _model("teacher", str(raw_teacher), head, unpinned)
+            if raw_teacher and kind in ("distill", "grpo")
+            else None
+        )
     )
 
     seed = SPLIT_DEFAULTS["seed"]
@@ -942,7 +1254,10 @@ def compile_train(
     # answers by: the check has nothing to score, so no example is held back for it (rows are
     # held back only where they are judged), as a recipe's run decides (pipeline._unjudged).
     unjudged = (
-        on_policy and rows.shape == "prompt-only" and not reward and eval_mode != "none"
+        (on_policy or kind == "self_distill")
+        and rows.shape == "prompt-only"
+        and not reward
+        and eval_mode != "none"
     )
     if unjudged and typed_unseen is not None:
         raise ActuatorRefusal(
@@ -1054,6 +1369,19 @@ def compile_train(
             document["transform"]["environment"] = managed_env
         elif tasks:
             document["transform"]["environment"] = data[0]
+        if eff_harness is not None:
+            document["transform"]["harness"] = eff_harness
+            comments.append(
+                f"transform.harness={eff_harness}: external agent harness owning the tool loop"
+            )
+        if eff_guard:
+            document["transform"]["guard"] = True
+            comments.append("transform.guard=True: ATIF tool-call guard proxy enabled")
+        if eff_efficiency_shaping:
+            document["transform"]["efficiency_shaping"] = True
+            comments.append(
+                "transform.efficiency_shaping=True: success-gated tool-call efficiency shaping enabled"
+            )
         if reward:
             document["transform"]["reward"] = _reward(reward)
             if picked is not None:
@@ -1074,6 +1402,50 @@ def compile_train(
                 f"transform.temperature={temperature}: "
                 + ("on-policy sampling temperature" if on_policy else "logit distillation temperature")
             )
+        elif kind == "grpo" and teacher is not None:
+            document["transform"]["teacher_model"] = teacher
+            comments.append(
+                f"transform.teacher_model={teacher}: typed --teacher for GRPO advantage-level guidance"
+            )
+        if kind == "self_distill":
+            from actuator.adapters.trl.self_distill import DEFAULT_TEACHER
+
+            tmk = teacher_model_kind_arg or DEFAULT_TEACHER
+            document["transform"]["teacher_model_kind"] = tmk
+            comments.append(
+                f"transform.teacher_model_kind={tmk}: "
+                + (
+                    "typed --teacher-model-kind"
+                    if teacher_model_kind_arg is not None
+                    else "a moving average of the trained weights scores the answers beside the "
+                    "hint, the paper's teacher (base: the original weights; live: the trained "
+                    "weights themselves)"
+                )
+            )
+            document["transform"]["temperature"] = _ON_POLICY_TEMPERATURE
+            comments.append(
+                f"transform.temperature={_ON_POLICY_TEMPERATURE}: self-distillation sampling temperature"
+            )
+        if teacher_weight is not None:
+            document["transform"]["teacher_weight"] = float(teacher_weight)
+            comments.append(
+                f"transform.teacher_weight={float(teacher_weight)}: typed --teacher-weight"
+            )
+        if rubric_mode is not None:
+            document["transform"]["rubric_mode"] = rubric_mode
+            comments.append(f"transform.rubric_mode={rubric_mode}: typed --rubric-mode")
+        if reward_normalization is not None:
+            norm_val = "per_reward" if reward_normalization == "gdpo" else reward_normalization
+            document["transform"]["reward_normalization"] = norm_val
+            comments.append(
+                f"transform.reward_normalization={norm_val}: typed --reward-normalization"
+            )
+        if allow_high_lr:
+            document["pre_flight"] = {"allow_high_lr": True}
+            comments.append(
+                "pre_flight.allow_high_lr=True: typed --allow-high-lr override for QLoRA GRPO "
+                "learning-rate guard"
+            )
         engine = typed.get("training.engine")
         if "training.engine" not in typed:
             if refused is not None:
@@ -1086,7 +1458,9 @@ def compile_train(
                 engine = _engine(
                     kind, typed, comments, warned, apple=apple, no_cuda=no_cuda,
                     trl_rows=trl_rows or (
-                        "--es-lora (param_space: lora) runs on the PyTorch backend rather than MLX"
+                        "external agent harness runs require CUDA / TRL rather than mlx-lm"
+                        if eff_harness is not None
+                        else "--es-lora (param_space: lora) runs on the PyTorch backend rather than MLX"
                         if (kind == "es" and use_lora)
                         else f"--es-backend {es_backend} selects the {es_backend} rollout backend instead of MLX"
                         if (kind == "es" and es_backend in ("torch", "vllm"))
@@ -1230,7 +1604,13 @@ def compile_train(
                 liger=False, bitsandbytes=True, padding_free=False, model=model, engine=engine
             )
 
-        available["quantization"] = available["training.optim"] = bitsandbytes
+        available["quantization"] = bitsandbytes
+        available["training.optim"] = lambda: (
+            "--fsdp-offload shares weights as PyTorch DTensors (FSDP2), which bitsandbytes "
+            "8-bit/paged optimizers do not support"
+            if getattr(args, "fsdp_offload", False)
+            else bitsandbytes()
+        )
         if on_policy:  # first, so the levers below are asked of on-policy distillation
             _put(document, "training.distill_on_policy", True)
         mine = dict(composed)
@@ -1256,14 +1636,39 @@ def compile_train(
                 "transform.reward": f"{picked[0]}: {picked[1]}"
             }
         if tasks and kind == "grpo":
-            _play_tasks(document, comments, typed, mine)
-        _fit_vllm(document, comments, typed, machine, gpus)
+            _play_tasks(
+                document,
+                comments,
+                typed,
+                mine,
+                harness=eff_harness,
+                machine=machine,
+                gpus=gpus,
+            )
         offload = bool(getattr(args, "fsdp_offload", False))
+        defer_colocated_vllm = (
+            fit
+            and gpus == 2
+            and kind == "grpo"
+            and eff_harness is not None
+            and bool(document.get("training", {}).get("use_vllm"))
+            and not ({"training.use_vllm", "training.vllm_mode"} & set(typed))
+            and hardware.vllm_fits(
+                machine,
+                {**document, "training": {**document["training"], "vllm_mode": "async"}},
+                processes=1,
+            )
+            is None
+        )
+        if not defer_colocated_vllm:
+            _fit_vllm(document, comments, typed, machine, gpus)
         if fit:
             _fit_two_gpus(
                 document, comments, typed, machine, gpus, kind=kind, engine=engine,
                 offload=offload, out=out, strict_eval=strict_eval,
             )
+        if defer_colocated_vllm and document.get("training", {}).get("vllm_mode") != "async":
+            _fit_vllm(document, comments, typed, machine, gpus)
         mode = "vllm_importance_sampling_mode"
         if document.get("training", {}).get("vllm_mode") == "async" and mode not in (
             document.get("trainer_args") or {}
@@ -1521,7 +1926,27 @@ def compile_train(
     if split_counts is not None and sources:
         split_counts.update({part: len(rows_in) for part, rows_in in split_[1].items()})
     args.gpus = _processes(document, gpus, typed=typed)
-    return document, model_notes + head + comments, result_dataset_path
+    all_comments = model_notes + head + comments
+    # Training the model in a harness is judged like the catalog's recipe for it: tasks held
+    # back before training, both models scored on them, one paired verdict. --no-eval keeps the
+    # one-stage run, which holds nothing back.
+    if wants_harness_pipeline or (eff_harness is not None and eval_mode != "none"):
+        assert eff_harness is not None
+        pipeline_doc, pipe_comments = _synthesize_harness_pipeline(
+            document,
+            dataset_spec=managed_env
+            or str(document["transform"].get("environment") or document["transform"].get("dataset") or shown),
+            harness=eff_harness,
+            coopt=eff_coopt,
+            harness_opt=eff_harness_opt,
+            guard=eff_guard,
+            efficiency_shaping=eff_efficiency_shaping,
+            reflection_model=eff_reflection_model,
+            reflection_api_base=eff_reflection_api_base,
+            out=out,
+        )
+        return pipeline_doc, all_comments + pipe_comments, result_dataset_path
+    return document, all_comments, result_dataset_path
 
 
 _KEY = re.compile(r"[A-Za-z_][\w.]*")
@@ -2029,7 +2454,9 @@ def _fit_two_gpus(
         "the unsloth engine generates with vLLM inside its training process"
         if engine == "unsloth"
         else "a container task set's episodes are played as each batch is generated"
-        if isinstance(env_spec, str) and env_spec.startswith(HARBOR)
+        if isinstance(env_spec, str)
+        and env_spec.startswith(HARBOR)
+        and not document["transform"].get("harness")
         else "trainer_args.vllm_importance_sampling_correction is off, which async needs"
         if correction is not None and not correction
         else f"trainer_args.loss_type is {loss_type!r}, which async does not run"
@@ -2414,17 +2841,41 @@ def _floor_batch(
     warned.append((said, said[0].upper() + said[1:] + "."))
 
 
+def _harness_default_max_length(machine: Any, gpus: int) -> tuple[int, str]:
+    """Sensible default context window for harness RL: 16384 on 24 GB+ GPUs, 8192 on smaller cards."""
+    cards = hardware.training_cards(machine, gpus) if getattr(machine, "kind", None) == "cuda" else []
+    known = [float(c) for c in cards if c is not None]
+    if known and min(known) < _HARNESS_LARGE_CARD_GIB:
+        return (
+            _HARNESS_CONTEXT_SMALL,
+            f"harness multi-turn context window fitted for {min(known):.0f} GiB GPU",
+        )
+    return (
+        _HARNESS_CONTEXT_LARGE,
+        "harness multi-turn context window for 24 GB+ GPUs",
+    )
+
+
 def _play_tasks(
     document: dict[str, Any],
     comments: list[str],
     typed: dict[str, Any],
     composed: dict[str, tuple[Any, str]],
+    *,
+    harness: str | None = None,
+    machine: Any = None,
+    gpus: int = 1,
 ) -> None:
     """How a container task set's tasks are played (:data:`_TASK_SET_PLAY`), each key written
     where the user typed none (a typed ``trainer_args`` mapping keeps its own keys, and this one
     is added beside them) and no named recipe set it, with its source; the default it replaces
     (``training.max_length``'s) loses its comment."""
-    for key, (value, source) in _TASK_SET_PLAY.items():
+    play = dict(_TASK_SET_PLAY)
+    if harness is not None:
+        play["training.max_length"] = _harness_default_max_length(machine, gpus)
+        # External agent harness owns multi-turn tool iterations rather than TRL's built-in loop.
+        play.pop("trainer_args.max_tool_calling_iterations", None)
+    for key, (value, source) in play.items():
         mapping, _, leaf = key.partition(".")
         if mapping == "trainer_args":
             named_keys = composed.get(mapping, ({},))[0] or {}
@@ -2437,6 +2888,356 @@ def _play_tasks(
             _put(document, key, value)
         comments[:] = [c for c in comments if not c.startswith(f"{key}=")]
         comments.append(f"{key}={value}: {_TASK_SET_PLAY_WHY.format(source=source)}")
+
+
+def _arrange_harness_vllm(step_config: dict[str, Any], step_recipe: dict[str, Any]) -> None:
+    """The vLLM arrangement of the catalog recipe for the same machine, written into a
+    harness-training step (``harness_adapter`` or ``coopt``): two GPUs with vLLM's server on the
+    second (``vllm_mode: async``) share that server (``shared_vllm_async``); one GPU shares one
+    server that sleeps while the adapter trains (``sleep_wake_1gpu``, which generates through
+    it: ``vllm_mode: server``). With no vLLM (it does not fit), the step trains as the
+    one-stage run would."""
+    training = dict(step_recipe.get("training") or {})
+    if training.get("vllm_mode") == "async":
+        step_config["execution_mode"] = "shared_vllm_async"
+    elif training.get("use_vllm"):
+        step_config["execution_mode"] = "sleep_wake_1gpu"
+        step_config["vllm_sleep_level"] = 1
+        training["vllm_mode"] = "server"
+        step_recipe["training"] = training
+
+
+def _synthesize_harness_pipeline(
+    document: Mapping[str, Any],
+    *,
+    dataset_spec: str,
+    harness: str,
+    coopt: str,
+    harness_opt: str | None,
+    guard: bool,
+    efficiency_shaping: bool,
+    reflection_model: str | None = None,
+    reflection_api_base: str | None = None,
+    out: Path,
+) -> tuple[dict[str, Any], list[str]]:
+    """Synthesize a modular ``PipelineRecipe`` dict for ``--coopt alternating``, ``--harness-opt``,
+    or ``--harness`` alone (the model trained in the harness, judged on held-back tasks: hygiene,
+    qualify, ``harness_adapter``, ``eval_harness``, bundle, as the catalog's
+    ``harness-adapter-local-1gpu`` / ``-multi-2gpu`` recipes run it)."""
+    seed = int((document.get("run") or {}).get("seed", 42))
+    model = str(document.get("model") or "")
+    sandbox = "docker" if dataset_spec.startswith(HARBOR) else "local"
+    pipe_comments: list[str] = []
+    eff_refl = (reflection_model or os.environ.get("ACTUATOR_REFLECTION_MODEL") or "").strip() or None
+    eff_refl_base = (
+        reflection_api_base or os.environ.get("ACTUATOR_REFLECTION_BASE_URL") or ""
+    ).strip() or None
+    # The weight-training step's own recipe: the run's, judged by the pipeline (eval_harness)
+    # rather than by the one-stage check, and saved as an adapter.
+    step_recipe = {
+        k: v
+        for k, v in document.items()
+        if k
+        not in (
+            "run",
+            "model",
+            "report",
+            "eval_mode",
+            "strict_gate",
+            "export_mode",
+            "canary",
+            "judge",
+            "preserve",
+            "named_recipes",
+        )
+    }
+    step_recipe["eval_mode"] = "none"
+    step_recipe["strict_gate"] = False
+    step_recipe["preserve"] = []
+    step_recipe["export_mode"] = "adapter"
+    hygiene_step: dict[str, Any] = {
+        "id": "hygiene",
+        "kind": "verifier_hygiene",
+        "config": {
+            "dataset": dataset_spec,
+            "sandbox": sandbox,
+            "timeout_sec": 120,
+        },
+    }
+
+    if coopt == "alternating":
+        engine_name = harness_opt or "gepa"
+        run_id = f"coopt-{harness}"
+        total_steps = int((step_recipe.get("budget") or {}).get("steps") or _TASK_SET_STEPS)
+        steps_per_cycle = max(1, total_steps // 2)
+        coopt_cfg: dict[str, Any] = {
+            "schedule": "alternating",
+            "harness_engine": engine_name,
+            "cycles": 2,
+            "harness": harness,
+            "sandbox": sandbox,
+            "editable_paths": [
+                "system_prompt.md",
+                "skills",
+                "tool_rules.yaml",
+                "compaction_config.json",
+            ],
+            "semantic_floor": True,
+            "guard": bool(guard),
+            "switch_patience_steps": 20,
+            "weight_steps_per_cycle": steps_per_cycle,
+            "harness_rollout_budget_per_cycle": 80,
+            "evaluate_interaction_grid": True,
+            # The model trained alone on the same rollout budget, as the catalog's
+            # harness/coopt-alternating runs it: the only comparison the verdict reports a
+            # gain of doing both over either alone against (harness.coopt).
+            "run_matched_budget_arm": True,
+            "token_weight_mode": "uniform",
+        }
+        if eff_refl is not None:
+            coopt_cfg["reflection_model"] = eff_refl
+        if eff_refl_base is not None:
+            coopt_cfg["reflection_api_base"] = eff_refl_base
+        if efficiency_shaping:
+            coopt_cfg["efficiency_weight"] = 0.1
+        # The model server's arrangement, as for training in the harness alone (below): two
+        # GPUs with vLLM's server on the second share it (shared_vllm_async); one GPU shares one
+        # server that sleeps while each weight leg (the matched arm's included) trains
+        # (sleep_wake_1gpu), never beside an awake server on the same card.
+        _arrange_harness_vllm(coopt_cfg, step_recipe)
+        steps: list[dict[str, Any]] = [
+            hygiene_step,
+            {
+                "id": "qualify",
+                "kind": "qualify",
+                "inputs": {
+                    "quarantine": {"from_step": "hygiene", "artifact": "quarantine_report"},
+                },
+                "config": {
+                    "dataset": dataset_spec,
+                    "harness": harness,
+                    "k_attempts": 4,
+                    "train_fraction": 0.6,
+                    "dev_fraction": 0.2,
+                    "test_fraction": 0.2,
+                    "sandbox": sandbox,
+                },
+            },
+            {
+                "id": "coopt",
+                "kind": "coopt",
+                "inputs": {
+                    "split": {"from_step": "qualify", "artifact": "qualified_split"},
+                },
+                "config": coopt_cfg,
+                "recipe": step_recipe,
+            },
+            {
+                "id": "eval_harness",
+                "kind": "eval_harness",
+                "inputs": {
+                    "split": {"from_step": "qualify", "artifact": "qualified_split"},
+                    "adapter": {"from_step": "coopt", "artifact": "adapter"},
+                    "harness_patch": {"from_step": "coopt", "artifact": "harness_patch"},
+                },
+                "config": {
+                    "harness": harness,
+                    "k_attempts": 3,
+                    "sandbox": sandbox,
+                    "report_attribution": True,
+                    "effort_frontier": "off",
+                },
+            },
+            {
+                "id": "bundle",
+                "kind": "bundle",
+                "inputs": {
+                    "adapter": {"from_step": "coopt", "artifact": "adapter"},
+                    "harness_patch": {"from_step": "coopt", "artifact": "harness_patch"},
+                    "verdict": {"from_step": "eval_harness", "artifact": "verdict"},
+                },
+                "config": {
+                    "format": "bundle",
+                    "include_verifiers_manifest": True,
+                },
+            },
+        ]
+        pipe_comments.append(
+            f"steps: synthesized alternating co-optimization pipeline "
+            f"(verifier_hygiene -> qualify -> coopt[{engine_name}, "
+            f"{coopt_cfg.get('execution_mode', 'one-stage vLLM settings')}] -> eval_harness -> "
+            "bundle); coopt also trains the model alone on the same rollout budget "
+            "(run_matched_budget_arm), the comparison that tells whether doing both beat either "
+            "alone"
+        )
+    elif harness_opt is None:
+        # The model trained in the harness, with the vLLM arrangement of the catalog recipe for
+        # the same machine (_arrange_harness_vllm).
+        run_id = f"harness-adapter-{harness}"
+        train_cfg: dict[str, Any] = {
+            "harness": harness,
+            "sandbox": sandbox,
+            "guard": bool(guard),
+            "token_weight_mode": "uniform",
+        }
+        if efficiency_shaping:
+            train_cfg["efficiency_weight"] = 0.1
+        _arrange_harness_vllm(train_cfg, step_recipe)
+        steps = [
+            hygiene_step,
+            {
+                "id": "qualify",
+                "kind": "qualify",
+                "inputs": {
+                    "quarantine": {"from_step": "hygiene", "artifact": "quarantine_report"},
+                },
+                "config": {
+                    "dataset": dataset_spec,
+                    "harness": harness,
+                    "k_attempts": 4,
+                    "train_fraction": 0.6,
+                    "dev_fraction": 0.2,
+                    "test_fraction": 0.2,
+                    "sandbox": sandbox,
+                },
+            },
+            {
+                "id": "train_adapter",
+                "kind": "harness_adapter",
+                "inputs": {
+                    "split": {"from_step": "qualify", "artifact": "qualified_split"},
+                },
+                "config": train_cfg,
+                "recipe": step_recipe,
+            },
+            {
+                "id": "eval_harness",
+                "kind": "eval_harness",
+                "inputs": {
+                    "split": {"from_step": "qualify", "artifact": "qualified_split"},
+                    "adapter": {"from_step": "train_adapter", "artifact": "adapter"},
+                },
+                "config": {
+                    "harness": harness,
+                    "k_attempts": 3,
+                    "sandbox": sandbox,
+                    "effort_frontier": "off",
+                },
+            },
+            {
+                "id": "bundle",
+                "kind": "bundle",
+                "inputs": {
+                    "adapter": {"from_step": "train_adapter", "artifact": "adapter"},
+                    "verdict": {"from_step": "eval_harness", "artifact": "verdict"},
+                },
+                "config": {
+                    "format": "bundle",
+                    "include_verifiers_manifest": True,
+                },
+            },
+        ]
+        pipe_comments.append(
+            "steps: synthesized judged harness training pipeline (verifier_hygiene -> qualify -> "
+            f"harness_adapter[{train_cfg.get('execution_mode', 'one-stage vLLM settings')}] -> "
+            "eval_harness -> bundle); --no-eval trains without holding tasks back"
+        )
+    else:
+        run_id = f"harness-only-{harness_opt}"
+        refine_cfg: dict[str, Any] = {
+            "engine": harness_opt,
+            "harness": harness,
+            "weights_frozen": True,
+            "max_iterations": 6,
+            "rollout_budget": 120,
+            "semantic_floor": True,
+            "guard": bool(guard),
+            "sandbox": sandbox,
+        }
+        if eff_refl is not None:
+            refine_cfg["reflection_model"] = eff_refl
+        if eff_refl_base is not None:
+            refine_cfg["reflection_api_base"] = eff_refl_base
+        if harness_opt == "skillopt":
+            refine_cfg["mode"] = "online"
+            refine_cfg["skill_token_budget"] = 1500
+            refine_cfg["editable_paths"] = ["skills", "system_prompt.md"]
+        else:
+            refine_cfg["enable_merge"] = False
+            refine_cfg["editable_paths"] = [
+                "system_prompt.md",
+                "skills",
+                "tool_rules.yaml",
+                "compaction_config.json",
+            ]
+        steps = [
+            hygiene_step,
+            {
+                "id": "qualify",
+                "kind": "qualify",
+                "inputs": {
+                    "quarantine": {"from_step": "hygiene", "artifact": "quarantine_report"},
+                },
+                "config": {
+                    "dataset": dataset_spec,
+                    "harness": harness,
+                    "k_attempts": 3,
+                    "train_fraction": 0.5,
+                    "dev_fraction": 0.25,
+                    "test_fraction": 0.25,
+                    "sandbox": sandbox,
+                },
+            },
+            {
+                "id": "refine_harness",
+                "kind": "harness_refine",
+                "inputs": {
+                    "split": {"from_step": "qualify", "artifact": "qualified_split"},
+                },
+                "config": refine_cfg,
+            },
+            {
+                "id": "eval_harness",
+                "kind": "eval_harness",
+                "inputs": {
+                    "split": {"from_step": "qualify", "artifact": "qualified_split"},
+                    "harness_patch": {"from_step": "refine_harness", "artifact": "harness_patch"},
+                },
+                "config": {
+                    "harness": harness,
+                    "k_attempts": 3,
+                    "sandbox": sandbox,
+                    "effort_frontier": "off",
+                },
+            },
+            {
+                "id": "bundle",
+                "kind": "bundle",
+                "inputs": {
+                    "harness_patch": {"from_step": "refine_harness", "artifact": "harness_patch"},
+                    "verdict": {"from_step": "eval_harness", "artifact": "verdict"},
+                },
+                "config": {
+                    "format": "harness_patch",
+                    "include_verifiers_manifest": True,
+                },
+            },
+        ]
+        pipe_comments.append(
+            f"steps: synthesized frozen-weight harness refinement pipeline "
+            f"(verifier_hygiene -> qualify -> harness_refine[{harness_opt}] -> eval_harness -> bundle)"
+        )
+
+    pipeline_doc: dict[str, Any] = {
+        "run": {"id": run_id, "seed": seed},
+        "model": model,
+        "harness": harness,
+        "acl_scope": "org",
+        "steps": steps,
+        "deliver": "bundle",
+        "report": str(out),
+    }
+    return pipeline_doc, pipe_comments
 
 
 def _compile_epochs(

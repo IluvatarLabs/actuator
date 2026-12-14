@@ -4,8 +4,13 @@
 import type {
   AddonInfo,
   CacheReport,
+  ChatThreadRecord,
+  ChatThreadSummary,
   ConvertPlanResponse,
   DataPreviewResponse,
+  DatasetReviewResponse,
+  DatasetRowsResponse,
+  DescribeDraftResponse,
   DoctorReport,
   ExplainResponse,
   ExportOptions,
@@ -18,6 +23,7 @@ import type {
   ProjectSummary,
   ProvidersClisResponse,
   BuiltinEnvironment,
+  RegradeReport,
   RecipeListing,
   RefusalRecord,
   ServerConnection,
@@ -228,6 +234,10 @@ export class ActuatorClient {
   jobDiff(id: string) {
     return this.request<ModelDiffReport>(`/v0/jobs/${encodeURIComponent(id)}/diff`);
   }
+  /** Scores a finished run's saved held-back answers again with another checker; no model loads. */
+  regrade(id: string, body: { verifier?: string }) {
+    return this.post<RegradeReport>(`/v0/jobs/${encodeURIComponent(id)}/regrade`, body);
+  }
   jobMetrics(id: string) {
     return this.request<{ rows: Record<string, unknown>[] }>(`/v0/jobs/${encodeURIComponent(id)}/metrics?after=0`);
   }
@@ -287,6 +297,12 @@ export class ActuatorClient {
   validatePipeline(body: Record<string, unknown>) {
     return this.post<ValidateResponse>("/v0/validate", body);
   }
+  /** A recipe file on the server (a catalog recipe's `path`), checked as `validateRecipe` checks
+   * text, with the reflection model a recipe job would run it with (`reflection_model`,
+   * `reflection_api_base`), where one is given. */
+  validateRecipeFile(sourcePath: string, reflection: { reflection_model?: string; reflection_api_base?: string } = {}) {
+    return this.post<ValidateResponse>("/v0/validate", { source_path: sourcePath, ...reflection });
+  }
   hubModels(search: string) {
     return this.request<{
       models: { id: string; revision: string | null; downloads: number | null; gated: boolean; size_bytes: number | null }[];
@@ -319,6 +335,7 @@ export class ActuatorClient {
       runs_folder: string | null;
       allow_abliteration: boolean | null;
       allow_vocab_trim: boolean | null;
+      allow_mcp: boolean | null;
     }>,
   ) {
     return this.post<SettingsState>("/v0/settings", changes);
@@ -332,12 +349,18 @@ export class ActuatorClient {
   installAddon(name: string) {
     return this.post<{ already_installed: boolean }>(`/v0/addons/${encodeURIComponent(name)}/install`);
   }
-  chatInfo(params: { artifact?: string; job_id?: string }) {
+  chatInfo(params: { artifact?: string; job_id?: string; backend?: string; allow_unisolated_cli?: boolean }) {
     const q = new URLSearchParams();
     if (params.artifact) q.set("artifact", params.artifact);
     if (params.job_id) q.set("job_id", params.job_id);
+    if (params.backend) q.set("backend", params.backend);
+    if (params.allow_unisolated_cli) q.set("allow_unisolated_cli", "true");
     return this.request<{
       artifact: string;
+      backend?: string;
+      external?: boolean;
+      device?: string | null;
+      dtype?: string | null;
       is_adapter: boolean;
       base_model: string | null;
       images: boolean;
@@ -345,10 +368,50 @@ export class ActuatorClient {
       steering?: SteeringChatInfo | null;
       reversible_surgery?: boolean;
       warm: boolean;
+      context_length?: number | null;
     }>(`/v0/chat?${q.toString()}`);
   }
   unloadChat() {
     return this.post<{ unloaded: boolean }>("/v0/chat/unload");
+  }
+  chatThreads() {
+    return this.request<{ threads: ChatThreadSummary[] }>("/v0/chats");
+  }
+  chatThread(threadId: string) {
+    return this.request<ChatThreadRecord>(`/v0/chats/${encodeURIComponent(threadId)}`);
+  }
+  saveChatThread(body: Record<string, unknown>) {
+    return this.post<ChatThreadRecord>("/v0/chats", body);
+  }
+  deleteChatThread(threadId: string) {
+    return this.request<void>(`/v0/chats/${encodeURIComponent(threadId)}`, { method: "DELETE" });
+  }
+  uploads() {
+    return this.request<{ uploads: UploadRecord[] }>("/v0/uploads");
+  }
+  datasetRows(uploadId: string, offset = 0, limit = 50) {
+    const q = new URLSearchParams({ offset: String(offset), limit: String(limit) });
+    return this.request<DatasetRowsResponse>(`/v0/datasets/${encodeURIComponent(uploadId)}/rows?${q.toString()}`);
+  }
+  reviewDataset(
+    uploadId: string,
+    body: {
+      edits?: Record<string, Record<string, unknown>>;
+      rejected?: number[];
+      golden?: number[];
+      redact_secrets?: boolean;
+    },
+  ) {
+    return this.post<DatasetReviewResponse>(`/v0/datasets/${encodeURIComponent(uploadId)}/review`, body);
+  }
+  describeDraft(body: Record<string, unknown>) {
+    return this.post<DescribeDraftResponse>("/v0/describe/draft", body);
+  }
+  saveDescribeTemplate(name: string, recipeYaml: string) {
+    return this.post<{ name: string; path: string }>("/v0/describe/templates", {
+      name,
+      recipe_yaml: recipeYaml,
+    });
   }
 
   uploadFile(file: File, onProgress?: (fraction: number) => void): Promise<UploadRecord> {

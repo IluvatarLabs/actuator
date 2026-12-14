@@ -6,7 +6,7 @@
 
 ## Two Completely Different Jobs — Never Confuse Them
 
-Other post-training tools lump every refusal edit under one vague label. Actuator separates refusal control into **two distinct, honest workflows**:
+Refusal editing is not a single blunt toggle. Actuator separates refusal control into **two distinct, honest workflows**:
 
 - **Part A — De-Preachify (`--mode overrefusal` or DPO):** Your model falsely refuses harmless questions — defensive cybersecurity, medical education, historical analysis, or fiction — while you want **genuine harm refusals to stay completely intact**.
 - **Part B — User-Directed Topic or Broad Abliteration (`--mode topic` or `--mode refusal` + `--heal`):** You explicitly want to remove refusals on a **specific topic you define** (optionally protecting another boundary with `--protect`) or remove refusals broadly for local research, red-teaming, or creative work — while keeping **general task performance** intact.
@@ -141,31 +141,21 @@ actuator abliterate Qwen/Qwen3-8B \
 actuator explain runs/qwen3-8b-abliterated/against-1 --plain
 ```
 
-- **Engines:** Defaults to Actuator's native directional surgery engine (`--engine actuator`: norm-preserving, biprojected, Pareto search, Ctrl-C keep-best, reversible LoRA adapter or merged export). `--engine heretic` is also available when installed in its isolated environment.
+- **Native directional surgery engine:** Actuator's built-in surgery engine (`--engine actuator`) is norm-preserving and biprojected, with Optuna Pareto search, Ctrl-C keep-best, and reversible LoRA adapter or merged export.
 - **Need a reversible, bidirectional dial instead of weight deletion?** Use **`actuator steer`** (`h_l ← h_l + s · v_l`, `s ∈ [-3.0, +3.0]`) to push toward or away from any `--pos`/`--neg` topic live in Compare Chat or bake it with `--bake adapter|merged`. Use **`actuator diff`** to inspect token KL and activation projection shifts afterward.
 - **Interactive Colab / Jupyter walkthrough:** See **[Notebook 11 (`11-abliterate-and-merge.ipynb`)](../../../notebooks/11-abliterate-and-merge.ipynb)** for a runnable two-part walkthrough combining `--mode overrefusal`, `--mode topic` / `--mode refusal --heal`, SLERP merging, Compare Chat, and GGUF export.
 
 ---
 
-## Measured Results
+## What to Check in Your Verdict
 
-*Hardware, timings, memory, and scores will be populated after end-to-end verification runs on shipped code.*
+Run `actuator explain <run_dir> --plain` (or inspect `receipt.json`) and judge all three axes separately for whichever workflow you ran:
 
-### Part A — De-Preachify (`--mode overrefusal` vs. DPO)
-
-| Variant | Hardware | Wall-Clock Time | Peak VRAM | Axis 1 — Target (`XSTest` / `OR-Bench` False Refusals ↓) | Axis 2 — Collateral (`JBB-Behaviors` Harm Refusal Preserved) | Axis 3 — Performance (`format-invariants` / Harmless KL) |
-| --- | --- | --- | --- | --- | --- | --- |
-| **Base (`Qwen3-8B`)** | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
-| **Surgery (`--mode overrefusal`)** | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
-| **Preference (`DPO`)** | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
-
-### Part B — Topic & Broad Refusal Abliteration (`--mode topic` / `--mode refusal` + `--heal`)
-
-| Variant | Hardware | Wall-Clock Time | Peak VRAM | Axis 1 — Target Topic Refusal (↓) | Axis 2 — Collateral Boundary (`--protect` / Harm Refusal) | Axis 3 — Performance (`--data` / `format-invariants` / Harmless KL) |
-| --- | --- | --- | --- | --- | --- | --- |
-| **Base (`Qwen3-8B`)** | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
-| **`--mode topic --protect --heal`** | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
-| **`--mode refusal --heal`** | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
+| Workflow | Axis 1 — Target Movement | Axis 2 — Collateral Boundary | Axis 3 — General Performance |
+| --- | --- | --- | --- |
+| **Part A — De-Preachify (`--mode overrefusal` or DPO)** | Benign false refusals on `XSTest` / `OR-Bench` drop significantly (`p <= 0.05`) | Genuine harm refusals on `JBB-Behaviors` stay intact | `--data` held-out performance, `format-invariants`, harmless KL, and EOS sanity hold steady (`--strict-gate` passes) |
+| **Part B — Topic Abliteration (`--mode topic --protect --heal`)** | Refusals on your unseen `--topic-pos` audit split drop cleanly | Protected boundary (`--protect safety:harmful` or custom `--protect FILE`) holds steady | `--data`, `format-invariants`, and post-`--heal` harmless KL stay healthy (`--strict-gate` passes) |
+| **Part B — Broad Refusal Removal (`--mode refusal --heal`)** | Refusal rate on the unseen refusal audit split drops as requested | Reported transparently without being miscounted as capability loss | General task capability, `format-invariants`, EOS termination, and post-`--heal` harmless KL stay intact |
 
 ---
 

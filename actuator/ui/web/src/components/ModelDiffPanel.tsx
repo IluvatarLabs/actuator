@@ -108,18 +108,44 @@ export function ModelDiffPanel({ job, hasModel }: ModelDiffPanelProps) {
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const childDiff = useMemo(() => {
-    const matches = jobs.filter((j) => j.kind === "diff" && (j.request || {}).job === job.id);
-    if (matches.length === 0) return null;
-    return matches.sort((a, b) => b.created_at.localeCompare(a.created_at))[0];
-  }, [jobs, job.id]);
+  const matchingDiffs = useMemo(() => {
+    const reportBase =
+      typeof job.report === "string" ? job.report.replace(/[\\/]+$/, "") : "";
+    const matches = jobs.filter((j) => {
+      if (j.kind !== "diff") return false;
+      if ((j.request || {}).job === job.id) return true;
+      if (typeof j.source !== "string" || !reportBase) return false;
+      return (
+        j.source === reportBase ||
+        j.source.startsWith(`${reportBase}/`) ||
+        j.source.startsWith(`${reportBase}\\`)
+      );
+    });
+    return matches.sort((a, b) => b.created_at.localeCompare(a.created_at));
+  }, [jobs, job.id, job.report]);
+
+  const childDiff = matchingDiffs[0] ?? null;
+  const completedDiff =
+    matchingDiffs.find(
+      (j) =>
+        j.status === "finished" &&
+        j.ended === "completed" &&
+        j.has_diff !== false,
+    ) ?? null;
 
   const diffRunning = childDiff !== null && childDiff.status !== "finished";
-  const childKey = childDiff ? `${childDiff.id}:${childDiff.status}:${childDiff.ended ?? ""}` : "";
+  const childCompleted = completedDiff !== null;
+  const diffAvailable = job.has_diff === true || childCompleted;
+  const childKey = [
+    childDiff ? `${childDiff.id}:${childDiff.status}:${childDiff.ended ?? ""}:${childDiff.has_diff ?? ""}` : "",
+    completedDiff ? `${completedDiff.id}:${completedDiff.has_diff ?? ""}` : "",
+  ].join("|");
 
   useEffect(() => {
-    if (!hasModel && job.kind !== "diff") {
+    if ((!hasModel && job.kind !== "diff") || !diffAvailable) {
       setDiff(null);
+      setError(null);
+      setLoading(false);
       return;
     }
     let live = true;
@@ -145,7 +171,7 @@ export function ModelDiffPanel({ job, hasModel }: ModelDiffPanelProps) {
     return () => {
       live = false;
     };
-  }, [client, job.id, job.kind, hasModel, childKey]);
+  }, [client, job.id, job.kind, hasModel, diffAvailable, childKey]);
 
   if (!hasModel && job.kind !== "diff" && !diff) return null;
 

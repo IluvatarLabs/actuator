@@ -106,7 +106,7 @@ export function ProjectView({ project }: { project: string }) {
     return [
       { label: "Open", run: () => openRun(job) },
       { label: "Chat", disabled: !r.hasModel, run: () => go({ to: "run", jobId: job.id, stage: "chat" }) },
-      { label: "Export…", disabled: !r.canExport, run: () => go({ to: "run", jobId: job.id, stage: "export" }) },
+      { label: "Export…", disabled: !(r.canExport || r.hasHarnessArtifact), run: () => go({ to: "run", jobId: job.id, stage: "export" }) },
       { label: "Train Again", disabled: !(["train", "recipe"].includes(job.kind) && r.phase === "ended"), run: () => trainAgain(job) },
       { label: here ? REVEAL_LABEL : "Copy Folder Path", run: () => revealOrCopy(job.report, here, say) },
       "separator",

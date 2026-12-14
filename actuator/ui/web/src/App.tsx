@@ -13,7 +13,7 @@ import { Sidebar } from "./components/Sidebar";
 import { AppContext, type AppValue, type PrimaryAction } from "./context";
 import { ALT, canInvoke, filesHere, invoke, isDesktop, isMac, MOD, onShellEvent, REVEAL_LABEL, revealOrCopy, setWindowTheme } from "./desktop";
 import { awaitsModel, changedCount, draftDirty, draftFromJob, emptyDraft, trainRequest } from "./draft";
-import { belongsTo, isRun, projectRuns, readRun, removalWords, runName, runNumber } from "./run";
+import { belongsTo, isRun, pipelineSteps, projectRuns, readRun, removalWords, runName, runNumber } from "./run";
 import { groupTitle, optionLabel, isSetting } from "./settings";
 import { errorText, lastPart, plural, stripPaths } from "./strings";
 import type {
@@ -206,6 +206,9 @@ export function App() {
   // Bumped when the server says its model list changed (`models.changed`: a recommendation it
   // was still working out is known), so the list and the report are asked again.
   const [modelsChanged, setModelsChanged] = useState(0);
+  /** Check Again on Setup: the preview asked again, for what changed outside the app (Docker
+   * started, a model server begun). */
+  const [recheck, setRecheck] = useState(0);
   const [prefillChat, setPrefillChat] = useState<string | null>(null);
 
 
@@ -554,7 +557,7 @@ export function App() {
         (err) => {
           if (!live) return;
           if (err instanceof ApiError && err.refusal) {
-            setPreview({ recipe: null, settings: null, split: null, command: null, estimate: null, refused: err.refusal, plan: null });
+            setPreview({ recipe: null, settings: null, split: null, command: null, estimate: null, refused: err.refusal, plan: null, compatibility: null });
             setPreviewError(null);
           } else {
             setPreview(null);
@@ -568,7 +571,7 @@ export function App() {
       live = false;
       clearTimeout(t);
     };
-  }, [client, request, usable, options, catalog, modelsChanged]);
+  }, [client, request, usable, options, catalog, modelsChanged, recheck]);
 
   const startTraining = useCallback(async () => {
     if (!request.body || request.missing) return;
@@ -680,7 +683,7 @@ export function App() {
     if (!placeJob || !placeReading) return false;
     if (stage === "setup" || stage === "training") return true;
     if (stage === "results") return placeReading.phase === "ended";
-    if (stage === "export") return placeReading.canExport;
+    if (stage === "export") return placeReading.canExport || placeReading.hasHarnessArtifact;
     return placeReading.hasModel;
   };
   const activeStage: Stage | null = place.to === "setup" ? "setup" : place.to === "run" ? place.stage : null;
@@ -722,7 +725,9 @@ export function App() {
       const at = p?.step != null ? ` It is at step ${p.step}${p.total_steps != null ? ` of ${p.total_steps}` : ""}.` : "";
       ask({
         title: `Stop and keep ${jobTitle(job)}?`,
-        message: `${jobTitle(job)} is not the run on screen.${at} It stops at the end of the step it is on, and what it has learned by then is kept and judged. Stopping cannot be undone.`,
+        message: pipelineSteps(job).length > 0
+          ? `${jobTitle(job)} is not the run on screen. It stops when the step it is on ends: the steps done by then are kept, and the steps after it do not run, so it may have no verdict. Stopping cannot be undone.`
+          : `${jobTitle(job)} is not the run on screen.${at} It stops at the end of the step it is on, and what it has learned by then is kept and judged. Stopping cannot be undone.`,
         confirm: "Stop and Keep",
         cancel: "Keep Training",
         danger: true,
@@ -892,7 +897,7 @@ export function App() {
         id: "run.export",
         label: "Export…",
         group: "Run",
-        enabled: Boolean(focusReading?.canExport),
+        enabled: Boolean(focusReading?.canExport || focusReading?.hasHarnessArtifact),
         run: () => {
           if (!focusRun) return;
           setExportFocus(null);
@@ -1295,6 +1300,7 @@ export function App() {
                     setInspectorTab(tab);
                     setInspectorOpen(true);
                   }}
+                  onRecheck={() => setRecheck((n) => n + 1)}
                 />
               )}
               {place.to === "setup" && place.kind === "convert" && <ConvertSetupView key="convert" project={place.project} />}
@@ -1302,7 +1308,13 @@ export function App() {
                 <CompressView key={`compress-${place.project ?? ""}-${place.from ?? ""}`} project={place.project} from={place.from ?? null} />
               )}
               {place.to === "setup" && place.kind !== "train" && place.kind !== "convert" && place.kind !== "compress" && (
-                <KindSetupView key={`${place.kind}-${place.from ?? ""}`} kind={place.kind} project={place.project} from={place.from ?? null} />
+                <KindSetupView
+                  key={`${place.kind}-${place.from ?? ""}-${place.recipe ?? ""}`}
+                  kind={place.kind}
+                  project={place.project}
+                  from={place.from ?? null}
+                  recipe={place.recipe ?? null}
+                />
               )}
               {place.to === "run" && placeJob && place.stage === "setup" && (isShrinkJob(placeJob, jobs) ? <ShrinkSetup job={placeJob} /> : <RunPlan job={placeJob} />)}
               {place.to === "run" && placeJob && place.stage === "training" && (

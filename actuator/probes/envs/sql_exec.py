@@ -20,7 +20,9 @@ from actuator.probes.envs.base import (
     RolloutEnvironment,
     completion_text,
     extract_fenced_block,
+    given_reference,
     strip_think_block,
+    task_row,
 )
 
 __all__ = [
@@ -376,3 +378,14 @@ class SQLExecEnvironment(RolloutEnvironment):
             max_vm_steps=self.max_vm_steps,
         )
         return outcome.reward
+
+    def reference(self, task: EnvironmentTask | Mapping[str, Any]) -> str | None:
+        """A complete answer the task carries (:func:`given_reference`), else its reference
+        query (``expected_sql``, else ``answer``, as :meth:`score` reads it) in the fenced ``sql``
+        block this environment asks for. ``None`` when it has neither."""
+        row = task_row(task)
+        given = given_reference(row)
+        if given is not None:
+            return given
+        query = str(row.get("expected_sql") or row.get("answer") or "").strip()
+        return f"```sql\n{query}\n```" if query else None

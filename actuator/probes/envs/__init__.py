@@ -13,9 +13,10 @@ Exposes zero-setup built-in environments (``env:<name>``):
 9. ``sci-code`` — deterministic scientific computing, statistics, and numerical verification
 10. ``sci-provenance`` — grounded citation, numeric faithfulness, and abstention verification
 
-:func:`load_environment` also dispatches ``vf:<name>`` (Prime Intellect ``verifiers``)
-and ``harbor:<dataset>`` (Harbor Docker container task sets) through the TRL adapter so
-every caller uses one uniform registry.
+:func:`load_environment` also dispatches ``vf:<name>`` (Prime Intellect ``verifiers``),
+``harbor:<dataset>`` (Harbor Docker container task sets), and
+``openenv:<url|hf-space|docker://image>`` (OpenEnv protocol servers) through the TRL
+adapter so every caller uses one uniform registry.
 """
 
 from __future__ import annotations
@@ -124,7 +125,7 @@ def list_environments() -> list[dict[str, Any]]:
 
 
 def load_environment(spec: str, **kwargs: Any) -> RolloutEnvironment:
-    """Load an RL environment by spec: ``env:<name>``, ``vf:<name>``, or ``harbor:<dataset>``.
+    """Load an RL environment by spec: ``env:<name>``, ``vf:<name>``, ``harbor:<dataset>``, or ``openenv:<url>``.
 
     Also accepts bare built-in names (e.g. ``"math-verify"``). Raises
     :class:`~actuator.errors.ActuatorRefusal` for unknown names.
@@ -142,6 +143,10 @@ def load_environment(spec: str, **kwargs: Any) -> RolloutEnvironment:
         from actuator.adapters.trl.environments import load_harbor_environment
 
         return load_harbor_environment(raw, **kwargs)
+    if raw.startswith("openenv:"):
+        from actuator.adapters.trl.openenv import load_openenv_environment
+
+        return load_openenv_environment(raw, **kwargs)
 
     name = raw.removeprefix("env:").strip().lower() if raw.startswith("env:") else raw.lower()
     factory = _REGISTRY.get(name)
@@ -149,6 +154,7 @@ def load_environment(spec: str, **kwargs: Any) -> RolloutEnvironment:
         known = ", ".join(f"env:{n}" for n in sorted(_REGISTRY))
         raise ActuatorRefusal(
             f"Unknown RL environment {spec!r}. Built-in environments are {known}; "
-            f"external environments use vf:<package> (verifiers) or harbor:<dataset>."
+            f"external environments use vf:<package> (verifiers), harbor:<dataset>, "
+            f"or openenv:<url|hf-space|docker://image>."
         )
     return factory(**kwargs)

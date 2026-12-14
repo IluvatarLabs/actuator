@@ -2,13 +2,17 @@
 # Actuator installer. Puts a pinned uv, a uv-managed Python and Actuator, with
 # the torch build and the extras that fit this machine at the versions uv.lock records, and
 # llama.cpp's GGUF converter and llama-quantize for `actuator export --gguf`, into one
-# directory, and prints each choice with its reason. Two environments of their own are placed
+# directory, and prints each choice with its reason. Three environments of their own are placed
 # beside the GGUF toolchain only when asked: llm-compressor's (--with-llmcompressor, for
-# `actuator export --vllm`) and heretic's (--with-heretic, for `actuator abliterate`). Unsloth's
-# engine joins Actuator's own environment only when asked too (--with-unsloth, for `actuator train
-# --engine unsloth`; x86_64 Linux with an NVIDIA GPU), and so does Harbor, which runs a task set's
-# tasks in their containers (--with-harbor, for `actuator train harbor:<task set>`; Linux, with
-# Docker, which it neither installs nor starts). It changes nothing outside that directory
+# `actuator export --vllm`), heretic's (--with-heretic, for `actuator abliterate`), and Unsloth's
+# (--with-unsloth, for `actuator train --engine unsloth`; x86_64 Linux with an NVIDIA GPU, kept
+# separate because Unsloth caps TRL and Transformers below the ones Actuator's own engine needs;
+# the unsloth engine's training runs there, and an Unsloth an earlier release installed in
+# Actuator's own environment is removed once it is made).
+# Harbor (--with-harbor, for `actuator train harbor:<task set>`) and the umbrella harness extra
+# (--with-harness, installing `actuator-train[harness]` for external harness adapters, guard proxy,
+# and frozen-weight harness optimization) join Actuator's own environment when asked (with Docker,
+# which this installer neither installs nor starts). It changes nothing outside that directory
 # (no PATH or shell-profile edits) apart from uv's download cache, sends no telemetry, and uses the network only for uv's pinned release on
 # GitHub, the Python build uv downloads, the package indexes (PyPI, download.pytorch.org), the
 # Actuator source, and llama.cpp's pinned release and source files and heretic's pinned commit
@@ -16,8 +20,8 @@
 # Uninstall: delete the directory.
 #
 #   sh install.sh --source PATH_OR_URL [--constraints FILE] [--dir DIR]
-#                 [--with-llmcompressor] [--with-heretic] [--with-unsloth] [--with-harbor]
-#                 [--dry-run]
+#                 [--with-llmcompressor] [--with-heretic] [--with-unsloth]
+#                 [--unsloth-constraints FILE] [--with-harbor] [--with-harness] [--dry-run]
 #
 # The torch build is detected from this machine; on Linux UV_TORCH_BACKEND=cu130, cu126,
 # rocm7.2 (or rocm), or cpu names one instead, for an install made where its GPUs are not
@@ -69,13 +73,15 @@ CONSTRAINTS=
 WITH_LLMCOMPRESSOR=0
 WITH_HERETIC=0
 WITH_UNSLOTH=0
+UNSLOTH_CONSTRAINTS=
 WITH_HARBOR=0
+WITH_HARNESS=0
 DRY_RUN=0
 # What failed, in plain words with what to do, said by `die` when a command `run` runs fails: each
 # step sets it before its commands, so every failure ends on one `actuator install:` sentence, for
 # the command line and the app alike, after the program's own output.
 FAILED="the install stopped"
-USAGE="usage: sh install.sh --source PATH_OR_URL [--constraints FILE] [--dir DIR] [--with-llmcompressor] [--with-heretic] [--with-unsloth] [--with-harbor] [--dry-run]"
+USAGE="usage: sh install.sh --source PATH_OR_URL [--constraints FILE] [--dir DIR] [--with-llmcompressor] [--with-heretic] [--with-unsloth] [--unsloth-constraints FILE] [--with-harbor] [--with-harness] [--dry-run]"
 
 die() { echo "actuator install: $*" >&2; exit 1; }
 say() { printf '  %-10s %s\n' "$1" "$2"; }
@@ -193,7 +199,9 @@ main() {
       --with-llmcompressor) WITH_LLMCOMPRESSOR=1; shift ;;
       --with-heretic) WITH_HERETIC=1; shift ;;
       --with-unsloth) WITH_UNSLOTH=1; shift ;;
+      --unsloth-constraints) UNSLOTH_CONSTRAINTS=${2:?--unsloth-constraints needs a file}; shift 2 ;;
       --with-harbor) WITH_HARBOR=1; shift ;;
+      --with-harness) WITH_HARNESS=1; shift ;;
       --dry-run) DRY_RUN=1; shift ;;
       -h|--help) echo "$USAGE"; exit 0 ;;
       *) echo "$USAGE" >&2; exit 2 ;;
@@ -247,7 +255,7 @@ main() {
   elif [ -d "$SOURCE" ] && [ -f "$SOURCE/uv.lock" ]; then
     LOCK="the versions $SOURCE/uv.lock records"
   else
-    die "$SOURCE carries no uv.lock, so give the versions to install with --constraints FILE, a file exported from the uv.lock of the checkout it was built from (uv export --frozen --no-hashes --no-emit-workspace --all-extras --no-extra vllm-export -o FILE)"
+    die "$SOURCE carries no uv.lock, so give the versions to install with --constraints FILE, a file exported from the uv.lock of the checkout it was built from (uv export --frozen --no-hashes --no-emit-workspace --all-extras --no-extra vllm-export --no-extra unsloth -o FILE)"
   fi
 
   # The backend, detected before any Python exists. uv.lock records torch 2.14: the constraints
@@ -431,23 +439,53 @@ main() {
       say vllm "left out: no vLLM release installs beside the $TAG build of the torch uv.lock records, so GRPO generates its answers with transformers here; with a CUDA 13 driver (R580 or newer) this installer picks the cu130 build, which has vLLM"
     fi ;;
   esac
-  # Unsloth's engine only when asked. It trains on NVIDIA GPUs, and its extra installs on x86_64
-  # Linux alone: unsloth_zoo needs torchao, which PyTorch's CUDA indexes publish for x86_64 only
-  # (pyproject.toml, [unsloth]). Asked for anywhere else, it stops here, before any download.
+  # Unsloth's engine only when asked, installed into an environment of its own ($DIR/unsloth),
+  # because Unsloth caps TRL and Transformers below what Actuator's [trl]/[cuda] need (unsloth
+  # 2026.12: trl<=1.15.0, transformers<=5.17.0). Actuator's [unsloth] extra brings what the
+  # training stage imports there; the installer adds harbor there too when it adds it to
+  # Actuator's own (--with-harbor: the training plays the task sets). No vLLM: the TRL Unsloth
+  # takes supports vLLM up to 0.30.0, below what this torch runs. It trains on NVIDIA
+  # GPUs and installs on x86_64 Linux alone: unsloth_zoo needs torchao, which PyTorch's CUDA
+  # indexes publish for x86_64 only (pyproject.toml, [unsloth]). Asked for anywhere else, it
+  # stops here, before any download.
   if [ "$WITH_UNSLOTH" -eq 1 ]; then
     case "$OS-$ARCH-$TAG" in
-      Linux-x86_64-cu*) EXTRAS=$EXTRAS,unsloth EXTRAS_WHY="$EXTRAS_WHY; Unsloth's engine, asked for with --with-unsloth (actuator train --engine unsloth trains on it)" ;;
+      Linux-x86_64-cu*) ;;
       *) die "--with-unsloth: Unsloth's engine trains on NVIDIA GPUs and installs on x86_64 Linux only (its unsloth_zoo needs torchao, which PyTorch's CUDA indexes publish for x86_64 alone), and this machine is $OS $ARCH${TAG:+ with the $TAG backend}; run again without --with-unsloth" ;;
     esac
   fi
-  # Harbor only when asked. TRL plays a task set's tasks through it, each in its own container
-  # under Docker, on Linux here (pyproject.toml, [harbor]); asked for anywhere else, it stops here,
-  # before any download. Docker is the user's to install and start: where it is not on PATH that
-  # is said, and the install goes on, since training on a task set is the one thing that needs it.
-  if [ "$WITH_HARBOR" -eq 1 ]; then
-    [ "$OS" = Linux ] || die "--with-harbor: a task set's tasks run in containers on Linux only, and this machine is $OS $ARCH; run again without --with-harbor"
-    EXTRAS=$EXTRAS,harbor EXTRAS_WHY="$EXTRAS_WHY; Harbor, asked for with --with-harbor (actuator train harbor:<task set> runs each task in its container through it)"
-    command -v docker >/dev/null 2>&1 || say docker "not on PATH: a task set's tasks run in Docker containers, which this installer neither installs nor starts; install Docker (docs.docker.com/engine/install) before training on one"
+  if [ -n "$UNSLOTH_CONSTRAINTS" ]; then
+    [ "$WITH_UNSLOTH" -eq 1 ] || die "--unsloth-constraints gives the versions of Unsloth's environment, which only --with-unsloth makes; add --with-unsloth or drop it"
+    [ -f "$UNSLOTH_CONSTRAINTS" ] || die "constraints file not found: $UNSLOTH_CONSTRAINTS"
+    UNSLOTH_CONSTRAINTS=$(cd "$(dirname "$UNSLOTH_CONSTRAINTS")" && pwd)/$(basename "$UNSLOTH_CONSTRAINTS")
+  fi
+  if [ "$WITH_HARBOR" -eq 1 ] && [ "$WITH_HARNESS" -eq 0 ]; then
+    case "$OS" in
+      Linux|Darwin)
+        EXTRAS=$EXTRAS,harbor
+        if [ "$OS" = Darwin ]; then
+          EXTRAS_WHY="$EXTRAS_WHY; Harbor & OpenEnv, asked for with --with-harbor (macOS supports frozen-weight harness refinement and validation; online GPU RL requires Linux CUDA)"
+          say harbor "macOS install: frozen-weight harness refinement and validation are supported here; online GPU RL requires Linux with CUDA"
+        else
+          EXTRAS_WHY="$EXTRAS_WHY; Harbor & OpenEnv, asked for with --with-harbor (actuator train harbor:<task set> runs each task in its container through it)"
+        fi ;;
+      *) die "--with-harbor: container task sets are supported on Linux and macOS, and this machine is $OS $ARCH; run again without --with-harbor" ;;
+    esac
+    command -v docker >/dev/null 2>&1 || say docker "not on PATH: a task set's tasks run in Docker containers, which this installer neither installs nor starts; install Docker (docs.docker.com/engine/install) before running container tasks"
+  fi
+  if [ "$WITH_HARNESS" -eq 1 ]; then
+    case "$OS" in
+      Linux|Darwin)
+        EXTRAS=$EXTRAS,harness
+        if [ "$OS" = Darwin ]; then
+          EXTRAS_WHY="$EXTRAS_WHY; Harness adapters, Harbor, guard proxy, and GEPA/SkillOpt optimizers, asked for with --with-harness (actuator-train[harness]; macOS supports frozen-weight harness refinement and validation; online GPU RL requires Linux CUDA)"
+          say harness "macOS install: frozen-weight harness refinement and validation are supported here; online GPU RL requires Linux with CUDA"
+        else
+          EXTRAS_WHY="$EXTRAS_WHY; Harness adapters, Harbor, guard proxy, and GEPA/SkillOpt optimizers, asked for with --with-harness (actuator-train[harness])"
+        fi ;;
+      *) die "--with-harness: harness adapters are supported on Linux and macOS, and this machine is $OS $ARCH; run again without --with-harness" ;;
+    esac
+    command -v docker >/dev/null 2>&1 || say docker "not on PATH: harness task containers run under Docker, which this installer neither installs nor starts; install Docker (docs.docker.com/engine/install) before running container tasks"
   fi
   say extras "$EXTRAS: $EXTRAS_WHY"
   GGUF=$DIR/llama.cpp
@@ -457,6 +495,18 @@ main() {
   fi
   if [ "$WITH_HERETIC" -eq 1 ]; then
     say heretic "heretic at commit $HERETIC_COMMIT (its headless mode) in $DIR/heretic, an environment of its own, for actuator abliterate"
+  fi
+  if [ "$WITH_UNSLOTH" -eq 1 ]; then
+    US_EXTRAS=unsloth
+    case ",$EXTRAS," in *,harbor,*) US_EXTRAS=$US_EXTRAS,harbor ;; esac
+    if [ -n "$UNSLOTH_CONSTRAINTS" ]; then
+      US_LOCK="the versions $UNSLOTH_CONSTRAINTS records (given with --unsloth-constraints)"
+    elif [ -d "$SOURCE" ] && [ -f "$SOURCE/uv.lock" ]; then
+      US_LOCK="the versions $SOURCE/uv.lock records for it"
+    else
+      US_LOCK="the newest releases Unsloth's own requirements take (no --unsloth-constraints given, and $SOURCE carries no uv.lock)"
+    fi
+    say unsloth "Actuator's $US_EXTRAS extras in $DIR/unsloth, an environment of its own (Unsloth caps TRL and Transformers below Actuator's own engine's), where actuator train --engine unsloth trains, at $US_LOCK, with the torch build Actuator's own runs (kept in $DIR/unsloth/constraints.txt where recorded)"
   fi
   say lock "$LOCK, so every machine installs the same ones (kept in $DIR/constraints.txt)"
   # Where the torch-backend routing overrides the lock. uv.lock records PyPI's torch 2.14, which
@@ -525,9 +575,12 @@ main() {
   # x86_64 (torch 555, its CUDA 13 libraries 2,557, vLLM 336). cu126: 3,921 on x86_64 (torch
   # 869, its CUDA 12 libraries 2,528), 3,333 on aarch64. CPU: 415 on x86_64 (torch 196), 369 on
   # aarch64. rocm7.2: 6,807 (torch 6,225, triton-rocm 362). macOS: 387 (torch 127, and mlx-metal
-  # at 80, its largest wheel, for macOS 26). Unsloth's engine adds 50 MB on either CUDA route and
-  # Harbor 58 (the lock); llm-compressor's and heretic's environments take torch from uv's cache
-  # and resolve their own few packages afresh, about 100 MB each at most.
+  # at 80, its largest wheel, for macOS 26). Harbor adds 58 MB (the lock). Unsloth's
+  # environment takes the torch build Actuator's own runs, and the libraries both share, from
+  # uv's cache, and adds about 120 MB: Unsloth and unsloth_zoo (40) and its own TRL,
+  # Transformers, SciPy, NumPy and diffusers (the lock's cp312 x86_64 wheels). llm-compressor's
+  # and heretic's environments take torch from uv's cache and resolve their own few packages
+  # afresh, about 100 MB each at most.
   case $TAG in
     cu130) DOWNLOAD=4640 ;;
     cu12*) DOWNLOAD=4030 ;;
@@ -535,15 +588,23 @@ main() {
     cpu) DOWNLOAD=520 ;;
     '') DOWNLOAD=490 ;;
   esac
-  [ "$WITH_UNSLOTH" -eq 0 ] || DOWNLOAD=$((DOWNLOAD + 50))
-  [ "$WITH_HARBOR" -eq 0 ] || DOWNLOAD=$((DOWNLOAD + 60))
+  [ "$WITH_UNSLOTH" -eq 0 ] || DOWNLOAD=$((DOWNLOAD + 120))
+  if [ "$WITH_HARNESS" -eq 1 ]; then
+    DOWNLOAD=$((DOWNLOAD + 90))
+  elif [ "$WITH_HARBOR" -eq 1 ]; then
+    DOWNLOAD=$((DOWNLOAD + 60))
+  fi
   [ "$WITH_LLMCOMPRESSOR" -eq 0 ] || DOWNLOAD=$((DOWNLOAD + 100))
   [ "$WITH_HERETIC" -eq 0 ] || DOWNLOAD=$((DOWNLOAD + 100))
   if [ "$UPDATING" -eq 1 ]; then
     # Incremental update reuses installed torch/CUDA wheels; only check space for new extras.
     DOWNLOAD=250
-    [ "$WITH_UNSLOTH" -eq 0 ] || DOWNLOAD=$((DOWNLOAD + 50))
-    [ "$WITH_HARBOR" -eq 0 ] || DOWNLOAD=$((DOWNLOAD + 60))
+    [ "$WITH_UNSLOTH" -eq 0 ] || DOWNLOAD=$((DOWNLOAD + 120))
+    if [ "$WITH_HARNESS" -eq 1 ]; then
+      DOWNLOAD=$((DOWNLOAD + 90))
+    elif [ "$WITH_HARBOR" -eq 1 ]; then
+      DOWNLOAD=$((DOWNLOAD + 60))
+    fi
     [ "$WITH_LLMCOMPRESSOR" -eq 0 ] || DOWNLOAD=$((DOWNLOAD + 150))
     [ "$WITH_HERETIC" -eq 0 ] || DOWNLOAD=$((DOWNLOAD + 150))
   fi
@@ -572,6 +633,7 @@ main() {
   EXTRA="llama.cpp's GGUF converter and llama-quantize"
   [ "$WITH_LLMCOMPRESSOR" -eq 0 ] || EXTRA="$EXTRA, llm-compressor"
   [ "$WITH_HERETIC" -eq 0 ] || EXTRA="$EXTRA, heretic"
+  [ "$WITH_UNSLOTH" -eq 0 ] || EXTRA="$EXTRA, unsloth"
   STEPS=4
 
   say step "1/$STEPS: the installer and Python"
@@ -606,9 +668,13 @@ main() {
   FAILED="the list of versions to install could not be written into $DIR; check that its disk has room, then try again"
   if [ -n "$CONSTRAINTS" ]; then
     run cp "$CONSTRAINTS" "$DIR/constraints.txt"
+  elif [ "$WITH_UNSLOTH" -eq 1 ]; then
+    run "$DIR/bin/uv" export --frozen --project "$SOURCE" --no-hashes --no-emit-workspace \
+      --all-extras --no-extra vllm-export --no-extra safeagents --no-extra harness \
+      --quiet -o "$DIR/constraints.txt"
   else
     run "$DIR/bin/uv" export --frozen --project "$SOURCE" --no-hashes --no-emit-workspace \
-      --all-extras --no-extra vllm-export --quiet -o "$DIR/constraints.txt"
+      --all-extras --no-extra vllm-export --no-extra unsloth --quiet -o "$DIR/constraints.txt"
   fi
   case $TAG in
     cu12*)
@@ -657,7 +723,7 @@ main() {
     case $OUT in *usage:*) ;; *) say gguf "llama-quantize does not start on this computer ($(printf '%s\n' "$OUT" | head -n 1)), and actuator export --gguf needs it; install the package that brings what it lacks (for libgomp.so.1, libgomp1 on Debian and Ubuntu, libgomp on Fedora)" ;; esac
   fi
 
-  if [ "$WITH_LLMCOMPRESSOR" -eq 1 ] || [ "$WITH_HERETIC" -eq 1 ]; then
+  if [ "$WITH_LLMCOMPRESSOR" -eq 1 ] || [ "$WITH_HERETIC" -eq 1 ] || [ "$WITH_UNSLOTH" -eq 1 ]; then
     TORCH=VERSION
     if [ "$DRY_RUN" -eq 0 ]; then
       FAILED="the installed torch's version could not be read from $DIR/bin/python; verify $DIR/bin/python or re-run install.sh"
@@ -676,6 +742,62 @@ main() {
     uv_venv --allow-existing "$DIR/heretic"
     run "$DIR/bin/uv" pip install --python "$DIR/heretic/bin/python" ${TAG:+"--torch-backend=$TAG"} \
       "heretic-llm @ https://github.com/p-e-w/heretic/archive/$HERETIC_COMMIT.zip" "torch==$TORCH"
+  fi
+  if [ "$WITH_UNSLOTH" -eq 1 ]; then
+    FAILED="Unsloth could not be downloaded and installed; check this computer's internet connection and that its disk has room, then try again"
+    uv_venv --allow-existing "$DIR/unsloth"
+    # The versions: the lock's Unsloth side (uv export of the extras installed there, the one
+    # route to them, as for Actuator's own above), or, with no lock to read, the newest releases
+    # Unsloth takes. Either way beside the torch build Actuator's own environment runs, which
+    # fits this machine's driver and comes from uv's cache: the torch build's own packages
+    # (torch, torchvision, torchaudio, triton, the CUDA runtime's) follow it, not the lock's
+    # Unsloth side, as the CUDA 12 route lets them follow the build for Actuator's own above.
+    US_PIN=
+    if [ -n "$UNSLOTH_CONSTRAINTS" ]; then
+      run cp "$UNSLOTH_CONSTRAINTS" "$DIR/unsloth/constraints.txt"
+      US_PIN=1
+    elif [ -d "$SOURCE" ] && [ -f "$SOURCE/uv.lock" ]; then
+      set -- "$DIR/bin/uv" export --frozen --project "$SOURCE" --no-hashes --no-emit-workspace
+      for extra in $(printf '%s' "$US_EXTRAS" | tr ',' ' '); do set -- "$@" --extra "$extra"; done
+      run "$@" --quiet -o "$DIR/unsloth/constraints.txt"
+      US_PIN=1
+    fi
+    if [ -n "$US_PIN" ]; then
+      echo "  + keep the lines of $DIR/unsloth/constraints.txt that do not start with torch, torchvision, torchaudio, triton, cuda- or nvidia-"
+      if [ "$DRY_RUN" -eq 0 ]; then
+        grep -v -E '^(torch|torchvision|torchaudio|triton)([=<>! ]|$)|^(cuda|nvidia)-' "$DIR/unsloth/constraints.txt" >"$DIR/unsloth/constraints.torch" || die "$FAILED"
+        mv "$DIR/unsloth/constraints.torch" "$DIR/unsloth/constraints.txt" || die "$FAILED"
+      fi
+    fi
+    set -- "$DIR/bin/uv" pip install --python "$DIR/unsloth/bin/python"
+    [ -z "$TAG" ] || set -- "$@" "--torch-backend=$TAG"
+    [ -z "$US_PIN" ] || set -- "$@" -c "$DIR/unsloth/constraints.txt"
+    case $SRC_MODE in
+      wheel)
+        set -- "$@" --find-links "$(dirname "$SOURCE")" "actuator-train[$US_EXTRAS] @ $SOURCE" ;;
+      pypi)
+        SPEC_VER=${SOURCE#actuator-train}
+        set -- "$@" "actuator-train[$US_EXTRAS]$SPEC_VER" ;;
+      *)
+        set -- "$@" "actuator-train[$US_EXTRAS] @ $SOURCE" ;;
+    esac
+    set -- "$@" "torch==$TORCH"
+    run "$@"
+    # An Unsloth an earlier release installed in Actuator's own environment: the engine now runs
+    # the one above, and Actuator's own TRL is newer than that one takes.
+    FAILED="the Unsloth an earlier release installed in $DIR could not be removed from it; remove it with $DIR/bin/uv pip uninstall --python $DIR/bin/python unsloth unsloth_zoo"
+    if [ "$DRY_RUN" -eq 1 ]; then
+      echo "  + remove unsloth and unsloth_zoo from $DIR, where an earlier release installed them"
+    else
+      LEFT=
+      for old in unsloth unsloth_zoo; do
+        if "$DIR/bin/uv" pip show --python "$DIR/bin/python" "$old" >/dev/null 2>&1; then
+          LEFT="$LEFT $old"
+        fi
+      done
+      # shellcheck disable=SC2086 # the names, one word each
+      [ -z "$LEFT" ] || run "$DIR/bin/uv" pip uninstall --python "$DIR/bin/python" $LEFT
+    fi
   fi
 
   [ "$DRY_RUN" -eq 0 ] || { echo "Dry run: nothing was downloaded or installed."; exit 0; }

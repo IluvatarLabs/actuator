@@ -23,10 +23,11 @@ What a generation writes, by its arguments:
   kept (best-of-N, as RAFT keeps it); with ``pairs``, the best as ``chosen`` and the worst as
   ``rejected``, a prompt whose answers all scored alike left out.
 
-:func:`filter_prompts` keeps the prompts GRPO can learn from: those whose sampled answers, with
-GRPO's own sampling, do not all earn the same reward (a group of equal rewards has no advantage
-and no gradient, which TRL logs as ``frac_reward_zero_std``; DAPO's dynamic sampling drops such
-groups).
+:func:`filter_prompts` keeps the prompts GRPO can learn from: by default those whose sampled
+answers, with GRPO's own sampling, do not all earn the same reward (a group of equal rewards has
+no advantage and no gradient, which TRL logs as ``frac_reward_zero_std``; DAPO's dynamic sampling
+drops such groups); given a pass-rate band (``min_pass``/``max_pass``), those the model solves at
+a rate inside it.
 
 None of this is a library Actuator can depend on (data-designer and synthetic-data-kit are not
 installed beside it), so it is a thin layer over the writer below, the local model and the
@@ -49,10 +50,13 @@ model's chat template and learns only the completion:
 
 from __future__ import annotations
 
+import concurrent.futures
 import contextlib
 import csv
 import hashlib
 import json
+import math
+import os
 import re
 import urllib.error
 import urllib.request
@@ -69,6 +73,7 @@ __all__ = [
     "FILTER_SCHEMA",
     "GENERATION_SCHEMA",
     "TEACHER_GENERATION_SCHEMA",
+    "filter_by_pass_rate",
     "filter_prompts",
     "filter_record",
     "generate",
@@ -110,8 +115,27 @@ QUESTIONS = (
 )
 """The question-writing prompt asked of each piece of a document (:func:`_asks`)."""
 
+GROUNDING_PROMPT = (
+    "Verify whether the answer below is directly and accurately supported by the source passage. "
+    "Reject any answer that contradicts the passage, adds facts not stated in the passage, or "
+    "cannot be verified from the passage alone.\n\n"
+    'Reply with nothing but a JSON object: {{"supported": true or false, "reason": "..."}}\n\n'
+    "Source passage:\n{passage}\n\n"
+    "Question: {question}\n"
+    "Answer: {answer}"
+)
+"""The source-passage grounding verification prompt used for document Q&A generation."""
+
 FILTER_TOKENS = 512
-"""``data filter``'s answer bound: TRL 1.14.2's ``GRPOConfig.max_completion_length`` default."""
+"""Default ``max_new_tokens`` per sampled answer in :func:`filter_prompts` (override with
+``--max-new-tokens`` or ``--max-length`` for longer reasoning chains)."""
+"""``data filter``'s answer bound: TRL's ``GRPOConfig.max_completion_length`` default."""
+
+DEFAULT_VLLM_URL = "http://127.0.0.1:8000"
+"""Default OpenAI-compatible vLLM server base URL when ``--use-vllm`` is passed without ``--vllm-url``."""
+
+VLLM_TIMEOUT_SECONDS = 600
+"""Per-request HTTP timeout when generating calibration rollouts via a vLLM server."""
 
 
 def generate(
@@ -132,15 +156,26 @@ def generate(
     rubric: str | None = None,
     eval_packs: Sequence[str] = (),
     mask_pii: bool = False,
+    verify_grounding: bool = True,
+    dedupe: bool = True,
+    near_dup_threshold: float = 0.85,
+    use_ocr: bool = False,
+    allow_urls: bool = False,
+    complete_fn: Callable[[Sequence[str], int], list[str]] | None = None,
+    grounding_complete_fn: Callable[[str], str] | None = None,
 ) -> dict[str, Any]:
     """Write ``<out>/generated.jsonl`` and ``<out>/generation.json``; return the record.
 
-    ``documents``: a document, or a folder of them, read by ``data.documents.texts``, whose
-    question-and-answer rows the model writes, in place of ``spec.prompts``; ``count``, the
-    questions asked of each document (:data:`PAIRS_PER_DOCUMENT` when ``None``). ``best_of`` (2 or
-    more) with ``reward`` (the reward grammar, ``transform.reward``'s): the best of that many
-    answers a prompt; ``pairs``, the best and the worst as a preference pair."""
-    use_teacher_flow = any(
+    ``documents``: a document, a folder of them, or an opted-in URL read by
+    ``data.documents.read_documents``, whose question-and-answer rows the model writes, in place
+    of ``spec.prompts``; ``count``, the questions asked of each document
+    (:data:`PAIRS_PER_DOCUMENT` when ``None``). When ``verify_grounding=True`` (the default for
+    document Q&A), each generated ``(question, answer)`` pair is verified against its exact source
+    chunk, near-duplicates are removed, and per-document chunk coverage is recorded in
+    ``generation.json``. ``best_of`` (2 or more) with ``reward`` (the reward grammar,
+    ``transform.reward``'s): the best of that many answers a prompt; ``pairs``, the best and the
+    worst as a preference pair."""
+    use_teacher_flow = documents is None and any(
         (
             prompts_file is not None,
             system_prompt is not None,
@@ -178,12 +213,35 @@ def generate(
             eval_packs=eval_packs,
             mask_pii=mask_pii or (spec.mask_pii if spec is not None else False),
         )
-    assert spec is not None
-    if documents is not None and spec.prompts:
+    if spec is None and documents is None:
+        raise DataRefusal("the spec names no prompts; list them, or give --documents")
+    if documents is not None:
+        unsupported_flags: list[str] = []
+        if prompts_file is not None or (spec is not None and spec.prompts_file is not None):
+            unsupported_flags.append("--prompts")
+        if system_prompt is not None or (spec is not None and spec.system_prompt is not None):
+            unsupported_flags.append("--system-prompt")
+        if with_student is not None:
+            unsupported_flags.append("--with-student")
+        if rubric is not None:
+            unsupported_flags.append("--rubric")
+        if eval_packs:
+            unsupported_flags.append("--eval-pack")
+        if unsupported_flags:
+            raise DataRefusal(
+                f"{', '.join(unsupported_flags)} cannot be combined with --documents; "
+                f"document Q&A generation uses a YAML spec or --teacher with optional --judge"
+            )
+        if spec is None and not (teacher and teacher.strip()) and complete_fn is None:
+            raise DataRefusal(
+                "--documents requires a generation spec YAML or --teacher SPEC "
+                "(e.g. ollama/<model>, vllm://..., cli:claude, or openai/<model>)"
+            )
+    if spec is not None and documents is not None and spec.prompts:
         raise DataRefusal(
             "the spec names prompts and --documents names documents; ask one or the other"
         )
-    if documents is None and not spec.prompts:
+    if documents is None and spec is not None and not spec.prompts:
         raise DataRefusal("the spec names no prompts; list them, or give --documents")
     if count is not None and (documents is None or count < 1):
         raise DataRefusal(
@@ -195,19 +253,38 @@ def generate(
             "--best-of N (2 or more) and --reward SPEC go together: the reward picks the best "
             "of N answers (--pairs keeps the best and the worst as a pair)"
         )
-    if best_of > 1 and (spec.samples > 1 or documents is not None):
+    if best_of > 1 and ((spec is not None and spec.samples > 1) or documents is not None):
         raise DataRefusal(
             "--best-of asks each prompt N times and keeps one answer; it takes the spec's "
             "prompts with samples: 1"
         )
-    asked, origins = _asks(spec, documents, PAIRS_PER_DOCUMENT if count is None else count)
+    asked, origins, doc_meta = _asks_with_meta(
+        spec,
+        documents,
+        PAIRS_PER_DOCUMENT if count is None else count,
+        use_ocr=use_ocr,
+        allow_urls=allow_urls,
+    )
     if reward is not None:  # refused before any model is loaded, as `train` refuses it
         from actuator.probes.reward import reward_problem, spec_problem
 
         problem = spec_problem(reward) or reward_problem(reward, asked)
         if problem is not None:
             raise DataRefusal(problem)
-    answers = best_of if best_of > 1 else spec.samples
+    effective_samples = spec.samples if spec is not None else 1
+    effective_seed = spec.seed if spec is not None else 0
+    effective_backend = (
+        spec.backend
+        if spec is not None
+        else ("provider" if teacher else "custom")
+    )
+    effective_model = (
+        (spec.model or spec.teacher or "")
+        if spec is not None
+        else (teacher or "custom")
+    )
+    effective_max_tokens = spec.max_new_tokens if spec is not None else DOCUMENT_TOKENS
+    answers = best_of if best_of > 1 else effective_samples
     out = Path(out)
     final, partial = out / "generated.jsonl", out / "generated.jsonl.partial"
     if final.exists() or partial.exists():
@@ -218,8 +295,22 @@ def generate(
         "schema": GENERATION_SCHEMA,
         "status": "partial",
         "source": source,
-        "spec": spec.model_dump(mode="json"),
-        **({"documents": str(documents)} if documents is not None else {}),
+        "spec": (
+            spec.model_dump(mode="json")
+            if spec is not None
+            else {"backend": effective_backend, "model": effective_model}
+        ),
+        **(
+            {
+                "documents": str(documents),
+                "verify_grounding": bool(verify_grounding),
+                "grounded_kept": 0,
+                "ungrounded_dropped": 0,
+                "near_duplicates_dropped": 0,
+            }
+            if documents is not None
+            else {}
+        ),
         **({"count": count} if count is not None else {}),
         **({"best_of": best_of, "reward": reward, "pairs": pairs} if best_of > 1 else {}),
         "rows": 0,
@@ -230,29 +321,87 @@ def generate(
     _write(out, record)
     from actuator.eval.runtime import DEFAULT_BATCH_SIZE
 
-    batch = 1 if spec.backend == "ollama" else DEFAULT_BATCH_SIZE
+    batch = 1 if effective_backend in ("ollama", "provider", "api", "cli", "vllm", "custom") else DEFAULT_BATCH_SIZE
     kept: list[list[tuple[str, dict[str, Any]]]] = [[] for _ in asked]
-    try:
-        complete = (
-            _ollama(spec, disable_thinking=(documents is not None))
-            if spec.backend == "ollama"
-            else _transformers(
-                spec,
-                batch,
-                asked,
-                enable_thinking=(False if documents is not None else None),
+    doc_candidates: list[dict[str, Any]] = []
+    grounded_kept = 0
+    ungrounded_dropped = 0
+    near_duplicates_dropped = 0
+
+    def _build_completer() -> Callable[[Sequence[str], int], list[str]]:
+        if complete_fn is not None:
+            return complete_fn
+        if teacher or (
+            spec is not None
+            and (spec.teacher or spec.backend in ("vllm", "cli", "api", "provider"))
+        ):
+            from actuator.eval.providers import complete_text, parse_provider_spec
+
+            provider_spec = _resolve_teacher_spec(spec, teacher)
+            provider_base_url = _resolve_teacher_base_url(spec, teacher, provider_spec)
+            parsed = parse_provider_spec(provider_spec, base_url=provider_base_url)
+
+            def _provider_complete(prompts: Sequence[str], _seed: int) -> list[str]:
+                return [
+                    complete_text(
+                        parsed,
+                        p,
+                        temperature=0.0,
+                        max_tokens=effective_max_tokens,
+                        mask_pii=mask_pii,
+                        required_capability="generation",
+                    )
+                    for p in prompts
+                ]
+
+            return _provider_complete
+        if spec is None:
+            raise DataRefusal(
+                "generation requires a YAML spec or --teacher SPEC"
             )
+        if spec.backend == "ollama":
+            return _ollama(spec, disable_thinking=(documents is not None))
+        return _transformers(
+            spec,
+            batch,
+            asked,
+            enable_thinking=(False if documents is not None else None),
         )
+
+    try:
+        complete = _build_completer()
+
+        def _grade_grounding(passage: str, question: str, answer: str, seed: int) -> tuple[bool, str]:
+            g_prompt = GROUNDING_PROMPT.format(
+                passage=passage, question=question, answer=answer
+            )
+            if grounding_complete_fn is not None:
+                raw_verdict = str(grounding_complete_fn(g_prompt))
+            elif judge is not None:
+                from actuator.eval.providers import complete_text
+
+                raw_verdict = complete_text(
+                    judge,
+                    g_prompt,
+                    temperature=0.0,
+                    max_tokens=256,
+                    mask_pii=mask_pii,
+                    required_capability="generation",
+                )
+            else:
+                raw_verdict = str(complete([g_prompt], seed)[0])
+            return _parse_grounding_verdict(raw_verdict)
+
         with partial.open("w", encoding="utf-8") as stream:
             for sample in range(answers):
-                seed = spec.seed + sample
+                seed = effective_seed + sample
                 for start in range(0, len(asked), DEFAULT_BATCH_SIZE):
                     prompts = [row["prompt"] for row in asked[start : start + DEFAULT_BATCH_SIZE]]
                     for offset, text in enumerate(complete(prompts, seed)):
                         index = start + offset
                         provenance = {
-                            "backend": spec.backend,
-                            "model": spec.model,
+                            "backend": effective_backend,
+                            "model": effective_model,
                             "prompt_index": index,
                             "sample": sample,
                             "seed": seed,
@@ -262,20 +411,60 @@ def generate(
                         if best_of > 1:  # graded once every answer is in
                             kept[index].append((text, provenance))
                             continue
-                        rows = (
-                            _questions(text)
-                            if documents is not None
-                            else [(asked[index]["prompt"], text)]
-                        )
-                        for question, answer in rows:
-                            stream.write(json.dumps(_row(question, answer, provenance)) + "\n")
-                        record["rows"] += len(rows)
-                        if documents is not None and not rows:
-                            record["unread"] = record.get("unread", 0) + 1
+                        if documents is not None:
+                            extracted = _questions(text)
+                            if not extracted:
+                                record["unread"] = record.get("unread", 0) + 1
+                                continue
+                            passage = str(asked[index].get("source_passage", ""))
+                            for question, answer in extracted:
+                                if verify_grounding:
+                                    supported, g_reason = _grade_grounding(
+                                        passage, question, answer, seed
+                                    )
+                                    if not supported:
+                                        ungrounded_dropped += 1
+                                        continue
+                                    grounded_kept += 1
+                                    row_prov = {
+                                        **provenance,
+                                        "grounded": True,
+                                        **({"grounding_reason": g_reason} if g_reason else {}),
+                                    }
+                                else:
+                                    row_prov = {**provenance, "grounded": False}
+                                doc_candidates.append(_row(question, answer, row_prov))
+                        else:
+                            stream.write(
+                                json.dumps(_row(asked[index]["prompt"], text, provenance)) + "\n"
+                            )
+                            record["rows"] += 1
                     stream.flush()
                     record["asked"] += len(prompts)
+                    if documents is not None:
+                        record["grounded_kept"] = grounded_kept
+                        record["ungrounded_dropped"] = ungrounded_dropped
                     _write(out, record)
                     print(f"asked {record['asked']} of {total}", flush=True)
+            if documents is not None and doc_candidates:
+                if dedupe:
+                    from actuator.data.quality import deduplicate_near_duplicates
+
+                    final_doc_rows, near_duplicates_dropped, _ = deduplicate_near_duplicates(
+                        doc_candidates, threshold=near_dup_threshold
+                    )
+                else:
+                    final_doc_rows = doc_candidates
+                for row in final_doc_rows:
+                    stream.write(json.dumps(row, ensure_ascii=False) + "\n")
+                stream.flush()
+                record["rows"] = len(final_doc_rows)
+                record["grounded_kept"] = grounded_kept
+                record["ungrounded_dropped"] = ungrounded_dropped
+                record["near_duplicates_dropped"] = near_duplicates_dropped
+                record["coverage"] = _compute_document_coverage(doc_meta, final_doc_rows)
+            elif documents is not None:
+                record["coverage"] = _compute_document_coverage(doc_meta, ())
             if best_of > 1:
                 for row in _best(asked, kept, str(reward), pairs=pairs):
                     stream.write(json.dumps(row) + "\n")
@@ -291,14 +480,24 @@ def generate(
         ) from None
     if not record["rows"]:  # on any path, an empty file is never a dataset
         if documents is not None:
-            why = (
-                f"{record['unread']} of {total} answers could not be read as the JSON list of "
-                f"questions and answers the prompt asks for"
-            )
-            advice = (
-                "try a model that answers in that form, or a larger max_new_tokens in the spec "
-                "if its answers were cut off"
-            )
+            if ungrounded_dropped > 0 and grounded_kept == 0:
+                why = (
+                    f"all {ungrounded_dropped} generated Q&A pair(s) were rejected by "
+                    f"source-passage grounding verification"
+                )
+                advice = (
+                    "check that the model grounds answers in the source passage, or use a "
+                    "stronger model/judge"
+                )
+            else:
+                why = (
+                    f"{record.get('unread', 0)} of {total} answers could not be read as the JSON "
+                    f"list of questions and answers the prompt asks for"
+                )
+                advice = (
+                    "try a model that answers in that form, or a larger max_new_tokens in the spec "
+                    "if its answers were cut off"
+                )
         else:  # --pairs: every other path writes a row for each answer, or each prompt
             why = (
                 f"the answers to each of the {len(asked)} prompts all earned the same reward, "
@@ -321,76 +520,741 @@ def generate(
     return record
 
 
+def _validate_pass_band(
+    min_pass: float | None,
+    max_pass: float | None,
+    pass_threshold: float,
+) -> None:
+    """Validate pass-rate band bounds and threshold before loading weights."""
+    if not isinstance(pass_threshold, (int, float)) or isinstance(pass_threshold, bool) or not math.isfinite(pass_threshold):
+        raise DataRefusal(f"pass_threshold must be a finite number, not {pass_threshold!r}")
+    if min_pass is not None:
+        if isinstance(min_pass, bool) or not isinstance(min_pass, (int, float)) or not math.isfinite(min_pass):
+            raise DataRefusal(f"--min-pass must be a finite number between 0.0 and 1.0, not {min_pass!r}")
+        if not (0.0 <= min_pass <= 1.0):
+            raise DataRefusal(f"--min-pass {min_pass} is out of range; expected a value between 0.0 and 1.0")
+    if max_pass is not None:
+        if isinstance(max_pass, bool) or not isinstance(max_pass, (int, float)) or not math.isfinite(max_pass):
+            raise DataRefusal(f"--max-pass must be a finite number between 0.0 and 1.0, not {max_pass!r}")
+        if not (0.0 <= max_pass <= 1.0):
+            raise DataRefusal(f"--max-pass {max_pass} is out of range; expected a value between 0.0 and 1.0")
+    if min_pass is not None and max_pass is not None and min_pass > max_pass:
+        raise DataRefusal(
+            f"--min-pass ({min_pass}) must not exceed --max-pass ({max_pass}); "
+            "both bounds must satisfy 0.0 <= min_pass <= max_pass <= 1.0"
+        )
+    if min_pass == 1.0 and max_pass is None:
+        raise DataRefusal(
+            "--min-pass 1.0 leaves no prompts under the default upper bound (< 1.0); "
+            "pass --max-pass 1.0 explicitly to include always-solved prompts"
+        )
+    if max_pass == 0.0 and min_pass is None:
+        raise DataRefusal(
+            "--max-pass 0.0 leaves no prompts under the default lower bound (> 0.0); "
+            "pass --min-pass 0.0 explicitly to include never-solved prompts"
+        )
+
+
+def _as_finite_score(value: Any) -> float:
+    """Normalize a single verifier/reward score to a finite float or ``math.nan``."""
+    if value is None:
+        return math.nan
+    if isinstance(value, bool):
+        return 1.0 if value else 0.0
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return math.nan
+    return out if math.isfinite(out) else math.nan
+
+
+def _grade_env(
+    loaded_env: Any,
+    rows: Sequence[Mapping[str, Any]],
+    answers: Sequence[Sequence[str]],
+) -> list[list[float]]:
+    """Score grouped rollout completions with a loaded ``RolloutEnvironment``."""
+    flat_rows = [dict(row) for row, group in zip(rows, answers, strict=True) for _ in group]
+    flat_completions = [text for group in answers for text in group]
+    flat_prompts = [row["prompt"] for row in flat_rows]
+    columns = {
+        key: [row.get(key) for row in flat_rows]
+        for key in dict.fromkeys(key for row in flat_rows for key in row)
+        if key not in ("prompt", "completion", "completion_ids")
+    }
+
+    reward_fn = loaded_env.reward_func() if callable(getattr(loaded_env, "reward_func", None)) else None
+    raw_scores: Sequence[Any]
+    if callable(reward_fn):
+        raw_scores = reward_fn(
+            completions=flat_completions,
+            prompts=flat_prompts,
+            **columns,
+        )
+    else:
+        collected: list[float] = []
+        for row, completion in zip(flat_rows, flat_completions, strict=True):
+            state = loaded_env.reset(row)
+            try:
+                collected.append(_as_finite_score(loaded_env.score(state, completion, row)))
+            finally:
+                if callable(getattr(loaded_env, "close_episode", None)):
+                    loaded_env.close_episode(state)
+        raw_scores = collected
+
+    if len(raw_scores) != len(flat_completions):
+        raise DataRefusal(
+            f"environment scorer returned {len(raw_scores)} scores for {len(flat_completions)} rollouts"
+        )
+    normalized = [_as_finite_score(score) for score in raw_scores]
+    out: list[list[float]] = []
+    start = 0
+    for group in answers:
+        out.append(normalized[start : start + len(group)])
+        start += len(group)
+    return out
+
+
+def _combine_scores(
+    reward_scores: list[list[float]] | None,
+    env_scores: list[list[float]] | None,
+) -> list[list[float]]:
+    """Combine reward and environment score grids; any ``NaN`` stays unscored."""
+    if reward_scores is None:
+        assert env_scores is not None
+        return env_scores
+    if env_scores is None:
+        return [[_as_finite_score(s) for s in group] for group in reward_scores]
+    combined: list[list[float]] = []
+    for r_group, e_group in zip(reward_scores, env_scores, strict=True):
+        merged: list[float] = []
+        for r_val, e_val in zip(r_group, e_group, strict=True):
+            r_clean = _as_finite_score(r_val)
+            e_clean = _as_finite_score(e_val)
+            if math.isnan(r_clean) or math.isnan(e_clean):
+                merged.append(math.nan)
+            else:
+                merged.append(min(r_clean, e_clean))
+        combined.append(merged)
+    return combined
+
+
+def _hf_batched_generate(
+    model: str,
+    prompts: Sequence[Any],
+    *,
+    samples: int,
+    max_new_tokens: int,
+    seed: int,
+    enable_thinking: bool | None = None,
+    batch_size: int | None = None,
+    quantization: str | None = None,
+) -> list[list[str]]:
+    """Generate ``samples`` rollouts per prompt using batched ``num_return_sequences=K`` with OOM
+    halving; ``quantization: nf4`` loads the weights in 4 bits as the run trains them."""
+    import torch
+    from transformers import set_seed
+
+    from actuator.adapters.inference.transformers import (
+        GRPO_SAMPLING,
+        NoRoom,
+        _apply_chat_template,
+        context,
+        room,
+    )
+    from actuator.adapters.loading import loaders
+    from actuator.eval.runtime import DEFAULT_BATCH_SIZE
+    from actuator.recipes.schema import hub_source
+
+    effective_batch = batch_size or DEFAULT_BATCH_SIZE
+    source, revision = hub_source(model)
+    model_class, tokenizer_class = loaders(None, None)
+    tokenizer = tokenizer_class.from_pretrained(source, revision=revision)
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+    quantized: dict[str, Any] = {}
+    if quantization == "nf4":
+        from transformers import BitsAndBytesConfig
+
+        quantized["quantization_config"] = BitsAndBytesConfig(
+            load_in_4bit=True,
+            bnb_4bit_quant_type="nf4",
+            bnb_4bit_use_double_quant=True,
+            bnb_4bit_compute_dtype=torch.bfloat16,
+        )
+    try:
+        loaded = model_class.from_pretrained(
+            source, revision=revision, device_map="auto", dtype="auto", **quantized
+        ).eval()
+    except TypeError:
+        loaded = model_class.from_pretrained(
+            source, revision=revision, device_map="auto", torch_dtype="auto", **quantized
+        ).eval()
+
+    def encode(prompt: Any) -> list[int]:
+        turns = prompt if isinstance(prompt, list) else [{"role": "user", "content": prompt}]
+        return list(
+            _apply_chat_template(
+                tokenizer,
+                turns,
+                enable_thinking=enable_thinking,
+                add_generation_prompt=True,
+                tokenize=True,
+                return_dict=True,
+            )["input_ids"]
+        )
+
+    encoded_ids = [encode(prompt) for prompt in prompts]
+    if context(loaded.config) < float("inf"):
+        full: list[tuple[int, str]] = []
+        for prompt, ids in zip(prompts, encoded_ids, strict=True):
+            if room(loaded.config, len(ids), 1) < 1:
+                text = prompt[-1]["content"] if isinstance(prompt, list) else prompt
+                full.append((len(ids), str(text)[-60:]))
+        if full:
+            length, ends = max(full)
+            what = (
+                f"Too long: {len(full)} of {len(prompts)} prompts; "
+                f"the longest, which ends {ends!r},"
+            )
+            then = "shorten every such prompt, or use a model with a longer context"
+            raise NoRoom(model, loaded.config, what, length, then)
+
+    def _is_oom(exc: BaseException) -> bool:
+        for oom_type in (
+            getattr(torch, "OutOfMemoryError", None),
+            getattr(getattr(torch, "cuda", None), "OutOfMemoryError", None),
+        ):
+            if oom_type is not None and isinstance(exc, oom_type):
+                return True
+        return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
+
+    def _clear_cache() -> None:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        elif hasattr(torch, "mps") and hasattr(torch.mps, "empty_cache"):
+            torch.mps.empty_cache()
+
+    def _run_chunk(chunk_ids: list[list[int]], n_seqs: int, chunk_seed: int) -> list[list[str]]:
+        width = max(len(ids) for ids in chunk_ids)
+        left = room(loaded.config, width, max_new_tokens)
+        if left < max_new_tokens and len(chunk_ids) > 1:
+            return [
+                group
+                for offset, single in enumerate(chunk_ids)
+                for group in _run_chunk([single], n_seqs, chunk_seed + offset)
+            ]
+        if left < 1:
+            return [[""] * n_seqs for _ in chunk_ids]
+        inputs = tokenizer.pad(
+            {"input_ids": chunk_ids}, padding=True, padding_side="left", return_tensors="pt"
+        ).to(loaded.device)
+        prompt_width = int(inputs["input_ids"].shape[1])
+        set_seed(chunk_seed)
+        with torch.inference_mode():
+            output = loaded.generate(
+                **inputs,
+                max_new_tokens=left,
+                num_return_sequences=n_seqs,
+                pad_token_id=tokenizer.pad_token_id,
+                **GRPO_SAMPLING,
+            )
+        decoded = tokenizer.batch_decode(output[:, prompt_width:], skip_special_tokens=True)
+        return [decoded[i * n_seqs : (i + 1) * n_seqs] for i in range(len(chunk_ids))]
+
+    answers: list[list[str]] = []
+    cur_batch = max(1, min(effective_batch, len(encoded_ids)))
+    cur_seq_chunk = samples
+    idx = 0
+    while idx < len(encoded_ids):
+        chunk = encoded_ids[idx : idx + cur_batch]
+        try:
+            if cur_seq_chunk >= samples:
+                chunk_answers = _run_chunk(chunk, samples, seed + idx)
+            else:
+                chunk_answers = [[] for _ in chunk]
+                remaining = samples
+                part = 0
+                while remaining > 0:
+                    take = min(cur_seq_chunk, remaining)
+                    partial = _run_chunk(chunk, take, seed + idx * samples + part)
+                    for target_list, added in zip(chunk_answers, partial, strict=True):
+                        target_list.extend(added)
+                    remaining -= take
+                    part += 1
+        except RuntimeError as exc:
+            if not _is_oom(exc):
+                raise
+            _clear_cache()
+            if cur_batch > 1:
+                cur_batch = max(1, cur_batch // 2)
+                print(
+                    f"out of memory during generation; retrying with batch size {cur_batch}",
+                    flush=True,
+                )
+                continue
+            if cur_seq_chunk > 1:
+                cur_seq_chunk = max(1, cur_seq_chunk // 2)
+                print(
+                    f"out of memory during generation; retrying with {cur_seq_chunk} answers per call",
+                    flush=True,
+                )
+                continue
+            raise
+        answers.extend(chunk_answers)
+        idx += len(chunk)
+        print(f"answered {idx} of {len(encoded_ids)} prompts ({samples} samples each)", flush=True)
+    return answers
+
+
+def _vllm_endpoint(vllm_url: str | None) -> tuple[str, bool]:
+    """Normalize a vLLM base URL into ``(endpoint_url, is_chat_completions)``."""
+    base = (vllm_url or DEFAULT_VLLM_URL).strip().rstrip("/")
+    if not base:
+        base = DEFAULT_VLLM_URL
+    if base.endswith("/v1/chat/completions"):
+        return base, True
+    if base.endswith("/v1/completions"):
+        return base, False
+    if base.endswith("/v1"):
+        return f"{base}/chat/completions", True
+    return f"{base}/v1/chat/completions", True
+
+
+def _vllm_batched_generate(
+    model: str,
+    prompts: Sequence[Any],
+    *,
+    samples: int,
+    max_new_tokens: int,
+    seed: int,
+    vllm_url: str | None = None,
+    enable_thinking: bool | None = None,
+    batch_size: int | None = None,
+) -> list[list[str]]:
+    """Generate ``samples`` rollouts per prompt via a vLLM OpenAI-compatible HTTP server."""
+    from actuator.eval.runtime import DEFAULT_BATCH_SIZE
+
+    endpoint, is_chat = _vllm_endpoint(vllm_url)
+    headers = {"Content-Type": "application/json"}
+    api_key = os.environ.get("VLLM_API_KEY") or os.environ.get("OPENAI_API_KEY")
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+
+    send_thinking = enable_thinking is not None and is_chat
+
+    def _post(body: Mapping[str, Any]) -> dict[str, Any]:
+        req = urllib.request.Request(
+            endpoint,
+            data=json.dumps(body).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=VLLM_TIMEOUT_SECONDS) as resp:
+            return json.load(resp)
+
+    def _request_one(index_and_prompt: tuple[int, Any]) -> list[str]:
+        nonlocal send_thinking
+        idx, prompt = index_and_prompt
+        if is_chat:
+            turns = prompt if isinstance(prompt, list) else [{"role": "user", "content": str(prompt)}]
+            body: dict[str, Any] = {
+                "model": model,
+                "messages": turns,
+                "n": samples,
+                "max_tokens": max_new_tokens,
+                "temperature": 1.0,
+                "top_p": 1.0,
+                "seed": seed + idx,
+            }
+            if send_thinking:
+                body["chat_template_kwargs"] = {"enable_thinking": enable_thinking}
+        else:
+            prompt_text = (
+                "\n".join(
+                    f"{turn.get('role', 'user')}: {turn.get('content', '')}"
+                    for turn in prompt
+                    if isinstance(turn, Mapping)
+                )
+                if isinstance(prompt, list)
+                else str(prompt)
+            )
+            body = {
+                "model": model,
+                "prompt": prompt_text,
+                "n": samples,
+                "max_tokens": max_new_tokens,
+                "temperature": 1.0,
+                "top_p": 1.0,
+                "seed": seed + idx,
+            }
+        try:
+            payload = _post(body)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 400 and "chat_template_kwargs" in body:
+                send_thinking = False
+                body.pop("chat_template_kwargs", None)
+                try:
+                    payload = _post(body)
+                except (urllib.error.URLError, TimeoutError, OSError, ValueError) as retry_exc:
+                    raise DataRefusal(
+                        f"vLLM request to {endpoint} failed: {type(retry_exc).__name__}: {retry_exc}"
+                    ) from retry_exc
+            else:
+                raise DataRefusal(
+                    f"vLLM request to {endpoint} failed with HTTP {exc.code}: {exc.reason}"
+                ) from exc
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            raise DataRefusal(
+                f"vLLM request to {endpoint} failed: {type(exc).__name__}: {exc}"
+            ) from exc
+
+        choices = payload.get("choices")
+        if not isinstance(choices, list) or len(choices) != samples:
+            got = len(choices) if isinstance(choices, list) else 0
+            raise DataRefusal(
+                f"vLLM endpoint {endpoint} returned {got} completions for prompt {idx}, expected {samples}"
+            )
+        ordered = sorted(
+            enumerate(choices),
+            key=lambda item: item[1].get("index", item[0]) if isinstance(item[1], Mapping) else item[0],
+        )
+        texts: list[str] = []
+        for _, choice in ordered:
+            if not isinstance(choice, Mapping):
+                texts.append("")
+                continue
+            if is_chat:
+                message = choice.get("message")
+                content = message.get("content") if isinstance(message, Mapping) else None
+                if content is None:
+                    content = choice.get("text") or ""
+                texts.append(str(content))
+            else:
+                texts.append(str(choice.get("text") or ""))
+        return texts
+
+    workers = max(1, min(batch_size or DEFAULT_BATCH_SIZE, len(prompts)))
+    answers: list[list[str]] = [[] for _ in prompts]
+    if workers == 1:
+        for idx, prompt in enumerate(prompts):
+            answers[idx] = _request_one((idx, prompt))
+            print(
+                f"answered {idx + 1} of {len(prompts)} prompts ({samples} samples each)",
+                flush=True,
+            )
+        return answers
+
+    completed = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(_request_one, (idx, prompt)): idx for idx, prompt in enumerate(prompts)
+        }
+        for future in concurrent.futures.as_completed(futures):
+            idx = futures[future]
+            answers[idx] = future.result()
+            completed += 1
+            if completed % workers == 0 or completed == len(prompts):
+                print(
+                    f"answered {completed} of {len(prompts)} prompts ({samples} samples each)",
+                    flush=True,
+                )
+    return answers
+
+
 def filter_prompts(
     data: str | Path,
     *,
     model: str,
-    reward: str,
-    samples: int,
+    reward: str | None = None,
+    env: str | None = None,
+    samples: int = 8,
     out: str | Path,
-    max_new_tokens: int = FILTER_TOKENS,
+    min_pass: float | None = None,
+    max_pass: float | None = None,
+    pass_threshold: float = 0.5,
+    enable_thinking: bool | None = None,
+    max_new_tokens: int | None = None,
+    max_length: int | None = None,
     seed: int = 0,
+    use_vllm: bool = False,
+    vllm_url: str | None = None,
+    batch_size: int | None = None,
+    quantization: str | None = None,
+    generator: Callable[[Sequence[Any], int, int], list[list[str]]] | None = None,
+    scorer: Callable[[Sequence[Mapping[str, Any]], Sequence[Sequence[str]]], list[list[float]]]
+    | None = None,
 ) -> dict[str, Any]:
-    """Keep the rows of ``data`` whose prompts ``model`` solves sometimes but not always: each
-    prompt answered ``samples`` times with GRPO's own sampling (TRL 1.14.2's defaults,
-    ``inference.transformers.GRPO_SAMPLING``; the answers bounded by ``max_new_tokens``, GRPO's
-    default completion length), graded by ``reward`` as GRPO grades them, and the row kept when
-    the rewards are not all equal. The kept rows are written to ``out`` unchanged (staged as
-    ``<out>.partial`` and renamed when complete), and the record beside them
-    (:func:`filter_record`), which is returned: ``kept`` of ``of``; ``all_alike``, the rows left
-    out, of them ``always_solved`` (every reward 1) and ``never_solved`` (every reward 0), the
-    rest alike at another reward; and the settings."""
-    from actuator.adapters.inference.transformers import GRPO_SAMPLING, chat_completer
+    """Keep the rows of ``data`` that ``model`` can learn from.
+
+    Each prompt is answered ``samples`` times (using batched ``num_return_sequences=K`` with
+    automatic OOM batch-size halving on local ``transformers``, the weights in 4 bits where
+    ``quantization`` is ``nf4``, or an OpenAI-compatible vLLM server when ``use_vllm`` or
+    ``vllm_url`` is set), then scored by ``reward``, ``env``, or both (the lower of the two).
+    Non-finite scores (``NaN``) are unscored and never count.
+
+    With neither ``min_pass`` nor ``max_pass`` (the default rule), a row is kept when its scored
+    answers do not all earn the same reward: a group of equal rewards gives GRPO no advantage
+    and no gradient. With either, the band rule: a row's pass rate is ``passes / scored``, an
+    answer passing at ``score >= pass_threshold``, and a row is kept when
+    ``min_pass <= pass_rate <= max_pass`` (an omitted side keeps the strict ``> 0.0`` or
+    ``< 1.0`` bound). Kept rows are staged to ``<out>.partial`` and renamed to ``out``, with
+    the record (the rule, the counts and ``pass_count_histogram``) beside them at
+    :func:`filter_record`.
+    """
     from actuator.data.rows import validate
-    from actuator.eval.runtime import DEFAULT_BATCH_SIZE
+    from actuator.errors import ActuatorRefusal
     from actuator.probes.reward import reward_problem, spec_problem
 
     if samples < 2:
         raise DataRefusal(
             f"--samples {samples}: it takes at least 2 answers a prompt to see whether they differ"
         )
+    _validate_pass_band(min_pass, max_pass, pass_threshold)
+
+    cap_tokens = (
+        max_new_tokens
+        if max_new_tokens is not None
+        else (max_length if max_length is not None else FILTER_TOKENS)
+    )
+    recorded_max_length = max_length if max_length is not None else cap_tokens
+    if cap_tokens < 1 or recorded_max_length < 1:
+        raise DataRefusal("--max-new-tokens / --max-length must be at least 1")
+    if batch_size is not None and batch_size < 1:
+        raise DataRefusal(f"--batch-size must be at least 1, not {batch_size}")
+
+    reward_spec = reward.strip() if isinstance(reward, str) and reward.strip() else None
+    env_spec = env.strip() if isinstance(env, str) and env.strip() else None
+    if scorer is None and reward_spec is None and env_spec is None:
+        raise DataRefusal("give --reward SPEC or --env SPEC (or both) to score each answer")
+
     rows = validate(data)
     if any(not isinstance(row.get("prompt"), str | list) for row in rows.rows):
         raise DataRefusal(f"{data}: every row needs a prompt for the model to answer")
-    problem = spec_problem(reward) or reward_problem(reward, rows.rows)
-    if problem is not None:
-        raise DataRefusal(problem)
+
+    if scorer is None and reward_spec is not None:
+        problem = spec_problem(reward_spec) or reward_problem(reward_spec, rows.rows)
+        if problem is not None:
+            raise DataRefusal(problem)
+
     target = Path(out)
     staged = target.with_name(target.name + ".partial")
     if target.exists() or staged.exists():
         raise DataRefusal(f"{target} already exists; write the kept rows to a new file")
-    prompts = [row["prompt"] for row in rows.rows]
-    complete = chat_completer(model, max_new_tokens, prompts, sampling=GRPO_SAMPLING)
-    answers: list[list[str]] = [[] for _ in prompts]
-    for sample in range(samples):
-        for start in range(0, len(prompts), DEFAULT_BATCH_SIZE):
-            for offset, text in enumerate(
-                complete(prompts[start : start + DEFAULT_BATCH_SIZE], seed + sample)
-            ):
-                answers[start + offset].append(text)
-        print(f"answered every prompt {sample + 1} of {samples} times", flush=True)
-    rewards = _grade(reward, rows.rows, answers, chat=True)
-    kept = [row for row, scores in zip(rows.rows, rewards, strict=True) if len(set(scores)) > 1]
-    alike = [scores[0] for scores in rewards if len(set(scores)) == 1]
+
+    loaded_env: Any = None
+    if scorer is None and env_spec is not None:
+        from actuator.probes.envs import load_environment
+
+        try:
+            loaded_env = load_environment(env_spec)
+        except ActuatorRefusal as exc:
+            raise DataRefusal(str(exc)) from exc
+
+    try:
+        prompts = [row["prompt"] for row in rows.rows]
+        if generator is not None:
+            answers = generator(prompts, samples, seed)
+            if len(answers) != len(prompts) or any(len(group) != samples for group in answers):
+                raise DataRefusal(
+                    f"custom generator must return {len(prompts)} groups of {samples} answers"
+                )
+        elif use_vllm or vllm_url:
+            answers = _vllm_batched_generate(
+                model,
+                prompts,
+                samples=samples,
+                max_new_tokens=cap_tokens,
+                seed=seed,
+                vllm_url=vllm_url,
+                enable_thinking=enable_thinking,
+                batch_size=batch_size,
+            )
+        else:
+            answers = _hf_batched_generate(
+                model,
+                prompts,
+                samples=samples,
+                max_new_tokens=cap_tokens,
+                seed=seed,
+                enable_thinking=enable_thinking,
+                batch_size=batch_size,
+                quantization=quantization,
+            )
+
+        if scorer is not None:
+            rewards = [
+                [_as_finite_score(score) for score in group]
+                for group in scorer(rows.rows, answers)
+            ]
+        else:
+            reward_scores = (
+                _grade(reward_spec, rows.rows, answers, chat=True)
+                if reward_spec is not None
+                else None
+            )
+            env_scores = (
+                _grade_env(loaded_env, rows.rows, answers)
+                if loaded_env is not None
+                else None
+            )
+            rewards = _combine_scores(reward_scores, env_scores)
+    finally:
+        if loaded_env is not None and callable(getattr(loaded_env, "close", None)):
+            loaded_env.close()
+
+    if len(rewards) != len(rows.rows):
+        raise DataRefusal(
+            f"scorer returned {len(rewards)} score groups for {len(rows.rows)} rows"
+        )
+
+    pass_count_histogram: dict[str, int] = {str(k): 0 for k in range(samples + 1)}
+    kept: list[dict[str, Any]] = []
+    dropped_all_fail = 0
+    dropped_all_pass = 0
+    dropped_out_of_band = 0
+    dropped_unscored = 0
+    zero_solve_count = 0
+    always_solve_count = 0
+    all_alike_count = 0
+    alike_at_one = 0  # every answer scored 1 (the variance rule's always solved)
+    alike_at_zero = 0  # every answer scored 0 (its never solved)
+    eps = 1e-12
+    banded = min_pass is not None or max_pass is not None
+
+    for row, scores in zip(rows.rows, rewards, strict=True):
+        valid_scores = [score for score in scores if math.isfinite(score)]
+        valid_count = len(valid_scores)
+        if valid_count == 0:
+            dropped_unscored += 1
+            continue
+        passes = sum(1 for score in valid_scores if score >= pass_threshold)
+        pass_rate = passes / valid_count
+        bucket = str(passes)
+        pass_count_histogram[bucket] = pass_count_histogram.get(bucket, 0) + 1
+        if passes == 0:
+            zero_solve_count += 1
+        if passes == valid_count:
+            always_solve_count += 1
+        alike = len(set(valid_scores)) == 1
+        if alike:
+            all_alike_count += 1
+            if valid_scores[0] >= 1.0 - eps:
+                alike_at_one += 1
+            elif valid_scores[0] <= eps:
+                alike_at_zero += 1
+
+        if banded:
+            low_ok = (pass_rate > 0.0) if min_pass is None else (pass_rate + eps >= min_pass)
+            high_ok = (pass_rate < 1.0) if max_pass is None else (pass_rate - eps <= max_pass)
+            keep = low_ok and high_ok
+        else:
+            keep = not alike
+        if keep:
+            kept.append(row)
+        elif passes == 0:
+            dropped_all_fail += 1
+        elif passes == valid_count:
+            dropped_all_pass += 1
+        else:
+            dropped_out_of_band += 1
+
+    total_rows = len(rows.rows)
+    scored_rows = total_rows - dropped_unscored
+    pass_rate_summary = {
+        "zero_solve_fraction": (zero_solve_count / scored_rows) if scored_rows else 0.0,
+        "calibrated_fraction": (len(kept) / scored_rows) if scored_rows else 0.0,
+        "always_solve_fraction": (always_solve_count / scored_rows) if scored_rows else 0.0,
+    }
+    record: dict[str, Any] = {
+        "schema": FILTER_SCHEMA,
+        "status": "complete" if kept else "empty",
+        "rule": "band" if banded else "variance",
+        "source": str(data),
+        "model_id": model,
+        "model": model,
+        "max_length": recorded_max_length,
+        "max_new_tokens": cap_tokens,
+        "enable_thinking": enable_thinking,
+        "samples": samples,
+        "min_pass": min_pass,
+        "max_pass": max_pass,
+        "pass_threshold": pass_threshold,
+        "reward": reward_spec,
+        "env": env_spec,
+        "seed": seed,
+        "total_rows": total_rows,
+        "kept_rows": len(kept),
+        "dropped_all_fail": dropped_all_fail,
+        "dropped_all_pass": dropped_all_pass,
+        "dropped_out_of_band": dropped_out_of_band,
+        "dropped_unscored": dropped_unscored,
+        "pass_count_histogram": pass_count_histogram,
+        "pass_rate_summary": pass_rate_summary,
+        "kept": len(kept),
+        "of": total_rows,
+        "all_alike": all_alike_count,
+        # The band rule counts by passes; the variance rule as 0.2.5 did: answers all scored 1, 0.
+        "always_solved": always_solve_count if banded else alike_at_one,
+        "never_solved": zero_solve_count if banded else alike_at_zero,
+    }
     target.parent.mkdir(parents=True, exist_ok=True)
+    filter_record(target).write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
+    if not kept:
+        if banded:
+            low = "above 0" if min_pass is None else f"at least {min_pass:g}"
+            high = "below 1" if max_pass is None else f"at most {max_pass:g}"
+            why = (
+                f"0 of {total_rows} prompts were solved at a rate {low} and {high} "
+                f"(never solved {dropped_all_fail}, always solved {dropped_all_pass}, outside "
+                f"the band {dropped_out_of_band}, not scored {dropped_unscored})"
+            )
+        else:
+            why = (
+                f"0 of {total_rows} prompts got answers that scored differently: every answer "
+                f"to each prompt earned the same reward (all 1 on {alike_at_one}, all 0 on "
+                f"{alike_at_zero}, all alike at another reward on "
+                f"{all_alike_count - alike_at_one - alike_at_zero}, not scored {dropped_unscored})"
+            )
+        raise DataRefusal(
+            f"{why}, so nothing was written to {target}; the counts are in "
+            f"{filter_record(target)}"
+        )
     staged.write_text("".join(json.dumps(row) + "\n" for row in kept), encoding="utf-8")
     staged.replace(target)
-    record = {
-        "schema": FILTER_SCHEMA,
-        "source": str(data),
-        "kept": len(kept),
-        "of": len(rows.rows),
-        "all_alike": len(alike),
-        "always_solved": sum(score == 1 for score in alike),
-        "never_solved": sum(score == 0 for score in alike),
-        "model": model,
-        "reward": reward,
-        "samples": samples,
-        "seed": seed,
-        "max_new_tokens": max_new_tokens,
-    }
-    filter_record(target).write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
     return record
+
+
+filter_by_pass_rate = filter_prompts
+
+
+def _filter_from_spec(spec_file: str) -> int:
+    """``python -m actuator.data.generate SPEC.json``: :func:`filter_prompts` with the spec's
+    arguments, in a process of its own (a run's example choice, ``pipeline._filter_examples``),
+    its outcome written to the spec's ``outcome`` file: ``{"record": ...}``, or ``{"refused":
+    message}`` for a refusal."""
+    from actuator.errors import ActuatorRefusal, plain_error, refusal_record
+
+    spec = json.loads(Path(spec_file).read_text(encoding="utf-8"))
+    outcome_file = Path(spec.pop("outcome"))
+    try:
+        record = filter_prompts(spec.pop("data"), **spec)
+    except ActuatorRefusal as exc:
+        refused, failure = str(exc), exc
+    except Exception as exc:  # a failure the user can fix, in the CLI's own words
+        refused, failure = plain_error(exc), exc
+        if refused is None:  # Actuator's own defect: the traceback, and the parent says so
+            raise
+    else:
+        outcome_file.write_text(json.dumps({"record": record}), encoding="utf-8")
+        return 0
+    outcome = {
+        "refused": refused,
+        "refusal": refusal_record(failure),
+        "data": isinstance(failure, DataRefusal),
+    }
+    outcome_file.write_text(json.dumps(outcome), encoding="utf-8")
+    return 2
 
 
 def filter_record(out: str | Path) -> Path:
@@ -406,23 +1270,154 @@ def _asks(
     """What the model is asked (``prompt`` and any other columns), and each ask's provenance
     beyond the sample: the spec's prompts, or one question-writing prompt per piece of each
     document, the ``count`` questions of a document shared among its pieces."""
+    asked, origins, _ = _asks_with_meta(spec, documents, count)
+    return asked, origins
+
+
+def _asks_with_meta(
+    spec: GenerateSpec | None,
+    documents: str | Path | None,
+    count: int = PAIRS_PER_DOCUMENT,
+    *,
+    use_ocr: bool = False,
+    allow_urls: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[int, dict[str, Any]]]:
+    """Build prompts, provenance origins, and per-document chunk metadata."""
     if documents is None:
+        assert spec is not None
         asked = [
             dict(entry) if isinstance(entry, dict) else {"prompt": entry} for entry in spec.prompts
         ]
-        return asked, [{} for _ in asked]
-    from actuator.data.documents import texts
+        return asked, [{} for _ in asked], {}
+    from actuator.data.documents import read_documents
 
-    asked, origins = [], []
-    for number, text in enumerate(texts(documents)):
+    asked: list[dict[str, Any]] = []
+    origins: list[dict[str, Any]] = []
+    doc_meta: dict[int, dict[str, Any]] = {}
+    for number, (doc_name, text) in enumerate(
+        read_documents(documents, use_ocr=use_ocr, allow_urls=allow_urls)
+    ):
         pieces = _pieces(text)
+        doc_meta[number] = {
+            "document": number,
+            "name": doc_name,
+            "total_chunks": len(pieces),
+        }
         for piece_number, piece in enumerate(pieces):
             share = max(1, count // len(pieces))
-            asked.append({"prompt": QUESTIONS.format(pairs=share, text=piece)})
-            origins.append({"document": number, "piece": piece_number})
+            asked.append(
+                {
+                    "prompt": QUESTIONS.format(pairs=share, text=piece),
+                    "source_passage": piece,
+                }
+            )
+            origins.append(
+                {
+                    "document": number,
+                    "document_name": doc_name,
+                    "piece": piece_number,
+                }
+            )
     if not asked:
         raise DataRefusal(f"{documents}: no text was found to write questions from")
-    return asked, origins
+    return asked, origins, doc_meta
+
+
+_JSON_OBJ = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```|(\{[\s\S]*\})")
+
+
+def _parse_grounding_verdict(text: str) -> tuple[bool, str]:
+    """Parse a grounding grader's JSON or plain-text response into ``(supported, reason)``.
+
+    Fails closed (returns ``False``) when the response cannot be parsed.
+    """
+    cleaned = _strip_thinking(text)
+    candidates = [cleaned, *(a or b for a, b in _JSON_OBJ.findall(cleaned))]
+    for cand in candidates:
+        cand = cand.strip()
+        if not cand:
+            continue
+        try:
+            parsed = json.loads(cand)
+        except ValueError:
+            continue
+        if isinstance(parsed, dict):
+            reason = str(parsed.get("reason") or "").strip()
+            if "supported" in parsed:
+                val = parsed["supported"]
+                if isinstance(val, bool):
+                    return val, reason
+                if isinstance(val, str):
+                    lower = val.strip().lower()
+                    if lower in ("true", "yes", "supported", "pass"):
+                        return True, reason
+                    if lower in ("false", "no", "unsupported", "fail"):
+                        return False, reason
+            if "verdict" in parsed:
+                lower = str(parsed["verdict"]).strip().lower()
+                if lower in ("supported", "pass", "yes", "true"):
+                    return True, reason
+                if lower in ("unsupported", "fail", "no", "false"):
+                    return False, reason
+    lowered = cleaned.strip().lower()
+    kv_match = re.match(
+        r"^(?:supported|verdict)\s*[:=]\s*(true|false|yes|no|supported|unsupported)\b",
+        lowered,
+    )
+    if kv_match:
+        token = kv_match.group(1)
+        if token in ("true", "yes", "supported"):
+            return True, ""
+        return False, ""
+    if re.match(r"^(?:yes|supported|true)\s*(?:[.!]\s*)?$", lowered):
+        return True, ""
+    if re.match(r"^(?:no|unsupported|false)\s*(?:[.!]\s*)?$", lowered):
+        return False, ""
+    return False, "unparseable_grounding_verdict"
+
+
+def _compute_document_coverage(
+    doc_meta: Mapping[int, Mapping[str, Any]],
+    kept_rows: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Compute per-document and overall chunk coverage from final kept Q&A rows."""
+    covered_by_doc: dict[int, set[int]] = {doc_idx: set() for doc_idx in doc_meta}
+    for row in kept_rows:
+        prov = row.get("provenance")
+        if not isinstance(prov, Mapping):
+            continue
+        doc_idx = prov.get("document")
+        piece_idx = prov.get("piece")
+        if isinstance(doc_idx, int) and isinstance(piece_idx, int) and doc_idx in covered_by_doc:
+            covered_by_doc[doc_idx].add(piece_idx)
+
+    per_doc: list[dict[str, Any]] = []
+    total_chunks_all = 0
+    covered_chunks_all = 0
+    for doc_idx in sorted(doc_meta):
+        info = doc_meta[doc_idx]
+        total_c = int(info.get("total_chunks", 0))
+        cov_c = len(covered_by_doc.get(doc_idx, set()))
+        ratio = round(cov_c / total_c, 4) if total_c > 0 else 0.0
+        total_chunks_all += total_c
+        covered_chunks_all += cov_c
+        per_doc.append(
+            {
+                "document": doc_idx,
+                "name": str(info.get("name", f"document-{doc_idx}")),
+                "total_chunks": total_c,
+                "covered_chunks": cov_c,
+                "coverage_ratio": ratio,
+            }
+        )
+    overall_ratio = round(covered_chunks_all / total_chunks_all, 4) if total_chunks_all > 0 else 0.0
+    return {
+        "total_documents": len(per_doc),
+        "total_chunks": total_chunks_all,
+        "covered_chunks": covered_chunks_all,
+        "coverage_ratio": overall_ratio,
+        "documents": per_doc,
+    }
 
 
 def _pieces(text: str) -> list[str]:
@@ -1297,3 +2292,9 @@ def generate_teacher_dataset(
     }
     _write(out_dir, record)
     return record
+
+
+if __name__ == "__main__":
+    import sys
+
+    raise SystemExit(_filter_from_spec(sys.argv[1]))

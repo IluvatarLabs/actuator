@@ -65,11 +65,19 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="open the web app in your default browser once the server listens",
     )
+    parser.add_argument(
+        "--mcp",
+        action="store_true",
+        default=False,
+        help="let AI coding assistants on this computer use this server (MCP; `actuator mcp` "
+        "connects one), as Settings > For Experts allows them, for as long as it runs",
+    )
 
 
 def run(args: argparse.Namespace) -> int:
     import json
     import os
+    import secrets
     import threading
     from html import escape
     from urllib.parse import urlencode
@@ -81,12 +89,34 @@ def run(args: argparse.Namespace) -> int:
     settings.apply(args.root)
 
     from actuator.cli._main import EXIT_OK, EXIT_REFUSED
+    from actuator.errors import ActuatorRefusal
     from actuator.recipes.hardware import home
     from actuator.server.api import JobAPIServer, _is_loopback
     from actuator.server.jobs import JobStore, RootInUse
+    from actuator.server.mcp import validate_mcp_bind
 
     name = f"actuator {args.command}"
     allow_remote = bool(getattr(args, "allow_remote", False))
+    enable_mcp = bool(getattr(args, "mcp", False))
+    raw_token = getattr(args, "token", None)
+    if raw_token is not None:
+        effective_token = str(raw_token)
+    elif "ACTUATOR_SERVER_TOKEN" in os.environ:
+        effective_token = os.environ["ACTUATOR_SERVER_TOKEN"]
+    else:
+        effective_token = secrets.token_urlsafe(32)
+
+    if enable_mcp:
+        try:
+            validate_mcp_bind(
+                args.host,
+                allow_remote=allow_remote,
+                bearer_token=effective_token,
+            )
+        except ActuatorRefusal as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return EXIT_REFUSED
+
     if not _is_loopback(args.host) and not allow_remote:
         print(
             f"error: --host {args.host} is not a loopback address; pass --allow-remote to opt in "
@@ -137,13 +167,14 @@ def run(args: argparse.Namespace) -> int:
                 _browse(name, opener, info["url"])
             return EXIT_OK
 
-    explicit_token = getattr(args, "token", None) or os.environ.get("ACTUATOR_SERVER_TOKEN")
+    explicit_token = effective_token or None
     try:
         server = JobAPIServer(
             (args.host, args.port),
             store,
             token=explicit_token,
             allow_remote=allow_remote,
+            enable_mcp=enable_mcp,
         )
     except OSError as exc:
         store.close()
@@ -182,12 +213,19 @@ def run(args: argparse.Namespace) -> int:
             "token": server.token,
             "root": str(store.root),
             "remote": allow_remote,
+            "mcp": enable_mcp,
         }
         _private(info, json.dumps(record, indent=2) + "\n")
         first = f"{url}?{urlencode({'token': server.token})}"
         _private(opener, _OPEN_PAGE.format(url=escape(first, quote=True)))
         server.open_file, server.info_file = opener, info
         print(f"{name}: {url}  jobs in {store.root}  (Ctrl-C stops)", flush=True)
+        if enable_mcp:
+            print(
+                f"{name}: AI coding assistants on this computer may use it; connect one with "
+                "`actuator mcp` (Settings > For Experts shows the line to add).",
+                flush=True,
+            )
         if allow_remote:
             print(
                 f"{name}: remote attach enabled on {host}:{port}; keep the bearer token private.",

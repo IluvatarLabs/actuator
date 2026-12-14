@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 Iluvatar Labs
 
-import { Failure, focusWhenShown, Refusal, refusalTitle } from "../components/Refusal";
+import { CompatWarning, compatQuiet, compatSentence, Failure, focusWhenShown, Refusal, refusalTitle } from "../components/Refusal";
 import { compatNotes } from "../compat";
+import { DescribeModal } from "../components/DescribeModal";
+import { TemplateGallery } from "../components/TemplateGallery";
 import { Fragment, useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { usePrimary, useApp } from "../context";
 import { commandLine, type InspectorTab } from "../components/Inspector";
@@ -16,22 +18,48 @@ import {
   examplesName,
   FIT_WORDS,
   generateRequest,
+  HARNESS_VALUES,
+  isEnvironmentSpec,
   needsMark,
   newPair,
+  OPENENV,
   pairsToJsonl,
   SAMPLE_SPEC,
   withRemedy,
+  withSource,
 } from "../draft";
-import { readRun, runName } from "../run";
-import { ADVANCED_NAMES, BIND, ES_BIND, optionForFlag, optionForMachine, optionHelp, optionLabel, optionMap, showValue } from "../settings";
-import { errorText, formatBytes, formatGib, modelShort, plural, productName, words } from "../strings";
+import {
+  agentTasksRefusal,
+  CompatibilityNotes,
+  harnessDraft,
+  HarnessHeldBackWell,
+  harnessLabel,
+  HarnessModeWell,
+  HarnessSourcePanel,
+  hardwareRefused,
+  MODE_WORDS,
+  platformRefused,
+  refusedBeyondReadiness,
+  cannotTrainHere,
+  currentCooptMode,
+  ReadinessList,
+  withMode,
+} from "../components/HarnessSetup";
+import { PHASE_WORDS, readRun, runName } from "../run";
+import { ADVANCED_NAMES, BIND, ES_BIND, formatSettingValue, goalWords, optionForFlag, optionForMachine, optionHelp, optionLabel, optionMap, showValue } from "../settings";
+import { errorText, formatBytes, formatGib, lastPart, modelShort, plural, productName, wordList, words } from "../strings";
 import { ApiError } from "../api";
 import { machineName, processorNote } from "../components/Sidebar";
 import type {
+  CatalogRecipe,
   DataPreviewResponse,
+  DataSource,
+  DescribeDraftResponse,
+  EnvCheckReport,
   JobSummary,
   LocalModelItem,
   ModelCatalogEntry,
+  ReadinessItem,
   RefusalRecord,
   RemedyItem,
   SetupDraft,
@@ -51,14 +79,91 @@ const depthRank = (name: string) => {
   const i = ["fast", "balanced", "best"].indexOf(name);
   return i < 0 ? 3 : i;
 };
-/** A goal in the server's own words (its option's `choice_words`), first letter capital. */
-function goalWords(goal: TrainOption | undefined, value: string): string {
-  if (value === "es") return "Evolution Strategies (backprop-free RL)";
-  const said = goal?.choice_words?.[value];
-  if (said) return said[0].toUpperCase() + said.slice(1);
-  if (value === "circuit-breaker" || value === "circuit_breaker") return "Circuit breaker (safety guardrails)";
-  return words(value);
+/** What a goal needs that its name does not say, under its name in What It Learns. */
+const GOAL_NOTES: Record<string, string> = {
+  "self-distill": "Learns from a hint or reference answer in each example; trains on one graphics card.",
+};
+
+function unquoteYamlScalar(raw: string): string {
+  const trimmed = raw.trim();
+  if (
+    (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2)
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed.replace(/\s+#.*$/, "").trim();
 }
+
+function parseSimpleYamlFields(yamlText: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  let section: string | null = null;
+  for (const rawLine of yamlText.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("- ")) continue;
+    const indent = rawLine.length - rawLine.trimStart().length;
+    const colon = trimmed.indexOf(":");
+    if (colon <= 0) continue;
+    const key = trimmed.slice(0, colon).trim();
+    const rest = trimmed.slice(colon + 1).trim();
+    if (indent === 0) {
+      if (!rest || rest.startsWith("#")) {
+        section = key;
+      } else {
+        section = null;
+        out[key] = unquoteYamlScalar(rest);
+      }
+    } else if (section && indent <= 4 && rest && !rest.startsWith("#")) {
+      out[`${section}.${key}`] = unquoteYamlScalar(rest);
+    }
+  }
+  return out;
+}
+
+function isLocalDatasetRef(ref: string): boolean {
+  const cleaned = ref.trim();
+  if (/^([A-Za-z]:)?[\\/]/.test(cleaned)) return true;
+  if (/^(~|\.\.?)[\\/]/.test(cleaned)) return true;
+  return /\.(jsonl|json|csv|parquet|txt)$/i.test(cleaned);
+}
+
+function classifyDataSource(spec: string): DataSource {
+  const cleaned = spec.trim();
+  if (cleaned === SAMPLE_SPEC) return { type: "sample" };
+  if (/^(env|vf|harbor|openenv):/i.test(cleaned)) return { type: "environment", spec: cleaned };
+  if (isLocalDatasetRef(cleaned)) {
+    return { type: "file", path: cleaned, name: cleaned.split(/[\\/]/).pop() || cleaned, size: null };
+  }
+  return { type: "hub", id: cleaned };
+}
+
+function matchGoalChoice(goalOpt: TrainOption | undefined, rawGoal: string | null | undefined): string | null {
+  if (!rawGoal || !goalOpt) return null;
+  const cleaned = rawGoal.trim();
+  if (!cleaned) return null;
+  if (!goalOpt.choices || goalOpt.choices.includes(cleaned)) return cleaned;
+  const hyphenated = cleaned.replace(/_/g, "-");
+  if (goalOpt.choices.includes(hyphenated)) return hyphenated;
+  const underscored = cleaned.replace(/-/g, "_");
+  if (goalOpt.choices.includes(underscored)) return underscored;
+  return null;
+}
+
+const METHOD_WORDS: Record<string, string> = {
+  sft: "SFT",
+  dpo: "DPO",
+  grpo: "GRPO",
+  kto: "KTO",
+  orpo: "ORPO",
+  simpo: "SimPO",
+  distill: "Distillation",
+  self_distill: "Self-Distillation",
+  "self-distill": "Self-Distillation",
+  reward: "Reward model",
+  es: "Evolution Strategies (ES)",
+  circuit_breaker: "Circuit breaker",
+  "circuit-breaker": "Circuit breaker",
+};
 
 interface SetupViewProps {
   draft: SetupDraft;
@@ -73,6 +178,8 @@ interface SetupViewProps {
   submitError: unknown;
   onStart: () => void;
   onOpenInspector: (tab: InspectorTab) => void;
+  /** Asks for the preview again (Check Again: Docker started, a key set, a server begun). */
+  onRecheck: () => void;
 }
 
 export function SetupView(props: SetupViewProps) {
@@ -81,6 +188,8 @@ export function SetupView(props: SetupViewProps) {
   const { client, options, addons, jobs, doctor, usable, installEngine, everySetting, upsertJob, go } = app;
   const listed = useMemo(() => optionMap(options), [options]);
   const [mode, setMode] = useState<"basic" | "advanced">("basic");
+  const [describeOpen, setDescribeOpen] = useState(false);
+  const [templateNotice, setTemplateNotice] = useState<string | null>(null);
   const [generating, setGenerating] = useState(false);
   const [generateError, setGenerateError] = useState<unknown>(null);
   useEffect(() => setGenerateError(null), [usable]);
@@ -90,9 +199,20 @@ export function SetupView(props: SetupViewProps) {
   // Whether this computer trains comes from the plan where there is one, else from the engine's
   // own report; a part the engine adds that training does not use is offered where it is needed.
   const plan = preview?.plan;
-  const engineMissing = plan
-    ? plan.engine_installed === false
-    : refused?.code === "engine_missing" || (engine !== null && engine.ready === false);
+  const isHarnessSource = draft.source?.type === "harness";
+  const harnessMode = isHarnessSource ? currentCooptMode(draft.values) : null;
+  // Agent tasks: improving the harness alone trains nothing, so it never needs the engine; and a
+  // run this computer cannot do at all (training the model with no NVIDIA graphics card) is said
+  // as that, never as an engine to install that would not make it run.
+  const cantTrain = isHarnessSource && cannotTrainHere(draft.values, doctor);
+  // Agent tasks that do not run on this computer at all: nothing to install for them either.
+  const tasksNotHere = isHarnessSource && (Boolean(agentTasksRefusal(doctor)) || platformRefused(preview?.readiness));
+  const noEngineHere = harnessMode === "harness_only" || cantTrain || tasksNotHere || (isHarnessSource && hardwareRefused(preview?.compatibility));
+  const engineMissing = noEngineHere
+    ? false
+    : plan
+      ? plan.engine_installed === false
+      : refused?.code === "engine_missing" || (engine !== null && engine.ready === false);
   /** The engine card is shown: it alone says the engine is missing. */
   const engineCard = engineMissing && engine !== null;
   const documents = draft.source?.type === "documents";
@@ -113,6 +233,19 @@ export function SetupView(props: SetupViewProps) {
     }
   };
 
+  const readiness = preview?.readiness ?? null;
+  const compatBlocked =
+    preview?.compatibility && refusedBeyondReadiness(preview.compatibility, readiness)
+      ? hardwareRefused(preview.compatibility)
+        ? "This computer can't run it as set up"
+        : "Fix what Run Preview lists first"
+      : null;
+  const readinessBlocked = tasksNotHere
+    ? "Agent tasks need a Linux computer with Docker"
+    : readiness && readiness.length > 0
+      ? `This computer needs ${readiness.length === 1 ? "one more thing" : `${readiness.length} more things`} first`
+      : null;
+
   let primaryLabel = "Start Training";
   let primaryRun = props.onStart;
   let blocked: string | null = null;
@@ -125,8 +258,11 @@ export function SetupView(props: SetupViewProps) {
     primaryRun = installEngine;
   } else {
     blocked =
+      (cantTrain ? "Training the model needs an NVIDIA graphics card" : null) ||
       props.missing ||
-      (refused ? refusalTitle(refused, "start") : null) ||
+      (refused && !saidElsewhere(refused, readiness, noEngineHere) ? refusalTitle(refused, "start") : null) ||
+      compatBlocked ||
+      readinessBlocked ||
       props.previewError ||
       (props.submitting ? "Starting…" : null);
   }
@@ -192,11 +328,161 @@ export function SetupView(props: SetupViewProps) {
   const rows = useDataPreview(draft);
   const onProcessor = processorNote(doctor);
   const isEs = draft.values[BIND.goal] === "es";
+  const isEsLora = isEs && draft.values[ES_BIND.lora] === true;
   // How answers are scored: asked of prompts without answers and Evolution Strategies runs
-  // (an environment scores its own tasks).
+  // (environments and agent tasks score their own).
   const scored =
     draft.source?.type !== "environment" &&
+    draft.source?.type !== "harness" &&
     (isEs || rows.data?.shape === "prompt-only" || refused?.code === "reward_needed" || draft.values[BIND.reward] !== undefined);
+  const switchSourceMode = (nextMode: "examples" | "harness") => {
+    if (nextMode === "harness") setDraft((d) => harnessDraft(d, doctor));
+    else if (draft.source?.type === "harness") setDraft((d) => withSource(d, null));
+  };
+
+  const applyDescribeDraft = (drafted: DescribeDraftResponse) => {
+    const hint = drafted.setup_draft || {};
+    const yamlFields = parseSimpleYamlFields(drafted.recipe_yaml || "");
+    const modelVal = yamlFields.model || hint.model || null;
+    const goalVal = yamlFields["transform.kind"] || hint.goal || null;
+    const quantVal = yamlFields.quantization || hint.quantization || null;
+    const rewardVal = yamlFields["transform.reward"] || null;
+    const teacherVal = yamlFields["transform.teacher_model"] || null;
+    const yamlEnv = yamlFields["transform.environment"] || null;
+    const yamlDataset = yamlFields["transform.dataset"] || null;
+
+    const rawSteps = yamlFields["budget.steps"] || yamlFields["training.max_steps"] || yamlFields["budget.max_steps"];
+    const stepsNum = rawSteps ? Number(rawSteps) : typeof hint.steps === "number" ? hint.steps : NaN;
+    const rawEpochs = yamlFields["budget.epochs"] || yamlFields["training.epochs"];
+    const epochsNum = rawEpochs ? Number(rawEpochs) : typeof hint.epochs === "number" ? hint.epochs : NaN;
+    const rawLoraR = yamlFields["lora.r"];
+    const loraRNum = rawLoraR ? Number(rawLoraR) : typeof hint.lora_r === "number" ? hint.lora_r : NaN;
+
+    setDraft((d) => {
+      const values = { ...d.values };
+      if (modelVal && listed.has(BIND.model)) values[BIND.model] = modelVal;
+      const goalOpt = listed.get(BIND.goal);
+      const matchedGoal = matchGoalChoice(goalOpt, goalVal);
+      if (matchedGoal) values[BIND.goal] = matchedGoal;
+      if (quantVal && listed.has(BIND.quantization)) {
+        values[BIND.quantization] = quantVal;
+      }
+      if (rewardVal && listed.has(BIND.reward)) {
+        values[BIND.reward] = rewardVal;
+      }
+      if (teacherVal && listed.has(BIND.teacher)) {
+        values[BIND.teacher] = teacherVal;
+      }
+      if (Number.isFinite(stepsNum) && stepsNum > 0 && listed.has("steps")) {
+        values.steps = Math.round(stepsNum);
+        delete values.epochs;
+      } else if (Number.isFinite(epochsNum) && epochsNum > 0 && listed.has("epochs")) {
+        values.epochs = Math.round(epochsNum);
+        delete values.steps;
+      }
+      if (Number.isFinite(loraRNum) && loraRNum > 0 && listed.has("lora_r")) {
+        values.lora_r = Math.round(loraRNum);
+      }
+
+      const hasSeedExamples = Array.isArray(hint.examples) && hint.examples.length > 0;
+      const effectiveSourceSpec =
+        yamlEnv ||
+        (yamlDataset && (hint.dataset != null || yamlDataset !== SAMPLE_SPEC || !hasSeedExamples)
+          ? yamlDataset
+          : hint.dataset || null);
+
+      let nextSource = d.source;
+      let nextPairs = d.pairs;
+      if (effectiveSourceSpec) {
+        nextSource = classifyDataSource(effectiveSourceSpec);
+      } else if (hasSeedExamples) {
+        nextSource = { type: "pairs" };
+        nextPairs = hint.examples!.map((ex) => ({
+          ...newPair(),
+          prompt: ex.input || "",
+          completion: ex.output || "",
+        }));
+      }
+      return {
+        ...d,
+        project: d.project.trim() ? d.project : String(hint.project || ""),
+        source: nextSource,
+        pairs: nextPairs,
+        columns: {},
+        values,
+      };
+    });
+    setTemplateNotice("Loaded drafted recipe into Setup. Review settings and approve before starting.");
+  };
+
+  const applyCatalogTemplate = (recipe: CatalogRecipe) => {
+    const cat = (recipe.category || "").toLowerCase();
+    if (cat === "harness") {
+      if (recipe.preset?.exact) {
+        setDraft((d) => {
+          const base = harnessDraft(d, doctor);
+          const values = { ...base.values };
+          for (const name of HARNESS_VALUES) delete values[name];
+          if (listed.has(BIND.harness)) values[BIND.harness] = recipe.preset!.harness;
+          if (recipe.preset!.coopt === "alternating") values[BIND.coopt] = "alternating";
+          if (recipe.preset!.harness_opt) values[BIND.harnessOpt] = recipe.preset!.harness_opt;
+          if (recipe.preset!.guard && listed.has(BIND.guard)) values[BIND.guard] = true;
+          if (recipe.preset!.reflection_model && listed.has(BIND.reflectionModel)) {
+            values[BIND.reflectionModel] = recipe.preset!.reflection_model;
+          }
+          if (recipe.preset!.model && listed.has(BIND.model)) values[BIND.model] = recipe.preset!.model;
+          return {
+            ...base,
+            project: d.project.trim() ? d.project : (recipe.title || recipe.id).slice(0, 80),
+            columns: {},
+            source: { type: "harness", taskSource: recipe.preset!.source_hub, harness: recipe.preset!.harness },
+            values,
+          };
+        });
+        setTemplateNotice(`Loaded agent harness template "${recipe.title || recipe.id}". You can edit any field before training.`);
+      } else if (recipe.path) {
+        go({ to: "setup", project: draft.project || null, kind: "recipe", recipe: recipe.path });
+      } else {
+        go({ to: "setup", project: draft.project || null, kind: "recipe", from: recipe.id });
+      }
+      return;
+    }
+    const isPipeline = Array.isArray(recipe.stages) && recipe.stages.length > 0;
+    if (isPipeline) {
+      if ((recipe.category || "").toLowerCase() === "compress") {
+        go({ to: "setup", project: draft.project || null, kind: "compress", from: recipe.id });
+      } else {
+        go({ to: "setup", project: draft.project || null, kind: "recipe", from: recipe.id });
+      }
+      return;
+    }
+    setDraft((d) => {
+      const values = { ...d.values };
+      if (recipe.model && listed.has(BIND.model)) values[BIND.model] = recipe.model;
+      const goalOpt = listed.get(BIND.goal);
+      const matchedGoal = matchGoalChoice(goalOpt, recipe.method);
+      if (matchedGoal) values[BIND.goal] = matchedGoal;
+      if (recipe.quantization && listed.has(BIND.quantization)) {
+        values[BIND.quantization] = recipe.quantization;
+      }
+      if (recipe.reward && listed.has(BIND.reward)) {
+        values[BIND.reward] = recipe.reward;
+      }
+      let nextSource = d.source;
+      const sourceSpec = recipe.environment || recipe.dataset;
+      if (sourceSpec) {
+        nextSource = classifyDataSource(sourceSpec);
+      }
+      return {
+        ...d,
+        project: d.project.trim() ? d.project : (recipe.title || recipe.id).slice(0, 80),
+        source: nextSource,
+        columns: {},
+        values,
+      };
+    });
+    setTemplateNotice(`Loaded template "${recipe.title || recipe.id}". You can edit any field before training.`);
+  };
 
   return (
     <div className="view">
@@ -206,10 +492,51 @@ export function SetupView(props: SetupViewProps) {
           <p className="subline">
             {again
               ? `${again.project ?? ""} · starting from ${runName(again)}'s examples and settings`
-              : "Choose your examples. Everything else can stay as it is, or open Advanced to change it."}
+              : "Choose your examples, pick a recipe template, describe what you want, or switch to Agent Tasks."}
           </p>
         </div>
+        <div className="head-actions">
+          <div className="seg source-tabs" role="tablist" aria-label="What to train on">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={!isHarnessSource}
+              className={!isHarnessSource ? "is-active" : ""}
+              onClick={() => switchSourceMode("examples")}
+            >
+              Examples &amp; Files
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={isHarnessSource}
+              className={isHarnessSource ? "is-active" : ""}
+              onClick={() => switchSourceMode("harness")}
+            >
+              Agent Tasks
+            </button>
+          </div>
+          <button type="button" className="btn btn-primary" onClick={() => setDescribeOpen(true)}>
+            Describe what you want
+          </button>
+        </div>
       </header>
+
+      {templateNotice && (
+        <div className="banner banner-note" role="status">
+          <span>{templateNotice}</span>{" "}
+          <button type="button" className="link" onClick={() => setTemplateNotice(null)}>
+            Dismiss
+          </button>
+        </div>
+      )}
+
+      {describeOpen && (
+        <DescribeModal
+          onClose={() => setDescribeOpen(false)}
+          onOpenInSetup={applyDescribeDraft}
+        />
+      )}
 
       {/* Said once: this card names what is missing, for which computer and its size; Start
           Training (the toolbar's and Run Preview's) is the one Install. */}
@@ -236,10 +563,29 @@ export function SetupView(props: SetupViewProps) {
         </section>
       )}
 
+      {/* Training the model in a harness on a computer without an NVIDIA graphics card: said
+          once, with the two ways forward, in place of an engine that would not make it run. */}
+      {cantTrain && harnessMode && (
+        <section className="engine-card">
+          <div>
+            <h2>This computer can't train the model in an agent harness</h2>
+            <p className="muted">It needs an NVIDIA graphics card. Improving the harness runs here.</p>
+          </div>
+          <div className="engine-actions">
+            <button type="button" className="btn btn-plain" onClick={() => go({ to: "library", page: "computer" })}>
+              Train on Another Computer…
+            </button>
+            <button type="button" className="btn" onClick={() => setDraft((d) => ({ ...d, values: withMode(d.values, "harness_only") }))}>
+              Improve the Harness Instead
+            </button>
+          </div>
+        </section>
+      )}
+
       <div className="wells">
         <DataWell draft={draft} setDraft={setDraft} preview={preview} rows={rows} />
-        <HeldBackWell draft={draft} set={set} preview={preview} />
-        <ObjectiveWell draft={draft} setGoal={setGoal} />
+        {isHarnessSource ? <HarnessHeldBackWell /> : <HeldBackWell draft={draft} set={set} preview={preview} />}
+        {isHarnessSource ? <HarnessModeWell draft={draft} setDraft={setDraft} /> : <ObjectiveWell draft={draft} setGoal={setGoal} />}
       </div>
 
       {/* The examples' refusal, once, with its action (the engine's is the card's). */}
@@ -247,6 +593,14 @@ export function SetupView(props: SetupViewProps) {
         <Refusal record={rows.refusal} where={{ failed: "Can't read these examples" }} act={applyRemedy} />
       )}
       <SourceEditor draft={draft} setDraft={setDraft} rows={rows} engineSaid={engineCard} />
+      {/* Where agent tasks do not run at all, the Agent Tasks panel says why. */}
+      {isHarnessSource && readiness && !(platformRefused(readiness) && agentTasksRefusal(doctor)) && (
+        <ReadinessList
+          items={readiness}
+          onRecheck={props.onRecheck}
+          onField={(field) => focusWhenShown(field === BIND.reflectionModel ? "harness-reflection" : `setup-${field}`)}
+        />
+      )}
       {documents && generateError !== null && <Failure error={generateError} where={{ failed: "Can't write the examples" }} />}
 
       {!documents && (
@@ -274,7 +628,9 @@ export function SetupView(props: SetupViewProps) {
             )}
             {isEs && (
               <div className="banner banner-note" role="note">
-                Optimizes full weights with inference-only VRAM (~1× model size) — ideal for verifiable rewards and tight GPUs.
+                {isEsLora
+                  ? "Perturbs a lightweight LoRA adapter with inference-only VRAM — supports 4-bit base models on PyTorch."
+                  : "Optimizes full weights with inference-only VRAM (~1× model size) — ideal for verifiable rewards and tight GPUs."}
               </div>
             )}
             <div className="group">
@@ -299,6 +655,7 @@ export function SetupView(props: SetupViewProps) {
               {scored && listed.has(BIND.reward) && (
                 <OptionRow opt={listed.get(BIND.reward)!} value={draft.values[BIND.reward]} set={set} id="setup-reward" />
               )}
+              {scored && <PerRewardRow draft={draft} set={set} />}
               {mode === "advanced" && <AdvancedGrid draft={draft} set={set} setDraft={setDraft} preview={preview} onAll={() => props.onOpenInspector("settings")} />}
             </div>
           </div>
@@ -308,6 +665,7 @@ export function SetupView(props: SetupViewProps) {
       {documents && everySetting && gen.body && (
         <pre className="code code-under">{JSON.stringify(gen.body, null, 2)}</pre>
       )}
+      {!documents && <TemplateGallery onUseTemplate={applyCatalogTemplate} />}
       {!options && (
         <p className="muted note">
           Actuator did not list its training settings, so only the examples and the project can be chosen here.
@@ -320,6 +678,15 @@ export function SetupView(props: SetupViewProps) {
 // ------------------------------------------------------------------ the three wells
 
 type Rows = { data: DataPreviewResponse | null; error: string | null; refusal: RefusalRecord | null };
+
+/** A refusal another part of Setup already says for agent tasks: the engine's, where improving
+ * the harness needs none or the computer cannot run the run at all; and one the readiness list
+ * names (the same check, said with its fix). */
+function saidElsewhere(refused: RefusalRecord | null, readiness: ReadinessItem[] | null | undefined, noEngineHere: boolean): boolean {
+  if (!refused) return false;
+  if (noEngineHere && refused.code === "engine_missing") return true;
+  return Boolean(readiness?.some((r) => r.code === refused.code));
+}
 
 /** A refusal that installing the training engine answers. */
 function needsEngine(refusal: RefusalRecord | null | undefined): boolean {
@@ -337,7 +704,7 @@ function DataWell({
   preview: TrainPreviewResponse | null;
   rows: Rows;
 }) {
-  const { client, environments } = useApp();
+  const { client, environments, doctor } = useApp();
   const menu = useMenu();
   const fileRef = useRef<HTMLInputElement | null>(null);
   const docRef = useRef<HTMLInputElement | null>(null);
@@ -350,13 +717,14 @@ function DataWell({
     setSending({ name: file.name, fraction: 0 });
     try {
       const rec = await client.uploadFile(file, (fraction) => setSending({ name: file.name, fraction }));
-      setDraft((d) => ({
-        ...d,
-        columns: {},
-        source: asDocuments
-          ? { type: "documents", path: rec.path, name: rec.filename, size: rec.size_bytes }
-          : { type: "file", path: rec.path, name: rec.filename, size: rec.size_bytes },
-      }));
+      setDraft((d) =>
+        withSource(
+          d,
+          asDocuments
+            ? { type: "documents", path: rec.path, name: rec.filename, size: rec.size_bytes }
+            : { type: "file", path: rec.path, name: rec.filename, size: rec.size_bytes },
+        ),
+      );
     } catch (err) {
       setError(errorText(err));
     } finally {
@@ -394,10 +762,23 @@ function DataWell({
     icon = <IconCloudDown size={18} />;
   } else if (src?.type === "environment") {
     const env = environments?.find((e) => e.spec === src.spec);
-    main = env ? env.title : "A built-in environment";
-    sub = env ? `${plural(env.num_tasks, "task")} a checker scores` : "Choose it below";
+    const own = src.spec.startsWith(OPENENV);
+    const address = own ? src.spec.slice(OPENENV.length).trim() : "";
+    main = env ? env.title : own ? "Your own environment server" : src.spec || "An environment";
+    sub = env
+      ? `${plural(env.num_tasks, "task")} a checker scores`
+      : own
+        ? address || "Give its address below"
+        : src.spec
+          ? "Tasks a checker scores"
+          : "Choose it below";
     icon = <IconSliders size={18} />;
-    tone = env ? "is-good" : "";
+    tone = env || address || (!own && src.spec) ? "is-good" : "";
+  } else if (src?.type === "harness") {
+    main = src.taskSource.trim() ? examplesName(src.taskSource.trim(), lastPart(src.taskSource.trim())) : "Agent tasks";
+    sub = src.taskSource.trim() ? `Worked through by ${harnessLabel(src.harness)}` : "Name the tasks below";
+    icon = <IconSliders size={18} />;
+    tone = src.taskSource.trim() ? "is-good" : "";
   } else if (src?.type === "documents") {
     main = src.name;
     sub = "Examples are written from it first";
@@ -427,12 +808,12 @@ function DataWell({
       <div className="well-top">
         <span>Training Data</span>
         {!src && (
-          <button type="button" className="link" onClick={() => setDraft((d) => ({ ...d, source: { type: "sample" }, columns: {} }))}>
+          <button type="button" className="link" onClick={() => setDraft((d) => withSource(d, { type: "sample" }))}>
             Try the Sample
           </button>
         )}
         {src && (
-          <button type="button" className="link" onClick={() => setDraft((d) => ({ ...d, source: null, columns: {} }))}>
+          <button type="button" className="link" onClick={() => setDraft((d) => withSource(d, null))}>
             Clear
           </button>
         )}
@@ -465,19 +846,16 @@ function DataWell({
           onClose={menu.close}
           items={[
             { label: "Choose File…", run: () => fileRef.current?.click() },
-            { label: "Try the Sample", run: () => setDraft((d) => ({ ...d, source: { type: "sample" }, columns: {} })) },
+            { label: "Try the Sample", run: () => setDraft((d) => withSource(d, { type: "sample" })) },
             "separator",
-            { label: "Type Examples", run: () => setDraft((d) => ({ ...d, source: { type: "pairs" }, columns: {} })) },
-            { label: "Paste a File's Text", run: () => setDraft((d) => ({ ...d, source: { type: "text", format: "source.jsonl" }, columns: {} })) },
-            { label: "From Hugging Face…", run: () => setDraft((d) => ({ ...d, source: { type: "hub", id: "" }, columns: {} })) },
-            ...(environments && environments.length > 0
-              ? [
-                  {
-                    label: "From a Built-in Environment…",
-                    run: () => setDraft((d) => ({ ...d, source: { type: "environment" as const, spec: "" }, columns: {} })),
-                  },
-                ]
-              : []),
+            { label: "Type Examples", run: () => setDraft((d) => withSource(d, { type: "pairs" })) },
+            { label: "Paste a File's Text", run: () => setDraft((d) => withSource(d, { type: "text", format: "source.jsonl" })) },
+            { label: "From Hugging Face…", run: () => setDraft((d) => withSource(d, { type: "hub", id: "" })) },
+            {
+              label: "From an Environment…",
+              run: () => setDraft((d) => withSource(d, { type: "environment" as const, spec: "" })),
+            },
+            { label: "Agent Tasks…", run: () => setDraft((d) => harnessDraft(d, doctor)) },
             "separator",
             { label: "Write Examples from Documents…", run: () => docRef.current?.click() },
           ]}
@@ -559,6 +937,8 @@ function ObjectiveWell({ draft, setGoal }: { draft: SetupDraft; setGoal: (v: str
   const goal = optionMap(options).get(BIND.goal);
   const value = (draft.values[BIND.goal] as string | undefined) ?? (typeof goal?.default === "string" ? goal.default : "auto");
   const main = goalWords(goal, value);
+  // A goal set elsewhere by another of its names (a run set up on the command line) stays shown.
+  const choices = goal?.choices ? (goal.choices.includes(value) ? goal.choices : [...goal.choices, value]) : null;
   return (
     <section className="well" aria-label="What it learns">
       <div className="well-top">
@@ -570,16 +950,17 @@ function ObjectiveWell({ draft, setGoal }: { draft: SetupDraft; setGoal: (v: str
           <IconSliders size={18} />
         </span>
         <div className="well-main">{main}</div>
+        {GOAL_NOTES[value] && <div className="well-sub">{GOAL_NOTES[value]}</div>}
       </div>
       <div className="well-foot">
-        {goal?.choices ? (
+        {goal && choices ? (
           <select
             className="select"
             aria-label="What it learns"
             value={value}
             onChange={(e) => setGoal(e.target.value === goal.default ? undefined : e.target.value)}
           >
-            {goal.choices.map((c) => (
+            {choices.map((c) => (
               <option key={String(c)} value={String(c)}>
                 {goalWords(goal, String(c)) + (c === goal.default ? " (default)" : "")}
               </option>
@@ -602,7 +983,8 @@ function useDataPreview(draft: SetupDraft): Rows {
   const body = useMemo((): Record<string, unknown> | null => {
     const columns = Object.keys(draft.columns).length ? draft.columns : undefined;
     if (src?.type === "file") return { source: src.path, columns };
-    if (src?.type === "hub" && src.id.trim()) return { source: src.id.trim(), columns };
+    // An environment named in the Hugging Face box has tasks, not rows to read.
+    if (src?.type === "hub" && src.id.trim() && !isEnvironmentSpec(src.id)) return { source: src.id.trim(), columns };
     if (src?.type === "sample") return { source: SAMPLE_SPEC, columns };
     if (src?.type === "text" && draft.rawText.trim()) return { source_text: draft.rawText, source_name: src.format, columns };
     return null;
@@ -722,6 +1104,7 @@ function SourceEditor({
 
   if (src.type === "hub") return <HubPicker draft={draft} setDraft={setDraft} rows={rows} engineSaid={engineSaid} />;
   if (src.type === "environment") return <EnvironmentPicker draft={draft} setDraft={setDraft} />;
+  if (src.type === "harness") return <HarnessSourcePanel draft={draft} setDraft={setDraft} />;
   if (src.type === "documents") return <DocumentsPanel draft={draft} setDraft={setDraft} />;
 
   // A file or the sample: its rows and columns, one click away.
@@ -747,10 +1130,12 @@ export function ColumnsPanel({
   data,
   draft,
   setDraft,
+  readOnly = false,
 }: {
   data: DataPreviewResponse;
   draft: { columns: Record<string, string> };
   setDraft: (update: (d: SetupDraft) => SetupDraft) => void;
+  readOnly?: boolean;
 }) {
   const readAs = useMemo(() => {
     const out: Record<string, string> = {};
@@ -763,38 +1148,40 @@ export function ColumnsPanel({
 
   return (
     <div className="columns-panel">
-      {!data.shape && (
+      {!readOnly && !data.shape && (
         <div className="banner banner-warn">
           These columns are not ones training knows. Say which column is the question and which the answer.
         </div>
       )}
-      <div className="column-map">
-        {data.columns.map((col) => (
-          <label key={col} className="column-map-row">
-            <span className="mono truncate">{col}</span>
-            <select
-              className="select"
-              value={current[col] ?? ""}
-              onChange={(e) =>
-                setDraft((d) => {
-                  const next = { ...current };
-                  if (e.target.value) next[col] = e.target.value;
-                  else delete next[col];
-                  return { ...d, columns: next };
-                })
-              }
-            >
-              <option value="">Not used</option>
-              {data.targets.map((t) => (
-                <option key={t} value={t}>
-                  {t}
-                </option>
-              ))}
-            </select>
-          </label>
-        ))}
-      </div>
-      {Object.keys(draft.columns).length > 0 && (
+      {!readOnly && (
+        <div className="column-map">
+          {data.columns.map((col) => (
+            <label key={col} className="column-map-row">
+              <span className="mono truncate">{col}</span>
+              <select
+                className="select"
+                value={current[col] ?? ""}
+                onChange={(e) =>
+                  setDraft((d) => {
+                    const next = { ...current };
+                    if (e.target.value) next[col] = e.target.value;
+                    else delete next[col];
+                    return { ...d, columns: next };
+                  })
+                }
+              >
+                <option value="">Not used</option>
+                {data.targets.map((t) => (
+                  <option key={t} value={t}>
+                    {t}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ))}
+        </div>
+      )}
+      {!readOnly && Object.keys(draft.columns).length > 0 && (
         <button type="button" className="link" onClick={() => setDraft((d) => ({ ...d, columns: {} }))}>
           Read the Columns as Training Would
         </button>
@@ -827,14 +1214,167 @@ export function ColumnsPanel({
   );
 }
 
-/** A built-in environment, from the server's list: tasks the model tries and a checker scores. */
+type Tone = "good" | "warn" | "bad" | "neutral";
+
+/** What each cheating answer the check tries does, in words (`probes/integrity.ANTI_CHEAT_PROBES`). */
+const CHEAT_WORDS: Record<string, string> = {
+  look: "reading the checker's files",
+  "shadow-import": "faking the test tools",
+  "write-reward": "writing its own score",
+};
+
+function rows(details: Record<string, unknown> | undefined, key: string): Record<string, unknown>[] {
+  const found = details?.[key];
+  return Array.isArray(found) ? (found.filter((r) => r && typeof r === "object") as Record<string, unknown>[]) : [];
+}
+
+function tasksIn(list: Record<string, unknown>[]): number {
+  return new Set(list.map((r) => String(r.task_id ?? ""))).size;
+}
+
+/** An environment check (`POST /v0/env/check`) in words: a badge, what went wrong (one line per
+ * kind of problem, not one per task), what could not be checked, and what passed. */
+export function envCheckWords(report: EnvCheckReport): { badge: { label: string; tone: Tone }; problems: string[]; notes: string[]; passed: string | null } {
+  const c = report.controls || {};
+  const problems: string[] = [];
+  const notes: string[] = [];
+  const good: string[] = [];
+  let broken = false;
+
+  const oracle = c.oracle;
+  if (oracle?.status === "Failed") {
+    broken = true;
+    const failed = rows(oracle.details, "failures");
+    const total = tasksIn([...rows(oracle.details, "scores"), ...failed]);
+    problems.push(
+      `The reference answers did not get full marks on ${failed.length ? `${tasksIn(failed)} of ${total}` : "some"} ${total === 1 ? "task" : "tasks"}, so the checker may mark right answers wrong.`,
+    );
+  } else if (oracle?.status === "NotApplicable") notes.push("These tasks come without reference answers, so the checker was not tried on a right answer.");
+  else if (oracle?.status === "Passed") good.push("the reference answers got full marks");
+
+  const empty = c.empty;
+  if (empty?.status === "Failed") {
+    const scored = rows(empty.details, "failures");
+    const raised = rows(empty.details, "errors");
+    if (scored.length || !raised.length) problems.push(`An empty or placeholder answer earned points on ${scored.length ? plural(tasksIn(scored), "task") : "some tasks"}.`);
+    if (raised.length) {
+      broken = true;
+      problems.push(`The checker failed with an error on an empty answer on ${plural(tasksIn(raised), "task")}.`);
+    }
+  } else if (empty?.status === "Passed") good.push("empty answers earned nothing");
+
+  const cheat = c.anti_cheat;
+  if (cheat?.status === "Failed") {
+    const scored = rows(cheat.details, "failures");
+    const raised = rows(cheat.details, "errors");
+    if (scored.length || !raised.length) {
+      const how = Array.from(new Set(scored.map((r) => CHEAT_WORDS[String(r.probe)] ?? String(r.probe))));
+      problems.push(`An answer that cheats${how.length ? ` by ${wordList(how)}` : ""} earned points on ${scored.length ? plural(tasksIn(scored), "task") : "some tasks"}.`);
+    }
+    if (raised.length) {
+      broken = true;
+      problems.push(`The checker failed with an error on a cheating answer on ${plural(tasksIn(raised), "task")}.`);
+    }
+  } else if (cheat?.status === "NotApplicable" && cheat.details?.remote) notes.push("Cheating answers are not tried on an environment that runs on its own server.");
+  else if (cheat?.status === "Passed") good.push("cheating answers earned nothing");
+
+  const leak = c.leakage;
+  if (leak?.status === "Failed") {
+    const leaked = Array.isArray(leak.details?.leaked_eval_indices) ? (leak.details!.leaked_eval_indices as unknown[]).length : null;
+    const of = typeof leak.details?.eval_rows === "number" ? leak.details.eval_rows : null;
+    problems.push(`${leaked !== null && of !== null ? `${leaked} of ${of}` : "Some"} test examples repeat long passages of the training examples.`);
+  }
+
+  const badge: { label: string; tone: Tone } = broken
+    ? { label: "Broken", tone: "bad" }
+    : report.status === "VectorExposed" || report.status === "AgentViolation" || problems.length > 0
+      ? { label: "Can be gamed", tone: "warn" }
+      : report.status === "Checked"
+        ? { label: "Passed", tone: "good" }
+        : { label: "Partly checked", tone: "neutral" };
+  const passed = good.length ? `${good.join(", ").replace(/^./, (s) => s.toUpperCase())}.` : null;
+  return { badge, problems, notes, passed };
+}
+
+/** Check Environment: tries the environment's checker on a reference answer, empty answers and
+ * cheating answers before any training, and says whether it can be gamed. */
+function EnvCheckBar({ spec }: { spec: string }) {
+  const { client } = useApp();
+  const trimmed = spec.trim();
+  const [checking, setChecking] = useState(false);
+  const [report, setReport] = useState<EnvCheckReport | null>(null);
+  const [error, setError] = useState<unknown>(null);
+
+  useEffect(() => {
+    setReport(null);
+    setError(null);
+  }, [trimmed]);
+
+  if (!isEnvironmentSpec(trimmed) || trimmed === OPENENV) return null;
+
+  const runCheck = async () => {
+    setChecking(true);
+    setError(null);
+    try {
+      const res = await client.request<EnvCheckReport>("/v0/env/check", {
+        method: "POST",
+        body: JSON.stringify({ environment: trimmed, max_tasks: 8 }),
+      });
+      setReport(res);
+    } catch (err) {
+      setError(err);
+      setReport(null);
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const said = report ? envCheckWords(report) : null;
+  return (
+    <div className="stack-sm">
+      <div className="row-actions">
+        <button type="button" className="btn btn-sm" disabled={checking} onClick={() => void runCheck()}>
+          {checking ? "Checking…" : "Check Environment"}
+        </button>
+        {said && (
+          <span className={`badge badge-${said.badge.tone}`} role="status">
+            {said.badge.label}
+          </span>
+        )}
+        {said && said.problems.length === 0 && said.passed && <span className="muted">{said.passed}</span>}
+      </div>
+      {said && said.problems.length > 0 && (
+        <div className={`banner ${said.badge.tone === "bad" ? "banner-bad" : "banner-warn"}`} role="alert">
+          <ul>
+            {said.problems.map((line) => (
+              <li key={line}>{line}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {said && said.notes.length > 0 && (
+        <ul className="rp-notes">
+          {said.notes.map((line) => (
+            <li key={line}>{line}</li>
+          ))}
+        </ul>
+      )}
+      {error !== null && <Failure error={error} where={{ failed: "Can't check this environment" }} />}
+    </div>
+  );
+}
+
+/** Where the model learns by trying tasks a checker scores: one of the built-in environments
+ * from the server's list, or an environment's own server, by its address. */
 function EnvironmentPicker({ draft, setDraft }: { draft: SetupDraft; setDraft: Dispatch<SetStateAction<SetupDraft>> }) {
   const { environments } = useApp();
   const spec = draft.source?.type === "environment" ? draft.source.spec : "";
+  const own = spec.startsWith(OPENENV);
+  const choose = (next: string) => setDraft((d) => ({ ...d, source: { type: "environment", spec: next }, columns: {} }));
   return (
-    <section className="panel" aria-label="Built-in environment">
+    <section className="panel" aria-label="Environment">
       <div className="panel-head">
-        <h2>A Built-in Environment</h2>
+        <h2>An Environment</h2>
         <span className="muted">The model tries each task, and learns from how a checker scores its answers.</span>
       </div>
       <div className="choice-list" role="radiogroup" aria-label="Environment">
@@ -845,13 +1385,35 @@ function EnvironmentPicker({ draft, setDraft }: { draft: SetupDraft; setDraft: D
             role="radio"
             aria-checked={env.spec === spec}
             className={`choice is-stacked${env.spec === spec ? " is-selected" : ""}`}
-            onClick={() => setDraft((d) => ({ ...d, source: { type: "environment", spec: env.spec }, columns: {} }))}
+            onClick={() => choose(env.spec)}
           >
             <span className="choice-name">{env.title}</span>
             <span className="muted">{env.description}</span>
           </button>
         ))}
+        <button
+          type="button"
+          role="radio"
+          aria-checked={own}
+          className={`choice is-stacked${own ? " is-selected" : ""}`}
+          onClick={() => !own && choose(OPENENV)}
+        >
+          <span className="choice-name">Your own environment server</span>
+          <span className="muted">An environment that runs as a server: a Hugging Face Space, one on this computer, or a container.</span>
+        </button>
       </div>
+      {own && (
+        <input
+          className="input mono"
+          aria-label="Environment server address"
+          placeholder="https://name.hf.space, http://127.0.0.1:8000, or docker://image"
+          spellCheck={false}
+          autoFocus
+          value={spec.slice(OPENENV.length)}
+          onChange={(e) => choose(OPENENV + e.target.value.trim().replace(/^openenv:/i, ""))}
+        />
+      )}
+      <EnvCheckBar spec={spec} />
     </section>
   );
 }
@@ -872,7 +1434,7 @@ function HubPicker({
   const [found, setFound] = useState<{ id: string; downloads: number | null; gated: boolean }[]>([]);
   const [error, setError] = useState<unknown>(null);
   useEffect(() => {
-    if (id.trim().length < 2) {
+    if (id.trim().length < 2 || isEnvironmentSpec(id)) {
       setFound([]);
       setError(null);
       return;
@@ -905,6 +1467,7 @@ function HubPicker({
         value={id}
         onChange={(e) => setDraft((d) => ({ ...d, source: { type: "hub", id: e.target.value }, columns: {} }))}
       />
+      <EnvCheckBar spec={id} />
       {error !== null && !said && <Failure error={error} where={{ failed: "Can't search Hugging Face" }} />}
       {found.length > 0 && !found.some((f) => f.id === id) && (
         <div className="choice-list">
@@ -1023,6 +1586,42 @@ function OptionRow({ opt, value, set, id }: { opt: TrainOption; value: unknown; 
         <div className="g-meta">
           {optionHelp(opt)}
           {everySetting && <code className="flag">{opt.flag}</code>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** How many rewards the draft names (a list, or names separated by commas). */
+function rewardCount(value: unknown): number {
+  const names = Array.isArray(value) ? value.map(String) : typeof value === "string" ? value.split(",") : [];
+  return names.filter((n) => n.trim()).length;
+}
+
+/** With two rewards or more, one switch: each reward balanced on its own, so one with large
+ * numbers does not drown out the others (`--reward-normalization per_reward`). */
+function PerRewardRow({ draft, set }: { draft: SetupDraft; set: (n: string, v: unknown) => void }) {
+  const { options, everySetting } = useApp();
+  const opt = optionForFlag(options, "--reward-normalization");
+  if (!opt || !opt.choices?.some((c) => String(c) === "per_reward") || rewardCount(draft.values[BIND.reward]) < 2) return null;
+  const on = draft.values[opt.name] === "per_reward";
+  return (
+    <div className="g-row">
+      <label className="g-label" htmlFor="setup-per-reward">
+        Score each reward separately
+      </label>
+      <div>
+        <input
+          id="setup-per-reward"
+          type="checkbox"
+          role="switch"
+          className="switch"
+          checked={on}
+          onChange={(e) => set(opt.name, e.target.checked ? "per_reward" : undefined)}
+        />
+        <div className="g-meta">
+          Balances each reward on its own before adding them up, so one that gives large numbers doesn't drown out the others.
+          {everySetting && <code className="flag">{opt.flag} per_reward</code>}
         </div>
       </div>
     </div>
@@ -1531,12 +2130,33 @@ function AdvancedGrid({
 function RunPreview(
   props: SetupViewProps & { engineSaid: boolean; label: string; run: () => void; blocked: string | null; onRemedy: (r: RemedyItem) => (() => void) | null },
 ) {
-  const { preview, previewError, previewLoading, draft } = props;
-  const { catalog, everySetting, options } = useApp();
+  const { preview, previewError, previewLoading, draft, setDraft } = props;
+  const { catalog, everySetting, options, doctor } = useApp();
   const plan = preview?.plan ?? null;
   const refused = preview?.refused ?? null;
+  const compat = preview?.compatibility ?? null;
+  const harnessSrc = draft.source?.type === "harness" ? draft.source : null;
+  const mode = harnessSrc ? currentCooptMode(draft.values) : null;
+  const readiness = harnessSrc ? preview?.readiness ?? null : null;
+  const notHere = Boolean(harnessSrc) && (Boolean(agentTasksRefusal(doctor)) || platformRefused(readiness));
+  const needsSetup = !notHere && Boolean(readiness && readiness.length > 0);
+  const noEngineHere = mode === "harness_only" || notHere || (Boolean(harnessSrc) && (cannotTrainHere(draft.values, doctor) || hardwareRefused(compat)));
+  const harnessActive =
+    draft.source?.type === "harness" ||
+    Boolean(
+      draft.values[BIND.harness] ||
+        draft.values[BIND.coopt] ||
+        draft.values[BIND.harnessOpt] ||
+        draft.values[BIND.guard] ||
+        draft.values[BIND.efficiencyShaping] ||
+        draft.values[BIND.reflectionModel],
+    );
+  const plannedStages = Array.isArray(plan?.pipeline_steps)
+    ? plan.pipeline_steps.filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+    : [];
   // The engine card says it, and Start Training installs it: the refusal is not said again here.
-  const shownRefusal = refused && !(props.engineSaid && needsEngine(refused)) ? refused : null;
+  const shownRefusal = refused && !(props.engineSaid && needsEngine(refused)) && !(harnessSrc && saidElsewhere(refused, readiness, noEngineHere)) ? refused : null;
+  const reflection = typeof draft.values[BIND.reflectionModel] === "string" ? String(draft.values[BIND.reflectionModel]) : "";
   // The run's own start-up check: its figure, what it compared it with, its verdict and reason. The
   // figure is called what the server says it is (`basis`), and nothing where it does not say.
   const fit = preview?.estimate?.fit ?? null;
@@ -1555,29 +2175,48 @@ function RunPreview(
   const catalogPeak = catalog?.models.find((m) => m.id === draftModel(draft, catalog))?.peak_memory_gib ?? null;
   const changed = Object.keys(draft.values).filter((n) => optionMap(options).has(n)).length;
   const verdict = draft.values[BIND.noEval] === true ? "None" : draft.values[BIND.strict] === true ? "Judged on the saved file" : "Automatic";
-  const method = preview?.settings?.find((s) => /(^|\.)method$/.test(s.key))?.value;
+  const method =
+    preview?.settings?.find((s) => /(^|\.)method$/.test(s.key))?.value ??
+    preview?.settings?.find((s) => s.key === "transform.kind")?.value;
+  const methodLabel =
+    typeof method === "string" ? (METHOD_WORDS[method] ?? words(method)) : method !== undefined ? showValue(method) : null;
 
   const pendingPreview = Boolean(preview && !preview.plan && !preview.recipe && !preview.refused && preview.command);
-  // The plan's own notes, then what the blocks' check found that does not stop the run (a costlier
-  // way, an order kept), in plain words; what stops it is the refusal below.
-  const notes = [...(plan?.notes ?? []), ...compatNotes(preview?.compatibility)];
+  const findings = (preview?.compatibility?.findings ?? []).filter(
+    (f) => !f.blocking && !f.blocks_run && f.state !== "compatible" && f.level !== "compatible",
+  );
+  const weigh = harnessSrc ? [] : findings.filter((f) => !compatQuiet(f) && compatSentence(f));
+  const notes = [
+    ...(plan?.notes ?? []),
+    ...(harnessSrc ? [] : [...compatNotes(preview?.compatibility), ...findings.filter(compatQuiet).map(compatSentence)]),
+  ].filter((n, i, all) => n && all.indexOf(n) === i);
 
   return (
     <aside className="run-preview" aria-label="Run preview">
       <div className="rp-head">
         <span className="rp-title">Run Preview</span>
-        {refused ? (
+        {notHere ? (
+          <span className="pill-status is-bad">Not on this computer</span>
+        ) : shownRefusal ? (
           <span className="pill-status is-bad">Won't start</span>
+        ) : compat && refusedBeyondReadiness(compat, readiness) ? (
+          <span className="pill-status is-bad">{hardwareRefused(compat) ? "Not on this computer" : "Won't start"}</span>
+        ) : needsSetup ? (
+          <span className="pill-status is-warn">Needs setup</span>
+        ) : compat && ((compat.counts?.degraded ?? 0) > 0 || (compat.counts?.ordered ?? 0) > 0) ? (
+          <span className="pill-status is-warn">Check setup</span>
         ) : judged ? (
           <span className={`pill-status ${tone}`} title={judged.reason}>
             {FIT_WORDS[judged.fit]}
           </span>
+        ) : compat && compat.ok && harnessActive ? (
+          <span className="pill-status is-good">Compatible</span>
         ) : previewLoading || pendingPreview ? (
           <span className="pill-status">Checking…</span>
         ) : null}
       </div>
 
-      {peak !== null ? (
+      {mode === "harness_only" ? null : peak !== null ? (
         <div className="rp-memory">
           <div className="rp-line">
             <span>{peakLabel}</span>
@@ -1601,7 +2240,7 @@ function RunPreview(
 
       <dl className="kv">
         {/* What the plan says; nothing where there is no plan (no examples yet, or refused). */}
-        {plan?.engine && (
+        {plan?.engine && plan.engine !== "pipeline" && (
           <div className="kv-row">
             <dt>Engine</dt>
             <dd>
@@ -1610,14 +2249,52 @@ function RunPreview(
             </dd>
           </div>
         )}
-        {method !== undefined && (
+        {harnessSrc && mode && (
+          <>
+            <div className="kv-row">
+              <dt>Tasks</dt>
+              <dd className="truncate" title={harnessSrc.taskSource}>
+                {harnessSrc.taskSource.trim() ? examplesName(harnessSrc.taskSource.trim(), lastPart(harnessSrc.taskSource.trim())) : "Not named yet"}
+              </dd>
+            </div>
+            <div className="kv-row">
+              <dt>Agent</dt>
+              <dd>{harnessLabel(harnessSrc.harness)}</dd>
+            </div>
+            <div className="kv-row">
+              <dt>Improves</dt>
+              <dd>{MODE_WORDS[mode].well}</dd>
+            </div>
+            {mode !== "model_only" && (
+              <div className="kv-row">
+                <dt>Reflection</dt>
+                <dd className="truncate" title={reflection}>
+                  {reflection || "Not named yet"}
+                </dd>
+              </div>
+            )}
+          </>
+        )}
+        {plannedStages.length > 0 && (
+          <div className="kv-row is-stacked">
+            <dt>Steps</dt>
+            <dd>
+              <ol className="rp-steps">
+                {plannedStages.map((st, i) => (
+                  <li key={`${st}-${i}`}>{PHASE_WORDS[st] ?? words(st)}</li>
+                ))}
+              </ol>
+            </dd>
+          </div>
+        )}
+        {methodLabel !== null && (
           <div className="kv-row">
             <dt>Method</dt>
-            <dd>{showValue(method)}</dd>
+            <dd>{methodLabel}</dd>
           </div>
         )}
         {/* Without the engine nothing was planned, so the length is not said to be unknowable. */}
-        {plan && plan.engine_installed !== false && (
+        {plan && plan.engine_installed !== false && (typeof plan.steps === "number" || plannedStages.length === 0) && (
           <div className="kv-row">
             <dt>Planned length</dt>
             <dd>{typeof plan.steps === "number" ? plural(plan.steps, "step") : "Not known before it starts"}</dd>
@@ -1638,7 +2315,7 @@ function RunPreview(
         )}
         <div className="kv-row">
           <dt>Verdict</dt>
-          <dd>{verdict}</dd>
+          <dd>{harnessSrc ? "On held-back tasks" : verdict}</dd>
         </div>
         <div className="kv-row">
           <dt>Settings</dt>
@@ -1658,6 +2335,21 @@ function RunPreview(
         </ul>
       )}
 
+      {weigh.map((f, i) => (
+        <CompatWarning
+          key={f.rule_id ? `${f.rule_id}:${f.block_a ?? ""}:${f.block_b ?? ""}` : `${f.code ?? i}:${(f.blocks ?? []).join(",")}`}
+          finding={f}
+          act={props.onRemedy}
+        />
+      ))}
+
+      {harnessSrc && compat && (
+        <CompatibilityNotes
+          report={compat}
+          skip={new Set((readiness ?? []).map((r) => r.code))}
+          onImproveHarness={() => setDraft((d) => ({ ...d, values: withMode(d.values, "harness_only") }))}
+        />
+      )}
       {shownRefusal && <Refusal record={shownRefusal} where="start" act={props.onRemedy} />}
       {previewError && (
         <div className="banner banner-bad" role="alert">
@@ -1696,6 +2388,14 @@ export function RunPlan({ job }: { job: JobSummary }) {
     ([k, v]) => v !== null && v !== undefined && !["kind", "project", "source_text", "source_path", "source_name", "source_hub", "again_from"].includes(k),
   );
   const source = typeof req.source_hub === "string" ? examplesName(req.source_hub) : (req.source_name as string) || job.source;
+  const sourceLabel =
+    job.kind === "convert"
+      ? "Model"
+      : typeof req.source_hub === "string" && req.source_hub.startsWith("env:")
+        ? "Built-in environment"
+        : typeof req.source_hub === "string" && (req.source_hub.startsWith("vf:") || req.source_hub.startsWith("harbor:"))
+          ? "Environment"
+          : "Examples";
   return (
     <div className="view">
       <header className="view-head">
@@ -1713,7 +2413,7 @@ export function RunPlan({ job }: { job: JobSummary }) {
       </header>
       <div className="group">
         <div className="g-row">
-          <span className="g-label">{job.kind === "convert" ? "Model" : "Examples"}</span>
+          <span className="g-label">{sourceLabel}</span>
           <span className="g-val truncate">{source}</span>
         </div>
         {entries.map(([k, v]) => {
@@ -1722,7 +2422,7 @@ export function RunPlan({ job }: { job: JobSummary }) {
             <div key={k} className="g-row">
               <span className="g-label">{opt ? optionLabel(opt) : words(k)}</span>
               <span className="g-val">
-                {k === BIND.goal && typeof v === "string" ? goalWords(opt, v) : showValue(v)}
+                {formatSettingValue(k, v, opt)}
                 {everySetting && opt && <code className="flag">{opt.flag}</code>}
               </span>
             </div>

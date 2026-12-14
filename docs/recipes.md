@@ -4,17 +4,20 @@ Start with one command (`actuator train`) or start directly from a reproducible 
 
 ---
 
-## 1. Using the 55-Recipe Production Catalog
+## 1. Using the 66-Recipe Production Catalog
 
-Actuator ships 55 ready-to-run YAML recipes across **8 categories — SFT, Vision, Preference (DPO/KTO/ORPO/SimPO), GRPO/ES/Agentic RL, Safety, Science, Distillation, and Modular Compression** in [recipes/catalog/](../recipes/catalog/README.md) (46 training, preference, RL/ES, safety & science + 9 compression/quantization) — every file in the catalog runs directly with `actuator run`. Ready-to-edit `mergekit` configs for `actuator merge` live in [examples/merge/](../examples/README.md#merge-configurations-examplesmerge).
+Actuator ships 66 ready-to-run YAML recipes across **9 categories — SFT, Vision, Preference (DPO/KTO/ORPO/SimPO), GRPO/ES/Agentic RL, Safety, Science, Distillation, Modular Compression, and Agent Harnesses** in [recipes/catalog/](../recipes/catalog/README.md) (52 training, preference, RL/ES, safety, science & distillation + 9 compression/quantization + 5 agent-harness pipelines) — every file in the catalog runs directly with `actuator run`. Ready-to-edit `mergekit` configs for `actuator merge` live in [examples/merge/](../examples/README.md#merge-configurations-examplesmerge), while refusal removal (`actuator abliterate`) and quantized export (`actuator export`) take CLI flags directly.
 
 ```bash
-# List all catalog recipes (or filter by category: sft, vision, preference, rl, safety, science, distill, compress)
+# List all catalog recipes (or filter by category: sft, vision, preference, rl, safety, science, distill, compress, harness)
 actuator recipes list
 actuator recipes list --category compress
 
 # Copy any recipe into your project to edit and version-control
 actuator recipes fetch sft/qwen3-4b-qlora --out my-sft.yaml
+
+# Validate schema and pre-run compatibility checks without touching a GPU
+actuator validate my-sft.yaml
 
 # Dry-run validate (read-only) before starting GPU work
 actuator run my-sft.yaml --dry-run
@@ -22,6 +25,19 @@ actuator run my-sft.yaml --dry-run
 # Run end-to-end
 actuator run my-sft.yaml
 ```
+
+### Modular Building-Block Recipes
+
+Beyond the core SFT, Vision, Preference, and standard GRPO/Distillation recipes, the catalog includes pre-wired compositions of Actuator's modular RL, self-distillation, verification, and domain-pretraining blocks:
+
+| Recipe ID | Method | Min VRAM | What It Composes |
+| --- | --- | ---: | --- |
+| `sft/continued-pretraining` | `sft` | 16 GB | Packs raw domain text (`assistant_only_loss: false`) with 4-bit NF4 LoRA plus adapted `embed_tokens` + `lm_head`, held-out Verdict, and general-skills canary |
+| `distill/self-distill-1gpu` | `self_distill` | 24 GB | Single-GPU on-policy self-distillation on TRL's `SDFTTrainer` (`teacher_model_kind: ema`, no second teacher model, no reward) + general-skills canary |
+| `rl/grpo-openenv-agent` | `grpo` | 24 GB | Native `openenv:` server client (HF Space, local HTTP/WS, or `docker://`) + `pre_flight.check_env` + post-eval `eval.integrity_audit` |
+| `rl/grpo-coding-judge-veto` | `grpo` | 16 GB | `env:python-exec` deterministic gate + `rubric_mode: veto` judge that can only lower or zero passing solutions + `pre_flight.check_env` + `eval.integrity_audit` |
+| `rl/grpo-moe-stable` | `grpo` | 80 GB × 2 | MoE RL with `moe_router: freeze`, `lora_merge_aware: bf16`, async vLLM importance-sampling correction, and paired Verdict (documenting a 1-GPU 24 GB NF4 toggle) |
+| `rl/grpo-external-agent-proxy` | `grpo` | 16 GB × 2 | Runs your own agent command on `task.md` tasks in a bubblewrap sandbox through an exact-token proxy (`transform.external_agent`) with `microbatch_tokens` dynamic batching |
 
 ---
 
@@ -46,6 +62,7 @@ Hand-written YAML recipes that omit optional training fields inherit the exact s
 - **Full Fine-Tuning (`--full-finetuning`):** No `lora:` block, `learning_rate: 2e-5`, `weight_decay: 0.01`.
 - **Preference Alignment (DPO / KTO / ORPO):** `learning_rate: 1e-5` for LoRA (`1e-6` full-parameter), `beta: 0.1`, effective batch `8`, `epochs: 1` (`2` with `--best`).
 - **GRPO / RL:** `max_length: 2048` (completion tokens), `learning_rate: 5e-6`, `enable_thinking: false` on short math/tool tasks unless enabled explicitly.
+- **Self-Distillation (`self_distill`):** `learning_rate: 1e-5` for LoRA (`1e-6` full-parameter), `max_length: 2048`, `teacher_model_kind: ema` (default), one on-policy rollout per prompt via TRL's `SDFTTrainer`.
 - **Checkpointing:** Rolling checkpoints are **enabled by default** (`save_total_limit: 2`) on NVIDIA GPUs and on Apple Silicon MLX (`<run>/checkpoints/checkpoint-<step>/`), so a canceled run or a lost power supply never discards the training done (`actuator resume`, which skips a newest checkpoint that a crash left half-written, names its damaged file, and carries on from the one before it). On MLX SFT, checkpoints save adapter and optimizer state for exact batch-order and learning-rate continuation, and Stop-and-Keep stops cleanly on an optimizer-step boundary; MLX DPO, ORPO, and GRPO also save rolling checkpoints and resume with exact learning-rate continuation (restarting optimizer moments, without Stop-and-Keep).
 
 ---
@@ -67,8 +84,22 @@ lora:
   targets: all-linear        # or explicit list: [q_proj, k_proj, v_proj, o_proj]
 
 transform:
-  kind: sft                  # sft | dpo | kto | orpo | grpo | distill
+  kind: sft                  # sft | dpo | kto | orpo | simpo | grpo | es | circuit_breaker | distill | self_distill | reward
   dataset: my-data.jsonl     # local file or Hugging Face dataset ID
+  # Optional RL / self-distillation blocks:
+  # environment: openenv:https://...  # env:<name> | vf:<env> | harbor:<tasks> | openenv:<url>
+  # external_agent: {tasks: example:agent-tasks, command: "python -m actuator.examples.simple_agent"}
+  # teacher_model_kind: ema           # self_distill: ema (default) | base | live
+  # teacher_weight: 0.1               # grpo with teacher_model: frozen teacher guidance weight
+  # rubric_mode: veto                 # grpo: veto (deny-only) | score
+  # reward_combinator: {mode: gate, primary: env:python-exec, veto_rubric: "judge:..."}
+  # reward_normalization: per_reward  # grpo: group | batch | none | per_reward (alias: gdpo)
+
+pre_flight:                  # optional pre-training checks & example selection
+  check_env: false           # verify oracle=1, empty=0, cheat probes=0 before GPU spend
+  filter_pass_rate: null     # e.g. [0.125, 0.875] to keep GRPO prompts solved 1..7 of 8 tries
+  filter_samples: 8
+  allow_high_lr: false       # override 4-bit GRPO high-LR / 8-bit tiny-epsilon safety checks
 
 budget:
   epochs: 1                  # or steps: 500
@@ -92,6 +123,11 @@ training:
   # qat_warmup_steps: 20     # full-precision optimizer steps before enabling fake quantization
   # fp8_training: tensorwise # tensorwise | rowwise (SM89+ training speed; distinct from QAT)
   # distill_teacher: self    # with transform.kind: distill, distill from the frozen base model
+  # Optional RL-specific controls:
+  # moe_router: freeze       # grpo on MoE: freeze (default) | train (auto no-op on dense)
+  # lora_merge_aware: bf16   # grpo on 16-bit base: simulate merged BF16 LoRA forward
+  # microbatch_tokens: 8192  # vllm_mode: async dynamic token-budget microbatching
+  # vllm_sync: adapter       # vllm_mode: async: merged (default) | adapter (HTTP-LoRA sync)
 
 eval:
   mode: fast                 # fast | strict | judge:<model> | none
@@ -99,6 +135,7 @@ eval:
   generation_samples: 8
   canary: false
   strict_gate: false
+  integrity_audit: false     # post-eval trajectory hack audit sealed into receipt.json
 
 export:
   format: adapter            # adapter (default) | merged (full 16-bit)
@@ -130,6 +167,59 @@ engine_args:
 
 `engine_args` is read by the `actuator` and `unsloth` engines only.
 
+### Pre-Run Compatibility Checks & Canonical Stage Ordering
+
+Every recipe runs through Actuator's declarative compatibility checks (`actuator validate`, `--dry-run`, Studio Run Preview, and launch preflight) before any model weights download:
+
+- **Blocking incompatibilities (refused up front with concrete fixes):** for example, `lora_merge_aware: bf16` paired with 4-bit quantization or `vllm_sync: adapter`; `rubric_mode: veto` without a deterministic verifier; `reward_normalization: per_reward` paired with `loss_type: dr_grpo` or `vllm_mode: async`; `adam_epsilon < 1e-10` on an 8-bit/4-bit optimizer or high effective learning rates on 4-bit GRPO (unless `pre_flight.allow_high_lr: true`); `transform.external_agent` without 16-bit `vllm_mode: async`; `self_distill` paired with an external `teacher_model`, missing hint columns, or unsupported engines (`mlx`/`unsloth`/multi-GPU); or `openenv:docker://` without a reachable Docker daemon.
+- **Explicit caveats & automatic adjustments:** for example, `lora_merge_aware: bf16` automatically disables `fused_lora` on adapted layers (with extra VRAM reflected in the memory estimate), `moe_router: freeze` cleanly no-ops on dense models, and a dataset filtered with `actuator data filter` warns if its `.filter.json` metadata was calibrated on a different base model, `max_length`, or `enable_thinking` setting.
+- **Canonical stage order:** pre-flight checks and filtering run before training; training runs before any post-training merge or quantization; verification, integrity audit, and `--regrade` run on the final outputs.
+
+### Multi-Step Pipelines (`steps:`)
+
+A recipe can also be a list of steps run in order, each feeding the next by name. The five agent-harness recipes (`actuator recipes list --category harness`) are written this way and run on **Linux with Docker 28 or newer** (cleanly refused on macOS and Windows in this release; regular single-stage recipes and Apple Silicon MLX are unchanged):
+
+```yaml
+run:
+  id: my-agent
+  seed: 42
+model: Qwen/Qwen3-4B
+harness: pi
+harness_versions:            # exact harness releases installed into each task image (pi, opencode, hermes, codex)
+  pi: "0.85.1"
+acl_scope: org               # public | org | tenant:<id> | group:<id>, carried to the bundle
+
+steps:
+  - id: hygiene
+    kind: verifier_hygiene   # test each task's own check before anything trains
+    config: {dataset: "harbor:harness-hub/termgrade-train-harbor@151205e3714d8d1cec6b7d5770d344853e11d7aa", sandbox: docker}
+  - id: qualify
+    kind: qualify            # split into training, tuning and held-back tasks
+    inputs: {quarantine: {from_step: hygiene, artifact: quarantine_report}}
+    config: {dataset: "harbor:harness-hub/termgrade-train-harbor@151205e3714d8d1cec6b7d5770d344853e11d7aa", harness: pi, k_attempts: 3}
+  - id: refine_harness
+    kind: harness_refine     # or harness_adapter (train the model) or coopt (both, in turns)
+    inputs: {split: {from_step: qualify, artifact: qualified_split}}
+    config: {engine: gepa, harness: pi, reflection_model: claude-sonnet-5-5}
+  - id: eval_harness
+    kind: eval_harness       # the Verdict, on the held-back tasks
+    inputs:
+      split: {from_step: qualify, artifact: qualified_split}
+      harness_patch: {from_step: refine_harness, artifact: harness_patch}
+    config: {harness: pi, k_attempts: 3}
+  - id: bundle
+    kind: bundle
+    inputs:
+      harness_patch: {from_step: refine_harness, artifact: harness_patch}
+      verdict: {from_step: eval_harness, artifact: verdict}
+    config: {format: harness_patch}
+
+deliver: bundle
+report: runs/my-agent/
+```
+
+A training step (`harness_adapter`, or the weight half of `coopt`) carries its own single-stage recipe under `recipe:`, with the keys shown above. The pinned default task set above ships with a bundled verifier-hygiene seed pack so first runs reuse pre-screened control checks instead of spending hours re-checking unchanged tasks. Steps that do not fit together, are in the wrong order, or require Linux/Docker on an unsupported OS are refused by `actuator validate` and `--dry-run` before anything is downloaded, with the reason and the fix. See the [Agent Harnesses guide](harness.md) for every step and the five recipes.
+
 ---
 
 ## 5. Swapping Engines (`--engine`)
@@ -139,7 +229,7 @@ Every engine runs the same data pipeline, split, and held-out Verdict. The `mlx`
 | Engine | Best for | Notes |
 | --- | --- | --- |
 | `actuator` *(default on CUDA)* | Single GPU and multi-GPU FSDP2 across any HF architecture | Model-agnostic Triton fused LoRA, NF4 decode, RMSNorm, chunked cross-entropy with Gemma logit softcapping, and compiled layers |
-| `unsloth` | Drop-in comparison or Unsloth-specific workflows | Supports both text (`FastLanguageModel`) and vision (`FastVisionModel`); requires `pip install "actuator-train[unsloth]"` |
+| `unsloth` | Drop-in comparison or Unsloth-specific workflows | Supports both text (`FastLanguageModel`) and vision (`FastVisionModel`) on x86_64 Linux NVIDIA GPUs; runs in an isolated environment beside Actuator because Unsloth caps `trl` and `transformers` below Actuator's default engine (install via Studio's Unsloth Engine add-on, or `sh scripts/install.sh --source . --with-unsloth` from a clone) |
 | `trl` | Stock Hugging Face TRL reference baseline | Zero custom kernels; ideal for verifying numerical equivalence |
 | `mlx` | Apple Silicon Macs (`Apple M1`–`Apple M4`) | Native `mlx-lm` / `mlx-lm-lora` training and native `mlx_lm` held-out scoring |
 

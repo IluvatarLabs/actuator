@@ -575,3 +575,179 @@ def test_a_download_never_follows_a_link_out_of_the_exports_folder(tmp_path):
         assert secret.read_text(encoding="utf-8") == "private key material\n"
     finally:
         store.close()
+
+
+def test_preview_reflection_model_and_source_text_refusal_sanitization(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """``_preview_compatibility`` forwards ``reflection_model`` and preview sanitizes temp paths."""
+    import platform
+
+    from actuator.server.api import _preview_compatibility, _sanitize_preview_source_text
+
+    # Where agent tasks cannot run, the preview has no compatibility findings to give; let this
+    # computer through the platform rule so the findings below are computed.
+    monkeypatch.setattr(
+        "actuator.harness.contracts.CONTAINER_RUN_SYSTEMS", frozenset({platform.system()})
+    )
+
+    # 1. Synthetic fallback branches forward reflection_model & reflection_api_base cleanly.
+    coopt_with_refl = _preview_compatibility(
+        {
+            "model": "Qwen/Qwen3-4B",
+            "harness": "pi",
+            "coopt": "alternating",
+            "harness_opt": "gepa",
+            "reflection_model": "claude-sonnet-4-6",
+            "reflection_api_base": "https://api.anthropic.com/v1",
+        }
+    )
+    assert coopt_with_refl is not None
+    assert not any(
+        f["code"] == "reflection_model_required" for f in coopt_with_refl["findings"]
+    )
+
+    refine_with_refl = _preview_compatibility(
+        {
+            "model": "Qwen/Qwen3-4B",
+            "harness": "pi",
+            "harness_opt": "gepa",
+            "reflection_model": "claude-sonnet-4-6",
+        }
+    )
+    assert refine_with_refl is not None
+    assert not any(
+        f["code"] == "reflection_model_required" for f in refine_with_refl["findings"]
+    )
+
+    refine_missing_refl = _preview_compatibility(
+        {
+            "model": "Qwen/Qwen3-4B",
+            "harness": "pi",
+            "harness_opt": "gepa",
+        }
+    )
+    assert refine_missing_refl is not None
+    assert any(
+        f["code"] == "reflection_model_required" for f in refine_missing_refl["findings"]
+    )
+
+    # 2. Symlinked macOS temp paths never produce "/private<display_source>" corruption.
+    preview_dir = tmp_path / "actuator-preview-xyz"
+    preview_dir.mkdir()
+    src_file = preview_dir / "source.jsonl"
+    src_file.write_text('{"prompt":"hi","response":"hello"}\n', encoding="utf-8")
+    resolved_msg = f"Refused: {src_file.resolve()} is not a Harbor directory"
+    sanitized = _sanitize_preview_source_text(
+        resolved_msg,
+        source=str(src_file),
+        folder=preview_dir,
+        display_source="my_rows.jsonl",
+    )
+    assert sanitized == "Refused: my_rows.jsonl is not a Harbor directory"
+    assert "/private" not in sanitized
+
+    # 3. Live POST /v0/train/preview refusal on pasted source_text hides temp dir & shows source_name.
+    store = JobStore(tmp_path / "jobs")
+    try:
+        client = TestClient(create_app(store, token=TOKEN, port=8765), base_url=LOOPBACK)
+        resp = client.post(
+            "/v0/train/preview",
+            json={
+                "source_text": '{"prompt": "hello", "response": "world"}\n',
+                "source_name": "pasted_sample.jsonl",
+                "harness": "pi",
+                "harness_opt": "gepa",
+                "reflection_model": "claude-sonnet-4-6",
+                "model": "Qwen/Qwen3-1.7B",
+            },
+            headers=AUTH,
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["refused"] is not None
+        msg = body["refused"]["message"]
+        assert "actuator-preview-" not in msg
+        assert "/var/folders" not in msg
+        assert "/private" not in msg
+        assert "pasted_sample.jsonl" in msg
+        assert not any(
+            f["code"] == "reflection_model_required"
+            for f in (body.get("compatibility") or {}).get("findings", [])
+        )
+    finally:
+        store.close()
+
+
+def test_linux_missing_docker_refuses_agent_jobs_and_copy_is_linux_only(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Bugs #7 & #8b: Linux without Docker refuses POST /v0/jobs & reports doctor.agent_tasks; no Mac/Windows Docker copy."""
+    import platform
+
+    from actuator.harness.contracts import DOCKER_UNAVAILABLE_CODE
+    from actuator.server import addons as server_addons
+    from actuator.server import readiness as server_readiness
+
+    monkeypatch.setattr(
+        "actuator.harness.contracts.CONTAINER_RUN_SYSTEMS", frozenset({platform.system()})
+    )
+    monkeypatch.setattr(
+        "actuator.harness.contracts.container_runtime_refusal",
+        lambda: "Agent tasks run inside Docker, which is not installed on this computer.",
+    )
+    store = JobStore(tmp_path / "jobs")
+    try:
+        client = TestClient(create_app(store, token=TOKEN, port=8765), base_url=LOOPBACK)
+        doc = client.get("/v0/doctor?refresh=true", headers=AUTH)
+        assert doc.status_code == 200
+        # OS platform check stays None on Linux so Studio UI never renders a permanent "Needs Linux"
+        # badge when Docker is stopped; Docker readiness lives in agent_tasks_runtime & readiness.
+        assert doc.json()["agent_tasks"] is None
+        assert "Docker" in (doc.json()["agent_tasks_runtime"] or "")
+
+        eval_art = tmp_path / "eval-art"
+        eval_art.mkdir()
+        refused_eval = client.post(
+            "/v0/jobs",
+            json={
+                "kind": "eval",
+                "artifact": str(eval_art),
+                "against": "Qwen/Qwen3-4B",
+                "harness": "pi",
+                "eval": ["harbor:org/tasks"],
+            },
+            headers=AUTH,
+        )
+        assert refused_eval.status_code == 400
+        assert refused_eval.json()["error"]["code"] == DOCKER_UNAVAILABLE_CODE
+
+        refused_recipe = client.post(
+            "/v0/jobs",
+            json={
+                "kind": "recipe",
+                "source_text": (
+                    "run:\n  id: nodocker\nmodel: Qwen/Qwen3-4B\nharness: pi\n"
+                    "steps:\n  - id: hyg\n    kind: verifier_hygiene\n"
+                    "    config:\n      dataset: harbor:org/tasks\n"
+                ),
+            },
+            headers=AUTH,
+        )
+        assert refused_recipe.status_code == 400
+        assert refused_recipe.json()["error"]["code"] == DOCKER_UNAVAILABLE_CODE
+
+        # Readiness copy and optimize addon copy reflect Linux + Docker 28 only.
+        monkeypatch.setattr(server_readiness, "_docker_seen", None)
+        monkeypatch.setattr(server_readiness.shutil, "which", lambda _n: None)
+        items = server_readiness.readiness(server_readiness.Needs(frozen=True))
+        assert items is not None
+        docker_item = next(i for i in items if i["code"] == "docker_missing")
+        assert "Mac or Windows" not in (docker_item["detail"] or "")
+        assert "Linux" in (docker_item["detail"] or "")
+
+        opt_addon = server_addons.ADDONS_BY_NAME["optimize"]
+        assert "Mac and Linux" not in opt_addon.description
+        assert "Linux" in opt_addon.description
+    finally:
+        store.close()

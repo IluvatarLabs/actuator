@@ -1,10 +1,21 @@
-"""Per-block declarative compatibility and stage-ordering validator.
+"""Per-block declarative compatibility, recipe rules, and stage-ordering validator.
 
-Every transformation, compression, export, recovery, speculative-draft, and
-evaluation block declares a small :class:`BlockContract`. :func:`validate_block`
-and :func:`validate_sequence` evaluate a single block or a linear
-:class:`~actuator.recipes.sequence.PipelineRecipe` before downloading or loading
-model weights, returning one of four explicit states:
+Unifies two complementary zero-torch validation layers:
+
+1. **Block & sequence contracts** (:class:`BlockContract`, :func:`validate_block`,
+   :func:`validate_sequence`, :func:`validate_recipe_compatibility`,
+   :func:`validate_export_compatibility`, :func:`validate_transform_chain`):
+   evaluates compression, QAT, FP8, surgery, recovery, speculative-draft, export,
+   and evaluation blocks and linear :class:`~actuator.recipes.sequence.PipelineRecipe`
+   chains before loading weights.
+2. **Recipe-level compatibility & stage ordering** (:func:`check_recipe_compatibility`,
+   :func:`compat_context_for`, :func:`check_mcp_network_policy`,
+   :func:`resolve_stage_order`, :func:`veto_requested`):
+   checks RL/self-distillation/FSDP2/bitsandbytes/MCP block combinations, optimizer
+   numerics, hardware availability, and canonical stage order with both CLI
+   ``message``/``remedy`` text and plain-English Studio ``plain``/``remedies``.
+
+Returns one of four explicit states:
 
 - ``compatible``: snaps together cleanly with no order caveats.
 - ``ordered``: valid in the declared stage sequence (order matters).
@@ -16,11 +27,14 @@ Zero ``torch`` imports and zero ``actuator.server`` imports (Apache-2.0 core).
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import os
 import platform
 import re
+import shutil
+import subprocess
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -29,7 +43,29 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import TypeAdapter, ValidationError
 
 from actuator.errors import CODES, ActuatorRefusal
+from actuator.recipes._harness_compat import (
+    CompatFinding as HarnessCompatFinding,
+)
+from actuator.recipes._harness_compat import (
+    CompatLevel,
+    check_adapter_composition,
+    check_compatibility,
+    check_harness_surface,
+)
+from actuator.recipes._harness_compat import (
+    CompatReport as HarnessCompatReport,
+)
 from actuator.recipes.hardware import Machine, detect
+from actuator.recipes.schema import (
+    HARBOR,
+    OPENENV,
+    VERIFIERS,
+    ApplianceRecipe,
+    training_defaults,
+)
+
+if TYPE_CHECKING:
+    from actuator.recipes.sequence import PipelineRecipe, StageSpec
 
 _BOOL_ADAPTER: TypeAdapter[bool] = TypeAdapter(bool)
 
@@ -42,6 +78,7 @@ def _schema_bool(value: Any) -> bool:
         return bool(_BOOL_ADAPTER.validate_python(value))
     except ValidationError:
         return False
+
 
 if TYPE_CHECKING:
     from actuator.recipes.sequence import PipelineRecipe, StageSpec
@@ -58,6 +95,8 @@ __all__ = [
     "MLX_KV_DTYPES",
     "MLX_QUANT_PREDICATES",
     "STAGE_DESCRIPTIONS",
+    "STAGE_LABELS",
+    "STAGE_ORDER",
     "STE_QAT_SCHEMES",
     "STOCK_ARRAY_FFN_ARCHS",
     "TORCHAO_SCHEMES",
@@ -66,19 +105,32 @@ __all__ = [
     "ArtifactKind",
     "BlockContract",
     "BlockSpec",
+    "CompatContext",
+    "CompatFinding",
     "CompatIssue",
+    "CompatLevel",
     "CompatReport",
     "CompatState",
     "CompatibilityFinding",
     "CompatibilityReport",
     "CompatibilityState",
+    "HarnessCompatFinding",
+    "HarnessCompatReport",
     "ModelTraits",
+    "check_adapter_composition",
+    "check_compatibility",
+    "check_harness_surface",
+    "check_mcp_network_policy",
+    "check_recipe_compatibility",
+    "compat_context_for",
     "inspect_model_traits",
+    "resolve_stage_order",
     "validate_block",
     "validate_export_compatibility",
     "validate_recipe_compatibility",
     "validate_sequence",
     "validate_transform_chain",
+    "veto_requested",
 ]
 
 ArtifactKind = Literal[
@@ -474,15 +526,108 @@ class CompatIssue:
 
 
 @dataclass(frozen=True)
-class CompatReport:
-    """Aggregate compatibility verdict across one block or an entire pipeline."""
+class CompatFinding:
+    """One compatibility, safety-guard, or stage-ordering finding.
 
+    ``message``/``remedy`` are the command line's words (recipe keys and flags named);
+    ``plain`` is the app's sentence and ``remedies`` its one-click fixes. ``changes_run`` marks
+    an automatic adjustment that changes how the run trains, which a person is told about."""
+
+    rule_id: str
+    block_a: str
+    block_b: str
     state: CompatState
+    message: str
+    remedy: str | None = None
+    stage_order: tuple[str, ...] | None = None
+    blocks_run: bool = False
+    auto_action: str | None = None
+    plain: str = ""
+    remedies: tuple[Mapping[str, Any], ...] = ()
+    changes_run: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        """JSON-ready primitives for the command line and the Job API."""
+        return {
+            "rule_id": self.rule_id,
+            "block_a": self.block_a,
+            "block_b": self.block_b,
+            "state": self.state,
+            "message": self.message,
+            "remedy": self.remedy,
+            "plain": self.plain,
+            "remedies": [dict(remedy) for remedy in self.remedies],
+            "stage_order": list(self.stage_order) if self.stage_order is not None else None,
+            "blocks_run": self.blocks_run,
+            "auto_action": self.auto_action,
+            "changes_run": self.changes_run,
+        }
+
+
+@dataclass(frozen=True)
+class CompatContext:
+    """Host and data facts the checks read beside the recipe (:func:`compat_context_for`)."""
+
+    docker_available: bool | None = None
+    is_moe: bool | None = None
+    dataset_columns: Sequence[str] | None = None
+    allow_high_lr: bool = False
+    fsdp_enabled: bool = False
+    num_processes: int = 1
+
+
+@dataclass(frozen=True)
+class CompatReport:
+    """Aggregate compatibility verdict for one block, a pipeline, or a single recipe.
+
+    Unifies the block/sequence report (``state`` + ``issues``) returned by
+    :func:`validate_block` / :func:`validate_sequence` and the recipe-rule report
+    (``findings``) returned by :func:`check_recipe_compatibility`.
+    """
+
+    state: CompatState | None = None
     issues: tuple[CompatIssue, ...] = ()
+    findings: tuple[CompatFinding, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.state is None:
+            if self.issues:
+                inferred: CompatState = _worst_state(self.issues)
+            elif self.findings:
+                inferred = max(
+                    (f.state for f in self.findings),
+                    key=lambda s: _STATE_RANK[s],
+                    default="compatible",
+                )
+            else:
+                inferred = "compatible"
+            object.__setattr__(self, "state", inferred)
+
+    @property
+    def incompatible(self) -> tuple[CompatFinding, ...]:
+        return tuple(f for f in self.findings if f.state == "incompatible")
+
+    @property
+    def degraded(self) -> tuple[CompatFinding, ...]:
+        return tuple(f for f in self.findings if f.state == "degraded")
+
+    @property
+    def ordered(self) -> tuple[CompatFinding, ...]:
+        return tuple(f for f in self.findings if f.state == "ordered")
+
+    @property
+    def compatible(self) -> tuple[CompatFinding, ...]:
+        return tuple(f for f in self.findings if f.state == "compatible")
+
+    @property
+    def blocking(self) -> tuple[CompatFinding, ...]:
+        return tuple(f for f in self.findings if f.blocks_run)
 
     @property
     def ok(self) -> bool:
-        return self.state != "incompatible"
+        if self.issues or not self.findings:
+            return self.state != "incompatible" and not self.blocking
+        return not self.blocking
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -494,32 +639,100 @@ class CompatReport:
     def raise_if_incompatible(self) -> None:
         if self.ok:
             return
-        blocking = [issue for issue in self.issues if issue.state == "incompatible"]
-        primary = blocking[0]
-        code = primary.code if primary.code in CODES else "refused"
-        lines = [
-            f"[{issue.block}] {issue.message} Remedy: {issue.remedy}"
-            for issue in blocking
-        ]
-        remedies = [
-            {"command": issue.remedy}
-            for issue in blocking
-            if issue.remedy
-        ]
-        facts: dict[str, Any] = {
-            "compat_state": self.state,
-            "primary_code": primary.code,
-            "block": primary.block,
-            **primary.facts,
-            "issues": [issue.as_dict() for issue in blocking],
-        }
-        raise ActuatorRefusal(
-            "\n".join(lines) + "\nNothing was run.",
-            code=code,
-            facts=facts,
-            remedies=remedies,
+        blocking_issues = [issue for issue in self.issues if issue.state == "incompatible"]
+        if blocking_issues:
+            primary = blocking_issues[0]
+            code = primary.code if primary.code in CODES else "refused"
+            lines = [
+                f"[{issue.block}] {issue.message} Remedy: {issue.remedy}"
+                for issue in blocking_issues
+            ]
+            remedies = [
+                {"command": issue.remedy}
+                for issue in blocking_issues
+                if issue.remedy
+            ]
+            facts: dict[str, Any] = {
+                "compat_state": self.state,
+                "primary_code": primary.code,
+                "block": primary.block,
+                **primary.facts,
+                "issues": [issue.as_dict() for issue in blocking_issues],
+            }
+            raise ActuatorRefusal(
+                "\n".join(lines) + "\nNothing was run.",
+                code=code,
+                facts=facts,
+                remedies=remedies,
+            )
+        parts = self.refusal_parts()
+        if parts is not None:
+            message, facts, remedies = parts
+            raise ActuatorRefusal(message, code="incompatible", facts=facts, remedies=remedies)
+
+    def visible(self) -> tuple[CompatFinding, ...]:
+        """What a person sees: findings that refuse the run, run it degraded, or change how it
+        trains automatically, one plain line each. Ordering and no-op notes are left out."""
+        return tuple(
+            f
+            for f in self.findings
+            if f.blocks_run or f.state in ("incompatible", "degraded") or f.changes_run
         )
 
+    def notes(self) -> list[str]:
+        """The command line's lines for the visible findings that do not refuse the run."""
+        lines: list[str] = []
+        for finding in self.visible():
+            if finding.blocks_run:
+                continue
+            line = finding.message
+            if finding.remedy:
+                line = f"{line} {finding.remedy}"
+            lines.append(line)
+        return lines
+
+    def refusal_parts(self) -> tuple[str, dict[str, Any], list[dict[str, Any]]] | None:
+        """``(message, facts, remedies)`` of the refusal the blocking findings make (``code``
+        ``incompatible``), or ``None`` when nothing blocks. ``facts["plain"]`` is the app's
+        sentence; the remedies are every blocking finding's, each once."""
+        blocking = self.blocking
+        if not blocking:
+            return None
+        lines: list[str] = []
+        for finding in blocking:
+            line = finding.message
+            if finding.remedy:
+                line = f"{line} {finding.remedy}"
+            lines.append(line)
+        remedies: list[dict[str, Any]] = []
+        for finding in blocking:
+            for remedy in finding.remedies:
+                item = dict(remedy)
+                if item not in remedies:
+                    remedies.append(item)
+        facts = {
+            "plain": " ".join(f.plain for f in blocking if f.plain),
+            "findings": [
+                {"rule_id": f.rule_id, "plain": f.plain, "message": f.message} for f in blocking
+            ],
+        }
+        return "\n".join(lines) + "\nNothing was run.", facts, remedies
+
+    def to_dict(self) -> dict[str, Any]:
+        """The full report as JSON-ready primitives; ``visible`` is what a person is shown."""
+        return {
+            "ok": self.ok,
+            "blocking_count": len(self.blocking),
+            "counts": {
+                "incompatible": len(self.incompatible),
+                "degraded": len(self.degraded),
+                "ordered": len(self.ordered),
+                "compatible": len(self.compatible),
+            },
+            "stage_order": list(STAGE_ORDER),
+            "findings": [finding.to_dict() for finding in self.findings],
+            "visible": [finding.to_dict() for finding in self.visible()],
+        }
 
 @dataclass(frozen=True)
 class ModelTraits:
@@ -6473,3 +6686,1478 @@ def validate_export_compatibility(
         )
 
     return _build_report(findings, canonical, clean_blocks=tuple(active))
+
+
+# ===========================================================================
+# Recipe-level compatibility rules & canonical stage order
+# ===========================================================================
+
+STAGE_ORDER: tuple[str, ...] = (
+    "pre_flight",
+    "env_rollout",
+    "core_train",
+    "surgery",
+    "merge_adapter",
+    "pre_ptq",
+    "export_quant",
+    "verify_audit",
+)
+
+STAGE_LABELS: dict[str, str] = {
+    "pre_flight": "Check the environment and choose examples",
+    "env_rollout": "Try tasks in the environment",
+    "core_train": "Train",
+    "surgery": "Edit the model's behaviour directly",
+    "merge_adapter": "Merge the adapter into the model",
+    "pre_ptq": "Prepare the weights for compression",
+    "export_quant": "Export and compress",
+    "verify_audit": "Judge the result",
+}
+
+_LOWBIT_OPTIM_TOKENS = ("8bit", "4bit")
+_ADAM_LOWBIT_EPS_FLOOR = 1e-10
+_QLORA_GRPO_MAX_ROLLOUTS = 32
+_QLORA_GRPO_EFFECTIVE_LR_CEILING = 5e-5
+_SAFE_QLORA_GRPO_LR = 1e-5
+_SELF_DISTILL_KINDS = frozenset(("self-distill", "self_distill", "sdft", "opsd"))
+_HINT_COLUMNS = frozenset(("hint", "reference", "demonstration", "solution"))
+_HINT_FALLBACK_COLUMNS = frozenset(("answer", "completion"))
+_JUDGE_PREFIXES = ("judge:", "rubric:")
+_NON_DETERMINISTIC_REWARD_PREFIXES = (*_JUDGE_PREFIXES, "rm:")
+_QUANT_EXPORT_FORMATS = frozenset(("gguf", "torchao", "vllm", "mlx", "awq", "fp8", "nvfp4"))
+_DOCKER_INFO_TIMEOUT = 5.0
+_OVERRIDE_HOW = (
+    "set pre_flight.allow_high_lr: true in the recipe (--allow-high-lr on actuator train or "
+    "actuator run) to run anyway"
+)
+_RUN_ANYWAY = {"set": {"allow_high_lr": True}, "label": "Run anyway (skip the safety check)"}
+_ENGINE_WORDS = {"mlx": "the Mac engine", "unsloth": "the Unsloth engine"}
+
+
+# ---------------------------------------------------------------------------
+# Context: one computation for every caller
+# ---------------------------------------------------------------------------
+
+
+def _docker_running() -> bool:
+    """Whether a Docker daemon answers here (``docker info`` exits 0), as ``env:python-exec``
+    and the OpenEnv client ask it; a missing CLI or a stopped daemon is ``False``."""
+    docker_bin = shutil.which("docker")
+    if docker_bin is None:
+        return False
+    try:
+        probe = subprocess.run(
+            [docker_bin, "info"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=_DOCKER_INFO_TIMEOUT,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return probe.returncode == 0
+
+
+def _cached_is_moe(model: str | None) -> bool | None:
+    """Whether ``model`` routes tokens to experts, from its ``config.json`` on this computer
+    (a local folder or the Hugging Face cache; never downloaded here); ``None`` when unknown."""
+    if not isinstance(model, str) or not model.strip():
+        return None
+    try:
+        from actuator.recipes import memory
+
+        config = memory._config_json(model, read_hub=False)
+        shape = memory._extract_shape(config)
+    except Exception:  # noqa: BLE001 - an unreadable or uncached config is simply unknown
+        return None
+    return None if shape is None else shape.num_experts > 0
+
+
+def compat_context_for(
+    recipe: ApplianceRecipe,
+    *,
+    processes: int | None = None,
+) -> CompatContext:
+    """The context every check reads, from ``recipe`` and this computer: the recipe's own
+    ``pre_flight.allow_high_lr``, the processes it trains on (``processes``, else
+    ``WORLD_SIZE``), FSDP, whether a Docker daemon runs (only for ``openenv:docker://``),
+    whether the model has experts (from its cached ``config.json``) and, for learning from
+    hints, the columns of the dataset's first row."""
+    pre_flight = getattr(recipe, "pre_flight", None)
+    allow_high_lr = bool(pre_flight is not None and getattr(pre_flight, "allow_high_lr", False))
+    num_processes = int(processes if processes is not None else os.environ.get("WORLD_SIZE", "1"))
+    trainer_args = getattr(recipe, "trainer_args", None) or {}
+    fsdp_enabled = bool(
+        os.environ.get("ACCELERATE_USE_FSDP")
+        or os.environ.get("FSDP_SHARDING_STRATEGY")
+        or trainer_args.get("fsdp")
+        or trainer_args.get("fsdp_config")
+    )
+    transform = getattr(recipe, "transform", None)
+    env_spec = str(getattr(transform, "environment", None) or "")
+    docker_available = _docker_running() if _is_openenv_docker(env_spec) else None
+
+    dataset_columns: tuple[str, ...] | None = None
+    dataset = getattr(transform, "dataset", None)
+    if _is_self_distill(recipe, transform) and dataset is not None:
+        from actuator.recipes.pipeline import FlowError, _first_row, local_dataset_path
+
+        try:
+            local_path = local_dataset_path(dataset)
+        except FlowError:
+            local_path = None
+        if local_path is not None and local_path.is_file():
+            row = _first_row(local_path, transform.kind)
+            if isinstance(row, Mapping):
+                dataset_columns = tuple(str(k) for k in row.keys())
+
+    return CompatContext(
+        docker_available=docker_available,
+        is_moe=_cached_is_moe(getattr(recipe, "model", None)),
+        dataset_columns=dataset_columns,
+        allow_high_lr=allow_high_lr,
+        fsdp_enabled=fsdp_enabled,
+        num_processes=num_processes,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------------
+
+
+def _attr(obj: Any, name: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, Mapping):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _as_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        out = float(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            out = float(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _as_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return int(text)
+        except ValueError:
+            return None
+    return None
+
+
+def _decimal(value: float) -> str:
+    """A learning rate as a person types it: ``0.00001``, never ``1e-05``."""
+    text = f"{value:.10f}".rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    if not host or not isinstance(host, str):
+        return False
+    text = host.strip().lower()
+    if not text:
+        return False
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    if text == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(text).is_loopback
+    except ValueError:
+        return False
+
+
+def _resolved_training_values(recipe: Any) -> dict[str, Any]:
+    """Effective training values from an ``ApplianceRecipe`` or a duck-typed object."""
+    transform = _attr(recipe, "transform")
+    kind = str(_attr(transform, "kind", "sft") or "sft").strip().lower()
+    raw_training = _attr(recipe, "training")
+    lora = _attr(recipe, "lora")
+    on_policy = bool(_attr(raw_training, "distill_on_policy", False))
+
+    defaults: dict[str, Any] = {}
+    base_kind = "self_distill" if kind in _SELF_DISTILL_KINDS else kind
+    for key, (val, _why) in training_defaults(
+        base_kind,
+        lora=lora is not None,
+        on_policy=on_policy or kind in _SELF_DISTILL_KINDS,
+    ).items():
+        if key.startswith("training."):
+            defaults[key.removeprefix("training.")] = val
+
+    resolved_obj: Any = None
+    if isinstance(recipe, ApplianceRecipe) or hasattr(recipe, "trainer_settings"):
+        try:
+            resolved_obj = recipe.trainer_settings
+        except Exception:  # noqa: BLE001 - a duck-typed recipe may not resolve
+            resolved_obj = None
+
+    values = dict(defaults)
+    if resolved_obj is not None:
+        if isinstance(resolved_obj, Mapping):
+            values.update({k: v for k, v in resolved_obj.items() if v is not None})
+        else:
+            fields = getattr(type(resolved_obj), "model_fields", None)
+            names = list(fields) if fields is not None else list(vars(resolved_obj))
+            for k in names:
+                v = getattr(resolved_obj, k, None)
+                if v is not None:
+                    values[k] = v
+
+    if raw_training is not None:
+        if isinstance(raw_training, Mapping):
+            values.update({k: v for k, v in raw_training.items() if v is not None})
+        else:
+            declared = getattr(raw_training, "model_fields_set", None)
+            if declared:
+                names = list(declared)
+            else:
+                fields = getattr(type(raw_training), "model_fields", None)
+                names = list(fields) if fields is not None else list(vars(raw_training))
+            for k in names:
+                if k.startswith("_"):
+                    continue
+                v = getattr(raw_training, k, None)
+                if v is not None:
+                    values[k] = v
+    return values
+
+
+def _is_self_distill(recipe: Any, transform: Any) -> bool:
+    kind = str(_attr(transform, "kind", "") or "").strip().lower()
+    if kind in _SELF_DISTILL_KINDS:
+        return True
+    goal = str(_attr(transform, "goal", "") or _attr(recipe, "goal", "") or "").strip().lower()
+    return goal in _SELF_DISTILL_KINDS
+
+
+def _has_eager_preserve_kl(recipe: Any) -> bool:
+    control = _attr(recipe, "control")
+    if control is None or _attr(control, "enabled", True) is False:
+        return False
+    preserve = _attr(control, "preserve")
+    if preserve is None:
+        preserve = _attr(control, "preserve_kl")
+    if preserve is None or _attr(preserve, "fused") is True:
+        return False
+    kl_coef = _as_float(_attr(preserve, "kl_coef"))
+    if kl_coef is None:
+        kl_coef = _as_float(_attr(preserve, "beta"))
+    return (kl_coef is not None and kl_coef > 0.0) or bool(_attr(preserve, "safety_anchor", False))
+
+
+def _is_openenv(environment: str | None) -> bool:
+    return bool(environment) and str(environment).strip().lower().startswith(OPENENV)
+
+
+def _is_openenv_docker(environment: str | None) -> bool:
+    if not _is_openenv(environment):
+        return False
+    target = str(environment).strip()[len(OPENENV) :].strip().lower()
+    return target.startswith("docker://")
+
+
+def _is_remote_openenv(environment: str | None) -> bool:
+    return _is_openenv(environment) and not _is_openenv_docker(environment)
+
+
+def _is_verifiers_env(environment: str | None) -> bool:
+    return bool(environment) and str(environment).strip().lower().startswith(VERIFIERS)
+
+
+def _plays_episodes(environment: str) -> bool:
+    """Whether ``environment`` scores more than one answer to a prompt: an OpenEnv server or a
+    ``verifiers`` environment (episodes on their own runtime), or a built-in ``env:`` one that
+    plays several turns (its class's ``multi_turn``, read without building it)."""
+    text = environment.strip().lower()
+    if text.startswith((OPENENV, VERIFIERS)):
+        return True
+    if text.startswith("env:"):
+        from actuator.probes.envs import _REGISTRY
+
+        factory = _REGISTRY.get(text.removeprefix("env:").strip())
+        return bool(getattr(factory, "multi_turn", False))
+    return False
+
+
+def _pre_flight_check_env(recipe: Any) -> bool:
+    return bool(_attr(_attr(recipe, "pre_flight"), "check_env", False))
+
+
+def _filter_band(recipe: Any) -> Any:
+    return _attr(_attr(recipe, "pre_flight"), "filter_pass_rate")
+
+
+def _external_agent_proxy_spec(recipe: Any, transform: Any, trainer_args: Mapping[str, Any]) -> Any:
+    """The agent program a recipe trains (``transform.external_agent``), whose calls go through
+    the exact-token proxy; ``None`` when it trains none."""
+    return _attr(transform, "external_agent")
+
+
+def _reward_entries(spec: Any) -> list[str]:
+    if not isinstance(spec, str):
+        return []
+    return [part.split("=", 1)[0].strip() for part in spec.split(",") if part.strip()]
+
+
+def _is_judge_spec(spec: Any) -> bool:
+    if isinstance(spec, Mapping):
+        return True  # an inline rubric
+    return isinstance(spec, str) and spec.strip().lower().startswith(_JUDGE_PREFIXES)
+
+
+def _is_deterministic_reward_spec(spec: Any) -> bool:
+    return any(
+        not entry.lower().startswith(_NON_DETERMINISTIC_REWARD_PREFIXES)
+        for entry in _reward_entries(spec)
+    )
+
+
+def veto_requested(transform: Any, trainer_args: Mapping[str, Any] | None = None) -> bool:
+    """Whether a judge may only take points away in this recipe, the one rule the checks and
+    the GRPO builder (``methods._apply_reward_combinator``) share: ``transform.rubric_mode``
+    where set; else the combinator's own ``rubric_mode``; else a ``gate`` combinator (its judge
+    gates the checker by default) or one naming a ``veto_rubric``."""
+    explicit = _attr(transform, "rubric_mode") or (trainer_args or {}).get("rubric_mode")
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit.strip().lower() == "veto"
+    combinator = _attr(transform, "reward_combinator")
+    if isinstance(combinator, Mapping) and combinator:
+        comb_mode = combinator.get("rubric_mode")
+        if isinstance(comb_mode, str) and comb_mode.strip():
+            return comb_mode.strip().lower() == "veto"
+        if str(combinator.get("mode") or "gate").strip().lower() == "gate":
+            return True
+        return bool(combinator.get("veto_rubric"))
+    return False
+
+
+def _combinator_mode(transform: Any) -> str | None:
+    combinator = _attr(transform, "reward_combinator")
+    if not isinstance(combinator, Mapping) or not combinator:
+        return None
+    return str(combinator.get("mode") or "gate").strip().lower()
+
+
+def _combinator_has_judge(transform: Any) -> bool:
+    """Whether a ``sequential`` or ``weighted_sum`` combinator scores with a judge: a stage or
+    entry naming a ``judge:``/``rubric:`` spec or an inline rubric, or one that falls back to
+    ``transform.reward`` while that reward holds a judge."""
+    combinator = _attr(transform, "reward_combinator")
+    if not isinstance(combinator, Mapping):
+        return False
+    reward_has_judge = any(_is_judge_spec(entry) for entry in _reward_entries(_attr(transform, "reward")))
+    entries = combinator.get("stages") or combinator.get("rewards") or ()
+    if not isinstance(entries, Sequence) or isinstance(entries, (str, bytes)):
+        return reward_has_judge
+    for entry in entries:
+        if not isinstance(entry, Mapping):
+            continue
+        if entry.get("rubric") is not None:
+            return True
+        spec = entry.get("reward")
+        if spec is None:
+            if reward_has_judge:
+                return True
+            continue
+        if _is_judge_spec(spec):
+            return True
+    return False
+
+
+def _has_deterministic_verifier(transform: Any) -> bool:
+    environment = _attr(transform, "environment")
+    if isinstance(environment, str) and environment.strip():
+        return True
+    if _is_deterministic_reward_spec(_attr(transform, "reward")):
+        return True
+    combinator = _attr(transform, "reward_combinator")
+    return combinator is not None and _is_deterministic_reward_spec(_attr(combinator, "primary"))
+
+
+def _discover_filter_metadata(
+    recipe: Any,
+) -> tuple[Mapping[str, Any] | None, Path | None, str | None]:
+    """``(metadata, source_path, parse_error)`` of the record ``actuator data filter`` (or a
+    run's own example choice) wrote beside the dataset (``<dataset>.filter.json``)."""
+    dataset = _attr(_attr(recipe, "transform"), "dataset")
+    if not isinstance(dataset, str) or not dataset.strip():
+        return None, None, None
+    raw = dataset.strip()
+    candidates = [Path(f"{raw}.filter.json")]
+    ds_path = Path(raw)
+    if ds_path.suffix:
+        alt = ds_path.with_suffix(".filter.json")
+        if alt != candidates[0]:
+            candidates.append(alt)
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                parsed = json.loads(candidate.read_text(encoding="utf-8"))
+                if not isinstance(parsed, Mapping):
+                    return None, candidate, "it does not hold a JSON object"
+                return parsed, candidate, None
+        except (OSError, json.JSONDecodeError) as exc:
+            return None, candidate, str(exc)
+    return None, None, None
+
+
+def _export_format(recipe: Any) -> str | None:
+    fmt = _attr(_attr(recipe, "export"), "format")
+    if isinstance(fmt, str) and fmt.strip():
+        return fmt.strip().lower()
+    mode = _attr(recipe, "export_mode")
+    if isinstance(mode, str) and mode.strip():
+        return mode.strip().lower()
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Public network & stage helpers
+# ---------------------------------------------------------------------------
+
+
+def check_mcp_network_policy(
+    host: str,
+    *,
+    allow_remote: bool,
+    has_bearer_key: bool,
+) -> CompatFinding | None:
+    """Fail-closed network guard for the embedded ``/mcp`` endpoint: a loopback bind
+    (``127.0.0.1``, ``::1``, ``localhost``) is allowed; any other needs both
+    ``allow_remote=True`` and a bearer key."""
+    if _is_loopback_host(host):
+        return None
+    missing: list[str] = []
+    if not allow_remote:
+        missing.append("--allow-remote")
+    if not has_bearer_key:
+        missing.append("a bearer token")
+    if not missing:
+        return None
+    missing_text = " and ".join(missing)
+    host_label = host.strip() if isinstance(host, str) and host.strip() else "<unset>"
+    return CompatFinding(
+        rule_id="mcp_non_loopback_refused",
+        block_a="mcp_server",
+        block_b=f"host:{host_label}",
+        state="incompatible",
+        message=(
+            f"Refusing to expose the AI-assistant connection (/mcp) on {host_label!r} without "
+            f"{missing_text}: it listens only on this computer unless both are given."
+        ),
+        remedy="Bind to 127.0.0.1, or pass --allow-remote together with a bearer key.",
+        blocks_run=True,
+        plain=(
+            "The connection for AI assistants listens only on this computer unless remote "
+            "access and a key are both set."
+        ),
+    )
+
+
+def resolve_stage_order(recipe: Any, *, context: CompatContext | None = None) -> tuple[str, ...]:
+    """The active canonical pipeline stages for ``recipe``, in execution order."""
+    transform = _attr(recipe, "transform")
+    kind = str(_attr(transform, "kind", "sft") or "sft").strip().lower()
+    training = _resolved_training_values(recipe)
+    trainer_args = _attr(recipe, "trainer_args") or {}
+    eval_section = _attr(recipe, "eval")
+    export_section = _attr(recipe, "export")
+    lora = _attr(recipe, "lora")
+    export_fmt = _export_format(recipe)
+    filter_meta, _filter_path, _filter_err = _discover_filter_metadata(recipe)
+
+    active: list[str] = []
+    if _pre_flight_check_env(recipe) or _filter_band(recipe) is not None or filter_meta is not None:
+        active.append("pre_flight")
+    if (
+        _attr(transform, "environment")
+        or _attr(transform, "tools")
+        or _external_agent_proxy_spec(recipe, transform, trainer_args) is not None
+        or (kind == "grpo" and bool(training.get("use_vllm")))
+    ):
+        active.append("env_rollout")
+    if kind not in ("abliterate", "steer"):
+        active.append("core_train")
+    if kind in ("abliterate", "steer") or _attr(transform, "surgery") is not None:
+        active.append("surgery")
+    if lora is not None and (
+        _attr(recipe, "export_mode") == "merged"
+        or _attr(transform, "merge_back") is not None
+        or export_fmt in ("merged", *_QUANT_EXPORT_FORMATS)
+    ):
+        active.append("merge_adapter")
+    if (
+        _attr(recipe, "pre_ptq") is not None
+        or _attr(export_section, "rotate") is not None
+        or _attr(export_section, "prune_experts") is not None
+    ):
+        active.append("pre_ptq")
+    if (
+        export_fmt in _QUANT_EXPORT_FORMATS
+        or _attr(export_section, "gguf")
+        or _attr(export_section, "target_vram") is not None
+        or _attr(export_section, "quant") is not None
+        or _attr(export_section, "draft_head") is not None
+    ):
+        active.append("export_quant")
+    eval_mode = str(_attr(recipe, "eval_mode", "fast") or "fast").strip().lower()
+    if (
+        eval_mode != "none"
+        or _attr(recipe, "canary", False)
+        or _attr(recipe, "judge")
+        or _attr(recipe, "integrity_audit", False)
+        or _attr(eval_section, "integrity_audit", False)
+    ):
+        active.append("verify_audit")
+    return tuple(stage for stage in STAGE_ORDER if stage in active)
+
+
+# ---------------------------------------------------------------------------
+# The checks
+# ---------------------------------------------------------------------------
+
+
+def check_recipe_compatibility(
+    recipe: Any,
+    *,
+    context: CompatContext | None = None,
+) -> CompatReport:
+    """Every compatibility, safety-guard and stage-ordering check, before anything loads.
+
+    Without ``context`` it is :func:`compat_context_for`'s (a duck-typed recipe gets an empty
+    one); the recipe's own ``pre_flight.allow_high_lr`` is always honoured, so no caller can
+    disagree with the run about the override."""
+    if context is not None:
+        ctx = context
+    elif isinstance(recipe, ApplianceRecipe):
+        ctx = compat_context_for(recipe)
+    else:
+        ctx = CompatContext()
+    findings: list[CompatFinding] = []
+
+    transform = _attr(recipe, "transform")
+    kind = str(_attr(transform, "kind", "sft") or "sft").strip().lower()
+    raw_training = _attr(recipe, "training")
+    training = _resolved_training_values(recipe)
+    trainer_args: Mapping[str, Any] = _attr(recipe, "trainer_args") or {}
+    engine_args: Mapping[str, Any] = _attr(recipe, "engine_args") or {}
+    lora = _attr(recipe, "lora")
+    quantization = _attr(recipe, "quantization")
+
+    engine = training.get("engine")
+    environment = _attr(transform, "environment")
+    env_str = str(environment).strip() if isinstance(environment, str) else None
+    use_vllm = bool(training.get("use_vllm", False))
+    vllm_mode = training.get("vllm_mode")
+    lora_merge_aware = _attr(raw_training, "lora_merge_aware") or training.get("lora_merge_aware")
+    allow_high_lr = bool(
+        ctx.allow_high_lr or _attr(_attr(recipe, "pre_flight"), "allow_high_lr", False)
+    )
+    is_self_distill = _is_self_distill(recipe, transform)
+
+    # Rule 1: a consumer of the model's full output scores (off-policy distillation, the eager
+    # KL anchor) computes its loss without TRL's fused output layer (distill.py, preserve.py).
+    off_policy_distill = (
+        kind == "distill" and not is_self_distill and not bool(training.get("distill_on_policy"))
+    )
+    eager_preserve = _has_eager_preserve_kl(recipe)
+    if engine in (None, "actuator", "trl") and (off_policy_distill or eager_preserve):
+        consumers = [
+            name
+            for name, on in (("distillation", off_policy_distill), ("the KL anchor", eager_preserve))
+            if on
+        ]
+        who = " and ".join(consumers)
+        who = who[:1].upper() + who[1:]
+        findings.append(
+            CompatFinding(
+                rule_id="trl_fused_lm_head_logits_consumer",
+                block_a="trl_fused_lm_head",
+                block_b="+".join(
+                    tag
+                    for tag, on in (
+                        ("distill_off_policy", off_policy_distill),
+                        ("control_preserve_kl", eager_preserve),
+                    )
+                    if on
+                ),
+                state="ordered",
+                message=(
+                    f"{who} {'need' if len(consumers) > 1 else 'needs'} the full token logits that "
+                    "TRL's fused output layer does not build; Actuator computes them from the same "
+                    "forward pass, so the KL loss is never skipped silently."
+                ),
+                auto_action="keep_full_logits",
+                plain="Actuator keeps the model's full output scores, which this method needs.",
+            )
+        )
+
+    # Rule 2: on the actuator engine, SFT and DPO loss is Actuator's fused loss.
+    fused_loss_opt = engine_args.get("fused_loss")
+    if (
+        kind in ("sft", "dpo")
+        and not bool(training.get("use_liger_kernel", False))
+        and (
+            (engine == "actuator" and fused_loss_opt is not False)
+            or (engine is None and fused_loss_opt is True)
+        )
+    ):
+        findings.append(
+            CompatFinding(
+                rule_id="trl_fused_lm_head_fastpath_ownership",
+                block_a="trl_fused_lm_head",
+                block_b="fastpath_fused_loss",
+                state="ordered",
+                message=(
+                    f"On the actuator engine Actuator's fused loss computes the {kind.upper()} "
+                    "loss (engine_args.fused_loss: false hands it to TRL)."
+                ),
+                auto_action="use_fastpath_fused_loss",
+                plain="Actuator's own fused loss computes this method's loss.",
+            )
+        )
+
+    # Rule 4: openenv:docker://... where no Docker daemon answers.
+    if _is_openenv_docker(env_str) and ctx.docker_available is False:
+        findings.append(
+            CompatFinding(
+                rule_id="openenv_docker_unavailable",
+                block_a="openenv:docker",
+                block_b="docker_daemon",
+                state="incompatible",
+                message=(
+                    f"transform.environment {env_str} starts a local Docker container, and no "
+                    "Docker daemon answers here (docker info failed)."
+                ),
+                remedy=(
+                    "Start Docker, or point transform.environment at the environment's remote "
+                    "server (openenv:https://<space>.hf.space or openenv:ws://host:port)."
+                ),
+                blocks_run=True,
+                plain=(
+                    "This environment runs in Docker, and Docker is not running on this "
+                    "computer. Start Docker, or use the environment's online address instead."
+                ),
+            )
+        )
+
+    # Rule 7: lora_merge_aware: bf16 turns off fused LoRA on adapted layers (fastpath/lora.py).
+    if (
+        lora_merge_aware == "bf16"
+        and lora is not None
+        and engine in (None, "actuator")
+        and engine_args.get("fused_lora", True) is not False
+    ):
+        findings.append(
+            CompatFinding(
+                rule_id="lora_merge_aware_disables_fused_lora",
+                block_a="lora_merge_aware:bf16",
+                block_b="fastpath:fused_lora",
+                state="ordered",
+                message=(
+                    "training.lora_merge_aware: bf16 turns off fused LoRA on the adapted layers "
+                    "(it would skip the merged weights' 16-bit rounding): training runs a little "
+                    "slower and uses a little more memory."
+                ),
+                auto_action="disable_fused_lora",
+                plain=(
+                    "So training matches the merged model exactly, Actuator turns off one "
+                    "speed-up: training runs a little slower and uses a little more memory."
+                ),
+                changes_run=True,
+            )
+        )
+
+    # Rule 8: lora_merge_aware: bf16 + the LoRA sent to vLLM unmerged (training.vllm_sync:
+    # adapter, the agentic-RL lane's field): the answer server would not run the model trained.
+    if lora_merge_aware == "bf16" and (
+        _attr(raw_training, "vllm_sync", None) == "adapter" or training.get("vllm_sync") == "adapter"
+    ):
+        findings.append(
+            CompatFinding(
+                rule_id="lora_merge_aware_http_lora_sync_incompatible",
+                block_a="lora_merge_aware:bf16",
+                block_b="vllm_sync:adapter",
+                state="incompatible",
+                message=(
+                    "training.lora_merge_aware: bf16 trains the model to match its merged 16-bit "
+                    "copy, and training.vllm_sync: adapter has the answer server run the base model "
+                    "and the LoRA unmerged, so its answers would not come from the model trained."
+                ),
+                remedy=(
+                    "Pick one: keep training.lora_merge_aware: bf16 and remove training.vllm_sync "
+                    "(the merged weights are sent), or remove lora_merge_aware to keep "
+                    "training.vllm_sync: adapter."
+                ),
+                blocks_run=True,
+                plain=(
+                    "This recipe trains for the merged model but sends the answer server the "
+                    "adapter on its own. In the recipe, remove training.vllm_sync or remove "
+                    "training.lora_merge_aware."
+                ),
+            )
+        )
+
+    # Rule 9: prefix-cache salting on vllm_mode: async (async_grpo.apply_cache_salt).
+    cache_salt = _attr(raw_training, "cache_salt")
+    if cache_salt is None:
+        cache_salt = training.get("cache_salt")
+    if cache_salt is None:
+        cache_salt = trainer_args.get("cache_salt")
+    if vllm_mode == "async" and use_vllm and cache_salt is not False:
+        findings.append(
+            CompatFinding(
+                rule_id="cache_salt_async_auto_enabled",
+                block_a="cache_salt",
+                block_b="vllm_mode:async",
+                state="ordered",
+                message=(
+                    "Under training.vllm_mode: async the answer server's prefix cache is salted "
+                    "by policy version, so it never reuses text cached before an update."
+                ),
+                auto_action="enable_cache_salt",
+                plain="The answer server never reuses text it cached before the model changed.",
+            )
+        )
+    elif cache_salt is True or (isinstance(cache_salt, str) and cache_salt.strip()):
+        mode_label = f"vllm_mode:{vllm_mode}" if use_vllm and vllm_mode else "use_vllm:false"
+        findings.append(
+            CompatFinding(
+                rule_id="cache_salt_non_async_noop",
+                block_a="cache_salt",
+                block_b=mode_label,
+                state="ordered",
+                message=f"cache_salt does nothing under {mode_label}; it applies to vllm_mode: async.",
+                auto_action="noop_cache_salt",
+                plain="Cache salting applies only to the separate answer server; it does nothing here.",
+            )
+        )
+
+    # Rule 10: moe_router: freeze on a dense model is a no-op.
+    moe_router = _attr(raw_training, "moe_router") or training.get("moe_router")
+    if ctx.is_moe is False and (moe_router == "freeze" or (kind == "grpo" and moe_router is None)):
+        findings.append(
+            CompatFinding(
+                rule_id="moe_router_freeze_dense_noop",
+                block_a="moe_router:freeze",
+                block_b="model:dense",
+                state="ordered",
+                message="The model has no experts, so the expert-router freeze does nothing.",
+                auto_action="noop_moe_router_freeze",
+                plain="This model has no experts, so keeping the expert router fixed does nothing.",
+            )
+        )
+
+    # Rule 11: tiny Adam epsilon under an 8-bit/4-bit optimizer the recipe names.
+    raw_eps = trainer_args.get("adam_epsilon")
+    if raw_eps is None:
+        raw_eps = _attr(raw_training, "adam_epsilon")
+    if raw_eps is None:
+        raw_eps = training.get("adam_epsilon")
+    adam_eps = _as_float(raw_eps)
+    raw_optim = _attr(raw_training, "optim") or training.get("optim") or trainer_args.get("optim")
+    # Unset, the run passes TRL's own 32-bit default (appliance._STOCK), on every engine.
+    optim_text = raw_optim.strip() if isinstance(raw_optim, str) else ""
+    if (
+        any(tok in optim_text.lower() for tok in _LOWBIT_OPTIM_TOKENS)
+        and adam_eps is not None
+        and adam_eps < _ADAM_LOWBIT_EPS_FLOOR
+    ):
+        if allow_high_lr:
+            findings.append(
+                CompatFinding(
+                    rule_id="adam_lowbit_tiny_epsilon",
+                    block_a="adam_epsilon",
+                    block_b=f"optim:{optim_text}",
+                    state="degraded",
+                    message=(
+                        f"Optimizer safety check off (pre_flight.allow_high_lr): adam_epsilon "
+                        f"{adam_eps:.0e} with the {optim_text} optimizer can make the first "
+                        "updates unstable."
+                    ),
+                    auto_action="override_allow_high_lr",
+                    plain=(
+                        "Running with the optimizer safety check off: the first updates may be "
+                        "unstable."
+                    ),
+                )
+            )
+        else:
+            findings.append(
+                CompatFinding(
+                    rule_id="adam_lowbit_tiny_epsilon",
+                    block_a="adam_epsilon",
+                    block_b=f"optim:{optim_text}",
+                    state="incompatible",
+                    message=(
+                        f"trainer_args.adam_epsilon {adam_eps:.0e} is below 1e-10 with the "
+                        f"{optim_text} optimizer, whose 8-bit/4-bit state underflows at the start "
+                        "of LoRA training and can blow up the first updates."
+                    ),
+                    remedy=(
+                        "Use adam_epsilon 1e-8 or a 32-bit optimizer (training.optim: "
+                        f"adamw_torch), or {_OVERRIDE_HOW}."
+                    ),
+                    blocks_run=True,
+                    plain=(
+                        "The optimizer's epsilon is too small for an 8-bit optimizer: its first "
+                        "updates can blow up. Use the 32-bit optimizer, or run anyway without "
+                        "this safety check."
+                    ),
+                    remedies=(
+                        {"set": {"optim": "adamw_torch"}, "label": "Use the 32-bit optimizer"},
+                        _RUN_ANYWAY,
+                    ),
+                )
+            )
+
+    # Rule 12: consumer 4-bit GRPO effective learning-rate guard (it blocks the run).
+    if kind == "grpo" and quantization == "nf4":
+        lr = _as_float(training.get("learning_rate"))
+        explicit_rollouts = _as_int(trainer_args.get("rollouts_per_step"))
+        if explicit_rollouts is not None and explicit_rollouts > 0:
+            rollouts_per_step = explicit_rollouts
+        else:
+            per_device = _as_int(training.get("per_device_train_batch_size")) or 4
+            grad_accum = _as_int(training.get("gradient_accumulation_steps")) or 2
+            rollouts_per_step = per_device * grad_accum * max(1, ctx.num_processes)
+        if lr is not None and rollouts_per_step <= _QLORA_GRPO_MAX_ROLLOUTS:
+            lora_r = _as_float(_attr(lora, "r")) if lora is not None else None
+            lora_alpha = _as_float(_attr(lora, "alpha")) if lora is not None else None
+            scale = (
+                lora_alpha / lora_r
+                if lora_r is not None and lora_r > 0 and lora_alpha is not None
+                else 1.0
+            )
+            effective_lr = lr * scale
+            if effective_lr >= _QLORA_GRPO_EFFECTIVE_LR_CEILING - 1e-12:
+                safe = _SAFE_QLORA_GRPO_LR
+                if safe * scale >= _QLORA_GRPO_EFFECTIVE_LR_CEILING:
+                    safe = float(f"{_QLORA_GRPO_EFFECTIVE_LR_CEILING / scale / 2:.0e}")
+                said = _decimal(safe)
+                described = (
+                    f"4-bit (NF4) GRPO with {rollouts_per_step} answers per step and an effective "
+                    f"learning rate of {effective_lr:.1e} (training.learning_rate {lr:g} x lora "
+                    f"alpha/r {scale:g})"
+                )
+                if allow_high_lr:
+                    findings.append(
+                        CompatFinding(
+                            rule_id="qlora_grpo_high_effective_lr",
+                            block_a="grpo:nf4",
+                            block_b=f"effective_lr:{effective_lr:.2e}",
+                            state="degraded",
+                            message=(
+                                f"Learning-rate safety check off (pre_flight.allow_high_lr): "
+                                f"{described} tends to collapse within a few steps."
+                            ),
+                            auto_action="override_allow_high_lr",
+                            plain="Running with the learning-rate safety check off.",
+                        )
+                    )
+                else:
+                    findings.append(
+                        CompatFinding(
+                            rule_id="qlora_grpo_high_effective_lr",
+                            block_a="grpo:nf4",
+                            block_b=f"effective_lr:{effective_lr:.2e}",
+                            state="incompatible",
+                            message=(
+                                f"{described} is at or above 5e-5, where 4-bit reinforcement "
+                                "learning collapsed within a few steps in our tests."
+                            ),
+                            remedy=f"Use training.learning_rate {said}, or {_OVERRIDE_HOW}.",
+                            blocks_run=True,
+                            plain=(
+                                "This learning rate is too high for reinforcement learning on a "
+                                "4-bit model with this few answers per step: training tends to "
+                                f"collapse within a few steps. Use {said}, or run anyway without "
+                                "this safety check."
+                            ),
+                            remedies=(
+                                {"set": {"learning_rate": safe}, "label": f"Use {said}"},
+                                _RUN_ANYWAY,
+                            ),
+                        )
+                    )
+
+    # Rule 13: pre_flight.check_env on a remote openenv: server or a vf: environment.
+    check_env_enabled = _pre_flight_check_env(recipe)
+    if check_env_enabled and (_is_remote_openenv(env_str) or _is_verifiers_env(env_str)):
+        findings.append(
+            CompatFinding(
+                rule_id="check_env_remote_scope",
+                block_a="pre_flight:check_env",
+                block_b="openenv:remote" if _is_remote_openenv(env_str) else "vf",
+                state="degraded",
+                message=(
+                    f"pre_flight.check_env on {env_str} checks its scoring only: the cheating "
+                    "probes need the environment's own files, so they are reported as not run."
+                ),
+                auto_action="mark_local_checks_not_applicable",
+                plain=(
+                    "This environment's files are out of reach, so its check tests the scoring "
+                    "only and says the rest was not checked."
+                ),
+            )
+        )
+
+    # Rule 14: pre_flight.check_env runs before training loads anything.
+    if check_env_enabled:
+        findings.append(
+            CompatFinding(
+                rule_id="pre_flight_before_training",
+                block_a="pre_flight:check_env",
+                block_b="core_train",
+                state="ordered",
+                message=(
+                    "pre_flight.check_env runs before the model loads; a failed check stops the "
+                    "run before anything is downloaded or trained."
+                ),
+                stage_order=(
+                    ("pre_flight", "env_rollout", "core_train")
+                    if env_str
+                    else ("pre_flight", "core_train")
+                ),
+                auto_action="run_pre_flight_before_weight_load",
+                plain="The environment is checked before anything is downloaded or trained.",
+            )
+        )
+
+    # Rule 15: a judge that may only take points away, with nothing that gives points.
+    veto = veto_requested(transform, trainer_args)
+    if veto and not _has_deterministic_verifier(transform):
+        findings.append(
+            CompatFinding(
+                rule_id="veto_rubric_requires_deterministic_verifier",
+                block_a="rubric_mode:veto",
+                block_b="deterministic_verifier",
+                state="incompatible",
+                message=(
+                    "transform.rubric_mode: veto lets the judge only take points away, and "
+                    "nothing here gives points (no transform.environment and no transform.reward "
+                    "that is not a judge), so every answer would score 0."
+                ),
+                remedy=(
+                    "Add a checker that scores answers (transform.environment, or a "
+                    "transform.reward such as env:math-verify or file.py:function), or set "
+                    "transform.rubric_mode: score."
+                ),
+                blocks_run=True,
+                plain=(
+                    "The judge here can only take points away, and nothing gives points, so "
+                    "every answer would score zero. Add a checker that scores answers, or let "
+                    "the judge give points."
+                ),
+                remedies=(
+                    {"choose": "reward"},
+                    {"set": {"rubric_mode": "score"}, "label": "Let the judge give points"},
+                ),
+            )
+        )
+
+    # Rule 15b: under veto, no combinator may let a judge's own score count.
+    comb_mode = _combinator_mode(transform)
+    if veto and comb_mode in ("sequential", "weighted_sum") and _combinator_has_judge(transform):
+        findings.append(
+            CompatFinding(
+                rule_id="veto_rubric_combinator_adds_reward",
+                block_a="rubric_mode:veto",
+                block_b=f"reward_combinator:{comb_mode}",
+                state="incompatible",
+                message=(
+                    f"transform.reward_combinator mode: {comb_mode} lets a judge's own score "
+                    "count toward the reward, and transform.rubric_mode: veto allows a judge only "
+                    "to take points away."
+                ),
+                remedy=(
+                    "Use reward_combinator mode: gate with veto_rubric, or set "
+                    "transform.rubric_mode: score."
+                ),
+                blocks_run=True,
+                plain=(
+                    "This way of combining scores lets the judge add points, and the judge here "
+                    "may only take points away. Gate the judge behind the checker, or let the "
+                    "judge give points."
+                ),
+                remedies=({"set": {"rubric_mode": "score"}, "label": "Let the judge give points"},),
+            )
+        )
+
+    # Rule 16: the record of how a filtered dataset was chosen, against this recipe.
+    filter_meta, filter_path, filter_err = _discover_filter_metadata(recipe)
+    if filter_err is not None:
+        findings.append(
+            CompatFinding(
+                rule_id="filter_metadata_unreadable",
+                block_a="pre_flight:filter_metadata",
+                block_b="core_train",
+                state="degraded",
+                message=(
+                    f"The record of how these examples were chosen ({filter_path}) cannot be "
+                    f"read ({filter_err}), so it is not known whether they suit this model."
+                ),
+                remedy="Choose them again with actuator data filter.",
+                stage_order=("pre_flight", "core_train"),
+                plain=(
+                    "The record of how these examples were chosen cannot be read, so Actuator "
+                    "cannot tell whether they suit this model."
+                ),
+            )
+        )
+    elif filter_meta is not None:
+        mismatches: list[str] = []
+        meta_model = filter_meta.get("model_id") or filter_meta.get("model")
+        recipe_model = _attr(recipe, "model")
+        if (
+            isinstance(meta_model, str)
+            and meta_model.strip()
+            and isinstance(recipe_model, str)
+            and recipe_model.strip()
+            and meta_model.strip() != recipe_model.strip()
+        ):
+            mismatches.append(f"chosen with {meta_model.strip()}, trained on {recipe_model.strip()}")
+        meta_max_len = _as_int(
+            filter_meta.get("max_length")
+            if "max_length" in filter_meta
+            else filter_meta.get("max_new_tokens")
+        )
+        recipe_max_len = _as_int(training.get("max_length"))
+        if meta_max_len is not None and recipe_max_len is not None and meta_max_len != recipe_max_len:
+            mismatches.append(f"answers up to {meta_max_len} tokens, training allows {recipe_max_len}")
+        meta_thinking = filter_meta.get("enable_thinking")
+        recipe_thinking = training.get("enable_thinking")
+        if (
+            isinstance(meta_thinking, bool)
+            and isinstance(recipe_thinking, bool)
+            and meta_thinking != recipe_thinking
+        ):
+            mismatches.append(
+                f"thinking {'on' if meta_thinking else 'off'} when chosen, "
+                f"{'on' if recipe_thinking else 'off'} in training"
+            )
+        if mismatches:
+            findings.append(
+                CompatFinding(
+                    rule_id="filter_metadata_mismatch",
+                    block_a="pre_flight:filter_metadata",
+                    block_b="core_train",
+                    state="degraded",
+                    message=(
+                        f"These examples were chosen by pass rate under other settings "
+                        f"({'; '.join(mismatches)}; {filter_path}), so some may be always or "
+                        "never solved here and teach nothing."
+                    ),
+                    remedy=(
+                        "Choose them again with actuator data filter and this recipe's model, "
+                        "training.max_length and training.enable_thinking."
+                    ),
+                    stage_order=("pre_flight", "core_train"),
+                    plain=(
+                        "These examples were chosen for a different model or settings, so some "
+                        "may be too easy or too hard for this one. Choose them again with this "
+                        "model."
+                    ),
+                )
+            )
+        else:
+            findings.append(
+                CompatFinding(
+                    rule_id="filter_metadata_aligned",
+                    block_a="pre_flight:filter_metadata",
+                    block_b="core_train",
+                    state="ordered",
+                    message="These examples were chosen with this model and these settings.",
+                    stage_order=("pre_flight", "core_train"),
+                    plain="These examples were chosen with this model and these settings.",
+                )
+            )
+
+    # Rule 16b: choosing examples before training needs the general engine and prompt rows.
+    if _filter_band(recipe) is not None:
+        if engine == "mlx":
+            findings.append(
+                CompatFinding(
+                    rule_id="filter_pass_rate_engine_unsupported",
+                    block_a="pre_flight:filter_pass_rate",
+                    block_b="engine:mlx",
+                    state="incompatible",
+                    message=(
+                        "pre_flight.filter_pass_rate answers each prompt with the model through "
+                        "PyTorch, which the Mac engine (training.engine: mlx) does not use."
+                    ),
+                    remedy=(
+                        "Train on the general engine (training.engine: trl), or choose the "
+                        "examples first with actuator data filter and remove the key."
+                    ),
+                    blocks_run=True,
+                    plain=(
+                        "Choosing examples by how often the model solves them runs on the "
+                        "general engine, not the Mac engine. Use the general engine."
+                    ),
+                    remedies=({"set": {"engine": "trl"}, "label": "Use the general engine"},),
+                )
+            )
+        if isinstance(env_str, str) and env_str.startswith(HARBOR):
+            findings.append(
+                CompatFinding(
+                    rule_id="filter_pass_rate_task_set",
+                    block_a="pre_flight:filter_pass_rate",
+                    block_b="harbor",
+                    state="incompatible",
+                    message=(
+                        "pre_flight.filter_pass_rate answers prompt rows; a container task set "
+                        f"({env_str}) holds tasks played in containers, not prompts."
+                    ),
+                    remedy="Remove pre_flight.filter_pass_rate for this environment.",
+                    blocks_run=True,
+                    plain=(
+                        "Choosing examples by how often the model solves them works on "
+                        "questions, not on tasks played in containers."
+                    ),
+                )
+            )
+        elif isinstance(env_str, str) and _plays_episodes(env_str):
+            findings.append(
+                CompatFinding(
+                    rule_id="filter_pass_rate_episodes",
+                    block_a="pre_flight:filter_pass_rate",
+                    block_b=f"environment:{env_str}",
+                    state="incompatible",
+                    message=(
+                        "pre_flight.filter_pass_rate answers each prompt once and scores that "
+                        f"answer, and {env_str} plays its tasks over several turns or on its own "
+                        "server, so the pass rate it measured would not be the one training sees."
+                    ),
+                    remedy="Remove pre_flight.filter_pass_rate for this environment.",
+                    blocks_run=True,
+                    plain=(
+                        "Choosing examples by how often the model solves them answers each "
+                        "question once, and this environment plays its tasks over several turns."
+                    ),
+                )
+            )
+
+    # Rule 17: under LoRA the moving-average teacher (the default) averages only the adapter's
+    # matrices. Under full fine-tuning the base and ema teachers are a frozen copy TRL loads
+    # (adapters.trl.self_distill._copy_options), so neither needs LoRA.
+    if is_self_distill:
+        teacher_model_kind = (
+            _attr(transform, "teacher_model_kind")
+            or _attr(raw_training, "teacher_model_kind")
+            or training.get("teacher_model_kind")
+            or trainer_args.get("teacher_model_kind")
+            or "ema"  # adapters.trl.self_distill.DEFAULT_TEACHER
+        )
+        tmk_norm = str(teacher_model_kind).strip().lower()
+        lora_args: Mapping[str, Any] = _attr(recipe, "lora_args") or {}
+        outside = [k for k in ("modules_to_save", "trainable_token_indices") if lora_args.get(k)]
+        if lora_args.get("bias") not in (None, "none"):
+            outside.append(f"bias: {lora_args.get('bias')}")
+        if tmk_norm == "ema" and lora is not None and outside:
+            findings.append(
+                CompatFinding(
+                    rule_id="self_distill_ema_needs_plain_lora",
+                    block_a="self_distill:ema",
+                    block_b="lora_args",
+                    state="incompatible",
+                    message=(
+                        "The moving-average teacher (teacher_model_kind: ema, the default) is kept "
+                        "as a second LoRA adapter, and lora_args trains weights outside the "
+                        f"adapter's matrices ({', '.join(outside)}), which it cannot average."
+                    ),
+                    remedy=(
+                        "Set transform.teacher_model_kind: base or live, or drop those lora_args."
+                    ),
+                    blocks_run=True,
+                    plain=(
+                        "Learning from hints keeps an average of the model as its teacher, and "
+                        "this run also trains weights that average cannot hold. Use the starting "
+                        "model or the current model as teacher."
+                    ),
+                    remedies=(
+                        {
+                            "set": {"teacher_model_kind": "base"},
+                            "label": "Use the starting model as teacher",
+                        },
+                        {
+                            "set": {"teacher_model_kind": "live"},
+                            "label": "Use the current model as teacher",
+                        },
+                    ),
+                )
+            )
+
+        # Rule 18: self-distillation + an outside teacher, no hint column, several GPUs, or an
+        # engine that does not run it.
+        external_teacher = _attr(transform, "teacher_model")
+        if isinstance(external_teacher, str) and external_teacher.strip():
+            findings.append(
+                CompatFinding(
+                    rule_id="self_distill_external_teacher_conflict",
+                    block_a="self_distill",
+                    block_b="transform.teacher_model",
+                    state="incompatible",
+                    message=(
+                        "Self-distillation uses the model as its own teacher, so it cannot also "
+                        "take transform.teacher_model."
+                    ),
+                    remedy=(
+                        "Remove transform.teacher_model, or use transform.kind: distill for an "
+                        "outside teacher."
+                    ),
+                    blocks_run=True,
+                    plain=(
+                        "Learning from hints uses the model as its own teacher, so it cannot "
+                        "also take a separate teacher model. Remove the teacher model."
+                    ),
+                    remedies=({"set": {"teacher": None}, "label": "Remove the teacher model"},),
+                )
+            )
+        if ctx.dataset_columns is not None:
+            normalized_cols = {str(col).strip().lower() for col in ctx.dataset_columns}
+            if not (normalized_cols & (_HINT_COLUMNS | _HINT_FALLBACK_COLUMNS | {"messages"})):
+                findings.append(
+                    CompatFinding(
+                        rule_id="self_distill_missing_hint_column",
+                        block_a="self_distill",
+                        block_b="dataset_columns",
+                        state="incompatible",
+                        message=(
+                            "Self-distillation needs a hint, reference, demonstration, solution, "
+                            "answer or completion column for the teacher's view (or conversations "
+                            "whose answer is the hint), and the dataset has none."
+                        ),
+                        remedy="Add such a column, or map one with --columns COL=hint.",
+                        blocks_run=True,
+                        plain=(
+                            "Learning from hints needs a hint or reference answer in each "
+                            "example, and these examples have none. Choose examples that have "
+                            "one, or say which column holds it."
+                        ),
+                        remedies=({"choose": "data"},),
+                    )
+                )
+        if ctx.fsdp_enabled or ctx.num_processes > 1:
+            findings.append(
+                CompatFinding(
+                    rule_id="self_distill_multi_gpu_unsupported",
+                    block_a="self_distill",
+                    block_b=(
+                        "distributed:fsdp2"
+                        if ctx.fsdp_enabled
+                        else f"distributed:gpus={ctx.num_processes}"
+                    ),
+                    state="incompatible",
+                    message="Self-distillation trains on one GPU for now.",
+                    remedy="Train with --gpus 1.",
+                    blocks_run=True,
+                    plain="Learning from hints trains on one graphics card for now. Train on one.",
+                    remedies=({"set": {"gpus": 1}, "label": "Train on one graphics card"},),
+                )
+            )
+        if engine in ("mlx", "unsloth"):
+            findings.append(
+                CompatFinding(
+                    rule_id="self_distill_engine_unsupported",
+                    block_a="self_distill",
+                    block_b=f"engine:{engine}",
+                    state="incompatible",
+                    message=f"Self-distillation does not run on training.engine: {engine}.",
+                    remedy="Use training.engine: actuator or trl.",
+                    blocks_run=True,
+                    plain=(
+                        f"Learning from hints does not run on {_ENGINE_WORDS[engine]}. Use "
+                        "Actuator's own engine."
+                    ),
+                    remedies=({"set": {"engine": "actuator"}, "label": "Use Actuator's engine"},),
+                )
+            )
+
+    # Rule 19: an external agent (transform.external_agent) trains on the exact tokens and
+    # log-probabilities the run's own async vLLM server sampled for it.
+    if _external_agent_proxy_spec(recipe, transform, trainer_args) is not None:
+        rl_conflicts: list[str] = []
+        if engine == "mlx":
+            rl_conflicts.append("engine:mlx")
+        if quantization in ("nf4", "affine4"):
+            rl_conflicts.append(f"quantization:{quantization}")
+        if not use_vllm:
+            rl_conflicts.append("use_vllm:false")
+        elif vllm_mode != "async":
+            rl_conflicts.append(f"vllm_mode:{vllm_mode or 'unset'}")
+        if rl_conflicts:
+            fixes: list[dict[str, Any]] = []
+            if not use_vllm or vllm_mode != "async":
+                fixes.append(
+                    {
+                        "set": {"use_vllm": True, "vllm_mode": "async"},
+                        "label": "Use a separate answer server",
+                    }
+                )
+            if quantization in ("nf4", "affine4"):
+                fixes.append({"set": {"quantization": None}, "label": "Train on full-precision weights"})
+            findings.append(
+                CompatFinding(
+                    rule_id="external_agent_proxy_rl_incompatible",
+                    block_a="external_agent",
+                    block_b="+".join(rl_conflicts),
+                    state="incompatible",
+                    message=(
+                        "An external agent trains on the exact tokens and log-probabilities the "
+                        "run's own async vLLM server sampled for it, with 16-bit weights, which "
+                        f"conflicts with {', '.join(rl_conflicts)}."
+                    ),
+                    remedy=(
+                        "Use training.engine: actuator or trl, 16-bit base weights (drop "
+                        "quantization), training.use_vllm: true and training.vllm_mode: async."
+                    ),
+                    blocks_run=True,
+                    plain=(
+                        "Training on an outside agent's work needs a separate answer server "
+                        "running beside training, on a full-precision model."
+                    ),
+                    remedies=tuple(fixes),
+                )
+            )
+
+    # Rule 20: scoring each reward separately vs the no-scaling (Dr. GRPO) loss.
+    reward_norm = (
+        _attr(transform, "reward_normalization")
+        or _attr(raw_training, "reward_normalization")
+        or training.get("reward_normalization")
+        or trainer_args.get("reward_normalization")
+    )
+    is_per_reward = isinstance(reward_norm, str) and reward_norm.strip().lower() in (
+        "per_reward",
+        "gdpo",
+    )
+    loss_type = str(trainer_args.get("loss_type") or training.get("loss_type") or "").strip().lower()
+    scale_rewards = trainer_args.get("scale_rewards")
+    scale_none = scale_rewards is False or (
+        isinstance(scale_rewards, str) and scale_rewards.strip().lower() == "none"
+    )
+    if is_per_reward and (loss_type == "dr_grpo" or scale_none):
+        findings.append(
+            CompatFinding(
+                rule_id="per_reward_norm_dr_grpo_conflict",
+                block_a="reward_normalization:per_reward",
+                block_b="loss_type:dr_grpo" if loss_type == "dr_grpo" else "scale_rewards:none",
+                state="incompatible",
+                message=(
+                    "reward_normalization: per_reward divides each reward by its spread in the "
+                    "group, and loss_type: dr_grpo / scale_rewards: none turns that division off."
+                ),
+                remedy="Choose one: remove reward_normalization: per_reward, or the dr_grpo loss.",
+                blocks_run=True,
+                plain=(
+                    "Scoring each reward separately and the no-scaling loss work against each "
+                    "other. Choose one."
+                ),
+                remedies=(
+                    {"set": {"reward_normalization": "group"}, "label": "Score rewards together"},
+                ),
+            )
+        )
+    # Rule 20b: scoring each reward separately is the standard GRPO trainer's
+    # (multi_objective_aggregation), and vllm_mode: async trains with Actuator's own.
+    if is_per_reward and use_vllm and vllm_mode == "async":
+        findings.append(
+            CompatFinding(
+                rule_id="per_reward_norm_async_unsupported",
+                block_a="reward_normalization:per_reward",
+                block_b="vllm_mode:async",
+                state="incompatible",
+                message=(
+                    "Balancing each reward separately is done by the standard GRPO trainer, and "
+                    "training.vllm_mode: async trains with Actuator's asynchronous trainer, which "
+                    "adds its rewards together without it."
+                ),
+                remedy=(
+                    "Use training.vllm_mode: colocate or server with reward_normalization: "
+                    "per_reward, or drop reward_normalization to keep vllm_mode: async."
+                ),
+                blocks_run=True,
+                plain=(
+                    "Scoring each reward separately does not work with training that runs "
+                    "beside a separate answer server. Score the rewards together, or let the "
+                    "model answer and train in turn."
+                ),
+                remedies=(
+                    {"set": {"reward_normalization": "group"}, "label": "Score rewards together"},
+                    {"set": {"vllm_mode": "colocate"}, "label": "Answer and train in turn"},
+                ),
+            )
+        )
+
+    # Rule 21: FSDP2 (DTensor sharded weights) + bitsandbytes 8-bit/paged optimizers fail on
+    # step 1 with a mixed Tensor/DTensor error inside bitsandbytes' blockwise update kernel.
+    if ctx.fsdp_enabled:
+        optim_raw = str(_attr(raw_training, "optim") or training.get("optim") or "").strip()
+        optim_low = optim_raw.lower()
+        if optim_low and (
+            "bnb" in optim_low or "8bit" in optim_low or optim_low.startswith("paged_")
+        ):
+            findings.append(
+                CompatFinding(
+                    rule_id="fsdp2_bnb_optim_unsupported",
+                    block_a="distributed:fsdp2",
+                    block_b=f"optim:{optim_raw}",
+                    state="incompatible",
+                    message=(
+                        f"FSDP2 shards parameters as PyTorch DTensors, and training.optim: "
+                        f"{optim_raw} is a bitsandbytes optimizer that fails on DTensors on the "
+                        f"first step."
+                    ),
+                    remedy="Set training.optim: adamw_torch when training with FSDP2.",
+                    blocks_run=True,
+                    plain=(
+                        "Sharing the model across graphics cards does not work with an 8-bit or "
+                        "paged optimizer. Switch to PyTorch's standard AdamW optimizer."
+                    ),
+                    remedies=({"set": {"optim": "adamw_torch"}, "label": "Use PyTorch AdamW"},),
+                )
+            )
+
+    # Rule 22: the canonical stage order (an ordering note, never shown).
+    stages = resolve_stage_order(recipe, context=ctx)
+    if len(stages) >= 2:
+        findings.append(
+            CompatFinding(
+                rule_id="canonical_stage_order",
+                block_a=stages[0],
+                block_b=stages[-1],
+                state="ordered",
+                message="Stages run in order: " + " -> ".join(stages) + ".",
+                stage_order=stages,
+                auto_action="enforce_canonical_stage_order",
+                plain="Steps run in order: " + ", then ".join(STAGE_LABELS[s].lower() for s in stages) + ".",
+            )
+        )
+
+    return CompatReport(findings=tuple(findings))

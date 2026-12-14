@@ -177,6 +177,45 @@ result = actuator.run_pipeline(
 
 `actuator.export(...)` and `RunResult.export(...)` also accept `max_kld`, `alloc_mode`, `allocation`, `cpu_moe`, `calibration_mix`, `prune_experts`, `trim_vocab`, `allow_unverified`, `allow_custom_runtime`, `no_nextn`, `mtp`, `block_size`, `q_group_size`, and `target_bpw`. See [Modular Compression & Quantization](compress.md) for the full flag guide.
 
+### Agent Harnesses from Python
+
+The same three choices as `actuator train --harness` (train the model, improve the harness, or both in turns with a matched-budget comparison arm) are keyword arguments of `actuator.train`; a catalog ID runs a ready-made pipeline. In this release, agent-task container runs require **Linux with Docker Engine 28.0 or newer** (cleanly refused on macOS and Windows before any download or compute; regular `actuator.train()` and Mac MLX are unchanged):
+
+```python
+import actuator
+
+run = actuator.train(
+    data="harbor:harness-hub/termgrade-train-harbor",
+    model="Qwen/Qwen3-4B",
+    harness="pi",                          # "pi" | "opencode" | "hermes" | "codex"
+    harness_opt="gepa",                    # improve the harness: "gepa" | "skillopt"
+    reflection_model="claude-sonnet-5-5",  # the model that proposes harness changes
+    # coopt="alternating",                 # or both in turns (includes matched-budget comparison arm)
+    out="runs/pi-harness",
+)
+print(run.verdict.summary)
+
+run = actuator.run("harness/harness-only-skillopt")     # or a catalog recipe
+run.export(bundle=True, out="shipped")                  # adapter + harness changes + verdict, with checksums
+
+# Judge a run folder, delivery bundle, adapter, or harness patch in a harness
+verdict = actuator.evaluate(
+    "runs/pi-harness",
+    data="harbor:harness-hub/termgrade-train-harbor",
+    harness="pi",
+    against="Qwen/Qwen3-4B",
+    out="runs/judged",
+    # reasoning_effort="off",              # default: recorded trained_reasoning; warns on mismatch
+    # effort_frontier="full",              # optional low/high effort comparison
+)
+print(verdict.status, verdict.summary)
+
+# Join two adapters trained in different harnesses into one
+actuator.merge(mode="super_adapter", adapters=["runs/pi/export-adapter", "runs/opencode/export-adapter"], out="runs/both")
+```
+
+`actuator.evaluate(..., harness=NAME)` runs the exact same `judge_in_harness` path as `actuator eval --harness`: it resolves run folders, exported delivery bundles (`bundle_manifest.json`), adapters, and harness patches; starts vLLM and loads the adapter automatically on Linux + NVIDIA (or connects to `llm_url`); runs pre-spend platform, harness-pin, and endpoint refusals; and supports clean `SIGTERM` cancellation, `k_attempts` (default `3`), `reasoning_effort` (`off`, `on`, `low`, `medium`, `high`, `xhigh`), `effort_frontier="full"`, `harness_patch`, and `strict_gate=True`. To score rollouts already collected without starting containers, pass `base_rollouts` and `candidate_rollouts` (with optional `effort_frontier_arms`). Everything else, including what each part of the Verdict means, is in the [Agent Harnesses guide](harness.md).
+
 ---
 
 ## 2. Local FastAPI + SSE Server (`actuator serve`)
@@ -242,23 +281,36 @@ Agents that load skills can start from [SKILL.md](../SKILL.md) at the repository
 
 ---
 
-## 5. Adaptive Long-Context Router (`LongContextConfig`, `LongContextClient`)
+## 5. Adaptive Long-Context Router & Episodic Memory
 
-`LongContextClient` is a stdlib-only OpenAI-compatible client (works with vLLM, `llama-server`, Ollama, or hosted endpoints) supporting four execution modes (`mode="auto"`, `"direct"`, `"hybrid"`, and `"native_repl"`) and three named presets (`LongContextConfig.preset_names()`):
+`LongContextClient` is a stdlib-only OpenAI-compatible client (works with vLLM, `llama-server`, Ollama, or hosted endpoints) supporting five execution modes (`mode="auto"`, `"direct"`, `"hybrid"`, `"native_repl"`, and `"auto_retrieve"`) and four named presets (`LongContextConfig.preset_names()`):
 
 - `mode="auto"` *(default on `LongContextConfig`)*: routes automatically to `direct` when the estimated prompt fits inside `native_context_tokens` and switches to `hybrid` when it exceeds `native_context_tokens`.
-- `mode="direct"`, `mode="native_repl"`, `mode="hybrid"`: explicitly force one execution strategy regardless of prompt length.
+- `mode="direct"`, `mode="auto_retrieve"`, `mode="native_repl"`, `mode="hybrid"`: explicitly force one execution strategy regardless of prompt length.
 
-**What the model's code can reach (`hybrid` and `native_repl`).** In `mode="hybrid"` and `mode="native_repl"`, and in `mode="auto"` whenever the input is estimated above `native_context_tokens` (where it switches to `hybrid`), the client runs Python that the model wrote, in a separate Python process on your computer, under your user account. Before it runs, the code is checked for blocked attribute names and for changes to Python's built-ins; the process starts without your environment variables, in a temporary folder that holds only the document, with limits on CPU time, open files and the size of files it writes (on macOS and Linux; on memory too, on Linux), and it is killed after `repl_timeout_sec`. These checks run inside Python, and the process is not an operating-system sandbox such as a container: code that gets past them can do anything your account can, including reading, changing or deleting your files and using the network. The document you pass in can steer what the model writes, so an untrusted document can lead it to write harmful code. Use these modes only with models and documents you trust; `mode="direct"` runs no code.
+**What the model's code can reach (`hybrid` and `native_repl`).** In `mode="hybrid"` and `mode="native_repl"`, and in `mode="auto"` whenever the input is estimated above `native_context_tokens` (where it switches to `hybrid`), the client runs Python that the model wrote, in a separate Python process on your computer, under your user account. Before it runs, the code is checked for blocked attribute names and for changes to Python's built-ins; the process starts without your environment variables, in a temporary folder that holds only the document, with limits on CPU time, open files and the size of files it writes (on macOS and Linux; on memory too, on Linux), and it is killed after `repl_timeout_sec`. These checks run inside Python, and the process is not an operating-system sandbox such as a container: code that gets past them can do anything your account can, including reading, changing or deleting your files and using the network. The document you pass in can steer what the model writes, so an untrusted document can lead it to write harmful code. Use `hybrid` and `native_repl` only with models and documents you trust; `mode="direct"` and `mode="auto_retrieve"` run **no model-generated code**.
 
-| Preset | Mode & Turn Limit | Description |
-| --- | --- | --- |
-| `direct` | `mode="direct"`, `max_turns=1` | Pure single-pass completion with zero tools |
-| `native_repl` | `mode="native_repl"`, `max_turns=4` | Sends the full prompt natively on turn 1 with an optional sandboxed read-only Python REPL over `CONTEXT` |
-| `hybrid` | `mode="hybrid"`, `max_turns=8` | Externalized `CONTEXT` with `<archive_search>` snippets and sandboxed read-only Python REPL for multi-million-token documents |
+| Preset | Mode & Turn Limit | Code Execution | Description & Trade-Offs |
+| --- | --- | --- | --- |
+| `direct` | `mode="direct"`, `max_turns=1` | None | Sends the full prompt in one pass. Sees the entire document at once (best for holistic synthesis within native context), but degrades or fails once prompts outgrow the model's effective context. |
+| `auto_retrieve` | `mode="auto_retrieve"`, `max_turns=1` | None | Linear-time stdlib passage retriever with Okapi term-frequency / inverse-document-frequency ranking, harmonic submodular coverage, and optional associative expansion (`retrieve_max_chars=12000`, `retrieve_expand_hops=1`). Safe on untrusted documents and fast (one turn) even on multi-megabyte inputs, but sees only retrieved excerpts — holistic summarization, dense counting, exact table math, or zero-lexical-overlap queries can miss evidence unless `server_context_tokens` triggers native fallback. |
+| `native_repl` | `mode="native_repl"`, `max_turns=4` | Isolated Python | Sends the full prompt natively on turn 1 with an optional read-only Python REPL over `CONTEXT` for exact arithmetic, date math, sorting, or table verification. Needs trusted inputs and room for the full prompt. |
+| `hybrid` | `mode="hybrid"`, `max_turns=8` | Isolated Python | Externalizes `CONTEXT` behind `<archive_search>` and read-only Python for multi-million-token archives and programmatic aggregation. Higher latency (multi-turn) and requires trusted documents. |
 
 ```python
 from actuator import LongContextClient, LongContextConfig
+
+# Zero-code-execution retrieval for long or untrusted documents (single completion turn)
+retrieve_cfg = LongContextConfig.preset(
+    "auto_retrieve",
+    base_url="http://127.0.0.1:8000",
+    model="Qwen/Qwen3-32B",
+    retrieve_max_chars=12_000,  # excerpt budget passed to the model
+    retrieve_expand_hops=1,     # 1 associative bridge pass (set 0 to disable)
+)
+retrieve_client = LongContextClient(retrieve_cfg)
+brief = retrieve_client.ask(untrusted_archive, question="Which office does the vault coordinator work from?")
+print(brief.answer, brief.mode, brief.turns, brief.python_calls)  # mode='auto_retrieve', turns=1, python_calls=0
 
 # Full prompt natively + optional read-only Python calculator for tables, dates, and math
 cfg = LongContextConfig.preset(
@@ -271,14 +323,14 @@ client = LongContextClient(cfg)
 result = client.ask(document_text, question="Compute the total year-over-year percentage change.")
 print(result.answer, result.mode, result.python_calls)
 
-# For multi-million-token archives, switch to the hybrid preset (or pass mode="auto" to route by native_context_tokens)
+# For multi-million-token archives (trusted documents), switch to hybrid (or mode="auto")
 hybrid_client = LongContextClient(
     LongContextConfig.preset("hybrid", base_url="http://127.0.0.1:8000", model="Qwen/Qwen3-32B")
 )
 archive_result = hybrid_client.ask(very_long_archive, question="Find the final transfer reference code.")
 ```
 
-**When `hybrid` finds nothing, read the whole document once.** Set `server_context_tokens` to your server's real maximum context (for vLLM, its `--max-model-len`). It is separate from `native_context_tokens`, which is where reading the whole document is trusted, not what the server accepts. When a `hybrid` run ends without an answer (an empty reply, or one holding "not found", "unanswerable", "I don't know" or "I'm sorry I can't find"), the whole prompt plus `max_tokens` fits in `server_context_tokens`, and the document is given apart from the question (`ask(document, question=...)`, or `context_text=`), the client asks once more with the whole document and asks the model to quote the sentence that states the answer. That answer is used only if every quote is in the document (never the question) word for word (ignoring case, punctuation and the words "a", "an" and "the") and the answer sits inside a quote that says more than the answer itself; otherwise the "not found" stands. `result.native_fallback` says what happened: `None` (no second pass), `"accepted"`, `"rejected: ..."` or `"failed: ..."`. Left unset (the default), nothing changes. The second pass reads the whole document, so give `timeout` room for that.
+**When `hybrid` or `auto_retrieve` finds nothing, read the whole document once.** Set `server_context_tokens` to your server's real maximum context (for vLLM, its `--max-model-len`). It is separate from `native_context_tokens`, which is where reading the whole document is trusted, not what the server accepts. When a `hybrid` or `auto_retrieve` run ends without an answer (an empty reply, or one holding "not found", "unanswerable", "I don't know" or "I'm sorry I can't find"), the whole prompt plus `max_tokens` fits in `server_context_tokens`, and the document is given apart from the question (`ask(document, question=...)`, or `context_text=`), the client asks once more with the whole document and asks the model to quote the sentence that states the answer. That answer is used only if every quote is in the document (never the question) word for word (ignoring case, punctuation and the words "a", "an" and "the") and the answer sits inside a quote that says more than the answer itself; otherwise the "not found" stands. `result.native_fallback` says what happened: `None` (no second pass), `"accepted"`, `"rejected: ..."` or `"failed: ..."`. Left unset (the default), nothing changes. The second pass reads the whole document, so give `timeout` room for that.
 
 ```python
 # Trust whole-document reading up to 32K tokens; the server was started with --max-model-len 131072
@@ -289,4 +341,42 @@ cfg = LongContextConfig(
     server_context_tokens=131_072,
     timeout=1800,
 )
+```
+
+### Episodic Memory (`EpisodicMemory`, `EpisodicChatSession`)
+
+For long-running or resumed multi-turn chats, `EpisodicMemory` and `EpisodicChatSession` provide pure-stdlib, zero-torch, update-linked memory (strictly opt-in; omitted by default with zero overhead). Statements are timestamped and linked into explicit revision chains (`CURRENT` and `SUPERSEDED by Turn N`) rather than overwritten, so both current-state and historical ("what was it originally?") questions stay accurate while keeping the live prompt bounded to a sliding window of recent turns.
+
+```python
+from actuator import EpisodicChatSession, EpisodicMemory, LongContextClient, LongContextConfig
+
+# Standalone update-linked memory with atomic JSONL persistence
+mem = EpisodicMemory()
+mem.ingest_turn("The launch budget is $50,000.")
+mem.ingest_turn("Update: The launch budget is now $75,000.")
+mem.save("runs/project-memory.jsonl")
+
+reloaded = EpisodicMemory.load("runs/project-memory.jsonl")
+hits = reloaded.recall("What is the current launch budget?")
+print(reloaded.format_recalled(hits))
+
+# Bounded-window chat session wrapping any callable(messages) -> str or LongContextClient
+client = LongContextClient(
+    LongContextConfig(base_url="http://127.0.0.1:8000", model="Qwen/Qwen3-32B")
+)
+session = EpisodicChatSession(
+    client,
+    memory=reloaded,
+    system_prompt="Answer concisely.",
+    window_turns=6,  # keep last 6 turns verbatim; recall older turns from memory
+)
+turn = session.send("What was the launch budget originally, and what is it now?")
+print(turn.reply)
+session.memory.save("runs/project-memory.jsonl")
+```
+
+Persistent episodic memory is also available on the local chat CLI (opt-in via `--memory` and `--memory-window`):
+
+```bash
+actuator chat runs/support-bot --memory runs/chat-memory.jsonl --memory-window 6
 ```

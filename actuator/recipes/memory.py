@@ -61,9 +61,11 @@ from actuator.recipes.schema import (
 
 __all__ = [
     "Estimate",
+    "HarnessMemoryEstimate",
     "Settings",
     "Share",
     "Unavailable",
+    "all_linear",
     "as_loaded",
     "basis",
     "bitsandbytes_4bit",
@@ -71,8 +73,12 @@ __all__ = [
     "describe",
     "downloaded",
     "estimate",
+    "estimate_harness_memory",
     "experts_adapted",
     "fit_batch",
+    "freezes_moe_router",
+    "is_excluded_lora_target_name",
+    "is_moe_router_name",
     "least_batch",
     "low_keys",
     "low_memory",
@@ -128,6 +134,13 @@ FSDP2_UNEXPLAINED = int(2.07 * GIB)
 """Measured per-GPU FSDP2 runtime overhead beyond sharded/gathered parameter and activation terms."""
 DISTILL_BYTES = 40
 """Bytes per token and vocabulary entry distillation's loss holds."""
+SELF_DISTILL_BYTES = 20
+"""Bytes per sampled-answer token and vocabulary entry TRL's self-distillation loss holds
+(``trl.experimental.sdft``): both models' scores in the run's precision, the float32 copies
+autocast makes of each for ``logsumexp`` (an op it runs in float32) with its temporary, and the
+backward pass's gradient and recomputed softmax. Measured: Qwen2.5-0.5B-Instruct, batch 2,
+bfloat16 on an RTX 3090, peaked at 6.8 GiB with a 1,018-token answer and 7.72 GiB with a
+1,169-token one, about 18 to 20 bytes per entry over the rest of the run's memory."""
 _COUNTED = "_actuator_counted"
 """Optional key :func:`read_config` attaches for exact safetensors tensor counts."""
 _HEADER_BYTES = {
@@ -203,6 +216,10 @@ class Settings:
     when False (default ``--eval fast``), evaluation runs in-process in loaded precision."""
     experts_in_4bit: bool | None = None
     """``training.experts_in_4bit``: explicit override for holding 3D MoE experts in 4-bit NF4."""
+    lora_merge_aware: str | None = None
+    """Optional merge-aware LoRA mode (for example ``bf16``), disabling ``fused_lora``."""
+    moe_router: str | None = None
+    """Optional MoE router policy (``freeze`` excludes routers from ``all-linear``; ``train`` keeps them)."""
 
 
 @dataclass(frozen=True)
@@ -639,10 +656,101 @@ _GEMMA_EXTRAS = (
 
 MLP_NAMES = frozenset(("gate_proj", "up_proj", "down_proj", "gate_up_proj"))
 
+_MOE_ROUTER_SEGMENTS = frozenset(("router", "moe_router", "expert_router"))
+_MOE_GATE_PARENTS = frozenset(
+    (
+        "mlp",
+        "moe",
+        "moe_block",
+        "moe_layer",
+        "block_sparse_moe",
+        "sparse_moe",
+        "sparse_moe_block",
+        "feed_forward",
+        "ffn",
+        "switch_mlp",
+    )
+)
+_ROUTER_LEAF_WRAPPERS = frozenset(("wg", "linear", "layer", "classifier", "proj"))
+_ALWAYS_EXCLUDED_SEGMENTS = frozenset(("shared_expert_gate", "indexer", "qsa_indexer", "sparse_indexer"))
+_ALWAYS_EXCLUDED_LEAVES = frozenset(("shared_expert_gate", "index_qk_proj"))
 
-def all_linear(names: Iterable[str], kind: str, built: str) -> set[str]:
-    """Select the linear modules PEFT's ``all-linear`` adapts (matching attention and MLP blocks)."""
-    every = set(names)
+
+def is_moe_router_name(name: str) -> bool:
+    """Return True when ``name`` structurally identifies an MoE router linear module.
+
+    Recognizes router containers (``*.router``, ``*.router.layer``, ``*.moe_router``) and bare
+    MoE gating heads (``*.mlp.gate``, ``*.block_sparse_moe.gate``, ``*.feed_forward.gate``,
+    ``*.moe.gate``, ``*.mlp.gate.wg``) while never matching dense SwiGLU projections such as
+    ``gate_proj`` or ``gate_up_proj``.
+    """
+    parts = [part for part in name.strip().lower().split(".") if part]
+    if parts and parts[-1] == "base_layer":
+        parts = parts[:-1]
+    if not parts:
+        return False
+    if any(part in _MOE_ROUTER_SEGMENTS for part in parts):
+        return True
+    if len(parts) >= 2 and parts[-1] == "gate" and parts[-2] in _MOE_GATE_PARENTS:
+        return True
+    if (
+        len(parts) >= 3
+        and parts[-1] in _ROUTER_LEAF_WRAPPERS
+        and parts[-2] == "gate"
+        and parts[-3] in _MOE_GATE_PARENTS
+    ):
+        return True
+    return False
+
+
+def freezes_moe_router(recipe: Any) -> bool:
+    """Whether a run keeps an MoE model's routers frozen and out of its ``all-linear`` adapter:
+    reinforcement learning (``transform.kind: grpo``) unless ``training.moe_router: train``. The
+    other methods adapt the routers as PEFT's ``all-linear`` takes them, as before; a dense model
+    has none to keep (``rl_stability.freeze_moe_routers`` finds none)."""
+    return recipe.transform.kind == "grpo" and recipe.trainer_settings.moe_router != "train"
+
+
+def is_excluded_lora_target_name(name: str, *, freeze_moe_router: bool = True) -> bool:
+    """Return True when ``name`` must be excluded from ``all-linear`` LoRA targeting.
+
+    Always excludes scalar ``shared_expert_gate`` modules and sparse-attention ``indexer``
+    projections; additionally excludes MoE router modules when ``freeze_moe_router=True``.
+    """
+    parts = [part for part in name.strip().lower().split(".") if part]
+    if parts and parts[-1] == "base_layer":
+        parts = parts[:-1]
+    if not parts:
+        return False
+    if parts[-1] in _ALWAYS_EXCLUDED_LEAVES or any(
+        part in _ALWAYS_EXCLUDED_SEGMENTS for part in parts
+    ):
+        return True
+    if freeze_moe_router and is_moe_router_name(name):
+        return True
+    return False
+
+
+def all_linear(
+    names: Iterable[str],
+    kind: str,
+    built: str,
+    *,
+    exclude_moe_router: bool = False,
+) -> set[str]:
+    """Select the linear modules PEFT's ``all-linear`` adapts (matching attention and MLP blocks).
+
+    Structurally excludes scalar ``shared_expert_gate`` modules, sparse-attention ``indexer``
+    projections, and (when ``exclude_moe_router=True``) MoE router linear modules while
+    preserving dense SwiGLU projections such as ``gate_proj`` and ``gate_up_proj``.
+    """
+    every = {
+        name
+        for name in names
+        if not is_excluded_lora_target_name(name, freeze_moe_router=exclude_moe_router)
+    }
+    if not every:
+        return set()
     counts = Counter(name.rpartition(".")[2] for name in every)
     stacked = {name.rpartition(".")[2] for name in every if re.search(r"\.\d+\.", name)}
     leaves = "|".join(re.escape(x) for x in sorted(counts) if counts[x] != 1 or x in stacked)
@@ -872,14 +980,27 @@ def _activation_terms(
             else 2 * h + active_i
         )
         layer += 4 * adapted_in
+    if s.lora and s.lora_merge_aware == "bf16" and s.engine != "mlx":
+        # Merge-aware BF16 LoRA disables fused_lora, keeping unmerged per-projection inputs.
+        merge_in = sum(a for a, _ in shape.attn_modules().values()) + (
+            sum(a for a, _ in shape.mlp_modules().values())
+            if not shape.is_moe
+            else 2 * h + active_i
+        )
+        layer += merge_in * width
     working = layer * tokens
     if quantized and s.engine != "mlx":
         # bitsandbytes dequantizes one weight matrix at a time for its matmul.
         working += shape.max_linear_numel() * width
+    if s.lora and s.lora_merge_aware == "bf16" and s.engine != "mlx":
+        # Materializes one BF16 merged weight plus FP32 accumulation scratch per active projection.
+        working += shape.max_linear_numel() * (width + 4)
     if s.kind == "reward":
         loss = 0
     elif s.kind == "distill":
         loss = DISTILL_BYTES * tokens * shape.vocab
+    elif s.kind == "self_distill":
+        loss = SELF_DISTILL_BYTES * tokens * shape.vocab
     elif _liger_loss(s):
         loss = 0
     elif s.kind != "sft":
@@ -999,6 +1120,245 @@ def estimate(config: Mapping[str, Any], s: Settings) -> Estimate:
         saved=saved,
         strict_scoring=strict_scoring,
         after=after,
+    )
+
+
+@dataclass(frozen=True)
+class HarnessMemoryEstimate:
+    """Memory budget for loop-owning harness RL (vLLM rollout GPU, trainer GPU, host RAM).
+
+    Models:
+    - Rollout GPU (GPU 0) vLLM budget:
+      ``base_weights + max_loras * lora_bytes * 1.25 + graph_overhead + min_concurrent_seqs * seq_len * kv_bytes_per_tok``
+    - Trainer GPU budget divided across ``concurrent_trainers_on_gpu``
+    - 1x 24 GB sleep-level-2 context ceilings derived from model parameter count
+      (<=2.5B -> 32k, <=5.5B -> 24k, <=10B -> 16k)
+    - Container host-RAM budget (``max_concurrent_containers * container_memory_mb`` + reserve).
+    """
+
+    dtype: str
+    base_weights_bytes: int
+    lora_bytes: int
+    lora_pool_bytes: int
+    graph_overhead_bytes: int
+    kv_bytes_per_tok: int
+    kv_cache_bytes: int
+    vllm_total_bytes: int
+    trainer_single_bytes: int
+    trainer_total_bytes: int
+    concurrent_trainers_on_gpu: int
+    trainer_gpu_budget_per_trainer_bytes: int | None
+    trainer_fits: bool | None
+    seq_len: int
+    recommended_max_seq_len_1gpu_24g: int
+    exceeds_1gpu_24g_ceiling: bool
+    container_host_ram_bytes: int
+    host_ram_reserve_bytes: int
+    total_host_ram_needed_bytes: int
+    max_concurrent_containers: int
+    container_memory_mb: int
+    host_ram_available_bytes: int | None
+    host_ram_fits: bool | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "dtype": self.dtype,
+            "base_weights_gib": round(self.base_weights_bytes / GIB, 3),
+            "lora_mib": round(self.lora_bytes / (1024**2), 2),
+            "lora_pool_gib": round(self.lora_pool_bytes / GIB, 3),
+            "graph_overhead_gib": round(self.graph_overhead_bytes / GIB, 3),
+            "kv_bytes_per_tok": self.kv_bytes_per_tok,
+            "kv_cache_gib": round(self.kv_cache_bytes / GIB, 3),
+            "vllm_total_gib": round(self.vllm_total_bytes / GIB, 3),
+            "trainer_single_gib": round(self.trainer_single_bytes / GIB, 3),
+            "trainer_total_gib": round(self.trainer_total_bytes / GIB, 3),
+            "concurrent_trainers_on_gpu": self.concurrent_trainers_on_gpu,
+            "trainer_gpu_budget_per_trainer_gib": (
+                None
+                if self.trainer_gpu_budget_per_trainer_bytes is None
+                else round(self.trainer_gpu_budget_per_trainer_bytes / GIB, 3)
+            ),
+            "trainer_fits": self.trainer_fits,
+            "seq_len": self.seq_len,
+            "recommended_max_seq_len_1gpu_24g": self.recommended_max_seq_len_1gpu_24g,
+            "exceeds_1gpu_24g_ceiling": self.exceeds_1gpu_24g_ceiling,
+            "container_host_ram_gib": round(self.container_host_ram_bytes / GIB, 2),
+            "total_host_ram_needed_gib": round(self.total_host_ram_needed_bytes / GIB, 2),
+            "max_concurrent_containers": self.max_concurrent_containers,
+            "container_memory_mb": self.container_memory_mb,
+            "host_ram_available_gib": (
+                None
+                if self.host_ram_available_bytes is None
+                else round(self.host_ram_available_bytes / GIB, 2)
+            ),
+            "host_ram_fits": self.host_ram_fits,
+        }
+
+
+def _recommended_1gpu_24g_context_ceiling(total_params: int) -> int:
+    """Honest 1x 24 GB sleep-level-2 context ceiling from model parameter count.
+
+    Matches verified ceilings: ~1.7B <= 32768, ~4B <= 24576, ~8B <= 16384.
+    """
+    params_b = total_params / 1e9
+    if params_b <= 2.5:
+        return 32768
+    if params_b <= 5.5:
+        return 24576
+    if params_b <= 10.0:
+        return 16384
+    if params_b <= 16.0:
+        return 8192
+    return 4096
+
+
+def estimate_harness_memory(
+    config: Mapping[str, Any],
+    *,
+    seq_len: int = 16384,
+    lora_r: int = 16,
+    max_loras: int = 2,
+    min_concurrent_seqs: int = 2,
+    quantization: str | None = None,
+    dtype: str | None = None,
+    graph_overhead_bytes: int = int(1.5 * GIB),
+    trainer_settings: Settings | None = None,
+    trainer_gpu_bytes: int | None = None,
+    concurrent_trainers_on_gpu: int = 1,
+    max_concurrent_containers: int = 4,
+    container_memory_mb: int = 4096,
+    host_ram_reserve_bytes: int = 4 * GIB,
+    host_ram_bytes: int | None = None,
+) -> HarnessMemoryEstimate:
+    """Estimate GPU and host-RAM budgets for external-harness RL and co-optimization.
+
+    Rollout GPU (GPU 0) vLLM budget:
+        ``base_weights + max_loras * lora_bytes * 1.25 + graph_overhead + min_concurrent_seqs * seq_len * kv_bytes_per_tok``
+
+    Trainer GPU budget is divided across ``concurrent_trainers_on_gpu`` when
+    multiple harness adapters share one training GPU. Also checks 1x 24 GB
+    sleep-level-2 context ceilings and container host-RAM requirements.
+    """
+    if seq_len < 1:
+        raise ValueError(f"seq_len must be >= 1, got {seq_len}")
+    if lora_r < 1:
+        raise ValueError(f"lora_r must be >= 1, got {lora_r}")
+    if max_loras < 0:
+        raise ValueError(f"max_loras must be >= 0, got {max_loras}")
+    if min_concurrent_seqs < 1:
+        raise ValueError(f"min_concurrent_seqs must be >= 1, got {min_concurrent_seqs}")
+    if concurrent_trainers_on_gpu < 1:
+        raise ValueError(
+            f"concurrent_trainers_on_gpu must be >= 1, got {concurrent_trainers_on_gpu}"
+        )
+
+    _check_stored_quantization(config)
+    shape = _extract_shape(config)
+    if shape is None and not _has_counted(config):
+        raise Unavailable(
+            "the config lacks standard transformer dimensions "
+            "(vocab_size, hidden_size, num_hidden_layers, num_attention_heads) or a readable dtype"
+        )
+
+    resolved_dtype = dtype or (shape.dtype if shape is not None else _counted(config).dtype)
+    if resolved_dtype not in _BYTES:
+        raise Unavailable(f"unsupported dtype {resolved_dtype!r} for harness memory estimation")
+    width = _BYTES[resolved_dtype]
+
+    base_weights_bytes = weights(config, quantization=quantization, dtype=resolved_dtype)
+
+    lora_probe = Settings(
+        lora=True,
+        dtype=resolved_dtype,
+        batch=1,
+        length=seq_len,
+        lora_r=lora_r,
+        quantization=quantization,
+        kind="grpo",
+        on_policy=True,
+        device="cuda",
+    )
+    if shape is not None:
+        adapter_params = lora_r * shape.adapter_features(lora_probe)
+        kv_bytes_per_tok = 2 * shape.layers * shape.kv_heads * shape.head_dim * width
+        total_params = _counted(config).parameters if _has_counted(config) else shape.parameters
+    else:
+        counted = _counted(config)
+        adapter_params = lora_r * _adapted(counted, lora_probe, False)
+        # Conservative fallback when kv_heads/head_dim are unavailable in config.
+        kv_bytes_per_tok = 2 * counted.layers * counted.hidden * width
+        total_params = counted.parameters
+
+    lora_bytes = adapter_params * width
+    lora_pool_bytes = math.ceil(max_loras * lora_bytes * 1.25)
+    kv_cache_bytes = int(min_concurrent_seqs) * int(seq_len) * int(kv_bytes_per_tok)
+    vllm_total_bytes = (
+        base_weights_bytes + lora_pool_bytes + int(graph_overhead_bytes) + kv_cache_bytes
+    )
+
+    ts = trainer_settings or Settings(
+        lora=True,
+        dtype=resolved_dtype,
+        batch=1,
+        length=seq_len,
+        lora_r=lora_r,
+        quantization=quantization,
+        gradient_checkpointing=True,
+        optim="paged_adamw_8bit" if quantization == "nf4" else "adamw_torch_fused",
+        use_liger_kernel=True,
+        kind="grpo",
+        on_policy=True,
+        device="cuda",
+    )
+    trainer_est = estimate(config, as_loaded(config, ts))
+    trainer_single_bytes = trainer_est.peak
+    slots = int(concurrent_trainers_on_gpu)
+    trainer_total_bytes = trainer_single_bytes * slots
+    per_slot_budget = (int(trainer_gpu_bytes) // slots) if trainer_gpu_bytes is not None else None
+    trainer_fits = (
+        (trainer_single_bytes <= per_slot_budget) if per_slot_budget is not None else None
+    )
+
+    ceiling = _recommended_1gpu_24g_context_ceiling(total_params)
+    exceeds_ceiling = seq_len > ceiling
+
+    container_host_ram_bytes = (
+        max(0, int(max_concurrent_containers)) * max(0, int(container_memory_mb)) * (1024**2)
+    )
+    total_host_ram_needed_bytes = container_host_ram_bytes + max(0, int(host_ram_reserve_bytes))
+    avail_host = host_ram_bytes
+    if avail_host is None:
+        from actuator.recipes import hardware
+
+        avail_host = hardware.host_memory()
+    host_ram_fits = (
+        (total_host_ram_needed_bytes <= avail_host) if avail_host is not None else None
+    )
+
+    return HarnessMemoryEstimate(
+        dtype=resolved_dtype,
+        base_weights_bytes=base_weights_bytes,
+        lora_bytes=lora_bytes,
+        lora_pool_bytes=lora_pool_bytes,
+        graph_overhead_bytes=int(graph_overhead_bytes),
+        kv_bytes_per_tok=int(kv_bytes_per_tok),
+        kv_cache_bytes=kv_cache_bytes,
+        vllm_total_bytes=vllm_total_bytes,
+        trainer_single_bytes=trainer_single_bytes,
+        trainer_total_bytes=trainer_total_bytes,
+        concurrent_trainers_on_gpu=slots,
+        trainer_gpu_budget_per_trainer_bytes=per_slot_budget,
+        trainer_fits=trainer_fits,
+        seq_len=int(seq_len),
+        recommended_max_seq_len_1gpu_24g=ceiling,
+        exceeds_1gpu_24g_ceiling=exceeds_ceiling,
+        container_host_ram_bytes=container_host_ram_bytes,
+        host_ram_reserve_bytes=max(0, int(host_ram_reserve_bytes)),
+        total_host_ram_needed_bytes=total_host_ram_needed_bytes,
+        max_concurrent_containers=max(0, int(max_concurrent_containers)),
+        container_memory_mb=max(0, int(container_memory_mb)),
+        host_ram_available_bytes=avail_host,
+        host_ram_fits=host_ram_fits,
     )
 
 
@@ -1291,7 +1651,7 @@ def settings_of(
     lora = recipe.lora is not None
     passed = dict(recipe.lora_args) if lora else {}
     teacher = 0
-    if kind == "distill" and recipe.transform.teacher_model is not None:
+    if kind in ("distill", "grpo") and recipe.transform.teacher_model is not None:
         teacher_cfg = (
             read_config(recipe.transform.teacher_model)
             if read_hub
@@ -1306,11 +1666,24 @@ def settings_of(
             if entry.startswith("rm:") and entry.removeprefix("rm:").strip():
                 scorers += _reward_model(entry.removeprefix("rm:").strip(), read_hub=read_hub)
     grpo_beta = recipe.effective_grpo_beta() if kind == "grpo" else 0.0
-    reference = False if kind == "es" else (
-        (t.engine == "mlx" and kind in ("dpo", "grpo"))
-        or (
-            not lora
-            and (kind in ("dpo", "kto") or (kind == "grpo" and (bool(t.beta) or grpo_beta > 0.0)))
+    # Full-weight self-distillation scores with a frozen copy for the base and ema teachers
+    # (adapters.trl.self_distill); under LoRA they are the adapter switched off or a second one.
+    self_distill_copy = kind == "self_distill" and (
+        getattr(recipe.transform, "teacher_model_kind", None) or "ema"
+    ) in ("base", "ema")
+    reference = (
+        False
+        if kind == "es"
+        else (
+            (t.engine == "mlx" and kind in ("dpo", "grpo"))
+            or (
+                not lora
+                and (
+                    kind in ("dpo", "kto")
+                    or (kind == "grpo" and (bool(t.beta) or grpo_beta > 0.0))
+                    or self_distill_copy
+                )
+            )
         )
     )
     if kind == "es":
@@ -1334,7 +1707,8 @@ def settings_of(
         kind=kind,
         reference=reference,
         teacher=teacher,
-        on_policy=kind in ("grpo", "es") or (kind == "distill" and t.distill_on_policy),
+        on_policy=kind in ("grpo", "es", "self_distill")
+        or (kind == "distill" and t.distill_on_policy),
         reward_model=scorers,
         engine=t.engine,
         modules_to_save=tuple(passed.get("modules_to_save") or ()),
@@ -1344,6 +1718,8 @@ def settings_of(
         device=t.device,
         strict_eval=strict_eval or recipe.eval_mode == "strict",
         experts_in_4bit=t.experts_in_4bit,
+        lora_merge_aware=getattr(t, "lora_merge_aware", None),
+        moe_router=getattr(t, "moe_router", None),
     )
 
 
@@ -1385,6 +1761,7 @@ _METHOD_WORDS = {
     "grpo": "GRPO",
     "es": "Evolution Strategies",
     "distill": "distillation",
+    "self_distill": "self-distillation",
     "reward": "reward-model training",
     "circuit_breaker": "circuit-breaker training",
 }
@@ -1507,7 +1884,8 @@ def _adapted(c: _Count, s: Settings, experts_held: bool) -> int:
     names = {name for name, _features in c.adapted}
     if s.lora_targets == "all-linear":
         kind, _, built = c.kind.partition(" ")
-        taken = all_linear(names, kind, built)
+        frozen = s.kind == "grpo" and s.moe_router != "train"  # freezes_moe_router's rule
+        taken = all_linear(names, kind, built, exclude_moe_router=frozen)
     else:
         taken = {name for name in names if _targeted(name, s.lora_targets)}
     total = sum(features for name, features in c.adapted if name in taken)
@@ -2002,6 +2380,8 @@ def _activations(s: Settings) -> str:
         loss = ""
     elif s.kind == "distill":
         loss = "both models' full-vocabulary logits and their divergence"
+    elif s.kind == "self_distill":
+        loss = "both scorings' full-vocabulary scores over the sampled answers"
     elif s.kind != "sft":
         loss = "the full-vocabulary logits"
     else:

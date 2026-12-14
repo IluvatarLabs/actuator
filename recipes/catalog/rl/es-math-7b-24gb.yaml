@@ -38,6 +38,7 @@ budget:
 
 training:
   engine: actuator
+  expandable_segments: true
   save_steps: 25
   save_total_limit: 2
 

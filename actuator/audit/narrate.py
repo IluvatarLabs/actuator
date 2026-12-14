@@ -48,17 +48,23 @@ __all__ = [
     "compile_brief",
     "heldout_outcome",
     "kept_path",
+    "plain_artifact_delivery",
     "plain_canary",
     "plain_epistemic",
     "plain_gate",
     "plain_gate_reason",
+    "plain_harness_verdict",
     "plain_heldout",
     "plain_judged_note",
+    "plain_pipeline_steps",
+    "plain_reasoning",
     "plain_redteam",
     "plain_results",
     "plain_safety_audit",
     "plain_science_canary",
+    "plain_split_hygiene",
     "plain_surgery",
+    "plain_trained_reasoning",
     "points",
     "render_brief_md",
     "render_receipt_plain",
@@ -256,6 +262,28 @@ class RunBrief:
     """Every intervention a controller staged, with its reason (``receipt.json["interventions"]``);
     emitted only when there is one."""
 
+    pipeline_steps: tuple[Mapping[str, Any], ...] | None = None
+    """Optional multi-step pipeline step summaries (``receipt.json["pipeline_steps"]``)."""
+
+    harness_verdict: Mapping[str, Any] | None = None
+    """Optional paired harness evaluation verdict (``receipt.json["harness_verdict"]``)."""
+
+    split_digests: Mapping[str, str] | None = None
+    """Optional SHA-256 digests of the train/dev/test task splits."""
+
+    test_reads: int | None = None
+    """Optional count of how many times the held-out test split was read."""
+
+    acl_scope: str | None = None
+    """Optional ACL access scope recorded on the receipt."""
+
+    artifact_kind: str | None = None
+    """Optional artifact kind recorded on the receipt (e.g. ``bundle``, ``harness_patch``)."""
+
+    trained_reasoning: Mapping[str, Any] | None = None
+    """The reasoning setting the adapter was trained at (``receipt.json["trained_reasoning"]``),
+    recorded for adapters trained in an external agent harness."""
+
     def as_dict(self) -> dict[str, Any]:
         return {
             "schema": self.schema,
@@ -295,6 +323,29 @@ class RunBrief:
             **(
                 {"interventions": [dict(row) for row in self.interventions]}
                 if self.interventions
+                else {}
+            ),
+            **(
+                {"pipeline_steps": [dict(step) for step in self.pipeline_steps]}
+                if self.pipeline_steps is not None
+                else {}
+            ),
+            **(
+                {"harness_verdict": dict(self.harness_verdict)}
+                if self.harness_verdict is not None
+                else {}
+            ),
+            **(
+                {"split_digests": dict(self.split_digests)}
+                if self.split_digests is not None
+                else {}
+            ),
+            **({"test_reads": self.test_reads} if self.test_reads is not None else {}),
+            **({"acl_scope": self.acl_scope} if self.acl_scope is not None else {}),
+            **({"artifact_kind": self.artifact_kind} if self.artifact_kind is not None else {}),
+            **(
+                {"trained_reasoning": dict(self.trained_reasoning)}
+                if self.trained_reasoning is not None
                 else {}
             ),
             "notes": list(self.notes),
@@ -382,6 +433,43 @@ def compile_brief(run_dir: str | Path) -> RunBrief:
         ),
         interventions=tuple(
             dict(row) for row in document.get("interventions") or () if isinstance(row, Mapping)
+        ),
+        pipeline_steps=(
+            tuple(dict(step) for step in document["pipeline_steps"] if isinstance(step, Mapping))
+            if isinstance(document.get("pipeline_steps"), Sequence)
+            and not isinstance(document.get("pipeline_steps"), (str, bytes))
+            else None
+        ),
+        harness_verdict=(
+            dict(document["harness_verdict"])
+            if isinstance(document.get("harness_verdict"), Mapping)
+            else None
+        ),
+        split_digests=(
+            {str(k): str(v) for k, v in document["split_digests"].items()}
+            if isinstance(document.get("split_digests"), Mapping)
+            else None
+        ),
+        test_reads=(
+            int(document["test_reads"])
+            if isinstance(document.get("test_reads"), int)
+            and not isinstance(document.get("test_reads"), bool)
+            else None
+        ),
+        acl_scope=(
+            str(document["acl_scope"])
+            if isinstance(document.get("acl_scope"), str) and document["acl_scope"].strip()
+            else None
+        ),
+        artifact_kind=(
+            str(document["artifact_kind"])
+            if isinstance(document.get("artifact_kind"), str) and document["artifact_kind"].strip()
+            else None
+        ),
+        trained_reasoning=(
+            dict(document["trained_reasoning"])
+            if isinstance(document.get("trained_reasoning"), Mapping)
+            else None
         ),
     )
 
@@ -477,6 +565,8 @@ def render_brief_md(brief: RunBrief) -> list[str]:
         f"| recipe | `{run.recipe}` |",
         *([f"| named recipes | {_named_line(run.named_recipes)} |"] if run.named_recipes else []),
         *([f"| control | {NO_CONTROL} |"] if run.control == "omitted" else []),
+        *([f"| artifact kind | `{brief.artifact_kind}` |"] if brief.artifact_kind else []),
+        *([f"| access scope | `{brief.acl_scope}` |"] if brief.acl_scope else []),
         "",
     ]
     for note in brief.notes:
@@ -556,6 +646,71 @@ def render_brief_md(brief: RunBrief) -> list[str]:
         out += [""]
     elif brief.judged_model_note:
         out += [f"> **Judged precision:** {brief.judged_model_note}", ""]
+
+    if brief.pipeline_steps:
+        out += [
+            "## Pipeline steps",
+            "",
+            "| step | kind | status | seconds | artifact |",
+            "|---|---|---|---:|---|",
+        ]
+        for step in brief.pipeline_steps:
+            elapsed = step.get("elapsed_s")
+            sec_text = f"{float(elapsed):.1f}" if isinstance(elapsed, (int, float)) else "—"
+            art = str(step.get("artifact_kind") or "—")
+            if step.get("artifact_path"):
+                art = f"{art} (`{_cell(str(step['artifact_path']))}`)"
+            out.append(
+                f"| `{_cell(str(step.get('step_id') or step.get('id') or ''))}` | "
+                f"{_cell(str(step.get('kind') or ''))} | "
+                f"{_cell(str(step.get('status') or ''))} | {sec_text} | {art} |"
+            )
+        out += [""]
+
+    if brief.harness_verdict:
+        out += ["## Harness evaluation verdict", ""]
+        for sentence in plain_harness_verdict(brief.harness_verdict):
+            out.append(f"* {sentence}")
+        out += [""]
+    trained_line = plain_trained_reasoning(
+        {
+            **(
+                {"trained_reasoning": brief.trained_reasoning}
+                if brief.trained_reasoning is not None
+                else {}
+            ),
+            **(
+                {"harness_verdict": brief.harness_verdict}
+                if brief.harness_verdict is not None
+                else {}
+            ),
+        }
+    )
+    if trained_line:
+        out += ["## Reasoning setting", "", trained_line, ""]
+
+    split_summary = plain_split_hygiene(
+        {
+            **({"split_digests": brief.split_digests} if brief.split_digests is not None else {}),
+            **({"test_reads": brief.test_reads} if brief.test_reads is not None else {}),
+            **(
+                {"harness_verdict": brief.harness_verdict}
+                if brief.harness_verdict is not None
+                else {}
+            ),
+        }
+    )
+    if split_summary:
+        out += ["## Split hygiene", "", split_summary, ""]
+
+    artifact_summary = plain_artifact_delivery(
+        {
+            **({"artifact_kind": brief.artifact_kind} if brief.artifact_kind is not None else {}),
+            **({"acl_scope": brief.acl_scope} if brief.acl_scope is not None else {}),
+        }
+    )
+    if artifact_summary:
+        out += ["## Delivery artifact", "", artifact_summary, ""]
 
     if brief.canary:
         canary = brief.canary
@@ -1078,6 +1233,351 @@ def plain_surgery(document: Mapping[str, Any]) -> str | None:
     return f"{base_line} {heal_line}"
 
 
+def plain_pipeline_steps(document: Mapping[str, Any]) -> list[str]:
+    """Explain multi-step pipeline execution (``pipeline_steps``) in plain English."""
+    raw_steps = document.get("pipeline_steps")
+    if (
+        not isinstance(raw_steps, Sequence)
+        or isinstance(raw_steps, (str, bytes))
+        or not raw_steps
+    ):
+        return []
+    steps = [step for step in raw_steps if isinstance(step, Mapping)]
+    if not steps:
+        return []
+    parts: list[str] = []
+    failed: list[str] = []
+    for step in steps:
+        step_id = str(step.get("step_id") or step.get("id") or "step")
+        kind = str(step.get("kind") or "step").replace("_", " ")
+        status = str(step.get("status") or "ok")
+        elapsed = step.get("elapsed_s")
+        time_note = f", {float(elapsed):.1f}s" if isinstance(elapsed, (int, float)) else ""
+        art_kind = step.get("artifact_kind")
+        art_note = f", output: {str(art_kind).replace('_', ' ')}" if art_kind else ""
+        parts.append(f"{step_id} ({kind}: {status}{time_note}{art_note})")
+        if status in ("failed", "stopped"):
+            err = str(step.get("error") or "").strip()
+            failed.append(f"{step_id} ({status}" + (f": {err}" if err else "") + ")")
+    out = [f"This pipeline executed {len(steps)} step(s): {' -> '.join(parts)}."]
+    if failed:
+        out.append(f"Attention: pipeline step failure or stop recorded at {'; '.join(failed)}.")
+    return out
+
+
+def plain_harness_verdict(verdict_or_doc: Mapping[str, Any]) -> list[str]:
+    """Explain a paired harness evaluation verdict in plain English.
+
+    Accepts either a full receipt document (reading ``harness_verdict``) or a
+    standalone harness verdict mapping / ``HarnessVerdictReport``. Covers
+    primary ``avg@k`` with 95% confidence interval, infrastructure errors,
+    unconditional and jointly-solved efficiency (including survivorship-bias
+    suppression), effort-frontier Pareto comparison, and trajectory sanity.
+    """
+    if hasattr(verdict_or_doc, "to_dict") and callable(verdict_or_doc.to_dict):
+        hv: Mapping[str, Any] = verdict_or_doc.to_dict()
+    elif isinstance(verdict_or_doc.get("harness_verdict"), Mapping):
+        hv = verdict_or_doc["harness_verdict"]
+    elif "base_avg_at_k" in verdict_or_doc or "candidate_avg_at_k" in verdict_or_doc:
+        hv = verdict_or_doc
+    else:
+        return []
+    if not hv:
+        return []
+
+    k_attempts = int(hv.get("k_attempts", 1))
+    n_test = int(hv.get("n_test", hv.get("unique_task_ids", 0)))
+    base_avg = float(hv.get("base_avg_at_k", 0.0))
+    cand_avg = float(hv.get("candidate_avg_at_k", 0.0))
+    delta_avg = float(hv.get("delta_avg_at_k", cand_avg - base_avg))
+    ci_low = float(hv.get("ci_95_low", 0.0))
+    ci_high = float(hv.get("ci_95_high", 0.0))
+    p_val = hv.get("p_value")
+    verdict_raw = str(hv.get("verdict") or "indeterminate").strip().lower()
+    infra_errors = int(hv.get("infra_errors", 0))
+
+    verdict_phrase = {
+        "improved": "a statistically supported improvement over the baseline",
+        "regressed": "a statistically supported regression below the baseline",
+        "tied": "matched the baseline with no change",
+        "indeterminate": "inconclusive (the change cannot be told apart from chance)",
+    }.get(verdict_raw, verdict_raw)
+
+    p_clause = f", p={float(p_val):.3g}" if isinstance(p_val, (int, float)) else ""
+    compared = _harness_tasks_compared(hv)
+    on_tasks = (
+        f"{compared} of {n_test} paired harness test task(s), {k_attempts} attempt(s) each (the "
+        "rest had no attempt scored in both arms)"
+        if compared is not None and compared < n_test
+        else f"{n_test} paired harness test task(s) ({k_attempts} attempt(s) each)"
+    )
+    sentences: list[str] = [
+        (
+            f"On {on_tasks}, the "
+            f"candidate achieved avg@{k_attempts} = {cand_avg:.3f} vs {base_avg:.3f} for the "
+            f"baseline (delta {delta_avg:+.3f}, 95% confidence interval "
+            f"[{ci_low:+.3f}, {ci_high:+.3f}]{p_clause}): {verdict_phrase}."
+        )
+    ]
+
+    desc = hv.get("descriptive_metrics")
+    if isinstance(desc, Mapping):
+        p1 = desc.get("pass_at_1")
+        pk = desc.get("pass_at_k")
+        desc_parts: list[str] = []
+        if isinstance(p1, Mapping) and "base" in p1 and "candidate" in p1:
+            desc_parts.append(
+                f"unbiased pass@1 {float(p1['base']):.3f} -> {float(p1['candidate']):.3f}"
+            )
+        if isinstance(pk, Mapping) and "base" in pk and "candidate" in pk:
+            pk_k = pk.get("k", k_attempts)
+            desc_parts.append(
+                f"unbiased pass@{pk_k} {float(pk['base']):.3f} -> {float(pk['candidate']):.3f}"
+            )
+        if desc_parts:
+            sentences.append(f"Descriptive solve rates: {', '.join(desc_parts)}.")
+
+    if infra_errors > 0:
+        sentences.append(
+            f"Warning: {infra_errors} container or verifier infrastructure error(s) occurred "
+            "during evaluation; those attempts are left out of the scores (never counted as "
+            "failures), and this result cannot be certified as an improvement."
+        )
+
+    eff = hv.get("efficiency")
+    if isinstance(eff, Mapping):
+        uncond = eff.get("unconditional")
+        if isinstance(uncond, Mapping):
+            b_u = uncond.get("base") or {}
+            c_u = uncond.get("candidate") or {}
+            d_u = uncond.get("deltas") or {}
+            b_tok = (b_u.get("output_tokens") or {}).get("mean")
+            c_tok = (c_u.get("output_tokens") or {}).get("mean")
+            b_tool = (b_u.get("tool_calls") or {}).get("mean")
+            c_tool = (c_u.get("tool_calls") or {}).get("mean")
+            b_wall = (b_u.get("wall_s") or {}).get("mean")
+            c_wall = (c_u.get("wall_s") or {}).get("mean")
+            tok_pct = d_u.get("output_tokens_delta_pct")
+            eff_parts: list[str] = []
+            if isinstance(b_tok, (int, float)) and isinstance(c_tok, (int, float)):
+                pct_note = f" ({float(tok_pct):+.1f}%)" if isinstance(tok_pct, (int, float)) else ""
+                eff_parts.append(
+                    f"mean output tokens {float(b_tok):.0f} -> {float(c_tok):.0f}{pct_note}"
+                )
+            if isinstance(b_tool, (int, float)) and isinstance(c_tool, (int, float)):
+                eff_parts.append(f"mean tool calls {float(b_tool):.1f} -> {float(c_tool):.1f}")
+            if isinstance(b_wall, (int, float)) and isinstance(c_wall, (int, float)):
+                eff_parts.append(f"mean wall time {float(b_wall):.1f}s -> {float(c_wall):.1f}s")
+            if eff_parts:
+                sentences.append(
+                    "Across all attempts unconditionally, " + ", ".join(eff_parts) + "."
+                )
+
+        joint = eff.get("jointly_solved")
+        if isinstance(joint, Mapping):
+            n_joint = int(joint.get("n_joint", 0))
+            min_joint = int(joint.get("min_n_joint_for_claim", 10))
+            if joint.get("efficiency_claim_suppressed"):
+                sentences.append(
+                    f"Jointly-solved efficiency comparison was withheld because only {n_joint} of "
+                    f"{n_test} task(s) passed all {k_attempts} attempt(s) in both arms "
+                    f"(minimum {min_joint} required to guard against survivorship bias)."
+                )
+            else:
+                dc = joint.get("delta_claim")
+                if isinstance(dc, Mapping):
+                    j_parts: list[str] = []
+                    tok_pct = dc.get("output_tokens_delta_pct")
+                    if isinstance(tok_pct, (int, float)):
+                        sig_note = (
+                            " (statistically significant)"
+                            if dc.get("tokens_significantly_lower")
+                            else ""
+                        )
+                        j_parts.append(f"output tokens {float(tok_pct):+.1f}%{sig_note}")
+                    tool_pct = dc.get("tool_calls_delta_pct")
+                    if isinstance(tool_pct, (int, float)):
+                        j_parts.append(f"tool calls {float(tool_pct):+.1f}%")
+                    wall_pct = dc.get("wall_s_delta_pct")
+                    if isinstance(wall_pct, (int, float)):
+                        j_parts.append(f"wall time {float(wall_pct):+.1f}%")
+                    if j_parts:
+                        sentences.append(
+                            f"On the {n_joint} task(s) solved in all {k_attempts} attempt(s) by "
+                            f"both arms, the candidate changed {', '.join(j_parts)}."
+                        )
+
+    frontier = hv.get("effort_frontier")
+    if isinstance(frontier, Mapping):
+        f_status = str(frontier.get("status") or "")
+        if f_status == "evaluated":
+            arms = frontier.get("arms") if isinstance(frontier.get("arms"), Mapping) else {}
+            arm_bits = [
+                f"{name} (avg@k={float(info.get('avg_at_k', 0.0)):.3f}, "
+                f"mean tokens={float(info.get('mean_output_tokens', 0.0)):.0f})"
+                for name, info in sorted(arms.items())
+                if isinstance(info, Mapping) and int(info.get("n_rollouts", 0)) > 0
+            ]
+            pareto = [str(name) for name in (frontier.get("pareto_frontier") or ())]
+            pareto_text = ", ".join(pareto) if pareto else "none"
+            if arm_bits:
+                sentences.append(
+                    f"Effort-frontier comparison evaluated {len(arm_bits)} arm(s): "
+                    f"{'; '.join(arm_bits)}; Pareto-efficient arm(s): {pareto_text}."
+                )
+            else:
+                sentences.append(
+                    f"Effort-frontier comparison completed; Pareto-efficient arm(s): {pareto_text}."
+                )
+            left_out = _frontier_left_out(frontier, arms)
+            if left_out:
+                sentences.append(left_out)
+        elif f_status == "unscored":
+            sentences.append(
+                "The effort-frontier comparison could not be scored: no task had an attempt "
+                "scored in every effort arm (attempts that failed on this computer are left out, "
+                "never counted as failures)."
+            )
+        elif f_status == "skipped":
+            sentences.append("Effort-frontier comparison was not run for this evaluation.")
+
+    sanity = hv.get("sanity") if isinstance(hv.get("sanity"), Mapping) else hv.get("harness_sanity")
+    if isinstance(sanity, Mapping):
+        if sanity.get("passed"):
+            sentences.append(
+                "Trajectory sanity checks passed with no repeated tool-call loops, runaway "
+                "compactions, or leaked tool-call tags."
+            )
+        else:
+            cand_s = sanity.get("candidate") if isinstance(sanity.get("candidate"), Mapping) else sanity
+            issues: list[str] = []
+            doom = int(cand_s.get("doom_loop_count", 0) or 0)
+            comp = int(cand_s.get("compaction_loop_count", 0) or 0)
+            leaks = int(cand_s.get("tool_tag_leak_count", 0) or 0)
+            if doom:
+                issues.append(f"{doom} repeated tool-call loop(s)")
+            if comp:
+                issues.append(f"{comp} runaway compaction loop(s)")
+            if leaks:
+                issues.append(f"{leaks} leaked tool-call tag(s)")
+            detail = ", ".join(issues) if issues else "sanity check reported a failure"
+            sentences.append(
+                f"Warning: trajectory sanity checks failed ({detail}), so this candidate is "
+                "not certified."
+            )
+
+    sentences.extend(plain_reasoning(hv))
+    return sentences
+
+
+def plain_reasoning(hv: Mapping[str, Any]) -> list[str]:
+    """The reasoning setting a harness verdict's adapter was trained at and judged at, in plain
+    words, and the verdict's ``reasoning_warning`` when they differ. Nothing when neither side
+    was recorded."""
+    from actuator.harness.contracts import describe_reasoning, reasoning_advice, reasoning_known
+
+    trained, judged = hv.get("trained_reasoning"), hv.get("evaluated_reasoning")
+    warning = hv.get("reasoning_warning")
+    if warning:
+        return [f"Warning: {warning}"]
+    if reasoning_known(trained) and reasoning_known(judged):
+        return [
+            (
+                f"Both models were judged with {describe_reasoning(judged)}, the setting the "
+                "adapter was trained with."
+            )
+        ]
+    if reasoning_known(trained):
+        advice = reasoning_advice(trained)
+        if not advice:
+            return []
+        return [f"{advice} This evaluation did not record the reasoning setting it was judged at."]
+    if reasoning_known(judged):
+        return [
+            (
+                f"Both models were judged with {describe_reasoning(judged)}; the reasoning "
+                "setting the adapter was trained at is not recorded."
+            )
+        ]
+    return []
+
+
+def plain_trained_reasoning(document: Mapping[str, Any]) -> str | None:
+    """The receipt's ``trained_reasoning`` as advice on the setting to use the adapter at,
+    unless its harness verdict already says it (:func:`plain_reasoning`)."""
+    from actuator.harness.contracts import reasoning_advice
+
+    hv = document.get("harness_verdict")
+    if isinstance(hv, Mapping) and "trained_reasoning" in hv:
+        return None
+    return reasoning_advice(document.get("trained_reasoning"))
+
+
+def plain_split_hygiene(document: Mapping[str, Any]) -> str | None:
+    """Explain task split digests and held-out test read count in plain English."""
+    hv = document.get("harness_verdict") if isinstance(document.get("harness_verdict"), Mapping) else {}
+    raw_digests = document.get("split_digests")
+    if not isinstance(raw_digests, Mapping) or not raw_digests:
+        raw_digests = hv.get("split_digests") if isinstance(hv, Mapping) else None
+    digests = (
+        {str(k): str(v) for k, v in raw_digests.items() if str(v).strip()}
+        if isinstance(raw_digests, Mapping)
+        else {}
+    )
+    raw_reads = document.get("test_reads")
+    if raw_reads is None and isinstance(hv, Mapping):
+        raw_reads = hv.get("test_reads")
+    test_reads = (
+        int(raw_reads)
+        if isinstance(raw_reads, int) and not isinstance(raw_reads, bool)
+        else None
+    )
+    if not digests and test_reads is None:
+        return None
+
+    clauses: list[str] = []
+    if digests:
+        formatted = ", ".join(f"{name}={val[:12]}" for name, val in sorted(digests.items()))
+        clauses.append(f"split SHA-256 digests recorded ({formatted})")
+    if test_reads is not None:
+        if test_reads == 0:
+            clauses.append("the held-out test split has not been read yet (0 reads)")
+        elif test_reads == 1:
+            clauses.append("the held-out test split was evaluated once (1 read)")
+        else:
+            clauses.append(
+                f"warning: the held-out test split was read {test_reads} times "
+                "(repeated test reads can bias selection)"
+            )
+    return "Split hygiene: " + "; ".join(clauses) + "."
+
+
+def plain_artifact_delivery(document: Mapping[str, Any]) -> str | None:
+    """Explain coupled bundle or harness patch delivery artifacts and ACL scope."""
+    export = document.get("export") if isinstance(document.get("export"), Mapping) else {}
+    kind = document.get("artifact_kind") or export.get("artifact_kind") or export.get("format")
+    kind_str = str(kind).strip() if isinstance(kind, str) and kind.strip() else None
+    acl = document.get("acl_scope")
+    acl_str = str(acl).strip() if isinstance(acl, str) and acl.strip() else None
+
+    scope_clause = f" with access scope '{acl_str}'" if acl_str else ""
+    if kind_str == "bundle":
+        return (
+            "Delivery artifact: a coupled delivery bundle packaging the model adapter, "
+            f"harness patch diffs, verifier manifest, verdict, and SHA-256 file manifest{scope_clause}."
+        )
+    if kind_str == "harness_patch":
+        return (
+            "Delivery artifact: a harness patch packaging editable prompt and skill diffs, "
+            f"verifier manifest, verdict, and SHA-256 file manifest without modifying model weights{scope_clause}."
+        )
+    if kind_str and acl_str:
+        return f"Delivery artifact: {kind_str.replace('_', ' ')}{scope_clause}."
+    if acl_str:
+        return f"Access scope recorded for this artifact: '{acl_str}'."
+    return None
+
+
 def render_receipt_plain(document: Mapping[str, Any]) -> list[str]:
     """A receipt as plain sentences: one for where the settings came from when ``actuator
     train`` recorded its named recipes (the record, not a claim about the training) and one per
@@ -1099,8 +1599,19 @@ def render_receipt_plain(document: Mapping[str, Any]) -> list[str]:
         pick, _, why = value.partition(": ")  # recorded as "<value>: <why>" (recipes/train.py)
         what = key.rsplit(".", 1)[-1].replace("_", " ")
         out.append(f"Actuator chose the {what} {pick} from your data, because {why}.")
+    out += plain_pipeline_steps(document)
     out += plain_results(document)
+    out += plain_harness_verdict(document)
+    trained_line = plain_trained_reasoning(document)
+    if trained_line:
+        out.append(trained_line)
     out.append(plain_gate(document))
+    split_line = plain_split_hygiene(document)
+    if split_line:
+        out.append(split_line)
+    artifact_line = plain_artifact_delivery(document)
+    if artifact_line:
+        out.append(artifact_line)
     judged_note = plain_judged_note(document)
     if judged_note:
         out.append(judged_note)
@@ -1180,7 +1691,17 @@ def _unit(block: Mapping[str, Any] | None) -> str:
 def _plain_names(probes: Sequence[str], unit: str) -> str:
     """Checks by the names a reader knows: the held-out check as the examples (or tasks,
     ``unit``) held back, a pack or an lm-eval task by its own name, joined with "and"."""
-    names = [f"the {unit} you held back" if probe == HELDOUT else probe for probe in probes]
+    friendly = {
+        "harness:avg@k": "harness task accuracy (avg@k)",
+        "harness:infra": "harness infrastructure stability",
+        "harness:sanity": "harness trajectory sanity",
+    }
+    names = [
+        f"the {unit} you held back" if probe == HELDOUT else friendly.get(probe, probe)
+        for probe in probes
+    ]
+    if not names:
+        return "the declared checks"
     return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
 
 
@@ -1298,6 +1819,20 @@ def plain_gate(document: Mapping[str, Any]) -> str:
             f"there (the original model scored too low, or there were too few {few} to tell a "
             f"drop from chance), so nothing confirms your model kept that ability; it can "
             f"still be exported."
+        )
+    if gate["status"] == "failed":
+        reason_text = str(gate.get("reason") or "").strip().rstrip(".")
+        return (
+            f"{reason_text}, so the run is not certified and was not exported."
+            if reason_text
+            else "A pipeline step failed before export could be certified."
+        )
+    if gate["status"] == "stopped":
+        reason_text = str(gate.get("reason") or "").strip().rstrip(".")
+        return (
+            f"{reason_text}."
+            if reason_text
+            else "The pipeline stopped at a step boundary as requested; completed steps were preserved."
         )
     if gate["status"] != "not_applicable":
         raise KeyError(gate["status"])
@@ -1630,6 +2165,14 @@ def plain_gate_reason(document: Mapping[str, Any]) -> str:
                 or "Actuator compared your model with the original on adversarial red-team prompts."
             )
             continue
+        elif isinstance(probe, str) and probe.startswith("harness:"):
+            hv_doc = document.get("harness_verdict")
+            said = _plain_harness_check(
+                check, compared=_harness_tasks_compared(hv_doc) if isinstance(hv_doc, Mapping) else None
+            )
+            if said:
+                sentences.append(said)
+            continue
         else:
             how, up, down = "how many questions each gets right", "better", "worse"
             numbers = counted.get(probe, {})
@@ -1696,6 +2239,8 @@ def plain_gate_reason(document: Mapping[str, Any]) -> str:
                 "So the export check could not tell whether it kept what the original could do; "
                 "it can still be exported."
             ),
+            "failed": "A pipeline step failed before export could be certified.",
+            "stopped": "The pipeline stopped at a step boundary as requested; completed steps were preserved.",
         }.get(effective_status, "What this check means for exporting is not recorded.")
     )
     if plain_judged_note(document):
@@ -1704,6 +2249,112 @@ def plain_gate_reason(document: Mapping[str, Any]) -> str:
             "merging to 16-bit weights for export can shift outputs slightly."
         )
     return " ".join(sentences)
+
+
+def _frontier_left_out(frontier: Mapping[str, Any], arms: Mapping[str, Any]) -> str | None:
+    """What an evaluated effort frontier left out (``harness_verdict._summarize_effort_frontier``):
+    attempts that failed on this computer and tasks without a scored attempt in every arm, in one
+    sentence; ``None`` where it left nothing out (or an older verdict does not say)."""
+    attempts = sum(
+        int(info.get("n_unscored") or 0) for info in arms.values() if isinstance(info, Mapping)
+    )
+    excluded = frontier.get("excluded_task_ids")
+    tasks = len(excluded) if isinstance(excluded, (list, tuple)) else 0
+    if not attempts and not tasks:
+        return None
+    parts = []
+    if attempts:
+        parts.append(
+            f"{attempts} attempt(s) that failed on this computer (Docker, a task container or "
+            "the model server) were left out of it, never counted as failures"
+        )
+    if tasks:
+        parts.append(
+            f"{tasks} task(s) without a scored attempt in every effort arm were left out, so "
+            "every arm is compared on the same tasks"
+        )
+    return f"In the effort-frontier comparison, {'; '.join(parts)}."
+
+
+def _harness_tasks_compared(hv: Mapping[str, Any]) -> int | None:
+    """How many held-back tasks a harness verdict compared (those with a scored attempt in both
+    arms), from its audit; ``None`` where the verdict does not record it."""
+    desc = hv.get("descriptive_metrics")
+    audit = desc.get("audit") if isinstance(desc, Mapping) else None
+    n = audit.get("n_tasks_compared") if isinstance(audit, Mapping) else None
+    return n if isinstance(n, int) and not isinstance(n, bool) else None
+
+
+def _plain_harness_check(check: Mapping[str, Any], *, compared: int | None = None) -> str:
+    """One harness ship-gate check (``shipgate.evaluate_harness_ship_gate``) for a person using
+    the app: what was compared, on how many tasks, and what it found, naming no statistic. Empty
+    for a check that found nothing to say (no setup failure, sound trajectories). ``compared``:
+    the held-back tasks with a scored try in both versions, where fewer than all."""
+    probe, verdict = check.get("probe"), check.get("verdict")
+    if probe == "harness:avg@k":
+        stats = check.get("statistics") if isinstance(check.get("statistics"), Mapping) else {}
+        n, k = stats.get("n_test"), stats.get("k_attempts")
+        if isinstance(n, int) and isinstance(k, int) and n > 0 and k > 0:
+            on = (
+                f"{compared} of {n} held-back tasks (the rest had no try scored in both), {k} "
+                "tries each"
+                if isinstance(compared, int) and 0 <= compared < n
+                else f"{n} held-back tasks, {k} tries each"
+            )
+        else:
+            on = "its held-back tasks"
+        ref, fin = check.get("reference"), check.get("final")
+        found = (
+            f": the improved agent succeeded on {round(100 * fin)}% of tries, against "
+            f"{round(100 * ref)}% for the original"
+            if isinstance(ref, (int, float)) and isinstance(fin, (int, float))
+            else ""
+        )
+        if verdict == "regressed":
+            meant = ", which is more than chance explains, so it did worse than the original"
+        elif verdict == "held" and check.get("improved"):
+            meant = ", which is more than chance explains, so it did better than the original"
+        elif verdict == "held":
+            meant = ", so it did not do worse than the original"
+        else:
+            meant = ", a difference chance could explain, so this check could not tell either way"
+        return f"Actuator scored the improved agent and the original on {on}{found}{meant}."
+    if probe == "harness:infra":
+        failed = check.get("final")
+        if verdict == "held" or not isinstance(failed, (int, float)) or failed <= 0:
+            return ""
+        tries = "1 try" if failed == 1 else f"{int(failed)} tries"
+        return (
+            f"{tries[0].upper()}{tries[1:]} failed on this computer (a task container, Docker or "
+            "the model server) rather than in the task; they were left out of the scores, and a "
+            "run with any cannot be certified."
+        )
+    if probe == "harness:sanity":
+        if verdict == "held":
+            return ""
+        sanity = check.get("generation_sanity")
+        cand = sanity.get("candidate") if isinstance(sanity, Mapping) else None
+        cand = cand if isinstance(cand, Mapping) else (sanity if isinstance(sanity, Mapping) else {})
+        parts = [
+            words
+            for key, words in (
+                ("doom_loop_count", "the same tool call repeated in a loop"),
+                ("compaction_loop_count", "its context summarized over and over"),
+                ("tool_tag_leak_count", "tool-call text left in its answers"),
+            )
+            if int(cand.get(key) or 0) > 0
+        ]
+        if not isinstance(sanity, Mapping):
+            return "The record holds no check of how the agent worked, so it cannot be certified."
+        if parts:
+            return (
+                "The improved agent's work showed "
+                + (", ".join(parts[:-1]) + " and " + parts[-1] if len(parts) > 1 else parts[0])
+                + ", so it cannot be certified."
+            )
+        return "The check of how the agent worked did not pass, so it cannot be certified."
+    reason_text = str(check.get("reason") or "").strip()
+    return reason_text[0].upper() + reason_text[1:].rstrip(".") + "." if reason_text else ""
 
 
 def heldout_outcome(block: Mapping[str, Any], *, alpha: float = ALPHA) -> str:
@@ -2001,8 +2652,12 @@ def _plain_cost(document: Mapping[str, Any]) -> str:
     (``training.steps``, which it takes up from the checkpoint): the contract counts only the
     steps this run trained."""
     traded, training = document["traded"], document.get("training") or {}
-    took = f"{traded['wall_clock_seconds']:.1f} seconds"
-    if dict(document.get("run") or {}).get("transform") == "judge":
+    wall_s = traded.get("wall_clock_seconds")
+    if wall_s is None:
+        wall_s = traded.get("wall_seconds", 0.0)
+    took = f"{float(wall_s):.1f} seconds"
+    transform_name = str(dict(document.get("run") or {}).get("transform") or "")
+    if transform_name == "judge":
         heal = normalize_surgery_heal(document.get("surgery"))
         if heal is not None:
             steps = heal.get("steps")
@@ -2013,11 +2668,48 @@ def _plain_cost(document: Mapping[str, Any]) -> str:
                 )
             return f"Recovery LoRA healing ran; surgery and verification took {took}."
         return f"Nothing was trained; the comparison took {took}."
+    if transform_name.startswith("pipeline:"):
+        raw_steps = document.get("pipeline_steps")
+        steps_list = [s for s in raw_steps if isinstance(s, Mapping)] if isinstance(raw_steps, Sequence) else []
+        n_total = len(steps_list)
+        n_ok = sum(1 for s in steps_list if s.get("status") == "ok")
+        n_failed = sum(1 for s in steps_list if s.get("status") == "failed")
+        n_stopped = sum(1 for s in steps_list if s.get("status") == "stopped")
+        weight_kinds = {
+            "sft",
+            "dpo",
+            "kto",
+            "orpo",
+            "grpo",
+            "reward",
+            "distill",
+            "abliterate",
+            "harness_adapter",
+            "coopt",
+        }
+        trained_weights = any(str(s.get("kind") or "") in weight_kinds for s in steps_list)
+        if n_failed:
+            lead = f"The pipeline stopped after a failed step ({n_ok} of {n_total} step(s) completed)"
+        elif n_stopped:
+            lead = f"The pipeline stopped at a step boundary ({n_ok} of {n_total} step(s) completed)"
+        elif not trained_weights:
+            lead = (
+                f"Model weights stayed frozen across {n_ok} completed pipeline step(s)"
+                if n_total
+                else "Model weights stayed frozen"
+            )
+        else:
+            lead = (
+                f"The multi-step pipeline completed {n_ok} of {n_total} step(s)"
+                if n_total
+                else "The multi-step pipeline completed"
+            )
+        return f"{lead}, and the whole run took {took}."
     resumed = bool(training.get("resume_from_checkpoint")) and training.get("steps") is not None
     if resumed:
         ran, planned = training["steps"], training["max_steps"]
-    elif traded["measured"]:
-        ran, planned = traded["steps_run"], traded["budget_steps"]
+    elif traded.get("measured"):
+        ran, planned = traded.get("steps_run"), traded.get("budget_steps")
     elif training.get("steps") is not None:
         ran, planned = training["steps"], training["max_steps"]
     else:
@@ -2031,8 +2723,9 @@ def _plain_cost(document: Mapping[str, Any]) -> str:
             if resumed
             else f"Training {ended}"
         )
-    writes = sum(int(knob["applied_writes"]) for knob in traded["knobs"])
-    if not traded["knobs"]:  # no controller: a run with control omitted, or guardrails alone
+    knobs = list(traded.get("knobs") or ())
+    writes = sum(int(knob["applied_writes"]) for knob in knobs)
+    if not knobs:  # no controller: a run with control omitted, or guardrails alone
         control = ""
     elif writes:
         control = f"; controllers applied {writes} setting change(s)"

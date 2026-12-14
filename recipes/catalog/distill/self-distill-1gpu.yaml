@@ -1,0 +1,77 @@
+# Learn from Hints on One 24 GB GPU (Qwen3-4B, 4-bit)
+# The model answers each prompt itself; the same model, shown the prompt together with the row's
+# hint (here a reference summary), scores those very answers, and the model is trained toward the
+# hint-informed scores. It picks up what the references show while staying close to what it
+# already knew: no second teacher model to host, no reward to write. (On-policy
+# self-distillation, Shenfeld et al. 2026, run on TRL's SDFT trainer.)
+#
+# Data: every row needs a prompt and a hint: a `hint`, `reference`, `demonstration` or `solution`
+# column, else the row's `completion` or `answer`, or a conversation's own answer.
+# trl-lib/tldr (Reddit posts and their reference summaries) works as it is, and holds back
+# examples for a before/after verdict plus the general-skills check (`eval.canary`).
+#
+# Which weights score the answers beside the hint (`transform.teacher_model_kind`):
+#   - `ema` (default): a moving average of the trained weights, kept as a second small adapter.
+#   - `base`: the original weights (the adapter switched off).
+#   - `live`: the trained weights themselves.
+#
+# TRL's other self-distillation settings go under `trainer_args:`, for example
+#   trainer_args: {distillation_mode: full_logits, teacher_update_rate: 0.02, top_p: 0.95}
+#
+# Run:
+#   actuator run recipes/catalog/distill/self-distill-1gpu.yaml
+
+run:
+  id: self-distill-1gpu
+  seed: 42
+
+model: Qwen/Qwen3-4B
+quantization: nf4
+
+lora:
+  r: 16
+  alpha: 16
+  dropout: 0.0
+  targets: all-linear
+
+transform:
+  kind: self_distill
+  dataset: trl-lib/tldr
+  teacher_model_kind: ema
+  temperature: 1.0
+
+budget:
+  steps: 40
+
+training:
+  engine: actuator
+  learning_rate: 5.0e-5
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.05
+  weight_decay: 0.01
+  max_length: 256  # longest answer sampled; summaries are short, raise it for long answers
+  enable_thinking: false
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 4
+  optim: paged_adamw_8bit
+  gradient_checkpointing: true
+  expandable_segments: true
+  save_steps: 20
+  save_total_limit: 2
+
+eval:
+  mode: fast
+  heldout_fraction: 0.1
+  generation_samples: 8
+  canary: true
+  strict_gate: false
+
+control:
+  safety:
+    nan_guard: true
+    zclip: true
+
+export:
+  format: adapter
+
+report: runs/self-distill-1gpu/

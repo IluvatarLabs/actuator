@@ -450,8 +450,24 @@ export function CompressView({ project: initialProject, from }: CompressViewProp
     () => (recipes?.catalog ?? []).filter((c) => c.category === "compress" && Array.isArray(c.stages) && c.stages.length > 0),
     [recipes],
   );
-  const [start, setStart] = useState<"recipe" | "steps">(() => (typeof again?.recipe === "string" ? "recipe" : "steps"));
-  const [recipeId, setRecipeId] = useState<string | null>(() => (typeof again?.recipe === "string" ? again.recipe : null));
+  const fromCatalog = useMemo(
+    () => (from && !fromJob ? compressRecipes.find((c) => c.id === from) ?? null : null),
+    [from, fromJob, compressRecipes],
+  );
+  const [start, setStart] = useState<"recipe" | "steps">(() =>
+    typeof again?.recipe === "string" || fromCatalog ? "recipe" : "steps",
+  );
+  const [recipeId, setRecipeId] = useState<string | null>(() =>
+    typeof again?.recipe === "string" ? again.recipe : fromCatalog?.id ?? null,
+  );
+  const appliedFromRef = useRef(Boolean(typeof again?.recipe === "string" || fromCatalog));
+  useEffect(() => {
+    if (!appliedFromRef.current && fromCatalog && !recipeId) {
+      appliedFromRef.current = true;
+      setStart("recipe");
+      setRecipeId(fromCatalog.id);
+    }
+  }, [fromCatalog, recipeId]);
   const chosenRecipe = recipeId ? compressRecipes.find((c) => c.id === recipeId) ?? null : null;
   const chosen = (v: unknown): Chosen | null => (typeof v === "string" && v && v !== SAMPLE && !SAMPLE_FILE.test(v) ? { path: v, name: lastPart(v), size: null } : null);
   const [evalFile, setEvalFile] = useState<Chosen | null>(() => chosen(again ? again.eval_data : checkFrom?.data));

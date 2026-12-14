@@ -1,0 +1,164 @@
+# Improve the Harness and Train the Model in Turns (Pi)
+# Takes turns for 2 rounds: improves the Pi harness's instructions, skills, tool rules and
+# context-compaction settings with the model fixed, then trains an adapter in the harness as it
+# stands. A harness change is kept only when it does better on the tuning tasks and passes the
+# behavior check. It also trains the model alone, with the harness unchanged, on as many agent
+# attempts, so the Verdict, on tasks held back from all of it, shows what each change did and
+# whether doing both beat training the model alone.
+#
+# Tasks: harness-hub/termgrade-train-harbor (Apache-2.0), pinned to one revision: 904 terminal
+# tasks on one public image, each with a reference solution and each declaring no internet
+# access. Some still try to download packages while they start; verifier hygiene finds those
+# and sets them aside before any model runs. The dataset card asks that the repository (it
+# holds the hidden tests and reference solutions) be kept private, so it may become
+# unavailable; if it does, point the dataset lines at another Harbor task set that runs offline.
+#
+# Install extras:
+#   pip install "actuator-train[cuda,rl,harness]"
+# Run:
+#   actuator run recipes/catalog/harness/coopt-alternating.yaml
+
+run:
+  id: coopt-alternating
+  seed: 42
+
+model: Qwen/Qwen3-4B
+harness: pi
+# Exact harness releases installed into the task image before rollouts.
+harness_versions:
+  pi: "0.85.1"
+acl_scope: org
+
+steps:
+  - id: hygiene
+    kind: verifier_hygiene
+    config:
+      dataset: harbor:harness-hub/termgrade-train-harbor@151205e3714d8d1cec6b7d5770d344853e11d7aa
+      sandbox: docker
+      timeout_sec: 120
+
+  - id: qualify
+    kind: qualify
+    inputs:
+      quarantine:
+        from_step: hygiene
+        artifact: quarantine_report
+    config:
+      dataset: harbor:harness-hub/termgrade-train-harbor@151205e3714d8d1cec6b7d5770d344853e11d7aa
+      harness: pi
+      k_attempts: 4
+      train_fraction: 0.6
+      dev_fraction: 0.2
+      test_fraction: 0.2
+      sandbox: docker
+
+  - id: coopt
+    kind: coopt
+    inputs:
+      split:
+        from_step: qualify
+        artifact: qualified_split
+    config:
+      schedule: alternating
+      harness_engine: gepa
+      reflection_model: claude-sonnet-5-5
+      cycles: 2
+      harness: pi
+      sandbox: docker
+      editable_paths:
+        - system_prompt.md
+        - skills
+        - tool_rules.yaml
+        - compaction_config.json
+      semantic_floor: true
+      guard: true
+      switch_patience_steps: 20
+      weight_steps_per_cycle: 50
+      harness_rollout_budget_per_cycle: 80
+      evaluate_interaction_grid: true
+      # Weights-only training given the same rollout budget: the comparison that decides whether
+      # improving harness and model together beat improving either alone. Costs one extra
+      # training run and its scoring; without it the verdict reports no such gain.
+      run_matched_budget_arm: true
+      efficiency_weight: 0.1
+      token_weight_mode: uniform
+    recipe:
+      lora:
+        r: 16
+        alpha: 16
+        dropout: 0.0
+        targets: all-linear
+      transform:
+        kind: grpo
+        environment: harbor:harness-hub/termgrade-train-harbor@151205e3714d8d1cec6b7d5770d344853e11d7aa
+      budget:
+        steps: 100
+      training:
+        engine: actuator
+        learning_rate: 5e-6
+        beta: 0.02
+        lr_scheduler_type: cosine
+        warmup_ratio: 0.05
+        weight_decay: 0.01
+        max_length: 16384
+        enable_thinking: false
+        per_device_train_batch_size: 2
+        gradient_accumulation_steps: 4
+        optim: adamw_torch_fused
+        gradient_checkpointing: true
+        use_liger_kernel: true
+        use_vllm: true
+        vllm_mode: async
+        expandable_segments: true
+        save_steps: 25
+        save_total_limit: 2
+      trainer_args:
+        num_generations: 4
+        vllm_importance_sampling_correction: true
+      eval:
+        mode: none
+        strict_gate: false
+      control:
+        safety:
+          nan_guard: true
+          zclip: true
+      export:
+        format: adapter
+
+  - id: eval_harness
+    kind: eval_harness
+    inputs:
+      split:
+        from_step: qualify
+        artifact: qualified_split
+      adapter:
+        from_step: coopt
+        artifact: adapter
+      harness_patch:
+        from_step: coopt
+        artifact: harness_patch
+    config:
+      harness: pi
+      k_attempts: 3
+      sandbox: docker
+      report_attribution: true
+      effort_frontier: off
+
+  - id: bundle
+    kind: bundle
+    inputs:
+      adapter:
+        from_step: coopt
+        artifact: adapter
+      harness_patch:
+        from_step: coopt
+        artifact: harness_patch
+      verdict:
+        from_step: eval_harness
+        artifact: verdict
+    config:
+      format: bundle
+      include_verifiers_manifest: true
+
+deliver: bundle
+report: runs/coopt-alternating/

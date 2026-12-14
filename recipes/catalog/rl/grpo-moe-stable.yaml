@@ -1,0 +1,82 @@
+# Stable MoE Reinforcement Learning (GRPO, 2× 80–96 GB CUDA GPUs (bf16))
+# Composes Actuator's portable MoE RL stability defaults for sparse Mixture-of-Experts models:
+# - Structural exclusion of shared_expert_gate, sparse-attention indexer projections, and MoE
+#   routers from all-linear LoRA targeting.
+# - Frozen MoE routers (moe_router: freeze) with an automatic FP32 router projection guard
+#   under BF16 autocast so routing stays numerically identical between rollout and training.
+# - Merge-aware BF16 LoRA (lora_merge_aware: bf16) so training forward passes match BF16-merged
+#   vLLM rollout weights, paired with version-salted async prefix caching and catastrophic-token
+#   sequence vetoing, plus a paired before/after Verdict.
+#
+# Hardware:
+#   Default (2× 80–96 GB CUDA GPUs (bf16)): runs decoupled async vLLM rollouts with BF16 merge-aware LoRA.
+#   1-GPU 24 GB NF4 toggle: to run on a single 24 GB GPU instead, add `quantization: nf4` and
+#   `training.experts_in_4bit: true`, remove `lora_merge_aware: bf16` (merge-aware BF16 requires
+#   16-bit base weights), switch `optim` to `paged_adamw_8bit`, set `use_vllm: false`, and remove
+#   `vllm_mode: async`.
+#
+# Install RL extra:
+#   pip install "actuator-train[cuda,rl]"
+# Run:
+#   actuator run recipes/catalog/rl/grpo-moe-stable.yaml
+
+run:
+  id: grpo-moe-stable
+  seed: 42
+
+model: Qwen/Qwen3-30B-A3B
+
+lora:
+  r: 16
+  alpha: 16
+  dropout: 0.0
+  targets: all-linear
+
+transform:
+  kind: grpo
+  dataset: trl-lib/DeepMath-103K
+  reward: trl:accuracy_reward
+
+budget:
+  steps: 300
+
+training:
+  engine: actuator
+  learning_rate: 5e-6
+  beta: 0.0
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.05
+  weight_decay: 0.01
+  max_length: 2048
+  enable_thinking: false
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 4
+  optim: adamw_torch_fused
+  gradient_checkpointing: true
+  use_vllm: true
+  vllm_mode: async
+  moe_router: freeze
+  lora_merge_aware: bf16
+  expandable_segments: true
+  save_steps: 50
+  save_total_limit: 2
+
+trainer_args:
+  num_generations: 8
+  vllm_importance_sampling_correction: true
+
+eval:
+  mode: fast
+  heldout_fraction: 0.1
+  generation_samples: 8
+  strict_gate: false
+
+control:
+  safety:
+    nan_guard: true
+    zclip: true
+
+export:
+  format: adapter
+
+report: runs/grpo-moe-stable/

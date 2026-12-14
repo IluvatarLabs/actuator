@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar
 
 __all__ = [
+    "REFERENCE_COLUMNS",
     "ROW_META_JSON_COL",
     "EnvironmentTask",
     "RolloutEnvironment",
@@ -25,10 +26,22 @@ __all__ = [
     "ToolCall",
     "ToolResult",
     "completion_text",
+    "given_reference",
     "strip_think_block",
+    "task_row",
 ]
 
 ROW_META_JSON_COL = "_actuator_row_json"
+
+REFERENCE_COLUMNS: tuple[str, ...] = (
+    "oracle",
+    "oracle_solution",
+    "reference_solution",
+    "solution",
+    "reference",
+)
+"""The columns a task may carry a complete correct answer in, read in this order
+(:func:`given_reference`)."""
 _THINK_OPEN = "<think>"
 _THINK_CLOSE = "</think>"
 
@@ -135,6 +148,47 @@ def strip_think_block(text: str) -> str | None:
     return text.strip()
 
 
+def task_row(task: EnvironmentTask | Mapping[str, Any]) -> dict[str, Any]:
+    """``task`` as the dataset row training scores it by: an :class:`EnvironmentTask` as
+    :meth:`EnvironmentTask.to_row` writes it (its metadata as columns, its system prompt as the
+    first message), a row as a copy of itself."""
+    if isinstance(task, EnvironmentTask):
+        return task.to_row()
+    return dict(task)
+
+
+def given_reference(row: Mapping[str, Any]) -> str | None:
+    """The complete correct answer a row carries in one of :data:`REFERENCE_COLUMNS` (at the top
+    level, or under ``metadata``); ``None`` when it carries none."""
+    sources: list[Mapping[str, Any]] = [row]
+    if isinstance(row.get("metadata"), Mapping):
+        sources.append(row["metadata"])
+    for source in sources:
+        for key in REFERENCE_COLUMNS:
+            value = source.get(key)
+            if isinstance(value, str) and value.strip():
+                return value
+    return None
+
+
+def _system_text(row: Mapping[str, Any]) -> str:
+    """A row's system prompt: its ``system_prompt`` column, else the system turns of its
+    ``prompt`` (or ``messages``); empty when it has none."""
+    raw = row.get("system_prompt")
+    if isinstance(raw, str) and raw.strip():
+        return raw
+    turns = row.get("prompt") if "prompt" in row else row.get("messages")
+    if not isinstance(turns, list):
+        return ""
+    return "\n".join(
+        str(turn.get("content"))
+        for turn in turns
+        if isinstance(turn, Mapping)
+        and turn.get("role") == "system"
+        and isinstance(turn.get("content"), str)
+    )
+
+
 def extract_fenced_block(text: str, languages: Sequence[str] = ()) -> str | None:
     """Return the content of the last fenced code block matching ``languages`` (or any)."""
     pattern = re.compile(r"```([a-zA-Z0-9_+-]*)\s*\n(.*?)```", re.DOTALL)
@@ -196,6 +250,28 @@ class RolloutEnvironment(ABC):
 
     def close_episode(self, state: Any) -> None:
         """Optional cleanup hook invoked when an episode ends or is cancelled."""
+
+    def reference(self, task: EnvironmentTask | Mapping[str, Any]) -> str | list[str] | None:
+        """A correct answer to ``task`` in this environment's own format, which it must score
+        at full marks: one completion, or, for an episode of several turns, the assistant's
+        turns in order, played through :meth:`reset` and :meth:`step` until the episode ends.
+        ``None`` when the task carries no correct answer to give.
+
+        This default gives the complete answer the task carries in one of
+        :data:`REFERENCE_COLUMNS`, else its ``answer`` when that is text and the task has no
+        ``tests`` (in ``\\boxed{}`` when the system prompt asks for it). An environment whose
+        ``answer`` is not an answer (a schema, a list of constraints, tests) or that needs a
+        particular form overrides this."""
+        row = task_row(task)
+        given = given_reference(row)
+        if given is not None:
+            return given
+        answer = row.get("answer")
+        if "tests" in row or not isinstance(answer, str) or not answer.strip():
+            return None
+        if "\\boxed{" in _system_text(row) and "\\boxed{" not in answer:
+            return f"\\boxed{{{answer}}}"
+        return answer
 
     def reward_func(self) -> Callable[..., list[float]]:
         """Return a TRL-compatible reward callable scoring a batch of completions."""

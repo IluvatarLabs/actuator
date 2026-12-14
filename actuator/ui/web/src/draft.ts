@@ -3,17 +3,31 @@
 
 // A new training run as the person is setting it up, and the request it becomes.
 
-import { listedValues, optionForFlag, optionMap } from "./settings";
+import { BIND, ES_BIND, listedValues, optionForFlag, optionMap } from "./settings";
 import { lastPart } from "./strings";
 import type { JobSummary, ModelCatalogEntry, ModelsResponse, QaPair, RemedyItem, SetupDraft, TrainOption } from "./types";
 
 /** The sample the product ships (`actuator train example:tiny-sft`). */
 export const SAMPLE_SPEC = "example:tiny-sft";
 
+const MANAGED_ENV_PREFIXES = ["env:", "vf:", "harbor:", "openenv:"] as const;
+
+/** An environment's own server, by its address (`actuator train openenv:URL`). */
+export const OPENENV = "openenv:";
+
+/** A source the model learns in by trying tasks (a built-in environment, a verifiers or harbor
+ * one, or an environment's own server), not rows of examples. */
+export function isEnvironmentSpec(spec: string): boolean {
+  const lower = spec.trim().toLowerCase();
+  return MANAGED_ENV_PREFIXES.some((prefix) => lower.startsWith(prefix));
+}
+
 /** A run's examples named as Setup names them: the sample by its name there, never its spec;
  * any other source by `name` (the file's name), else as given. */
 export function examplesName(source: string, name: string = source): string {
-  return source === SAMPLE_SPEC ? "The sample" : name;
+  if (source === SAMPLE_SPEC) return "The sample";
+  if (source.startsWith("harbor:")) return source.slice("harbor:".length) || source;
+  return name;
 }
 
 let pairSeq = 0;
@@ -53,6 +67,7 @@ export function draftDirty(d: SetupDraft): boolean {
     d.rawText.trim().length > 0 ||
     d.project.trim() !== d.startProject.trim() ||
     (d.source?.type === "hub" && d.source.id.trim().length > 0) ||
+    (d.source?.type === "harness" && d.source.taskSource.trim().length > 0) ||
     Object.keys(d.values).length > 0
   );
 }
@@ -133,11 +148,86 @@ export function trainRequest(
     body.source_hub = SAMPLE_SPEC;
   } else if (src.type === "environment") {
     if (!src.spec) return { body: null, missing: "Choose the environment to learn in." };
-    body.source_hub = src.spec;
+    if (src.spec.trim() === OPENENV) return { body: null, missing: "Give the address of your environment server." };
+    body.source_hub = src.spec.trim();
+  } else if (src.type === "harness") {
+    // What the examples' wells choose does not apply to agent tasks, which hold their own tasks
+    // back and are improved as the harness panel says: none of it is sent, even if set before.
+    for (const name of EXAMPLE_ONLY_VALUES) delete body[name];
+    const raw = src.taskSource.trim();
+    if (!raw) return { body: null, missing: "Name the tasks: a Harbor task set (owner/name) or a folder of tasks." };
+    const isLocalPath =
+      !raw.startsWith("harbor:") &&
+      (raw.startsWith("/") || raw.startsWith("~/") || raw.startsWith("./") || raw.startsWith("../") || /^[A-Za-z]:[\\/]/.test(raw));
+    if (isLocalPath) {
+      body.source_path = raw;
+      body.source_name = lastPart(raw);
+    } else {
+      body.source_hub = raw.startsWith("harbor:") ? raw : `harbor:${raw}`;
+    }
+    if (src.harness.trim() && optionMap(options).has("harness")) {
+      body.harness = src.harness.trim();
+    }
   } else {
     return { body: null, missing: "Write examples from the documents first." };
   }
   return { body, missing: noModel };
+}
+
+/** The settings only the Agent Tasks source sets (its panel): set aside whenever the source
+ * becomes anything else, so a run on examples never carries them unseen. */
+export const HARNESS_VALUES = [
+  BIND.harness,
+  BIND.coopt,
+  BIND.harnessOpt,
+  BIND.guard,
+  BIND.efficiencyShaping,
+  BIND.reflectionModel,
+  BIND.reflectionBase,
+] as const;
+
+/** The settings only examples take (the Held Back and What It Learns wells, plus ES and Distill options). */
+export const EXAMPLE_ONLY_VALUES = [
+  BIND.goal,
+  BIND.noEval,
+  BIND.strict,
+  BIND.unseen,
+  BIND.teacher,
+  ES_BIND.population,
+  ES_BIND.sigma,
+  ES_BIND.alpha,
+  ES_BIND.antithetic,
+  "es_no_antithetic",
+  ES_BIND.lora,
+  ES_BIND.backend,
+  ES_BIND.masterWeights,
+  ES_BIND.batchSize,
+  ES_BIND.rewardShaping,
+  ES_BIND.maxTokens,
+] as const;
+
+/** `d`'s values with the settings of the source being left set aside, and the ones set aside
+ * earlier for the source returned to put back: switching between examples and agent tasks loses
+ * neither's choices, and neither's settings ride along with the other's run. */
+export function swapAside(d: SetupDraft, leaving: readonly string[], returning: readonly string[]): Pick<SetupDraft, "values" | "aside"> {
+  const values = { ...d.values };
+  const aside = { ...(d.aside ?? {}) };
+  for (const name of leaving) {
+    if (name in values) aside[name] = values[name];
+    delete values[name];
+  }
+  for (const name of returning) {
+    if (name in aside && !(name in values)) values[name] = aside[name];
+    delete aside[name];
+  }
+  return { values, aside };
+}
+
+/** `d` with `source` as its data: the columns read from the old source go; when the new source is
+ * not agent tasks, their settings are set aside and the examples' own come back. */
+export function withSource(d: SetupDraft, source: SetupDraft["source"]): SetupDraft {
+  if (source?.type === "harness") return { ...d, source, columns: {} };
+  return { ...d, source, columns: {}, ...swapAside(d, HARNESS_VALUES, EXAMPLE_ONLY_VALUES) };
 }
 
 /** Documents to examples: the documents and the model that writes from them. */
@@ -189,16 +279,34 @@ export function draftFromJob(job: JobSummary, options: TrainOption[] | null): Se
   draft.values = values;
   draft.againFrom = job.id;
   if (req.columns && typeof req.columns === "object") draft.columns = req.columns as Record<string, string>;
+  const harnessName = typeof req.harness === "string" && req.harness.trim() ? req.harness.trim() : null;
   if (typeof req.source_hub === "string") {
-    draft.source =
-      req.source_hub === SAMPLE_SPEC
-        ? { type: "sample" }
-        : req.source_hub.startsWith("env:")
-          ? { type: "environment", spec: req.source_hub }
-          : { type: "hub", id: req.source_hub };
+    const sourceHub = req.source_hub;
+    if (sourceHub.startsWith("harbor:") || harnessName) {
+      draft.source = {
+        type: "harness",
+        taskSource: sourceHub,
+        harness: harnessName ?? "pi",
+      };
+    } else {
+      draft.source =
+        sourceHub === SAMPLE_SPEC
+          ? { type: "sample" }
+          : isEnvironmentSpec(sourceHub)
+            ? { type: "environment", spec: sourceHub }
+            : { type: "hub", id: sourceHub };
+    }
   } else if (job.source) {
-    const name = typeof req.source_name === "string" ? req.source_name : lastPart(job.source);
-    draft.source = { type: "file", path: job.source, name, size: null };
+    if (harnessName || job.source.startsWith("harbor:")) {
+      draft.source = {
+        type: "harness",
+        taskSource: job.source.startsWith("harbor:") ? job.source.slice("harbor:".length) : job.source,
+        harness: harnessName ?? "pi",
+      };
+    } else {
+      const name = typeof req.source_name === "string" ? req.source_name : lastPart(job.source);
+      draft.source = { type: "file", path: job.source, name, size: null };
+    }
   }
   return draft;
 }
@@ -228,10 +336,18 @@ export function withRemedy(
   }
   for (const [key, value] of Object.entries(remedy.set || {})) {
     const opt = optionForFlag(options, keyFlag(key)) ?? optionMap(options).get(key) ?? null;
-    // A switch set back to its default is not sent, as the screens' own switches leave it; one
-    // with no default (a recipe key's `--x/--no-x`) is sent as set.
-    if (opt?.type === "switch" && typeof opt.default === "boolean" && value === opt.default) delete values[opt.name];
-    else if (opt) values[opt.name] = value;
+    if (!opt) continue;
+    // A cleared value (null/undefined) or a switch set back to its default is not sent, as the
+    // screens' own controls leave it; a switch with no default (`--x/--no-x`) is sent as set.
+    if (
+      value === null ||
+      value === undefined ||
+      (opt.type === "switch" && typeof opt.default === "boolean" && value === opt.default)
+    ) {
+      delete values[opt.name];
+    } else {
+      values[opt.name] = value;
+    }
   }
   return { ...d, values };
 }

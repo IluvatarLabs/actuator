@@ -26,15 +26,18 @@ from typing import Any
 
 __all__ = [
     "artifact",
+    "completed_pipeline_steps",
     "convert_outcome",
     "convert_place",
     "convert_resumable",
     "ended",
     "gate_words",
+    "harness_artifact_info",
     "kept",
     "pipeline_artifact",
     "pipeline_model",
     "pipeline_plan",
+    "pipeline_steps",
     "progress",
     "quantized",
     "resumable",
@@ -54,8 +57,24 @@ TRIES = "events.jsonl"
 SURGERY_SUMMARY = "surgery_summary.json"
 """Written when the refusal removal itself is done (``surgery.run.run_abliterate``); its check of
 the changed model against the original comes after it."""
+PIPELINE_STEPS_FILE = "pipeline_steps.json"
+"""Live or final multi-step pipeline summary written beside ``steps/``."""
 _TAIL = 64 * 1024
+_MAX_DIFF_BYTES = 256 * 1024
 _RECORDS = ("receipt.json", "search.json")
+_DIFF_FILE = "diff.json"
+_ARTIFACT_KINDS = frozenset({"model", "harness_patch", "bundle"})
+_HARNESS_VERDICT_OUTCOMES: dict[str, str] = {
+    "improved": "better",
+    "regressed": "worse",
+    "tied": "same",
+    "indeterminate": "indeterminate",
+}
+
+
+def _has_diff_file(report: Path) -> bool:
+    """Whether ``report`` holds a computed model-diff report on disk (O(1) stat)."""
+    return (report / _DIFF_FILE).is_file() or (report / "diff" / _DIFF_FILE).is_file()
 
 _lock = threading.Lock()
 _checked: dict[str, tuple[tuple[Any, ...], tuple[str, ...], dict[str, Any] | None]] = {}
@@ -400,11 +419,48 @@ def _pipeline_receipt(report: Path) -> dict[str, Any] | None:
     if isinstance(raw, dict) and raw.get("schema") == "actuator.pipeline/v1":
         return raw
     return None
+
+
+def _read_json_file(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _attach_coopt_attribution(report: Path, verdict: dict[str, Any]) -> dict[str, Any]:
+    """Attach optional co-optimization progression/attribution arms when available."""
+    if isinstance(verdict.get("attribution"), dict):
+        return verdict
+    candidates = [report / "coopt_report.json"]
+    steps_dir = report / "steps"
+    if steps_dir.is_dir():
+        candidates.extend(sorted(steps_dir.glob("*/coopt_report.json")))
+    for path in candidates:
+        if not path.is_file():
+            continue
+        raw = _read_json_file(path)
+        if isinstance(raw, dict) and isinstance(raw.get("attribution"), dict):
+            return {**verdict, "attribution": dict(raw["attribution"])}
+    return verdict
+
+
+def _harness_outcome(verdict: dict[str, Any] | None) -> str | None:
+    if not isinstance(verdict, dict):
+        return None
+    raw = verdict.get("verdict")
+    if isinstance(raw, str):
+        return _HARNESS_VERDICT_OUTCOMES.get(raw.strip().lower())
+    return None
+
+
 def verified(report: Path) -> dict[str, Any] | None:
-    """``{"ok", "outcome", "counts"}`` for the run record in ``report``, or ``None`` when there is
-    none. ``ok`` is false when the record does not verify; then ``outcome`` is ``unverified`` and
-    ``counts`` is ``None``. A pipeline's record (``schema: "actuator.pipeline/v1"``) gives
-    ``completed`` when its digest and every stage receipt verify. A search's record
+    """``{"ok", "outcome", "counts", ...}`` for the run record in ``report``, or ``None`` when
+    there is none. ``ok`` is false when the record does not verify; then ``outcome`` is
+    ``unverified`` and ``counts`` is ``None``. A pipeline's record
+    (``schema: "actuator.pipeline/v1"``) gives ``completed`` when its digest and every stage
+    receipt verify. Also surfaces verified ``pipeline_steps``, ``harness_verdict``,
+    ``split_digests``, ``test_reads``, and ``artifact_kind`` when recorded. A search's record
     (``search.json``, where there is no run record) gives its result as the outcome:
     ``qualified``, ``not_qualified``, ``indeterminate`` or ``failed`` (``search.document``).
     Kept until a file the check read changes."""
@@ -412,9 +468,9 @@ def verified(report: Path) -> dict[str, Any] | None:
         return _search_verified(report) if (report / "search.json").is_file() else None
     key = str(report)
     with _lock:
-        kept = _checked.get(key)
-    if kept is not None and _signature(report, kept[1]) == kept[0]:
-        return kept[2]
+        kept_cached = _checked.get(key)
+    if kept_cached is not None and _signature(report, kept_cached[1]) == kept_cached[0]:
+        return kept_cached[2]
     pipeline_doc = _pipeline_receipt(report)
     if pipeline_doc is not None:
         from actuator.cli._main import verify_pipeline_receipt
@@ -440,7 +496,7 @@ def verified(report: Path) -> dict[str, Any] | None:
         with _lock:
             _checked[key] = (signature, evidence, facts)
         return facts
-    evidence = ()
+    evidence: tuple[str, ...] = ()
     try:
         from actuator.audit.receipt import _evidence_bundles, read_receipt, verify_receipt
 
@@ -456,9 +512,62 @@ def verified(report: Path) -> dict[str, Any] | None:
     except Exception:  # noqa: BLE001 - an unreadable record is one that does not verify
         signature, problems, document = _signature(report, evidence), ["unreadable"], {}
     if problems:
-        facts: dict[str, Any] = {"ok": False, "outcome": "unverified", "counts": None}
+        facts: dict[str, Any] = {
+            "ok": False,
+            "outcome": "unverified",
+            "counts": None,
+            "pipeline_steps": None,
+            "harness_verdict": None,
+            "split_digests": None,
+            "test_reads": None,
+            "artifact_kind": None,
+        }
     else:
-        facts = {"ok": True, "outcome": None, "counts": None}
+        raw_steps = document.get("pipeline_steps")
+        steps_list = (
+            [dict(item) for item in raw_steps if isinstance(item, dict)]
+            if isinstance(raw_steps, list)
+            else None
+        )
+        raw_hv = document.get("harness_verdict")
+        hv_dict: dict[str, Any] | None = dict(raw_hv) if isinstance(raw_hv, dict) else None
+        raw_coopt = document.get("coopt_report") or document.get("coopt")
+        if (
+            hv_dict is not None
+            and "attribution" not in hv_dict
+            and isinstance(raw_coopt, dict)
+            and isinstance(raw_coopt.get("attribution"), dict)
+        ):
+            hv_dict = {**hv_dict, "attribution": dict(raw_coopt["attribution"])}
+        if hv_dict is not None:
+            hv_dict = _attach_coopt_attribution(report, hv_dict)
+        raw_digests = document.get("split_digests")
+        if not isinstance(raw_digests, dict) and hv_dict is not None:
+            raw_digests = hv_dict.get("split_digests")
+        digests = (
+            {str(k): str(v) for k, v in raw_digests.items()}
+            if isinstance(raw_digests, dict) and raw_digests
+            else None
+        )
+        raw_reads = document.get("test_reads")
+        if not isinstance(raw_reads, int) or isinstance(raw_reads, bool):
+            raw_reads = hv_dict.get("test_reads") if hv_dict is not None else None
+        reads = raw_reads if isinstance(raw_reads, int) and not isinstance(raw_reads, bool) else None
+        raw_kind = document.get("artifact_kind") or dict(document.get("export") or {}).get(
+            "artifact_kind"
+        )
+        art_kind = raw_kind if isinstance(raw_kind, str) and raw_kind in _ARTIFACT_KINDS else None
+
+        facts = {
+            "ok": True,
+            "outcome": None,
+            "counts": None,
+            "pipeline_steps": steps_list,
+            "harness_verdict": hv_dict,
+            "split_digests": digests,
+            "test_reads": reads,
+            "artifact_kind": art_kind,
+        }
         block = document.get("heldout")
         if not block and dict(document.get("ship_gate") or {}).get("status") == "generation_warning":
             # No held-back comparison, but the gate saw answers that do not end properly.
@@ -494,6 +603,8 @@ def verified(report: Path) -> dict[str, Any] | None:
             extracted = extractor(document)
             if extracted is not None:
                 facts[key] = extracted
+        if facts["outcome"] is None and hv_dict is not None:
+            facts["outcome"] = _harness_outcome(hv_dict)
     with _lock:
         _checked[key] = (signature, evidence, facts)
     return facts
@@ -573,6 +684,294 @@ def _rows(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def _is_multi_step(report: Path) -> bool:
+    return (report / "steps").is_dir() or (report / PIPELINE_STEPS_FILE).is_file()
+
+
+def _active_step_dir(report: Path) -> Path | None:
+    """Return the active (or newest) step subdirectory under ``<report>/steps/``."""
+    steps_dir = report / "steps"
+    if not steps_dir.is_dir():
+        return None
+    dirs = [p for p in steps_dir.iterdir() if p.is_dir() and not p.name.startswith(".")]
+    if not dirs:
+        return None
+    dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    for candidate in dirs:
+        if not (candidate / "receipt.json").is_file() and (
+            (candidate / METRICS).is_file() or (candidate / PHASES).is_file()
+        ):
+            return candidate
+    for candidate in dirs:
+        if (candidate / METRICS).is_file() or (candidate / PHASES).is_file():
+            return candidate
+    return None
+
+
+def pipeline_steps(
+    report: Path, facts: dict[str, Any] | None = None
+) -> list[dict[str, Any]] | None:
+    """Ordered step execution summaries for a multi-step pipeline run, or ``None``."""
+    if facts is not None and facts.get("ok") is False:
+        return None
+    if facts is not None and isinstance(facts.get("pipeline_steps"), list):
+        return facts["pipeline_steps"]
+    steps_file = report / PIPELINE_STEPS_FILE
+    if steps_file.is_file():
+        raw = _read_json_file(steps_file)
+        if isinstance(raw, list):
+            items = [dict(item) for item in raw if isinstance(item, dict)]
+            if items:
+                return items
+        elif isinstance(raw, dict) and isinstance(raw.get("steps"), list):
+            items = [dict(item) for item in raw["steps"] if isinstance(item, dict)]
+            if items:
+                return items
+    steps_dir = report / "steps"
+    if not steps_dir.is_dir():
+        return None
+    discovered: list[tuple[float, dict[str, Any]]] = []
+    for entry in steps_dir.iterdir():
+        if not entry.is_dir() or entry.name.startswith("."):
+            continue
+        result_file = entry / "step_result.json"
+        if result_file.is_file():
+            raw = _read_json_file(result_file)
+            if isinstance(raw, dict):
+                discovered.append((result_file.stat().st_mtime, dict(raw)))
+                continue
+        receipt_file = entry / "receipt.json"
+        if receipt_file.is_file():
+            raw = _read_json_file(receipt_file)
+            kind = (
+                ((raw.get("run") or {}).get("transform") if isinstance(raw, dict) else None)
+                or "step"
+            )
+            discovered.append(
+                (
+                    receipt_file.stat().st_mtime,
+                    {
+                        "step_id": entry.name,
+                        "kind": str(kind),
+                        "status": "ok",
+                        "artifact_kind": None,
+                        "artifact_path": None,
+                        "receipt_path": str(receipt_file),
+                        "metrics": {},
+                        "elapsed_s": 0.0,
+                    },
+                )
+            )
+        elif (entry / METRICS).is_file() or (entry / PHASES).is_file():
+            discovered.append(
+                (
+                    entry.stat().st_mtime,
+                    {
+                        "step_id": entry.name,
+                        "kind": "step",
+                        "status": "running",
+                        "artifact_kind": None,
+                        "artifact_path": None,
+                        "receipt_path": None,
+                        "metrics": {},
+                        "elapsed_s": 0.0,
+                    },
+                )
+            )
+    if not discovered:
+        return None
+    discovered.sort(key=lambda pair: pair[0])
+    return [item for _, item in discovered]
+
+
+def completed_pipeline_steps(report: Path) -> list[dict[str, Any]]:
+    """Steps in a multi-step pipeline that have already completed or sealed a receipt."""
+    steps = pipeline_steps(report) or []
+    done: list[dict[str, Any]] = []
+    for step in steps:
+        if step.get("status") == "ok":
+            done.append(step)
+            continue
+        receipt_path = step.get("receipt_path")
+        if isinstance(receipt_path, str) and Path(receipt_path).is_file():
+            done.append(step)
+    return done
+
+
+def _dir_size_bytes(folder: Path) -> int:
+    total = 0
+    for path in folder.rglob("*"):
+        if path.is_file():
+            try:
+                total += path.stat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def _read_bounded_text(path: Path, max_bytes: int = _MAX_DIFF_BYTES) -> str:
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return ""
+    if len(raw) <= max_bytes:
+        return raw.decode("utf-8", "replace")
+    return raw[:max_bytes].decode("utf-8", "replace") + "\n... (diff truncated)\n"
+
+
+def _reasoning_pair(raw: dict[str, Any]) -> dict[str, Any]:
+    effort, thinking = raw.get("effort"), raw.get("thinking")
+    return {
+        "effort": effort if isinstance(effort, str) else None,
+        "thinking": thinking if isinstance(thinking, bool) else None,
+    }
+
+
+def _trained_reasoning(manifest: dict[str, Any] | None) -> dict[str, Any] | None:
+    """The bundle manifest's ``trained_reasoning`` (``{"effort": str | None, "thinking": bool |
+    None}``, the reasoning setting the adapter was trained with, plus ``mixed``, each setting a
+    combined adapter's parts were trained at), or ``None`` where the manifest does not record one
+    (older bundles)."""
+    raw = manifest.get("trained_reasoning") if isinstance(manifest, dict) else None
+    if not isinstance(raw, dict):
+        return None
+    out = _reasoning_pair(raw)
+    mixed = raw.get("mixed")
+    if isinstance(mixed, list) and len(mixed) > 1:
+        out["mixed"] = [_reasoning_pair(m) for m in mixed if isinstance(m, dict)]
+    return out
+
+
+def _reasoning_warning(manifest: dict[str, Any] | None) -> str | None:
+    """The bundle verdict's ``reasoning_warning`` (``verdict_summary``), or ``None``."""
+    summary = manifest.get("verdict_summary") if isinstance(manifest, dict) else None
+    warning = summary.get("reasoning_warning") if isinstance(summary, dict) else None
+    return warning if isinstance(warning, str) and warning.strip() else None
+
+
+def harness_artifact_info(
+    report: Path,
+    *,
+    verified_ok: bool | None = None,
+    has_model: bool = False,
+    receipt_artifact_kind: str | None = None,
+) -> dict[str, Any] | None:
+    """Inspect ``<report>/bundle`` or ``<report>/harness_patch`` for harness/co-opt delivery.
+
+    Verifies ``bundle_manifest.json`` SHA-256 digests when present so tampered bundle artifacts
+    are reported loudly as ``verified: False``. ``trained_reasoning`` and ``reasoning_warning``
+    are the manifest's, or ``None`` where it records none.
+    """
+    if verified_ok is False:
+        return None
+
+    bundle_dir = report / "bundle"
+    manifest_path = bundle_dir / "bundle_manifest.json"
+    direct_patch_dir = report / "harness_patch"
+
+    bundle_manifest: dict[str, Any] | None = None
+    bundle_verified = True
+    integrity_problems: list[str] = []
+    if manifest_path.is_file():
+        raw_manifest = _read_json_file(manifest_path)
+        if isinstance(raw_manifest, dict):
+            bundle_manifest = raw_manifest
+        try:
+            from actuator.eval.harness_verdict import verify_harness_bundle
+
+            bundle_verified, integrity_problems = verify_harness_bundle(bundle_dir)
+        except Exception as exc:  # noqa: BLE001
+            bundle_verified = False
+            integrity_problems = [f"bundle verification failed: {exc}"]
+
+    patch_dir: Path | None = None
+    if (bundle_dir / "harness_patch").is_dir():
+        patch_dir = bundle_dir / "harness_patch"
+    elif direct_patch_dir.is_dir():
+        patch_dir = direct_patch_dir
+
+    has_patch = patch_dir is not None and (
+        (patch_dir / "patch.diff").is_file()
+        or (patch_dir / "patch_metadata.json").is_file()
+        or (patch_dir / "manifest.json").is_file()
+    )
+    has_adapter = bool(
+        has_model
+        or (bundle_manifest is not None and bundle_manifest.get("has_adapter"))
+        or (bundle_dir / "adapter" / "adapter_config.json").is_file()
+    )
+
+    if bundle_manifest is None and not has_patch and receipt_artifact_kind not in ("harness_patch", "bundle"):
+        return None
+
+    if bundle_manifest is not None and bundle_manifest.get("artifact_kind") in ("harness_patch", "bundle"):
+        kind = str(bundle_manifest["artifact_kind"])
+    elif receipt_artifact_kind in ("harness_patch", "bundle"):
+        kind = receipt_artifact_kind
+    elif has_adapter and has_patch:
+        kind = "bundle"
+    elif has_patch:
+        kind = "harness_patch"
+    else:
+        kind = "bundle"
+
+    patch_meta: dict[str, Any] = {}
+    if patch_dir is not None:
+        for meta_name in ("patch_metadata.json", "manifest.json"):
+            candidate = _read_json_file(patch_dir / meta_name)
+            if isinstance(candidate, dict):
+                patch_meta = candidate
+                break
+
+    diff_text = ""
+    if patch_dir is not None and (patch_dir / "patch.diff").is_file():
+        diff_text = _read_bounded_text(patch_dir / "patch.diff")
+    elif isinstance(patch_meta.get("diff_text"), str):
+        diff_text = patch_meta["diff_text"][:_MAX_DIFF_BYTES]
+
+    raw_changed = patch_meta.get("changed_files")
+    if isinstance(raw_changed, list):
+        changed_files = [str(item) for item in raw_changed if isinstance(item, str)]
+    elif patch_dir is not None:
+        changed_files = sorted(
+            p.relative_to(patch_dir).as_posix()
+            for p in patch_dir.rglob("*")
+            if p.is_file() and p.name not in ("patch.diff", "patch_metadata.json", "manifest.json")
+        )
+    else:
+        changed_files = []
+
+    artifact_dir = bundle_dir if bundle_dir.is_dir() else (patch_dir if patch_dir is not None else report)
+    size_bytes = _dir_size_bytes(artifact_dir) if artifact_dir.is_dir() else None
+
+    return {
+        "kind": kind,
+        "path": str(artifact_dir),
+        "size_bytes": size_bytes,
+        "has_adapter": has_adapter,
+        "has_harness_patch": has_patch,
+        "has_verdict": bool(
+            (bundle_manifest is not None and bundle_manifest.get("has_verdict"))
+            or (bundle_dir / "verdict.json").is_file()
+        ),
+        "acl_scope": bundle_manifest.get("acl_scope") if bundle_manifest is not None else None,
+        "bundle_sha256": bundle_manifest.get("bundle_sha256") if bundle_manifest is not None else None,
+        "changed_files": changed_files,
+        "diff_text": diff_text,
+        "engine": patch_meta.get("engine") if isinstance(patch_meta.get("engine"), str) else None,
+        "dev_score_before": patch_meta.get("dev_score_before")
+        if isinstance(patch_meta.get("dev_score_before"), (int, float))
+        else None,
+        "dev_score_after": patch_meta.get("dev_score_after")
+        if isinstance(patch_meta.get("dev_score_after"), (int, float))
+        else None,
+        "trained_reasoning": _trained_reasoning(bundle_manifest),
+        "reasoning_warning": _reasoning_warning(bundle_manifest),
+        "verified": bundle_verified,
+        "integrity_problems": integrity_problems,
+    }
+
+
 def stopped_at(report: Path) -> dict[str, Any] | None:
     """Where a run that began stopped: ``phase``, the run's phase it was in (``phases.jsonl``'s
     newest row, where that row started it: ``download``, ``measure_original``, ``train``,
@@ -583,11 +982,22 @@ def stopped_at(report: Path) -> dict[str, Any] | None:
     refusal there is one before the run began)."""
     phases = [row for row in _rows(report / PHASES) if isinstance(row.get("phase"), str)]
     steps = [row for row in _rows(report / METRICS) if _int_value(row.get("step")) is not None]
+    if not steps:
+        active_step = _active_step_dir(report)
+        if active_step is not None:
+            steps = [
+                row for row in _rows(active_step / METRICS) if _int_value(row.get("step")) is not None
+            ]
+            if not phases:
+                phases = [
+                    row for row in _rows(active_step / PHASES) if isinstance(row.get("phase"), str)
+                ]
     newest = phases[-1] if phases else {}
     if not (
         steps
         or newest.get("state") == "started"
         or any(row["phase"] != "download" for row in phases)
+        or completed_pipeline_steps(report)
     ):
         return None
     total = (
@@ -605,7 +1015,17 @@ def stopped_at(report: Path) -> dict[str, Any] | None:
 def training_ended(report: Path) -> bool:
     """Whether the run in ``report`` has ended its training (``phases.jsonl``: its ``train`` phase
     done, or a later phase begun), so a stop asked now changes nothing: the training reads the
-    stop only between its steps."""
+    stop only between its steps. For multi-step pipeline runs, returns ``True`` only once final
+    top-level delivery has started or top-level ``receipt.json`` has been written."""
+    if _is_multi_step(report):
+        if (report / "receipt.json").is_file():
+            return True
+        final_phases = ("save", "export", "bundle")
+        return any(
+            row["phase"] in final_phases
+            for row in _rows(report / PHASES)
+            if isinstance(row.get("phase"), str)
+        )
     later = ("measure_trained", "save", "export")
     return any(
         (row["phase"] == "train" and row.get("state") == "done") or row["phase"] in later
@@ -643,8 +1063,15 @@ def ended(job: dict[str, Any], refusal_file: Path) -> str | None:
         return _convert_ended(job, code, report, refusal_file)
     if code not in (None, 0) and refusal_file.is_file():
         return "failed" if stopped_at(report) is not None else "refused"
-    if code == 0 or (code in (2, 4) and any((report / name).is_file() for name in _RECORDS)):
-        stopped = job.get("stop_requested") and not _trained_to_end(report)
+    has_record = (
+        any((report / name).is_file() for name in _RECORDS)
+        or (report / "bundle" / "bundle_manifest.json").is_file()
+        or bool(completed_pipeline_steps(report))
+    )
+    if code == 0 or (code in (2, 4) and has_record):
+        stopped = job.get("stop_requested") and (
+            _is_multi_step(report) or not _trained_to_end(report)
+        )
         return "stopped" if stopped else "completed"
     return "failed"
 
@@ -668,6 +1095,12 @@ def _active_phase(report: Path) -> str | None:
     """The phase currently running (the newest ``phases.jsonl`` row in state ``started``), else
     ``None``."""
     phases = [row for row in _rows(report / PHASES) if isinstance(row.get("phase"), str)]
+    if not phases:
+        active_step = _active_step_dir(report)
+        if active_step is not None:
+            phases = [
+                row for row in _rows(active_step / PHASES) if isinstance(row.get("phase"), str)
+            ]
     if not phases or phases[-1].get("state") != "started":
         return None
     return phases[-1]["phase"]
@@ -716,6 +1149,10 @@ def progress(report: Path) -> dict[str, Any]:
     shown["download"] = _downloading(report)
     shown["phase"] = _active_phase(report)
     rows = _rows(report / METRICS)
+    if not rows:
+        active_step = _active_step_dir(report)
+        if active_step is not None:
+            rows = _rows(active_step / METRICS)
     reward_fields: dict[str, Any] = {}
     fallback_zero_var_skips = 0
     fallback_zero_var_max_int: int | None = None
@@ -1057,7 +1494,8 @@ def kept(job: dict[str, Any]) -> tuple[Path, bool] | None:
     ``search.json``'s ``chosen.artifact``, which the search records only for a try whose gate let
     it be exported); a merge's or a refusal removal's, the ``model`` it wrote; a rotation's or
     pruning's, the checkpoint written directly in ``report``; a pipeline's, by
-    :func:`pipeline_model`."""
+    :func:`pipeline_model`; a coupled co-optimization bundle's, ``bundle/adapter`` when no
+    top-level adapter directory exists."""
     if job.get("status") != "finished":
         return None
     from actuator.actuators.quantize import kept_model
@@ -1110,7 +1548,21 @@ def kept(job: dict[str, Any]) -> tuple[Path, bool] | None:
     if kind in ("pipeline", "resume") and _pipeline_receipt(report) is not None:
         return pipeline_model(report)
     if kind != "search":
-        return kept_model(report)
+        found = kept_model(report)
+        if found is not None:
+            return found
+        bundle_adapter = report / "bundle" / "adapter"
+        if (bundle_adapter / "adapter_config.json").is_file():
+            doc = _read_json_file(report / "receipt.json")
+            held = bool(
+                isinstance(doc, dict)
+                and (
+                    (doc.get("ship_gate") or {}).get("blocks_export")
+                    or (doc.get("export") or {}).get("blocked")
+                )
+            )
+            return bundle_adapter, held
+        return None
     try:
         document = json.loads((report / "search.json").read_text(encoding="utf-8"))
         chosen = ((document.get("chosen") or {}).get("artifact") or {}).get("path")
@@ -1163,29 +1615,89 @@ def summarize(job: dict[str, Any], refusal_file: Path) -> dict[str, Any]:
     ``counts``, ``progress``, ``resumable`` and ``resume_step`` (the step of the checkpoint Resume
     carries on from, :func:`resume_from`, where its name says it; else ``None``),
     ``stopped_at`` (a job that ``failed`` after its run began, or was ``stopped`` and kept,
-    :func:`stopped_at`; else ``None``),
-    ``model`` (it ended keeping a model, :func:`kept`), ``model_adapter`` (that model is a LoRA
-    adapter alone, which is merged onto its original before a pipeline shrinks it) and, for a
+    :func:`stopped_at`; else ``None``), ``model`` (it ended keeping a model, :func:`kept`),
+    ``model_adapter`` (that model is a LoRA adapter alone, which is merged onto its original
+    before a pipeline shrinks it), multi-step and harness metadata (``pipeline_steps``,
+    ``harness_verdict``, ``split_digests``, ``test_reads``, ``artifact_kind``), and, for a
     finished export, ``artifact``."""
     if job.get("kind") == "convert":
         return _summarize_convert(job, refusal_file)
     from actuator.actuators.quantize import is_adapter
+
     report = Path(job["report"])
     how = ended(job, refusal_file)
     facts = verified(report) if job.get("status") == "finished" else None
     model = kept(job) if how in ("completed", "stopped") else None
+    has_model = model is not None
     checkpoint = resume_from(job)
-    shown = {
+    unverified = facts is not None and facts.get("ok") is False
+
+    steps = pipeline_steps(report, facts)
+    hv: dict[str, Any] | None = None
+    split_digests: dict[str, str] | None = None
+    test_reads: int | None = None
+    artifact_kind: str | None = None
+    outcome = facts["outcome"] if facts else None
+
+    if not unverified:
+        if facts is not None:
+            hv = facts.get("harness_verdict")
+            split_digests = facts.get("split_digests")
+            test_reads = facts.get("test_reads")
+            artifact_kind = facts.get("artifact_kind")
+
+        if how in ("completed", "stopped"):
+            h_info = harness_artifact_info(
+                report,
+                verified_ok=True if facts and facts.get("ok") else None,
+                has_model=has_model,
+                receipt_artifact_kind=artifact_kind,
+            )
+            if h_info is not None and h_info.get("verified") is False:
+                # A tampered bundle manifest invalidates unverified bundle claims.
+                outcome = "unverified"
+                hv = None
+                split_digests = None
+                test_reads = None
+                artifact_kind = None
+            else:
+                if hv is None and (report / "bundle" / "verdict.json").is_file():
+                    raw_v = _read_json_file(report / "bundle" / "verdict.json")
+                    if isinstance(raw_v, dict):
+                        hv = _attach_coopt_attribution(report, dict(raw_v))
+                if split_digests is None and isinstance(hv, dict):
+                    raw_d = hv.get("split_digests")
+                    if isinstance(raw_d, dict) and raw_d:
+                        split_digests = {str(k): str(v) for k, v in raw_d.items()}
+                if test_reads is None and isinstance(hv, dict):
+                    raw_r = hv.get("test_reads")
+                    if isinstance(raw_r, int) and not isinstance(raw_r, bool):
+                        test_reads = raw_r
+                if outcome is None and hv is not None:
+                    outcome = _harness_outcome(hv)
+                if artifact_kind is None:
+                    if h_info is not None:
+                        artifact_kind = h_info["kind"]
+                    elif has_model:
+                        artifact_kind = "model"
+
+    shown: dict[str, Any] = {
         **job,
-        "outcome": facts["outcome"] if facts else None,
+        "outcome": outcome,
         "ended": how,
         "counts": facts["counts"] if facts else None,
         "progress": progress(report) if job.get("status") == "running" else None,
         "resumable": checkpoint is not None,
         "resume_step": _step_of(checkpoint),
         "stopped_at": stopped_at(report) if how in ("failed", "stopped") else None,
-        "model": model is not None,
+        "model": has_model,
         "model_adapter": model is not None and is_adapter(model[0]),
+        "has_diff": _has_diff_file(report),
+        "pipeline_steps": steps,
+        "harness_verdict": hv,
+        "split_digests": split_digests,
+        "test_reads": test_reads,
+        "artifact_kind": artifact_kind,
     }
     if facts:
         for key in ("safety_audit", "behavioral_audit", "rl_integrity", "epistemic", "redteam", "surgery", "training_summary"):
@@ -1603,5 +2115,6 @@ def _summarize_convert(job: dict[str, Any], refusal_file: Path) -> dict[str, Any
         "stopped_at": position,
         "model": how == "completed" and kept(job) is not None,
         "model_adapter": False,
+        "has_diff": _has_diff_file(report),
         "blocked_by": blocked_by,
     }

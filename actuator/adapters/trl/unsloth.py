@@ -9,6 +9,14 @@ process whose first import is ``unsloth`` (``cli/launch.py``), and this module i
 ``unsloth``, ``torch``, ``transformers`` or ``trl`` at module level: importing it never patches
 a process.
 
+Unsloth caps the TRL and Transformers it runs with below the ones Actuator's own engine needs, so
+it lives in an environment of its own beside Actuator's (:func:`python`, ``<prefix>/unsloth``,
+which ``scripts/install.sh --with-unsloth`` and the app's Unsloth Engine add-on make with
+Actuator's ``[unsloth]`` extra, the training stage's libraries at Unsloth's versions). The
+training stage of an unsloth run executes there (:func:`interpreter`), and so do the checks that
+read the training libraries, before anything is downloaded (:func:`checked_elsewhere`); the
+model is measured, judged and exported by Actuator's own environment, as on every engine.
+
 One CUDA GPU per process: one process, or several under DDP, each process loading the whole
 model on its own card. Not under FSDP or DeepSpeed, which shard the model across processes.
 ``engine_args`` passes any additional option of the loader by name (:func:`engine_args_problem`),
@@ -19,19 +27,74 @@ including vision-specific switches such as ``finetune_vision_layers`` and
 from __future__ import annotations
 
 import contextlib
+import importlib.metadata
 import importlib.util
 import io
+import json
 import os
+import pickle
+import shlex
+import subprocess
 import sys
+import tempfile
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
-from actuator.errors import install_command
+from actuator.errors import ActuatorRefusal, installer_command
 
-__all__ = ["engine_args_problem", "is_vision_run", "load", "standby", "unsloth_unavailable", "versions"]
+__all__ = [
+    "INSTALL",
+    "REMEDIES",
+    "REPAIR",
+    "checked_elsewhere",
+    "conflicts",
+    "engine_args_problem",
+    "environment_problem",
+    "installed_version",
+    "interpreter",
+    "is_vision_run",
+    "load",
+    "python",
+    "standby",
+    "unsloth_unavailable",
+    "versions",
+    "vllm_problem",
+]
+
+ENVIRONMENT = "unsloth"
+"""The folder of Unsloth's own environment, beside Actuator's (:func:`python`)."""
 
 _NEXT = "or train on Actuator's own engine (training.engine: actuator)"
-INSTALL = install_command("unsloth")
-"""The terminal command that installs Unsloth, as the refusal names it and its remedy carries it."""
+
+
+def _home() -> Path:
+    """Actuator's own environment: this Python's, or, in a process that runs in Unsloth's
+    environment (the training stage, :func:`checked_elsewhere`'s check), the one beside which
+    that environment was made."""
+    from actuator.engine import program
+
+    here = Path(sys.prefix)
+    if here.name == ENVIRONMENT and program(here.parent, "python").is_file():
+        return here.parent
+    return here
+
+
+INSTALL = installer_command(f"--dir {shlex.quote(str(_home()))}", "--with-unsloth")
+"""The terminal command that makes Unsloth's environment beside this Actuator's: the installer,
+run on this environment with ``--with-unsloth`` (``scripts/install.sh``), which updates it in
+place and adds the environment at the versions Actuator's ``uv.lock`` records. Never a ``pip
+install`` into this environment: Unsloth's TRL would replace the one Actuator's own engine
+needs."""
+
+REPAIR = (
+    "install the Unsloth Engine from the app's Add-ons, which makes it an environment of its own "
+    f"beside Actuator's, or run: {INSTALL}"
+)
+"""What a person does to make or remake Unsloth's environment, as a sentence's ending."""
+
+REMEDIES: tuple[dict[str, str], ...] = ({"addon": ENVIRONMENT}, {"command": INSTALL})
+"""The remedies of a refusal :data:`REPAIR` answers (``errors.ActuatorRefusal``)."""
 
 STANDBY = "unsloth_vllm_standby"
 """Unsloth's switch for Standby, its memory-saving vLLM mode for GRPO (vLLM sleep mode on
@@ -62,13 +125,289 @@ _HOMES = {
 the reasons :func:`load` gives."""
 
 
+def python() -> Path:
+    """The Python of Unsloth's own environment beside Actuator, where the installer
+    (``--with-unsloth``) and the Unsloth Engine add-on put it: ``Scripts\\python.exe``
+    on Windows, ``bin/python`` elsewhere (``engine.program``)."""
+    from actuator.engine import program
+
+    return program(Path(sys.prefix) / ENVIRONMENT, "python")
+
+
+def _site_packages(environment: Path) -> list[str]:
+    """The folders another Python environment installs its distributions in, as ``venv`` and uv
+    lay one out: ``Lib/site-packages`` on Windows, ``lib/python3.X/site-packages`` elsewhere."""
+    if os.name == "nt":
+        found = [environment / "Lib" / "site-packages"]
+    else:
+        found = sorted((environment / "lib").glob("python3*/site-packages"))
+    return [str(folder) for folder in found if folder.is_dir()]
+
+
+def _distribution(name: str, environment: Path | None = None) -> Any:
+    """The installed distribution ``name`` in this environment, or in the environment at
+    ``environment``, read from its metadata alone (nothing is imported); ``None`` where it is
+    not installed."""
+    if environment is None:
+        try:
+            return importlib.metadata.distribution(name)
+        except importlib.metadata.PackageNotFoundError:
+            return None
+    return next(
+        iter(importlib.metadata.distributions(name=name, path=_site_packages(environment))), None
+    )
+
+
+def _version(name: str, environment: Path | None = None) -> str | None:
+    found = _distribution(name, environment)
+    return None if found is None else found.version
+
+
+def conflicts(environment: Path | None = None) -> list[str]:
+    """Where the installed libraries break Unsloth's own requirements, in this environment or the
+    one at ``environment``: each of ``unsloth``'s and ``unsloth_zoo``'s requirements that holds
+    on this machine whose installed version it does not take, as pip's dependency check reads
+    them (``pip check``). What Actuator's own upgrade causes where an earlier release installed
+    Unsloth beside it: Actuator's TRL is newer than Unsloth takes. ``[]`` where Unsloth is not
+    installed there, or ``packaging`` (which pip and transformers bring) is not here to read the
+    requirements."""
+    try:
+        from packaging.requirements import InvalidRequirement, Requirement
+    except ImportError:
+        return []
+    found = []
+    for owner in ("unsloth", "unsloth_zoo"):
+        dist = _distribution(owner, environment)
+        if dist is None:
+            continue
+        for line in dist.requires or ():
+            try:
+                requirement = Requirement(line)
+            except InvalidRequirement:
+                continue
+            if requirement.marker is not None and not requirement.marker.evaluate({"extra": ""}):
+                continue
+            installed = _version(requirement.name, environment)
+            if installed is None or requirement.specifier.contains(installed, prereleases=True):
+                continue
+            found.append(
+                f"{requirement.name} {installed}, where {owner} {dist.version} takes "
+                f"{requirement.name}{requirement.specifier}"
+            )
+    return found
+
+
+def interpreter() -> str | None:
+    """The Python the unsloth engine runs in, or ``None`` where it cannot run anywhere here.
+
+    Unsloth's own environment beside Actuator's (:func:`python`) where it has been made; else
+    this Python, where Unsloth is installed in it (in Unsloth's environment itself, and where an
+    earlier release installed it beside Actuator) and the libraries here are ones it takes
+    (:func:`conflicts`). An Unsloth beside a TRL newer than it takes is not used: Actuator's own
+    upgrade leaves one behind, and its patches would not hold."""
+    own = python()
+    if own.is_file():
+        return str(own)
+    if importlib.util.find_spec("unsloth") is not None and not conflicts():
+        return sys.executable
+    return None
+
+
+def installed_version() -> str | None:
+    """The version of the Unsloth installed for the engine, for ``actuator doctor`` and the
+    app's add-on: in Unsloth's own environment where that is made, else in this one, whether or
+    not it can run (:func:`environment_problem` says); ``None`` where there is none."""
+    own = python()
+    if own.is_file():
+        return _version("unsloth", own.parent.parent)
+    return _version("unsloth")
+
+
+def vllm_problem(here: Callable[[], str | None]) -> str | None:
+    """Why GRPO's vLLM generation cannot run where the unsloth engine trains, or ``None``, for
+    ``actuator train``'s choice of ``training.use_vllm``: in Unsloth's own environment, read from
+    its metadata (no vLLM there: the installer and the add-on put none, as the TRL Unsloth takes
+    supports vLLM up to 0.30.0, below what this torch runs; one put there by hand is checked
+    against that TRL with the rest, :func:`checked_elsewhere`); elsewhere ``here()``, this
+    environment's own check, where the engine trains in this one."""
+    own = python()
+    if not own.is_file():
+        return here()
+    environment = own.parent.parent
+    if _version("vllm", environment) is None:
+        return (
+            f"vLLM is not installed in Unsloth's environment ({environment}), where this run "
+            f"generates, so transformers generates the answers there"
+        )
+    return None
+
+
+def environment_problem() -> str | None:
+    """Why the unsloth engine has no environment to train in here, in plain sentences with the
+    next action, or ``None``: Unsloth is not installed; it is installed beside Actuator, where an
+    earlier release put it, and Actuator's own upgrade made its TRL newer than Unsloth takes
+    (:func:`conflicts`); or Unsloth's own environment holds another Actuator version than this
+    one, is missing Unsloth, or has conflicting library versions. Read from the environments'
+    metadata alone, so ``actuator doctor``, the app and every run ask it without starting a
+    Python."""
+    from actuator import version
+
+    own = python()
+    if own.is_file():
+        env_dir = own.parent.parent
+        ours, theirs = version(), _version("actuator-train", env_dir)
+        if theirs != ours:
+            holds = f"Actuator {theirs}" if theirs else "no Actuator"
+            return (
+                f"Unsloth's environment ({env_dir}) holds {holds}, and this Actuator is "
+                f"{ours}: its training would run other code than the code that checks and judges "
+                f"the run. To bring it to {ours}, {REPAIR}; {_NEXT}."
+            )
+        if _version("unsloth", env_dir) is None:
+            return (
+                f"Unsloth's environment ({env_dir}) does not have Unsloth installed. "
+                f"To repair it, {REPAIR}; {_NEXT}."
+            )
+        broken = conflicts(env_dir)
+        if broken:
+            return (
+                f"Unsloth's environment ({env_dir}) has library versions that conflict with "
+                f"Unsloth ({'; '.join(broken)}). To repair it, {REPAIR}; {_NEXT}."
+            )
+        return None
+    if importlib.util.find_spec("unsloth") is not None:
+        broken = conflicts()
+        if not broken:
+            return None
+        return (
+            f"Unsloth is installed in Actuator's own environment, where an earlier release put "
+            f"it, and Actuator's libraries there are now newer than it takes "
+            f"({'; '.join(broken)}). Unsloth now runs in an environment of its own: {REPAIR}; "
+            f"{_NEXT}."
+        )
+    return f"Unsloth is not installed here: {REPAIR}; {_NEXT}."
+
+
+_CHECKED: set[tuple[str, bool]] = set()
+"""The recipes (as their JSON) whose checks passed in Unsloth's environment in this process, with
+``read_hub``: ``actuator train`` asks before writing its recipe and again before the download."""
+
+PROBE = """\
+import sys
+from actuator.adapters.trl.unsloth import probe
+sys.exit(probe(sys.argv[1], sys.argv[2] == "1", sys.argv[3]))
+"""
+"""The program :func:`checked_elsewhere` runs with Unsloth's environment's Python
+(``python -c``): :func:`probe` on the recipe file it writes."""
+
+
+def checked_elsewhere(recipe: Any, *, read_hub: bool = True) -> bool:
+    """Whether this recipe's checks ran in Unsloth's own environment, where its training stage
+    runs: ``False`` where the engine trains in this process, is installed nowhere or cannot run
+    on this computer (the caller's own checks then refuse the run, and the unsloth engine's
+    refusal names why); ``True`` once they passed there; raises their refusal otherwise.
+
+    The checks are ``appliance.refuse_unavailable``'s, the ones the training stage makes as it
+    starts, asked of the libraries that stage trains with (Unsloth's TRL takes other
+    ``trainer_args`` than Actuator's, and Unsloth's loader is there to read the model's
+    tokenizer, :func:`_pad_problem`), so a recipe they refuse is refused before the model is
+    downloaded and measured. First, from the environments' metadata, an environment that cannot
+    run this Actuator's training at all (:func:`environment_problem`). Asked first by
+    ``appliance.refuse_unavailable`` in the process that launches, which then checks nothing
+    of its own for this engine. A check that cannot start there (a broken environment) is
+    refused with the way to remake it."""
+    from actuator import engine
+
+    where = interpreter()
+    if where is None or where == sys.executable or engine.machine() != "cuda":
+        return False
+    why = environment_problem()
+    if why is not None:
+        raise ActuatorRefusal(
+            f"training.engine: unsloth: {why} Nothing was run.",
+            code="addon_missing",
+            facts={"addon": ENVIRONMENT, "again": True},
+            remedies=REMEDIES,
+        )
+    seen = recipe.model_dump_json(exclude_unset=True)
+    if (seen, read_hub) in _CHECKED:
+        return True
+    with tempfile.TemporaryDirectory(prefix="actuator-unsloth-check-") as work:
+        recipe_file, out = Path(work) / "recipe.pickle", Path(work) / "refused.json"
+        # The recipe object itself, as this process holds it: the schema reads documents,
+        # and a recipe's own dump is not one it reads back (a setpoint dumps as its parts).
+        recipe_file.write_bytes(pickle.dumps(recipe))
+        done = subprocess.run(
+            [where, "-c", PROBE, str(recipe_file), "1" if read_hub else "0", str(out)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        record = json.loads(out.read_text(encoding="utf-8")) if out.is_file() else None
+    environment = Path(where).parent.parent
+    if record is not None:
+        missing = record.get("code") in ("addon_missing", "engine_missing")
+        kept = [remedy for remedy in record.get("remedies", ()) if "set" in remedy]
+        message = str(record["message"]).replace(" Nothing was run.", "").rstrip(". ")
+        then = f" To remake that environment with what it needs, {REPAIR}." if missing else ""
+        raise ActuatorRefusal(
+            f"In Unsloth's environment ({environment}): {message}.{then} Nothing was run.",
+            code=record.get("code"),
+            facts=record.get("facts") or {},
+            remedies=(*kept, *(REMEDIES if missing else ())),
+        )
+    if done.returncode != 0:
+        said = [line for line in (done.stderr or "").splitlines() if line.strip()]
+        ended = said[-1].strip() if said else f"exit status {done.returncode}"
+        raise ActuatorRefusal(
+            f"training.engine: unsloth: Unsloth's environment ({environment}) could not check "
+            f"this run ({ended}). To remake it, {REPAIR}; {_NEXT}. Nothing was run.",
+            code="addon_missing",
+            facts={"addon": ENVIRONMENT, "again": True},
+            remedies=REMEDIES,
+        )
+    _CHECKED.add((seen, read_hub))
+    return True
+
+
+def probe(recipe_file: str, read_hub: bool, out: str) -> int:
+    """:func:`checked_elsewhere`'s check, in Unsloth's environment: the recipe written to
+    ``recipe_file`` (pickled by the launching process: the same Actuator, so the same classes)
+    checked by ``appliance.refuse_unavailable`` (``read_hub`` as the launching
+    process asked), and the refusal it raises, or a failure ``errors.as_refusal`` names, written
+    to ``out`` as its record; nothing written where the recipe passes. Anything else is raised,
+    and the launching process says the check could not run."""
+    from actuator.errors import as_refusal
+
+    recipe = pickle.loads(Path(recipe_file).read_bytes())  # written by the launching process
+    try:
+        from actuator.adapters.trl.appliance import refuse_unavailable
+
+        refuse_unavailable(recipe, read_hub=read_hub)
+    except Exception as exc:  # noqa: BLE001 - a refusal is recorded, anything else re-raised
+        refused = as_refusal(exc)
+        if refused is None:
+            raise
+        record = {
+            "message": str(refused),
+            "code": refused.code,
+            "facts": refused.facts,
+            "remedies": list(refused.remedies),
+        }
+        Path(out).write_text(json.dumps(record, default=str), encoding="utf-8")
+    return 0
+
+
 def unsloth_unavailable(recipe: Any = None, *, read_hub: bool = True) -> str | None:
     """Why the unsloth engine cannot run, in plain sentences with the next action, or
     ``None``: the engine's own check, which ``actuator doctor`` asks of this machine and the run
     asks of its recipe before anything is spent. ``actuator train`` never chooses this engine; it
     is written only where the user types it.
 
-    Without a recipe, this machine: Unsloth not installed, no CUDA device, or a launch that
+    Without a recipe, this machine: no environment for Unsloth to train in
+    (:func:`environment_problem`: not installed, left beside a TRL newer than it takes, or holding
+    another Actuator version), no CUDA device, or a launch that
     shards the model (FSDP or DeepSpeed, read from accelerate's launch flags by
     ``appliance.launch_engine``); several processes under DDP are Unsloth's own multi-GPU route.
     With one, also the recipe's settings the engine does not run: the explicit-precision lane
@@ -82,15 +421,13 @@ def unsloth_unavailable(recipe: Any = None, *, read_hub: bool = True) -> str | N
     (``appliance.LIGER_KERNELS_OFF``). What the document alone refuses beside this
     engine (a method it does not train, a full-weight run, a controller) is the schema's
     (``ApplianceRecipe._engine_is_meaningful``). Last, a tokenizer Unsloth's loader cannot give a
-    pad token (:func:`_pad_problem`). A model
+    pad token (:func:`_pad_problem`), read where Unsloth is installed: in Unsloth's own
+    environment this check runs there, before the download (:func:`checked_elsewhere`). A model
     type Unsloth cannot load is left to the load: Unsloth exposes no check that reads only the
     config (``FastLanguageModel`` sends an unknown type to ``FastModel``)."""
-    if importlib.util.find_spec("unsloth") is None:
-        return (
-            "Unsloth is not installed here. Install the Unsloth Engine from the app, or install "
-            f"it with: {INSTALL} (or uv {INSTALL}, or, in an environment Actuator's installer "
-            f"made, run it again from its folder with --with-unsloth); {_NEXT}."
-        )
+    missing = environment_problem()
+    if missing is not None:
+        return missing
     import torch
 
     from actuator.adapters.trl.appliance import launch_engine

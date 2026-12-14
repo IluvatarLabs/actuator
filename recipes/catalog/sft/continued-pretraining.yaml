@@ -1,0 +1,67 @@
+# Domain Continued Pretraining (Qwen3-4B QLoRA with Embeddings + LM Head)
+# Packs raw domain documents across full context windows with loss on every token
+# (`assistant_only_loss: false`) and adapts `embed_tokens` + `lm_head` alongside
+# all linear projections so new domain terminology is learned cleanly.
+# Fits on a single 16-24 GB GPU; swap `transform.dataset` for your own `.txt`/`.jsonl` corpus.
+#
+# Run:
+#   actuator run recipes/catalog/sft/continued-pretraining.yaml
+
+run:
+  id: continued-pretraining
+  seed: 42
+
+model: Qwen/Qwen3-4B
+quantization: nf4
+
+lora:
+  r: 32
+  alpha: 32
+  dropout: 0.0
+  targets: all-linear
+
+lora_args:
+  modules_to_save:
+    - embed_tokens
+    - lm_head
+
+transform:
+  kind: sft
+  dataset: Salesforce/wikitext/wikitext-2-raw-v1/train
+
+budget:
+  steps: 500
+
+training:
+  engine: actuator
+  learning_rate: 5.0e-5
+  lr_scheduler_type: cosine
+  warmup_ratio: 0.05
+  weight_decay: 0.01
+  max_length: 2048
+  packing: true
+  assistant_only_loss: false
+  per_device_train_batch_size: 2
+  gradient_accumulation_steps: 4
+  optim: paged_adamw_8bit
+  gradient_checkpointing: true
+  expandable_segments: true
+  save_steps: 100
+  save_total_limit: 2
+
+eval:
+  mode: fast
+  heldout_fraction: 0.1
+  generation_samples: 8
+  canary: true
+  strict_gate: false
+
+control:
+  safety:
+    nan_guard: true
+    zclip: true
+
+export:
+  format: adapter
+
+report: runs/continued-pretraining/

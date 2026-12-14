@@ -9,7 +9,7 @@ export type RunKind = "train" | "search" | "eval" | "merge" | "abliterate" | "st
 
 /** Where the window is. One value drives the sidebar's selection, the toolbar and the canvas. */
 export type Place =
-  | { to: "setup"; project: string | null; kind: RunKind; from?: string }
+  | { to: "setup"; project: string | null; kind: RunKind; from?: string; recipe?: string }
   | { to: "run"; jobId: string; stage: Stage }
   | { to: "chat" }
   | { to: "project"; project: string }
@@ -95,6 +95,220 @@ export interface Progress {
   convert?: ConvertWhere;
 }
 
+/** Compatibility level/state from `actuator.recipes.compat` (`check_compatibility`, `validate_recipe_compatibility`, and `check_recipe_compatibility`). */
+export type CompatLevel = "incompatible" | "ordered" | "degraded" | "compatible";
+export type CompatState = CompatLevel;
+
+export interface CompatFinding {
+  /** Pipeline compatibility (`check_compatibility`) uses `level`; single-recipe (`validate_recipe_compatibility`) uses `state`. */
+  level?: CompatLevel;
+  state?: CompatLevel;
+  code: string;
+  rule_id?: string;
+  block_a?: string;
+  block_b?: string;
+  stage_ids?: string[];
+  blocks?: string[];
+  /** The command line's words; the page says a finding by its code or `plain` where it can. */
+  message: string;
+  remedy?: string | null;
+  overridable?: boolean;
+  stage_order?: string[] | null;
+  /** It keeps the run from starting (then it is also the preview's `refused`). */
+  blocking?: boolean;
+  /** One sentence for a person, where the rule gives it; shown before `message`. */
+  plain?: string | null;
+  /** The actions that change it, applied as a refusal's are. */
+  remedies?: RemedyItem[];
+  blocks_run?: boolean;
+  auto_action?: string | null;
+}
+
+export interface CompatReport {
+  ok?: boolean;
+  counts?: Record<CompatLevel, number>;
+  state?: CompatLevel;
+  canonical_order?: string[];
+  findings: CompatFinding[];
+  blocking?: CompatFinding[];
+  warnings?: CompatFinding[];
+}
+
+export type ArtifactKind = "model" | "harness_patch" | "bundle";
+
+export interface PipelineStepSummary {
+  step_id: string;
+  kind: string;
+  status: string;
+  artifact_kind?: ArtifactKind | null;
+  artifact_path?: string | null;
+  receipt_path?: string | null;
+  metrics?: Record<string, unknown>;
+  elapsed_s?: number;
+}
+
+export interface HarnessAttributionSummary {
+  /** Whether co-optimization kept any harness change / any trained adapter (absent on older runs). */
+  harness_changed?: boolean | null;
+  model_changed?: boolean | null;
+  /** Held-back tasks left out of every arm: in at least one arm no try could be scored. */
+  excluded_task_ids?: string[];
+  baseline_score: number;
+  harness_refined_score: number;
+  weight_trained_score: number;
+  co_optimized_score: number;
+  base_harness_trained_adapter_score?: number | null;
+  matched_budget_weights_score?: number | null;
+  harness_path_delta: number;
+  weight_path_delta: number;
+  coopt_over_weight_trained_delta?: number;
+  total_coopt_delta: number;
+  interaction_term?: number | null;
+  synergy_over_best_single_lever?: number | null;
+}
+
+export interface HarnessEfficiencyDeltas {
+  output_tokens_delta?: number | null;
+  output_tokens_delta_pct?: number | null;
+  reasoning_tokens_delta?: number | null;
+  reasoning_tokens_delta_pct?: number | null;
+  tool_calls_delta?: number | null;
+  tool_calls_delta_pct?: number | null;
+  wall_s_delta?: number | null;
+  wall_s_delta_pct?: number | null;
+}
+
+export interface HarnessEfficiencyJointClaim extends HarnessEfficiencyDeltas {
+  tokens_significantly_lower?: boolean;
+  tokens_p_two_sided?: number | null;
+}
+
+export interface HarnessSanityArm {
+  passed?: boolean;
+  n_rollouts?: number;
+  doom_loop_count?: number;
+  doom_loop_rate?: number;
+  compaction_loop_count?: number;
+  compaction_loop_rate?: number;
+  tool_tag_leak_count?: number;
+  tool_tag_leak_rate?: number;
+  thresholds?: {
+    doom_loop_repeat_threshold?: number;
+    compaction_loop_threshold?: number;
+  };
+  offending_task_ids?: {
+    doom_loop?: string[];
+    compaction_loop?: string[];
+    tool_tag_leak?: string[];
+  };
+  details?: Record<string, unknown>[];
+}
+
+export interface HarnessVerdictSummary {
+  primary_metric: string;
+  k_attempts: number;
+  n_test: number;
+  unique_task_ids: number;
+  infra_errors: number;
+  base_avg_at_k: number;
+  candidate_avg_at_k: number;
+  delta_avg_at_k: number;
+  ci_95_low: number;
+  ci_95_high: number;
+  p_value: number | null;
+  verdict: "improved" | "regressed" | "indeterminate" | "tied" | string;
+  descriptive_metrics?: Record<string, unknown>;
+  efficiency?: {
+    n_joint?: number;
+    n_joint_share?: number;
+    efficiency_claim_suppressed?: boolean;
+    unconditional?: {
+      base?: Record<string, unknown>;
+      candidate?: Record<string, unknown>;
+      deltas?: HarnessEfficiencyDeltas;
+    };
+    jointly_solved?: {
+      n_joint?: number;
+      n_joint_share?: number;
+      min_n_joint_for_claim?: number;
+      efficiency_claim_suppressed?: boolean;
+      suppression_reason?: string | null;
+      delta_claim?: HarnessEfficiencyJointClaim | null;
+    };
+  };
+  sanity?: {
+    passed?: boolean;
+    base?: HarnessSanityArm;
+    candidate?: HarnessSanityArm;
+    reasons?: string[];
+  };
+  split_digests?: Record<string, string>;
+  test_reads?: number;
+  attribution?: HarnessAttributionSummary | null;
+  /** The reasoning setting the adapter was trained with; absent on older runs. */
+  trained_reasoning?: TrainedReasoning | null;
+  /** The reasoning setting the verdict was judged at; absent on older runs. */
+  evaluated_reasoning?: TrainedReasoning | null;
+  /** A warning when the two differ, said prominently where present. */
+  reasoning_warning?: string | null;
+}
+
+/** A reasoning setting: an effort level, thinking on or off, both, or nulls where none was
+ * recorded; `mixed`, each setting a combined adapter's parts were trained at, where they differ. */
+export interface TrainedReasoning {
+  effort: string | null;
+  thinking: boolean | null;
+  mixed?: { effort: string | null; thinking: boolean | null }[];
+}
+
+/** One piece this computer still needs before an agent-harness run can start
+ * (`actuator/server/readiness.py`). */
+export interface ReadinessItem {
+  code: string;
+  /** One sentence with no flag, command or variable. */
+  plain: string;
+  /** The fix, where an add-on's Install is not it. */
+  detail: string | null;
+  /** The add-on whose Install answers it. */
+  addon: string | null;
+  /** The train option that answers it (`reflection_model`). */
+  field: string | null;
+}
+
+/** What a catalog recipe chooses, as Setup's Agent Tasks form sets it (`GET /v0/recipes`). */
+export interface HarnessPreset {
+  harness: string;
+  source_hub: string;
+  harness_opt: string | null;
+  coopt: string | null;
+  guard: boolean;
+  reflection_model: string | null;
+  model: string | null;
+  /** Whether choosing these on Agent Tasks runs the same pipeline as the recipe; else the recipe
+   * runs as written (it keeps settings of its own). */
+  exact?: boolean;
+}
+
+export interface HarnessArtifactInfo {
+  kind: "harness_patch" | "bundle";
+  path: string;
+  size_bytes: number | null;
+  has_adapter: boolean;
+  has_harness_patch: boolean;
+  has_verdict: boolean;
+  acl_scope: string | null;
+  bundle_sha256: string | null;
+  changed_files: string[];
+  diff_text: string;
+  engine: string | null;
+  dev_score_before: number | null;
+  dev_score_after: number | null;
+  /** The reasoning setting the bundle's adapter was trained with; absent on older bundles. */
+  trained_reasoning?: TrainedReasoning | null;
+  /** The bundle verdict's warning about that setting, or null. */
+  reasoning_warning?: string | null;
+}
+
 export interface JobSummary {
   id: string;
   kind: string;
@@ -127,6 +341,8 @@ export interface JobSummary {
   model?: boolean;
   /** That model is a LoRA adapter alone, merged onto its original before it is shrunk. */
   model_adapter?: boolean;
+  /** Whether a computed model-diff report exists on disk for this job. */
+  has_diff?: boolean;
   /** Where a run that failed after it began, or was stopped and kept, stopped; null otherwise. */
   stopped_at?: { phase: string | null; step: number | null; total_steps: number | null; convert?: ConvertWhere } | null;
   /** A finished conversion's checks that held its model back (`chat`, `long_context`, `verdict`). */
@@ -142,6 +358,16 @@ export interface JobSummary {
   redteam?: Record<string, unknown> | null;
   surgery?: Record<string, unknown> | null;
   training_summary?: Record<string, unknown> | null;
+  /** Ordered step summaries for multi-step pipelines; null for single-stage runs. */
+  pipeline_steps?: PipelineStepSummary[] | null;
+  /** Verified paired evaluation inside an agent harness, with optional co-optimization attribution. */
+  harness_verdict?: HarnessVerdictSummary | null;
+  /** Content digests for train, dev, and held-out test splits. */
+  split_digests?: Record<string, string> | null;
+  /** Number of times the untouched test split was read during the run. */
+  test_reads?: number | null;
+  /** Primary deliverable kind produced by the run. */
+  artifact_kind?: ArtifactKind | null;
 }
 
 export interface ProjectExample {
@@ -248,6 +474,7 @@ export interface DataPreviewResponse {
 export interface RemedyItem {
   recipe?: string;
   set?: Record<string, unknown>;
+  label?: string;
   choose?: "model" | "data" | "reward";
   command?: string;
   /** An add-on to install; `engine` is the training engine. */
@@ -264,10 +491,65 @@ export interface RefusalRecord {
   remedies?: RemedyItem[];
 }
 
+/** What a person is told about how the request's choices go together: never a finding that stops
+ * the run (that is the refusal) nor one that only says all is well. */
+export type ShownCompatibility = CompatReport;
+
+export type IntegrityStatus = "Checked" | "VectorExposed" | "AgentViolation" | "NotApplicable";
+
+export interface EnvCheckControl {
+  name: string;
+  status: "Passed" | "Failed" | "NotApplicable";
+  reason: string;
+  details?: Record<string, unknown>;
+}
+
+export interface EnvCheckReport {
+  env_name: string;
+  status: IntegrityStatus;
+  passed: boolean;
+  controls: Record<string, EnvCheckControl>;
+  findings: string[];
+  leakage?: Record<string, unknown> | null;
+}
+
+/** `GET /v0/mcp/config`: whether AI coding assistants may use this server, and how one connects
+ * (no key and no port: `actuator mcp` finds the running server itself). */
+export interface McpConfigResponse {
+  enabled: boolean;
+  set_by: string | null;
+  setup: { command: string[]; claude_code: string; codex: string };
+}
+
+/** Paired scores of the original and the trained model on the held-back answers, re-scored. */
+export interface RegradeStats {
+  n: number;
+  scored_n: number;
+  base_pass?: number;
+  trained_pass?: number;
+  base_mean: number | null;
+  trained_mean: number | null;
+  delta: number | null;
+  p_one_sided: number | null;
+  p_two_sided: number | null;
+  verdict: "improved" | "regressed" | "inconclusive" | "insufficient" | string;
+}
+
+/** `POST /v0/jobs/{id}/regrade`. */
+export interface RegradeReport {
+  verifier: string;
+  n: number;
+  group_col: string;
+  overall: RegradeStats;
+  subgroups: Record<string, RegradeStats>;
+}
+
 export interface PlanPreview {
   engine: string | null;
   engine_installed: boolean | null;
   steps: number | null;
+  /** Ordered stage kinds for multi-step pipelines; `steps` stays the integer training step count or null. */
+  pipeline_steps?: string[] | null;
   quant_4bit: string | null;
   notes: string[];
 }
@@ -287,29 +569,9 @@ export interface TrainPreviewResponse {
   refused: RefusalRecord | null;
   plan?: PlanPreview | null;
   /** How the blocks the run composes fit together; absent where no plan was made. */
-  compatibility?: CompatReport | null;
-}
-
-/** One finding of the blocks' compatibility check (`recipes/compat.py`), read by its `code`. */
-export interface CompatFinding {
-  state: "compatible" | "ordered" | "degraded" | "incompatible";
-  blocks: string[];
-  code: string;
-  /** The command line's words; the page says a finding by its code where it can. */
-  message: string;
-  remedy: string;
-  stage_order: string[] | null;
-  /** It keeps the run from starting (then it is also the preview's `refused`). */
-  blocking: boolean;
-}
-
-export interface CompatReport {
-  ok: boolean;
-  state: CompatFinding["state"];
-  canonical_order: string[];
-  findings: CompatFinding[];
-  blocking: CompatFinding[];
-  warnings: CompatFinding[];
+  compatibility?: CompatReport | ShownCompatibility | null;
+  /** What this computer still needs before an agent-harness run starts; null for other runs. */
+  readiness?: ReadinessItem[] | null;
 }
 
 /** The run's own start-up check of memory: the plan's model against the memory it trains in here. */
@@ -360,8 +622,9 @@ export interface ValidateResponse {
   compat_state?: string;
   /** A pipeline's findings, each with its step and remedy. */
   issues?: CompatIssue[];
-  /** On a valid single-stage recipe, how the blocks it composes fit together. */
-  compatibility?: CompatReport | null;
+  /** On a valid single-stage recipe or pipeline, how the blocks it composes fit together. */
+  compatibility?: CompatReport | ShownCompatibility | null;
+  readiness?: ReadinessItem[] | null;
 }
 
 /** One finding of the server's compatibility check of a pipeline, made before anything loads. */
@@ -393,6 +656,10 @@ export interface CatalogRecipe {
   category?: string;
   model?: string;
   method?: string;
+  dataset?: string;
+  environment?: string;
+  quantization?: string;
+  reward?: string;
   min_vram_gb?: number;
   /** The computer it is written for, in the catalog's words. */
   hardware?: string;
@@ -402,6 +669,8 @@ export interface CatalogRecipe {
   hardware_note?: string | null;
   /** A pipeline recipe's stages as its file writes them. */
   stages?: { kind: string; config: Record<string, unknown> }[];
+  /** For an agent-harness recipe Setup's Agent Tasks form can express: what it chooses. */
+  preset?: HarnessPreset | null;
 }
 
 export interface CanarySideScore {
@@ -841,8 +1110,34 @@ export interface HeldOutcome {
   outcome: "better" | "same" | "worse";
 }
 
+export interface IntegrityAudit {
+  status?: IntegrityStatus | string;
+  passed?: boolean;
+  checked_episodes?: number;
+  flagged_episodes?: unknown[];
+  signals?: Record<string, number>;
+  controls?: Record<string, EnvCheckControl | string>;
+  scrubbed_hooks?: string[];
+  findings?: string[];
+}
+
+export type BitsPerByte =
+  | number
+  | {
+      base?: number | null;
+      original?: number | null;
+      trained?: number | null;
+      delta?: number | null;
+      [key: string]: unknown;
+    };
+
+export interface ReceiptDocument extends Record<string, unknown> {
+  bits_per_byte?: BitsPerByte | null;
+  integrity_audit?: IntegrityAudit | null;
+}
+
 export interface JobDocuments {
-  receipt: Record<string, unknown> | null;
+  receipt: ReceiptDocument | null;
   search: Record<string, unknown> | null;
   /** A search's tries; null while it runs. */
   tries?: SearchTry[] | null;
@@ -1205,6 +1500,10 @@ export interface ExportOptions {
   more: ExportEntry[];
   /** Whether Ollama is installed here and the models it already has; absent where the server does not say. */
   ollama?: { installed: boolean; names: string[] };
+  /** Deliverable kind for this run (`model`, `harness_patch`, or `bundle`). */
+  artifact_kind?: ArtifactKind | null;
+  /** Verified harness patch diff and bundle metadata, when present. */
+  harness_artifact?: HarnessArtifactInfo | null;
 }
 
 /** `GET /v0/jobs/{id}/quality`: how a job's GGUF files compare with the full-size model. */
@@ -1265,6 +1564,8 @@ export interface DoctorReport {
   platform: string;
   device: string;
   other_gpu?: string | null;
+  /** Why agent tasks (their containers) do not run on this computer; null where they do. */
+  agent_tasks?: string | null;
   gpus: { id: string; name: string | null; memory_gib: number | null }[];
   memory_gib: number[];
   host_memory_gib: number | null;
@@ -1301,6 +1602,7 @@ export interface SettingsState {
   runs_folder: SettingState<string>;
   allow_abliteration?: SettingState<boolean>;
   allow_vocab_trim?: SettingState<boolean>;
+  allow_mcp?: SettingState<boolean>;
 }
 
 export interface CacheReport {
@@ -1328,6 +1630,7 @@ export type DataSource =
   | { type: "text"; format: "source.jsonl" | "source.csv" | "source.txt" }
   | { type: "hub"; id: string }
   | { type: "environment"; spec: string }
+  | { type: "harness"; taskSource: string; harness: string }
   | { type: "sample" };
 
 export interface SetupDraft {
@@ -1345,4 +1648,113 @@ export interface SetupDraft {
   docEndpoint: string;
   docCount: number;
   againFrom: string | null;
+  /** Settings set aside on switching between examples and agent tasks (each source's own), put
+   * back on switching back. */
+  aside?: Record<string, unknown>;
+}
+
+export interface ChatThreadSummary {
+  id: string;
+  title: string;
+  backend?: string | null;
+  artifact?: string | null;
+  job_id?: string | null;
+  message_count: number;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface ChatThreadRecord extends ChatThreadSummary {
+  messages: Record<string, unknown>[];
+  turns: Record<string, unknown>[];
+  settings: Record<string, unknown>;
+}
+
+export type DatasetRowStatus = "keep" | "rejected" | "golden";
+
+export interface DatasetRowItem {
+  index: number;
+  status: DatasetRowStatus;
+  data: Record<string, unknown>;
+  text_preview: string;
+  quality_flags: string[];
+  pii_counts: Record<string, number>;
+  pii_total: number;
+}
+
+export interface DatasetRowsResponse {
+  upload_id: string;
+  filename: string;
+  total: number;
+  offset: number;
+  limit: number;
+  counts: { keep: number; rejected: number; golden: number };
+  rejected?: number[];
+  golden?: number[];
+  pii_summary: { total: number; by_type: Record<string, number> };
+  curated_path: string | null;
+  golden_path: string | null;
+  rows: DatasetRowItem[];
+}
+
+export interface DatasetReviewResponse {
+  upload_id: string;
+  filename: string;
+  total: number;
+  counts: { keep: number; rejected: number; golden: number };
+  curated_count: number;
+  golden_count: number;
+  rejected_count: number;
+  curated_path: string;
+  golden_path: string;
+}
+
+export interface DescribeExample {
+  input: string;
+  output: string;
+}
+
+export interface DescribeDraftResponse {
+  recipe_yaml: string;
+  valid: boolean;
+  errors: string[];
+  warnings: string[];
+  repairs_applied: string[];
+  hardware_fit: {
+    device: string;
+    gpu_memory_gib: number[];
+    selected_model: string | null;
+    engine: string | null;
+    quantization: string | null;
+    fit_note: string;
+  };
+  data_plan: {
+    needed: boolean;
+    mode: string;
+    method: string;
+    target_training_rows: number;
+    heldout_golden_rows: number;
+    seed_examples_count: number;
+    good_criteria: string;
+    suggested_steps: string[];
+  } | null;
+  approval_steps: {
+    id: string;
+    title: string;
+    detail: string;
+    requires_approval: boolean;
+    status: string;
+  }[];
+  draft_source: "assistant" | "deterministic";
+  setup_draft: {
+    project?: string | null;
+    model?: string | null;
+    goal?: string | null;
+    dataset?: string | null;
+    quantization?: string | null;
+    epochs?: number | null;
+    steps?: number | null;
+    lora_r?: number | null;
+    examples?: DescribeExample[];
+  };
 }

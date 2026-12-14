@@ -32,17 +32,19 @@ export function useKindOptions(kind: string | null): { options: TrainOption[] | 
 
 interface KindOptionRowsProps {
   /** The kind of job: the same flag can mean something else than it does in training. */
-  kind: string;
+  kind?: string;
   options: TrainOption[];
   values: Record<string, unknown>;
   onChange: (name: string, value: unknown) => void;
   /** Names a screen already shows its own way (the run, the model, the file). */
   skip?: string[];
+  /** A setting's name and help in the screen's own words, in place of the server's. */
+  plain?: Record<string, { label: string; help: string }>;
 }
 
 /** Every listed setting as a row: its name in words, its control, and what it does under it, in the
- * setup pages' own words (`settings.ts`); the command line's help only where none is written. */
-export function KindOptionRows({ kind, options, values, onChange, skip = [] }: KindOptionRowsProps) {
+ * setup pages' own words (`plain`, then `settings.ts`); the command line's help only where none is written. */
+export function KindOptionRows({ kind, options, values, onChange, skip = [], plain = {} }: KindOptionRowsProps) {
   const { client, everySetting, settings } = useApp();
   const allowVocabTrim = settings?.allow_vocab_trim?.value === true;
   const shown = options.filter(
@@ -61,9 +63,8 @@ export function KindOptionRows({ kind, options, values, onChange, skip = [] }: K
       live = false;
     };
   }, [client, hasJudgeField]);
-
   if (shown.length === 0) return null;
-  const judgeDatalistId = hasJudgeField ? `judge-providers-${kind}` : undefined;
+  const judgeDatalistId = hasJudgeField ? `judge-providers-${kind ?? "job"}` : undefined;
   return (
     <>
       {judgeDatalistId && providers && (
@@ -90,11 +91,12 @@ export function KindOptionRows({ kind, options, values, onChange, skip = [] }: K
         </datalist>
       )}
       {shown.map((opt) => {
-        const label = optionLabel(opt, kind);
+        const label = plain[opt.name]?.label ?? optionLabel(opt, kind);
         const help =
-          opt.name === "trim_vocab"
+          plain[opt.name]?.help ??
+          (opt.name === "trim_vocab"
             ? "Drops unused words from the model's vocabulary to make a smaller file; removed words cannot be generated on unrelated topics."
-            : optionHelp(opt, kind);
+            : optionHelp(opt, kind));
         const listId =
           opt.name === "judge" || opt.name === "topic_scorer" ? judgeDatalistId : undefined;
         return (

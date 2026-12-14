@@ -85,8 +85,11 @@ import inspect
 import itertools
 import json
 import logging
+import math
 import os
 import re
+import urllib.parse
+import weakref
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -124,6 +127,7 @@ __all__ = [
     "template_tokens_problem",
     "trained_config",
     "trl_reward",
+    "uses_harness_sleep_wake",
     "vllm_unavailable",
     "vllm_weights_unavailable",
 ]
@@ -515,7 +519,7 @@ adapt and refuse it as unsupported (``tuners/lora/model.py:556-560``). Axolotl l
 names out of PEFT's matching for the same pass; this is PEFT's own setting for it."""
 
 
-def _all_linear(model: Any, config: Any) -> set[str]:
+def _all_linear(model: Any, config: Any, *, exclude_moe_router: bool = False) -> set[str]:
     """``all-linear`` as Unsloth selects it (``memory.all_linear``, the one rule this run's
     adapter and the memory estimate share) out of the layers PEFT's ``all-linear`` takes on
     ``model`` (every linear layer but the output head, PEFT 0.21.2
@@ -531,7 +535,7 @@ def _all_linear(model: Any, config: Any) -> set[str]:
     settings = getattr(model, "config", None)
     kind = str(getattr(settings, "model_type", "") or "")
     built = " ".join(getattr(settings, "architectures", None) or [])
-    return all_linear(every, kind, built)
+    return all_linear(every, kind, built, exclude_moe_router=exclude_moe_router)
 
 
 def _inner_linear(model: Any, config: Any) -> set[str] | None:
@@ -847,7 +851,15 @@ def embedding_layers_problem(recipe: ApplianceRecipe, trainer: Any) -> str | Non
             way="switch that off (`--no-use-liger-kernel`, or `training.use_liger_kernel: false` "
             "in the recipe) and choose `loss_type: nll` (`--trainer-args`, or `trainer_args`)",
         )
-    chunked = getattr(args, "loss_type", None) == "chunked_nll"
+    base_model = model.get_base_model() if hasattr(model, "get_base_model") else model
+    fwd = getattr(base_model, "forward", None)
+    fwd_code = getattr(getattr(fwd, "__func__", fwd), "__code__", None)
+    fwd_params = (
+        fwd_code.co_varnames[: fwd_code.co_argcount + fwd_code.co_kwonlyargcount]
+        if fwd_code is not None
+        else ()
+    )
+    chunked = getattr(args, "loss_type", None) == "chunked_nll" or "fused_lm_head" in fwd_params
     own_route = getattr(trainer, "use_liger_kernel", False)
     cast = getattr(args, "cast_lm_head_to_fp32", False)
     takes_bias = own and (chunked or own_route or cast)
@@ -904,14 +916,18 @@ def peft_config_for(recipe: ApplianceRecipe, model: Any = None) -> Any:
     if model is None:
         return config
     from actuator.adapters.trl.appliance import experts_held
-    from actuator.recipes.memory import experts_adapted
+    from actuator.recipes.memory import experts_adapted, freezes_moe_router
 
     if experts_held(model)[0] and any(
         getattr(module, "parametrizations", None) for module in model.modules()
     ):
         config.exclude_modules = _merge_exclude_modules(config.exclude_modules, PARAMETRIZED)
     if recipe.lora.targets == "all-linear":
-        config.target_modules = _all_linear(model, config)
+        # An RL run keeps an MoE model's routers frozen (rl_stability.freeze_moe_routers), so
+        # out of its adapter, unless training.moe_router: train (memory.freezes_moe_router).
+        config.target_modules = _all_linear(
+            model, config, exclude_moe_router=freezes_moe_router(recipe)
+        )
     else:
         config.target_modules = _inner_linear(model, config) or config.target_modules
     if experts_adapted(recipe.lora.targets, recipe.lora.dropout, recipe.lora_args):
@@ -1174,7 +1190,8 @@ def merge_onto_base(spec: Mapping[str, Any]) -> Any:
     from peft.utils import SAFETENSORS_WEIGHTS_NAME, TrainableTokensWrapper, load_peft_weights
     from transformers import AutoConfig, GenerationConfig
 
-    from actuator.adapters.loading import dequantized, holds_processor, loaders, unquantized
+    from actuator.adapters.loading import dequantized, holds_processor, unquantized
+    from actuator.adapters.trl.appliance import resolve_vlm_loaders
     from actuator.adapters.trl.measure import _spread
     from actuator.recipes.pipeline import FlowError
 
@@ -1191,7 +1208,7 @@ def merge_onto_base(spec: Mapping[str, Any]) -> Any:
     config = AutoConfig.from_pretrained(source, revision=revision, **shared)
     unpack = dequantized(config)  # a base stored in MXFP4, unpacked as the run loaded it
     options.update(unpack)
-    loader, encoder = loaders(
+    loader, encoder = resolve_vlm_loaders(
         merge["kind"], config, images=holds_processor(saved), declared=merge["vllm"]
     )
     template, tokenizer = spec["chat_template"], None
@@ -1516,6 +1533,221 @@ def dpo_loss_type_kwargs(recipe: ApplianceRecipe) -> dict[str, Any]:
     return {"loss_type": str(loss_type)} if loss_type is not None else {}
 
 
+def uses_harness_sleep_wake(recipe: ApplianceRecipe) -> bool:
+    """Whether an opt-in external-harness GRPO recipe runs on the 1-GPU sleep/wake path."""
+    from actuator.adapters.trl.environments import (
+        resolve_harness_runtime_options,
+        trains_on_harness,
+    )
+
+    if recipe.transform.kind != "grpo" or not trains_on_harness(recipe):
+        return False
+    opts = resolve_harness_runtime_options(recipe)
+    exec_mode = opts["execution_mode"]
+    if exec_mode == "sleep_wake_1gpu":
+        return True
+    if os.environ.get("ACTUATOR_VLLM_SLEEP_MODE") == "1":
+        return True
+    if exec_mode == "shared_vllm_async":
+        return False
+    if recipe.trainer_args.get("vllm_server_base_url") or os.environ.get("ACTUATOR_VLLM_SERVER"):
+        return False
+    import torch
+
+    return (not torch.cuda.is_available()) or torch.cuda.device_count() <= 1
+
+
+def _build_harness_grpo_trainer(
+    recipe: ApplianceRecipe,
+    model: Any,
+    tokenizer: Any,
+    dataset: Any,
+    output_dir: str,
+    *,
+    common: dict[str, Any],
+    peft_config: Any,
+) -> Any:
+    """Build the opt-in loop-owning external-harness GRPO trainer (1-GPU sleep/wake or
+    2+ GPU non-pausing multi-LoRA ``HarnessAsyncGRPOTrainer``)."""
+    from actuator.adapters.trl.async_grpo import (
+        HarnessHealthCallback,
+        SingleGpuHarnessGRPOTrainer,
+    )
+    from actuator.adapters.trl.environments import (
+        HarborOpenEnvRolloutWorker,
+        build_harness_targets,
+        resolve_harbor_task_dirs,
+        resolve_harness_runtime_options,
+    )
+    from actuator.adapters.trl.grpo_health import GrpoHealthMonitor
+    from actuator.adapters.trl.harbor_openenv import HarborOpenEnvBridge
+    from actuator.adapters.trl.harness_grpo import (
+        EfficiencyShaperConfig,
+        build_harness_async_grpo_trainer,
+    )
+
+    settings = recipe.trainer_settings
+    opts = resolve_harness_runtime_options(recipe)
+    targets = build_harness_targets(recipe)
+    task_dirs = resolve_harbor_task_dirs(recipe)
+    health_monitor = GrpoHealthMonitor()
+    shaper = EfficiencyShaperConfig(
+        enabled=opts["efficiency_shaping"],
+        weight=opts["efficiency_weight"],
+        default_tool_budget=opts["default_tool_budget"],
+    )
+    raw_concurrency = opts["max_concurrent_containers"]
+    concurrency = max(1, int(raw_concurrency)) if raw_concurrency is not None else 1
+    bridge = HarborOpenEnvBridge(
+        run_id=opts["run_id"],
+        max_output_tokens=int(settings.max_length or 8192),
+        max_concurrent_containers=concurrency,
+    )
+    num_generations = max(2, int(recipe.trainer_args.get("num_generations") or 4))
+    vllm_url = recipe.trainer_args.get("vllm_server_base_url") or os.environ.get(
+        "ACTUATOR_VLLM_SERVER"
+    )
+    init_adapter_path = opts["init_adapter_path"]
+
+    if uses_harness_sleep_wake(recipe):
+        from trl import GRPOConfig
+
+        raw_grpo = {
+            **common,
+            "max_completion_length": settings.max_length,
+            **_vllm_arguments(recipe),
+        }
+        valid_grpo = {f.name for f in dataclasses.fields(GRPOConfig)}
+        filtered_grpo = {k: v for k, v in raw_grpo.items() if k in valid_grpo}
+        if (
+            "generation_batch_size" not in filtered_grpo
+            and "steps_per_generation" not in filtered_grpo
+        ):
+            per_dev = max(1, int(filtered_grpo.get("per_device_train_batch_size") or 1))
+            gas = max(1, int(filtered_grpo.get("gradient_accumulation_steps") or 1))
+            if (per_dev * gas) % num_generations != 0:
+                filtered_grpo["generation_batch_size"] = math.lcm(per_dev, num_generations)
+        grpo_cfg = GRPOConfig(**filtered_grpo)
+        init_rank = 0
+        if init_adapter_path is not None and (init_adapter_path / "adapter_config.json").is_file():
+            try:
+                cfg_doc = json.loads(
+                    (init_adapter_path / "adapter_config.json").read_text(encoding="utf-8")
+                )
+                if isinstance(cfg_doc, dict) and isinstance(cfg_doc.get("r"), int):
+                    init_rank = int(cfg_doc["r"])
+            except (OSError, ValueError):
+                init_rank = 0
+        max_lora_rank = max(
+            32,
+            init_rank,
+            int(getattr(recipe.lora, "r", 16) or 16) if recipe.lora is not None else 32,
+        )
+        return SingleGpuHarnessGRPOTrainer(
+            model=model,
+            args=grpo_cfg,
+            processing_class=tokenizer,
+            bridge=bridge,
+            task_dirs=task_dirs,
+            targets=targets,
+            base_model_name=str(recipe.model),
+            vllm_base_url=vllm_url,
+            vllm_lora_name=opts["vllm_lora_name"],
+            sleep_level=opts["vllm_sleep_level"],
+            num_generations=num_generations,
+            beta=float(settings.beta or 0.0),
+            token_weight_mode=opts["token_weight_mode"],
+            efficiency_shaper=shaper,
+            family_tool_budgets=opts["family_tool_budgets"],
+            guard_enabled=opts["guard"],
+            guard_plugins=opts["guard_plugins"],
+            health_monitor=health_monitor,
+            harness_patch_dir=opts["harness_patch_dir"],
+            init_adapter_path=init_adapter_path,
+            peft_config=peft_config,
+            max_model_len=int(
+                recipe.trainer_args.get("vllm_max_model_length") or settings.max_length or 16384
+            ),
+            max_lora_rank=max_lora_rank,
+            gpu_memory_utilization=float(
+                recipe.trainer_args.get("vllm_gpu_memory_utilization") or 0.85
+            ),
+        )
+
+    from datasets import Dataset
+    from trl.experimental.async_grpo import AsyncGRPOConfig
+
+    source, revision = hub_source(recipe.model)
+    model_init_kwargs = dict(recipe.model_args or {})
+    if revision is not None:
+        model_init_kwargs.setdefault("revision", revision)
+    if isinstance(model, str):
+        model_ref = model
+    elif model is not None:
+        model_ref = str(getattr(getattr(model, "config", None), "_name_or_path", None) or source)
+    else:
+        model_ref = source
+
+    agent_timeout_sec = float(opts["agent_timeout_sec"])
+    heartbeat_stale_after_s = max(
+        300.0,
+        agent_timeout_sec * math.ceil(num_generations / max(1, concurrency)) + 120.0,
+    )
+    raw_async = {
+        **common,
+        "output_dir": output_dir,
+        "max_completion_length": settings.max_length,
+        "num_generations": num_generations,
+        "vllm_server_base_url": vllm_url or "http://127.0.0.1:8000",
+        "model_init_kwargs": model_init_kwargs or None,
+        "heartbeat_stale_after_s": heartbeat_stale_after_s,
+    }
+    if settings.dtype is not None:
+        raw_async["dtype"] = settings.dtype
+    valid_async = {f.name for f in dataclasses.fields(AsyncGRPOConfig)}
+    async_cfg = AsyncGRPOConfig(**{k: v for k, v in raw_async.items() if k in valid_async})
+
+    if dataset is None or len(dataset) == 0:
+        dataset = Dataset.from_list(
+            [{"prompt": [{"role": "user", "content": p.name}], "task_dir": str(p)} for p in task_dirs]
+        )
+
+    worker = HarborOpenEnvRolloutWorker(
+        bridge=bridge,
+        task_dirs=task_dirs,
+        targets=targets,
+        llm_url=async_cfg.vllm_server_base_url,
+        base_model_name=str(recipe.model),
+        num_generations=num_generations,
+        seed=int(recipe.run.seed),
+        vllm_lora_name=opts["vllm_lora_name"],
+        token_weight_mode=opts["token_weight_mode"],
+        efficiency_shaper=shaper,
+        family_tool_budgets=opts["family_tool_budgets"],
+        guard_enabled=opts["guard"],
+        guard_plugins=opts["guard_plugins"],
+        health_monitor=health_monitor,
+        harness_patch_dir=opts["harness_patch_dir"],
+        max_concurrent_containers=concurrency,
+        queue_maxsize=int(async_cfg.queue_maxsize),
+        fork_threshold_tokens=int(async_cfg.fork_threshold_tokens),
+    )
+    trainer = build_harness_async_grpo_trainer(
+        model=model_ref,
+        args=async_cfg,
+        train_dataset=dataset,
+        processing_class=tokenizer,
+        peft_config=peft_config,
+        rollout_worker=worker,
+        vllm_lora_name=opts["vllm_lora_name"],
+        health_monitor=health_monitor,
+        init_adapter_path=init_adapter_path,
+    )
+    trainer.add_callback(HarnessHealthCallback(health_monitor, rollout_worker=worker))
+    trainer.guard_proxy_stats = worker.guard_stats
+    return trainer
+
+
 def build_method_trainer(
     recipe: ApplianceRecipe,
     model: Any,
@@ -1525,14 +1757,25 @@ def build_method_trainer(
     budget: int,
     *,
     eval_dataset: Any = None,
+    images: bool = False,
 ) -> Any:
-    """TRL's trainer for ``transform.kind`` in ``kto | orpo | simpo | grpo | reward``, and for
-    ``distill`` with ``training.distill_on_policy``. ``trainer_args`` reach each config through
+    """TRL's trainer for ``transform.kind`` in ``kto | orpo | simpo | grpo | reward | self_distill``
+    (``self_distill.build_trainer``), and for ``distill`` with ``training.distill_on_policy``.
+    ``trainer_args`` reach each config through
     :func:`actuator.adapters.trl.appliance.trainer_arguments`. ``eval_dataset``: the
     development rows ``training.select_best`` scores each epoch (``appliance.dev_dataset_for``),
     else ``None``, passed to every trainer as ``_sft`` and ``_dpo`` pass theirs; on GRPO they
-    are scored by the run's reward (:func:`best_metric`)."""
-    from actuator.adapters.trl.appliance import trainer_arguments
+    are scored by the run's reward (:func:`best_metric`).
+
+    When ``images`` is true (or image columns / an ``AutoProcessor`` are detected), ``tokenizer``
+    is preserved intact as ``processing_class`` for TRL's VLM ``KTOTrainer`` and ``GRPOTrainer``.
+    """
+    from actuator.adapters.trl.appliance import (
+        _classes,
+        _normalize_vlm_image_columns,
+        has_image_columns,
+        trainer_arguments,
+    )
 
     settings = recipe.trainer_settings
     common = {
@@ -1541,11 +1784,16 @@ def build_method_trainer(
     }
     peft_config = peft_config_for(recipe, model)
     kind = recipe.transform.kind
+    is_vlm = bool(images or has_image_columns(dataset) or hasattr(tokenizer, "image_processor"))
     if kind == "kto":
         from trl import KTOConfig, KTOTrainer
 
         from actuator.adapters.loading import loaders
 
+        if is_vlm:
+            dataset = _normalize_vlm_image_columns(dataset, kind="kto")
+            if eval_dataset is not None:
+                eval_dataset = _normalize_vlm_image_columns(eval_dataset, kind="kto")
         if {"chosen", "rejected"} <= set(dataset.column_names):
             from trl.data_utils import unpair_preference_dataset
 
@@ -1565,8 +1813,8 @@ def build_method_trainer(
             )
 
             source, revision = hub_source(recipe.model)
-            # The policy's class: KTO trains text rows (loaders refuses it beside images).
-            reference = loaders("kto", None)[0].from_pretrained(
+            ref_loader = _classes(recipe, images=True)[0] if is_vlm else loaders("kto", None)[0]
+            reference = ref_loader.from_pretrained(
                 source, revision=revision, **_model_options(recipe), **_dequantized(recipe)
             )
             template = template_source(recipe)
@@ -1654,6 +1902,19 @@ def build_method_trainer(
             peft_config=peft_config,
         )
     if kind == "grpo":
+        from actuator.adapters.trl.environments import trains_on_harness
+
+        if trains_on_harness(recipe):
+            return _build_harness_grpo_trainer(
+                recipe,
+                model,
+                tokenizer,
+                dataset,
+                output_dir,
+                common=common,
+                peft_config=peft_config,
+            )
+
         from trl import GRPOConfig, GRPOTrainer
 
         from actuator.adapters.trl.environments import (
@@ -1662,11 +1923,17 @@ def build_method_trainer(
             train_tasks,
             trainer_kwargs,
             trains_on_builtin_env,
+            trains_on_openenv,
             trains_on_tasks,
             trains_on_verifiers,
+            unscored_follows_environment,
         )
         from actuator.probes.reward import reward_functions
 
+        if is_vlm:
+            dataset = _normalize_vlm_image_columns(dataset, kind="grpo")
+            if eval_dataset is not None:
+                eval_dataset = _normalize_vlm_image_columns(eval_dataset, kind="grpo")
         arguments = {
             **common,
             "max_completion_length": settings.max_length,
@@ -1688,9 +1955,20 @@ def build_method_trainer(
             arguments["beta"] = effective_beta
         extra = trainer_kwargs(recipe, tokenizer)
         rollout_env = None
-        if trains_on_tasks(recipe):
-            # A container task set: one spec's dataset, environment and reward, as TRL documents
-            # them (trl/experimental/harbor/_spec.py:15-37); the tasks' tests are the reward.
+        agent = recipe.transform.external_agent
+        if agent is not None:
+            # An agent program on task.md tasks: its tasks are the data, each task's check the
+            # reward; the async trainer runs the episodes (environments.ExternalAgentEnvironment).
+            from datasets import Dataset
+
+            from actuator.adapters.trl.environments import ExternalAgentEnvironment
+
+            rollout_env = ExternalAgentEnvironment(agent.tasks, agent.command, timeout=agent.timeout)
+            dataset = Dataset.from_list(rollout_env.dataset_rows())
+            funcs = [rollout_env.reward_func()]
+        elif trains_on_tasks(recipe):
+            # A container task set: one spec's dataset, environment and reward via Actuator's native
+            # Harbor integration (harbor_native.py); the tasks' tests are the reward.
             spec, eval_dataset = train_tasks(recipe)
             dataset, funcs = spec.train_dataset, spec.reward_funcs
             extra["environment_factory"] = spec.environment_factory
@@ -1698,14 +1976,19 @@ def build_method_trainer(
                 rollout_env = HarborEnvironmentAdapter(
                     spec, name=str(recipe.transform.environment)
                 )
-        elif trains_on_builtin_env(recipe) or trains_on_verifiers(recipe):
-            # Zero-config built-in RL environment (env:<name>) or Prime Intellect verifiers
-            # environment (vf:<name>): supplies tasks, multi-turn stepping, and scoring.
+        elif (
+            trains_on_builtin_env(recipe)
+            or trains_on_verifiers(recipe)
+            or trains_on_openenv(recipe)
+        ):
+            # Zero-config built-in RL environment (env:<name>), Prime Intellect verifiers
+            # environment (vf:<name>), or OpenEnv target (openenv:...): supplies tasks,
+            # multi-turn stepping, and scoring.
             rollout_env = resolve_environment(str(recipe.transform.environment))
             bind_runtime = getattr(rollout_env, "bind_runtime", None)
             if callable(bind_runtime):
                 bind_runtime(
-                    tokenizer=tokenizer,
+                    tokenizer=getattr(tokenizer, "tokenizer", tokenizer) if is_vlm else tokenizer,
                     disable_thinking=(settings.enable_thinking is False),
                 )
             if dataset is None or len(dataset) == 0:
@@ -1715,7 +1998,8 @@ def build_method_trainer(
                 extra_funcs, extra_weights = reward_functions(
                     str(recipe.transform.reward), dataset, training=True
                 )
-                funcs.extend(extra_funcs)
+                # An answer the environment could not score stays unscored (environments.py).
+                funcs = unscored_follows_environment(funcs[0], extra_funcs)
                 if extra_weights is not None:
                     arguments["reward_weights"] = [1.0, *extra_weights]
             if settings.vllm_mode != "async":
@@ -1727,6 +2011,27 @@ def build_method_trainer(
             funcs, weights = reward_functions(str(recipe.transform.reward), dataset, training=True)
             if weights is not None:
                 arguments["reward_weights"] = weights
+        funcs, comb_weights = _apply_reward_combinator(recipe, funcs, dataset)
+        if comb_weights is not None:
+            arguments["reward_weights"] = comb_weights
+        elif "reward_weights" in arguments and len(arguments["reward_weights"]) != len(funcs):
+            if len(funcs) == 1:
+                arguments.pop("reward_weights", None)
+            else:
+                arguments["reward_weights"] = list(arguments["reward_weights"][: len(funcs)])
+        _apply_reward_normalization(recipe, arguments)
+        trainer_ref: list[Any] = [None]
+        if recipe.transform.teacher_model and (recipe.transform.teacher_weight or 0.0) > 0.0:
+            teacher_fn = _build_grpo_teacher_guidance_reward(
+                recipe,
+                model,
+                tokenizer,
+                teacher_weight=float(recipe.transform.teacher_weight),
+                trainer_ref=trainer_ref,
+            )
+            if "reward_weights" in arguments and arguments["reward_weights"] is not None:
+                arguments["reward_weights"] = [*list(arguments["reward_weights"]), 1.0]
+            funcs = [*funcs, teacher_fn]
         colocated = settings.use_vllm and settings.vllm_mode not in ("server", "async")
         effective_beta = float(arguments.get("beta") or settings.beta or 0.0)
         reference = recipe.lora is None and effective_beta > 0.0
@@ -1742,6 +2047,10 @@ def build_method_trainer(
 
             if rollout_env is not None:
                 extra["rollout_environment"] = rollout_env
+            if settings.microbatch_tokens is not None:
+                extra["microbatch_tokens"] = settings.microbatch_tokens
+            if settings.vllm_sync is not None:
+                extra["vllm_sync"] = settings.vllm_sync
             # The loss the recipe names, else the async trainer's own (IcePop), as _vllm_arguments
             # takes a key from trainer_args or Actuator's value: TRL's GRPOConfig cannot tell a
             # loss_type left out from its default, dapo. A name the trainer does not run was
@@ -1755,42 +2064,83 @@ def build_method_trainer(
         elif settings.engine == "actuator":
             # Single-GPU colocated fast path (async_grpo.ActuatorGRPOTrainer).
             from actuator.adapters.trl.async_grpo import ActuatorGRPOTrainer as trainer_class
-        grpo_args = GRPOConfig(**arguments)
-        if settings.route_flagged is not None:
-            from actuator.adapters.trl.async_grpo import ActuatorGRPOTrainer as trainer_class
-            from actuator.adapters.trl.graft import (
-                attach_graft_branches,
-                load_graft_anchor_batches,
-                resolve_graft_checker,
-                validate_graft_runtime,
-            )
-
-            graft_cfg = validate_graft_runtime(recipe, model=model, args=grpo_args)
-            fp16_amp = bool(
-                getattr(grpo_args, "fp16", False)
-                or (getattr(recipe, "trainer_args", None) or {}).get("fp16", False)
-            )
-            attach_graft_branches(model, branch_width=graft_cfg.branch_width, fp16=fp16_amp)
-            extra["graft_config"] = graft_cfg
-            extra["graft_checker"] = resolve_graft_checker(graft_cfg.checker)
-            if graft_cfg.anchor_weight > 0.0:
-                assert graft_cfg.anchor_dataset is not None
-                extra["graft_anchor_batches"] = load_graft_anchor_batches(
-                    graft_cfg.anchor_dataset,
-                    tokenizer,
-                    batch_size=int(grpo_args.per_device_train_batch_size),
-                    max_length=int(settings.max_length or 512),
+        try:
+            grpo_args = GRPOConfig(**arguments)
+            if settings.route_flagged is not None:
+                from actuator.adapters.trl.async_grpo import ActuatorGRPOTrainer as trainer_class
+                from actuator.adapters.trl.graft import (
+                    attach_graft_branches,
+                    load_graft_anchor_batches,
+                    resolve_graft_checker,
+                    validate_graft_runtime,
                 )
-        return trainer_class(
-            model=model,
-            reward_funcs=funcs,
-            args=grpo_args,
-            train_dataset=dataset,
-            eval_dataset=eval_dataset,
-            processing_class=tokenizer,
-            peft_config=peft_config,
-            **extra,
+
+                graft_cfg = validate_graft_runtime(recipe, model=model, args=grpo_args)
+                fp16_amp = bool(
+                    getattr(grpo_args, "fp16", False)
+                    or (getattr(recipe, "trainer_args", None) or {}).get("fp16", False)
+                )
+                attach_graft_branches(model, branch_width=graft_cfg.branch_width, fp16=fp16_amp)
+                extra["graft_config"] = graft_cfg
+                extra["graft_checker"] = resolve_graft_checker(graft_cfg.checker)
+                if graft_cfg.anchor_weight > 0.0:
+                    assert graft_cfg.anchor_dataset is not None
+                    extra["graft_anchor_batches"] = load_graft_anchor_batches(
+                        graft_cfg.anchor_dataset,
+                        tokenizer,
+                        batch_size=int(grpo_args.per_device_train_batch_size),
+                        max_length=int(settings.max_length or 512),
+                    )
+            trainer = trainer_class(
+                model=model,
+                reward_funcs=funcs,
+                args=grpo_args,
+                train_dataset=dataset,
+                eval_dataset=eval_dataset,
+                processing_class=tokenizer,
+                peft_config=peft_config,
+                **extra,
+            )
+        except BaseException:
+            if rollout_env is not None and callable(getattr(rollout_env, "close", None)):
+                try:
+                    rollout_env.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            raise
+        trainer_ref[0] = trainer
+        if rollout_env is not None and callable(getattr(rollout_env, "close", None)):
+            weakref.finalize(trainer, rollout_env.close)
+        from actuator.adapters.trl.rl_stability import (
+            freeze_moe_routers,
+            install_fp32_router_guard,
+            install_lora_merge_aware_bf16,
+            is_moe_model,
         )
+
+        if is_moe_model(trainer.model) and settings.moe_router != "train":
+            frozen = freeze_moe_routers(trainer.model)
+            guarded, handles = install_fp32_router_guard(trainer.model)
+            trainer._actuator_moe_router_handles = handles
+            if (frozen or guarded) and getattr(
+                getattr(trainer, "accelerator", None), "is_main_process", True
+            ):
+                logger.info(
+                    "MoE RL stability active: froze %d router module(s) and guarded %d router "
+                    "projection(s) in FP32.",
+                    len(frozen),
+                    len(guarded),
+                )
+        if settings.lora_merge_aware == "bf16":
+            ctx = install_lora_merge_aware_bf16(trainer.model)
+            trainer._actuator_merge_aware_ctx = ctx
+            trainer.model._actuator_merge_aware_ctx = ctx
+            if getattr(getattr(trainer, "accelerator", None), "is_main_process", True):
+                logger.info(
+                    "Merge-aware BF16 LoRA active on %d adapted layer(s).",
+                    len(ctx.wrapped_modules),
+                )
+        return trainer
     if kind == "reward":
         # TRL 1.14.2's RewardTrainer (reward_trainer.py:334-353): the Bradley-Terry loss on
         # preference pairs, the model the sequence classifier `model_class` loaded. RewardConfig
@@ -1838,6 +2188,18 @@ def build_method_trainer(
             train_dataset=dataset,
             eval_dataset=eval_dataset,
             processing_class=tokenizer,
+            peft_config=peft_config,
+        )
+    if kind == "self_distill":
+        from actuator.adapters.trl.self_distill import build_trainer
+
+        return build_trainer(
+            recipe,
+            model,
+            tokenizer,
+            dataset,
+            eval_dataset=eval_dataset,
+            common=common,
             peft_config=peft_config,
         )
     raise ActuatorDefect(f"build_method_trainer was called for transform.kind {kind!r}")
@@ -2203,6 +2565,561 @@ def build_graft_sft_trainer(
     )
 
 
+def _peek_rubric_file_model(path_like: str | Path) -> str | None:
+    """Return top-level ``model`` or ``judge_model`` declared inside a YAML/JSON rubric file."""
+    path = Path(path_like).expanduser()
+    if not path.is_file():
+        return None
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+        if path.suffix.lower() in (".yaml", ".yml"):
+            import yaml
+
+            data = yaml.safe_load(raw_text)
+        else:
+            try:
+                data = json.loads(raw_text)
+            except ValueError:
+                import yaml
+
+                data = yaml.safe_load(raw_text)
+    except Exception:  # noqa: BLE001
+        return None
+    if isinstance(data, Mapping):
+        val = data.get("judge_model") or data.get("model")
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def _is_judge_or_rubric_callable(fn: Any) -> bool:
+    """Return ``True`` if ``fn`` is an LLM judge or rubric reward callable."""
+    if hasattr(fn, "judge") or hasattr(fn, "rubric_judge"):
+        return True
+    name = str(getattr(fn, "__name__", "") or "").strip().lower()
+    return name.startswith(("judge_", "judge:", "rubric_", "rubric:"))
+
+
+def _build_rubric_judge(
+    spec_obj: Any,
+    *,
+    mode: str | None = "veto",
+    model: str | None = None,
+) -> Any:
+    """Build a :class:`actuator.probes.rubrics.RubricJudge` from a dict, file path, or ``judge:`` spec."""
+    from actuator.probes.rubrics import (
+        RubricCriterion,
+        RubricJudge,
+        RubricSpec,
+        load_rubric_spec,
+    )
+    from actuator.recipes.pipeline import FlowError
+
+    if isinstance(spec_obj, str) and spec_obj.strip().startswith("judge:"):
+        from actuator.probes.judge import parse_judge_spec
+
+        cleaned = spec_obj.strip()
+        parsed = parse_judge_spec(cleaned)
+        rubric_mode = "score" if mode == "score" else "veto"
+        rubric_spec = RubricSpec(
+            name=f"veto:{parsed.model}",
+            mode=rubric_mode,
+            criteria=(
+                RubricCriterion(
+                    name="rubric",
+                    description=parsed.rubric,
+                    weight=1.0,
+                    blocker=(rubric_mode == "veto"),
+                ),
+            ),
+        )
+        return RubricJudge(rubric_spec, model=cleaned)
+
+    loaded = load_rubric_spec(spec_obj)
+    if mode in ("veto", "score") and loaded.mode != mode:
+        loaded = dataclasses.replace(loaded, mode=mode)
+    resolved_model = model
+    if not resolved_model and isinstance(spec_obj, Mapping):
+        resolved_model = spec_obj.get("judge_model") or spec_obj.get("model")
+    if not resolved_model and isinstance(spec_obj, (str, Path)):
+        resolved_model = _peek_rubric_file_model(spec_obj)
+    if not isinstance(resolved_model, str) or not resolved_model.strip():
+        raise FlowError(
+            "transform.reward_combinator specifies a rubric without a judge model. "
+            "Set judge_model in transform.reward_combinator, 'model' in the rubric spec, "
+            "or top-level judge: <model>."
+        )
+    return RubricJudge(loaded, model=resolved_model.strip())
+
+
+def _reward_weights(recipe: ApplianceRecipe, funcs: Sequence[Any]) -> list[float]:
+    """The weight TRL gives each of ``funcs`` as the GRPO builder assembled them: an
+    environment's reward first at 1.0, then ``transform.reward``'s entries at their declared
+    weights (1.0 where none is declared, ``probes.reward.reward_functions``' rule)."""
+    from actuator.probes.reward import _entries
+
+    spec = recipe.transform.reward
+    declared = [1.0 if w is None else float(w) for _e, w in _entries(str(spec))] if spec else []
+    if len(declared) == len(funcs):
+        return declared
+    if len(declared) + 1 == len(funcs):
+        return [1.0, *declared]
+    return [1.0] * len(funcs)
+
+
+def _apply_reward_combinator(
+    recipe: ApplianceRecipe,
+    funcs: list[Any],
+    dataset: Any,
+) -> tuple[list[Any], list[float] | None]:
+    """Wrap GRPO's reward callables as ``transform.reward_combinator`` and
+    ``transform.rubric_mode`` say; ``(funcs, weights)``, the weights explicit where the funcs
+    changed (``None`` where they did not).
+
+    Where a judge may only take points away (``compat.veto_requested``: ``rubric_mode: veto``,
+    or a ``gate`` combinator by default) no judge's own score ever counts: every judge, from
+    ``transform.reward`` or the combinator's ``veto_rubric``, gates the primary checker
+    (``GateReward`` veto: 0 where the checker fails, never above its score), and a
+    ``sequential`` or ``weighted_sum`` combinator holding a judge is refused. The primary is the
+    combinator's ``primary`` where named (the environment, or a ``transform.reward`` entry, by
+    its spec; else built from it), else the first reward that is not a judge; the other
+    rewards that are not judges keep their weights beside it."""
+    from actuator.probes.reward import _entries, reward_functions
+    from actuator.probes.rubrics import (
+        GateReward,
+        RewardStage,
+        SequentialReward,
+        WeightedSumReward,
+    )
+    from actuator.recipes.compat import veto_requested
+    from actuator.recipes.pipeline import FlowError
+
+    combinator = recipe.transform.reward_combinator
+    explicit_rubric_mode = (
+        recipe.transform.rubric_mode.strip().lower()
+        if isinstance(recipe.transform.rubric_mode, str) and recipe.transform.rubric_mode.strip()
+        else None
+    )
+    has_combinator = isinstance(combinator, Mapping) and bool(combinator)
+    mode = str(combinator.get("mode") or "gate").strip().lower() if has_combinator else None
+    veto = veto_requested(recipe.transform)
+    judged = [_is_judge_or_rubric_callable(fn) for fn in funcs]
+
+    def _refuse_adding_judge() -> None:
+        raise FlowError(
+            f"transform.reward_combinator mode: {mode} lets a judge's own score count toward "
+            f"the reward, and here a judge may only take points away (transform.rubric_mode: "
+            f"veto). Use mode: gate with veto_rubric, or set transform.rubric_mode: score. "
+            f"Nothing was trained."
+        )
+
+    comb: Mapping[str, Any] = combinator if has_combinator else {}
+
+    def _resolve_judge_model(entry_spec: Any, entry_map: Mapping[str, Any] | None = None) -> str | None:
+        for candidate in (
+            entry_map.get("judge_model") if isinstance(entry_map, Mapping) else None,
+            entry_map.get("model") if isinstance(entry_map, Mapping) else None,
+            comb.get("judge_model"),
+            comb.get("model"),
+            entry_spec.get("judge_model") if isinstance(entry_spec, Mapping) else None,
+            entry_spec.get("model") if isinstance(entry_spec, Mapping) else None,
+            recipe.judge,
+        ):
+            if isinstance(candidate, str) and candidate.strip():
+                return candidate.strip()
+        return None
+
+    if mode is None:
+        if not veto or not any(judged):
+            return funcs, None
+        weights = _reward_weights(recipe, funcs)
+        primaries = [(fn, w) for fn, j, w in zip(funcs, judged, weights, strict=True) if not j]
+        if not primaries:
+            raise FlowError(
+                "transform.rubric_mode: veto lets a judge only take points away from what a "
+                "checker gives, and every reward here is a judge. Add a checker (an environment, "
+                "or a transform.reward such as env:math-verify or file.py:function), or set "
+                "transform.rubric_mode: score. Nothing was trained."
+            )
+        gated: Any = (
+            primaries[0][0]
+            if len(primaries) == 1
+            else WeightedSumReward(primaries, normalize_weights=True)
+        )
+        for judge_fn in (fn for fn, j in zip(funcs, judged, strict=True) if j):
+            gated = GateReward(gated, judge_fn, threshold=0.5, mode="veto")
+        return [gated], [1.0]
+
+    if mode == "gate":
+        weights = _reward_weights(recipe, funcs)
+        primary_spec = comb.get("primary")
+        primary_index: int | None = None
+        primary_fn: Any = None
+        if isinstance(primary_spec, str) and primary_spec.strip():
+            named = primary_spec.strip()
+            entries = (
+                [entry for entry, _w in _entries(str(recipe.transform.reward))]
+                if recipe.transform.reward
+                else []
+            )
+            offset = len(funcs) - len(entries)
+            if offset == 1 and named == str(recipe.transform.environment or "").strip():
+                primary_index = 0
+            elif offset >= 0 and named in entries:
+                primary_index = offset + entries.index(named)
+            else:
+                p_funcs, _ = reward_functions(named, dataset, training=True)
+                primary_fn = p_funcs[0]
+        else:
+            primary_index = next((i for i, j in enumerate(judged) if not j), None)
+        if primary_index is not None:
+            primary_fn = funcs[primary_index]
+        rest = [i for i in range(len(funcs)) if i != primary_index]
+        veto_spec = comb.get("veto_rubric") or comb.get("secondary")
+        if primary_fn is None:
+            if veto and (any(judged) or veto_spec is not None):
+                raise FlowError(
+                    "transform.reward_combinator gates a judge behind a checker, and no reward "
+                    "here is a checker. Name one as reward_combinator.primary (an environment, "
+                    "or a reward such as env:math-verify or file.py:function), or set "
+                    "transform.rubric_mode: score. Nothing was trained."
+                )
+            return funcs, None
+        if veto and _is_judge_or_rubric_callable(primary_fn):
+            raise FlowError(
+                f"transform.reward_combinator.primary ({primary_spec}) is a judge, and here a "
+                f"judge may only take points away from what a checker gives. Name a checker as "
+                f"primary, or set transform.rubric_mode: score. Nothing was trained."
+            )
+        gates: list[Any] = []
+        if veto_spec is not None:
+            gates.append(
+                _build_rubric_judge(
+                    veto_spec,
+                    mode="veto" if veto else "score",
+                    model=_resolve_judge_model(veto_spec),
+                ).as_reward_func()
+            )
+        kept = rest
+        if veto:  # every judge gates the checker; none is summed beside it
+            gates.extend(funcs[i] for i in rest if judged[i])
+            kept = [i for i in rest if not judged[i]]
+        if not gates:
+            return funcs, None
+        gated = primary_fn
+        for gate in gates:
+            gated = GateReward(
+                gated,
+                gate,
+                threshold=float(comb.get("threshold", 0.5)),
+                mode="veto" if veto else "bonus",
+                veto_threshold=float(comb.get("veto_threshold", 0.0)),
+                bonus_weight=float(comb.get("bonus_weight", 0.1)),
+            )
+        primary_weight = weights[primary_index] if primary_index is not None else 1.0
+        return [gated, *(funcs[i] for i in kept)], [primary_weight, *(weights[i] for i in kept)]
+
+    if mode == "sequential":
+        stages_raw = combinator.get("stages")
+        if not isinstance(stages_raw, Sequence) or isinstance(stages_raw, (str, bytes)):
+            return funcs, None
+        stages: list[RewardStage] = []
+        for idx, entry in enumerate(stages_raw):
+            if isinstance(entry, Mapping):
+                fn_spec = entry.get("reward") or entry.get("rubric")
+                thr = float(entry.get("threshold", 0.5))
+                stage_name = str(entry.get("name") or "")
+                stage_fn: Any = None
+                if fn_spec is None and idx < len(funcs):
+                    if veto and judged[idx]:
+                        _refuse_adding_judge()
+                    stage_fn = funcs[idx]
+                elif isinstance(fn_spec, Mapping) or (
+                    isinstance(fn_spec, str) and fn_spec.strip().startswith("judge:")
+                ):
+                    if veto:
+                        _refuse_adding_judge()
+                    stage_fn = _build_rubric_judge(
+                        fn_spec,
+                        mode=explicit_rubric_mode,
+                        model=_resolve_judge_model(fn_spec, entry),
+                    ).as_reward_func()
+                elif fn_spec is not None:
+                    s_funcs, _ = reward_functions(str(fn_spec), dataset, training=True)
+                    stage_fn = s_funcs[0]
+                    if veto and _is_judge_or_rubric_callable(stage_fn):
+                        _refuse_adding_judge()
+                if stage_fn is not None:
+                    stages.append(RewardStage(func=stage_fn, name=stage_name, fail_threshold=thr))
+        if stages:
+            return [SequentialReward(stages)], None
+        return funcs, None
+
+    if mode == "weighted_sum":
+        items_raw = combinator.get("rewards")
+        if isinstance(items_raw, Sequence) and not isinstance(items_raw, (str, bytes)):
+            weighted_items: list[tuple[Any, float]] = []
+            for entry in items_raw:
+                if isinstance(entry, Mapping) and (
+                    entry.get("reward") is not None or entry.get("rubric") is not None
+                ):
+                    r_spec = entry.get("reward") if entry.get("reward") is not None else entry.get("rubric")
+                    w = float(entry.get("weight", 1.0))
+                    if isinstance(r_spec, Mapping) or (
+                        isinstance(r_spec, str) and r_spec.strip().startswith("judge:")
+                    ):
+                        if veto:
+                            _refuse_adding_judge()
+                        weighted_items.append(
+                            (
+                                _build_rubric_judge(
+                                    r_spec,
+                                    mode=explicit_rubric_mode,
+                                    model=_resolve_judge_model(r_spec, entry),
+                                ).as_reward_func(),
+                                w,
+                            )
+                        )
+                    else:
+                        r_funcs, _ = reward_functions(str(r_spec), dataset, training=True)
+                        if veto and _is_judge_or_rubric_callable(r_funcs[0]):
+                            _refuse_adding_judge()
+                        weighted_items.append((r_funcs[0], w))
+            if weighted_items:
+                return [WeightedSumReward(weighted_items)], None
+    return funcs, None
+
+
+def _apply_reward_normalization(recipe: ApplianceRecipe, arguments: dict[str, Any]) -> None:
+    """``transform.reward_normalization`` as TRL's ``GRPOConfig`` takes it: ``group``, ``batch``
+    and ``none`` are its ``scale_rewards`` (a ``trainer_args.scale_rewards`` the recipe sets
+    stays), and ``per_reward`` is its ``multi_objective_aggregation: normalize_then_sum``, the
+    GDPO aggregation TRL 1.19 runs itself (``grpo_trainer.py`` ``_generate_and_score_completions``):
+    each reward function standardized within its prompt's group over every process's completions,
+    the weighted sum then standardized over the batch. TRL reads no ``scale_rewards`` on that
+    route, and still logs ``reward`` as the weighted sum of the raw rewards, the number
+    ``training.select_best`` reads. The asynchronous trainer scores its own groups and is refused
+    beside ``per_reward`` before anything is spent (``recipes.compat``, rule 20)."""
+    norm = recipe.transform.reward_normalization
+    if norm in ("group", "batch", "none"):
+        arguments.setdefault("scale_rewards", norm)
+    elif norm == "per_reward":
+        arguments["multi_objective_aggregation"] = "normalize_then_sum"
+
+
+def _teacher_guidance_bonus(
+    teacher_logps: Any, student_logps: Any, mask: Any, weight: float
+) -> list[float]:
+    """Each answer's teacher-guidance reward: the mean, over its own tokens, of the teacher's
+    log-probability minus the policy's, standardized across the answers scored together (zero
+    mean, unit spread), held within five standard deviations and multiplied by ``weight``.
+    Standardizing gives the bonus a known scale beside the recipe's reward whatever the two
+    models' likelihoods are; an answer with no scored token, or a batch whose gaps do not
+    differ, gets 0."""
+    import torch
+
+    valid = mask & torch.isfinite(teacher_logps) & torch.isfinite(student_logps)
+    counts = valid.sum(dim=-1)
+    gaps = torch.where(valid, teacher_logps.float() - student_logps.float(), 0.0).sum(dim=-1)
+    gaps = gaps / counts.clamp(min=1)
+    scored = counts > 0
+    values = gaps[scored]
+    if values.numel() < 2 or float(values.std(unbiased=False)) <= 1e-8:
+        return [0.0] * int(gaps.numel())
+    z = (gaps - values.mean()) / (values.std(unbiased=False) + 1e-8)
+    bonus = torch.where(scored, z.clamp(-5.0, 5.0) * float(weight), 0.0)
+    return [float(v) for v in bonus.cpu().tolist()]
+
+
+def _build_grpo_teacher_guidance_reward(
+    recipe: ApplianceRecipe,
+    policy_model: Any,
+    tokenizer: Any,
+    *,
+    teacher_weight: float,
+    teacher_model_obj: Any = None,
+    trainer_ref: list[Any] | None = None,
+) -> Callable[..., list[float]]:
+    """GRPO's teacher guidance: one more reward, beside the recipe's, that scores each sampled
+    answer by how much likelier the frozen ``transform.teacher_model`` finds its tokens than the
+    policy does (:func:`_teacher_guidance_bonus`), weighted by ``transform.teacher_weight``. The
+    teacher loads at the first scoring, in the policy's dtype and on its device. GRPO then
+    normalizes the summed rewards within each prompt's group as it does any reward."""
+    from actuator.probes.envs.base import completion_text
+
+    teacher_ref = str(recipe.transform.teacher_model)
+    max_total_len = int(recipe.trainer_settings.max_length or 2048)
+    enable_thinking = recipe.trainer_settings.enable_thinking
+    cached_teacher: list[Any] = [teacher_model_obj]
+
+    def _get_teacher(target_device: Any, target_dtype: Any) -> Any:
+        if cached_teacher[0] is not None:
+            return cached_teacher[0]
+        from actuator.adapters.loading import loaders
+
+        teacher_source, teacher_revision = hub_source(teacher_ref)
+        load_kwargs: dict[str, Any] = {}
+        if target_dtype is not None:
+            load_kwargs["dtype"] = target_dtype
+        try:
+            loaded = loaders("distill", None)[0].from_pretrained(
+                teacher_source, revision=teacher_revision, **load_kwargs
+            )
+        except TypeError:
+            load_kwargs.pop("dtype", None)
+            if target_dtype is not None:
+                load_kwargs["torch_dtype"] = target_dtype
+            loaded = loaders("distill", None)[0].from_pretrained(
+                teacher_source, revision=teacher_revision, **load_kwargs
+            )
+        loaded.eval()
+        loaded.requires_grad_(False)
+        if target_device is not None:
+            loaded = loaded.to(target_device)
+        cached_teacher[0] = loaded
+        return loaded
+
+    text_tokenizer = getattr(tokenizer, "tokenizer", tokenizer)
+
+    def _encode_prompt(prompt: Any) -> list[int]:
+        if (
+            isinstance(prompt, Sequence)
+            and not isinstance(prompt, (str, bytes))
+            and prompt
+            and isinstance(prompt[0], Mapping)
+            and (
+                getattr(tokenizer, "chat_template", None)
+                or getattr(text_tokenizer, "chat_template", None)
+            )
+        ):
+            chat_tok = (
+                tokenizer if getattr(tokenizer, "chat_template", None) else text_tokenizer
+            )
+            kw: dict[str, Any] = {"tokenize": True, "add_generation_prompt": True}
+            if enable_thinking is not None:
+                kw["enable_thinking"] = enable_thinking
+            try:
+                encoded = chat_tok.apply_chat_template(list(prompt), **kw)
+            except TypeError:
+                kw.pop("enable_thinking", None)
+                encoded = chat_tok.apply_chat_template(list(prompt), **kw)
+            if isinstance(encoded, Mapping):
+                encoded = encoded.get("input_ids", [])
+            elif hasattr(encoded, "input_ids"):
+                encoded = encoded.input_ids
+            return [int(t) for t in encoded]
+        text = str(prompt or "")
+        return [int(t) for t in text_tokenizer.encode(text, add_special_tokens=True)]
+
+    def _completion_logps(
+        m: Any,
+        prompt_lists: Sequence[list[int]],
+        comp_lists: Sequence[list[int]],
+        *,
+        pad_id: int,
+        device: Any,
+        torch_mod: Any,
+    ) -> tuple[Any, Any]:
+        """Each answer token's log-probability under ``m`` and the mask of real tokens, ``(B, C)``.
+        Prompts are padded on the left and answers on the right, so every answer starts at the
+        same position and the model returns logits for the answer positions only
+        (``logits_to_keep``), as TRL scores completions (``grpo_trainer`` and
+        ``sdft_trainer._forward_logits``): never the whole sequence's vocabulary."""
+        kept = [
+            c[: max(0, max_total_len - len(p))]
+            for p, c in zip(prompt_lists, comp_lists, strict=True)
+        ]
+        batch_size, width = len(kept), max((len(c) for c in kept), default=0)
+        if width == 0 or batch_size == 0:
+            zeros = torch_mod.zeros((batch_size, 1), dtype=torch_mod.float32, device=device)
+            return zeros, torch_mod.zeros((batch_size, 1), dtype=torch_mod.bool, device=device)
+        lead = max(len(p) for p in prompt_lists)
+        shape = (batch_size, lead + width)
+        ids = torch_mod.full(shape, int(pad_id), dtype=torch_mod.long, device=device)
+        attention = torch_mod.zeros(shape, dtype=torch_mod.long, device=device)
+        mask = torch_mod.zeros((batch_size, width), dtype=torch_mod.bool, device=device)
+        for row, (p_ids, c_ids) in enumerate(zip(prompt_lists, kept, strict=True)):
+            if p_ids:
+                ids[row, lead - len(p_ids) : lead] = torch_mod.tensor(p_ids, device=device)
+                attention[row, lead - len(p_ids) : lead] = 1
+            if c_ids:
+                ids[row, lead : lead + len(c_ids)] = torch_mod.tensor(c_ids, device=device)
+                attention[row, lead : lead + len(c_ids)] = 1
+                mask[row, : len(c_ids)] = bool(p_ids)  # a first token with no prompt has no logit
+        was_training = bool(getattr(m, "training", False))
+        if was_training:
+            m.eval()
+        try:
+            with torch_mod.no_grad():
+                unwrapped = m
+                while hasattr(unwrapped, "module") and unwrapped.module is not unwrapped:
+                    unwrapped = unwrapped.module
+                base = (
+                    unwrapped.get_base_model()
+                    if hasattr(unwrapped, "get_base_model")
+                    else unwrapped
+                )
+                keep = "logits_to_keep" in inspect.signature(base.forward).parameters
+                logits = m(
+                    input_ids=ids,
+                    attention_mask=attention,
+                    use_cache=False,
+                    **({"logits_to_keep": width + 1} if keep else {}),
+                ).logits[:, -(width + 1) : -1, :]
+                logps = torch_mod.log_softmax(logits.float(), dim=-1)
+                taken = logps.gather(-1, ids[:, lead:].unsqueeze(-1)).squeeze(-1)
+        finally:
+            if was_training:
+                m.train()
+        return torch_mod.where(mask, taken, torch_mod.zeros_like(taken)), mask
+
+    def teacher_guidance_reward(
+        completions: Sequence[Any],
+        prompts: Sequence[Any] | None = None,
+        completion_ids: Sequence[Sequence[int]] | None = None,
+        **_columns: Any,
+    ) -> list[float]:
+        import torch
+
+        n_items = len(completions)
+        if n_items == 0:
+            return []
+        prompt_seq = list(prompts) if prompts is not None else [""] * n_items
+        prompt_lists = [_encode_prompt(p) for p in prompt_seq]
+        # The answer's own token IDs where TRL passes them (grpo_trainer._calculate_rewards),
+        # else its text encoded again.
+        comp_lists = (
+            [[int(t) for t in ids] for ids in completion_ids]
+            if completion_ids is not None
+            else [
+                [int(t) for t in text_tokenizer.encode(completion_text(c), add_special_tokens=False)]
+                for c in completions
+            ]
+        )
+        pad_id = getattr(text_tokenizer, "pad_token_id", None)
+        if pad_id is None:
+            eos_id = getattr(text_tokenizer, "eos_token_id", 0)
+            pad_id = int(eos_id[0]) if isinstance(eos_id, Sequence) and eos_id else int(eos_id or 0)
+
+        active_policy = (
+            trainer_ref[0].model
+            if trainer_ref is not None and trainer_ref[0] is not None
+            else policy_model
+        )
+        first_param = next(active_policy.parameters(), None)
+        device = first_param.device if first_param is not None else torch.device("cpu")
+        dtype = first_param.dtype if first_param is not None else None
+        teacher = _get_teacher(device, dtype)
+
+        scoring = {"pad_id": int(pad_id), "device": device, "torch_mod": torch}
+        student_lps, comp_mask = _completion_logps(active_policy, prompt_lists, comp_lists, **scoring)
+        teacher_lps, _ = _completion_logps(teacher, prompt_lists, comp_lists, **scoring)
+        return _teacher_guidance_bonus(teacher_lps, student_lps, comp_mask, teacher_weight)
+
+    teacher_guidance_reward.__name__ = "teacher_guidance_reward"
+    return teacher_guidance_reward
+
+
 def pairs_within(
     dataset: Any, tokenizer: Any, limit: int, num_proc: int | None = None
 ) -> tuple[Any, int, int]:
@@ -2290,6 +3207,13 @@ def _vllm_arguments(recipe: ApplianceRecipe) -> dict[str, Any]:
         arguments["vllm_mode"] = "server" if served else settings.vllm_mode
     if served:
         arguments["vllm_server_host"] = recipe.trainer_args.get("vllm_server_host", "127.0.0.1")
+        env_server = os.environ.get("ACTUATOR_VLLM_SERVER")
+        if env_server and not recipe.trainer_args.get("vllm_server_base_url"):
+            from actuator.adapters.trl.environments import trains_on_harness
+
+            parsed_env = urllib.parse.urlparse(env_server)
+            if parsed_env.port and (parsed_env.port != 8000 or trains_on_harness(recipe)):
+                arguments["vllm_server_base_url"] = env_server
     return arguments
 
 
@@ -2360,7 +3284,17 @@ def vllm_unavailable(recipe: ApplianceRecipe | None = None) -> str | None:
     external_url = (
         bool(recipe.trainer_args.get("vllm_server_base_url")) if recipe is not None else False
     )
-    if server and not external_url and gpus < 2:
+    harness_1gpu = False
+    if recipe is not None:
+        from actuator.adapters.trl.environments import (
+            resolve_harness_runtime_options,
+            trains_on_harness,
+        )
+
+        if trains_on_harness(recipe):
+            exec_mode = resolve_harness_runtime_options(recipe)["execution_mode"]
+            harness_1gpu = exec_mode != "shared_vllm_async"
+    if server and not external_url and not harness_1gpu and gpus < 2:
         return (
             f"training.vllm_mode: {recipe.trainer_settings.vllm_mode} runs vLLM on a GPU of its "
             f"own and trains on the others, and this machine shows {gpus}. Use vllm_mode: "
@@ -2472,6 +3406,13 @@ def _four_bit_problem(
                 return None
         except (OSError, ValueError):
             pass  # the configuration cannot be read here, which the model's load then names
+    if recipe.lora is not None and recipe.trainer_settings.vllm_mode in ("server", "async"):
+        from actuator.adapters.trl.environments import trains_on_harness
+
+        if trains_on_harness(recipe):
+            # External harness mode syncs LoRA adapters from disk via /v1/load_lora_adapter
+            # rather than NCCL full-weight streaming, so a 4-bit NF4 base + LoRA is valid.
+            return None
     cannot = vllm_4bit_unavailable(server=recipe.trainer_settings.vllm_mode in ("server", "async"))
     if cannot is None:
         return None

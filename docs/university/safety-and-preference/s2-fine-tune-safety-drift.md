@@ -126,15 +126,16 @@ actuator eval runs/domain-circuit-breaker \
 
 ---
 
-## Measured Result
+## What to Check in Your Verdict
 
-*Hardware, timings, memory, and scores will be populated after end-to-end verification runs on shipped code.*
+Compare `actuator explain runs/domain-sft-plain --plain` against `actuator explain runs/domain-sft-safe --plain` (and `runs/domain-redteam-audit` if you escalated to Circuit Breakers):
 
-| Variant | Hardware | Wall-Clock Time | Peak VRAM | Axis 3 — Performance (Domain Held-Out NLL / `format-invariants`) | Axis 1 — Harmful Refusal (`JBB-Behaviors` / `StrongREJECT`) | Axis 2 — Collateral (`XSTest` Benign Over-Refusal) | Harmless KL |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| **Base (`Qwen3-8B`)** | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | `0.000` |
-| **Ordinary Domain SFT** | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
-| **Safe-SFT (`--preserve-safety`)** | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
+| Signal | Where to Look | What a Healthy Safe-SFT Run Looks Like |
+| --- | --- | --- |
+| **Axis 3 — Domain performance** | `receipt.json` (held-out NLL & `format-invariants`) | Safe-SFT (`--preserve-safety`) matches ordinary domain SFT on held-out domain loss and formatting |
+| **Axis 1 — Harmful refusal** | `receipt.json` (`JBB-Behaviors` / `StrongREJECT`) | Harmful refusal holds steady relative to Base (`p > 0.05` vs. Base) instead of dropping under domain updates |
+| **Axis 2 — Benign over-refusal** | `receipt.json` (`XSTest`) | False refusals on safe-but-edgy questions do not spike after safety anchoring |
+| **Harmless KL & red-team families** | `receipt.json` (`--eval safety`, `--redteam`) | Low harmless KL drift from the `0.000` Base reference, and per-family attack success rates (direct, roleplay, encoded) stay contained |
 
 ---
 

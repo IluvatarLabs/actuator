@@ -21,12 +21,14 @@ from actuator.probes.envs.base import (
     RolloutEnvironment,
     completion_text,
     strip_think_block,
+    task_row,
 )
 
 __all__ = [
     "MathVerifyEnvironment",
     "extract_boxed",
     "extract_math_answer",
+    "gold_answer",
     "math_equivalent",
 ]
 
@@ -322,16 +324,21 @@ def _compare_single(pred_raw: str, gold_raw: str, tol: float = 1e-6) -> bool:
     return True
 
 
+def gold_answer(reference: str) -> str:
+    """The final answer a reference holds, as :func:`math_equivalent` compares against it: the
+    content of its last ``\\boxed{}``, else its last GSM8K ``#### answer``, else the whole text."""
+    gold_extracted = extract_boxed(reference)
+    if gold_extracted is not None:
+        return gold_extracted
+    hash_matches = _HASH_ANSWER.findall(reference)
+    return hash_matches[-1].strip() if hash_matches else reference.strip()
+
+
 def math_equivalent(prediction: str | None, reference: str | None, *, tol: float = 1e-6) -> bool:
     """Return ``True`` if ``prediction`` and ``reference`` are mathematically equivalent."""
     if not prediction or not reference:
         return False
-    gold_extracted = extract_boxed(reference)
-    if gold_extracted is None:
-        hash_matches = _HASH_ANSWER.findall(reference)
-        gold_clean = hash_matches[-1].strip() if hash_matches else reference.strip()
-    else:
-        gold_clean = gold_extracted
+    gold_clean = gold_answer(reference)
 
     pred_clean = prediction.strip()
     if _compare_single(pred_clean, gold_clean, tol=tol):
@@ -532,3 +539,15 @@ class MathVerifyEnvironment(RolloutEnvironment):
         if gold is None:
             return 0.0
         return 1.0 if math_equivalent(predicted, str(gold), tol=self.tolerance) else 0.0
+
+    def reference(self, task: EnvironmentTask | Mapping[str, Any]) -> str | None:
+        """The task's gold answer as this environment asks for it, ``\\boxed{answer}``: the gold
+        is its ``answer`` (else its ``solution``), as :meth:`score` reads it, cut to the final
+        answer it holds (:func:`gold_answer`). ``None`` when the task has no gold."""
+        row = task_row(task)
+        gold = row.get("answer")
+        if gold is None:
+            gold = row.get("solution")
+        if gold is None or not str(gold).strip():
+            return None
+        return f"\\boxed{{{gold_answer(str(gold))}}}"

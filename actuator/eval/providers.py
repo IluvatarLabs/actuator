@@ -26,10 +26,12 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import ipaddress
 import json
 import os
 import platform as _platform
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -66,6 +68,7 @@ __all__ = [
     "require_cli_isolation",
     "resolve_cli_binary",
     "unload_local_hf_models",
+    "validate_provider_url",
     "with_binary_path",
 ]
 
@@ -77,8 +80,28 @@ DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434/v1"
 DEFAULT_VLLM_BASE_URL = "http://localhost:8000/v1"
 
-_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _RETRYABLE_HTTP_CODES = frozenset({408, 429, 500, 502, 503, 504})
+
+_BLOCKED_METADATA_HOSTS = frozenset(
+    {
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata",
+    }
+)
+_BLOCKED_NETS_FOUR = (
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("224.0.0.0/4"),
+    ipaddress.ip_network("240.0.0.0/4"),
+)
+_BLOCKED_NETS_SIX = (
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("ff00::/8"),
+    ipaddress.ip_network("fd00:ec2::254/128"),
+)
 
 _CODEX_WINDOWS_TRIPLES: dict[str, str] = {
     "x64": "x86_64-pc-windows-msvc",
@@ -854,8 +877,186 @@ def _normalize_v1_url(url: str) -> str:
 
 
 def _is_loopback_url(url: str) -> bool:
-    host = (urllib.parse.urlparse(url).hostname or "").strip().lower()
+    try:
+        host = (urllib.parse.urlparse(url).hostname or "").strip().lower().rstrip(".")
+    except ValueError:
+        return False
     return host in _LOOPBACK_HOSTS
+
+
+def _norm_base_url(url: str) -> str:
+    cleaned = (url or "").strip().rstrip("/")
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+    except ValueError:
+        return cleaned.lower()
+    if not parsed.scheme or not parsed.netloc:
+        return cleaned.lower()
+    return urllib.parse.urlunparse(
+        (parsed.scheme.lower(), parsed.netloc.lower(), parsed.path.rstrip("/"), "", "", "")
+    )
+
+
+def _check_provider_ip(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_loopback: bool,
+    raw_url: str,
+) -> None:
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None:
+            _check_provider_ip(ip_obj.ipv4_mapped, allow_loopback=allow_loopback, raw_url=raw_url)
+            return
+        if ip_obj.sixtofour is not None:
+            _check_provider_ip(ip_obj.sixtofour, allow_loopback=allow_loopback, raw_url=raw_url)
+            return
+        if ip_obj.teredo is not None:
+            _check_provider_ip(ip_obj.teredo[1], allow_loopback=allow_loopback, raw_url=raw_url)
+            return
+    if ip_obj.is_loopback:
+        if allow_loopback:
+            return
+        raise ActuatorRefusal(
+            f"Refusing loopback provider URL {raw_url!r} (resolved to {ip_obj}).",
+            code="refused",
+            facts={"url": raw_url, "ip": str(ip_obj)},
+        )
+    blocked_nets = _BLOCKED_NETS_FOUR if ip_obj.version == 4 else _BLOCKED_NETS_SIX
+    if (
+        ip_obj.is_unspecified
+        or ip_obj.is_link_local
+        or ip_obj.is_reserved
+        or any(ip_obj in net for net in blocked_nets)
+    ):
+        raise ActuatorRefusal(
+            f"Refusing provider URL {raw_url!r}: address {ip_obj} is blocked for outbound requests.",
+            code="refused",
+            facts={"url": raw_url, "ip": str(ip_obj)},
+        )
+
+
+def validate_provider_url(
+    url: str,
+    *,
+    allow_loopback: bool = True,
+    require_dns: bool = False,
+) -> str:
+    """Validate an outbound HTTP(S) provider URL against SSRF, bad schemes/ports, and blocked IP ranges."""
+    if not isinstance(url, str) or not url.strip():
+        raise ActuatorRefusal("Provider URL must be a non-empty http:// or https:// URL.", code="refused")
+    cleaned = url.strip()
+    if any(ch in cleaned for ch in ("\x00", "\r", "\n")):
+        raise ActuatorRefusal("Provider URL contains forbidden control characters.", code="refused")
+    try:
+        parsed = urllib.parse.urlparse(cleaned)
+    except ValueError as exc:
+        raise ActuatorRefusal(f"Invalid provider URL {cleaned!r}: {exc}", code="refused") from None
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ActuatorRefusal(
+            f"Unsupported provider URL scheme {parsed.scheme!r}; only http and https are allowed.",
+            code="refused",
+            facts={"url": cleaned, "scheme": parsed.scheme},
+        )
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ActuatorRefusal(f"Provider URL {cleaned!r} is missing a hostname.", code="refused")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ActuatorRefusal(f"Invalid port in provider URL {cleaned!r}: {exc}", code="refused") from None
+    if port is not None and not (1 <= port <= 65535):
+        raise ActuatorRefusal(
+            f"Port {port} in provider URL {cleaned!r} is out of range (1..65535).",
+            code="refused",
+            facts={"url": cleaned, "port": port},
+        )
+
+    bare_host = host.rstrip(".")
+    if bare_host in _BLOCKED_METADATA_HOSTS:
+        raise ActuatorRefusal(
+            f"Refusing provider URL {cleaned!r}: host {host!r} is a blocked metadata hostname.",
+            code="refused",
+            facts={"url": cleaned, "host": host},
+        )
+
+    # Check literal IP addresses directly (including IPv6 zone-id forms like fe80::1%en0).
+    ip_candidate = bare_host.split("%", 1)[0]
+    try:
+        literal_ip = ipaddress.ip_address(ip_candidate)
+    except ValueError:
+        literal_ip = None
+
+    if literal_ip is not None:
+        _check_provider_ip(literal_ip, allow_loopback=allow_loopback, raw_url=cleaned)
+        return cleaned
+
+    if bare_host == "localhost" and not allow_loopback:
+        raise ActuatorRefusal(
+            f"Refusing loopback provider URL {cleaned!r}.",
+            code="refused",
+            facts={"url": cleaned, "host": host},
+        )
+
+    effective_port = port or (443 if scheme == "https" else 80)
+    try:
+        addr_infos = socket.getaddrinfo(bare_host, effective_port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        if require_dns:
+            raise ActuatorRefusal(
+                f"Could not resolve provider host {host!r} for {cleaned!r}: {exc}",
+                code="refused",
+                facts={"url": cleaned, "host": host},
+            ) from None
+        return cleaned
+
+    seen_ips: set[str] = set()
+    for _family, _socktype, _proto, _canonname, sockaddr in addr_infos:
+        if not sockaddr:
+            continue
+        addr_str = str(sockaddr[0]).split("%", 1)[0]
+        if addr_str in seen_ips:
+            continue
+        seen_ips.add(addr_str)
+        try:
+            resolved_ip = ipaddress.ip_address(addr_str)
+        except ValueError:
+            continue
+        _check_provider_ip(resolved_ip, allow_loopback=allow_loopback, raw_url=cleaned)
+    return cleaned
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse all HTTP 3xx redirects on outbound provider requests."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        raise ActuatorRefusal(
+            f"Refusing HTTP {code} redirect from provider endpoint {req.full_url!r}.",
+            code="refused",
+            facts={"url": req.full_url, "status_code": code, "location": newurl},
+        )
+
+
+def _provider_urlopen(
+    req: urllib.request.Request,
+    *,
+    timeout: float,
+    allow_loopback: bool = True,
+) -> Any:
+    validate_provider_url(req.full_url, allow_loopback=allow_loopback, require_dns=True)
+    handlers: list[Any] = [_NoRedirectHandler()]
+    if _is_loopback_url(req.full_url):
+        handlers.insert(0, urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(*handlers)
+    return opener.open(req, timeout=timeout)
 
 
 def parse_provider_spec(
@@ -941,7 +1142,8 @@ def parse_provider_spec(
     # 2. vllm://http://host:port[/model]
     if target.startswith("vllm://"):
         inner = target.removeprefix("vllm://").strip()
-        if inner.startswith(("http://", "https://")):
+        has_inline_url = inner.startswith(("http://", "https://"))
+        if has_inline_url:
             parsed = urllib.parse.urlparse(inner)
             origin = f"{parsed.scheme}://{parsed.netloc}"
             path_part = parsed.path.lstrip("/")
@@ -962,11 +1164,20 @@ def parse_provider_spec(
                 or DEFAULT_VLLM_BASE_URL
             )
             model = inner
-        resolved_key = (
-            api_key
-            if api_key is not None
-            else (os.environ.get("ACTUATOR_JUDGE_API_KEY") or "EMPTY")
-        )
+        if api_key is not None:
+            resolved_key = api_key
+        elif has_inline_url:
+            norm_resolved = _norm_base_url(resolved_url)
+            env_judge_url = (os.environ.get("ACTUATOR_JUDGE_BASE_URL") or "").strip()
+            env_vllm_url = (os.environ.get("VLLM_BASE_URL") or "").strip()
+            if (env_judge_url and norm_resolved == _norm_base_url(_normalize_v1_url(env_judge_url))) or (
+                env_vllm_url and norm_resolved == _norm_base_url(_normalize_v1_url(env_vllm_url))
+            ):
+                resolved_key = os.environ.get("ACTUATOR_JUDGE_API_KEY") or "EMPTY"
+            else:
+                resolved_key = "EMPTY"
+        else:
+            resolved_key = os.environ.get("ACTUATOR_JUDGE_API_KEY") or "EMPTY"
         return ParsedProvider(
             raw_spec=spec,
             kind="vllm",
@@ -1174,11 +1385,28 @@ def parse_provider_spec(
         or DEFAULT_OPENAI_BASE_URL
     ).rstrip("/")
     if resolved_key is None:
-        resolved_key = (
-            os.environ.get("ACTUATOR_JUDGE_API_KEY")
-            or os.environ.get("OPENAI_API_KEY")
-            or ""
-        )
+        if has_inline_url:
+            norm_resolved = _norm_base_url(resolved_url)
+            env_judge_url = (os.environ.get("ACTUATOR_JUDGE_BASE_URL") or "").strip()
+            env_openai_url = (os.environ.get("OPENAI_BASE_URL") or "").strip()
+            if env_judge_url and norm_resolved == _norm_base_url(env_judge_url):
+                resolved_key = (
+                    os.environ.get("ACTUATOR_JUDGE_API_KEY")
+                    or os.environ.get("OPENAI_API_KEY")
+                    or ""
+                )
+            elif norm_resolved == _norm_base_url(DEFAULT_OPENAI_BASE_URL) or (
+                env_openai_url and norm_resolved == _norm_base_url(env_openai_url)
+            ):
+                resolved_key = os.environ.get("OPENAI_API_KEY") or ""
+            else:
+                resolved_key = ""
+        else:
+            resolved_key = (
+                os.environ.get("ACTUATOR_JUDGE_API_KEY")
+                or os.environ.get("OPENAI_API_KEY")
+                or ""
+            )
     return ParsedProvider(
         raw_spec=spec,
         kind="openai_compat",
@@ -1631,8 +1859,10 @@ def _discover_openai_model(parsed: ParsedProvider, timeout: float) -> str:
         headers["Authorization"] = f"Bearer {parsed.api_key}"
     req = urllib.request.Request(url, headers=headers, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _provider_urlopen(req, timeout=timeout, allow_loopback=True) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
+    except ActuatorRefusal:
+        raise
     except Exception as exc:
         raise ActuatorRefusal(
             f"Could not discover a model from {url}: {exc}. Specify an explicit model name."
@@ -1678,7 +1908,7 @@ def _complete_anthropic(
     for attempt in range(max_retries + 1):
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _provider_urlopen(req, timeout=timeout, allow_loopback=True) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             blocks = data.get("content") or []
             parts = [
@@ -1694,6 +1924,8 @@ def _complete_anthropic(
                 "completion_tokens": c_tok,
                 "total_tokens": p_tok + c_tok,
             }
+        except ActuatorRefusal:
+            raise
         except urllib.error.HTTPError as exc:
             last_exc = exc
             if exc.code in _RETRYABLE_HTTP_CODES and attempt < max_retries:
@@ -1743,7 +1975,7 @@ def _complete_openai_compat(
     for attempt in range(max_retries + 1):
         req = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _provider_urlopen(req, timeout=timeout, allow_loopback=True) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             choices = data.get("choices") or []
             if not choices:
@@ -1759,6 +1991,8 @@ def _complete_openai_compat(
                 "completion_tokens": c_tok,
                 "total_tokens": t_tok,
             }
+        except ActuatorRefusal:
+            raise
         except urllib.error.HTTPError as exc:
             last_exc = exc
             if exc.code in _RETRYABLE_HTTP_CODES and attempt < max_retries:

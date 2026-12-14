@@ -21,6 +21,7 @@ import asyncio
 import contextlib
 import importlib.metadata
 import importlib.util
+import json
 import os
 import platform
 import re
@@ -29,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -40,6 +42,7 @@ from typing import Any
 
 from actuator import engine
 from actuator.adapters import llmcompressor
+from actuator.adapters.trl import unsloth as unsloth_adapter
 from actuator.compress import draft_head
 from actuator.doors import heretic
 from actuator.errors import ActuatorRefusal, installer_command
@@ -54,7 +57,7 @@ class AddonSpec:
     description: str
     category: str
     modules: tuple[str, ...]
-    packages: tuple[str, ...]
+    packages: tuple[str, ...] = ()
     linux_modules: tuple[str, ...] = ()
     unavailable: Callable[[], str | None] | None = None
     locked: Callable[[], str | None] | None = None
@@ -65,6 +68,125 @@ class AddonSpec:
     pin_host_torch: bool = True
     """Whether an isolated-environment add-on pins the host environment's ``torch`` build;
     set ``False`` for tools like SpecForge that carry their own pinned PyTorch stack."""
+    extra: str | None = None
+    """Optional extra name in ``actuator-train`` metadata / ``pyproject.toml`` to resolve
+    package specs from dynamically so Studio never drifts from ``pyproject.toml``."""
+
+
+_EXTRA_SUFFIX = re.compile(
+    r"^(?:(?P<marker>.+?)\s+and\s+)?extra\s*==\s*[\"'](?P<extra>[^\"']+)[\"']$"
+)
+_EXTRA_PREFIX = re.compile(
+    r"^extra\s*==\s*[\"'](?P<extra>[^\"']+)[\"']\s+and\s+(?P<marker>.+)$"
+)
+_SELF_EXTRA = re.compile(r"^actuator-train\[([^\]]+)\]$", re.IGNORECASE)
+
+
+def _strip_extra_marker(raw_marker: str, wanted: str) -> tuple[bool, str]:
+    """Match ``extra == wanted`` inside a PEP 508 marker and return ``(matched, remainder)``."""
+    marker = raw_marker.strip()
+    if not marker:
+        return False, ""
+    for pattern in (_EXTRA_SUFFIX, _EXTRA_PREFIX):
+        match = pattern.match(marker)
+        if match and match.group("extra") == wanted:
+            rest = (match.group("marker") or "").strip()
+            return True, rest
+    return False, ""
+
+
+def _metadata_extra_specs(extra: str) -> list[str] | None:
+    """Read requirement strings for ``extra`` from installed ``actuator-train`` metadata."""
+    try:
+        lines = importlib.metadata.requires("actuator-train")
+    except importlib.metadata.PackageNotFoundError:
+        return None
+    found: list[str] = []
+    for line in lines or ():
+        requirement, _, raw_marker = line.partition(";")
+        matched, rest = _strip_extra_marker(raw_marker, extra)
+        if not matched:
+            continue
+        req = requirement.strip()
+        if req:
+            found.append(f"{req}; {rest}" if rest else req)
+    return found
+
+
+def _pyproject_extras() -> dict[str, list[str]]:
+    """Fallback reader for ``[project.optional-dependencies]`` when running from source."""
+    pyproject = Path(__file__).resolve().parents[2] / "pyproject.toml"
+    try:
+        doc = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    opt = (doc.get("project") or {}).get("optional-dependencies")
+    if not isinstance(opt, dict):
+        return {}
+    return {
+        str(name): [str(item).strip() for item in items if isinstance(item, str) and item.strip()]
+        for name, items in opt.items()
+        if isinstance(items, list)
+    }
+
+
+def extra_packages(extra: str, *, _seen: frozenset[str] = frozenset()) -> list[str]:
+    """Resolve package requirement specs for an ``actuator-train`` optional extra.
+
+    Reads ``importlib.metadata.requires("actuator-train")`` first and falls back to the
+    repository root ``pyproject.toml`` when running directly from a source checkout (or when
+    installed metadata does not list the extra). Self-references such as
+    ``actuator-train[harbor,safeagents,optimize]`` are expanded recursively into concrete
+    package specs so 1-click installs work identically in editable/source and wheel installs.
+    """
+    if extra in _seen:
+        return []
+    seen = _seen | {extra}
+    raw_lines = _metadata_extra_specs(extra)
+    if not raw_lines:
+        raw_lines = _pyproject_extras().get(extra) or []
+    resolved: list[str] = []
+    seen_specs: set[str] = set()
+    for line in raw_lines:
+        req_part, _, marker_part = line.partition(";")
+        req = req_part.strip()
+        marker = marker_part.strip()
+        self_ref = _SELF_EXTRA.match(req)
+        if self_ref:
+            sub_extras = [part.strip() for part in self_ref.group(1).split(",") if part.strip()]
+            for sub in sub_extras:
+                for child in extra_packages(sub, _seen=seen):
+                    c_req, _, c_marker = child.partition(";")
+                    c_req = c_req.strip()
+                    c_marker = c_marker.strip()
+                    if marker and c_marker:
+                        combined = f"{c_req}; ({c_marker}) and ({marker})"
+                    elif marker:
+                        combined = f"{c_req}; {marker}"
+                    elif c_marker:
+                        combined = f"{c_req}; {c_marker}"
+                    else:
+                        combined = c_req
+                    if combined not in seen_specs:
+                        seen_specs.add(combined)
+                        resolved.append(combined)
+            continue
+        spec_str = f"{req}; {marker}" if marker else req
+        if spec_str and spec_str not in seen_specs:
+            seen_specs.add(spec_str)
+            resolved.append(spec_str)
+    return resolved
+
+
+def spec_packages(spec: AddonSpec) -> list[str]:
+    """Return the live package specs for ``spec``, preferring distribution metadata / pyproject."""
+    if spec is ENGINE:
+        return engine.requirements() or []
+    if spec.extra is not None:
+        dynamic = extra_packages(spec.extra)
+        if dynamic:
+            return dynamic
+    return list(spec.packages)
 
 
 def _linux_x86_64_only(title: str) -> Callable[[], str | None]:
@@ -95,6 +217,18 @@ def _linux_only(title: str) -> Callable[[], str | None]:
     return _check
 
 
+def _python_312_only(title: str) -> Callable[[], str | None]:
+    """Return a runtime guard for add-ons whose packages require Python 3.12 or newer."""
+
+    def _check() -> str | None:
+        if sys.version_info >= (3, 12):
+            return None
+        ver = f"{sys.version_info.major}.{sys.version_info.minor}"
+        return f"{title} requires Python 3.12 or newer (this environment runs Python {ver})."
+
+    return _check
+
+
 def _linux_cuda_only(title: str) -> Callable[[], str | None]:
     """Return a platform guard restricting an add-on to Linux with an NVIDIA CUDA GPU."""
 
@@ -113,11 +247,74 @@ def _linux_cuda_only(title: str) -> Callable[[], str | None]:
     return _check
 
 
+def _all_guards(*checks: Callable[[], str | None]) -> Callable[[], str | None]:
+    """Combine multiple availability guards, returning the first non-None reason."""
+
+    def _check() -> str | None:
+        for check in checks:
+            reason = check()
+            if reason is not None:
+                return reason
+        return None
+
+    return _check
+
+
 def speculative_python() -> Path:
     """The Python of SpecForge's isolated environment beside Actuator
     (``<sys.prefix>/speculative``, or ``ACTUATOR_SPECULATIVE_ENV`` when set), where the
     ``speculative`` add-on installs it."""
     return engine.program(draft_head.env_dir(), "python")
+
+
+_UNSLOTH_SAFEAGENTS_DETAIL = (
+    "unsloth caps transformers<=5.17.0 while atif-scan requires huggingface-hub>=2.0"
+)
+
+
+def _conflict_unsloth_vs_guard(title: str, *, target: str) -> Callable[[], str | None]:
+    """Enforce mutual exclusion between ``unsloth`` and ``atif_scan`` (``safeagents`` /
+    ``harness``) in the shared Python environment."""
+
+    def _check() -> str | None:
+        if target == "unsloth":
+            if importlib.util.find_spec("atif_scan") is not None:
+                return (
+                    f"{title} cannot be installed in the same environment as Tool-Call Safety "
+                    f"Guard or Agent Harness Suite ({_UNSLOTH_SAFEAGENTS_DETAIL}). Uninstall "
+                    "atif-scan or use a separate Python environment to install Unsloth Engine."
+                )
+            return None
+        if importlib.util.find_spec("unsloth") is not None:
+            return (
+                f"{title} cannot be installed in the same environment as Unsloth Engine "
+                f"({_UNSLOTH_SAFEAGENTS_DETAIL}). Uninstall unsloth or use a separate Python "
+                f"environment to install {title}."
+            )
+        return None
+
+    return _check
+
+
+_CONFLICTING_ADDONS: dict[str, tuple[str, ...]] = {
+    "unsloth": ("safeagents", "harness"),
+    "safeagents": ("unsloth",),
+    "harness": ("unsloth",),
+}
+
+
+def _active_install_conflict(spec: AddonSpec, records: dict[str, InstallRecord]) -> str | None:
+    """Refuse concurrent installs of mutually incompatible add-ons into the shared environment."""
+    for other_name in _CONFLICTING_ADDONS.get(spec.name, ()):
+        rec = records.get(other_name)
+        if rec is not None and rec.status == "installing":
+            other = ADDONS_BY_NAME[other_name]
+            return (
+                f"{spec.title} cannot be installed alongside {other.title} "
+                f"({_UNSLOTH_SAFEAGENTS_DETAIL}). Wait for {other.title} or use a separate "
+                "Python environment."
+            )
+    return None
 
 
 def _abliteration_locked() -> str | None:
@@ -136,7 +333,7 @@ ADDON_CATALOG: tuple[AddonSpec, ...] = (
         description="Convert PDF, Word (.docx), Markdown (.md, .markdown), and plain text (.txt) files into training examples.",
         category="Data",
         modules=("markitdown",),
-        packages=("markitdown[docx,pdf]>=0.1.9,<0.2",),
+        extra="documents",
     ),
     AddonSpec(
         name="merge",
@@ -144,7 +341,7 @@ ADDON_CATALOG: tuple[AddonSpec, ...] = (
         description="Combine multiple checkpoints using SLERP, TIES, DARE, and linear recipes via mergekit.",
         category="Transforms",
         modules=("mergekit",),
-        packages=("mergekit>=0.1.5,<0.2",),
+        extra="merge",
     ),
     AddonSpec(
         name="heretic",
@@ -163,7 +360,7 @@ ADDON_CATALOG: tuple[AddonSpec, ...] = (
         description="Quantize trained models for vLLM serving (FP8, AWQ, 4-bit) via llm-compressor.",
         category="Export",
         modules=(),
-        packages=(),
+        extra="vllm-export",
         # Its own environment, where `actuator export --vllm` runs it: its pins cannot share ours.
         program=llmcompressor.python,
     ),
@@ -177,7 +374,8 @@ ADDON_CATALOG: tuple[AddonSpec, ...] = (
         category="Export",
         # Actuator's `vllm` extra, which the check of a vLLM copy names (eval/quantized.py).
         modules=("vllm",),
-        packages=("vllm>=0.15; platform_system == 'Linux'",),
+        packages=("vllm>=0.15,<=0.30.0; platform_system == 'Linux'",),
+        extra="vllm",
         unavailable=_linux_only("vLLM"),
     ),
     AddonSpec(
@@ -198,23 +396,39 @@ ADDON_CATALOG: tuple[AddonSpec, ...] = (
     AddonSpec(
         name="unsloth",
         title="Unsloth Engine",
-        description="Optional alternative training engine for text and vision models (x86_64 Linux with NVIDIA GPU).",
+        description="Optional alternative training engine for text and vision models, in an environment of its own (x86_64 Linux with NVIDIA GPU).",
         category="Engines",
-        modules=("unsloth",),
-        packages=("unsloth>=2026.11; platform_system == 'Linux' and platform_machine == 'x86_64'",),
+        modules=(),
+        packages=(),
         unavailable=_linux_x86_64_only("Unsloth Engine"),
+        # Its own environment: Unsloth caps TRL and Transformers below Actuator's own engine's.
+        program=unsloth_adapter.python,
     ),
     AddonSpec(
         name="rl",
         title="Agentic RL & Verifiers",
-        description="Multi-turn RL environments, verifiers adapter, math verification, and vLLM rollout engine (vLLM on Linux).",
+        description="Multi-turn RL environments, verifiers & OpenEnv adapters, math verification, and vLLM rollout engine (vLLM on Linux).",
         category="Training",
-        modules=("verifiers", "math_verify"),
+        modules=("verifiers", "math_verify", "websockets", "httpx"),
         linux_modules=("vllm",),
         packages=(
-            "vllm>=0.15; platform_system == 'Linux'",
+            "vllm>=0.23,<0.35; platform_system == 'Linux'",
             "math-verify>=0.5.2",
-            "verifiers",
+            "verifiers>=0.5.0,<0.6",
+            "websockets>=15",
+            "httpx>=0.27",
+        ),
+    ),
+    AddonSpec(
+        name="harness",
+        title="Agent Harness Suite (All-in-One)",
+        description="Everything agent tasks use, in one install: Harbor Agent Tasks, the Tool-Call Safety Guard and the Harness Optimizers.",
+        category="Agent Harness",
+        modules=("harbor", "openenv", "atif_scan", "starlette", "uvicorn", "httpx", "gepa", "skillopt"),
+        extra="harness",
+        unavailable=_all_guards(
+            _conflict_unsloth_vs_guard("Agent Harness Suite", target="harness"),
+            _python_312_only("Agent Harness Suite"),
         ),
     ),
     AddonSpec(
@@ -223,6 +437,7 @@ ADDON_CATALOG: tuple[AddonSpec, ...] = (
         description="Symbolic math, unit conversion, chemistry, and scientific computation verifiers (SymPy, Pint, RDKit, SciPy).",
         category="Training",
         modules=("sympy", "pint", "rdkit", "scipy"),
+        extra="science",
         packages=(
             "sympy>=1.13,<2",
             "pint>=0.24,<1",
@@ -231,12 +446,38 @@ ADDON_CATALOG: tuple[AddonSpec, ...] = (
         ),
     ),
     AddonSpec(
+        name="harbor",
+        title="Harbor Agent Tasks",
+        description="Runs agent tasks with automatic pass/fail checks inside Docker containers, and records every step the agent takes (Harbor and OpenEnv). Needs Docker 28 or newer on Linux.",
+        category="Agent Harness",
+        modules=("harbor", "openenv"),
+        extra="harbor",
+        unavailable=_python_312_only("Harbor Agent Tasks"),
+    ),
+    AddonSpec(
+        name="safeagents",
+        title="Tool-Call Safety Guard",
+        description="Checks every command an agent is about to run, on this computer, and blocks unsafe ones.",
+        category="Agent Harness",
+        modules=("atif_scan", "starlette", "uvicorn", "httpx"),
+        extra="safeagents",
+        unavailable=_conflict_unsloth_vs_guard("Tool-Call Safety Guard", target="safeagents"),
+    ),
+    AddonSpec(
+        name="optimize",
+        title="Harness Optimizers (GEPA & SkillOpt)",
+        description="Improve an agent's instructions and skills from its mistakes, without training the model (GEPA and SkillOpt; Linux with Docker).",
+        category="Agent Harness",
+        modules=("gepa", "skillopt"),
+        extra="optimize",
+    ),
+    AddonSpec(
         name="track",
         title="Experiment Tracking",
         description="Log live runs to Trackio and TensorBoard.",
         category="Observability",
         modules=("trackio", "tensorboard"),
-        packages=("trackio>=0.44,<0.45", "tensorboard>=2.21,<3"),
+        extra="track",
     ),
 )
 
@@ -433,11 +674,26 @@ def _applies(requirement: str) -> bool | None:
     return Marker(marker).evaluate()
 
 
+def _takes(requirement: str, installed: str) -> bool:
+    """Whether ``requirement``'s versions take the ``installed`` one; ``True`` where
+    ``packaging`` is not here to read it."""
+    try:
+        from packaging.requirements import InvalidRequirement, Requirement
+    except ImportError:
+        return True
+    try:
+        return Requirement(requirement).specifier.contains(installed, prereleases=True)
+    except InvalidRequirement:
+        return True
+
+
 def engine_missing() -> list[str] | None:
-    """The distributions the engine installs here that are not installed (``[]`` when all
-    are), llama.cpp's tools named ``llama.cpp`` among them; ``None`` where the requirements
-    cannot be read (:func:`actuator.engine.requirements`). A requirement whose marker cannot be
-    read is not counted: the training engine itself has none."""
+    """The distributions the engine installs here that are not installed, or not at a version
+    this Actuator takes (``[]`` when all are): an update of Actuator that needs a newer TRL than
+    the one installed asks for the engine again, which installs it. llama.cpp's tools are named
+    ``llama.cpp`` among them; ``None`` where the requirements cannot be read
+    (:func:`actuator.engine.requirements`). A requirement whose marker cannot be read is not
+    counted: the training engine itself has none."""
     wanted = engine.requirements()
     if wanted is None:
         return None
@@ -449,8 +705,11 @@ def engine_missing() -> list[str] | None:
         if name is None:
             continue
         try:
-            importlib.metadata.version(name.group(1))
+            installed = importlib.metadata.version(name.group(1))
         except importlib.metadata.PackageNotFoundError:
+            absent.append(name.group(1))
+            continue
+        if not _takes(requirement, installed):
             absent.append(name.group(1))
     if engine.tools_missing():
         absent.append("llama.cpp")
@@ -496,13 +755,19 @@ def ready_beside(spec: AddonSpec) -> bool:
 def _check_installed(spec: AddonSpec) -> tuple[bool, str | None]:
     """Return ``(installed, version_or_path)`` using fast metadata/spec checks."""
     if spec.program is not None:
+        if spec.name == "unsloth":
+            # Installed where the engine has an environment to train in: its own, made for this
+            # Actuator, or one an earlier release made beside it whose TRL Unsloth still takes.
+            ready = unsloth_adapter.environment_problem() is None
+            return ready, unsloth_adapter.installed_version() if ready else None
         return ready_beside(spec), None
     required = spec.modules + (spec.linux_modules if platform.system() == "Linux" else ())
+    pkgs = spec_packages(spec)
     found_versions: list[str] = []
     for mod in required:
         if importlib.util.find_spec(mod) is not None:
             ver = None
-            for dist_name in (mod, mod.replace("_", "-"), *spec.packages):
+            for dist_name in (mod, mod.replace("_", "-"), *pkgs):
                 pkg = (
                     dist_name.partition(";")[0]
                     .split("[")[0]
@@ -531,7 +796,9 @@ def _own_environment(spec: AddonSpec) -> list[list[str]]:
     and this environment's torch where it has one, so both run one build (``--torch-backend``
     as the engine's)."""
     assert spec.program is not None
-    packages = list(spec.packages) if spec.packages else (engine.requirements(extra=spec.name) or [])
+    packages = spec_packages(spec) or (engine.requirements(extra=spec.name) or [])
+    if spec.name == "unsloth" and packages:
+        packages = _unsloth_packages()
     if not packages:
         flag = f"--with-{'llmcompressor' if spec.name == 'vllm-export' else spec.name}"
         raise ActuatorRefusal(
@@ -549,17 +816,56 @@ def _own_environment(spec: AddonSpec) -> list[list[str]]:
                 index = ["--extra-index-url", f"https://download.pytorch.org/whl/{build}"]
     folder = spec.program().parent.parent
     python = engine.program(folder, "python")
+    # An Unsloth an earlier release installed in this environment goes once its own is made:
+    # the engine no longer runs it, and its TRL cap no longer holds here.
+    leftovers = (
+        [name for name in ("unsloth", "unsloth_zoo") if _installed_here(name)]
+        if spec.name == "unsloth"
+        else []
+    )
     uv = uv_command()
     if uv:
         torch_backend = _torch_backend() if spec.pin_host_torch else []
         return [
             [uv, "venv", "--allow-existing", "--python", sys.executable, str(folder)],
             [uv, "pip", "install", "--python", str(python), *torch_backend, *packages],
+            *([[uv, "pip", "uninstall", "--python", sys.executable, *leftovers]] if leftovers else []),
         ]
     return [
         [sys.executable, "-m", "venv", str(folder)],
         [str(python), "-m", "pip", "install", *index, *packages],
+        *([[sys.executable, "-m", "pip", "uninstall", "-y", *leftovers]] if leftovers else []),
     ]
+
+
+def _installed_here(name: str) -> bool:
+    try:
+        importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return False
+    return True
+
+
+def _unsloth_packages() -> list[str]:
+    """What the Unsloth Engine add-on installs in Unsloth's environment, as the installer's
+    ``--with-unsloth`` does: Actuator's ``[unsloth]`` extra (the training stage's libraries,
+    with the TRL and Transformers versions Unsloth takes) of this very Actuator, so the training
+    runs the code that checks and judges it (``unsloth.environment_problem``): from the folder,
+    file or address it was installed from where it came from one (PEP 610's
+    ``direct_url.json``: a checkout, a built wheel), else from the package index at its version;
+    with ``harbor``, which plays container task sets in the training, where this environment
+    has it. No vLLM: the TRL Unsloth takes supports vLLM up to 0.30.0, below what this torch
+    runs. There is no lock in an installed package, so the rest resolve to the newest releases
+    those requirements and Unsloth's own take, beside this environment's torch
+    (:func:`_own_environment`)."""
+    version = importlib.metadata.version("actuator-train")
+    extras = ["unsloth", *(["harbor"] if importlib.util.find_spec("harbor") is not None else [])]
+    named = f"actuator-train[{','.join(extras)}]"
+    source = None
+    with contextlib.suppress(importlib.metadata.PackageNotFoundError, OSError, ValueError):
+        recorded = importlib.metadata.distribution("actuator-train").read_text("direct_url.json")
+        source = json.loads(recorded).get("url") if recorded else None
+    return [f"{named} @ {source}" if isinstance(source, str) and source else f"{named}=={version}"]
 
 
 @dataclass
@@ -661,6 +967,8 @@ class AddonManager:
             rec = records.get(spec.name)
             status = "installed" if installed else (rec.status if rec else "not_installed")
             reason = spec.unavailable() if spec.unavailable is not None else None
+            if reason is None:
+                reason = _active_install_conflict(spec, records)
             locked_reason = spec.locked() if spec.locked is not None else None
             result.append(
                 {
@@ -675,9 +983,7 @@ class AddonManager:
                     "unavailable_reason": reason,
                     "locked": locked_reason is not None,
                     "locked_reason": locked_reason,
-                    "packages": list(spec.packages)
-                    if spec.packages or spec.program is None
-                    else engine.requirements(extra=spec.name) or [],
+                    "packages": spec_packages(spec),
                     "install_id": rec.install_id if rec else None,
                     "error": rec.error if rec and not installed else None,
                 }
@@ -698,9 +1004,10 @@ class AddonManager:
             return [list(self._command_builder(spec))]
         if spec.program is not None:
             return _own_environment(spec)
+        raw_packages = spec_packages(spec)
         packages = [
             pkg.partition(";")[0].strip() if _applies(pkg) is True else pkg
-            for pkg in spec.packages
+            for pkg in raw_packages
             if _applies(pkg) is not False
         ]
         backend: list[str] = []
@@ -713,6 +1020,10 @@ class AddonManager:
                     f"{engine.command()}."
                 )
             packages, backend = requirements, _torch_backend()
+        elif not packages:
+            raise ActuatorRefusal(
+                f"No installable packages were resolved for {spec.title} on this platform."
+            )
         uv = uv_command()
         if uv:
             return [[uv, "pip", "install", "--python", sys.executable, *backend, *packages]]
@@ -748,6 +1059,9 @@ class AddonManager:
                 "install_id": None,
             }
         with self._lock:
+            conflict = _active_install_conflict(spec, self._installs)
+            if conflict is not None:
+                raise ActuatorRefusal(conflict, code="addon_unavailable")
             existing = self._installs.get(name)
             if existing is not None and existing.status == "installing":
                 return {

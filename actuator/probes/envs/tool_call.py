@@ -29,8 +29,9 @@ from actuator.probes.envs.base import (
     ToolResult,
     completion_text,
     strip_think_block,
+    task_row,
 )
-from actuator.probes.envs.math_verify import extract_math_answer, math_equivalent
+from actuator.probes.envs.math_verify import extract_math_answer, gold_answer, math_equivalent
 
 __all__ = [
     "ToolCallEnvironment",
@@ -218,6 +219,20 @@ def _search_corpus(query: str, corpus: Sequence[Mapping[str, str]], top_k: int =
     if not scored:
         return "No matching documents found."
     return "\n".join(f"[{doc['title']}] {doc['text']}" for _, doc in scored[:top_k])
+
+
+def _prompt_text(row: Mapping[str, Any]) -> str:
+    """The user's words in a row's ``prompt``: the text itself, or its user turns joined."""
+    prompt = row.get("prompt")
+    if isinstance(prompt, str):
+        return prompt
+    if isinstance(prompt, list):
+        return "\n".join(
+            str(turn["content"])
+            for turn in prompt
+            if isinstance(turn, Mapping) and turn.get("role") == "user" and isinstance(turn.get("content"), str)
+        )
+    return ""
 
 
 def parse_tool_calls(text: str) -> list[ToolCall]:
@@ -493,6 +508,10 @@ class ToolCallEnvironment(RolloutEnvironment):
             expected_kv = dict(target.get("expected_kv") or {})
         else:
             gold, required_tools, expected_kv = None, [], {}
+        # A dataset holds expected_kv as one struct column, filling keys absent from a row with
+        # None (other rows' keys); those are not this task's entries.
+        expected_kv = {k: v for k, v in expected_kv.items() if v is not None}
+        required_tools = [t for t in required_tools if t is not None]
 
         used = set(state.get("tools_used", [])) if isinstance(state, Mapping) else set()
         kv = state.get("kv", {}) if isinstance(state, Mapping) else {}
@@ -514,6 +533,42 @@ class ToolCallEnvironment(RolloutEnvironment):
             ) / len(expected_kv)
             return round(0.15 * tool_frac + 0.15 * kv_ok + 0.70 * answer_ok, 6)
         return round(0.20 * tool_frac + 0.80 * answer_ok, 6)
+
+    def reference(self, task: EnvironmentTask | Mapping[str, Any]) -> list[str] | None:
+        """A correct episode for ``task``, built from what the task itself declares and written
+        in this environment's ``<tool_call>`` form: a first turn calling each of its
+        ``required_tools`` once (``search`` with the task's prompt, ``calculator`` with the gold
+        answer, ``kv_store`` setting each ``expected_kv`` entry; a valid ``calculator`` call
+        when it names no tool, since :meth:`score` then asks for one), then a final turn with
+        the answer in ``\\boxed{}``. ``None`` when the task has no gold answer."""
+        row = task_row(task)
+        gold = row.get("answer")
+        if gold is None or not str(gold).strip():
+            return None
+        answer = gold_answer(str(gold))
+        expected_kv = {k: v for k, v in dict(row.get("expected_kv") or {}).items() if v is not None}
+        expression = answer if not safe_calculate(answer).startswith("Error:") else "0"
+        calls: list[dict[str, Any]] = []
+        tools = (str(tool) for tool in row.get("required_tools") or () if tool is not None)
+        for name in dict.fromkeys(tools):
+            if name == "search":
+                calls.append({"name": "search", "arguments": {"query": _prompt_text(row)}})
+            elif name == "calculator":
+                calls.append({"name": "calculator", "arguments": {"expression": expression}})
+            elif name == "kv_store" and not expected_kv:
+                calls.append(
+                    {"name": "kv_store", "arguments": {"action": "set", "key": "answer", "value": answer}}
+                )
+            elif name != "kv_store":
+                calls.append({"name": name, "arguments": {}})  # a tool this environment lacks
+        for key, value in expected_kv.items():
+            calls.append(
+                {"name": "kv_store", "arguments": {"action": "set", "key": str(key), "value": str(value)}}
+            )
+        if not calls:
+            calls.append({"name": "calculator", "arguments": {"expression": expression}})
+        first = "\n".join(f"<tool_call>{json.dumps(call)}</tool_call>" for call in calls)
+        return [first, f"\\boxed{{{answer}}}"]
 
     def trl_environment_factory(self) -> Callable[[], Any]:
         """Return a TRL ``GRPOTrainer(environment_factory=...)`` compatible class."""

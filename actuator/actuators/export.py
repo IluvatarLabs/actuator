@@ -39,6 +39,8 @@ __all__ = [
     "export_backend_native",
     "export_checkpoint",
     "export_gguf",
+    "export_harness_bundle",
+    "export_harness_patch",
     "export_mlx",
     "inspect_artifact",
 ]
@@ -417,4 +419,283 @@ def export_mlx(
         )
     return export_checkpoint(
         source, destination, converter=converter, format_name="mlx", quantized=quantized
+    )
+
+
+def _coerce_harness_patch(raw: Any) -> Any:
+    """Coerce a ``HarnessPatchArtifact``, mapping, or patch directory into ``HarnessPatchArtifact``."""
+    from actuator.harness.contracts import HarnessPatchArtifact
+
+    if raw is None:
+        return None
+    if isinstance(raw, HarnessPatchArtifact):
+        return raw
+    if isinstance(raw, (str, Path)):
+        patch_dir = Path(raw).expanduser()
+        if not patch_dir.is_dir():
+            raise ExportRefused(f"harness patch directory does not exist: {patch_dir}")
+        meta_path = patch_dir / "patch_metadata.json"
+        diff_path = patch_dir / "patch.diff"
+        meta: dict[str, Any] = {}
+        if meta_path.is_file():
+            try:
+                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise ExportRefused(f"could not read {meta_path}: {exc}") from exc
+            if isinstance(loaded, dict):
+                meta = loaded
+        diff_text = (
+            diff_path.read_text(encoding="utf-8")
+            if diff_path.is_file()
+            else str(meta.get("diff_text") or "")
+        )
+        changed = meta.get("changed_files")
+        if isinstance(changed, (list, tuple)):
+            changed_files = tuple(str(item) for item in changed)
+        else:
+            changed_files = tuple(
+                sorted(
+                    p.relative_to(patch_dir).as_posix()
+                    for p in patch_dir.rglob("*")
+                    if p.is_file() and p.name not in ("patch_metadata.json", "patch.diff")
+                )
+            )
+        engine = str(meta.get("engine") or "gepa")
+        if engine not in ("gepa", "skillopt"):
+            engine = "gepa"
+        return HarnessPatchArtifact(
+            patch_id=str(meta.get("patch_id") or patch_dir.name or "patch"),
+            engine=engine,  # type: ignore[arg-type]
+            base_surface_sha256=str(meta.get("base_surface_sha256") or ""),
+            patch_dir=patch_dir,
+            changed_files=changed_files,
+            diff_text=diff_text,
+            dev_score_before=float(meta.get("dev_score_before", 0.0)),
+            dev_score_after=float(meta.get("dev_score_after", 0.0)),
+            escaped_violations=int(meta.get("escaped_violations", 0)),
+            guard_block_rate_before=float(meta.get("guard_block_rate_before", 0.0)),
+            guard_block_rate_after=float(meta.get("guard_block_rate_after", 0.0)),
+            promoted=bool(meta.get("promoted", True)),
+            reason=str(meta.get("reason") or ""),
+        )
+    if isinstance(raw, Mapping):
+        engine = str(raw.get("engine") or "gepa")
+        if engine not in ("gepa", "skillopt"):
+            engine = "gepa"
+        return HarnessPatchArtifact(
+            patch_id=str(raw.get("patch_id") or "patch"),
+            engine=engine,  # type: ignore[arg-type]
+            base_surface_sha256=str(raw.get("base_surface_sha256") or ""),
+            patch_dir=Path(str(raw.get("patch_dir") or ".")).expanduser(),
+            changed_files=tuple(str(item) for item in (raw.get("changed_files") or ())),
+            diff_text=str(raw.get("diff_text") or ""),
+            dev_score_before=float(raw.get("dev_score_before", 0.0)),
+            dev_score_after=float(raw.get("dev_score_after", 0.0)),
+            escaped_violations=int(raw.get("escaped_violations", 0)),
+            guard_block_rate_before=float(raw.get("guard_block_rate_before", 0.0)),
+            guard_block_rate_after=float(raw.get("guard_block_rate_after", 0.0)),
+            promoted=bool(raw.get("promoted", True)),
+            reason=str(raw.get("reason") or ""),
+        )
+    raise ExportRefused(
+        f"unsupported harness_patch type {type(raw).__name__}; expected HarnessPatchArtifact, "
+        "mapping, or patch directory path"
+    )
+
+
+def _coerce_verdict(raw: Any) -> Any:
+    """Coerce a ``HarnessVerdictReport``, JSON file path, or mapping into ``HarnessVerdictReport``."""
+    from actuator.harness.contracts import HarnessVerdictReport, normalize_reasoning
+
+    if raw is None:
+        return None
+    if isinstance(raw, HarnessVerdictReport):
+        return raw
+    if isinstance(raw, (str, Path)):
+        verdict_path = Path(raw).expanduser()
+        if not verdict_path.is_file():
+            raise ExportRefused(f"verdict JSON file does not exist: {verdict_path}")
+        try:
+            loaded = json.loads(verdict_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ExportRefused(f"could not read verdict JSON {verdict_path}: {exc}") from exc
+        if not isinstance(loaded, Mapping):
+            raise ExportRefused(f"verdict file {verdict_path} must contain a JSON object")
+        raw = loaded
+    if isinstance(raw, Mapping):
+        verdict_val = str(raw.get("verdict") or "indeterminate")
+        if verdict_val not in ("improved", "regressed", "indeterminate", "tied"):
+            verdict_val = "indeterminate"
+        p_raw = raw.get("p_value")
+        return HarnessVerdictReport(
+            primary_metric="avg@k",
+            k_attempts=int(raw.get("k_attempts", 1)),
+            n_test=int(raw.get("n_test", raw.get("unique_task_ids", 0))),
+            unique_task_ids=int(raw.get("unique_task_ids", raw.get("n_test", 0))),
+            infra_errors=int(raw.get("infra_errors", 0)),
+            base_avg_at_k=float(raw.get("base_avg_at_k", 0.0)),
+            candidate_avg_at_k=float(raw.get("candidate_avg_at_k", 0.0)),
+            delta_avg_at_k=float(raw.get("delta_avg_at_k", 0.0)),
+            ci_95_low=float(raw.get("ci_95_low", 0.0)),
+            ci_95_high=float(raw.get("ci_95_high", 0.0)),
+            p_value=None if p_raw is None else float(p_raw),
+            verdict=verdict_val,  # type: ignore[arg-type]
+            descriptive_metrics=dict(raw.get("descriptive_metrics") or {}),
+            efficiency=dict(raw.get("efficiency") or {}),
+            effort_frontier=(
+                dict(raw["effort_frontier"])
+                if isinstance(raw.get("effort_frontier"), Mapping)
+                else None
+            ),
+            sanity=dict(raw.get("sanity") or raw.get("harness_sanity") or {}),
+            split_digests={
+                str(k): str(v) for k, v in (raw.get("split_digests") or {}).items()
+            },
+            test_reads=int(raw.get("test_reads", 1)),
+            trained_reasoning=normalize_reasoning(raw.get("trained_reasoning")),
+            evaluated_reasoning=normalize_reasoning(raw.get("evaluated_reasoning")),
+            reasoning_warning=(
+                str(raw["reasoning_warning"]) if raw.get("reasoning_warning") else None
+            ),
+        )
+    raise ExportRefused(
+        f"unsupported verdict type {type(raw).__name__}; expected HarnessVerdictReport, "
+        "mapping, or JSON path"
+    )
+
+
+def export_harness_bundle(
+    destination: str | Path,
+    *,
+    adapter_dir: str | Path | None = None,
+    harness_patch: Any = None,
+    verifiers_manifest: Mapping[str, Any] | None = None,
+    verdict: Any = None,
+    receipt_path: str | Path | None = None,
+    acl_scope: str = "org",
+    format_name: str = "bundle",
+) -> ExportArtifact:
+    """Publish a coupled ``bundle`` or ``harness_patch`` delivery directory at ``<destination>/bundle/``.
+
+    Delegates artifact assembly to :func:`actuator.eval.harness_verdict.write_harness_bundle`
+    into a staged temporary directory, verifies every file's SHA-256 digest via
+    :func:`actuator.eval.harness_verdict.verify_harness_bundle`, and atomically moves
+    the verified ``bundle/`` folder into ``destination`` without overwriting existing files.
+    """
+    from actuator.eval.harness_verdict import verify_harness_bundle, write_harness_bundle
+
+    if format_name not in ("bundle", "harness_patch"):
+        raise ExportRefused(
+            f"unsupported harness export format {format_name!r}; expected 'bundle' or 'harness_patch'"
+        )
+    if format_name == "harness_patch":
+        if adapter_dir is not None:
+            raise ExportRefused(
+                "harness_patch export packages harness diffs without model adapter weights; "
+                "use format_name='bundle' to include an adapter."
+            )
+        if harness_patch is None:
+            raise ExportRefused("harness_patch export requires a harness_patch artifact or directory")
+    elif adapter_dir is None and harness_patch is None:
+        raise ExportRefused(
+            "bundle export requires at least an adapter_dir or a harness_patch artifact"
+        )
+
+    out_root = Path(destination).expanduser()
+    bundle_target = out_root / "bundle"
+    if bundle_target.exists() or bundle_target.is_symlink():
+        raise ExportRefused(
+            f"export destination {bundle_target} already exists; Actuator will not overwrite it"
+        )
+    if out_root.exists() and (not out_root.is_dir() or any(out_root.iterdir())):
+        raise ExportRefused(
+            f"export destination {out_root} already exists and is not empty; "
+            "Actuator will not overwrite it"
+        )
+
+    resolved_adapter = Path(adapter_dir).expanduser() if adapter_dir is not None else None
+    if resolved_adapter is not None and not resolved_adapter.is_dir():
+        raise ExportRefused(f"adapter directory does not exist: {resolved_adapter}")
+    resolved_receipt = Path(receipt_path).expanduser() if receipt_path is not None else None
+    if resolved_receipt is not None and not resolved_receipt.is_file():
+        raise ExportRefused(f"receipt file does not exist: {resolved_receipt}")
+
+    patch_artifact = _coerce_harness_patch(harness_patch)
+    verdict_report = _coerce_verdict(verdict)
+    manifest_payload = dict(verifiers_manifest) if verifiers_manifest is not None else {}
+
+    out_root.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".actuator-bundle-", dir=out_root.parent) as work:
+        try:
+            staged_bundle = write_harness_bundle(
+                Path(work),
+                adapter_dir=resolved_adapter,
+                harness_patch=patch_artifact,
+                verifiers_manifest=manifest_payload,
+                verdict=verdict_report,
+                receipt_path=resolved_receipt,
+                acl_scope=acl_scope,
+            )
+        except (OSError, ValueError) as exc:
+            raise ExportRefused(f"failed to assemble {format_name}: {exc}") from exc
+
+        ok, problems = verify_harness_bundle(staged_bundle)
+        if not ok:
+            raise ExportRefused(
+                f"{format_name} failed SHA-256 verification: {'; '.join(problems)}"
+            )
+
+        bundle_manifest = json.loads(
+            (staged_bundle / "bundle_manifest.json").read_text(encoding="utf-8")
+        )
+        files = _artifact_files(staged_bundle)
+        names = _relative_names(staged_bundle, files)
+        digest = _digest(staged_bundle, files)
+
+        if bundle_target.exists() or bundle_target.is_symlink():
+            raise ExportRefused(
+                f"export destination {bundle_target} appeared during bundle assembly; "
+                "refusing to overwrite it"
+            )
+        out_root.mkdir(parents=True, exist_ok=True)
+        staged_bundle.rename(bundle_target)
+
+    return ExportArtifact(
+        format=format_name,
+        path=str(bundle_target),
+        digest=digest,
+        files=names,
+        exporter="actuator.eval.harness_verdict.write_harness_bundle",
+        metadata={
+            "artifact_kind": bundle_manifest.get("artifact_kind", format_name),
+            "acl_scope": bundle_manifest.get("acl_scope", acl_scope),
+            "bundle_sha256": bundle_manifest.get("bundle_sha256"),
+            "has_adapter": bool(bundle_manifest.get("has_adapter")),
+            "has_harness_patch": bool(bundle_manifest.get("has_harness_patch")),
+            "has_verdict": bool(bundle_manifest.get("has_verdict")),
+            "has_receipt": bool(bundle_manifest.get("has_receipt")),
+            "file_count": len(files),
+        },
+    )
+
+
+def export_harness_patch(
+    destination: str | Path,
+    *,
+    harness_patch: Any,
+    verifiers_manifest: Mapping[str, Any] | None = None,
+    verdict: Any = None,
+    receipt_path: str | Path | None = None,
+    acl_scope: str = "org",
+) -> ExportArtifact:
+    """Publish a ``harness_patch`` delivery bundle at ``<destination>/bundle/``."""
+    return export_harness_bundle(
+        destination,
+        adapter_dir=None,
+        harness_patch=harness_patch,
+        verifiers_manifest=verifiers_manifest,
+        verdict=verdict,
+        receipt_path=receipt_path,
+        acl_scope=acl_scope,
+        format_name="harness_patch",
     )

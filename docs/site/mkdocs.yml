@@ -32,18 +32,42 @@ nav:
   - Recipes: docs/recipes.md
   - Reinforcement Learning: docs/rl.md
   - Evolution Strategies: docs/es.md
+  - Agent Harnesses: docs/harness.md
   - Modular Compression: docs/compress.md
   - Export & Transform: docs/export.md
-  - University (Safety & Preference):
-      - Overview: docs/university/safety-and-preference/index.md
-      - Values & Arete Spotlight: docs/university/safety-and-preference/s1-values-arete.md
-      - Fine-Tune Safety Drift: docs/university/safety-and-preference/s2-fine-tune-safety-drift.md
-      - Surgical Refusal Control: docs/university/safety-and-preference/s3-surgical-refusal-control.md
-      - Company Policy Alignment: docs/university/safety-and-preference/s4-company-policy.md
-      - Catching Gamed RL Rewards: docs/university/safety-and-preference/s5-catch-gamed-reward.md
-      - Choosing a Preference Method: docs/university/safety-and-preference/p1-preference-methods.md
-      - Thumbs Up/Down with KTO: docs/university/safety-and-preference/p2-thumbs-up-kto.md
-      - Character Training: docs/university/safety-and-preference/p3-character-training.md
+  - Actuator University:
+      - Hub: docs/university/index.md
+      - General Post-Training & Data:
+          - Overview: docs/university/general/index.md
+          - Documents to Private Expert: docs/university/general/g1-documents-to-private-expert.md
+          - Calibrated Decision Model: docs/university/general/g2-calibrated-decision-model.md
+          - Exact JSON from PDFs: docs/university/general/g3-exact-json-from-pdfs.md
+          - Shrink Your Agent Traces: docs/university/general/g4-shrink-your-agent-traces.md
+          - House Style SFT Then DPO: docs/university/general/g5-house-style-then-dpo.md
+          - System Prompt Distillation: docs/university/general/g6-system-prompt-distillation.md
+          - Train Your Own Judge: docs/university/general/g7-train-your-own-judge.md
+          - Migrate from OpenAI Fine-Tuning: docs/university/general/g8-migrate-from-openai-finetuning.md
+          - Which Method Fits My Data: docs/university/general/g9-which-method-fits-my-data.md
+          - What My Computer Can Train: docs/university/general/g10-what-my-computer-can-train.md
+      - Scientific AI & Life Sciences:
+          - Overview: docs/university/life-sciences/index.md
+          - Lab Protocols Assistant: docs/university/life-sciences/l1-lab-protocols-assistant.md
+          - Literature Q&A & Citations: docs/university/life-sciences/l2-literature-qa-citations.md
+          - Hypothesis Tests by RL: docs/university/life-sciences/l3-hypothesis-tests-rl.md
+          - Chemistry with RDKit RL: docs/university/life-sciences/l4-chemistry-rdkit-rl.md
+          - Biomedical Decision Model: docs/university/life-sciences/l5-biomedical-decision-model.md
+          - Pathology Vision Q&A: docs/university/life-sciences/l6-pathology-vision-qa.md
+          - Assay Variant Ranking: docs/university/life-sciences/l7-assay-variant-ranking.md
+      - Safety, Values & Preference:
+          - Overview: docs/university/safety-and-preference/index.md
+          - Values & Arete Spotlight: docs/university/safety-and-preference/s1-values-arete.md
+          - Fine-Tune Safety Drift: docs/university/safety-and-preference/s2-fine-tune-safety-drift.md
+          - Surgical Refusal Control: docs/university/safety-and-preference/s3-surgical-refusal-control.md
+          - Company Policy Alignment: docs/university/safety-and-preference/s4-company-policy.md
+          - Catching Gamed RL Rewards: docs/university/safety-and-preference/s5-catch-gamed-reward.md
+          - Choosing a Preference Method: docs/university/safety-and-preference/p1-preference-methods.md
+          - Thumbs Up/Down with KTO: docs/university/safety-and-preference/p2-thumbs-up-kto.md
+          - Character Training: docs/university/safety-and-preference/p3-character-training.md
   - Desktop & Web UI: docs/desktop.md
   - Python SDK & API: docs/python-sdk.md
   - Reference Hub: docs/usage.md
@@ -61,8 +85,29 @@ exclude_docs: |
   !/docs/recipes.md
   !/docs/rl.md
   !/docs/es.md
+  !/docs/harness.md
   !/docs/compress.md
   !/docs/export.md
+  !/docs/university/index.md
+  !/docs/university/general/index.md
+  !/docs/university/general/g1-documents-to-private-expert.md
+  !/docs/university/general/g2-calibrated-decision-model.md
+  !/docs/university/general/g3-exact-json-from-pdfs.md
+  !/docs/university/general/g4-shrink-your-agent-traces.md
+  !/docs/university/general/g5-house-style-then-dpo.md
+  !/docs/university/general/g6-system-prompt-distillation.md
+  !/docs/university/general/g7-train-your-own-judge.md
+  !/docs/university/general/g8-migrate-from-openai-finetuning.md
+  !/docs/university/general/g9-which-method-fits-my-data.md
+  !/docs/university/general/g10-what-my-computer-can-train.md
+  !/docs/university/life-sciences/index.md
+  !/docs/university/life-sciences/l1-lab-protocols-assistant.md
+  !/docs/university/life-sciences/l2-literature-qa-citations.md
+  !/docs/university/life-sciences/l3-hypothesis-tests-rl.md
+  !/docs/university/life-sciences/l4-chemistry-rdkit-rl.md
+  !/docs/university/life-sciences/l5-biomedical-decision-model.md
+  !/docs/university/life-sciences/l6-pathology-vision-qa.md
+  !/docs/university/life-sciences/l7-assay-variant-ranking.md
   !/docs/university/safety-and-preference/index.md
   !/docs/university/safety-and-preference/s1-values-arete.md
   !/docs/university/safety-and-preference/s2-fine-tune-safety-drift.md

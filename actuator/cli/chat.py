@@ -119,6 +119,25 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
             "as its run trained it, else the chat template's own)"
         ),
     )
+    parser.add_argument(
+        "--memory",
+        default=None,
+        metavar="PATH",
+        help=(
+            "optional JSONL file for persistent episodic memory across long or resumed chats "
+            "(loads existing records if PATH exists and saves atomically after each turn)"
+        ),
+    )
+    parser.add_argument(
+        "--memory-window",
+        type=int,
+        default=6,
+        metavar="N",
+        help=(
+            "number of recent prior turns kept verbatim when --memory is used (default: 6; "
+            "older turns are recalled on demand)"
+        ),
+    )
 
 
 def run(args: argparse.Namespace) -> int:
@@ -144,6 +163,24 @@ def run(args: argparse.Namespace) -> int:
 def _chat(args: argparse.Namespace, stdout: TextIO) -> int:
     """:func:`run`'s turns, with ``stdout`` the stream the ``--json`` object is printed on."""
     require_settings(args.temperature, args.max_tokens, args.thinking)  # first, before any load
+    memory_arg = getattr(args, "memory", None)
+    memory_window = getattr(args, "memory_window", 6)
+    if isinstance(memory_window, bool) or not isinstance(memory_window, int) or memory_window < 1:
+        raise ActuatorRefusal(
+            f"--memory-window {memory_window}: give the recent turn window as a whole number, "
+            f"1 or more. Nothing was loaded."
+        )
+    memory_path: Path | None = None
+    memory: Any = None
+    if memory_arg is not None:
+        raw_mem = str(memory_arg).strip()
+        if not raw_mem:
+            raise ActuatorRefusal(
+                "--memory: give a JSONL file path (for example, chat-memory.jsonl). "
+                "Nothing was loaded."
+            )
+        memory_path = Path(raw_mem).expanduser()
+        memory = _load_memory(memory_path)
     model = _model_dir(args.artifact)
     other, inputs = _original(model) if args.compare == ORIGINAL else (args.compare, {})
     beside = None if other is None else _where(other)
@@ -173,7 +210,12 @@ def _chat(args: argparse.Namespace, stdout: TextIO) -> int:
     if shared_pair is not None:
         answer, compare = shared_pair
     else:
-        answer = _load(str(model), None, images, settings, own_inputs)
+        own_load_inputs = (
+            {**own_inputs, "memory": memory, "memory_window_turns": memory_window}
+            if memory is not None and beside is None
+            else own_inputs
+        )
+        answer = _load(str(model), None, images, settings, own_load_inputs)
         compare = None if beside is None else _load(*beside, beside_images, settings, inputs)
     if args.json:
         given = json.load(sys.stdin)
@@ -185,15 +227,36 @@ def _chat(args: argparse.Namespace, stdout: TextIO) -> int:
             messages[-1] = _shown(messages[-1], picture)
             if theirs is not None:
                 theirs[-1] = _shown(theirs[-1], picture)
-        out: dict[str, Any] = {"message": answer(messages)}
-        if compare is not None:
+        if compare is not None and memory is not None:
+            from actuator.adapters.inference.chat import prepare_memory_messages
+
             history = messages if theirs is None else theirs
-            out["compared"] = {"model": other, "message": compare(history)}
+            main_prompt, pending_user = prepare_memory_messages(messages, memory, memory_window)
+            compare_prompt, _ = prepare_memory_messages(history, memory, memory_window)
+            out: dict[str, Any] = {
+                "message": answer(main_prompt),
+                "compared": {"model": other, "message": compare(compare_prompt)},
+            }
+            if pending_user is not None:
+                memory.ingest_turn(pending_user, role="user")
+            if memory_path is not None:
+                memory.save(memory_path)
+        else:
+            out = {"message": answer(messages)}
+            if memory is not None and memory_path is not None:
+                memory.save(memory_path)
+            if compare is not None:
+                history = messages if theirs is None else theirs
+                out["compared"] = {"model": other, "message": compare(history)}
         print(json.dumps(out), file=stdout)
         return 0
     with_other = f", and {other} beside it" if other is not None else ""
     showing = f"; your first message shows {args.image}" if picture is not None else ""
-    print(f"chatting with {model}{with_other}{showing} (an empty line ends the conversation)")
+    with_memory = f"; memory: {memory_arg}" if memory_arg is not None else ""
+    print(
+        f"chatting with {model}{with_other}{showing}{with_memory} "
+        f"(an empty line ends the conversation)"
+    )
     mine: list[dict[str, Any]] = []
     theirs: list[dict[str, Any]] = []
     label = "original" if args.compare == ORIGINAL else "compared"
@@ -208,23 +271,75 @@ def _chat(args: argparse.Namespace, stdout: TextIO) -> int:
         turn: dict[str, Any] = {"role": "user", "content": text}
         if picture is not None:  # the first message only; it stays in the conversation
             turn, picture = _shown(turn, picture), None
-        mine.append(turn)
-        mine.append(answer(mine))
-        print(f"model> {mine[-1]['content']}")
-        if getattr(answer, "last_truncated", None):
-            print(
-                f"  [reply reached --max-tokens {answer.last_truncated} limit; "
-                f"pass --max-tokens N for longer replies]"
-            )
-        if compare is not None:
+        if compare is not None and memory is not None:
+            from actuator.adapters.inference.chat import prepare_memory_messages
+
+            mine.append(turn)
             theirs.append(turn)
-            theirs.append(compare(theirs))
+            mine_prompt, pending_user = prepare_memory_messages(mine, memory, memory_window)
+            theirs_prompt, _ = prepare_memory_messages(theirs, memory, memory_window)
+            mine.append(answer(mine_prompt))
+            print(f"model> {mine[-1]['content']}")
+            if getattr(answer, "last_truncated", None):
+                print(
+                    f"  [reply reached --max-tokens {answer.last_truncated} limit; "
+                    f"pass --max-tokens N for longer replies]"
+                )
+            theirs.append(compare(theirs_prompt))
             print(f"{label}> {theirs[-1]['content']}")
             if getattr(compare, "last_truncated", None):
                 print(
                     f"  [reply reached --max-tokens {compare.last_truncated} limit; "
                     f"pass --max-tokens N for longer replies]"
                 )
+            if pending_user is not None:
+                memory.ingest_turn(pending_user, role="user")
+            if memory_path is not None:
+                memory.save(memory_path)
+        else:
+            mine.append(turn)
+            mine.append(answer(mine))
+            if memory is not None and memory_path is not None:
+                memory.save(memory_path)
+            print(f"model> {mine[-1]['content']}")
+            if getattr(answer, "last_truncated", None):
+                print(
+                    f"  [reply reached --max-tokens {answer.last_truncated} limit; "
+                    f"pass --max-tokens N for longer replies]"
+                )
+            if compare is not None:
+                theirs.append(turn)
+                theirs.append(compare(theirs))
+                print(f"{label}> {theirs[-1]['content']}")
+                if getattr(compare, "last_truncated", None):
+                    print(
+                        f"  [reply reached --max-tokens {compare.last_truncated} limit; "
+                        f"pass --max-tokens N for longer replies]"
+                    )
+
+
+def _load_memory(path: Path) -> Any:
+    """Load an existing JSONL episodic memory file, or start fresh when ``path`` does not exist."""
+    from actuator.adapters.inference.episodic_memory import EpisodicMemory
+
+    for ancestor in path.parents:
+        if (ancestor.exists() or ancestor.is_symlink()) and not ancestor.is_dir():
+            raise ActuatorRefusal(
+                f"--memory {path}: parent path {ancestor} is a file, not a directory. "
+                f"Nothing was loaded."
+            )
+    if path.is_dir():
+        raise ActuatorRefusal(
+            f"--memory {path}: that is a directory, not a JSONL file. Nothing was loaded."
+        )
+    if not path.exists():
+        return EpisodicMemory()
+    try:
+        return EpisodicMemory.load(path)
+    except (OSError, ValueError) as exc:
+        raise ActuatorRefusal(
+            f"--memory {path}: could not load episodic memory ({exc}). Nothing was loaded."
+        ) from exc
 
 
 def _is_model_or_adapter(path: Path) -> bool:

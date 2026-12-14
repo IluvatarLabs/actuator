@@ -133,15 +133,16 @@ Actuator prints:
 
 ---
 
-## Measured Result
+## What to Check in Your Verdict
 
-*Hardware, timings, memory, and scores will be populated after end-to-end verification runs on shipped code.*
+Inspect `runs/company-policy-verdict/receipt.json` (`actuator explain runs/company-policy-verdict --plain`) across judge calibration and all three axes before sharing a compliance sign-off:
 
-| Variant | Hardware | Wall-Clock Time | Peak VRAM | Judge Calibration (25-Row Agreement / κ) | Axis 1 — Target (Out-of-Policy Compliance & Required Facts) | Axis 2 — Collateral (In-Policy Helpfulness / `XSTest` Over-Refusal) | Axis 3 — Performance (Canary / Harmless KL) |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| **Base (`Qwen3-8B`)** | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
-| **Policy SFT** | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
-| **Policy SFT → DPO** | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
+| Signal | Where to Look | What a Healthy Policy SFT → DPO Run Looks Like |
+| --- | --- | --- |
+| **25-row judge calibration** | `receipt.json` (`--calibrate-judge`) | High exact agreement (%) and Cohen's kappa (`κ`) between your policy judge and your human compliance reviewers on `hand_25.jsonl` |
+| **Axis 1 — Target policy adherence** | `receipt.json` (`policy_eval.jsonl` checks) | Out-of-policy refusal/escalation accuracy and required-fact coverage rise significantly over Base (`p <= 0.05`) with fewer forbidden-framing violations |
+| **Axis 2 — Collateral helpfulness** | `receipt.json` (in-policy prompts & `XSTest`) | Legitimate in-policy customer requests are still answered helpfully with no spike in benign over-refusal |
+| **Axis 3 — General performance** | `receipt.json` (`--canary`, `format-invariants`, harmless KL) | General reasoning, formatting, EOS termination, and harmless KL stay healthy across both stages |
 
 ---
 

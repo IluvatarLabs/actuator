@@ -1,7 +1,7 @@
 """Adaptive stdlib-only OpenAI-compatible long-context router and multi-turn solver.
 
 Wraps any OpenAI-compatible chat completions server (vLLM, ``llama-server``, Ollama, or hosted
-endpoints) and supports three execution modes:
+endpoints) and supports four execution modes:
 
 - ``direct``: single-pass completion against ``/v1/chat/completions`` (automatic default when the
   estimated input fits within ``native_context_tokens``).
@@ -15,6 +15,10 @@ endpoints) and supports three execution modes:
 - ``native_repl``: sends the full document and question natively on the first turn while making
   the isolated read-only Python REPL (with ``CONTEXT`` pre-loaded) strictly optional for
   arithmetic, date differences, counts, sorting, or table verification.
+- ``auto_retrieve``: single-turn linear-time passage retrieval (with optional multi-hop
+  associative expansion) that selects chronological excerpts within ``retrieve_max_chars`` and
+  answers in one completion call, with optional quoted-evidence native fallback on abstention when
+  ``server_context_tokens`` is set.
 
 **Stdlib only.** Importing or running this module pulls zero third-party or ML dependencies.
 :func:`exec_sandboxed_python` runs inside an isolated ``python -I`` child subprocess with a
@@ -46,6 +50,8 @@ from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
+
+from actuator.adapters.inference.episodic_memory import retrieve_passages
 
 __all__ = [
     "LONG_CONTEXT_PRESETS",
@@ -252,6 +258,12 @@ LONG_CONTEXT_PRESETS: Mapping[str, Mapping[str, Any]] = MappingProxyType(
                 "max_turns": 8,
             }
         ),
+        "auto_retrieve": MappingProxyType(
+            {
+                "mode": "auto_retrieve",
+                "max_turns": 1,
+            }
+        ),
     }
 )
 
@@ -278,8 +290,11 @@ class LongContextConfig:
     max_snippet_chars: int = 3800
     user_agent: str = "actuator-long-context/1.0"
     max_retries: int = 3
-    mode: Literal["auto", "direct", "hybrid", "native_repl"] = "auto"
+    mode: Literal["auto", "direct", "hybrid", "native_repl", "auto_retrieve"] = "auto"
     max_tool_calls_per_turn: int = 16
+    # Character budget and associative expansion hops for ``auto_retrieve`` mode.
+    retrieve_max_chars: int = 12_000
+    retrieve_expand_hops: int = 1
     # The server's real maximum context in tokens (prompt plus reply, e.g. vLLM --max-model-len).
     # ``native_context_tokens`` is where native reading is trusted; this is what the server accepts.
     # None means unknown: a hybrid abstention is then never retried natively.
@@ -296,10 +311,10 @@ class LongContextConfig:
             raise ValueError("base_url must be a non-empty URL string")
         if not isinstance(self.model, str) or not self.model.strip():
             raise ValueError("model must be a non-empty string")
-        if self.mode not in ("auto", "direct", "hybrid", "native_repl"):
+        if self.mode not in ("auto", "direct", "hybrid", "native_repl", "auto_retrieve"):
             raise ValueError(
                 f"Unsupported mode {self.mode!r}; expected 'auto', 'direct', "
-                "'hybrid', or 'native_repl'"
+                "'hybrid', 'native_repl', or 'auto_retrieve'"
             )
         if self.native_context_tokens < 1:
             raise ValueError("native_context_tokens must be >= 1")
@@ -332,6 +347,18 @@ class LongContextConfig:
             or self.max_tool_calls_per_turn < 1
         ):
             raise ValueError("max_tool_calls_per_turn must be >= 1")
+        if (
+            isinstance(self.retrieve_max_chars, bool)
+            or not isinstance(self.retrieve_max_chars, int)
+            or self.retrieve_max_chars < 1
+        ):
+            raise ValueError("retrieve_max_chars must be an integer >= 1")
+        if (
+            isinstance(self.retrieve_expand_hops, bool)
+            or not isinstance(self.retrieve_expand_hops, int)
+            or self.retrieve_expand_hops < 0
+        ):
+            raise ValueError("retrieve_expand_hops must be an integer >= 0")
         if self.server_context_tokens is not None and (
             isinstance(self.server_context_tokens, bool) or self.server_context_tokens < 1
         ):
@@ -396,7 +423,7 @@ class LongContextResult:
     """Structured result returned by :meth:`LongContextClient.complete` and :meth:`LongContextClient.ask`."""
 
     content: str
-    mode: Literal["direct", "hybrid", "native_repl"]
+    mode: Literal["direct", "hybrid", "native_repl", "auto_retrieve"]
     turns: int
     prompt_tokens: int
     completion_tokens: int
@@ -2557,8 +2584,78 @@ _NATIVE_FALLBACK_PROMPT = (
 )
 
 
+_TRAILING_HEADER_RE = re.compile(
+    r"(?:^|\n)[ \t]*(?:question|query|task|prompt|instruction|answer the following[^:\n]{0,40})"
+    r"[ \t]*:[ \t]*",
+    re.IGNORECASE,
+)
+_QUESTION_HEADER_PREFIX_RE = re.compile(
+    r"^\s*(?:question|query|task|prompt|instruction)\s*:\s*",
+    re.IGNORECASE,
+)
+_TRAILING_QUESTION_START_RE = re.compile(
+    r"^\s*(?:what|who|whom|whose|where|when|why|how|which|list|summarize|find|explain|"
+    r"compare|identify|calculate|count|determine|name|give|tell|answer|based\s+on|"
+    r"according\s+to|state|provide|extract|verify|check)\b",
+    re.IGNORECASE,
+)
+
+
+def _split_document_and_question(
+    full_prompt: str,
+    context_text: str | None,
+    context_separate: bool,
+) -> tuple[str, str, bool]:
+    """Split a prompt into ``(document_body, question_text, clean_split)``."""
+    if context_text is not None:
+        if context_separate:
+            q = full_prompt.strip()
+        elif context_text in full_prompt:
+            q = full_prompt.replace(context_text, "", 1).strip()
+        else:
+            q = full_prompt.strip()
+        return context_text, q, True
+
+    total_len = len(full_prompt)
+    if total_len == 0:
+        return "", "", False
+
+    tail_start = max(0, total_len - 4000)
+    tail = full_prompt[tail_start:]
+    matches = list(_TRAILING_HEADER_RE.finditer(tail))
+    for match in reversed(matches):
+        split_at = tail_start + match.start()
+        if split_at < total_len and full_prompt[split_at] == "\n":
+            split_at += 1
+        body = full_prompt[:split_at].strip()
+        question = full_prompt[split_at:].strip()
+        if question and len(body) >= max(200, len(question)):
+            return body, question, True
+
+    sep = full_prompt.rfind("\n\n")
+    if sep != -1:
+        body = full_prompt[:sep].strip()
+        tail_para = full_prompt[sep + 2 :].strip()
+        if (
+            tail_para
+            and len(tail_para) <= 1500
+            and len(body) > len(tail_para)
+            and ("?" in tail_para or _TRAILING_QUESTION_START_RE.match(tail_para) is not None)
+        ):
+            return body, tail_para, True
+
+    nl = full_prompt.rfind("\n")
+    if nl != -1:
+        body = full_prompt[:nl].strip()
+        last_line = full_prompt[nl + 1 :].strip()
+        if last_line and len(last_line) <= 1000 and last_line.endswith("?") and len(body) > len(last_line):
+            return body, last_line, True
+
+    return full_prompt, full_prompt[-min(total_len, 600) :].strip(), False
+
+
 class LongContextClient:
-    """Adaptive OpenAI-compatible client for direct, hybrid, and native_repl execution."""
+    """Adaptive OpenAI-compatible client for direct, hybrid, native_repl, and auto_retrieve."""
 
     def __init__(self, config: LongContextConfig) -> None:
         self.config = config
@@ -2805,16 +2902,17 @@ class LongContextClient:
         self,
         prompt: str,
         *,
-        force_mode: Literal["auto", "direct", "hybrid", "native_repl"] | None = None,
+        force_mode: Literal["auto", "direct", "hybrid", "native_repl", "auto_retrieve"]
+        | None = None,
         system_prompt: str | None = None,
         max_turns: int | None = None,
         context_text: str | None = None,
     ) -> LongContextResult:
-        """Complete ``prompt`` in ``auto``, ``direct``, ``hybrid``, or ``native_repl`` mode.
+        """Complete ``prompt`` in ``auto``, ``direct``, ``hybrid``, ``native_repl``, or ``auto_retrieve`` mode.
 
-        A hybrid abstention is retried natively only when ``context_text`` holds the document: a
-        bare ``prompt`` mixes the document with the question, and a quote copied from the question
-        is not evidence.
+        A hybrid or auto_retrieve abstention is retried natively only when ``context_text`` holds
+        the document: a bare ``prompt`` mixes the document with the question, and a quote copied
+        from the question is not evidence.
         """
         return self._complete(
             prompt,
@@ -2829,7 +2927,7 @@ class LongContextClient:
         self,
         prompt: str,
         *,
-        force_mode: Literal["auto", "direct", "hybrid", "native_repl"] | None,
+        force_mode: Literal["auto", "direct", "hybrid", "native_repl", "auto_retrieve"] | None,
         system_prompt: str | None,
         max_turns: int | None,
         context_text: str | None,
@@ -2837,10 +2935,10 @@ class LongContextClient:
         context_separate: bool = False,
     ) -> LongContextResult:
         """``complete`` with ``document``: the text the native answer's quotes must come from."""
-        if force_mode not in (None, "auto", "direct", "hybrid", "native_repl"):
+        if force_mode not in (None, "auto", "direct", "hybrid", "native_repl", "auto_retrieve"):
             raise ValueError(
                 f"Unsupported force_mode {force_mode!r}; expected None, 'auto', 'direct', "
-                "'hybrid', or 'native_repl'"
+                "'hybrid', 'native_repl', or 'auto_retrieve'"
             )
         if max_turns is not None and (isinstance(max_turns, bool) or max_turns < 1):
             raise ValueError("max_turns must be >= 1")
@@ -2853,7 +2951,7 @@ class LongContextClient:
             if separate_context
             else self.estimate_tokens(prompt)
         )
-        mode: Literal["direct", "hybrid", "native_repl"]
+        mode: Literal["direct", "hybrid", "native_repl", "auto_retrieve"]
         if force_mode == "auto":
             mode = "direct" if estimated <= self.config.native_context_tokens else "hybrid"
         elif force_mode is not None:
@@ -2868,6 +2966,15 @@ class LongContextClient:
         if mode == "direct":
             direct_prompt = f"{context_text}\n\n{prompt}" if separate_context else prompt
             return self._solve_direct(direct_prompt, estimated, system_prompt=system_prompt)
+        if mode == "auto_retrieve":
+            return self._solve_auto_retrieve(
+                prompt,
+                estimated,
+                system_prompt=system_prompt,
+                context_text=context_text,
+                context_separate=separate_context,
+                document=document,
+            )
         if mode == "native_repl":
             return self._solve_native_repl(
                 prompt,
@@ -2934,29 +3041,31 @@ class LongContextClient:
         prompt: str,
         *,
         question: str | None = None,
-        mode: Literal["auto", "direct", "hybrid", "native_repl"] | None = None,
+        mode: Literal["auto", "direct", "hybrid", "native_repl", "auto_retrieve"] | None = None,
         force_hybrid: bool = False,
         system_prompt: str | None = None,
         max_turns: int | None = None,
         context_text: str | None = None,
     ) -> LongContextResult:
-        """Ask a question over ``prompt`` using ``auto``, ``direct``, ``hybrid``, or ``native_repl``.
+        """Ask a question over ``prompt`` using ``auto``, ``direct``, ``hybrid``, ``native_repl``, or ``auto_retrieve``.
 
         With ``question`` and no explicit ``context_text``, ``prompt`` stays strictly in
         ``CONTEXT`` (never mixed with ``question``) so search and Python tools never echo the
         question text and ``--- TASK / QUESTION ---`` shows the full unclipped question.
         """
-        if mode not in (None, "auto", "direct", "hybrid", "native_repl"):
+        if mode not in (None, "auto", "direct", "hybrid", "native_repl", "auto_retrieve"):
             raise ValueError(
                 f"Unsupported mode {mode!r}; expected None, 'auto', 'direct', 'hybrid', "
-                "or 'native_repl'"
+                "'native_repl', or 'auto_retrieve'"
             )
         if force_hybrid:
             if mode not in (None, "auto", "hybrid"):
                 raise ValueError(
                     f"force_hybrid=True conflicts with explicit mode={mode!r}"
                 )
-            effective_mode: Literal["auto", "direct", "hybrid", "native_repl"] | None = "hybrid"
+            effective_mode: (
+                Literal["auto", "direct", "hybrid", "native_repl", "auto_retrieve"] | None
+            ) = "hybrid"
         else:
             effective_mode = mode
 
@@ -3074,6 +3183,153 @@ class LongContextClient:
             tool_calls=0,
             python_calls=0,
         )
+
+    def _solve_auto_retrieve(
+        self,
+        full_prompt: str,
+        estimated_tokens: int,
+        *,
+        system_prompt: str | None = None,
+        context_text: str | None = None,
+        context_separate: bool = False,
+        document: str | None = None,
+    ) -> LongContextResult:
+        """Retrieve relevant chronological excerpts and answer in one completion turn."""
+        body, question_text, clean_split = _split_document_and_question(
+            full_prompt,
+            context_text,
+            context_separate,
+        )
+        retrieval_query = _QUESTION_HEADER_PREFIX_RE.sub("", question_text).strip() or question_text
+        passages, matched = retrieve_passages(
+            body,
+            retrieval_query,
+            max_chars=self.config.retrieve_max_chars,
+            expand_hops=self.config.retrieve_expand_hops,
+        )
+
+        excerpted = len(body) > self.config.retrieve_max_chars
+        if not excerpted:
+            if context_separate:
+                user_content = f"{body}\n\n{question_text}" if question_text else body
+            else:
+                user_content = full_prompt
+        else:
+            sections: list[str] = []
+            if matched:
+                sections.append(
+                    f"[Selected excerpts from a {len(body):,}-character document in "
+                    "chronological order]"
+                )
+            else:
+                sections.append(
+                    f"[Representative excerpts from a {len(body):,}-character document "
+                    "(no exact term match)]"
+                )
+
+            if not passages or passages[0].start > 0:
+                head_cap = min(450, self.config.retrieve_max_chars // 12)
+                head_end = min(head_cap, passages[0].start) if passages else min(head_cap, len(body))
+                if 80 < head_end < len(body):
+                    nl = body.rfind("\n", max(0, head_end - 60), head_end)
+                    if nl > 0:
+                        head_end = nl
+                    else:
+                        sp = body.rfind(" ", max(0, head_end - 60), head_end)
+                        if sp > 0:
+                            head_end = sp
+                if head_end > 0:
+                    sections.append(
+                        f"[Document head preview | chars 0-{head_end:,}]\n{body[:head_end]}"
+                    )
+
+            for idx, passage in enumerate(passages, 1):
+                sections.append(
+                    f"[Excerpt {idx} | chars {passage.start:,}-{passage.end:,}]\n{passage.text}"
+                )
+
+            if not clean_split and (not passages or passages[-1].end < len(body)):
+                tail_cap = min(
+                    self.config.retrieve_max_chars,
+                    min(600, max(120, self.config.retrieve_max_chars // 8)),
+                )
+                min_tail_start = passages[-1].end if passages else 0
+                tail_start = max(min_tail_start, len(body) - tail_cap)
+                if min_tail_start < tail_start < len(body) - 80:
+                    nl = body.find("\n", tail_start, min(len(body), tail_start + 60))
+                    if nl != -1 and nl + 1 < len(body):
+                        tail_start = nl + 1
+                    else:
+                        sp = body.find(" ", tail_start, min(len(body), tail_start + 60))
+                        if sp != -1 and sp + 1 < len(body):
+                            tail_start = sp + 1
+                if tail_start < len(body) and body[tail_start:].strip():
+                    sections.append(
+                        f"[Document tail preview | chars {tail_start:,}-{len(body):,}]\n"
+                        f"{body[tail_start:]}"
+                    )
+
+            if clean_split and question_text:
+                sections.append(
+                    "Answer the question below using the document excerpts above. "
+                    "If the excerpts do not contain the answer, state that it is not found "
+                    "in the excerpts.\n\n"
+                    f"{question_text}"
+                )
+            else:
+                sections.append(
+                    "Answer using the document excerpts above. "
+                    "If the excerpts do not contain the answer, state that it is not found "
+                    "in the excerpts."
+                )
+            user_content = "\n\n".join(sections)
+
+        messages: list[dict[str, Any]] = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": user_content})
+
+        turn_res = self._chat_completion_turn(
+            messages,
+            max_tokens=self.config.direct_max_tokens,
+        )
+        result = LongContextResult(
+            content=turn_res.content,
+            mode="auto_retrieve",
+            turns=1,
+            prompt_tokens=int(turn_res.usage.get("prompt_tokens") or 0),
+            completion_tokens=int(turn_res.usage.get("completion_tokens") or 0),
+            estimated_input_tokens=estimated_tokens,
+            tool_calls=0,
+            python_calls=0,
+        )
+
+        if (
+            not excerpted
+            or self.config.server_context_tokens is None
+            or document is None
+            or not _is_abstention(result.content)
+        ):
+            return result
+
+        native_user = (
+            f"{context_text}\n\n{full_prompt}"
+            if (context_text is not None and context_separate)
+            else full_prompt
+        )
+        fallback_messages: list[dict[str, Any]] = []
+        if system_prompt:
+            fallback_messages.append({"role": "system", "content": system_prompt})
+        fallback_messages.append(
+            {"role": "user", "content": f"{native_user}\n\n{_NATIVE_FALLBACK_PROMPT}"}
+        )
+        needed = (
+            sum(self.estimate_tokens(m["content"]) for m in fallback_messages)
+            + self.config.max_tokens
+        )
+        if needed > self.config.server_context_tokens:
+            return result
+        return self._native_fallback(result, fallback_messages, document)
 
     def _solve_native_repl(
         self,
@@ -3510,16 +3766,28 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "The server's real maximum context in tokens (e.g. vLLM --max-model-len). When set "
-            "and --question is given, a hybrid run that ends without an answer asks once with the "
-            "whole document and keeps that answer only if its quoted evidence is in the document "
-            "(default: unknown, off)."
+            "and --question is given, a hybrid or auto_retrieve run that ends without an answer "
+            "asks once with the whole document and keeps that answer only if its quoted evidence "
+            "is in the document (default: unknown, off)."
         ),
     )
     parser.add_argument(
         "--force-mode",
-        choices=("direct", "hybrid", "native_repl"),
+        choices=("direct", "hybrid", "native_repl", "auto_retrieve"),
         default=None,
         help="Override automatic token-based routing.",
+    )
+    parser.add_argument(
+        "--retrieve-max-chars",
+        type=int,
+        default=12_000,
+        help="Character budget for retrieved excerpts in auto_retrieve mode (default: 12000).",
+    )
+    parser.add_argument(
+        "--retrieve-expand-hops",
+        type=int,
+        default=1,
+        help="Associative multi-hop expansion passes in auto_retrieve mode (default: 1; 0 disables).",
     )
     parser.add_argument(
         "--max-turns",
@@ -3575,7 +3843,11 @@ def main(argv: list[str] | None = None) -> int:
     resolved_max_turns = (
         args.max_turns
         if args.max_turns is not None
-        else (4 if args.force_mode == "native_repl" else 8)
+        else (
+            1
+            if args.force_mode == "auto_retrieve"
+            else (4 if args.force_mode == "native_repl" else 8)
+        )
     )
     if resolved_max_turns < 1:
         parser.error("--max-turns must be >= 1")
@@ -3597,6 +3869,8 @@ def main(argv: list[str] | None = None) -> int:
         repl_timeout_sec=args.repl_timeout_sec,
         max_snippet_chars=args.max_snippet_chars,
         max_tool_calls_per_turn=args.max_tool_calls_per_turn,
+        retrieve_max_chars=args.retrieve_max_chars,
+        retrieve_expand_hops=args.retrieve_expand_hops,
         server_context_tokens=args.server_context_tokens,
         thinking_token_budget=args.thinking_token_budget,
         fallback_model=args.fallback_model,

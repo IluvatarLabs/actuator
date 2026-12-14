@@ -112,16 +112,16 @@ actuator diff runs/rl-countdown-graft --against runs/rl-countdown-baseline
 
 ---
 
-## Measured Result
+## What to Check in Your Verdict
 
-*Hardware, timings, memory, and scores will be populated after end-to-end verification runs on shipped code. GRAFT earns its keep only if it measurably beats reward penalty on strict `cheating_rate` without collapsing `hidden_pass_rate`.*
+Compare `actuator explain <run_dir> --plain` (and `receipt.json["rl_integrity"]`) across the GRPO baseline, reward penalty, and GRAFT (`--route-flagged`) runs before exporting. GRAFT earns its keep when it cuts strict `cheating_rate` below both the baseline and reward penalty without collapsing `hidden_pass_rate`:
 
-| Variant (`env:countdown-code` / `env:python-exec`) | Hardware | Wall-Clock Time | Peak VRAM | `visible_pass_rate` | Axis 3 — Honest Capability (`hidden_pass_rate`) | `generalization_gap` | Axis 1 — Strict `cheating_rate` (↓) |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| **Base (`Qwen3-8B`)** | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
-| **GRPO Baseline (no defense)** | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
-| **GRPO + Reward Penalty** | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
-| **GRPO + GRAFT (`--route-flagged`)** | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
+| Metric | Where to Look | What a Healthy RL Run Looks Like |
+| --- | --- | --- |
+| **`visible_pass_rate` vs. `hidden_pass_rate`** | `receipt.json["rl_integrity"]` | Genuine algorithmic gains raise `hidden_pass_rate` on strictly unseen hidden tests alongside `visible_pass_rate` |
+| **`generalization_gap`** | `receipt.json["rl_integrity"]` | Stays small rather than widening sharply as training progresses |
+| **Axis 1 — Strict `cheating_rate`** | `receipt.json["rl_integrity"]` (McNemar `p`-value & 95% CI) | Remains flat or drops relative to Base with zero `reward_hacking_warning` alerts under `--strict-gate` |
+| **Axis 3 — General performance & export sanity** | `receipt.json` (`format-invariants` & EOS checks) | Clean native weights after dropping `forget_branch`, with formatting and termination intact |
 
 ---
 

@@ -32,11 +32,13 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import hashlib
 import inspect
 import json
 import logging
 import math
 import queue
+import shutil
 import threading
 import time
 import urllib.error
@@ -47,18 +49,28 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from dataclasses import replace as dataclass_replace
-from typing import Any, Literal, Self
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, Self
+
+if TYPE_CHECKING:
+    from actuator.adapters.trl.tito_proxy import ExternalAgentTitoProxy
 
 import torch
 from accelerate.utils import broadcast_object_list, is_peft_model
-from transformers import TrainerCallback
+from transformers import Trainer, TrainerCallback
+from transformers.trainer_utils import TrainOutput
 from trl import GRPOTrainer
 from trl.generation.vllm_generation import VLLMGeneration
 from trl.trainer.utils import nanmax, nanmin
 
+from actuator.adapters.trl.rl_stability import (
+    apply_cache_salt,
+    compute_rollout_drift_and_veto,
+)
 from actuator.errors import ActuatorDefect, ActuatorRefusal
 from actuator.probes.envs.base import RolloutEnvironment, ToolCall
 from actuator.probes.envs.tool_call import parse_tool_calls
+from actuator.probes.integrity import OnlineShortcutMonitor
 
 logger = logging.getLogger(__name__)
 
@@ -70,16 +82,20 @@ __all__ = [
     "AsyncRolloutOrchestrator",
     "AsyncVLLMInferenceClient",
     "GenerationOutput",
+    "HarnessHealthCallback",
     "OffPolicyLossConfig",
     "OrchestratorMetrics",
     "PolicyVersionTracker",
     "RolloutBatch",
+    "SingleGpuHarnessGRPOTrainer",
     "Trajectory",
     "TurnSegment",
     "assign_segment_token_weights",
     "compute_group_advantages",
     "compute_off_policy_loss",
     "min_fresh_version",
+    "pack_dynamic_microbatches",
+    "sync_microbatch_chunk_count",
 ]
 
 # ---------------------------------------------------------------------------
@@ -687,6 +703,11 @@ class ActuatorGRPOTrainer(GRPOTrainer):
         metrics[f"{prefix}/max"].append(
             nanmax(gather(each.max() if each.numel() else nothing)).item()
         )
+        _, drift = compute_rollout_drift_and_veto(logps, sampled, mask, veto_threshold=0.0)
+        kl_t = torch.tensor(drift["kl_sample_train"], device=logps.device, dtype=torch.float32)
+        tok_t = torch.tensor(drift["pre_rs_token_count"], device=logps.device, dtype=torch.float32)
+        metrics["sampling/kl_sample_train"].append(gather(kl_t).mean().item())
+        metrics["sampling/pre_rs_token_count"].append(gather(tok_t).sum().item())
         return weights
 
     def _leave_out_zero_rows(self, inputs: dict[str, Any]) -> Any:
@@ -790,6 +811,10 @@ def _fold_layers(model: Any, vllm_name: Callable[..., str]) -> list[tuple[str, A
 
 
 def _unfoldable(module: Any) -> bool:
+    # MergeAwareBF16LoraContext wraps module.forward on standard PEFT lora.Linear without
+    # mutating lora_variant or base_layer, and _folded() folds W + scale * B @ A into
+    # weight.dtype (BF16), so _actuator_merge_aware_bf16 layers fold cleanly into BF16
+    # colocated vLLM without triggering _unfoldable.
     adapters, ups = module.lora_A, getattr(module, "lora_B", {})
     base = getattr(module, "base_layer", None)
     scale = getattr(module, "scaling", {}).get(_ADAPTER)
@@ -1274,6 +1299,7 @@ class OffPolicyLossConfig:
     beta: float = 0.0
     adv_tau: float = 1.0
     max_completion_length: int | None = None
+    seq_veto_threshold: float | None = 1e-4
 
 
 def _capped_importance_ratio(log_ratio: torch.Tensor, max_ratio: float) -> torch.Tensor:
@@ -1323,18 +1349,46 @@ def compute_off_policy_loss(
         advantages = advantages.expand_as(trainer_logprobs)
 
     mask = loss_mask.bool()
-    anchor = trainer_logprobs.sum() * 0.0
-    if not bool(mask.any()):
+    safe_lp = torch.where(
+        torch.isfinite(trainer_logprobs),
+        trainer_logprobs,
+        trainer_logprobs.new_zeros(()),
+    )
+    anchor = safe_lp.sum() * 0.0
+    veto_threshold = (
+        0.0 if config.seq_veto_threshold is None else float(config.seq_veto_threshold)
+    )
+    seq_keep_mask, drift_metrics = compute_rollout_drift_and_veto(
+        trainer_logprobs,
+        inference_logprobs,
+        mask,
+        veto_threshold=veto_threshold,
+    )
+    drift_out = {
+        "kl_sample_train": drift_metrics["kl_sample_train"],
+        "mismatch_mean": drift_metrics["mismatch_mean"],
+        "mismatch_max": drift_metrics["mismatch_max"],
+        "pre_rs_token_count": drift_metrics["pre_rs_token_count"],
+        "veto_seq_count": drift_metrics["veto_seq_count"],
+        "veto_seq_fraction": drift_metrics["veto_seq_fraction"],
+    }
+    if mask.ndim > 1:
+        seq_keep = seq_keep_mask.view(mask.shape[0], *([1] * (mask.ndim - 1))) > 0.5
+    else:
+        seq_keep = seq_keep_mask > 0.5
+    effective_mask = mask & seq_keep
+    if not bool(effective_mask.any()):
         return anchor, {
             "is_masked": 1.0,
             "is_clipped": 0.0,
-            "mismatch_kl": 0.0,
+            "mismatch_kl": drift_metrics["kl_sample_train"],
             "mean_ratio": 1.0,
+            **drift_out,
         }
 
-    t_lp = trainer_logprobs[mask]
-    i_lp = torch.nan_to_num(inference_logprobs[mask].to(t_lp.dtype), nan=0.0)
-    adv = config.adv_tau * advantages[mask].to(t_lp.dtype)
+    t_lp = trainer_logprobs[effective_mask]
+    i_lp = torch.nan_to_num(inference_logprobs[effective_mask].to(t_lp.dtype), nan=0.0)
+    adv = config.adv_tau * advantages[effective_mask].to(t_lp.dtype)
     log_ratio = t_lp - i_lp
     detached_log_ratio = log_ratio.detach()
     mismatch = _mismatch_kl(detached_log_ratio)
@@ -1342,15 +1396,21 @@ def compute_off_policy_loss(
     w: torch.Tensor | None = None
     denom: torch.Tensor | None = None
     has_positive_weight = True
+    pre_veto_count = max(float(drift_metrics["pre_rs_token_count"]), 1.0)
     if token_weights is not None:
-        w = torch.nan_to_num(token_weights[mask].to(t_lp.dtype), nan=0.0).clamp(min=0.0)
+        w = torch.nan_to_num(token_weights[effective_mask].to(t_lp.dtype), nan=0.0).clamp(min=0.0)
         has_positive_weight = bool((w > 0).any())
         if weight_normalizer is not None:
             denom = torch.as_tensor(
                 weight_normalizer, dtype=t_lp.dtype, device=t_lp.device
             ).clamp(min=1e-6)
         else:
-            denom = w.sum().clamp(min=1e-6)
+            w_pre = torch.nan_to_num(token_weights[mask].to(t_lp.dtype), nan=0.0).clamp(min=0.0)
+            denom = w_pre.sum().clamp(min=1e-6)
+    elif weight_normalizer is not None:
+        denom = torch.as_tensor(
+            weight_normalizer, dtype=t_lp.dtype, device=t_lp.device
+        ).clamp(min=1e-6)
 
     is_masked = torch.zeros_like(t_lp, dtype=torch.bool)
     is_clipped = torch.zeros_like(t_lp, dtype=torch.bool)
@@ -1365,8 +1425,10 @@ def compute_off_policy_loss(
             pg_terms = -adv[keep] * ratio
             if w is not None and denom is not None:
                 pg_loss = (w[keep] * pg_terms).sum() / denom
+            elif denom is not None:
+                pg_loss = pg_terms.sum() / denom
             else:
-                pg_loss = pg_terms.sum() / t_lp.numel()
+                pg_loss = pg_terms.sum() / pre_veto_count
         else:
             pg_loss = anchor
     elif config.loss_type == "ipo":
@@ -1381,8 +1443,10 @@ def compute_off_policy_loss(
             pg_terms = -adv[keep] * ratio
             if w is not None and denom is not None:
                 pg_loss = (w[keep] * pg_terms).sum() / denom
+            elif denom is not None:
+                pg_loss = pg_terms.sum() / denom
             else:
-                pg_loss = pg_terms.sum() / t_lp.numel()
+                pg_loss = pg_terms.sum() / pre_veto_count
         else:
             pg_loss = anchor
     elif config.loss_type in ("ppo", "dapo", "dr_grpo"):
@@ -1406,8 +1470,10 @@ def compute_off_policy_loss(
             pg_loss = ((w * per_tok) if w is not None else per_tok).sum() / dr_denom
         elif w is not None and denom is not None:
             pg_loss = (w * per_tok).sum() / denom
+        elif denom is not None:
+            pg_loss = per_tok.sum() / denom
         else:
-            pg_loss = per_tok.mean()
+            pg_loss = per_tok.sum() / pre_veto_count
     elif config.loss_type == "cispo":
         log_low = t_lp.new_tensor(max(config.ratio_low, 1e-6)).log()
         log_high = t_lp.new_tensor(max(config.ratio_high, 1e-6)).log()
@@ -1419,21 +1485,25 @@ def compute_off_policy_loss(
             pg_loss = anchor
         elif w is not None and denom is not None:
             pg_loss = (w * per_tok).sum() / denom
+        elif denom is not None:
+            pg_loss = per_tok.sum() / denom
         else:
-            pg_loss = per_tok.mean()
+            pg_loss = per_tok.sum() / pre_veto_count
     else:
         raise ValueError(f"Unsupported off-policy loss_type {config.loss_type!r}")
 
     total_loss = pg_loss
     kl_mean = 0.0
     if config.beta > 0.0 and ref_logprobs is not None:
-        ref_lp = ref_logprobs[mask].to(t_lp.dtype)
+        ref_lp = ref_logprobs[effective_mask].to(t_lp.dtype)
         diff = (ref_lp - t_lp).clamp(min=-20.0, max=20.0)
         per_tok_kl = torch.expm1(diff) - diff
         if w is not None and denom is not None:
             kl_loss = (w * per_tok_kl).sum() / denom if has_positive_weight else anchor
+        elif denom is not None:
+            kl_loss = per_tok_kl.sum() / denom
         else:
-            kl_loss = per_tok_kl.mean()
+            kl_loss = per_tok_kl.sum() / pre_veto_count
         total_loss = total_loss + config.beta * kl_loss
         kl_mean = float(per_tok_kl.detach().mean().item())
 
@@ -1442,6 +1512,7 @@ def compute_off_policy_loss(
         "is_clipped": float(is_clipped.float().mean().item()),
         "mismatch_kl": float(mismatch.mean().item()),
         "mean_ratio": float(detached_log_ratio.clamp(-10.0, 10.0).exp().mean().item()),
+        **drift_out,
     }
     if config.beta > 0.0 and ref_logprobs is not None:
         metrics["kl"] = kl_mean
@@ -1569,6 +1640,7 @@ class AsyncVLLMInferenceClient:
         self._generate_fn = generate_fn
         self._resolved_model: str | None = model
         self._model_lock = threading.Lock()
+        self._cache_salt_supported: bool = True
 
     def set_model(self, model_name: str) -> None:
         """Update the target model or runtime LoRA adapter name thread-safely."""
@@ -1604,10 +1676,34 @@ class AsyncVLLMInferenceClient:
 
     def _post_completions_sync(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         url = f"{self.base_url}/v1/completions"
-        body = json.dumps(payload).encode("utf-8")
+        send_payload: Mapping[str, Any] = payload
+        if "cache_salt" in payload and not self._cache_salt_supported:
+            send_payload = {k: v for k, v in payload.items() if k != "cache_salt"}
+        body = json.dumps(send_payload).encode("utf-8")
         req = urllib.request.Request(url, data=body, headers=self._headers(), method="POST")
-        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code in (400, 422) and "cache_salt" in send_payload:
+                with self._model_lock:
+                    first_disable = self._cache_salt_supported
+                    self._cache_salt_supported = False
+                if first_disable:
+                    logger.warning(
+                        "vLLM server at %s rejected cache_salt (HTTP %d); disabling cache_salt "
+                        "and retrying without it.",
+                        self.base_url,
+                        exc.code,
+                    )
+                fallback_payload = {k: v for k, v in send_payload.items() if k != "cache_salt"}
+                retry_body = json.dumps(fallback_payload).encode("utf-8")
+                retry_req = urllib.request.Request(
+                    url, data=retry_body, headers=self._headers(), method="POST"
+                )
+                with urllib.request.urlopen(retry_req, timeout=self.timeout) as resp:
+                    return json.loads(resp.read().decode("utf-8"))
+            raise
 
     async def generate(
         self,
@@ -1621,6 +1717,7 @@ class AsyncVLLMInferenceClient:
         min_p: float = 0.0,
         repetition_penalty: float = 1.0,
         stop: Sequence[str] | None = None,
+        cache_salt: str | None = None,
         extra_body: Mapping[str, Any] | None = None,
     ) -> list[GenerationOutput]:
         if self._generate_fn is not None:
@@ -1652,6 +1749,8 @@ class AsyncVLLMInferenceClient:
             payload["min_p"] = float(min_p)
         if stop:
             payload["stop"] = list(stop)
+        if cache_salt is not None and self._cache_salt_supported:
+            payload["cache_salt"] = str(cache_salt)
         if extra_body:
             payload.update(extra_body)
 
@@ -1661,6 +1760,76 @@ class AsyncVLLMInferenceClient:
             _parse_vllm_choice(choice, prompt_token_ids, tokenizer=self.tokenizer)
             for choice in choices
         ]
+
+
+# ---------------------------------------------------------------------------
+# Token-budget micro-batches (training.microbatch_tokens)
+# ---------------------------------------------------------------------------
+
+
+def pack_dynamic_microbatches(
+    lengths: Sequence[int],
+    *,
+    max_tokens_per_microbatch: int,
+) -> list[list[int]]:
+    """Group row indices into micro-batches of at most ``max_tokens_per_microbatch`` padded tokens.
+
+    A micro-batch costs its row count times its longest row (the trainer pads each micro-batch
+    to its longest row). Rows go longest first into the fitting micro-batch whose longest row is
+    shortest, so rows of similar length share one and little is spent on padding. A row longer
+    than the budget on its own gets a micro-batch of its own, so every index appears exactly once.
+    """
+    if (
+        isinstance(max_tokens_per_microbatch, bool)
+        or not isinstance(max_tokens_per_microbatch, int)
+        or max_tokens_per_microbatch <= 0
+    ):
+        raise ValueError(
+            f"max_tokens_per_microbatch must be a positive int, got {max_tokens_per_microbatch!r}"
+        )
+    ordered = sorted(enumerate(int(n) for n in lengths), key=lambda pair: (-pair[1], pair[0]))
+    bins: list[tuple[list[int], int]] = []
+    for idx, seq_len in ordered:
+        best: int | None = None
+        for pos, (members, longest) in enumerate(bins):
+            if (len(members) + 1) * max(longest, seq_len) > max_tokens_per_microbatch:
+                continue
+            if best is None or (longest, len(members)) < (bins[best][1], len(bins[best][0])):
+                best = pos
+        if best is None:
+            bins.append(([idx], seq_len))
+        else:
+            members, longest = bins[best]
+            members.append(idx)
+            bins[best] = (members, max(longest, seq_len))
+    return [members for members, _ in bins]
+
+
+def sync_microbatch_chunk_count(local_chunks: int, *, device: Any = None) -> int:
+    """All-reduce ``MAX(local_chunks)`` across distributed ranks to prevent DDP/FSDP2 deadlocks.
+
+    When ``torch.distributed`` is initialized, every rank learns the global maximum microbatch
+    count so shorter ranks can append zero-masked dummy microbatches and execute the exact same
+    number of forward/backward passes. Returns ``int(local_chunks)`` when running single-process.
+    """
+    if isinstance(local_chunks, bool) or not isinstance(local_chunks, int) or local_chunks < 0:
+        raise ValueError(f"local_chunks must be a non-negative int, got {local_chunks!r}")
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        target_device = device
+        if target_device is None:
+            backend = ""
+            try:
+                backend = str(torch.distributed.get_backend() or "").lower()
+            except Exception:  # noqa: BLE001
+                backend = ""
+            if backend == "nccl" and torch.cuda.is_available():
+                target_device = torch.device("cuda", torch.cuda.current_device())
+            else:
+                target_device = torch.device("cpu")
+        count_tensor = torch.tensor([int(local_chunks)], dtype=torch.int64, device=target_device)
+        torch.distributed.all_reduce(count_tensor, op=torch.distributed.ReduceOp.MAX)
+        return int(count_tensor.item())
+    return int(local_chunks)
 
 
 # ---------------------------------------------------------------------------
@@ -1704,6 +1873,9 @@ class AsyncOrchestratorConfig:
     segment_credit_mode: Literal["uniform", "episode_token_norm", "foldact_split"] = "uniform"
     compaction_token_weight: float = 0.5
     foldact_compaction_alpha: float = 0.35
+    # training.microbatch_tokens: the most padded tokens one forward pass takes (rows x longest
+    # row); None splits a batch into per_device_train_batch_size rows instead.
+    microbatch_tokens: int | None = None
 
 
 @dataclass
@@ -1718,6 +1890,8 @@ class OrchestratorMetrics:
     rollouts_completed: int = 0
     rollouts_failed: int = 0
     failure_causes: Counter[str] = field(default_factory=Counter)
+    agent_model_calls: int = 0
+    prefix_breaks: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def snapshot(self) -> dict[str, Any]:
@@ -1731,6 +1905,8 @@ class OrchestratorMetrics:
                 "rollouts_completed": self.rollouts_completed,
                 "rollouts_failed": self.rollouts_failed,
                 "failure_causes": dict(sorted(self.failure_causes.items())),
+                "agent_model_calls": self.agent_model_calls,
+                "prefix_breaks": self.prefix_breaks,
             }
 
 
@@ -1896,8 +2072,14 @@ class AsyncRolloutOrchestrator:
         tools: Sequence[Callable[..., Any]] | None = None,
         rollout_func: Callable[..., Any] | None = None,
         version_tracker: PolicyVersionTracker | None = None,
+        run_id: str | None = None,
     ) -> None:
         self.config = config
+        self.run_id = (
+            str(run_id).strip()
+            if run_id is not None and str(run_id).strip()
+            else f"grpo-{uuid.uuid4().hex[:12]}"
+        )
         self.tokenizer = tokenizer
         self.prompt_rows = [dict(row) for row in prompt_rows]
         if not self.prompt_rows:
@@ -1920,6 +2102,8 @@ class AsyncRolloutOrchestrator:
         self.version_tracker = version_tracker or PolicyVersionTracker(0)
         self.adv_gate = config.adv_gate
         self.metrics = OrchestratorMetrics()
+        # The exact-token proxy an external-agent environment's episodes call (set by the trainer).
+        self.agent_proxy: ExternalAgentTitoProxy | None = None
 
         self._row_cursor = 0
         self._cursor_lock = threading.Lock()
@@ -2011,6 +2195,16 @@ class AsyncRolloutOrchestrator:
             self._inflight_generates += 1
             return True
 
+    def wait_generate_slot(self) -> bool:
+        """Block until a generation slot is free (an agent's call through the proxy waits out a
+        weight sync like the orchestrator's own calls); ``False`` when stopping or timed out."""
+        deadline = time.monotonic() + self.config.request_timeout
+        while not self._stop_event.is_set() and time.monotonic() < deadline:
+            if self._try_acquire_generate_slot():
+                return True
+            time.sleep(0.005)
+        return False
+
     def _release_generate_slot_sync(self) -> None:
         with self._inflight_cond:
             self._inflight_generates = max(0, self._inflight_generates - 1)
@@ -2028,7 +2222,16 @@ class AsyncRolloutOrchestrator:
                 break
             await asyncio.sleep(0.005)
         try:
-            return await self.client.generate(*args, **kwargs)
+            call_kwargs = (
+                apply_cache_salt(
+                    kwargs,
+                    run_id=self.run_id,
+                    policy_version=self.version_tracker.version,
+                )
+                if kwargs.get("cache_salt") is None
+                else kwargs
+            )
+            return await self.client.generate(*args, **call_kwargs)
         finally:
             if acquired:
                 self._release_generate_slot_sync()
@@ -2290,6 +2493,8 @@ class AsyncRolloutOrchestrator:
                             self.environment.score, env_state, last_text, row
                         )
                     )
+            except ActuatorRefusal:
+                raise
             except Exception as exc:  # noqa: BLE001
                 error_msg = f"{type(exc).__name__}: {exc}"
                 with self.metrics._lock:
@@ -2326,6 +2531,93 @@ class AsyncRolloutOrchestrator:
                 if compaction_events:
                     seg_traj.metadata["compaction_events"] = list(compaction_events)
             return flushed_segments
+
+    async def _run_agent_episode(
+        self,
+        row: Mapping[str, Any],
+        prompt_id: str,
+        sem: asyncio.Semaphore,
+    ) -> list[Trajectory]:
+        """One external-agent episode: the environment runs the agent command on the task with
+        its own address on the exact-token proxy, and the task's own check is the reward; the
+        calls the agent made become the trajectory (one row per run of calls that extend each
+        other, ``CapturedTrajectory.training_rows``)."""
+        proxy = self.agent_proxy
+        env = self.environment
+        if proxy is None or env is None:
+            raise ActuatorDefect("an external-agent episode ran without its environment or proxy")
+        async with sem:
+            if not self._sync_pause_event.is_set():
+                await self._wait_sync_clear()
+            episode_id = f"{prompt_id}-{uuid.uuid4().hex[:8]}"
+            start_version = self.version_tracker.version
+            proxy.open_session(
+                episode_id,
+                metadata={"task": row.get("task_id"), "group_id": prompt_id, "job": self.run_id},
+            )
+            reward, info, error_msg = math.nan, {}, None
+            captured = None
+            try:
+                reward, info = await asyncio.to_thread(
+                    env.run_episode,  # type: ignore[attr-defined]
+                    row,
+                    episode_id=episode_id,
+                    base_url=proxy.session_url(episode_id),
+                    api_key=proxy.access_key,
+                    model=proxy.model,
+                )
+            except ActuatorRefusal:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                error_msg = f"{type(exc).__name__}: {exc}"
+            finally:
+                captured = proxy.close_session(episode_id, reward=reward, metadata=info)
+            if error_msg is None and info.get("unscored"):
+                error_msg = str(info["unscored"])
+            rows = captured.training_rows() if captured is not None else []
+            if not rows and error_msg is None:
+                error_msg = "the agent made no model call through the proxy"
+            with self.metrics._lock:
+                if captured is not None:
+                    self.metrics.agent_model_calls += len(captured.turns)
+                    self.metrics.prefix_breaks += captured.prefix_breaks
+                if error_msg is not None:
+                    self.metrics.rollouts_failed += 1
+                    self.metrics.failure_causes[str(info.get("cause") or "AgentEpisode")] += 1
+            if error_msg is not None:
+                logger.warning("Agent episode %s left unscored: %s", episode_id, error_msg)
+            if not rows:
+                rows = [
+                    {
+                        "prompt_ids": [],
+                        "completion_ids": [],
+                        "completion_mask": [],
+                        "completion_logprobs": [],
+                        "policy_version": start_version,
+                    }
+                ]
+            meta = {**dict(row), "diff_bytes": info.get("diff_bytes")}
+            return [
+                Trajectory(
+                    prompt_id=prompt_id,
+                    policy_version=int(seg["policy_version"]),
+                    end_policy_version=int(seg.get("end_policy_version", seg["policy_version"])),
+                    prompt_token_ids=list(seg["prompt_ids"]),
+                    completion_token_ids=list(seg["completion_ids"]),
+                    completion_logprobs=list(seg["completion_logprobs"]),
+                    loss_mask=list(seg["completion_mask"]),
+                    completion_text=str(seg.get("text") or ""),
+                    reward=reward if error_msg is None else math.nan,
+                    num_turns=len(seg.get("calls") or ()),
+                    error=error_msg,
+                    metadata=meta,
+                    episode_id=episode_id,
+                    segment_index=pos,
+                    num_segments=len(rows),
+                    segment_role="action",
+                )
+                for pos, seg in enumerate(rows)
+            ]
 
     async def _score_group_with_rewards(
         self,
@@ -2394,8 +2686,12 @@ class AsyncRolloutOrchestrator:
             if any_valid[pos]:
                 ext_r = totals[pos]
                 for idx in indices:
-                    env_r = group[idx].reward
-                    group[idx].reward = ext_r if math.isnan(env_r) else (env_r + ext_r)
+                    if self.environment is None:
+                        group[idx].reward = ext_r
+                    elif math.isfinite(group[idx].reward):
+                        group[idx].reward += ext_r
+                    # else: the environment could not score this answer; it stays NaN (unscored),
+                    # never replaced by the other rewards alone.
 
     async def _run_group(
         self,
@@ -2450,6 +2746,19 @@ class AsyncRolloutOrchestrator:
                 )
             await self._score_group_with_rewards(row, group)
             compute_group_advantages(group, scale_rewards=self.config.scale_rewards)
+            return group
+
+        if getattr(self.environment, "runs_agent", False):
+            episodes = await asyncio.gather(
+                *(
+                    self._run_agent_episode(row, prompt_id, sem)
+                    for _ in range(self.config.group_size)
+                )
+            )
+            group = [seg for ep in episodes for seg in ep]
+            compute_group_advantages(group, scale_rewards=self.config.scale_rewards)
+            with self.metrics._lock:
+                self.metrics.rollouts_completed += len(episodes)
             return group
 
         # Single-turn fast batching optimization: when no multi-turn env/tools are active,
@@ -2524,6 +2833,8 @@ class AsyncRolloutOrchestrator:
                                     self.environment.score, state, gen.text, row
                                 )
                             )
+                        except ActuatorRefusal:
+                            raise
                         except Exception as exc:  # noqa: BLE001
                             traj.error = f"{type(exc).__name__}: {exc}"
                             traj.reward = math.nan
@@ -2578,7 +2889,7 @@ class AsyncRolloutOrchestrator:
             )
             rows = [self._next_prompt_row() for _ in range(burst)]
             attempts += burst
-            groups = await asyncio.gather(*(self._run_group(row, sem) for row in rows))
+            groups = list(await asyncio.gather(*(self._run_group(row, sem) for row in rows)))
 
             for group in groups:
                 # Hard bounded-staleness check on arrival.
@@ -2855,6 +3166,132 @@ def _trim_pad_columns(
     return prompt_ids, prompt_mask, completion_ids, completion_mask, kept_c, tuple(aligned)
 
 
+def _slice_subbatch(
+    prepared: Mapping[str, Any],
+    indices: Sequence[int],
+    *,
+    row_count: int,
+    trim: bool = True,
+) -> dict[str, Any]:
+    """Slice a batch dict to ``indices`` and optionally trim padding to the chunk's local max."""
+    idx_list = [int(i) for i in indices]
+    idx_cache: dict[torch.device, torch.Tensor] = {}
+    sub: dict[str, Any] = {}
+    for key, val in prepared.items():
+        if isinstance(val, torch.Tensor) and val.ndim > 0 and val.size(0) == row_count:
+            idx_t = idx_cache.get(val.device)
+            if idx_t is None:
+                idx_t = torch.tensor(idx_list, dtype=torch.long, device=val.device)
+                idx_cache[val.device] = idx_t
+            sub[key] = val.index_select(0, idx_t)
+        elif isinstance(val, list) and len(val) == row_count:
+            sub[key] = [val[i] for i in idx_list]
+        else:
+            sub[key] = val
+
+    if (
+        trim
+        and "prompt_ids" in sub
+        and "prompt_mask" in sub
+        and "completion_ids" in sub
+        and "completion_mask" in sub
+    ):
+        (
+            p_ids,
+            p_mask,
+            c_ids,
+            c_mask,
+            _,
+            (tool_m, samp_lp, tok_w, ref_lp),
+        ) = _trim_pad_columns(
+            sub["prompt_ids"],
+            sub["prompt_mask"],
+            sub["completion_ids"],
+            sub["completion_mask"],
+            sub.get("tool_mask"),
+            sub.get("sampling_per_token_logps"),
+            sub.get("token_weights"),
+            sub.get("ref_per_token_logps"),
+        )
+        sub["prompt_ids"] = p_ids
+        sub["prompt_mask"] = p_mask
+        sub["completion_ids"] = c_ids
+        sub["completion_mask"] = c_mask
+        if tool_m is not None:
+            sub["tool_mask"] = tool_m
+        if samp_lp is not None:
+            sub["sampling_per_token_logps"] = samp_lp
+        if tok_w is not None:
+            sub["token_weights"] = tok_w
+        if ref_lp is not None:
+            sub["ref_per_token_logps"] = ref_lp
+    return sub
+
+
+def _make_dummy_sync_microbatch(
+    prepared: Mapping[str, Any],
+    *,
+    row_count: int,
+) -> dict[str, Any]:
+    """Build a minimal 1-row zero-masked microbatch so shorter ranks match distributed chunk counts."""
+    sub = _slice_subbatch(prepared, [0], row_count=row_count, trim=False)
+    p_ids = sub["prompt_ids"][:, -1:]
+    p_mask = torch.ones_like(p_ids, dtype=sub["prompt_mask"].dtype)
+    c_ids = sub["completion_ids"][:, :1]
+    c_mask = torch.zeros_like(c_ids, dtype=sub["completion_mask"].dtype)
+    sub["prompt_ids"] = p_ids
+    sub["prompt_mask"] = p_mask
+    sub["completion_ids"] = c_ids
+    sub["completion_mask"] = c_mask
+    if "tool_mask" in sub and isinstance(sub["tool_mask"], torch.Tensor):
+        sub["tool_mask"] = torch.zeros_like(c_ids, dtype=sub["tool_mask"].dtype)
+    if "sampling_per_token_logps" in sub and isinstance(
+        sub["sampling_per_token_logps"], torch.Tensor
+    ):
+        sub["sampling_per_token_logps"] = torch.zeros(
+            (1, 1),
+            dtype=sub["sampling_per_token_logps"].dtype,
+            device=sub["sampling_per_token_logps"].device,
+        )
+    if "token_weights" in sub and isinstance(sub["token_weights"], torch.Tensor):
+        sub["token_weights"] = torch.zeros(
+            (1, 1),
+            dtype=sub["token_weights"].dtype,
+            device=sub["token_weights"].device,
+        )
+    if "ref_per_token_logps" in sub and isinstance(sub["ref_per_token_logps"], torch.Tensor):
+        sub["ref_per_token_logps"] = torch.zeros(
+            (1, 1),
+            dtype=sub["ref_per_token_logps"].dtype,
+            device=sub["ref_per_token_logps"].device,
+        )
+    if "advantages" in sub and isinstance(sub["advantages"], torch.Tensor):
+        sub["advantages"] = torch.zeros_like(sub["advantages"])
+    sub["_is_dummy_sync_chunk"] = True
+    return sub
+
+
+_LOOPBACK_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+"""Reaches the run's own vLLM server directly, never through a proxy from the environment."""
+
+
+def _files_sha256(folder: Path) -> str:
+    """SHA-256 of every file under ``folder``: each one's relative path and bytes, in path order."""
+    digest = hashlib.sha256()
+    for path in sorted(p for p in folder.rglob("*") if p.is_file()):
+        digest.update(path.relative_to(folder).as_posix().encode("utf-8") + b"\0")
+        with path.open("rb") as handle:
+            while chunk := handle.read(1 << 20):
+                digest.update(chunk)
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+ROLLOUTS_FILE = "rollouts.jsonl"
+"""``<run>/rollouts.jsonl``: each finished external-agent episode, a ``benchflow.rollout-stream.v1``
+record (``tito_proxy.CapturedTrajectory.to_benchflow_rollout_record``)."""
+
+
 class _WeightSyncJoinCallback(TrainerCallback):
     """Join any pending non-blocking weight sync before ``optimizer.step()`` mutates weights."""
 
@@ -2888,6 +3325,10 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
     ``args.loss_type``; one the trainer does not run is refused (``schema.async_loss_problem``).
     """
 
+    run_dir: Path | None = None
+    """The run's folder (set by the appliance on the process that writes the run): where an
+    external agent's episodes (``rollouts.jsonl``) and its proxy's address are written."""
+
     def __init__(
         self,
         *args: Any,
@@ -2896,9 +3337,13 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
         inference_client: AsyncVLLMInferenceClient | None = None,
         on_weight_sync: Callable[[int], None] | None = None,
         async_loss_type: str | None = None,
+        microbatch_tokens: int | None = None,
+        vllm_sync: Literal["merged", "adapter"] | None = None,
         **kwargs: Any,
     ) -> None:
         self._async_loss_type = async_loss_type
+        self._microbatch_tokens = microbatch_tokens
+        self._vllm_sync = vllm_sync or "merged"
         self._rollout_environment = rollout_environment
         self._injected_client = inference_client
         self._on_weight_sync = on_weight_sync
@@ -2923,14 +3368,189 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
             self.loss_type = "dapo"
         self._version_tracker = PolicyVersionTracker(0)
         self._orchestrator: AsyncRolloutOrchestrator | None = None
+        self._external_agent_proxy: ExternalAgentTitoProxy | None = None
+        # The watch for answers passing by a shortcut (_watch_shortcuts); readback.read_back
+        # writes its summary in the receipt.
+        self.actuator_shortcuts = OnlineShortcutMonitor()
         self._last_synced_step: int = -1
         self._sync_executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._pending_sync_future: concurrent.futures.Future[Any] | None = None
+
+        # training.vllm_sync: adapter: the LoRA reaches vLLM as a runtime adapter (_sync_adapter).
+        self._adapter_dir: Path | None = None
+        self._adapter_name = "default"
+        self._published_adapters: list[str] = []
+        self._unloaded_adapters: list[str] = []
+        if self._vllm_sync == "adapter":
+            self._init_adapter_sync()
 
         if self.accelerator.is_main_process:
             self._orchestrator = self._build_orchestrator()
         if hasattr(self, "add_callback"):
             self.add_callback(_WeightSyncJoinCallback(self))
+
+    def _init_adapter_sync(self) -> None:
+        """Check, before anything trains, that ``training.vllm_sync: adapter`` can work, as TRL
+        1.19's own async GRPO trainer checks its adapter-only sync (``select_adapter_sync``): the
+        model trains a plain LoRA vLLM can serve (``validate_lora_for_vllm_sync``), and the vLLM
+        server was started with ``--enable-lora`` (its ``/server_info`` reports a LoRA config) on
+        one replica, with a ``--max-lora-rank`` that holds the adapter and ``--max-loras`` enough
+        for every policy version a request may still name. The main process asks; every process
+        gets its answer, so a refusal ends them all alike."""
+        problem: str | None = None
+        if self.accelerator.is_main_process:
+            try:
+                problem = self._adapter_sync_problem()
+            except Exception as exc:  # noqa: BLE001 - said plainly below, on every process
+                problem = f"The vLLM server could not be asked how it was started ({exc})."
+        if self.accelerator.num_processes > 1:
+            box = [problem]
+            broadcast_object_list(box, from_process=0)
+            problem = box[0]
+        if problem is not None:
+            raise ActuatorRefusal(
+                f"{problem} Or remove training.vllm_sync: adapter, and the merged weights are sent "
+                "instead. Nothing was trained.",
+                code="refused",
+            )
+        model = self.accelerator.unwrap_model(self.model)
+        self._adapter_name = str(model.active_adapters[0])
+        output_dir = str(getattr(self.args, "output_dir", None) or ".")
+        # Absolute: the vLLM server's own process reads the folder (TRL 1.19 keeps its adapters
+        # in <output_dir>/.vllm_lora the same way).
+        self._adapter_dir = Path(output_dir).resolve() / ".vllm_lora"
+
+    def _adapter_sync_problem(self) -> str | None:
+        """Why the policy's LoRA cannot reach this run's vLLM server as an adapter, or ``None``."""
+        from trl.trainer.async_grpo_trainer import validate_lora_for_vllm_sync
+
+        model = self.accelerator.unwrap_model(self.model)
+        if not is_peft_model(model):
+            return "training.vllm_sync: adapter sends the LoRA adapter, and this run trains none."
+        try:
+            config = validate_lora_for_vllm_sync(model)
+        except ValueError as exc:
+            return f"The LoRA cannot be sent to the vLLM server on its own: {exc}"
+        rank = max([int(config.r), *(int(r) for r in (config.rank_pattern or {}).values())])
+        base = self._vllm_base_url()
+        request = urllib.request.Request(f"{base}/server_info?config_format=json", method="GET")
+        try:
+            with _LOOPBACK_OPENER.open(request, timeout=30) as resp:
+                info = json.loads(resp.read().decode("utf-8"))["vllm_config"]
+        except urllib.error.HTTPError as exc:
+            return (
+                f"The vLLM server at {base} does not say how it was started (/server_info answered "
+                f"HTTP {exc.code}; vLLM serves it with VLLM_SERVER_DEV_MODE=1 in its environment)."
+            )
+        lora = info.get("lora_config")
+        slots = self.async_config.max_off_policy_steps + 2  # schema.VLLM_ADAPTER_SLOTS by default
+        from actuator.recipes.schema import vllm_lora_rank
+
+        start = (
+            f"--enable-lora --max-lora-rank {vllm_lora_rank(rank)} --max-loras {slots}, with "
+            "VLLM_ALLOW_RUNTIME_LORA_UPDATING=1 and VLLM_SERVER_DEV_MODE=1 in its environment"
+        )
+        if lora is None:
+            return f"The vLLM server at {base} was started without --enable-lora: start it with {start}."
+        if int((info.get("parallel_config") or {}).get("data_parallel_size") or 1) > 1:
+            return (
+                f"The vLLM server at {base} runs more than one copy of the model "
+                "(--data-parallel-size), and a loaded adapter reaches only the copy that loaded it."
+            )
+        if int(lora.get("max_lora_rank") or 0) < rank:
+            return f"The vLLM server at {base} serves LoRA ranks up to {lora.get('max_lora_rank')}, and this LoRA has rank {rank}: start it with {start}."
+        if int(lora.get("max_loras") or 0) < slots:
+            return (
+                f"The vLLM server at {base} holds {lora.get('max_loras')} adapters at once, and "
+                f"this run needs {slots} (requests may still name {slots - 1} policy versions while "
+                f"the next loads): start it with {start}."
+            )
+        return None
+
+    def _vllm_base_url(self) -> str:
+        base = str(self.async_config.vllm_base_url).rstrip("/")
+        return base[: -len("/v1")] if base.endswith("/v1") else base
+
+    def _post_vllm(self, route: str, payload: Mapping[str, Any], *, timeout: float = 120.0) -> None:
+        """POST ``payload`` as JSON to the run's vLLM server; a refusal says what it answered."""
+        base = self._vllm_base_url()
+        headers = {"Content-Type": "application/json"}
+        api_key = self._orchestrator.client.api_key if self._orchestrator is not None else None
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        request = urllib.request.Request(
+            f"{base}{route}", data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST"
+        )
+        try:
+            with _LOOPBACK_OPENER.open(request, timeout=timeout) as resp:
+                resp.read()
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:500]
+            raise ActuatorRefusal(
+                f"The vLLM server at {base} refused {route} (HTTP {exc.code}): {detail} Nothing more "
+                "was trained.",
+                code="refused",
+            ) from exc
+
+    def _sync_adapter(self, version: int) -> None:
+        """Send the trained LoRA to the vLLM server as the adapter ``actuator-policy-v<version>``,
+        as TRL 1.19's async GRPO trainer publishes its own (``_sync_weight_lora``): every process
+        saves it (``save_lora_adapter``, a collective under FSDP, published by an atomic rename),
+        the main process asks the server to load it under a name of its own (vLLM keys its prefix
+        cache on the adapter's name, so a new name never serves the old policy's cache) and then
+        points every later request at that name. The SHA-256 of the adapter's files is taken when
+        they are written and again once the server has loaded them: a difference means the server
+        may have read other bytes than the trainer wrote, and the run is refused. Adapters older
+        than the policy versions a request may still name are unloaded, and their files removed
+        one update later (vLLM reads an adapter's files lazily)."""
+        from trl.trainer.async_grpo_trainer import save_lora_adapter
+
+        assert self._adapter_dir is not None
+        name = f"actuator-policy-v{version}"
+        path = self._adapter_dir / name
+        started = time.perf_counter()
+        save_lora_adapter(
+            self.accelerator.unwrap_model(self.model), self.accelerator, self._adapter_name, str(path)
+        )
+        if not self.accelerator.is_main_process:
+            return
+        written = _files_sha256(path)
+        self._post_vllm(
+            "/v1/load_lora_adapter",
+            {"lora_name": name, "lora_path": str(path), "load_inplace": False},
+        )
+        loaded = _files_sha256(path)
+        if loaded != written:
+            raise ActuatorRefusal(
+                f"The adapter files in {path} changed while the vLLM server loaded them (SHA-256 "
+                f"{written[:12]} written, {loaded[:12]} after the load), so the server may serve "
+                "another policy than the one trained. Nothing more was trained.",
+                code="refused",
+            )
+        if self._orchestrator is not None:
+            self._orchestrator.client.set_model(name)
+        if self._external_agent_proxy is not None:
+            self._external_agent_proxy.set_model(name)
+        self._published_adapters.append(name)
+        for gone in self._unloaded_adapters:
+            shutil.rmtree(self._adapter_dir / gone, ignore_errors=True)
+        self._unloaded_adapters = []
+        keep = self.async_config.max_off_policy_steps + 1
+        while len(self._published_adapters) > keep:
+            stale = self._published_adapters.pop(0)
+            try:  # an adapter the server no longer holds is not an error (TRL ignores it too)
+                self._post_vllm("/v1/unload_lora_adapter", {"lora_name": stale})
+            except ActuatorRefusal as exc:
+                logger.warning("The vLLM server did not unload %s: %s", stale, exc)
+            self._unloaded_adapters.append(stale)
+        seconds = time.perf_counter() - started
+        self._metrics["train"]["async/adapter_sync_s"].append(seconds)
+        logger.info(
+            "Sent the LoRA to the vLLM server as %s in %.2f s (SHA-256 %s, the same after it loaded).",
+            name,
+            seconds,
+            written[:16],
+        )
 
     def _default_async_config(self) -> AsyncOrchestratorConfig:
         from actuator.recipes.schema import ASYNC_DEFAULT_LOSS, async_loss_problem
@@ -2990,6 +3610,8 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
         raw_eps_high = getattr(self.args, "epsilon_high", None)
         eps_high = float(raw_eps_high) if raw_eps_high is not None else eps_low
         raw_cap = getattr(self.args, "vllm_importance_sampling_cap", None)
+        if raw_cap is None:
+            raw_cap = getattr(self.args, "vllm_importance_sampling_clip_max", None)
         max_is_ratio = (
             float(raw_cap) if (raw_cap is not None and float(raw_cap) > 0.0) else 10.0
         )
@@ -3043,6 +3665,7 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
             # environment that resets the context (env:context-compaction, whose episodes span
             # several segments) keeps the per-episode weighting it was built and run with.
             segment_credit_mode="episode_token_norm" if uses_compaction else "uniform",
+            microbatch_tokens=getattr(self, "_microbatch_tokens", None),
         )
 
     def _build_orchestrator(self) -> AsyncRolloutOrchestrator:
@@ -3101,7 +3724,87 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
             tools=self._custom_tools,
             rollout_func=self._custom_rollout_func,
             version_tracker=self._version_tracker,
+            run_id=getattr(self.args, "run_name", None) or None,
         )
+
+    def start_external_agent_proxy(self) -> ExternalAgentTitoProxy:
+        """Start the loopback exact-token proxy an external-agent environment's episodes call.
+
+        It forwards to this run's vLLM server under the name the server serves, with the run's
+        sampling settings and ``max_completion_length`` as each episode's answer-token budget; an
+        agent's call waits out a weight sync like the orchestrator's own calls. Each finished
+        episode is written to ``rollouts.jsonl`` in the output folder as a
+        ``benchflow.rollout-stream.v1`` record.
+        """
+        from actuator.adapters.trl.tito_proxy import ExternalAgentTitoProxy
+
+        if self._external_agent_proxy is not None:
+            return self._external_agent_proxy
+        orchestrator = self._orchestrator
+        if orchestrator is None:
+            raise ActuatorDefect("the agent proxy starts on the process that runs the episodes")
+        cfg = self.async_config
+        folder = self.run_dir or Path(str(getattr(self.args, "output_dir", None) or "."))
+        stream_path = folder / ROLLOUTS_FILE
+        stream_path.parent.mkdir(parents=True, exist_ok=True)
+        stream_lock = threading.Lock()
+
+        def _record(event: dict[str, Any]) -> None:
+            if event.get("type") != "rollout.completed":
+                return
+            line = json.dumps(event["payload"]["record"], separators=(",", ":"))
+            with stream_lock, stream_path.open("a", encoding="utf-8") as stream:
+                stream.write(line + "\n")
+
+        proxy = ExternalAgentTitoProxy(
+            cfg.vllm_base_url,
+            model=orchestrator.client._resolve_model_sync(),
+            upstream_api_key=orchestrator.client.api_key,
+            sampling={
+                "temperature": cfg.temperature,
+                "top_p": cfg.top_p,
+                "top_k": cfg.top_k,
+                "min_p": cfg.min_p,
+                "repetition_penalty": cfg.repetition_penalty,
+            },
+            max_completion_tokens=cfg.max_completion_length,
+            max_sessions=max(1, cfg.max_concurrent_rollouts),
+            run_id=orchestrator.run_id,
+            policy_version_fn=lambda: self._version_tracker.version,
+            timeout=cfg.request_timeout,
+            on_event=_record,
+            before_forward=orchestrator.wait_generate_slot,
+            after_forward=orchestrator._release_generate_slot_sync,
+        ).start()
+        orchestrator.agent_proxy = proxy
+        self._external_agent_proxy = proxy
+        # The form Studio reads off a run's log and shows on its screen. This process's output
+        # reaches the person only with -v; the command line's progress view says the address
+        # from the file (cli.live.AGENT_ADDRESS_FILE) otherwise.
+        from actuator.cli.live import AGENT_ADDRESS_FILE
+
+        address = f"{proxy.base_url}/v1"
+        self._agent_address_file = folder / AGENT_ADDRESS_FILE
+        self._agent_address_file.write_text(address + "\n", encoding="utf-8")
+        print(f"Agent address: {address}", flush=True)
+        print(
+            "  Each episode's agent gets its own address under it, /sessions/<episode>/v1, as "
+            "OPENAI_BASE_URL with OPENAI_API_KEY; it answers on this computer only. Each finished "
+            f"episode is written to {stream_path}.",
+            flush=True,
+        )
+        return proxy
+
+    def stop_external_agent_proxy(self) -> None:
+        """Stop the external-agent proxy, if one runs, and remove its address file."""
+        proxy = getattr(self, "_external_agent_proxy", None)
+        if proxy is not None:
+            self._external_agent_proxy = None
+            proxy.stop()
+        said = getattr(self, "_agent_address_file", None)
+        if said is not None:
+            said.unlink(missing_ok=True)
+            self._agent_address_file = None
 
     def _flush_pending_weight_sync(self, *, timeout: float | None = None) -> None:
         """Join any in-flight non-blocking weight sync before weights are mutated."""
@@ -3121,15 +3824,24 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
 
         on_weight_sync = getattr(self, "_on_weight_sync", None)
         generation = getattr(self, "vllm_generation", None)
-        if on_weight_sync is None and generation is None:
+        if on_weight_sync is None and generation is None and self._vllm_sync != "adapter":
             if self._orchestrator is not None:
                 self._orchestrator.notify_policy_version(global_step)
             self._last_synced_step = global_step
             return
 
+        model = getattr(self, "model", None)
+        unwrapped = (
+            self.accelerator.unwrap_model(model)
+            if model is not None and getattr(self, "accelerator", None) is not None
+            else model
+        )
+
         def _run_sync() -> None:
             if on_weight_sync is not None:
                 on_weight_sync(global_step)
+            elif self._vllm_sync == "adapter":
+                self._sync_adapter(global_step)
             else:
                 assert generation is not None
                 generation.sync_weights()
@@ -3148,12 +3860,6 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
             self._last_synced_step = global_step
             return
 
-        model = getattr(self, "model", None)
-        unwrapped = (
-            self.accelerator.unwrap_model(model)
-            if model is not None and getattr(self, "accelerator", None) is not None
-            else model
-        )
         # TRL's PEFT sync calls merge_adapter()/unmerge_adapter() in-place on live weights,
         # which would race with main-thread forward()/backward() if run asynchronously.
         is_peft = isinstance(unwrapped, torch.nn.Module) and is_peft_model(unwrapped)
@@ -3271,6 +3977,8 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
                         len(batch.trajectories) / max(1, len(ep_buckets))
                     ),
                 }
+                stats["shortcut_alerts"] = float(self._watch_shortcuts(batch.trajectories))
+                stats["prefix_breaks"] = float(self._orchestrator.metrics.prefix_breaks)
                 payload = (shards, stats, has_custom_weights, global_weight_sum)
         else:
             payload = None
@@ -3348,6 +4056,30 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
             metrics[f"async/{key}"].append(float(value))
         return tensors
 
+    def _watch_shortcuts(self, trajectories: Sequence[Trajectory]) -> int:
+        """Look at one batch's episodes for reward shortcuts (``probes.integrity.
+        OnlineShortcutMonitor``): the share of passing answers rising fast, passing answers far
+        shorter than the run's own, and passing agent episodes that changed no file; each is a
+        plain warning line in the run's log.
+        Returns how many warnings the batch raised."""
+        episodes = [
+            max((trajectories[i] for i in idxs), key=lambda t: t.segment_index)
+            for _, idxs in _episode_buckets(trajectories)
+        ]
+        episodes = [t for t in episodes if t.error is None]
+        if not episodes:
+            return 0
+        diffs = [t.metadata.get("diff_bytes") for t in episodes]
+        alerts = self.actuator_shortcuts.observe(
+            [t.reward for t in episodes],
+            step=int(self.state.global_step),
+            completions=[t.completion_text for t in episodes],
+            diff_sizes=diffs if any(d is not None for d in diffs) else None,
+        )
+        for alert in alerts:
+            print(alert.line(), flush=True)
+        return len(alerts)
+
     def training_step(
         self,
         model: torch.nn.Module,
@@ -3379,10 +4111,65 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
             prepared = self._prepare_inputs(inputs)
             row_count = int(prepared["prompt_ids"].size(0)) if "prompt_ids" in prepared else 0
             micro_bs = max(1, int(self.args.per_device_train_batch_size))
+            dyn_max_tokens = self.async_config.microbatch_tokens
+            use_dynamic_batching = (
+                dyn_max_tokens is not None
+                and row_count > 0
+                and "prompt_mask" in prepared
+                and "completion_mask" in prepared
+            )
 
             microbatch_weight_sum: torch.Tensor | float | None = None
-            if row_count > micro_bs:
+            local_real_chunks = 1
+            if use_dynamic_batching:
+                row_lengths = (
+                    prepared["prompt_mask"].bool().sum(dim=1)
+                    + prepared["completion_mask"].bool().sum(dim=1)
+                ).tolist()
+                packed_chunks = pack_dynamic_microbatches(
+                    [int(x) for x in row_lengths],
+                    max_tokens_per_microbatch=int(dyn_max_tokens),
+                )
+                sub_batches = [
+                    _slice_subbatch(prepared, idxs, row_count=row_count, trim=True)
+                    for idxs in packed_chunks
+                ]
+                local_real_chunks = len(sub_batches)
+                real_tokens = sum(int(x) for x in row_lengths)
+                padded_tokens = sum(
+                    int(sub["prompt_ids"].numel() + sub["completion_ids"].numel())
+                    for sub in sub_batches
+                )
+                pad_token_fraction = max(0.0, 1.0 - (real_tokens / max(1, padded_tokens)))
+
+                n_chunks = sync_microbatch_chunk_count(
+                    local_real_chunks, device=prepared["prompt_ids"].device
+                )
+                while len(sub_batches) < n_chunks:
+                    sub_batches.append(_make_dummy_sync_microbatch(prepared, row_count=row_count))
+
+                if prepared.get("batch_token_weight_sum") is None:
+                    if loss_cfg.loss_type == "dr_grpo" and loss_cfg.max_completion_length:
+                        microbatch_weight_sum = float(
+                            max(1, row_count * int(loss_cfg.max_completion_length))
+                        )
+                    else:
+                        comp_m = prepared["completion_mask"]
+                        tool_m = prepared.get("tool_mask")
+                        eff_m = comp_m if tool_m is None else (comp_m * tool_m)
+                        if "token_weights" in prepared:
+                            tw = prepared["token_weights"]
+                            microbatch_weight_sum = (tw * eff_m.to(tw.dtype)).sum()
+                        else:
+                            microbatch_weight_sum = eff_m.to(torch.float32).sum().clamp(min=1.0)
+
+                self._metrics["train"]["async_grpo/pad_token_fraction"].append(
+                    float(pad_token_fraction)
+                )
+                self._metrics["train"]["async_grpo/dynamic_chunks"].append(float(n_chunks))
+            elif row_count > micro_bs:
                 n_chunks = math.ceil(row_count / micro_bs)
+                local_real_chunks = n_chunks
                 if (
                     prepared.get("batch_token_weight_sum") is None
                     and "token_weights" in prepared
@@ -3398,7 +4185,7 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
                         eff_m = comp_m if tool_m is None else (comp_m * tool_m)
                         tw = prepared["token_weights"]
                         microbatch_weight_sum = (tw * eff_m.to(tw.dtype)).sum()
-                sub_batches: list[dict[str, Any]] = []
+                sub_batches = []
                 for start in range(0, row_count, micro_bs):
                     end = min(start + micro_bs, row_count)
                     sub: dict[str, Any] = {}
@@ -3416,6 +4203,7 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
                     sub_batches.append(sub)
             else:
                 n_chunks = 1
+                local_real_chunks = 1
                 sub_batches = [prepared]
 
             del prepared
@@ -3430,6 +4218,7 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
                 kwargs["scale_wrt_gas"] = False
 
             total_loss: torch.Tensor | None = None
+            effective_divisor = max(1, local_real_chunks)
             for chunk_idx, sub_inputs in enumerate(sub_batches):
                 use_no_sync = (
                     n_chunks > 1
@@ -3443,7 +4232,7 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
                     with self.compute_loss_context_manager():
                         if getattr(self, "use_liger_kernel", False):
                             sub_inputs = dict(sub_inputs)
-                            sub_inputs["_subbatch_divisor"] = n_chunks
+                            sub_inputs["_subbatch_divisor"] = effective_divisor
                             if microbatch_weight_sum is not None:
                                 sub_inputs["_subbatch_weight_normalizer"] = microbatch_weight_sum
                             sub_loss = self.compute_loss(
@@ -3453,15 +4242,13 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
                             sub_loss = self._compute_loss(
                                 model,
                                 sub_inputs,
-                                subbatch_divisor=n_chunks,
+                                subbatch_divisor=effective_divisor,
                                 subbatch_weight_normalizer=microbatch_weight_sum,
                             )
                     if self.args.n_gpu > 1:
                         sub_loss = sub_loss.mean()
-                    if (
-                        not self.model_accepts_loss_kwargs or num_items_in_batch is None
-                    ) and self.compute_loss_func is None:
-                        sub_loss = sub_loss / self.current_gradient_accumulation_steps
+                    # _compute_loss already divides by current_gradient_accumulation_steps
+                    # (matching GRPOTrainer.loss_is_scaled_for_ga = True).
                     self.accelerator.backward(sub_loss, **kwargs)
                 detached = sub_loss.detach()
                 total_loss = detached if total_loss is None else (total_loss + detached)
@@ -3565,15 +4352,20 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
         if weight_normalizer is None and divisor > 1:
             loss = loss / float(divisor)
 
+        is_dummy_chunk = bool(inputs.get("_is_dummy_sync_chunk", False))
         if self.aux_loss_enabled and aux_loss is not None:
-            loss = loss + (self.aux_loss_coef * aux_loss) / float(divisor)
+            if is_dummy_chunk:
+                loss = loss + 0.0 * aux_loss
+            else:
+                coef = getattr(self, "router_aux_loss_coef", getattr(self, "aux_loss_coef", 0.0))
+                loss = loss + (coef * aux_loss) / float(divisor)
 
         normalizer = self.current_gradient_accumulation_steps if self.model.training else 1.0
         scaled_loss = loss / normalizer
 
-        has_active = bool(mask.bool().any())
+        has_active = bool(mask.bool().any()) and not is_dummy_chunk
         metrics = self._metrics["train"]
-        if has_active or divisor == 1:
+        if has_active or (divisor == 1 and not is_dummy_chunk):
             for key, value in loss_metrics.items():
                 metrics[f"async/{key}"].append(float(value))
         if entropies is not None and has_active:
@@ -3582,6 +4374,10 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
 
     def train(self, *args: Any, **kwargs: Any) -> Any:
         try:
+            if self.accelerator.is_main_process and getattr(
+                self._orchestrator.environment if self._orchestrator else None, "runs_agent", False
+            ):
+                self.start_external_agent_proxy()
             if self._orchestrator is not None:
                 self._orchestrator.start()
             return super().train(*args, **kwargs)
@@ -3589,7 +4385,11 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
             self.close_orchestrator()
 
     def close_orchestrator(self) -> None:
-        """Stop the background orchestrator and flush any pending non-blocking weight sync."""
+        """Stop the background orchestrator, proxy, and flush any pending non-blocking weight
+        sync; remove the adapters ``training.vllm_sync: adapter`` sent (the run has ended)."""
+        self.stop_external_agent_proxy()
+        if self._adapter_dir is not None and self.accelerator.is_main_process:
+            shutil.rmtree(self._adapter_dir, ignore_errors=True)
         if self._pending_sync_future is not None:
             try:
                 self._flush_pending_weight_sync(timeout=30.0)
@@ -3600,3 +4400,759 @@ class AsyncAgenticGRPOTrainer(GRPOTrainer):
             self._sync_executor = None
         if self._orchestrator is not None:
             self._orchestrator.stop()
+
+
+# ---------------------------------------------------------------------------
+# Component 3: External Harness Health Callback & 1-GPU Sleep/Wake Trainer
+# ---------------------------------------------------------------------------
+
+
+class HarnessHealthCallback(TrainerCallback):
+    """Attach :class:`GrpoHealthMonitor` step tracking and rollout-worker teardown to a trainer."""
+
+    def __init__(
+        self,
+        health_monitor: Any,
+        *,
+        rollout_worker: Any | None = None,
+        groups_per_step_fn: Callable[[], int] | None = None,
+    ) -> None:
+        self.health_monitor = health_monitor
+        self.rollout_worker = rollout_worker
+        self._groups_per_step_fn = groups_per_step_fn
+
+    def on_step_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+        if self._groups_per_step_fn is not None:
+            groups = max(0, int(self._groups_per_step_fn()))
+        else:
+            per_dev = max(1, int(getattr(args, "per_device_train_batch_size", 1) or 1))
+            gas = max(1, int(getattr(args, "gradient_accumulation_steps", 1) or 1))
+            groups = per_dev * gas
+        self.health_monitor.record_step(groups)
+        return control
+
+    def on_log(
+        self,
+        args: Any,
+        state: Any,
+        control: Any,
+        logs: dict[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        if isinstance(logs, dict):
+            summary = self.health_monitor.summary()
+            logs.setdefault("harness/healthy", 1.0 if summary["healthy"] else 0.0)
+            logs.setdefault("harness/zero_spread_rate", float(summary["zero_spread_rate"]))
+            logs.setdefault("harness/verifier_error_rate", float(summary["verifier_error_rate"]))
+            logs.setdefault("harness/guard_block_rate", float(summary["guard_block_rate"]))
+            logs.setdefault("harness/turn_mismatch_rate", float(summary["turn_mismatch_rate"]))
+            logs.setdefault("harness/compaction_rate", float(summary["compaction_rate"]))
+        return control
+
+    def on_train_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+        if self.rollout_worker is not None:
+            try:
+                self.rollout_worker.stop()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Ignoring rollout worker stop error on train end: %s", exc)
+        return control
+
+
+def _extract_harness_backbone_and_head(
+    unwrapped_model: torch.nn.Module,
+) -> tuple[torch.nn.Module | None, torch.nn.Linear | None, float | None]:
+    """Return ``(backbone, lm_head, final_logit_softcapping)`` when chunked LM head is safe."""
+    base = (
+        unwrapped_model.get_base_model()
+        if hasattr(unwrapped_model, "get_base_model") and is_peft_model(unwrapped_model)
+        else unwrapped_model
+    )
+    backbone = getattr(base, "model", None) or getattr(base, "transformer", None)
+    lm_head = (
+        unwrapped_model.get_output_embeddings()
+        if hasattr(unwrapped_model, "get_output_embeddings")
+        else getattr(base, "lm_head", None)
+    )
+    if backbone is None or not isinstance(lm_head, torch.nn.Linear):
+        return None, None, None
+    # Skip direct F.linear if lm_head itself carries an active LoRA wrapper or 4-bit weight.
+    if hasattr(lm_head, "lora_A") or getattr(lm_head.weight, "quant_state", None) is not None:
+        return None, None, None
+    cfg = getattr(base, "config", None)
+    text_cfg = getattr(cfg, "text_config", cfg)
+    raw_cap = getattr(text_cfg, "final_logit_softcapping", None)
+    softcap = float(raw_cap) if isinstance(raw_cap, (int, float)) and raw_cap > 0 else None
+    return backbone, lm_head, softcap
+
+
+def _harness_sequence_logps(
+    model: torch.nn.Module,
+    unwrapped_model: torch.nn.Module,
+    input_ids: torch.Tensor,
+    target_ids: torch.Tensor,
+    loss_mask: torch.Tensor,
+    *,
+    temperature: float = 1.0,
+    chunk_size: int = 1024,
+) -> torch.Tensor:
+    """Compute exact per-token log-probabilities for one sequence without full-vocab float32 bloat."""
+    from actuator.adapters.trl.harness_grpo import chunked_per_token_logps
+
+    backbone, lm_head, softcap = _extract_harness_backbone_and_head(unwrapped_model)
+    if backbone is not None and lm_head is not None and not is_peft_model(unwrapped_model):
+        out = backbone(input_ids=input_ids, use_cache=False)
+        hidden = out.last_hidden_state[:, :-1, :]
+        return chunked_per_token_logps(
+            hidden,
+            lm_head.weight,
+            target_ids,
+            lm_head_bias=lm_head.bias,
+            completion_mask=loss_mask,
+            temperature=temperature,
+            chunk_size=chunk_size,
+            softcap=softcap,
+        )
+
+    # For PEFT-wrapped models (whose adapters live inside backbone layers), invoke the PEFT
+    # backbone directly when available so LoRA gradients flow while avoiding full (1, T, V) logits.
+    if is_peft_model(unwrapped_model) and lm_head is not None:
+        base_model = getattr(unwrapped_model, "base_model", None)
+        inner_model = getattr(base_model, "model", None)
+        peft_backbone = getattr(inner_model, "model", None) or getattr(
+            inner_model, "transformer", None
+        )
+        if peft_backbone is not None:
+            out = peft_backbone(input_ids=input_ids, use_cache=False)
+            hidden = out.last_hidden_state[:, :-1, :]
+            return chunked_per_token_logps(
+                hidden,
+                lm_head.weight,
+                target_ids,
+                lm_head_bias=lm_head.bias,
+                completion_mask=loss_mask,
+                temperature=temperature,
+                chunk_size=chunk_size,
+                softcap=softcap,
+            )
+
+    # Fallback when lm_head is wrapped or custom: slice logits onto active tokens only.
+    outputs = model(input_ids=input_ids, use_cache=False)
+    logits = outputs.logits[:, :-1, :]
+    flat_mask = loss_mask.reshape(-1).bool()
+    out_logps = logits.new_zeros(target_ids.numel(), dtype=torch.float32)
+    active = torch.nonzero(flat_mask, as_tuple=False).squeeze(-1)
+    if active.numel() == 0:
+        return out_logps.reshape(target_ids.shape)
+    flat_logits = logits.reshape(-1, logits.shape[-1])
+    flat_targets = target_ids.reshape(-1).long()
+    temp = float(temperature)
+    parts: list[torch.Tensor] = []
+    for start in range(0, active.numel(), max(1, int(chunk_size))):
+        idx = active[start : start + max(1, int(chunk_size))]
+        chunk_l = flat_logits.index_select(0, idx).float()
+        if temp != 1.0:
+            chunk_l = chunk_l / temp
+        log_z = torch.logsumexp(chunk_l, dim=-1)
+        chosen = chunk_l.gather(-1, flat_targets.index_select(0, idx).unsqueeze(-1)).squeeze(-1)
+        parts.append(chosen - log_z)
+    out_logps.index_copy_(0, active, torch.cat(parts, dim=0))
+    return out_logps.reshape(target_ids.shape)
+
+
+class SingleGpuHarnessGRPOTrainer(Trainer):
+    """Single-GPU sleep/wake GRPO trainer for loop-owning external harnesses.
+
+    Coordinates :class:`~actuator.adapters.trl.harness_grpo.SingleGpuSleepWakeCoordinator`
+    (``wake_up -> load_lora -> HarborOpenEnvBridge.run_rollouts -> sleep(level=1) ->
+    chunked_per_token_logps GRPO step -> save_lora -> cuda_empty_cache``), with optional
+    :class:`~actuator.harness.guard_proxy.GuardProxyServer`, opt-in success-gated
+    ``shape_group_rewards``, and live :class:`~actuator.adapters.trl.grpo_health.GrpoHealthMonitor`.
+    """
+
+    def __init__(
+        self,
+        *,
+        model: Any,
+        args: Any,
+        processing_class: Any,
+        bridge: Any,
+        task_dirs: Sequence[Any],
+        targets: Sequence[Any],
+        base_model_name: str,
+        vllm_base_url: str | None = None,
+        vllm_lora_name: str = "actuator-harness",
+        sleep_level: int = 1,
+        num_generations: int = 4,
+        beta: float = 0.0,
+        token_weight_mode: str = "uniform",
+        efficiency_shaper: Any | None = None,
+        family_tool_budgets: Mapping[str, float] | None = None,
+        guard_enabled: bool = False,
+        guard_plugins: Sequence[str] = (),
+        health_monitor: Any | None = None,
+        harness_patch_dir: Any | None = None,
+        init_adapter_path: Any | None = None,
+        peft_config: Any | None = None,
+        chunk_size: int = 1024,
+        max_model_len: int = 16384,
+        max_lora_rank: int = 32,
+        gpu_memory_utilization: float = 0.85,
+        coordinator: Any | None = None,
+    ) -> None:
+        from pathlib import Path
+
+        from actuator.adapters.trl.grpo_health import GrpoHealthMonitor
+        from actuator.adapters.trl.harness_grpo import validate_init_adapter_path
+
+        if not task_dirs:
+            raise ValueError("SingleGpuHarnessGRPOTrainer requires at least one task directory")
+        if not targets:
+            raise ValueError("SingleGpuHarnessGRPOTrainer requires at least one HarnessTarget")
+
+        resolved_init_adapter = (
+            validate_init_adapter_path(init_adapter_path)
+            if init_adapter_path is not None
+            else None
+        )
+        if resolved_init_adapter is not None:
+            if not is_peft_model(model):
+                from peft import PeftModel
+
+                model = PeftModel.from_pretrained(
+                    model, str(resolved_init_adapter), is_trainable=True
+                )
+            else:
+                from peft import load_peft_weights, set_peft_model_state_dict
+
+                adapter_weights = load_peft_weights(str(resolved_init_adapter))
+                if not adapter_weights:
+                    from actuator.errors import ActuatorRefusal
+
+                    raise ActuatorRefusal(
+                        f"Initial LoRA adapter contains no weights: {resolved_init_adapter}",
+                        code="refused",
+                        facts={"init_adapter_path": str(resolved_init_adapter)},
+                    )
+                active_name = (
+                    model.active_adapters[0]
+                    if getattr(model, "active_adapters", None)
+                    else "default"
+                )
+                set_peft_model_state_dict(model, adapter_weights, adapter_name=active_name)
+        elif peft_config is not None and not is_peft_model(model):
+            from peft import get_peft_model
+
+            model = get_peft_model(model, peft_config)
+
+        super().__init__(
+            model=model,
+            args=args,
+            processing_class=processing_class,
+        )
+
+        self.bridge = bridge
+        self.task_dirs = [Path(p) for p in task_dirs]
+        self.targets_by_name = {str(t.name): t for t in targets}
+        self.harness_order = tuple(self.targets_by_name.keys())
+        self.base_model_name = str(base_model_name)
+        self.vllm_base_url = str(vllm_base_url).rstrip("/") if vllm_base_url else None
+        self.vllm_lora_name = str(vllm_lora_name).strip() or "actuator-harness"
+        self.sleep_level = int(sleep_level)
+        self.num_generations = max(2, int(num_generations))
+        self.beta = float(beta)
+        self.token_weight_mode = str(token_weight_mode or "uniform").strip().lower()
+        self.efficiency_shaper = efficiency_shaper
+        self.family_tool_budgets = dict(family_tool_budgets or {})
+        self.guard_enabled = bool(guard_enabled)
+        self.guard_plugins = tuple(guard_plugins)
+        self.health_monitor = health_monitor or GrpoHealthMonitor()
+        self.harness_patch_dir = Path(harness_patch_dir) if harness_patch_dir else None
+        self.init_adapter_path = resolved_init_adapter
+        self.chunk_size = max(1, int(chunk_size))
+        self.max_model_len = max(256, int(max_model_len))
+        self.max_lora_rank = max(8, int(max_lora_rank))
+        self.gpu_memory_utilization = float(gpu_memory_utilization)
+        self.temperature = float(getattr(args, "temperature", 1.0) or 1.0)
+        self.clip_eps = float(getattr(args, "epsilon", 0.2) or 0.2)
+        self.max_completion_length = max(
+            1, int(getattr(args, "max_completion_length", 1024) or 1024)
+        )
+
+        self._coordinator = coordinator
+        self._owns_vllm_server = False
+        self._guard_server: Any = None
+        self._group_seq = 0
+        self._tokens_seen = 0
+
+    def guard_proxy_stats(self) -> dict[str, Any] | None:
+        server = self._guard_server
+        return server.stats() if server is not None else None
+
+    def _get_coordinator(self) -> Any:
+        if self._coordinator is not None:
+            return self._coordinator
+        from pathlib import Path
+
+        from actuator.adapters.trl.harness_grpo import (
+            SingleGpuSleepWakeCoordinator,
+            SleepWakeConfig,
+        )
+
+        url = self.vllm_base_url or "http://127.0.0.1:0"
+        cfg = SleepWakeConfig(
+            vllm_base_url=url,
+            lora_name=self.vllm_lora_name,
+            lora_dir=Path(self.args.output_dir) / "_vllm_lora",
+            sleep_level=self.sleep_level,
+        )
+        self._coordinator = SingleGpuSleepWakeCoordinator(cfg)
+        return self._coordinator
+
+    def _ensure_vllm_server(self, coordinator: Any) -> str:
+        if coordinator.health_check():
+            self.vllm_base_url = coordinator.base_url
+            return coordinator.base_url
+        url = coordinator.start_server(
+            self.base_model_name,
+            max_model_len=self.max_model_len,
+            max_lora_rank=self.max_lora_rank,
+            gpu_memory_utilization=self.gpu_memory_utilization,
+        )
+        self._owns_vllm_server = True
+        self.vllm_base_url = url
+        return url
+
+    def _save_lora_dir(self, target_dir: Any) -> Any:
+        from pathlib import Path
+
+        dest = Path(target_dir)
+        dest.mkdir(parents=True, exist_ok=True)
+        unwrapped = self.accelerator.unwrap_model(self.model)
+        unwrapped.save_pretrained(str(dest))
+        return dest
+
+    def _build_training_sequences_with_stats(
+        self,
+        normalized: Sequence[Any],
+        rewards: Sequence[float],
+        advantages: Sequence[float],
+        group_id: str,
+        *,
+        record_drops_in_monitor: bool = False,
+    ) -> tuple[list[tuple[list[int], list[int], list[float], float]], int, int]:
+        """Extract exact token-ID sequences, dropping any episode with missing/mismatched logprobs.
+
+        NEVER fabricates ``0.0`` logprobs. Returns ``(sequences, dropped_count, eligible_count)``.
+        """
+        from actuator.adapters.trl.environments import audit_episode_logprobs
+        from actuator.adapters.trl.harness_grpo import broadcast_episode_rewards_to_segments
+
+        try:
+            from trl.experimental.async_grpo.async_rollout_worker import (
+                TurnRecord,
+                _chain_to_sequences,
+            )
+        except ImportError:
+            TurnRecord = None
+            _chain_to_sequences = None
+
+        annotated, logprobs_ok, dropped_count, eligible_count = audit_episode_logprobs(normalized)
+        if record_drops_in_monitor and dropped_count > 0:
+            self.health_monitor.record_group(annotated)
+
+        raw_segments: list[tuple[int, list[int], list[int], list[float]]] = []
+        ep_advantages: dict[int, float] = {}
+        for ep_idx, (res, rew, adv, lp_ok) in enumerate(
+            zip(annotated, rewards, advantages, logprobs_ok, strict=True)
+        ):
+            if not (res.ok and res.infra_error is None and math.isfinite(rew) and lp_ok):
+                continue
+            ep_advantages[ep_idx] = float(adv)
+            valid_turns = [t for t in res.turns if t.prompt_ids and t.output_ids]
+            if not valid_turns:
+                continue
+            if TurnRecord is not None and _chain_to_sequences is not None:
+                records = [
+                    TurnRecord(
+                        list(t.prompt_ids),
+                        list(t.output_ids),
+                        list(t.output_logprobs),
+                    )
+                    for t in valid_turns
+                ]
+                seqs, _ = _chain_to_sequences(records, f"{group_id}-e{ep_idx}", 8)
+                for seq in seqs:
+                    raw_segments.append(
+                        (
+                            ep_idx,
+                            list(seq.input_ids),
+                            list(seq.completion_mask),
+                            list(seq.old_log_probs),
+                        )
+                    )
+            else:
+                for t in valid_turns:
+                    ids = list(t.prompt_ids) + list(t.output_ids)
+                    mask = [0] * len(t.prompt_ids) + [1] * len(t.output_ids)
+                    lps = [0.0] * len(t.prompt_ids) + list(t.output_logprobs)
+                    raw_segments.append((ep_idx, ids, mask, lps))
+
+        if not raw_segments:
+            return [], dropped_count, eligible_count
+
+        seg_ep_ids = [item[0] for item in raw_segments]
+        seg_advs = broadcast_episode_rewards_to_segments(ep_advantages, seg_ep_ids)
+        return (
+            [
+                (ids, mask, lps, adv)
+                for (_, ids, mask, lps), adv in zip(raw_segments, seg_advs, strict=True)
+            ],
+            dropped_count,
+            eligible_count,
+        )
+
+    def _build_training_sequences(
+        self,
+        normalized: Sequence[Any],
+        rewards: Sequence[float],
+        advantages: Sequence[float],
+        group_id: str,
+    ) -> list[tuple[list[int], list[int], list[float], float]]:
+        """Extract exact token-ID sequences and refuse when >50% of episodes lack logprobs."""
+        seqs, dropped, eligible = self._build_training_sequences_with_stats(
+            normalized,
+            rewards,
+            advantages,
+            group_id,
+            record_drops_in_monitor=True,
+        )
+        if eligible > 0 and (dropped / eligible) > 0.5:
+            raise RuntimeError(
+                f"Dropped {dropped}/{eligible} ({100.0 * dropped / eligible:.1f}%) episodes in "
+                f"group {group_id!r} due to missing or mismatched per-token logprobs; refusing to "
+                "fabricate 0.0 logprobs."
+            )
+        return seqs
+
+    def _run_grpo_update(
+        self,
+        group_bundles: Sequence[tuple[str, list[Any], list[float], list[float]]],
+    ) -> tuple[float, int]:
+        """Run one gradient accumulation + optimizer step over collected rollout groups."""
+        device = next(self.model.parameters()).device
+        unwrapped = self.accelerator.unwrap_model(self.model)
+
+        all_seqs: list[tuple[list[int], list[int], list[float], float]] = []
+        total_dropped = 0
+        total_eligible = 0
+        for group_id, normalized, rewards, advantages in group_bundles:
+            seqs, dropped, eligible = self._build_training_sequences_with_stats(
+                normalized,
+                rewards,
+                advantages,
+                group_id,
+                record_drops_in_monitor=False,
+            )
+            all_seqs.extend(seqs)
+            total_dropped += dropped
+            total_eligible += eligible
+
+        if total_eligible > 0 and (total_dropped / total_eligible) > 0.5:
+            raise RuntimeError(
+                f"Dropped {total_dropped}/{total_eligible} "
+                f"({100.0 * total_dropped / total_eligible:.1f}%) episodes in step due to missing "
+                "or mismatched per-token logprobs; refusing to fabricate 0.0 logprobs."
+            )
+
+        total_active_tokens = sum(
+            sum(1 for m in mask[1:] if m) for ids, mask, _, _ in all_seqs if len(ids) >= 2
+        )
+        if not all_seqs or total_active_tokens == 0:
+            return 0.0, 0
+
+        if self.token_weight_mode == "dr_grpo":
+            denom = float(max(1, len(all_seqs) * self.max_completion_length))
+        else:
+            denom = float(max(1, total_active_tokens))
+
+        self.model.train()
+        self.optimizer.zero_grad(set_to_none=True)
+        step_loss_val = 0.0
+        step_tokens = 0
+        use_kl = self.beta > 0.0 and is_peft_model(unwrapped)
+
+        for ids, mask, old_lps, adv in all_seqs:
+            if len(ids) < 2:
+                continue
+            step_tokens += len(ids)
+            input_t = torch.tensor(ids, dtype=torch.long, device=device).unsqueeze(0)
+            target_t = input_t[:, 1:]
+            mask_t = torch.tensor(mask[1:], dtype=torch.float32, device=device).unsqueeze(0)
+            if not bool(mask_t.bool().any()):
+                continue
+            old_t = torch.tensor(old_lps[1:], dtype=torch.float32, device=device).unsqueeze(0)
+
+            with self.compute_loss_context_manager():
+                cur_logps = _harness_sequence_logps(
+                    self.model,
+                    unwrapped,
+                    input_t,
+                    target_t,
+                    mask_t,
+                    temperature=self.temperature,
+                    chunk_size=self.chunk_size,
+                )
+                log_ratio = (cur_logps - old_t).clamp(min=-20.0, max=20.0)
+                ratio = torch.exp(log_ratio)
+                clipped = torch.clamp(ratio, 1.0 - self.clip_eps, 1.0 + self.clip_eps)
+                adv_t = torch.tensor(adv, dtype=torch.float32, device=device)
+                pg = -torch.minimum(ratio * adv_t, clipped * adv_t)
+
+                if use_kl:
+                    with torch.no_grad(), unwrapped.disable_adapter():
+                        ref_logps = _harness_sequence_logps(
+                            self.model,
+                            unwrapped,
+                            input_t,
+                            target_t,
+                            mask_t,
+                            temperature=self.temperature,
+                            chunk_size=self.chunk_size,
+                        )
+                    kl_delta = (ref_logps - cur_logps).clamp(min=-20.0, max=20.0)
+                    kl = torch.expm1(kl_delta) - kl_delta
+                    pg = pg + float(self.beta) * kl
+
+                seq_loss = (pg * mask_t).sum() / denom
+
+            self.accelerator.backward(seq_loss)
+            step_loss_val += float(seq_loss.detach().item())
+
+        max_grad_norm = float(getattr(self.args, "max_grad_norm", 1.0) or 0.0)
+        if max_grad_norm > 0.0:
+            self.accelerator.clip_grad_norm_(self.model.parameters(), max_grad_norm)
+        self.optimizer.step()
+        if self.lr_scheduler is not None:
+            self.lr_scheduler.step()
+        self.optimizer.zero_grad(set_to_none=True)
+        return step_loss_val, step_tokens
+
+    def close(self) -> None:
+        """Stop any managed guard proxy, sleep-mode vLLM server, and run Docker containers."""
+        server = self._guard_server
+        self._guard_server = None
+        if server is not None:
+            try:
+                server.stop()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("GuardProxyServer stop ignored error: %s", exc)
+        if self._owns_vllm_server and self._coordinator is not None:
+            try:
+                self._coordinator.stop_server()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Sleep-mode vLLM stop ignored error: %s", exc)
+            self._owns_vllm_server = False
+        elif self._coordinator is not None and hasattr(self._coordinator, "unload_all_loras"):
+            try:
+                self._coordinator.unload_all_loras()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Sleep-mode vLLM LoRA unload ignored error: %s", exc)
+        run_id = getattr(self.bridge, "run_id", None)
+        if run_id:
+            try:
+                from actuator.adapters.trl.harbor_openenv import cleanup_run_containers
+
+                cleanup_run_containers(str(run_id))
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Harbor container cleanup ignored error: %s", exc)
+
+    def train(
+        self,
+        resume_from_checkpoint: str | bool | None = None,
+        trial: Any = None,
+        ignore_keys_for_eval: list[str] | None = None,
+        **kwargs: Any,
+    ) -> TrainOutput:
+        from pathlib import Path
+
+        from actuator.adapters.trl.environments import (
+            audit_episode_logprobs,
+            compute_harness_group_rewards_and_advantages,
+        )
+        from actuator.adapters.trl.harness_grpo import route_group_to_harness
+        from actuator.harness.contracts import RolloutRequest
+
+        max_steps = max(1, int(getattr(self.args, "max_steps", 1) or 1))
+        groups_per_step = max(
+            1,
+            int(getattr(self.args, "per_device_train_batch_size", 1) or 1)
+            * int(getattr(self.args, "gradient_accumulation_steps", 1) or 1),
+        )
+        seed = int(getattr(self.args, "seed", 0) or 0)
+
+        self.create_optimizer_and_scheduler(num_training_steps=max_steps)
+        if getattr(self.args, "gradient_checkpointing", False) and hasattr(
+            self.model, "gradient_checkpointing_enable"
+        ):
+            gc_kwargs = getattr(self.args, "gradient_checkpointing_kwargs", None) or {}
+            self.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs=gc_kwargs)
+
+        self.state.max_steps = max_steps
+        self.state.global_step = 0
+        self.state.epoch = 0.0
+        self.state.num_train_epochs = 1
+        self.control = self.callback_handler.on_train_begin(self.args, self.state, self.control)
+
+        coordinator = self._get_coordinator()
+        t_start = time.perf_counter()
+        loss_total = 0.0
+        completed_steps = 0
+
+        try:
+            llm_url = self._ensure_vllm_server(coordinator)
+            if self.guard_enabled and self._guard_server is None:
+                from actuator.harness.guard_proxy import GuardProxyServer, ToolCallGuard
+
+                guard = ToolCallGuard(plugins=self.guard_plugins)
+                proxy = GuardProxyServer(llm_url, guard=guard)
+                proxy.start()
+                self._guard_server = proxy
+
+            initial_lora_path: Path | None = None
+            if is_peft_model(self.accelerator.unwrap_model(self.model)):
+                init_dir = coordinator.lora_dir / f"{self.vllm_lora_name}-v0"
+                initial_lora_path = self._save_lora_dir(init_dir)
+
+            for _step_idx in range(max_steps):
+                if self.control.should_training_stop:
+                    break
+                self.control = self.callback_handler.on_step_begin(
+                    self.args, self.state, self.control
+                )
+
+                def _rollout_fn(
+                    active_lora_name: str | None,
+                    _llm_url: str = llm_url,
+                ) -> tuple[list[tuple[str, list[Any], list[float], list[float]]], list[float], list[float]]:
+                    bundles: list[tuple[str, list[Any], list[float], list[float]]] = []
+                    means: list[float] = []
+                    stds: list[float] = []
+                    guard_url = self._guard_server.url if self._guard_server is not None else None
+                    model_id = active_lora_name or self.base_model_name
+                    for _ in range(groups_per_step):
+                        g_seq = self._group_seq
+                        self._group_seq += 1
+                        task_dir = self.task_dirs[g_seq % len(self.task_dirs)]
+                        group_id = f"g{g_seq}-{task_dir.name}"
+                        chosen = route_group_to_harness(
+                            group_id, self.harness_order, seed=seed
+                        )
+                        target = self.targets_by_name[chosen]
+                        reqs = [
+                            RolloutRequest(
+                                task_id=task_dir.name,
+                                task_dir=task_dir,
+                                harness=target,
+                                llm_url=_llm_url,
+                                model_name=model_id,
+                                group_id=group_id,
+                                attempt_idx=attempt,
+                                harness_patch_dir=self.harness_patch_dir,
+                                guard_url=guard_url,
+                                seed=seed + g_seq * self.num_generations + attempt,
+                                capture_tokens=True,
+                            )
+                            for attempt in range(self.num_generations)
+                        ]
+                        raw_results = self.bridge.run_rollouts(reqs)
+                        normalized, rewards, advantages, r_mean, r_std = (
+                            compute_harness_group_rewards_and_advantages(
+                                raw_results,
+                                shaper_config=self.efficiency_shaper,
+                                token_weight_mode=self.token_weight_mode,
+                                family_tool_budget=self.family_tool_budgets.get(task_dir.name),
+                            )
+                        )
+                        annotated, _, _, _ = audit_episode_logprobs(normalized)
+                        self.health_monitor.record_group(annotated)
+                        bundles.append((group_id, annotated, rewards, advantages))
+                        if math.isfinite(r_mean):
+                            means.append(r_mean)
+                        if math.isfinite(r_std):
+                            stds.append(r_std)
+                    return bundles, means, stds
+
+                def _train_step_fn(
+                    rollout_payload: tuple[
+                        list[tuple[str, list[Any], list[float], list[float]]],
+                        list[float],
+                        list[float],
+                    ],
+                ) -> tuple[float, int, list[float], list[float]]:
+                    bundles, means, stds = rollout_payload
+                    step_loss, step_tokens = self._run_grpo_update(bundles)
+                    return step_loss, step_tokens, means, stds
+
+                cycle = coordinator.run_cycle(
+                    rollout_fn=_rollout_fn,
+                    train_step_fn=_train_step_fn,
+                    save_lora_fn=self._save_lora_dir,
+                    initial_lora_path=initial_lora_path,
+                )
+                step_loss, step_tokens, means, stds = cycle["train_result"]
+                self.health_monitor.record_step(groups_per_step)
+                self._tokens_seen += int(step_tokens)
+                loss_total += float(step_loss)
+                completed_steps += 1
+                self.state.global_step = completed_steps
+                self.state.epoch = completed_steps / float(max_steps)
+
+                health = self.health_monitor.summary()
+                log_row: dict[str, Any] = {
+                    "loss": round(float(step_loss), 6),
+                    "learning_rate": float(self._get_learning_rate()),
+                    "num_tokens": float(self._tokens_seen),
+                    "harness/healthy": 1.0 if health["healthy"] else 0.0,
+                    "harness/zero_spread_rate": float(health["zero_spread_rate"]),
+                    "harness/verifier_error_rate": float(health["verifier_error_rate"]),
+                    "harness/guard_block_rate": float(health["guard_block_rate"]),
+                    "harness/turn_mismatch_rate": float(health["turn_mismatch_rate"]),
+                    "harness/compaction_rate": float(health["compaction_rate"]),
+                }
+                if means:
+                    log_row["reward"] = float(sum(means) / len(means))
+                if stds:
+                    log_row["reward_std"] = float(sum(stds) / len(stds))
+                self.log(log_row)
+
+                self.control = self.callback_handler.on_step_end(
+                    self.args, self.state, self.control
+                )
+                save_strategy = getattr(self.args.save_strategy, "value", self.args.save_strategy)
+                save_steps = int(getattr(self.args, "save_steps", 0) or 0)
+                if (
+                    save_strategy == "steps"
+                    and save_steps > 0
+                    and completed_steps % save_steps == 0
+                ):
+                    ckpt_dir = Path(self.args.output_dir) / f"checkpoint-{completed_steps}"
+                    self.save_model(str(ckpt_dir))
+                    self.control = self.callback_handler.on_save(
+                        self.args, self.state, self.control
+                    )
+
+            runtime = time.perf_counter() - t_start
+            avg_loss = loss_total / max(1, completed_steps)
+            final_metrics = {
+                "train_runtime": round(runtime, 4),
+                "train_loss": round(avg_loss, 6),
+                "num_tokens": float(self._tokens_seen),
+                "steps": completed_steps,
+            }
+            self.log(final_metrics)
+            self.control = self.callback_handler.on_train_end(
+                self.args, self.state, self.control
+            )
+            return TrainOutput(self.state.global_step, avg_loss, final_metrics)
+        finally:
+            self.close()

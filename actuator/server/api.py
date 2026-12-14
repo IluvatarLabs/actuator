@@ -58,12 +58,17 @@ from actuator.server import download
 from actuator.server.addons import ADDONS_BY_NAME, AddonManager
 from actuator.server.chat import (
     ChatSessionManager,
+    ChatThreadStore,
     coded,
     context_length,
     detect_local_models,
     inspect_chat_artifact,
+    inspect_external_backend,
+    is_external_chat_backend,
     validate_chat_steering,
+    validate_thread_id,
 )
+from actuator.server.describe import draft_vibe_recipe, save_template_yaml
 from actuator.server.exports import RUN_GGUF, export_options, export_quality
 from actuator.server.jobs import (
     COMMANDS,
@@ -77,6 +82,7 @@ from actuator.server.jobs import (
     _now,
     _yaml_file_requests_vocab_trim,
     export_form,
+    is_frozen_harness_opt,
     job_request,
     options,
     parse_argv,
@@ -205,6 +211,8 @@ checks have reported (held back from export where one blocked it); `false` other
 - `model_adapter`: `true` when that model is a LoRA adapter alone (no `config.json` of its own), \
 which a pipeline merges onto its original (a `merge` stage) before it shrinks it; `false` \
 otherwise.
+- `has_diff`: `true` when this job's report directory holds a computed model-diff report \
+(`diff.json`); `false` otherwise.
 - `counts`: `{"n", "better", "same", "worse", "held_back"}`, the held-back rows of the verified \
 record that were judged (`n`) and how they came out, and how many the run held back \
 (`held_back`, more than `n` when a fixed sample of them was judged; `null` when the record does \
@@ -253,9 +261,26 @@ made on a run (`export`, `push`, `diff`, `generate`, `data-validate`, `data-spli
 engine method that does not read Stop and Keep (such as DPO, ORPO, or GRPO on MLX; MLX SFT and ES \
 support Stop and Keep and Resume), so it trains to its end (`POST /v0/jobs/{job_id}/stop` is \
 refused for it); absent otherwise.
-- Optional audit and training summaries (`safety_audit`, `epistemic`, `redteam`, `surgery`, \
-`training_summary`): concise aggregate summaries attached from a verified `receipt.json` only \
-when present (never raw red-team transcripts).
+- Optional audit and training summaries (`safety_audit`, `behavioral_audit`, `rl_integrity`, \
+`epistemic`, `redteam`, `surgery`, `training_summary`): concise aggregate summaries attached from \
+a verified `receipt.json` only when present (never raw red-team transcripts).
+- `pipeline_steps`: ordered list of step outcomes (`step_id`, `kind`, `status`, `artifact_kind`, \
+`artifact_path`, `receipt_path`, `metrics`, `elapsed_s`) for multi-step pipeline runs; `null` \
+otherwise.
+- `harness_verdict`: verified paired agent-harness evaluation report (`primary_metric`, \
+`k_attempts`, `n_test`, `base_avg_at_k`, `candidate_avg_at_k`, `delta_avg_at_k`, `ci_95_low`, \
+`ci_95_high`, `p_value`, `verdict`, `efficiency`, `sanity`, optional `attribution`, and, where \
+the run recorded them, `trained_reasoning` (`{"effort", "thinking"}`, plus `mixed` for a \
+combined adapter: the reasoning setting the adapter was trained with), `evaluated_reasoning` (the \
+setting the verdict was judged at) and `reasoning_warning` (a plain warning when the two differ, \
+or `null`)); `null` otherwise.
+- `split_digests`: SHA-256 digests of the `train`, `dev`, and untouched `test` task splits when \
+recorded by a verified receipt; `null` otherwise.
+- `test_reads`: count of times the untouched `test` split was read (`1` for a valid one-shot \
+final verdict); `null` otherwise.
+- `artifact_kind`: delivery artifact kind for a completed or stopped job: `model`, \
+`harness_patch` (frozen-weight harness optimization), or `bundle` (coupled adapter and harness \
+patch); `null` otherwise.
 
 **A run outlives its server.** A job's process keeps running when its server stops without \
 ending it (killed, or crashed), and the next server on the same folder takes it up: it is \
@@ -286,7 +311,8 @@ the Mac engine cannot train; facts `{"model", "parts"}`, each part `vision` or `
 `images_unsupported`, `images_in_compare`, `image_unreadable`, `no_original_model`, \
 `thinking_unsupported`, `conversation_full`, `canary_unscored` (a requested canary, safety, or \
 epistemic check cannot run while evaluation is turned off or set to a mode that does not score \
-it), \
+it), `agent_tasks_need_linux` (agent-task containers run only on Linux with Docker in this \
+release), `docker_unavailable` (Linux host missing a reachable Docker Engine 28 or newer), \
 `steering_invalid` (invalid steering strength, incompatible steering vector dimensions, or a \
 steering artifact outside the server's runs directory), `setting_unknown` (a job request holding a field \
 its kind does not take, facts `{"kind", "settings"}`), `budget_infeasible` (target VRAM below \
@@ -311,7 +337,10 @@ merging, and a recipe's `merge_back`), `heretic` (opt-in external refusal remova
 Pint, RDKit, SciPy), `vllm-export` (vLLM \
 quantization, kept in its own environment), `vllm` (vLLM itself, which the check of a copy made \
 for vLLM runs in; Linux only), `speculative` (SpecForge EAGLE-3/MTP draft-head training, kept in \
-its own isolated Linux CUDA environment), `unsloth` (the Unsloth engine), and `engine` for the \
+its own isolated Linux CUDA environment), `unsloth` (the Unsloth engine), `harbor` (Harbor agent \
+task containers and OpenEnv), `safeagents` (local tool-call safety guard proxy), `optimize` \
+(GEPA and SkillOpt harness optimizers), `harness` (all-in-one bundle installing `harbor`, \
+`safeagents`, and `optimize`), and `engine` for the \
 Hugging Face sign-in, Hub datasets, lm-eval's benchmarks and llama.cpp's tools (GGUF and Ollama \
 exports, on Linux and Apple Silicon Macs, where Actuator fetches them; Actuator does not fetch \
 the export tools on Windows yet, so adding to Ollama and saving the one file are not offered \
@@ -418,7 +447,7 @@ def _error(code: str, reason: str, *, refusal: dict[str, Any] | None = None) -> 
 
 def _sse_frame(event: str, data: Any) -> bytes:
     encoded = json.dumps(_finite(data), allow_nan=False)
-    return f"event: {event}\ndata: {encoded}\n\n".encode("utf-8")
+    return f"event: {event}\ndata: {encoded}\n\n".encode()
 
 
 def _static_root() -> Path:
@@ -973,7 +1002,7 @@ def _explain_in_process(report: Path) -> dict[str, Any]:
                 "lines": list(lines),
                 "document": {**document, "plain": plain},
             }
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001
             return {"exit_code": 2, "lines": [f"error: {exc}"], "document": None}
 
     if not has_receipt:
@@ -1019,7 +1048,7 @@ def _explain_in_process(report: Path) -> dict[str, Any]:
         return {"exit_code": exit_code, "lines": lines, "document": payload}
     except ActuatorRefusal as exc:
         return {"exit_code": 2, "lines": [str(exc)], "document": None}
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         return {"exit_code": 2, "lines": [f"{type(exc).__name__}: {exc}"], "document": None}
 
 
@@ -1075,13 +1104,23 @@ def _pipeline_hardware_note(report: Any, recipe: Any, machine: Any) -> str | Non
 
 
 def _catalog_hardware_info(yaml_path: str | None) -> tuple[bool, str | None]:
-    """Return ``(available, hardware_note)`` for one catalog recipe YAML on this computer."""
+    """Return ``(available, hardware_note)`` for one catalog recipe YAML on this computer.
+
+    Supports both single-stage ``ApplianceRecipe`` documents and multi-step ``PipelineRecipe``
+    documents (``steps:``), running :func:`actuator.recipes.compat.check_compatibility` against
+    detected local hardware so CUDA-only harness and co-optimization recipes are marked
+    unavailable on macOS/CPU while frozen-weight harness recipes remain available.
+    """
     if not yaml_path:
         return True, None
     import yaml
 
     from actuator.recipes import compat, hardware, sequence
     from actuator.recipes.hardware import recipe_hardware_requirement
+    from actuator.recipes.stages import (
+        is_pipeline_document as is_steps_pipeline_document,
+    )
+    from actuator.recipes.stages import parse_pipeline_recipe
 
     try:
         raw = yaml.safe_load(Path(yaml_path).read_text(encoding="utf-8"))
@@ -1105,6 +1144,37 @@ def _catalog_hardware_info(yaml_path: str | None) -> tuple[bool, str | None]:
         )
         note = _pipeline_hardware_note(report, recipe, machine)
         return (note is None), note
+    if is_steps_pipeline_document(raw):
+        from actuator.recipes.stages import agent_tasks_refusal
+
+        if agent_tasks_refusal(raw) is not None:
+            return False, "Needs a Linux computer with Docker"
+        machine = hardware.detect()
+        target: Any = raw
+        with suppress(Exception):
+            target = parse_pipeline_recipe(raw, source=yaml_path)
+        report = compat.check_compatibility(target, hardware=machine)
+        if not report.ok:
+            cuda_codes = frozenset(
+                {
+                    "cuda_harness_grpo_requires_cuda",
+                    "hardware_kernel_unsupported",
+                    "multi_gpu_distill_requires_cuda",
+                }
+            )
+            if machine.kind != "cuda" and any(f.code in cuda_codes for f in report.incompatible):
+                return False, "Needs an NVIDIA graphics card"
+            first = report.incompatible[0].message.rstrip(".")
+            return False, first or "Not compatible with this computer's hardware"
+        for step in raw.get("steps") or ():
+            if not isinstance(step, dict) or step.get("enabled") is False:
+                continue
+            body = step.get("recipe")
+            if isinstance(body, dict):
+                note = recipe_hardware_requirement(body)
+                if note is not None:
+                    return False, note
+        return True, None
     note = recipe_hardware_requirement(raw)
     return (note is None), note
 
@@ -1132,8 +1202,510 @@ def _catalog_stages(yaml_path: str | None) -> list[dict[str, Any]] | None:
     ]
 
 
+def _catalog_defaults(yaml_path: str | None) -> dict[str, Any]:
+    """Read lightweight single-stage setup hints (dataset, environment, quantization, reward) from a catalog YAML."""
+    if not yaml_path:
+        return {}
+    import yaml
+
+    try:
+        raw = yaml.safe_load(Path(yaml_path).read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+    transform = raw.get("transform")
+    if isinstance(transform, dict):
+        if isinstance(transform.get("dataset"), str) and transform["dataset"].strip():
+            out["dataset"] = transform["dataset"].strip()
+        if isinstance(transform.get("environment"), str) and transform["environment"].strip():
+            env_spec = transform["environment"].strip()
+            out["environment"] = env_spec
+            out.setdefault("dataset", env_spec)
+        if isinstance(transform.get("reward"), str) and transform["reward"].strip():
+            out["reward"] = transform["reward"].strip()
+    if isinstance(raw.get("quantization"), str) and raw["quantization"].strip():
+        out["quantization"] = raw["quantization"].strip()
+    return out
+
+
+_DATASET_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_SECRET_PII_KEYS = frozenset({"private_key", "api_secret", "bearer_token"})
+
+
+def _validate_dataset_id(raw: Any) -> str:
+    """Strictly validate a dataset/upload id (rejecting path separators and traversal)."""
+    if not isinstance(raw, str):
+        raise ActuatorRefusal("Invalid dataset identifier.", code="invalid_dataset_id")
+    cleaned = raw.strip()
+    if (
+        not cleaned
+        or ".." in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or "\x00" in cleaned
+        or not _DATASET_ID_RE.fullmatch(cleaned)
+    ):
+        raise ActuatorRefusal(
+            f"Invalid dataset id {raw!r}; path traversal and path separators are refused.",
+            code="invalid_dataset_id",
+        )
+    return cleaned
+
+
+def _resolve_review_dataset(
+    store_root: Path,
+    uploads_root: Path,
+    upload_id: str,
+) -> tuple[Path, Path, str]:
+    """Resolve ``upload_id`` strictly inside ``uploads_root`` (or a job folder inside ``store_root``).
+
+    Returns ``(dataset_dir, dataset_file, display_filename)``. Rejects symlinks and any path
+    escaping ``store_root``.
+    """
+    valid_id = _validate_dataset_id(upload_id)
+    root_resolved = store_root.resolve()
+    uploads_resolved = uploads_root.resolve()
+
+    # 1. Uploaded datasets under <store.root>/uploads/<upload_id>/
+    if uploads_root.is_dir() and not uploads_root.is_symlink():
+        candidate_dir = uploads_root / valid_id
+        if candidate_dir.is_symlink():
+            raise ActuatorRefusal(
+                f"Dataset folder {valid_id!r} cannot be a symbolic link.",
+                code="invalid_dataset_id",
+            )
+        if candidate_dir.is_dir():
+            resolved_dir = candidate_dir.resolve()
+            if not resolved_dir.is_relative_to(uploads_resolved) or resolved_dir.parent != uploads_resolved:
+                raise ActuatorRefusal(
+                    f"Dataset folder {valid_id!r} escaped the uploads directory.",
+                    code="invalid_dataset_id",
+                )
+            meta_file = resolved_dir / ".meta.json"
+            filename: str | None = None
+            if meta_file.is_file() and not meta_file.is_symlink():
+                with suppress(OSError, ValueError):
+                    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                    if isinstance(meta, dict) and isinstance(meta.get("filename"), str):
+                        filename = Path(meta["filename"]).name
+            if filename:
+                file_path = resolved_dir / filename
+                if file_path.is_symlink():
+                    raise ActuatorRefusal("Dataset file cannot be a symbolic link.", code="invalid_dataset_id")
+                resolved_file = file_path.resolve(strict=False)
+                if (
+                    resolved_file.is_file()
+                    and resolved_file.is_relative_to(resolved_dir)
+                    and resolved_file.parent == resolved_dir
+                ):
+                    return resolved_dir, resolved_file, filename
+            for entry in sorted(resolved_dir.iterdir()):
+                if (
+                    entry.is_file()
+                    and not entry.is_symlink()
+                    and not entry.name.startswith(".")
+                    and entry.name not in ("curated.jsonl", "golden.jsonl")
+                ):
+                    resolved_file = entry.resolve()
+                    if resolved_file.is_relative_to(resolved_dir):
+                        return resolved_dir, resolved_file, entry.name
+
+    # 2. Job-scoped generated/filtered dataset inside <store.root>/<job_id>/
+    try:
+        is_uuid = str(uuid.UUID(valid_id)) == valid_id
+    except ValueError:
+        is_uuid = False
+    if is_uuid:
+        job_dir = store_root / valid_id
+        if not job_dir.is_symlink() and job_dir.is_dir():
+            resolved_job_dir = job_dir.resolve()
+            if resolved_job_dir.is_relative_to(root_resolved) and resolved_job_dir.parent == root_resolved:
+                for rel_name in ("report/generated.jsonl", "report/kept.jsonl", "generated.jsonl", "source.jsonl"):
+                    cand = resolved_job_dir / rel_name
+                    if cand.is_file() and not cand.is_symlink():
+                        resolved_cand = cand.resolve()
+                        if resolved_cand.is_relative_to(resolved_job_dir):
+                            return resolved_cand.parent, resolved_cand, resolved_cand.name
+
+    raise _NotFound(f"no dataset {valid_id}")
+
+
+def _json_safe_value(value: Any) -> Any:
+    """Normalize non-JSON-native values (e.g. PyArrow bytes, datetime, date, Decimal) safely."""
+    from datetime import date, datetime
+    from decimal import Decimal
+
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).decode("utf-8", errors="replace")
+    if isinstance(value, (datetime, date)):
+        return value.isoformat()
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            return None
+        as_float = float(value)
+        return as_float if math.isfinite(as_float) else str(value)
+    if isinstance(value, dict):
+        return {str(k): _json_safe_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe_value(item) for item in value]
+    if hasattr(value, "as_py") and callable(value.as_py):
+        with suppress(Exception):
+            return _json_safe_value(value.as_py())
+    if hasattr(value, "item") and callable(value.item):
+        with suppress(Exception):
+            return _json_safe_value(value.item())
+    return str(value)
+
+
+def _load_dataset_rows(file_path: Path) -> list[dict[str, Any]]:
+    """Read dataset rows from JSONL, JSON, CSV, TXT, or Parquet into a list of dicts."""
+    import csv
+
+    suffix = file_path.suffix.lower()
+    rows: list[dict[str, Any]] = []
+    if suffix == ".jsonl":
+        for line_no, raw_line in enumerate(
+            file_path.read_text(encoding="utf-8-sig", errors="replace").splitlines(), 1
+        ):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                parsed = json.loads(stripped)
+            except ValueError as exc:
+                raise ActuatorRefusal(f"Invalid JSON on line {line_no}: {exc}") from None
+            row = _json_safe_value(parsed)
+            rows.append(row if isinstance(row, dict) else {"text": str(row)})
+        return rows
+    if suffix == ".json":
+        try:
+            parsed = json.loads(file_path.read_text(encoding="utf-8-sig", errors="replace"))
+        except ValueError as exc:
+            raise ActuatorRefusal(f"Invalid JSON file: {exc}") from None
+        if isinstance(parsed, list):
+            return [
+                item if isinstance(item, dict) else {"text": str(item)}
+                for item in (_json_safe_value(entry) for entry in parsed)
+            ]
+        safe_parsed = _json_safe_value(parsed)
+        if isinstance(safe_parsed, dict):
+            return [safe_parsed]
+        return [{"text": str(safe_parsed)}]
+    if suffix == ".csv":
+        with open(file_path, encoding="utf-8-sig", errors="replace", newline="") as handle:
+            reader = csv.DictReader(handle)
+            return [_json_safe_value(dict(item)) for item in reader]
+    if suffix == ".txt":
+        for raw_line in file_path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
+            if raw_line.strip():
+                rows.append({"text": raw_line})
+        return rows
+    # Fallback for Parquet or other formats supported by actuator.data.rows
+    from actuator.data.rows import _iter_raw
+
+    for item in _iter_raw(file_path):
+        safe_item = _json_safe_value(dict(item) if isinstance(item, dict) else {"text": str(item)})
+        rows.append(safe_item if isinstance(safe_item, dict) else {"text": str(safe_item)})
+    return rows
+
+
+def _scan_and_mask_secrets(value: Any) -> tuple[Any, dict[str, int]]:
+    """Scan a row recursively (keys and values) for PII/secrets; mask raw secret tokens while reporting exact counts."""
+    from actuator.eval.providers import (
+        _API_SECRET_RE,
+        _BEARER_TOKEN_RE,
+        _PRIVATE_KEY_RE,
+        mask_pii_and_secrets,
+    )
+
+    total_counts: dict[str, int] = {}
+
+    def _merge(counts: dict[str, int]) -> None:
+        for key, val in counts.items():
+            total_counts[key] = total_counts.get(key, 0) + int(val)
+
+    def _mask_secrets_only(text: str) -> str:
+        out = _PRIVATE_KEY_RE.sub("[REDACTED_PRIVATE_KEY]", text)
+        out = _API_SECRET_RE.sub("[REDACTED_SECRET]", out)
+        out = _BEARER_TOKEN_RE.sub(r"\1[REDACTED_TOKEN]", out)
+        return out
+
+    def _walk(node: Any) -> Any:
+        if isinstance(node, str):
+            _masked_all, counts = mask_pii_and_secrets(node)
+            _merge(counts)
+            if any(k in _SECRET_PII_KEYS for k in counts):
+                return _mask_secrets_only(node)
+            return node
+        if isinstance(node, list):
+            return [_walk(item) for item in node]
+        if isinstance(node, dict):
+            return {str(_walk(str(k))): _walk(v) for k, v in node.items()}
+        return node
+
+    sanitized = _walk(value)
+    return sanitized, total_counts
+
+
+def _row_text_summary(row: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if isinstance(row.get("messages"), list):
+        for msg in row["messages"]:
+            if isinstance(msg, dict):
+                role = str(msg.get("role") or "")
+                content = msg.get("content")
+                if isinstance(content, str) and content.strip():
+                    parts.append(f"{role}: {content.strip()}" if role else content.strip())
+    else:
+        for key, val in row.items():
+            if isinstance(val, str) and val.strip():
+                parts.append(f"{key}: {val.strip()}")
+            elif val is not None and not isinstance(val, (dict, list)):
+                parts.append(f"{key}: {val}")
+    return " | ".join(parts)
+
+
+def _row_quality_flags(
+    row: dict[str, Any],
+    summary_text: str,
+    pii_counts: dict[str, int],
+    seen_digests: set[str],
+) -> list[str]:
+    flags: list[str] = []
+    stripped = summary_text.strip()
+    if not stripped:
+        flags.append("empty_text")
+    else:
+        if len(stripped) < 10:
+            flags.append("short_text")
+        if len(stripped) > 16000:
+            flags.append("long_text")
+        digest = hashlib.sha256(" ".join(stripped.lower().split()).encode("utf-8")).hexdigest()
+        if digest in seen_digests:
+            flags.append("duplicate")
+        else:
+            seen_digests.add(digest)
+
+    messages = row.get("messages")
+    if isinstance(messages, list):
+        roles = [
+            str(m.get("role") or "").strip().lower()
+            for m in messages
+            if isinstance(m, dict)
+        ]
+        non_sys = [r for r in roles if r != "system"]
+        if any(non_sys[i] == non_sys[i + 1] for i in range(len(non_sys) - 1)):
+            flags.append("non_alternating_turns")
+        if "assistant" not in non_sys:
+            flags.append("missing_assistant")
+
+    if any(k in _SECRET_PII_KEYS for k in pii_counts):
+        flags.append("contains_secret")
+    if any(k not in _SECRET_PII_KEYS for k in pii_counts):
+        flags.append("contains_pii")
+    return flags
+
+
+def _read_review_state(dataset_dir: Path) -> dict[str, Any]:
+    state_file = dataset_dir / ".review.json"
+    if state_file.is_symlink() or not state_file.is_file():
+        return {"edits": {}, "rejected": [], "golden": []}
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"edits": {}, "rejected": [], "golden": []}
+    if not isinstance(data, dict):
+        return {"edits": {}, "rejected": [], "golden": []}
+    return {
+        "edits": data.get("edits") if isinstance(data.get("edits"), dict) else {},
+        "rejected": [int(i) for i in data.get("rejected", []) if isinstance(i, int) and not isinstance(i, bool)],
+        "golden": [int(i) for i in data.get("golden", []) if isinstance(i, int) and not isinstance(i, bool)],
+    }
+
+
+def _atomic_write_text(dest: Path, content: str) -> None:
+    if dest.is_symlink():
+        raise ActuatorRefusal(f"Refusing to write through symbolic link {dest.name}.")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+        os.replace(tmp_name, dest)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
+def _harness_preset(yaml_path: str | None) -> dict[str, Any] | None:
+    """The train request fields that choose what an agent-harness pipeline recipe chooses, for
+    Setup's Agent Tasks form (``actuator train --harness ... --harness-opt ... --coopt ...``
+    synthesizes the same kind of pipeline, ``recipes.train``); ``None`` for any recipe that form
+    cannot express (several harnesses, adapter composition) or that is not a harness pipeline.
+    ``exact`` is whether the form's request runs the same pipeline as the recipe: only for
+    improving the harness with the weights frozen (``recipes.train`` synthesizes that recipe's
+    steps and settings); a recipe that trains the model keeps settings of its own (memory, vLLM,
+    learning rate), so it runs as written instead."""
+    if not yaml_path:
+        return None
+    import yaml
+
+    try:
+        doc = yaml.safe_load(Path(yaml_path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return None
+    if not isinstance(doc, dict) or not isinstance(doc.get("steps"), list):
+        return None
+    steps = [s for s in doc["steps"] if isinstance(s, dict) and s.get("enabled") is not False]
+    kinds = [str(s.get("kind") or "") for s in steps]
+    if kinds.count("harness_adapter") > 1 or {"super_adapter", "lora_soup"} & set(kinds):
+        return None
+
+    def cfg(step: dict[str, Any]) -> dict[str, Any]:
+        return step.get("config") if isinstance(step.get("config"), dict) else {}
+
+    preset: dict[str, Any] = {"coopt": None, "harness_opt": None, "reflection_model": None}
+    if "coopt" in kinds:
+        step = steps[kinds.index("coopt")]
+        preset["coopt"] = "alternating"
+        preset["harness_opt"] = str(cfg(step).get("harness_engine") or "gepa")
+        preset["reflection_model"] = cfg(step).get("reflection_model")
+    elif "harness_refine" in kinds:
+        step = steps[kinds.index("harness_refine")]
+        preset["harness_opt"] = str(cfg(step).get("engine") or "gepa")
+        preset["reflection_model"] = cfg(step).get("reflection_model")
+    elif "harness_adapter" not in kinds:
+        return None
+    dataset = next(
+        (cfg(s)["dataset"] for s in steps if isinstance(cfg(s).get("dataset"), str)), None
+    )
+    harness = doc.get("harness") or next(
+        (cfg(s)["harness"] for s in steps if isinstance(cfg(s).get("harness"), str)), None
+    )
+    if not isinstance(dataset, str) or not isinstance(harness, str):
+        return None
+    preset.update(
+        harness=harness,
+        source_hub=dataset,
+        guard=any(cfg(s).get("guard") is True for s in steps),
+        model=doc.get("model") if isinstance(doc.get("model"), str) else None,
+    )
+    if not isinstance(preset["reflection_model"], str):
+        preset["reflection_model"] = doc.get("reflection_model") if isinstance(doc.get("reflection_model"), str) else None
+    from actuator.server.readiness import frozen_pipeline
+
+    preset["exact"] = preset["harness_opt"] is not None and frozen_pipeline(doc)
+    return preset
+
+
+def _with_reflection(doc: dict[str, Any], model: Any, base: Any) -> dict[str, Any]:
+    """``doc`` with a recipe job's ``reflection_model`` / ``reflection_api_base`` applied to its
+    ``harness_refine`` and ``coopt`` steps, as ``actuator run`` applies the flags
+    (``cli._main._apply_pipeline_reflection_overrides``): a model named alone drops the step's own
+    server address."""
+    refl_m = model.strip() if isinstance(model, str) and model.strip() else None
+    refl_b = base.strip() if isinstance(base, str) and base.strip() else None
+    if not (refl_m or refl_b) or not isinstance(doc.get("steps"), list):
+        return doc
+    steps: list[Any] = []
+    for step in doc["steps"]:
+        if isinstance(step, dict) and step.get("kind") in ("harness_refine", "coopt"):
+            cfg = dict(step.get("config") or {}) if isinstance(step.get("config") or {}, dict) else {}
+            if refl_m:
+                cfg["reflection_model"] = refl_m
+                if not refl_b:
+                    cfg.pop("reflection_api_base", None)
+            if refl_b:
+                cfg["reflection_api_base"] = refl_b
+            step = {**step, "config": cfg}
+        steps.append(step)
+    return {**doc, "steps": steps}
+
+
+def _merge_compat_reports(
+    check_report: dict[str, Any] | None,
+    recipe_report: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Combine ``compat.check_compatibility`` and ``compat.validate_recipe_compatibility`` dicts
+    so both harness/pipeline findings (``level``, ``counts``) and single-recipe block findings
+    (``state``, ``canonical_order``, ``blocking``, ``warnings``) are preserved without loss."""
+    if check_report is None:
+        return recipe_report
+    if recipe_report is None:
+        return check_report
+    seen: set[tuple[str, str]] = set()
+    findings: list[dict[str, Any]] = []
+    for source in (check_report, recipe_report):
+        for raw in source.get("findings") or ():
+            if not isinstance(raw, dict):
+                continue
+            item = dict(raw)
+            lvl = item.get("level") or item.get("state")
+            if isinstance(lvl, str):
+                item.setdefault("level", lvl)
+                item.setdefault("state", lvl)
+            key = (str(item.get("code") or ""), str(item.get("message") or ""))
+            if key not in seen:
+                seen.add(key)
+                findings.append(item)
+    counts = {"incompatible": 0, "ordered": 0, "degraded": 0, "compatible": 0}
+    for item in findings:
+        lvl = str(item.get("level") or item.get("state") or "")
+        if lvl in counts:
+            counts[lvl] += 1
+    ok = bool(check_report.get("ok", True)) and bool(recipe_report.get("ok", True))
+    state = (
+        "incompatible"
+        if counts["incompatible"]
+        else (
+            "ordered"
+            if counts["ordered"]
+            else (
+                "degraded"
+                if counts["degraded"]
+                else str(recipe_report.get("state") or "compatible")
+            )
+        )
+    )
+    blocking = [
+        item for item in findings if item.get("blocking") or item.get("level") == "incompatible"
+    ]
+    warnings_list = [
+        item
+        for item in findings
+        if not item.get("blocking") and item.get("level") in ("degraded", "ordered")
+    ]
+    merged: dict[str, Any] = {
+        "ok": ok,
+        "state": state,
+        "counts": counts,
+        "findings": findings,
+        "blocking": blocking,
+        "warnings": warnings_list,
+    }
+    if "canonical_order" in recipe_report:
+        merged["canonical_order"] = recipe_report["canonical_order"]
+    return merged
+
+
 def _validate_in_process(body: dict[str, Any]) -> dict[str, Any]:
-    """Validate a YAML recipe or linear ``PipelineRecipe`` in-process without spawning a subprocess."""
+    """Validate a YAML recipe (single-stage, linear ``stages:`` pipeline, or multi-step
+    ``steps:`` pipeline) in-process; ``readiness`` is ``null`` except for a compatible
+    ``steps:`` pipeline that runs agent tasks (:mod:`actuator.server.readiness`)."""
+    result = _validate_document(body)
+    result.setdefault("readiness", None)
+    return result
+
+
+def _validate_document(body: dict[str, Any]) -> dict[str, Any]:
+    """Validate a YAML recipe (single-stage, linear ``stages:`` pipeline, or multi-step
+    ``steps:`` pipeline) in-process."""
     import yaml
 
     source_text = body.get("source_text")
@@ -1176,6 +1748,7 @@ def _validate_in_process(body: dict[str, Any]) -> dict[str, Any]:
             "warnings": [],
             "summary": None,
             "refused": refusal_record(ActuatorRefusal(msg)),
+            "compatibility": None,
         }
 
     from actuator.recipes import compat, hardware, sequence
@@ -1278,14 +1851,82 @@ def _validate_in_process(body: dict[str, Any]) -> dict[str, Any]:
 
     warnings: list[str] = []
     try:
+        from actuator.recipes import compat
+        from actuator.recipes.hardware import detect
+        from actuator.recipes.stages import is_pipeline_document, parse_pipeline_recipe
+
+        if is_pipeline_document(parsed_yaml):
+            from actuator.recipes.stages import agent_tasks_refusal
+            from actuator.server.readiness import pipeline_needs, platform_item, readiness
+
+            platform_refusal = agent_tasks_refusal(parsed_yaml)
+            platform = platform_item()
+            if platform_refusal is not None and platform is not None:
+                # Agent tasks do not run on this computer at all: that reason alone, as the run
+                # itself refuses, and as the readiness list Setup and the recipe screen show.
+                return {
+                    "ok": False,
+                    "valid": False,
+                    "errors": [str(platform_refusal)],
+                    "warnings": warnings,
+                    "summary": None,
+                    "refused": refusal_record(platform_refusal),
+                    "compatibility": None,
+                    "readiness": [platform],
+                }
+            parsed_yaml = _with_reflection(parsed_yaml, body.get("reflection_model"), body.get("reflection_api_base"))
+            pipe = parse_pipeline_recipe(parsed_yaml, source=source_label)
+            report = compat.check_compatibility(pipe, hardware=detect(), check_task_sets=True)
+            compat_dict = report.to_dict()
+            if not report.ok:
+                errs = [f.message for f in report.incompatible] or ["Compatibility check failed."]
+                return {
+                    "ok": False,
+                    "valid": False,
+                    "errors": errs,
+                    "warnings": warnings,
+                    "summary": None,
+                    "refused": refusal_record(ActuatorRefusal(errs[0])),
+                    "compatibility": compat_dict,
+                    "readiness": None,
+                }
+            return {
+                "ok": True,
+                "valid": True,
+                "errors": [],
+                "warnings": warnings,
+                "summary": {
+                    "model": pipe.model,
+                    "method": "pipeline",
+                    "steps": [step.kind for step in pipe.enabled_steps()],
+                    "keys": sorted(parsed_yaml.keys()),
+                },
+                "refused": None,
+                "compatibility": compat_dict,
+                "readiness": readiness(pipeline_needs(parsed_yaml)),
+            }
+
         from actuator.recipes.schema import parse_recipe
 
         recipe = parse_recipe(parsed_yaml, source=source_label)
+        compat_report = compat.check_compatibility(recipe, hardware=detect())
+        compat_dict = compat_report.to_dict()
         from actuator.recipes.pipeline import validate_document
 
         _compiled, report = validate_document(recipe)
         if report is not None and hasattr(report, "warnings"):
             warnings.extend(str(w) for w in getattr(report, "warnings", ()))
+        # How the choices go together is said once, in ``compatibility``, as the preview says it;
+        # not again among the warnings, where the check writes its findings in the command line's
+        # words (the order of the run's own steps among them).
+        found = (getattr(report, "compatibility", None) or {}).get("findings") or []
+        said = [
+            text
+            for finding in found
+            for text in (finding.get("message"), finding.get("plain"))
+            if isinstance(text, str) and text
+        ]
+        warnings = [w for w in warnings if not any(text in w for text in said)]
         if report is not None and not getattr(report, "ok", True):
             errs = [str(e) for e in getattr(report, "errors", ())] or ["Validation failed."]
             return {
@@ -1295,6 +1936,7 @@ def _validate_in_process(body: dict[str, Any]) -> dict[str, Any]:
                 "warnings": warnings,
                 "summary": None,
                 "refused": refusal_record(ActuatorRefusal(errs[0])),
+                "compatibility": compat_dict,
             }
         from actuator.recipes.hardware import hardware_recipe_refusal
 
@@ -1307,6 +1949,18 @@ def _validate_in_process(body: dict[str, Any]) -> dict[str, Any]:
                 "warnings": warnings,
                 "summary": None,
                 "refused": refusal_record(hw_refusal),
+                "compatibility": compat_dict,
+            }
+        if not compat_report.ok:
+            errs = [f.message for f in compat_report.incompatible]
+            return {
+                "ok": False,
+                "valid": False,
+                "errors": errs,
+                "warnings": warnings,
+                "summary": None,
+                "refused": refusal_record(ActuatorRefusal(errs[0])),
+                "compatibility": compat_dict,
             }
         raw_transform = parsed_yaml.get("transform")
         raw_kind = raw_transform.get("kind") if isinstance(raw_transform, dict) else None
@@ -1316,23 +1970,47 @@ def _validate_in_process(body: dict[str, Any]) -> dict[str, Any]:
         # helper, said only when the check passed; PROCESSOR_NOTE is left out because the
         # page already shows it as its standing note on a computer with no graphics card.
         from actuator.cli._main import PROCESSOR_NOTE, _processor_note
+        from actuator.recipes.pipeline import _compat_advisory_lines
 
         warnings.extend(n for n in _processor_note(recipe) if n != PROCESSOR_NOTE)
-        # When recipes.compat exposes single-recipe compatibility checking, surface each finding by
-        # code for the UI to render in plain words and omit duplicate CLI-worded warnings.
+        # Findings already carried in ``compatibility`` are omitted from ``warnings`` so the UI
+        # renders each advisory once (never both via compatNotes and via result.warnings).
+        said: set[str] = {
+            *(f.message for f in compat_report.findings),
+            *_compat_advisory_lines(compat_report),
+        }
         validate_recipe_compat = getattr(compat, "validate_recipe_compatibility", None)
-        compat_dict: dict[str, Any] | None = None
+        recipe_compat_dict: dict[str, Any] | None = None
         if callable(validate_recipe_compat):
-            compat_report = validate_recipe_compat(
+            recipe_compat_report = validate_recipe_compat(
                 recipe,
                 host_kind=hardware.detect().kind,
                 allow_custom_runtime=bool(
                     getattr(getattr(recipe, "export", None), "allow_custom_runtime", False)
                 ),
             )
-            said = {finding.message for finding in compat_report.findings}
-            warnings = [w for w in warnings if w not in said]
-            compat_dict = compat_report.as_dict()
+            said.update(finding.message for finding in recipe_compat_report.findings)
+            recipe_compat_dict = recipe_compat_report.as_dict()
+        merged_compat = _merge_compat_reports(compat_dict, recipe_compat_dict)
+        shown_compat = _shown_compatibility(recipe)
+        if merged_compat is not None:
+            seen_messages = {
+                str(item.get("message") or "")
+                for item in merged_compat.get("findings", ())
+                if isinstance(item, dict)
+            }
+            merged_findings = list(merged_compat.get("findings", ()))
+            for item in shown_compat.get("findings", ()):
+                msg = str(item.get("message") or "")
+                if msg not in seen_messages:
+                    merged_findings.append(item)
+                    if msg:
+                        seen_messages.add(msg)
+            merged_compat = {**merged_compat, "findings": merged_findings}
+            said.update(seen_messages)
+        else:
+            merged_compat = shown_compat
+        warnings = [w for w in warnings if w not in said]
         result: dict[str, Any] = {
             "ok": True,
             "valid": True,
@@ -1344,9 +2022,8 @@ def _validate_in_process(body: dict[str, Any]) -> dict[str, Any]:
                 "keys": sorted(parsed_yaml.keys()),
             },
             "refused": None,
+            "compatibility": merged_compat,
         }
-        if compat_dict is not None:
-            result["compatibility"] = compat_dict
         return result
     except ActuatorRefusal as exc:
         return {
@@ -1356,8 +2033,9 @@ def _validate_in_process(body: dict[str, Any]) -> dict[str, Any]:
             "warnings": warnings,
             "summary": None,
             "refused": refusal_record(exc),
+            "compatibility": None,
         }
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         refused = as_refusal(exc) or ActuatorRefusal(f"{type(exc).__name__}: {exc}")
         return {
             "ok": False,
@@ -1366,6 +2044,7 @@ def _validate_in_process(body: dict[str, Any]) -> dict[str, Any]:
             "warnings": warnings,
             "summary": None,
             "refused": refusal_record(refused),
+            "compatibility": None,
         }
 
 
@@ -1609,16 +2288,203 @@ def _is_remote_hub_dataset(body: dict[str, Any]) -> bool:
     hub = body.get("source_hub")
     if not isinstance(hub, str) or not hub.strip():
         return False
-    return not hub.strip().startswith(("example:", "env:", "vf:", "harbor:"))
+    return not hub.strip().startswith(("example:", "env:", "vf:", "harbor:", "openenv:"))
 
 
-def _empty_preview(command: str, *, refused: dict[str, Any] | None = None) -> dict[str, Any]:
+def _preview_compatibility(
+    body: dict[str, Any], recipe_yaml: str | None = None
+) -> dict[str, Any] | None:
+    """Evaluate :func:`actuator.recipes.compat.check_compatibility` against detected local
+    hardware for a ``POST /v0/train/preview`` request so Studio renders live green/yellow/red
+    compatibility advisories before launch. ``None`` for agent tasks on a computer where
+    Actuator does not run their containers: the readiness list says that reason alone, and a
+    hardware note beside it would name a fix that does not make them run."""
+    import yaml
+
+    from actuator.harness.contracts import container_runs_refusal
+    from actuator.recipes import compat, hardware
+    from actuator.recipes.stages import is_pipeline_document, runs_agent_tasks
+    from actuator.server.readiness import request_needs
+
+    parsed: dict[str, Any] | None = None
+    if isinstance(recipe_yaml, str) and recipe_yaml.strip():
+        with suppress(yaml.YAMLError):
+            loaded = yaml.safe_load(recipe_yaml)
+            if isinstance(loaded, dict):
+                parsed = loaded
+    if container_runs_refusal() is not None and (
+        request_needs(body) is not None or (parsed is not None and runs_agent_tasks(parsed))
+    ):
+        return None
+
+    overrides = body.get("overrides") if isinstance(body.get("overrides"), dict) else {}
+    model = body.get("model") or overrides.get("model") or (parsed or {}).get("model")
+    harness = body.get("harness") or overrides.get("harness")
+    coopt = body.get("coopt")
+    harness_opt = body.get("harness_opt")
+    guard = bool(body.get("guard"))
+    quant = body.get("quant") or overrides.get("quantization")
+    goal = body.get("goal")
+    source_spec = body.get("source_hub") or body.get("source_path")
+    reflection_model = body.get("reflection_model") or overrides.get("reflection_model")
+    reflection_api_base = (
+        body.get("reflection_api_base")
+        or overrides.get("reflection_api_base")
+        or body.get("reflection_base_url")
+        or overrides.get("reflection_base_url")
+    )
+
+    target_doc: dict[str, Any]
+    if parsed is not None and is_pipeline_document(parsed):
+        target_doc = parsed
+    elif coopt == "alternating":
+        step_cfg: dict[str, Any] = {
+            "schedule": "alternating",
+            "harness_engine": harness_opt or "gepa",
+            "guard": guard,
+            "semantic_floor": True,
+        }
+        if harness:
+            step_cfg["harness"] = harness
+        if isinstance(reflection_model, str) and reflection_model.strip():
+            step_cfg["reflection_model"] = reflection_model.strip()
+        if isinstance(reflection_api_base, str) and reflection_api_base.strip():
+            step_cfg["reflection_api_base"] = reflection_api_base.strip()
+        step: dict[str, Any] = {"id": "coopt", "kind": "coopt", "config": step_cfg}
+        if parsed is not None:
+            step["recipe"] = parsed
+        target_doc = {
+            **({"model": model} if model else {}),
+            **({"harness": harness} if harness else {}),
+            "steps": [step],
+        }
+    elif harness_opt in ("gepa", "skillopt") and coopt in (None, "off"):
+        step_cfg = {
+            "engine": harness_opt,
+            "weights_frozen": True,
+            "guard": guard,
+            "semantic_floor": True,
+        }
+        if harness:
+            step_cfg["harness"] = harness
+        if isinstance(reflection_model, str) and reflection_model.strip():
+            step_cfg["reflection_model"] = reflection_model.strip()
+        if isinstance(reflection_api_base, str) and reflection_api_base.strip():
+            step_cfg["reflection_api_base"] = reflection_api_base.strip()
+        target_doc = {
+            **({"model": model} if model else {}),
+            **({"harness": harness} if harness else {}),
+            "steps": [{"id": "refine_harness", "kind": "harness_refine", "config": step_cfg}],
+        }
+    elif parsed is not None:
+        target_doc = dict(parsed)
+        if harness:
+            transform = dict(target_doc.get("transform") or {})
+            transform.setdefault("harness", harness)
+            target_doc["transform"] = transform
+            target_doc.setdefault("harness", harness)
+    else:
+        kind = (
+            "harness_adapter"
+            if harness and goal in (None, "auto", "grpo")
+            else (str(goal) if isinstance(goal, str) and goal != "auto" else "sft")
+        )
+        transform = {"kind": kind}
+        if harness:
+            transform["harness"] = harness
+        if isinstance(source_spec, str) and source_spec.startswith(("harbor:", "env:", "vf:")):
+            transform["environment"] = source_spec
+        training_sec: dict[str, Any] = {}
+        if body.get("engine"):
+            training_sec["engine"] = body["engine"]
+        target_doc = {
+            **({"model": model} if model else {}),
+            **({"harness": harness} if harness else {}),
+            **({"quantization": quant} if quant else {}),
+            "transform": transform,
+            **({"training": training_sec} if training_sec else {}),
+        }
+
+    try:
+        report = compat.check_compatibility(target_doc, hardware=hardware.detect())
+    except Exception:  # noqa: BLE001 - preview stays responsive even on partial drafts
+        return None
+    return report.to_dict()
+
+
+def _request_readiness(body: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """What this computer still needs before the agent-harness run ``body`` asks for can start
+    (:mod:`actuator.server.readiness`); ``None`` for any other run."""
+    from actuator.server.readiness import readiness, request_needs
+
+    return readiness(request_needs(body))
+
+
+def _empty_preview(
+    command: str,
+    *,
+    refused: dict[str, Any] | None = None,
+    compatibility: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     preview: dict[str, Any] = dict.fromkeys(
-        ("recipe", "settings", "split", "command", "out", "estimate", "refused", "plan")
+        (
+            "recipe",
+            "settings",
+            "split",
+            "command",
+            "out",
+            "estimate",
+            "refused",
+            "plan",
+            "compatibility",
+        )
     )
     preview["command"] = command
     preview["refused"] = refused
+    preview["compatibility"] = compatibility
     return preview
+
+
+def _shown_compatibility(recipe: Any, *, processes: int | None = None) -> dict[str, Any]:
+    """What a person is shown of how ``recipe``'s choices go together: ``{"findings": [...]}``,
+    each a finding as ``CompatReport`` serializes it (its ``plain`` sentence and ``remedies``
+    where the rule gives them). Checked with the run's own context (``pipeline.compat_context_for``:
+    the learning-rate override, the examples' columns, the number of processes), so it says what
+    the run itself would. Only what the person needs to know is listed (``CompatReport.visible``:
+    choices that do not work together, ones that work less well, and the changes Actuator makes to
+    the run), never a rule that is satisfied or the order of the run's own steps; and none that
+    stops the run, since the run's refusal (``refused``) is what says that."""
+    from actuator.recipes import pipeline
+    from actuator.recipes.compat import check_recipe_compatibility
+
+    report = check_recipe_compatibility(
+        recipe, context=pipeline.compat_context_for(recipe, processes=processes)
+    )
+    visible = getattr(report, "visible", None)
+    if visible is None:
+        findings = [f for f in report.findings if f.state in ("incompatible", "degraded")]
+    else:
+        findings = list(visible() if callable(visible) else visible)
+    return {"findings": [f.to_dict() for f in findings if not f.blocks_run]}
+
+
+def _shown_preview_compatibility(
+    recipe_yaml: str | None, *, processes: int | None = None
+) -> dict[str, Any] | None:
+    """:func:`_shown_compatibility` of the recipe a preview compiled (``None`` where it compiled
+    none, or it does not read as a recipe)."""
+    if not isinstance(recipe_yaml, str) or not recipe_yaml.strip():
+        return None
+    import yaml
+
+    from actuator.recipes.schema import parse_recipe
+
+    try:
+        parsed_doc = yaml.safe_load(recipe_yaml)
+        recipe = parse_recipe(parsed_doc, source="<preview>", processes=processes)
+    except Exception:  # noqa: BLE001 - the run's own refusal says why its recipe does not parse
+        return None
+    return _shown_compatibility(recipe, processes=processes)
 
 
 def _preview_prepare(body: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
@@ -1637,14 +2503,33 @@ def _preview_prepare(body: dict[str, Any]) -> tuple[str, dict[str, Any] | None]:
         command = _build_cli_command(display_source, flags)
         argv = [*COMMANDS["train"], source, *flags, "--dry-run", "--json", "--out", str(folder / "out")]
         parse_argv(argv)
-        typed = (body.get("overrides") or {}).get("training.engine")
-        named_engine = body.get("engine") or (typed if isinstance(typed, str) else None)
-        missing = engine.unavailable(named_engine)
-        if missing is not None:
-            early = _empty_preview(command, refused=refusal_record(missing))
-            early["plan"] = _no_engine_plan(named_engine)
-            return command, early
-        compat_probe = _empty_preview(command)
+        from actuator.harness.contracts import container_runs_refusal
+        from actuator.recipes.stages import AGENT_TASKS_PLATFORM_CODE
+        from actuator.server.readiness import request_needs
+
+        platform_reason = container_runs_refusal()
+        if platform_reason is not None and request_needs(body) is not None:
+            platform_refusal = ActuatorRefusal(
+                f"{platform_reason} Nothing was written.", code=AGENT_TASKS_PLATFORM_CODE
+            )
+            return command, _empty_preview(
+                command,
+                refused=refusal_record(platform_refusal),
+                compatibility=None,
+            )
+        if not is_frozen_harness_opt(body):
+            typed = (body.get("overrides") or {}).get("training.engine")
+            named_engine = body.get("engine") or (typed if isinstance(typed, str) else None)
+            missing = engine.unavailable(named_engine)
+            if missing is not None:
+                early = _empty_preview(
+                    command,
+                    refused=refusal_record(missing),
+                    compatibility=_preview_compatibility(body),
+                )
+                early["plan"] = _no_engine_plan(named_engine)
+                return command, early
+        compat_probe = _empty_preview(command, compatibility=_preview_compatibility(body))
         _apply_train_preview_compat(body, compat_probe)
         if compat_probe.get("refused") is not None:
             return command, compat_probe
@@ -1685,6 +2570,40 @@ async def _run_daemon(
 
     threading.Thread(target=_target, daemon=True, name="actuator-request").start()
     return await stopping.wait(fut, timeout=timeout)
+
+
+_RAW_COMPAT_NOTE = re.compile(r"^\[(?:DEGRADED|ORDERED|INCOMPATIBLE)\]\s*\([a-z0-9_]+\)")
+
+
+def _normalize_preview_plan(plan: Any) -> dict[str, Any] | None:
+    """Enforce the preview ``plan`` contract: ``steps`` is strictly ``int | None``, multi-step
+    pipeline stages travel in ``pipeline_steps: list[str]``, and raw CLI compatibility advisories
+    are omitted because ``preview.compatibility`` already provides structured findings."""
+    if not isinstance(plan, dict):
+        return None
+    normalized = dict(plan)
+    raw_steps = normalized.get("steps")
+    raw_pipeline_steps = normalized.get("pipeline_steps")
+    if isinstance(raw_steps, list):
+        if not isinstance(raw_pipeline_steps, list):
+            normalized["pipeline_steps"] = [str(s) for s in raw_steps if isinstance(s, str)]
+        normalized["steps"] = None
+    elif raw_steps is not None and (isinstance(raw_steps, bool) or not isinstance(raw_steps, int)):
+        normalized["steps"] = None
+    if isinstance(normalized.get("pipeline_steps"), list):
+        normalized["pipeline_steps"] = [
+            str(s) for s in normalized["pipeline_steps"] if isinstance(s, str)
+        ]
+    else:
+        normalized.pop("pipeline_steps", None)
+    raw_notes = normalized.get("notes")
+    if isinstance(raw_notes, list):
+        normalized["notes"] = [
+            note
+            for note in raw_notes
+            if isinstance(note, str) and not _RAW_COMPAT_NOTE.match(note.strip())
+        ]
+    return normalized
 
 
 def _no_engine_plan(engine: str | None) -> dict[str, Any]:
@@ -1779,6 +2698,70 @@ def _apply_train_preview_compat(body: dict[str, Any], preview: dict[str, Any]) -
         preview["plan"] = {**preview["plan"], "notes": notes}
 
 
+def _sanitize_preview_source_text(
+    value: str,
+    *,
+    source: str,
+    folder: Path,
+    display_source: str,
+) -> str:
+    """Replace temporary preview paths with ``display_source`` without leaving symlink prefixes."""
+    src_path = Path(source)
+    resolved_src = src_path.resolve()
+    resolved_folder = folder.resolve()
+    cleaned = value
+    for raw_src in sorted(
+        dict.fromkeys((str(resolved_src), str(src_path))),
+        key=len,
+        reverse=True,
+    ):
+        if raw_src:
+            cleaned = cleaned.replace(raw_src, display_source)
+    for root_dir in sorted(
+        dict.fromkeys((str(resolved_folder), str(folder))),
+        key=len,
+        reverse=True,
+    ):
+        if root_dir:
+            cleaned = cleaned.replace(root_dir + os.sep, "")
+            cleaned = cleaned.replace(root_dir, display_source)
+    return cleaned
+
+
+def _sanitize_preview_refusal(
+    refused: dict[str, Any],
+    *,
+    source: str,
+    folder: Path,
+    display_source: str,
+) -> dict[str, Any]:
+    """Rewrite temporary ``source_text`` paths inside a preview refusal record."""
+    cleaned = dict(refused)
+    for field in ("message", "plain"):
+        if isinstance(cleaned.get(field), str):
+            cleaned[field] = _sanitize_preview_source_text(
+                cleaned[field],
+                source=source,
+                folder=folder,
+                display_source=display_source,
+            )
+    if isinstance(cleaned.get("facts"), dict):
+        cleaned["facts"] = {
+            k: (
+                _sanitize_preview_source_text(
+                    v,
+                    source=source,
+                    folder=folder,
+                    display_source=display_source,
+                )
+                if isinstance(v, str)
+                else v
+            )
+            for k, v in cleaned["facts"].items()
+        }
+    return cleaned
+
+
 def _train_preview_in_process(body: dict[str, Any]) -> dict[str, Any]:
     """Run train recipe compilation in-process (zero CLI subprocess, zero stale tempdirs)."""
     from actuator import engine
@@ -1796,19 +2779,29 @@ def _train_preview_in_process(body: dict[str, Any]) -> dict[str, Any]:
         out_dir = str(folder / "out")
 
         preview: dict[str, Any] = dict.fromkeys(
-            ("recipe", "settings", "split", "command", "out", "estimate", "refused", "plan")
+            (
+                "recipe",
+                "settings",
+                "split",
+                "command",
+                "out",
+                "estimate",
+                "refused",
+                "plan",
+                "compatibility",
+            )
         )
         argv = [*COMMANDS["train"], source, *flags, "--dry-run", "--json", "--out", out_dir]
         parsed_args = parse_argv(argv)
-        typed = (body.get("overrides") or {}).get("training.engine")
-        named_engine = body.get("engine") or (typed if isinstance(typed, str) else None)
-        missing = engine.unavailable(named_engine)
-        if missing is not None:
-            preview["refused"] = refusal_record(missing)
-            preview["plan"] = _no_engine_plan(named_engine)
-            preview["command"] = _build_cli_command(display_source, flags)
-            return preview
+        missing = None
+        named_engine = None
+        if not is_frozen_harness_opt(body):
+            typed = (body.get("overrides") or {}).get("training.engine")
+            named_engine = body.get("engine") or (typed if isinstance(typed, str) else None)
+            missing = engine.unavailable(named_engine)
 
+        # The dry run needs no engine (it loads no model), so every refusal it makes and every
+        # finding on how the choices go together is known before the engine is installed.
         try:
             with contextlib.redirect_stdout(sys.stderr):
                 cli_main._train(parsed_args, preview)
@@ -1820,8 +2813,32 @@ def _train_preview_in_process(body: dict[str, Any]) -> dict[str, Any]:
             if plain_error(exc) is None:
                 raise
             preview["refused"] = refusal_record(exc)
-        plan = preview.get("plan") or {}
-        if plan.get("engine_installed") is False and preview["refused"] is None:
+        plan = _normalize_preview_plan(preview.get("plan"))
+        if plan is not None:
+            plan.pop("compatibility", None)
+            preview["plan"] = plan
+        gpus = body.get("gpus")
+        shown_compat = _shown_preview_compatibility(
+            preview.get("recipe"), processes=gpus if isinstance(gpus, int) else None
+        )
+        if missing is not None:
+            refused = preview["refused"]
+            if refused is None or refused.get("code") == "engine_missing":
+                refused = refusal_record(missing)
+            check_compat_dict = _preview_compatibility(body)
+            compat_merged = _merge_compat_reports(check_compat_dict, shown_compat)
+            preview.update(
+                recipe=None,
+                settings=None,
+                estimate=None,
+                refused=refused,
+                plan=_no_engine_plan(named_engine),
+                command=_build_cli_command(display_source, flags),
+                compatibility=compat_merged,
+                out=None,
+            )
+            return preview
+        if plan and plan.get("engine_installed") is False and preview["refused"] is None:
             # The plan's engine (its recipe's) is not installed: Start is refused, with the add-on.
             which = plan["engine"]
             missing = (
@@ -1830,25 +2847,41 @@ def _train_preview_in_process(body: dict[str, Any]) -> dict[str, Any]:
             preview["refused"] = refusal_record(missing)
 
         _apply_train_preview_compat(body, preview)
+        if text is not None and isinstance(preview.get("refused"), dict):
+            preview["refused"] = _sanitize_preview_refusal(
+                preview["refused"],
+                source=source,
+                folder=folder,
+                display_source=display_source,
+            )
 
         # Rewrite temporary preview paths in YAML so users get a clean runnable recipe.
+        # Replace the resolved folder before the raw folder so symlinked temp roots (e.g. macOS
+        # /var/folders -> /private/var/folders) never leave a partial "/private" prefix behind.
         if isinstance(preview.get("recipe"), str):
             recipe_yaml = preview["recipe"]
-            recipe_yaml = recipe_yaml.replace(str(folder / "out" / "data" / "train.jsonl"), display_source)
-            recipe_yaml = recipe_yaml.replace(str(folder) + os.sep, "")
+            resolved_folder = folder.resolve()
+            for root_dir in dict.fromkeys((resolved_folder, folder)):
+                recipe_yaml = recipe_yaml.replace(
+                    str(root_dir / "out" / "data" / "train.jsonl"), display_source
+                )
+            for root_dir in dict.fromkeys((resolved_folder, folder)):
+                recipe_yaml = recipe_yaml.replace(str(root_dir) + os.sep, "")
             preview["recipe"] = recipe_yaml
-
+        recipe_compat_dict: dict[str, Any] | None = None
+        if isinstance(preview.get("recipe"), str):
             from actuator.recipes import compat, hardware
+            from actuator.recipes.stages import is_pipeline_document as is_steps_pipeline_document
 
             validate_recipe_compat = getattr(compat, "validate_recipe_compatibility", None)
             if callable(validate_recipe_compat):
                 import yaml
 
                 try:
-                    parsed_doc = yaml.safe_load(recipe_yaml)
+                    parsed_doc = yaml.safe_load(preview["recipe"])
                 except yaml.YAMLError:
                     parsed_doc = None
-                if isinstance(parsed_doc, dict):
+                if isinstance(parsed_doc, dict) and not is_steps_pipeline_document(parsed_doc):
                     compat_report = validate_recipe_compat(
                         parsed_doc,
                         host_kind=hardware.detect().kind,
@@ -1858,7 +2891,7 @@ def _train_preview_in_process(body: dict[str, Any]) -> dict[str, Any]:
                             else False
                         ),
                     )
-                    preview["compatibility"] = compat_report.as_dict()
+                    recipe_compat_dict = compat_report.as_dict()
                     said = {finding.message for finding in compat_report.findings}
                     plan = preview.get("plan")
                     if isinstance(plan, dict) and isinstance(plan.get("notes"), list):
@@ -1868,6 +2901,28 @@ def _train_preview_in_process(body: dict[str, Any]) -> dict[str, Any]:
                             compat_report.raise_if_blocked()
                         except ActuatorRefusal as exc:
                             preview["refused"] = refusal_record(exc)
+        check_compat_dict = _preview_compatibility(body, preview.get("recipe"))
+        merged_preview_compat = _merge_compat_reports(check_compat_dict, recipe_compat_dict)
+        if shown_compat and shown_compat.get("findings"):
+            if merged_preview_compat is None:
+                merged_preview_compat = shown_compat
+            else:
+                seen_msg = {
+                    str(item.get("message") or "")
+                    for item in merged_preview_compat.get("findings", ())
+                    if isinstance(item, dict)
+                }
+                extra_findings = list(merged_preview_compat.get("findings", ()))
+                for item in shown_compat.get("findings", ()):
+                    if not isinstance(item, dict):
+                        continue
+                    msg = str(item.get("message") or "")
+                    if msg not in seen_msg:
+                        extra_findings.append(item)
+                        if msg:
+                            seen_msg.add(msg)
+                merged_preview_compat = {**merged_preview_compat, "findings": extra_findings}
+        preview["compatibility"] = merged_preview_compat
         preview["command"] = _build_cli_command(display_source, flags)
         preview["out"] = None
         return preview
@@ -1980,7 +3035,7 @@ def _hub_token() -> dict[str, Any]:
         return {"saved": False, "name": None}
     try:
         name = hub.whoami(token=token, cache=True).get("name")
-    except Exception:
+    except Exception:  # noqa: BLE001
         name = None
     return {"saved": True, "name": name}
 
@@ -2066,6 +3121,67 @@ def _cache(root: Path) -> dict[str, Any]:
     }
 
 
+def _env_data_preview(spec: str, *, targets: list[str], n: int = 5) -> dict[str, Any]:
+    """Preview tasks from a built-in environment (``env:*``) without contacting Hugging Face Hub."""
+    from actuator.probes.envs import load_environment
+
+    env = load_environment(spec)
+    tasks = list(env.tasks())
+    sample: list[dict[str, Any]] = []
+    has_answer = any(task.answer is not None for task in tasks[:n])
+    has_task_id = any(bool(task.task_id) for task in tasks[:n])
+    for task in tasks[:n]:
+        if isinstance(task.prompt, str):
+            prompt_text = task.prompt
+        else:
+            prompt_text = "\n".join(
+                str(msg.get("content", ""))
+                for msg in task.prompt
+                if isinstance(msg, dict) and msg.get("content")
+            )
+        row: dict[str, Any] = {"prompt": prompt_text}
+        if has_answer:
+            row["answer"] = task.answer
+        if has_task_id:
+            row["task_id"] = task.task_id
+        sample.append(row)
+    cols = ["prompt"]
+    if has_answer:
+        cols.append("answer")
+    if has_task_id:
+        cols.append("task_id")
+    ans = {
+        "shape": "tasks",
+        "methods": ["grpo", "es"],
+        "columns": cols,
+        "rows": len(tasks),
+        "sample": sample,
+        "read": {"prompt": "prompt"},
+        "unused_columns": [col for col in cols if col != "prompt"],
+        "images": 0,
+        "targets": targets,
+    }
+    return json.loads(json.dumps(ans, default=str))
+
+
+def _present_environments() -> list[dict[str, Any]]:
+    """Built-in environment metadata formatted for Studio UI display (clean titles & descriptions)."""
+    from actuator.probes.envs import list_environments
+
+    out: list[dict[str, Any]] = []
+    for item in list_environments():
+        entry = dict(item)
+        name = str(entry.get("name") or "")
+        title = str(entry.get("title") or name)
+        if title == name and ("-" in title or "_" in title or title.islower()):
+            entry["title"] = " ".join(part.capitalize() for part in re.split(r"[-_]+", title) if part)
+        desc = entry.get("description")
+        if isinstance(desc, str) and "`" in desc:
+            entry["description"] = desc.replace("`", "")
+        out.append(entry)
+    return out
+
+
 def _data_preview(body: dict[str, Any]) -> Any:
     from actuator.data.rows import TARGETS, preview
 
@@ -2080,10 +3196,25 @@ def _data_preview(body: dict[str, Any]) -> Any:
             raise ActuatorRefusal(
                 "give source (a file on this computer or a Hub dataset id) or source_text (the rows themselves)"
             )
+        source_raw = str(body["source"]).strip()
+        if source_raw.startswith("env:"):
+            return _env_data_preview(source_raw, targets=list(TARGETS))
+        if source_raw.startswith(("vf:", "harbor:")):
+            return {
+                "shape": "tasks",
+                "methods": ["grpo", "es"],
+                "columns": [],
+                "rows": 0,
+                "sample": [],
+                "read": {},
+                "unused_columns": [],
+                "images": 0,
+                "targets": list(TARGETS),
+            }
         from actuator.recipes.train import _example
 
         # A shipped example (``example:<name>``) is read from its file, as ``actuator train`` reads it.
-        return _read(_example(str(body["source"])))
+        return _read(_example(source_raw))
     name = Path(body.get("source_name") or "source.jsonl").name or "source.jsonl"
     train_suffix(name)
     with tempfile.TemporaryDirectory() as folder:
@@ -2185,11 +3316,12 @@ def create_app(
     token: str | None = None,
     port: int = 8765,
     allow_remote: bool = False,
+    enable_mcp: bool = False,
     chat_manager: ChatSessionManager | None = None,
     addon_manager: AddonManager | None = None,
 ) -> Any:
     """Create the FastAPI ASGI application for Actuator."""
-    fastapi, _ = _require_server_deps()
+    _require_server_deps()
     from fastapi import FastAPI, File, Form
     from fastapi.openapi.utils import get_openapi
     from fastapi.responses import RedirectResponse, Response, StreamingResponse
@@ -2206,6 +3338,7 @@ def create_app(
     )
     if getattr(chat, "allowed_steering_root", None) is None:
         chat.allowed_steering_root = store.root
+    thread_store = ChatThreadStore(store.root)
     addons = addon_manager or AddonManager(store.events)
     doctor_cache = _DoctorCache(ttl_seconds=5.0)
     stopping = ShutdownSignal()
@@ -2268,51 +3401,241 @@ def create_app(
             "bearerAuth": {"type": "http", "scheme": "bearer"},
             "cookieAuth": {"type": "apiKey", "in": "cookie", "name": cookie_name},
         }
-        schema["components"].setdefault("schemas", {})["PipelineReceipt"] = {
-            "title": "PipelineReceipt",
-            "type": "object",
-            "description": (
-                "Sealed multi-stage pipeline receipt (`actuator.pipeline/v1`) written to "
-                "`receipt.json` upon completing a linear pipeline recipe."
-            ),
-            "required": [
-                "schema",
-                "model",
-                "final_artifact",
-                "final_artifact_kind",
-                "stages",
-                "completed_at",
-            ],
-            "properties": {
-                "schema": {"type": "string", "const": "actuator.pipeline/v1"},
-                "name": {"anyOf": [{"type": "string"}, {"type": "null"}]},
-                "model": {"type": "string"},
-                "calibration_data": {"anyOf": [{"type": "string"}, {"type": "null"}]},
-                "eval_data": {"anyOf": [{"type": "string"}, {"type": "null"}]},
-                "compat": {"type": "object"},
-                "final_artifact": {"type": "string"},
-                "final_artifact_kind": {"type": "string"},
-                "reference_16bit": {"anyOf": [{"type": "string"}, {"type": "null"}]},
-                "stages": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "index": {"type": "integer"},
-                            "stage_id": {"type": "string"},
-                            "kind": {"type": "string"},
-                            "status": {"type": "string"},
-                            "receipt_path": {"type": "string"},
-                            "receipt_sha256": {"type": "string"},
-                            "output_artifact": {"type": "string"},
-                            "artifact_kind": {"type": "string"},
+        schemas = schema["components"].setdefault("schemas", {})
+        schemas.update(
+            {
+                "PipelineReceipt": {
+                    "title": "PipelineReceipt",
+                    "type": "object",
+                    "description": (
+                        "Sealed multi-stage pipeline receipt (`actuator.pipeline/v1`) written to "
+                        "`receipt.json` upon completing a linear pipeline recipe."
+                    ),
+                    "required": [
+                        "schema",
+                        "model",
+                        "final_artifact",
+                        "final_artifact_kind",
+                        "stages",
+                        "completed_at",
+                    ],
+                    "properties": {
+                        "schema": {"type": "string", "const": "actuator.pipeline/v1"},
+                        "name": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "model": {"type": "string"},
+                        "calibration_data": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "eval_data": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "compat": {"type": "object"},
+                        "final_artifact": {"type": "string"},
+                        "final_artifact_kind": {"type": "string"},
+                        "reference_16bit": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "stages": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "index": {"type": "integer"},
+                                    "stage_id": {"type": "string"},
+                                    "kind": {"type": "string"},
+                                    "status": {"type": "string"},
+                                    "receipt_path": {"type": "string"},
+                                    "receipt_sha256": {"type": "string"},
+                                    "output_artifact": {"type": "string"},
+                                    "artifact_kind": {"type": "string"},
+                                },
+                            },
+                        },
+                        "completed_at": {"type": "string"},
+                        "integrity_problems": {"type": "array", "items": {"type": "string"}},
+                    },
+                },
+                "CompatFinding": {
+                    "type": "object",
+                    "required": ["code", "message", "remedy"],
+                    "properties": {
+                        "level": {"type": "string", "enum": ["incompatible", "ordered", "degraded", "compatible"]},
+                        "state": {"type": "string", "enum": ["incompatible", "ordered", "degraded", "compatible"]},
+                        "code": {"type": "string"},
+                        "block_a": {"type": "string"},
+                        "block_b": {"type": "string"},
+                        "stage_ids": {"type": "array", "items": {"type": "string"}},
+                        "blocks": {"type": "array", "items": {"type": "string"}},
+                        "message": {"type": "string"},
+                        "remedy": {"type": "string"},
+                        "overridable": {"type": "boolean"},
+                        "blocking": {"type": "boolean"},
+                        "spec_label": {"type": "string"},
+                    },
+                },
+                "CompatReport": {
+                    "type": "object",
+                    "required": ["ok", "findings"],
+                    "properties": {
+                        "ok": {"type": "boolean"},
+                        "state": {"type": "string", "enum": ["incompatible", "ordered", "degraded", "compatible"]},
+                        "counts": {
+                            "type": "object",
+                            "properties": {
+                                "incompatible": {"type": "integer"},
+                                "ordered": {"type": "integer"},
+                                "degraded": {"type": "integer"},
+                                "compatible": {"type": "integer"},
+                            },
+                        },
+                        "canonical_order": {"type": "array", "items": {"type": "string"}},
+                        "findings": {
+                            "type": "array",
+                            "items": {"$ref": "#/components/schemas/CompatFinding"},
+                        },
+                        "blocking": {
+                            "type": "array",
+                            "items": {"$ref": "#/components/schemas/CompatFinding"},
+                        },
+                        "warnings": {
+                            "type": "array",
+                            "items": {"$ref": "#/components/schemas/CompatFinding"},
                         },
                     },
                 },
-                "completed_at": {"type": "string"},
-                "integrity_problems": {"type": "array", "items": {"type": "string"}},
-            },
-        }
+                "PipelineStep": {
+                    "type": "object",
+                    "required": ["step_id", "kind", "status"],
+                    "properties": {
+                        "step_id": {"type": "string"},
+                        "kind": {"type": "string"},
+                        "status": {"type": "string", "enum": ["ok", "running", "skipped", "failed", "stopped"]},
+                        "artifact_kind": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "artifact_path": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "receipt_path": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "metrics": {"type": "object"},
+                        "elapsed_s": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+                        "error": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    },
+                },
+                "HarnessVerdict": {
+                    "type": "object",
+                    "properties": {
+                        "primary_metric": {"type": "string"},
+                        "k_attempts": {"type": "integer"},
+                        "n_test": {"type": "integer"},
+                        "unique_task_ids": {"type": "integer"},
+                        "infra_errors": {"type": "integer"},
+                        "base_avg_at_k": {"type": "number"},
+                        "candidate_avg_at_k": {"type": "number"},
+                        "delta_avg_at_k": {"type": "number"},
+                        "ci_95_low": {"type": "number"},
+                        "ci_95_high": {"type": "number"},
+                        "p_value": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+                        "verdict": {"type": "string", "enum": ["improved", "regressed", "indeterminate", "tied"]},
+                        "efficiency": {"type": "object"},
+                        "sanity": {"type": "object"},
+                        "split_digests": {"type": "object", "additionalProperties": {"type": "string"}},
+                        "test_reads": {"type": "integer"},
+                        "attribution": {"anyOf": [{"type": "object"}, {"type": "null"}]},
+                        "trained_reasoning": {
+                            "anyOf": [{"$ref": "#/components/schemas/TrainedReasoning"}, {"type": "null"}]
+                        },
+                        "evaluated_reasoning": {
+                            "anyOf": [{"$ref": "#/components/schemas/TrainedReasoning"}, {"type": "null"}]
+                        },
+                        "reasoning_warning": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    },
+                },
+                "TrainedReasoning": {
+                    "type": "object",
+                    "description": (
+                        "A reasoning setting (an adapter's trained one, or the one a verdict was judged "
+                        "at): an effort level, thinking on or off, both, or nulls where none was "
+                        "recorded; `mixed` lists each setting a combined adapter's parts were trained "
+                        "at, where they differ. Absent on older runs."
+                    ),
+                    "properties": {
+                        "effort": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "thinking": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
+                        "mixed": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "effort": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                                    "thinking": {"anyOf": [{"type": "boolean"}, {"type": "null"}]},
+                                },
+                            },
+                        },
+                    },
+                },
+                "ReadinessItem": {
+                    "type": "object",
+                    "description": "One piece this computer still needs before an agent-harness run can start.",
+                    "required": ["code", "plain", "detail", "addon", "field"],
+                    "properties": {
+                        "code": {"type": "string"},
+                        "plain": {"type": "string"},
+                        "detail": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "addon": {"anyOf": [{"$ref": "#/components/schemas/AddonId"}, {"type": "null"}]},
+                        "field": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    },
+                },
+                "HarnessArtifact": {
+                    "type": "object",
+                    "required": ["kind", "path", "has_adapter", "has_harness_patch", "has_verdict", "changed_files", "diff_text"],
+                    "properties": {
+                        "kind": {"type": "string", "enum": ["harness_patch", "bundle"]},
+                        "path": {"type": "string"},
+                        "size_bytes": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                        "has_adapter": {"type": "boolean"},
+                        "has_harness_patch": {"type": "boolean"},
+                        "has_verdict": {"type": "boolean"},
+                        "acl_scope": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "bundle_sha256": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "changed_files": {"type": "array", "items": {"type": "string"}},
+                        "diff_text": {"type": "string"},
+                        "engine": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "dev_score_before": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+                        "dev_score_after": {"anyOf": [{"type": "number"}, {"type": "null"}]},
+                        "trained_reasoning": {
+                            "anyOf": [{"$ref": "#/components/schemas/TrainedReasoning"}, {"type": "null"}]
+                        },
+                        "reasoning_warning": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    },
+                },
+                "ArtifactKind": {
+                    "type": "string",
+                    "enum": ["model", "harness_patch", "bundle"],
+                },
+                "TrainHarnessOptions": {
+                    "type": "object",
+                    "properties": {
+                        "harness": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "coopt": {"type": "string", "enum": ["off", "alternating"], "default": "off"},
+                        "harness_opt": {"anyOf": [{"type": "string", "enum": ["gepa", "skillopt"]}, {"type": "null"}]},
+                        "guard": {"type": "boolean", "default": False},
+                        "reflection_model": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                        "reflection_api_base": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                    },
+                },
+                "AddonId": {
+                    "type": "string",
+                    "enum": [
+                        "engine",
+                        "documents",
+                        "merge",
+                        "heretic",
+                        "vllm-export",
+                        "vllm",
+                        "speculative",
+                        "unsloth",
+                        "rl",
+                        "science",
+                        "harbor",
+                        "safeagents",
+                        "optimize",
+                        "harness",
+                        "track",
+                    ],
+                },
+            }
+        )
         schema["servers"] = [
             {
                 "url": f"http://127.0.0.1:{port}",
@@ -2326,13 +3649,27 @@ def create_app(
     app.openapi = _custom_openapi  # type: ignore[method-assign]
     app.state.store = store
     app.state.token = server_token
+    app.state.port = port
     app.state.cookie_name = cookie_name
     app.state.allow_remote = allow_remote
+    app.state.enable_mcp = bool(enable_mcp)
     app.state.chat = chat
     app.state.addons = addons
     app.state.stopping = stopping
     app.state.open_file = None
     app.state.info_file = None
+
+    from actuator.server.mcp import create_mcp_router, mcp_client_setup
+    from actuator.server.settings import mcp_allowed
+
+    app.include_router(
+        create_mcp_router(
+            lambda: app,
+            get_bearer_token=lambda: app.state.token,
+            is_enabled=lambda: bool(app.state.enable_mcp or mcp_allowed()),
+            allow_remote=lambda: bool(app.state.allow_remote),
+        )
+    )
 
     def _matches(given: str) -> bool:
         return hmac.compare_digest(given.encode("utf-8"), server_token.encode("utf-8"))
@@ -2422,15 +3759,34 @@ def create_app(
             if origin in _TAURI_ORIGINS:
                 response.headers["Access-Control-Allow-Credentials"] = "true"
             response.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
-            response.headers["Access-Control-Allow-Methods"] = "GET, POST, DELETE, OPTIONS"
+            response.headers["Access-Control-Allow-Methods"] = "GET, POST, PATCH, DELETE, OPTIONS"
             response.headers["Vary"] = "Origin"
         return response
 
     @app.middleware("http")
     async def security_middleware(request: Request, call_next: Any) -> Response:
+        # Embedded /mcp enforces its own stricter fail-closed security (loopback peer IP,
+        # Host, Origin, Bearer-only auth, disabled -> 404, no permissive CORS).
+        if request.url.path == "/mcp":
+            try:
+                return await call_next(request)
+            except Exception as exc:  # noqa: BLE001
+                traceback.print_exc()
+                return _finite_response(
+                    _error("defect", f"{type(exc).__name__}: {exc}"),
+                    status_code=500,
+                )
+
         host = request.headers.get("host", "")
         origin = request.headers.get("origin")
-        hostname = urlsplit(f"//{host}").hostname if host else None
+        hostname: str | None = None
+        if host:
+            try:
+                parsed_host = urlsplit(f"//{host}")
+                hostname = parsed_host.hostname
+                _ = parsed_host.port
+            except ValueError:
+                hostname = None
 
         # CORS preflight for Tauri desktop / opt-in remote attach
         if request.method == "OPTIONS" and origin and (origin in _TAURI_ORIGINS or allow_remote):
@@ -2626,7 +3982,9 @@ def create_app(
         ``models`` (each listed model's fit here) and ``default_model`` (``{"id", "revision",
         "reason", "plain"}``) read each listed model's files, so they are learned (see the API
         description's learned facts): ``null`` while they are, and ``models.changed`` says when
-        they arrive."""
+        they arrive. ``agent_tasks`` says why this operating system cannot run agent-task
+        containers at all, or ``null`` on Linux; ``agent_tasks_runtime`` adds whether Docker 28 or
+        newer is currently installed and reachable (``null`` when ready)."""
         try:
             report, learned, listed_addons = await asyncio.gather(
                 _run_daemon(_doctor_report, refresh, stopping=stopping),
@@ -2643,37 +4001,78 @@ def create_app(
     @app.get("/v0/settings", tags=["System"], response_model=None)
     async def get_settings():
         """The person's settings: ``{"offline", "models_folder", "runs_folder",
-        "allow_abliteration", "allow_vocab_trim"}``, each ``{"value", "saved", "set_by", "missing",
-        "pending"}``. ``value`` is what this server uses now (downloads off; where downloaded
-        models are kept; where projects and runs are kept; whether refusal removal is unlocked;
-        whether vocabulary trimming is unlocked). ``saved`` is the person's choice, ``null`` for
-        the default. ``set_by`` names what decided it where the server was started
+        "allow_abliteration", "allow_vocab_trim", "allow_mcp"}``, each ``{"value", "saved",
+        "set_by", "missing", "pending"}``. ``value`` is what this server uses now (downloads off;
+        where downloaded models are kept; where projects and runs are kept; whether refusal
+        removal is unlocked; whether vocabulary trimming is unlocked; whether AI coding assistants
+        on this computer may use it through ``POST /mcp``). ``saved`` is the person's choice,
+        ``null`` for the default. ``set_by`` names what decided it where the server was started
         (``HF_HUB_OFFLINE``, ``TRANSFORMERS_OFFLINE``, ``HF_HUB_CACHE``,
         ``HUGGINGFACE_HUB_CACHE``, ``HF_HOME``, ``ACTUATOR_HOME``, ``--root``,
-        ``ACTUATOR_ALLOW_ABLITERATION``, or ``ACTUATOR_ALLOW_VOCAB_TRIM``), so the saved choice is
-        not read; ``null`` otherwise. ``missing``: the saved folder was not there when the server
-        started, so the default is in use. ``pending``: the saved choice takes effect when the
-        server starts again (always ``false`` for ``allow_abliteration`` and ``allow_vocab_trim``,
-        which take effect immediately). Nothing in a folder is ever moved, copied or deleted."""
+        ``ACTUATOR_ALLOW_ABLITERATION``, ``ACTUATOR_ALLOW_VOCAB_TRIM``, or
+        ``ACTUATOR_ALLOW_MCP``), so the saved choice is not read; ``null`` otherwise. ``missing``:
+        the saved folder was not there when the server started, so the default is in use.
+        ``pending``: the saved choice takes effect when the server starts again (always ``false``
+        for ``allow_abliteration``, ``allow_vocab_trim``, and ``allow_mcp``, which take effect
+        immediately). A server started with ``--mcp`` has ``allow_mcp`` on, ``set_by`` ``--mcp``,
+        for as long as it runs. Nothing in a folder is ever moved, copied or deleted."""
         from actuator.server import settings
 
-        return _finite_response(await asyncio.to_thread(settings.state, store.root))
+        return _finite_response(
+            await asyncio.to_thread(settings.state, store.root, flags=_setting_flags())
+        )
+
+    def _setting_flags() -> dict[str, str]:
+        """The settings a flag this server was started with decides."""
+        return {"allow_mcp": "--mcp"} if app.state.enable_mcp else {}
+
+    async def _save_settings(request: Request) -> Response:
+        from actuator.server import settings
+
+        body = await _json_object(request)
+        updated = await asyncio.to_thread(
+            lambda: settings.save(body, store.root, flags=_setting_flags())
+        )
+        if "allow_abliteration" in body:
+            store.events.publish("addons.changed", {})
+        return _finite_response(updated)
 
     @app.post("/v0/settings", tags=["System"], response_model=None)
     async def post_settings(request: Request):
         """Save settings: any of ``offline`` (true or false), ``allow_abliteration`` (true or
         false, takes effect immediately without a restart), ``allow_vocab_trim`` (true or false,
-        takes effect immediately without a restart), ``models_folder`` and ``runs_folder`` (a
-        folder's whole path), ``null`` for the default. Answers as ``GET /v0/settings``. Refused
-        for a setting ``set_by`` decides, and for a folder that is not there, is not a folder, cannot
-        be written in, or (for projects) already holds files that are not Actuator's."""
+        takes effect immediately without a restart), ``allow_mcp`` (true or false, takes effect
+        immediately without a restart), ``models_folder`` and ``runs_folder`` (a folder's whole
+        path), ``null`` for the default. Answers as ``GET /v0/settings``. Refused for a setting
+        ``set_by`` decides, and for a folder that is not there, is not a folder, cannot be written
+        in, or (for projects) already holds files that are not Actuator's."""
+        return await _save_settings(request)
+
+    @app.patch("/v0/settings", tags=["System"], response_model=None)
+    async def patch_settings(request: Request):
+        """Update settings partially (same contract as ``POST /v0/settings``)."""
+        return await _save_settings(request)
+
+    @app.get("/v0/mcp/config", tags=["System"], response_model=None)
+    async def get_mcp_config():
+        """Whether AI coding assistants on this computer may use this server, and how one is
+        connected: ``{"enabled", "set_by", "setup": {"command", "claude_code", "codex"}}``.
+        ``enabled`` is ``POST /mcp`` answering now (Settings ``allow_mcp``, or ``--mcp``); ``set_by``
+        as ``GET /v0/settings`` gives it for ``allow_mcp``. ``setup.command`` is the program an
+        assistant runs, this environment's own ``actuator mcp`` by its whole path, which finds the
+        running server by itself; ``claude_code`` and ``codex`` are each assistant's own command
+        that adds it. Nothing here holds the server's key or port, so the line keeps working when
+        the server starts again on another port with another key."""
         from actuator.server import settings
 
-        body = await _json_object(request)
-        updated = await asyncio.to_thread(settings.save, body, store.root)
-        if "allow_abliteration" in body:
-            store.events.publish("addons.changed", {})
-        return _finite_response(updated)
+        shown = await asyncio.to_thread(settings.state, store.root, flags=_setting_flags())
+        return _finite_response(
+            {
+                "enabled": bool(shown["allow_mcp"]["value"]),
+                "set_by": shown["allow_mcp"]["set_by"],
+                "setup": mcp_client_setup(),
+            }
+        )
 
     @app.get("/v0/providers/clis", tags=["System"], response_model=None)
     async def get_providers_clis():
@@ -2815,22 +4214,79 @@ def create_app(
 
         return _finite_response(await asyncio.to_thread(_detect))
 
+    @app.post("/v0/env/check", tags=["Recipes"], response_model=None)
+    async def post_env_check(request: Request):
+        """Check an environment's checker before any training, as ``actuator env check`` does:
+        the body is ``{"environment", "max_tasks"}`` (``environment`` a built-in ``env:NAME``,
+        ``vf:NAME``, ``harbor:DATASET`` or ``openenv:ADDRESS``; ``max_tasks`` how many of its tasks
+        to try, 8 when not given, at most 128). Its checker scores the tasks' reference answers,
+        empty and placeholder answers, and answers that cheat (reading the checker's files, faking
+        its test tools, writing their own score; not tried on an environment that runs on its own
+        server). Answers ``{"env_name", "status", "passed", "controls", "findings", "leakage"}``:
+        ``status`` ``Checked`` (every check passed), ``VectorExposed`` (a check failed: a
+        reference answer did not get full marks, or an answer that should earn nothing earned
+        points or made the checker raise), or ``NotApplicable`` (some checks could not be made);
+        ``controls`` each check by name (``oracle``, ``empty``, ``anti_cheat``, ``leakage``) as
+        ``{"name", "status", "reason", "details"}``, ``status`` ``Passed``, ``Failed`` or
+        ``NotApplicable``, ``details`` the tasks it failed on (``failures``) and the ones whose
+        checker raised (``errors``). An environment that cannot be loaded or reached is refused
+        with the reason."""
+        body = await _json_object(request)
+        raw_env = body.get("environment")
+        if not isinstance(raw_env, str) or not raw_env.strip():
+            raise ActuatorRefusal(
+                "give environment, such as env:math-verify, vf:<name>, harbor:<dataset>, "
+                "or openenv:<url>"
+            )
+        env_spec = raw_env.strip()
+        raw_max_tasks = body.get("max_tasks", 8)
+        if raw_max_tasks is None:
+            max_tasks = 8
+        elif isinstance(raw_max_tasks, bool) or not isinstance(raw_max_tasks, int) or raw_max_tasks < 1:
+            raise ActuatorRefusal("max_tasks must be a positive integer")
+        else:
+            max_tasks = min(raw_max_tasks, 128)
+
+        def _check() -> dict[str, Any]:
+            from actuator.probes.envs import load_environment
+            from actuator.probes.integrity import run_env_integrity_check
+
+            env = load_environment(env_spec)
+            try:
+                report = run_env_integrity_check(env, max_tasks=max_tasks)
+            finally:
+                close_fn = getattr(env, "close", None)
+                if callable(close_fn):
+                    with suppress(Exception):
+                        close_fn()
+            return report.to_dict()
+
+        return _finite_response(await asyncio.to_thread(_check))
+
     @app.post("/v0/validate", tags=["Recipes"], response_model=None)
     async def post_validate(request: Request):
-        """Validate a single-stage training recipe or a linear ``PipelineRecipe`` YAML in-process,
-        given as exactly one of ``source_text``, ``source_path`` or ``recipe`` (a catalog id, as
-        a ``pipeline`` job takes it). For a ``PipelineRecipe`` (top-level ``stages``), returns
-        ``{"ok", "valid", "errors", "warnings", "compat_state", "issues", "stages", "summary",
-        "refused"}`` when compatible, and refuses with HTTP 400 and a structured ``refusal``
-        record when incompatible or malformed. A request that also gives any of ``model``,
-        ``data`` or ``eval_data`` is checked as ``actuator run`` checks it before it starts:
-        with those overrides (``data`` as the calibration rows; ``example:<name>`` read as the
-        built-in example file), a Hugging Face model id allowed, and the rows a stage needs
-        required. Pass optional boolean ``export_anyway`` (``true``) to validate a pipeline whose
-        input is a held-back training run (matching ``--export-anyway``). On a valid single-stage
-        recipe when ``recipes.compat.validate_recipe_compatibility`` is available, includes
-        ``compatibility`` (``{"ok", "state", "canonical_order", "findings", "blocking",
-        "warnings"}``) and omits duplicate CLI-worded findings from ``warnings``."""
+        """Validate a single-stage training recipe, a linear ``stages:`` ``PipelineRecipe``, or a
+        multi-step ``steps:`` pipeline YAML in-process, given as exactly one of ``source_text``,
+        ``source_path`` or ``recipe`` (a catalog id, as a ``pipeline`` job takes it). For a linear
+        ``PipelineRecipe`` (top-level ``stages``), returns ``{"ok", "valid", "errors", "warnings",
+        "compat_state", "issues", "stages", "summary", "refused", "readiness"}`` when compatible,
+        and refuses with HTTP 400 and a structured ``refusal`` record when incompatible or
+        malformed. A request that also gives any of ``model``, ``data`` or ``eval_data`` is
+        checked as ``actuator run`` checks it before it starts: with those overrides (``data`` as
+        the calibration rows; ``example:<name>`` read as the built-in example file), a Hugging
+        Face model id allowed, and the rows a stage needs required. Pass optional boolean
+        ``export_anyway`` (``true``) to validate a pipeline whose input is a held-back training
+        run (matching ``--export-anyway``). For single-stage and ``steps:`` pipelines, returns
+        ``{"ok", "valid", "errors", "warnings", "summary", "refused", "compatibility",
+        "readiness"}``: ``compatibility`` reports block and hardware compatibility (omitting
+        duplicate CLI-worded findings from ``warnings``); ``readiness`` is what this computer
+        still needs before a ``steps:`` pipeline that runs agent tasks can start (each
+        ``{"code", "plain", "detail", "addon", "field"}``: an add-on to install, Docker, the
+        reflection model and its key, a model server serving the run's model, an agent harness at
+        a version this release runs; or ``agent_tasks_need_linux`` alone where agent-task
+        containers cannot run here), ``[]`` when it has everything, ``null`` for any other recipe.
+        Optional ``reflection_model`` and ``reflection_api_base`` are checked as a ``recipe`` job
+        would run them (``actuator run --reflection-model``)."""
         body = await _json_object(request)
         result = await asyncio.to_thread(_validate_in_process, body)
         return _finite_response(result)
@@ -2840,10 +4296,14 @@ def create_app(
         """The named recipes ``train`` takes by ``mode`` and ``recipe``, each recipe key with its
         flag, and ``catalog``: the recipe catalog's entries (``actuator recipes``), each with
         ``path``, the recipe file on this server a ``recipe`` job runs as ``source_path`` (``null``
-        where its file is missing), ``available`` (whether this computer's hardware can run it), and
-        ``hardware_note`` (plain reason when unavailable, else ``null``) and, for a pipeline
-        recipe (top-level ``stages``), ``stages``: ``[{"kind", "config"}]`` as its file writes
-        them; ``catalog`` is ``null`` when this install's catalog cannot be read."""
+        where its file is missing), ``available`` (whether this computer's hardware can run it),
+        ``hardware_note`` (plain reason when unavailable, else ``null``), ``preset`` (for an
+        agent-harness pipeline Setup's Agent Tasks form can express, the train request fields that
+        choose what the recipe chooses — ``harness``, ``source_hub``, ``harness_opt``, ``coopt``,
+        ``guard``, ``reflection_model``, ``model`` — and ``exact``, whether those fields run the
+        same pipeline as the recipe, else ``null``), and, for a linear pipeline recipe (top-level
+        ``stages``), ``stages``: ``[{"kind", "config"}]`` as its file writes them; ``catalog`` is
+        ``null`` when this install's catalog cannot be read."""
         from actuator.recipes.catalog import fetch_catalog, list_catalog
         from actuator.recipes.named import flag, listing
 
@@ -2861,13 +4321,39 @@ def create_app(
             except ActuatorRefusal:
                 path = None
             available, hardware_note = _catalog_hardware_info(path)
-            shown = {**entry, "path": path, "available": available, "hardware_note": hardware_note}
+            defaults = _catalog_defaults(path)
+            shown = {
+                **entry,
+                **defaults,
+                "path": path,
+                "available": available,
+                "hardware_note": hardware_note,
+                "preset": _harness_preset(path),
+            }
             stages = _catalog_stages(path)
             if stages is not None:
                 shown["stages"] = stages
             catalog.append(shown)
         listed["catalog"] = catalog
         return _finite_response(listed)
+
+    @app.post("/v0/describe/draft", tags=["Recipes"], response_model=None)
+    async def post_describe_draft(request: Request):
+        """Draft, validate, and (if needed) repair an editable Actuator YAML recipe from a
+        plain-English goal, seed examples, success criteria, and data preference. Never downloads
+        weights, generates rows, or starts training automatically."""
+        body = await _json_object(request)
+        drafted = await asyncio.to_thread(draft_vibe_recipe, body)
+        return _finite_response(drafted)
+
+    @app.post("/v0/describe/templates", tags=["Recipes"], status_code=201, response_model=None)
+    async def post_describe_template(request: Request):
+        """Save an approved YAML recipe template strictly inside the server's templates folder."""
+        body = await _json_object(request)
+        name = body.get("name")
+        recipe_yaml = body.get("recipe_yaml")
+        saved = await asyncio.to_thread(save_template_yaml, store.root, str(name or ""), str(recipe_yaml or ""))
+        return _finite_response(saved, status_code=201)
 
     @app.get("/v0/train/options", tags=["Recipes"], response_model=None)
     async def get_train_options():
@@ -2879,21 +4365,22 @@ def create_app(
         the section of ``actuator train --help`` it is listed under. Left out: help, the flags the
         server sets itself (``--out``, ``--report``, ``--dry-run``, ``--json``,
         ``--overwrite``, ``--live``, ``--new-run-id``) and ``--data`` (the request's source fields).
-        ``POST /v0/jobs`` (kind ``train``) and ``POST /v0/train/preview`` take each by its ``name``.
-        ``goal`` adds ``choice_words``: each choice in plain words (including ``es`` for
-        Evolution Strategies, paired with ``es_population``, ``es_sigma``, ``es_alpha``,
-        ``es_antithetic``, ``es_lora``, ``es_backend``, ``es_master_weights``, ``es_batch_size``,
-        ``es_reward_shaping``, and ``es_max_tokens``). ``environments`` lists the
+        ``POST /v0/jobs`` (kind ``train``) and ``POST /v0/train/preview`` take each by its ``name``,
+        including agent-harness and co-optimization options (``harness``, ``coopt``: ``off`` or
+        ``alternating``, ``harness_opt``: ``gepa`` or ``skillopt``, ``guard``: boolean,
+        ``efficiency_shaping``: boolean, and ``reflection_model``: string). A ``choice`` option adds
+        ``choice_words`` in plain words; ``goal`` includes ``es`` for Evolution Strategies (paired
+        with ``es_population``, ``es_sigma``, ``es_alpha``, ``es_antithetic``, ``es_lora``,
+        ``es_backend``, ``es_master_weights``, ``es_batch_size``, ``es_reward_shaping``, and
+        ``es_max_tokens``) and ``self-distill`` for self-distillation. ``environments`` lists the
         built-in environments a run learns in by trying tasks a checker scores (``actuator train
         env:NAME``): ``[{"name", "title", "spec", "description", "multi_turn", "max_turns",
         "num_tasks"}]`` (``title``: its name to show);
         a ``train`` request names one as ``source_hub``, its ``spec``."""
-        from actuator.probes.envs import list_environments
-
         return _finite_response(
             {
                 "options": await asyncio.to_thread(options, "train"),
-                "environments": await asyncio.to_thread(list_environments),
+                "environments": await asyncio.to_thread(_present_environments),
             }
         )
 
@@ -2907,19 +4394,35 @@ def create_app(
     @app.post("/v0/train/preview", tags=["Recipes"], response_model=None)
     async def post_train_preview(request: Request):
         """What ``actuator train`` would run for this request, without running it: ``{"recipe",
-        "settings", "split", "command", "out", "estimate", "refused", "plan"}``. ``plan`` is ``{"engine",
-        "engine_installed", "steps", "quant_4bit", "notes"}``: the engine the run uses here (``actuator``,
+        "settings", "split", "command", "out", "estimate", "refused", "plan", "compatibility"}``.
+        ``compatibility`` is the pure-Python compatibility report against this computer's detected
+        hardware (``{"ok", "counts": {"incompatible", "ordered", "degraded", "compatible"},
+        "findings": [...]}``; see ``CompatReport``). ``plan`` is ``{"engine",
+        "engine_installed", "steps", "quant_4bit", "notes"}`` (plus optional ``pipeline_steps``:
+        ordered stage kinds for multi-step pipelines while ``steps`` remains an integer training
+        step count or ``null``): the engine the run uses here (``actuator``,
         ``trl``, ``unsloth`` or ``mlx``; the one the request names, else the one train chooses for this
         machine), whether it is installed, the run's step count where the recipe sets one (else
         ``null``), the 4-bit scheme that engine takes here (``nf4`` on an NVIDIA GPU, ``affine4`` with
         mlx, else ``null``) and train's own notes, each a sentence in plain words (no flag, command
-        or setting key). No time estimate. Hub metadata for uncached models is learned off the
+        or setting key). Frozen-weight harness optimization requests (``harness_opt`` without weight
+        co-optimization) skip the local ML engine pre-check. No time estimate. Hub metadata for uncached models is learned off the
         request (see the API description's learned facts): this route waits at most two seconds and
         returns ``plan`` and ``estimate`` as ``null`` while metadata is still fetching, then
         publishes ``models.changed`` once cached so a subsequent preview resolves cleanly. When the
         engine is not installed, ``refused`` is the engine's refusal (code ``engine_missing``,
-        remedy ``{"addon": "engine"}``) and ``plan`` is ``{"engine": <the one named, or null>,
-        "engine_installed": false, "steps": null, "quant_4bit": null, "notes": []}``. ``estimate``
+        remedy ``{"addon": "engine"}``), unless the request is refused for a reason installing it
+        would not change (then that refusal), ``plan`` is ``{"engine": <the one named, or null>,
+        "engine_installed": false, "steps": null, "quant_4bit": null, "notes": []}``, and
+        ``recipe``, ``settings`` and ``estimate`` are ``null`` (the engine installed decides them);
+        ``split`` and ``compatibility`` are given all the same. ``compatibility`` is ``{"findings":
+        [...]}``: what the person is told about how the request's choices go together, checked as
+        the run checks them, each finding ``{"rule_id", "state", "message", "plain", "remedies",
+        ...}`` (``plain``, a sentence in plain words, and ``remedies``, the actions that change it,
+        where the rule gives them): choices that work less well together (``degraded``) and the
+        changes Actuator makes to the run, never one that stops the run (that is ``refused``, code
+        ``incompatible``, with its remedies), a rule that holds, or the order of the run's own steps;
+        ``null`` where no recipe was compiled. ``estimate``
         is the plan's memory, ``{"peak_gib", "basis", "toggles", "fit"}``, or ``null`` where it
         cannot be estimated; ``fit`` is the verdict this exact plan gets from the run's own start-up
         check (``launch.check_before_download``, the check that refuses a run that does not fit
@@ -2934,9 +4437,15 @@ def create_app(
         (code ``model_unsupported``, remedy ``{"choose": "model"}``). Options are named as
         ``GET /v0/train/options`` lists them, beside ``overrides`` (recipe keys); an option the
         command line refuses is refused here with its reason. When
-        ``recipes.compat.validate_recipe_compatibility`` is available and a plan was made,
-        ``compatibility`` reports how the run's blocks fit together (blocking findings are also
-        promoted to ``refused`` and duplicate findings are omitted from ``plan.notes``)."""
+        ``recipes.compat.validate_recipe_compatibility`` is available and a single-stage plan was
+        made, its block findings are merged into ``compatibility`` (blocking findings are also
+        promoted to ``refused`` and duplicate findings are omitted from ``plan.notes``).
+        ``readiness`` is what this computer still needs before an agent-harness run (``harness``,
+        ``harness_opt`` or ``coopt``) can start, each ``{"code", "plain", "detail", "addon",
+        "field"}`` (an add-on to install, Docker, the reflection model and its key, a model server
+        serving the run's model, an agent harness at a version this release runs; or
+        ``agent_tasks_need_linux`` alone where agent-task containers cannot run here); ``[]`` when
+        it has everything; ``null`` for any other run."""
         body = await _json_object(request)
 
         def _warm_preview_hub() -> tuple[str, dict[str, Any] | None, bool]:
@@ -2960,7 +4469,11 @@ def create_app(
                     wait=max(0.0, deadline - time.monotonic()),
                 )
                 if default_info is None:
-                    return command, _empty_preview(command), False
+                    return (
+                        command,
+                        _empty_preview(command, compatibility=_preview_compatibility(body)),
+                        False,
+                    )
                 default_model = default_info.get("default_model")
                 if isinstance(default_model, dict) and isinstance(default_model.get("id"), str):
                     mid = default_model["id"]
@@ -2974,30 +4487,51 @@ def create_app(
                     wait=max(0.0, deadline - time.monotonic()),
                 )
                 if meta is None:
-                    return command, _empty_preview(command), False
+                    return (
+                        command,
+                        _empty_preview(command, compatibility=_preview_compatibility(body)),
+                        False,
+                    )
                 if not meta.get("ok") and meta.get("refusal") is not None:
-                    return command, _empty_preview(command, refused=meta["refusal"]), False
+                    return (
+                        command,
+                        _empty_preview(
+                            command,
+                            refused=meta["refusal"],
+                            compatibility=_preview_compatibility(body),
+                        ),
+                        False,
+                    )
             may_hit_hub = _is_remote_hub_dataset(body) or bool(models) or not has_model or has_recipe
             return command, None, may_hit_hub
 
         try:
             command, early, may_hit_hub = await _run_daemon(_warm_preview_hub, stopping=stopping)
             if early is not None:
-                return _finite_response(early)
-            try:
-                result = await _run_daemon(
-                    _train_preview_in_process,
-                    body,
-                    stopping=stopping,
-                    timeout=PREVIEW_WAIT if may_hit_hub else None,
-                    on_late=(
-                        (lambda: store.events.publish("models.changed", {}))
-                        if may_hit_hub
-                        else None
-                    ),
-                )
-            except TimeoutError:
-                result = _empty_preview(command)
+                # No engine: the dry run still says what would be refused and what does not go
+                # together, within the same wait; past it, the engine's refusal alone.
+                try:
+                    result = await _run_daemon(
+                        _train_preview_in_process, body, stopping=stopping, timeout=PREVIEW_WAIT
+                    )
+                except TimeoutError:
+                    result = early
+            else:
+                try:
+                    result = await _run_daemon(
+                        _train_preview_in_process,
+                        body,
+                        stopping=stopping,
+                        timeout=PREVIEW_WAIT if may_hit_hub else None,
+                        on_late=(
+                            (lambda: store.events.publish("models.changed", {}))
+                            if may_hit_hub
+                            else None
+                        ),
+                    )
+                except TimeoutError:
+                    result = _empty_preview(command, compatibility=_preview_compatibility(body))
+            result["readiness"] = await _run_daemon(_request_readiness, body, stopping=stopping)
         except Stopping:
             return _finite_response(_error("refused", "the server is stopping"), status_code=503)
         return _finite_response(result)
@@ -3038,7 +4572,11 @@ def create_app(
         named as ``GET /v0/jobs/options?kind=`` lists it: a switch is ``true`` or ``false`` (``false``
         writes ``--no-X`` where the command has it), a list repeats a flag that takes several,
         ``null`` leaves it unset; ``train`` also takes ``mode``, ``recipe``, ``overrides`` (recipe keys),
-        ``more_sources`` and ``mix_weights``. ``pipeline`` runs a linear multi-stage recipe from
+        ``more_sources``, ``mix_weights``, ``harness``, ``coopt`` (``off`` | ``alternating``),
+        ``harness_opt`` (``gepa`` | ``skillopt``), and ``guard`` (boolean). ``merge`` accepts
+        either a mergekit YAML (``source_path`` / ``source_text``) or adapter-composition modes
+        (``lora_soup`` or ``super_adapter`` adapter directory lists with optional ``weights`` /
+        ``weight`` / ``method``). ``pipeline`` runs a linear multi-stage recipe from
         ``recipe`` (file path or catalog id), ``source_path``, or ``source_text`` and seals its
         stages into an ``actuator.pipeline/v1`` receipt; its ``data``, ``eval_data`` and
         ``calibration_data`` (and an ``eval``'s) take ``example:<name>``, read as the built-in
@@ -3089,7 +4627,10 @@ def create_app(
         ``pipeline`` or ``train`` overrides, ``resume`` of a run whose recipe enables
         ``export.trim_vocab``, or ``search`` specs / base recipes enabling ``export.trim_vocab``)
         is locked by default and refused (code ``vocab_trim_locked``) until ``allow_vocab_trim``
-        is enabled in ``POST /v0/settings``."""
+        is enabled in ``POST /v0/settings``. Jobs that run agent tasks (harness ``train``, a
+        ``recipe`` running agent tasks, or ``eval`` with ``harness``) are refused before any
+        process starts (code ``agent_tasks_need_linux`` on non-Linux computers, or
+        ``docker_unavailable`` on Linux when Docker 28 or newer is missing or unreachable)."""
         body = await _json_object(request)
         created = await asyncio.to_thread(store.create, body)
         return _finite_response(_shown_job(created), status_code=201)
@@ -3131,9 +4672,11 @@ def create_app(
         a finished run is judged (``stop_requested`` true; it ends ``stopped``). A conversion
         (kind ``convert``) pauses instead: it is sent SIGTERM once, finishes its step, saves its
         place and ends ``paused`` (``stop_requested`` true), and ``POST /v0/jobs/{id}/resume``
-        carries it on; refused before its first logged step, and on Windows. Refused until the
-        run has logged its first training step (its ``progress.step`` is ``null`` until then;
-        cancel it instead), for a job that trains no single model, and for a Mac engine run whose
+        carries it on; refused before its first logged step, and on Windows. On multi-step
+        pipeline jobs, stops cleanly at the active step boundary and preserves all already-completed
+        step receipts under ``steps/``. Refused until the run has logged its first training step
+        (its ``progress.step`` is ``null`` until then) or sealed an earlier pipeline step (cancel it
+        instead), for a job that trains no single model, and for a Mac engine run whose
         method trains to its end without Stop and Keep (``trains_to_end``; MLX SFT and ES support Stop
         and Keep). Asked once training has ended (the run is judging or saving
         its model), it changes nothing: ``stop_requested`` stays false, the job's log says so,
@@ -3221,8 +4764,13 @@ def create_app(
 
     @app.get("/v0/jobs/{job_id}/export/options", tags=["Export"], response_model=None)
     async def get_job_export_options(job_id: str):
-        """Whether this job's model may be exported here, and the ways to export it:
-        ``{"state", "reason", "main", "more", "ollama"}``. The model is the one the job kept (the job
+        """Whether this job's model or harness artifact may be exported here, and the ways to export it:
+        ``{"state", "reason", "main", "more", "ollama", "artifact_kind", "harness_artifact"}``.
+        ``artifact_kind`` is ``model``, ``harness_patch`` (frozen-weight harness optimization),
+        ``bundle`` (coupled adapter and harness patch), or ``null``. When ``harness_artifact`` is
+        present, it carries the patch diff, changed files, bundle path, size, and integrity metadata
+        so frozen-weight harness runs and co-optimization bundles export cleanly instead of
+        reporting ``no_model``. The model is the one the job kept (the job
         summary's ``model``: a run's export or what its gate held back, a search's chosen try's).
         ``state`` is ``ready``; ``held`` (the run's gate held its export back; each request exports
         the model the run scored, and ``reason`` says why); ``blocked`` (a conversion whose checks held
@@ -3271,8 +4819,13 @@ def create_app(
             if shown["ended"] in ("completed", "stopped"):
                 with suppress(ActuatorRefusal):
                     kept = store.run_model(job_id)
-            # The record that speaks for the model: its run's, beside it (a search's chosen try's).
-            run = kept[0].parent if kept is not None else Path(job["report"])
+            # The record that speaks for the model: its run's, beside it (a search's chosen try's,
+            # or the top-level report when the kept adapter lives under bundle/adapter).
+            run = (
+                kept[0].parent
+                if kept is not None and (kept[0].parent / "receipt.json").is_file()
+                else Path(job["report"])
+            )
             return export_options(shown, kept=kept, verified=verified(run))
 
         return _finite_response(await asyncio.to_thread(_answer))
@@ -3518,6 +5071,57 @@ def create_app(
             }
         )
 
+    @app.post("/v0/jobs/{job_id}/regrade", tags=["Jobs"], response_model=None)
+    async def post_job_regrade(job_id: str, request: Request):
+        """Score a finished run's held-back answers again with another checker, as ``actuator eval
+        RUN --regrade`` does: no model is loaded and no training engine is needed. The body is
+        ``{"verifier", "group_col"}``: ``verifier`` the checker (a built-in environment such as
+        ``env:math-verify``, a probe pack, ``judge:MODEL``, ``rubric:FILE`` or ``file.py:function``;
+        absent, the run's own), ``group_col`` the column the answers are grouped by (default
+        ``eval_name``). Answers ``eval.regrade.regrade_run``'s report: ``{"verifier", "n",
+        "overall", "subgroups", ...}``, ``overall`` and each group ``{"n", "scored_n", "base_pass",
+        "trained_pass", "base_mean", "trained_mean", "delta", "p_one_sided", "p_two_sided",
+        "verdict"}`` (``improved``, ``regressed``, ``inconclusive`` or ``insufficient``), and
+        writes it beside the run as ``regrade_verdict.json``. A run still going is refused, and so
+        is one that did not save every held-back answer."""
+        body = await _json_object(request)
+        verifier = body.get("verifier")
+        group_col = body.get("group_col", "eval_name")
+        if verifier is not None and (not isinstance(verifier, str) or not verifier.strip()):
+            raise ActuatorRefusal("verifier names the checker, such as env:math-verify")
+        if not isinstance(group_col, str) or not group_col.strip():
+            raise ActuatorRefusal("group_col names the column answers are grouped by, such as eval_name")
+        job = await asyncio.to_thread(_require_job, job_id)
+        if job.get("status") != "finished":
+            raise ActuatorRefusal(
+                "This run has not ended, so there are no answers to score again yet. Wait until "
+                "it ends."
+            )
+        if not job.get("report") or not await asyncio.to_thread(Path(job["report"]).is_dir):
+            raise ActuatorRefusal(
+                "This run kept no answers to the examples held back from training, so there is "
+                "nothing to score again."
+            )
+
+        def _regrade() -> dict[str, Any]:
+            from actuator.eval.regrade import regrade_run
+
+            return regrade_run(
+                Path(job["report"]),
+                verifier=verifier.strip() if isinstance(verifier, str) else None,
+                group_col=group_col.strip(),
+            )
+
+        try:
+            report = await _run_daemon(_regrade, stopping=stopping)
+        except Stopping:
+            return _finite_response(_error("refused", "the server is stopping"), status_code=503)
+        except Exception as exc:
+            refused = as_refusal(exc)
+            if refused is None:
+                raise
+            raise refused from exc
+        return _finite_response(report)
     # ------------------------------------------------------------------ real-time SSE streams
     @app.get("/v0/events", tags=["Streaming"], response_model=None)
     async def stream_global_events(request: Request):
@@ -3553,7 +5157,7 @@ def create_app(
                         msg = await stopping.wait(queue.get(), timeout=PROGRESS_SECONDS)
                     except Stopping:
                         break
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         # A running job's progress, sent as job.updated whenever it moved.
                         running = [j for j in await asyncio.to_thread(store.jobs) if j["status"] == "running"]
                         moved = False
@@ -3783,7 +5387,7 @@ def create_app(
 
     @app.post("/v0/uploads", tags=["Uploads"], status_code=201, response_model=None)
     def post_upload(
-        file: UploadFile = File(...),
+        file: UploadFile = File(...),  # noqa: B008
         project: str | None = Form(default=None),
     ):
         _check_uploads_root()
@@ -3901,7 +5505,7 @@ def create_app(
         return _finite_response(detected)
 
     @app.get("/v0/hub/models", tags=["Hub"], response_model=None)
-    async def get_hub_models(search: str = "", filter: str | None = None):  # noqa: A002
+    async def get_hub_models(search: str = "", filter: str | None = None):
         return _finite_response(await asyncio.to_thread(_hub_models, search, filter))
 
     @app.get("/v0/hub/datasets", tags=["Hub"], response_model=None)
@@ -3967,40 +5571,325 @@ def create_app(
     @app.post("/v0/data/preview", tags=["Data"], response_model=None)
     async def post_data_preview(request: Request):
         """The first rows of ``source`` (a file on this computer, a shipped example
-        ``example:<name>`` as ``actuator train --data`` takes it, or a Hub dataset id) or of
+        ``example:<name>``, a built-in or external environment ``env:<name>`` / ``vf:<name>`` /
+        ``harbor:<name>`` as ``actuator train`` takes it, or a Hub dataset id) or of
         ``source_text`` (the rows themselves, named by ``source_name``), with the columns found and
         how each would be used."""
         body = await _json_object(request)
         return _finite_response(await asyncio.to_thread(_data_preview, body))
 
+    # ------------------------------------------------------------------ dataset row review & golden split
+    @app.get("/v0/datasets/{upload_id:path}/rows", tags=["Data"], response_model=None)
+    async def get_dataset_rows(upload_id: str, offset: int = 0, limit: int = 50):
+        """Return paginated rows for an uploaded or project dataset inside the server root,
+        including row status (``keep`` | ``rejected`` | ``golden``), structural quality flags,
+        and PII count summary (raw secrets are redacted and never leaked)."""
+        if offset < 0:
+            raise ActuatorRefusal("offset must be >= 0")
+        clamped_limit = max(1, min(int(limit), 200))
+
+        def _read_rows() -> dict[str, Any]:
+            dataset_dir, dataset_file, filename = _resolve_review_dataset(
+                store.root, uploads_root, upload_id
+            )
+            raw_rows = _load_dataset_rows(dataset_file)
+            state = _read_review_state(dataset_dir)
+            edits: dict[str, Any] = state["edits"]
+            rejected_set = set(state["rejected"])
+            golden_set = set(state["golden"]) - rejected_set
+
+            seen_digests: set[str] = set()
+            pii_by_type: dict[str, int] = {}
+            pii_total = 0
+            keep_count = 0
+            rejected_count = 0
+            golden_count = 0
+            page_rows: list[dict[str, Any]] = []
+
+            for idx, orig_row in enumerate(raw_rows):
+                edited = edits.get(str(idx))
+                row = dict(edited) if isinstance(edited, dict) else dict(orig_row)
+                sanitized_row, row_pii = _scan_and_mask_secrets(row)
+                for pkey, pval in row_pii.items():
+                    pii_by_type[pkey] = pii_by_type.get(pkey, 0) + int(pval)
+                    pii_total += int(pval)
+                summary_text = _row_text_summary(sanitized_row)
+                flags = _row_quality_flags(sanitized_row, summary_text, row_pii, seen_digests)
+                if idx in rejected_set:
+                    status = "rejected"
+                    rejected_count += 1
+                elif idx in golden_set:
+                    status = "golden"
+                    golden_count += 1
+                else:
+                    status = "keep"
+                    keep_count += 1
+                if offset <= idx < offset + clamped_limit:
+                    page_rows.append(
+                        {
+                            "index": idx,
+                            "status": status,
+                            "data": sanitized_row,
+                            "text_preview": summary_text[:400],
+                            "quality_flags": flags,
+                            "pii_counts": row_pii,
+                            "pii_total": sum(row_pii.values()),
+                        }
+                    )
+
+            curated_file = dataset_dir / "curated.jsonl"
+            golden_file = dataset_dir / "golden.jsonl"
+            return {
+                "upload_id": _validate_dataset_id(upload_id),
+                "filename": filename,
+                "total": len(raw_rows),
+                "offset": offset,
+                "limit": clamped_limit,
+                "counts": {
+                    "keep": keep_count,
+                    "rejected": rejected_count,
+                    "golden": golden_count,
+                },
+                "rejected": sorted(i for i in rejected_set if 0 <= i < len(raw_rows)),
+                "golden": sorted(i for i in golden_set if 0 <= i < len(raw_rows)),
+                "pii_summary": {
+                    "total": pii_total,
+                    "by_type": pii_by_type,
+                },
+                "curated_path": (
+                    str(curated_file.resolve())
+                    if (curated_file.is_file() and not curated_file.is_symlink())
+                    else None
+                ),
+                "golden_path": (
+                    str(golden_file.resolve())
+                    if (golden_file.is_file() and not golden_file.is_symlink())
+                    else None
+                ),
+                "rows": page_rows,
+            }
+
+        return _finite_response(await asyncio.to_thread(_read_rows))
+
+    @app.post("/v0/datasets/{upload_id:path}/review", tags=["Data"], response_model=None)
+    async def post_dataset_review(upload_id: str, request: Request):
+        """Apply row edits, ``rejected`` indices, and ``golden`` held-out indices to a root-contained
+        dataset, writing ``curated.jsonl`` (excluding both rejected and golden rows) and
+        ``golden.jsonl`` (held-out golden evaluation set)."""
+        body = await _json_object(request)
+
+        def _apply_review() -> dict[str, Any]:
+            dataset_dir, dataset_file, filename = _resolve_review_dataset(
+                store.root, uploads_root, upload_id
+            )
+            raw_rows = _load_dataset_rows(dataset_file)
+            total = len(raw_rows)
+            prev_state = _read_review_state(dataset_dir)
+            edits: dict[str, Any] = dict(prev_state["edits"])
+
+            raw_redact = body.get("redact_secrets", True)
+            if not isinstance(raw_redact, bool):
+                raise ActuatorRefusal("redact_secrets must be a boolean.")
+            redact_secrets = raw_redact
+
+            if redact_secrets:
+                edits = {
+                    k: _scan_and_mask_secrets(_json_safe_value(v))[0]
+                    for k, v in edits.items()
+                    if isinstance(v, dict)
+                }
+
+            raw_edits = body.get("edits")
+            if raw_edits is not None:
+                if isinstance(raw_edits, dict):
+                    for key, val in raw_edits.items():
+                        try:
+                            idx = int(key)
+                        except (TypeError, ValueError):
+                            raise ActuatorRefusal(f"Invalid edit row index {key!r}") from None
+                        if idx < 0 or idx >= total:
+                            raise ActuatorRefusal(f"Edit row index {idx} is out of range (0..{total - 1}).")
+                        if not isinstance(val, dict):
+                            raise ActuatorRefusal(f"Edited row {idx} must be a JSON object.")
+                        safe_val = _json_safe_value(dict(val))
+                        if redact_secrets:
+                            safe_val, _ = _scan_and_mask_secrets(safe_val)
+                        edits[str(idx)] = safe_val
+                elif isinstance(raw_edits, list):
+                    for entry in raw_edits:
+                        if not isinstance(entry, dict) or not isinstance(entry.get("index"), int):
+                            raise ActuatorRefusal("Each edit list entry must have integer 'index' and object 'data'.")
+                        idx = entry["index"]
+                        if isinstance(idx, bool) or idx < 0 or idx >= total:
+                            raise ActuatorRefusal(f"Edit row index {idx} is out of range (0..{total - 1}).")
+                        row_data = entry.get("data")
+                        if not isinstance(row_data, dict):
+                            raise ActuatorRefusal(f"Edited row {idx} must be a JSON object.")
+                        safe_val = _json_safe_value(dict(row_data))
+                        if redact_secrets:
+                            safe_val, _ = _scan_and_mask_secrets(safe_val)
+                        edits[str(idx)] = safe_val
+                else:
+                    raise ActuatorRefusal("edits must be an object mapping row index to row object, or a list of {index, data}.")
+
+            def _parse_indices(field_name: str, default: list[int]) -> set[int]:
+                raw_list = body.get(field_name)
+                if raw_list is None:
+                    return set(default)
+                if not isinstance(raw_list, list):
+                    raise ActuatorRefusal(f"{field_name} must be a list of integer row indices.")
+                out: set[int] = set()
+                for item in raw_list:
+                    if isinstance(item, bool) or not isinstance(item, int):
+                        raise ActuatorRefusal(f"{field_name} entries must be integers, not {item!r}.")
+                    if item < 0 or item >= total:
+                        raise ActuatorRefusal(
+                            f"{field_name} index {item} is out of range (0..{max(0, total - 1)})."
+                        )
+                    out.add(item)
+                return out
+
+            rejected_set = _parse_indices("rejected", prev_state["rejected"])
+            golden_set = _parse_indices("golden", prev_state["golden"])
+            overlap = sorted(rejected_set & golden_set)
+            if overlap:
+                raise ActuatorRefusal(
+                    f"Rows cannot be both rejected and golden: {overlap[:10]}.",
+                    code="invalid_review_split",
+                )
+
+            curated_lines: list[str] = []
+            golden_lines: list[str] = []
+            for idx, orig_row in enumerate(raw_rows):
+                row = dict(edits[str(idx)]) if str(idx) in edits else dict(orig_row)
+                safe_row = _json_safe_value(row)
+                if redact_secrets:
+                    safe_row, _ = _scan_and_mask_secrets(safe_row)
+                encoded = json.dumps(safe_row, ensure_ascii=False)
+                if idx in rejected_set:
+                    continue
+                if idx in golden_set:
+                    golden_lines.append(encoded)
+                else:
+                    curated_lines.append(encoded)
+
+            curated_path = dataset_dir / "curated.jsonl"
+            golden_path = dataset_dir / "golden.jsonl"
+            state_path = dataset_dir / ".review.json"
+            _atomic_write_text(curated_path, ("\n".join(curated_lines) + "\n") if curated_lines else "")
+            _atomic_write_text(golden_path, ("\n".join(golden_lines) + "\n") if golden_lines else "")
+            _atomic_write_text(
+                state_path,
+                json.dumps(
+                    {
+                        "edits": edits,
+                        "rejected": sorted(rejected_set),
+                        "golden": sorted(golden_set),
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
+                + "\n",
+            )
+            return {
+                "upload_id": _validate_dataset_id(upload_id),
+                "filename": filename,
+                "total": total,
+                "counts": {
+                    "keep": len(curated_lines),
+                    "rejected": len(rejected_set),
+                    "golden": len(golden_lines),
+                },
+                "curated_count": len(curated_lines),
+                "golden_count": len(golden_lines),
+                "rejected_count": len(rejected_set),
+                "curated_path": str(curated_path.resolve()),
+                "golden_path": str(golden_path.resolve()),
+            }
+
+        return _finite_response(await asyncio.to_thread(_apply_review))
+
+    # ------------------------------------------------------------------ persistent chat threads
+    @app.get("/v0/chats", tags=["Chat"], response_model=None)
+    async def get_chat_threads():
+        """List saved chat threads persisted under the server's chats folder."""
+        threads = await asyncio.to_thread(thread_store.list_threads)
+        return _finite_response({"threads": threads})
+
+    @app.post("/v0/chats", tags=["Chat"], response_model=None)
+    async def post_chat_thread(request: Request):
+        """Create or update a persistent chat thread on disk."""
+        body = await _json_object(request)
+        record, created = await asyncio.to_thread(thread_store.save_thread, body)
+        return _finite_response(record, status_code=201 if created else 200)
+
+    @app.get("/v0/chats/{thread_id:path}", tags=["Chat"], response_model=None)
+    async def get_chat_thread(thread_id: str):
+        """Read a single persistent chat thread by validated id."""
+        valid_id = validate_thread_id(thread_id)
+        record = await asyncio.to_thread(thread_store.get_thread, valid_id)
+        if record is None:
+            raise _NotFound(f"no chat thread {valid_id}")
+        return _finite_response(record)
+
+    @app.delete("/v0/chats/{thread_id:path}", tags=["Chat"], status_code=204, response_class=Response)
+    async def delete_chat_thread(thread_id: str) -> None:
+        """Delete a persistent chat thread by validated id."""
+        valid_id = validate_thread_id(thread_id)
+        deleted = await asyncio.to_thread(thread_store.delete_thread, valid_id)
+        if not deleted:
+            raise _NotFound(f"no chat thread {valid_id}")
+
     # ------------------------------------------------------------------ chat & compare chat
-    def _resolve_chat_artifact(artifact: str | None, job_id: str | None) -> str:
-        """The model to chat with: ``artifact``, else the one job ``job_id`` kept (its record,
-        read from disk: called off the event loop)."""
+    def _resolve_chat_artifact(
+        artifact: str | None,
+        job_id: str | None,
+        backend: str | None = None,
+    ) -> str:
+        """The model or external backend to chat with."""
+        if backend and str(backend).strip():
+            return str(backend).strip()
         if artifact:
             return artifact
         if job_id:
             return str(store.run_model(job_id)[0])
-        raise ActuatorRefusal("give artifact (model directory) or job_id to chat with")
+        raise ActuatorRefusal("give backend, artifact (model directory), or job_id to chat with")
 
-    def _chat_target(artifact: str | None, job_id: str | None) -> str:
-        chat.refuse_without_engine()
-        return _resolve_chat_artifact(artifact, job_id)
+    def _chat_target(
+        artifact: str | None,
+        job_id: str | None,
+        backend: str | None = None,
+    ) -> str:
+        resolved = _resolve_chat_artifact(artifact, job_id, backend)
+        if not is_external_chat_backend(resolved):
+            chat.refuse_without_engine()
+        return resolved
 
     @app.get("/v0/chat", tags=["Chat"], response_model=None)
-    async def get_chat_info(artifact: str | None = None, job_id: str | None = None):
-        """What chat knows of a model before loading it: ``{"artifact", "is_adapter", "base_model",
-        "images", "thinking": {"offered", "trained"}, "steering", "reversible_surgery", "warm",
-        "context_length"}``. ``images`` is true only where the model takes pictures (a saved
-        processor); ``steering`` holds ``{"artifact", "preset", "default_strength", "layers",
-        "model"}`` when chatting with a steering artifact (else ``null``); ``reversible_surgery``
-        is true when chatting with a reversible surgery adapter; ``context_length`` is the context
-        the model declares (``max_position_embeddings``), ``null`` where it declares none or it
-        cannot be read. Refused with code ``engine_missing`` when the training engine is not
-        installed, and ``no_model`` when the job has no model or is unfinished."""
-        resolved = await asyncio.to_thread(_chat_target, artifact, job_id)
+    async def get_chat_info(
+        artifact: str | None = None,
+        job_id: str | None = None,
+        backend: str | None = None,
+        allow_unisolated_cli: bool = False,
+    ):
+        """What chat knows of a model or external backend before loading it."""
+        resolved = await asyncio.to_thread(_chat_target, artifact, job_id, backend)
+        if is_external_chat_backend(resolved):
+            info = await asyncio.to_thread(
+                inspect_external_backend,
+                resolved,
+                allow_unisolated_cli=allow_unisolated_cli,
+            )
+            info["warm"] = False
+            info["context_length"] = None
+            return _finite_response(info)
         info = await asyncio.to_thread(inspect_chat_artifact, resolved)
-        info["warm"] = chat.warm_artifact == info["artifact"]
+        is_warm = chat.warm_artifact == info["artifact"]
+        info["warm"] = is_warm
+        info["backend"] = "transformers"
+        info["external"] = False
+        info["device"] = chat.warm_device if is_warm else None
+        info["dtype"] = chat.warm_dtype if is_warm else None
         info["context_length"] = await asyncio.to_thread(context_length, info["artifact"])
         return _finite_response(info)
 
@@ -4010,15 +5899,18 @@ def create_app(
         return _finite_response({"unloaded": unloaded})
 
     def _parse_chat_body(body: dict[str, Any]) -> dict[str, Any]:
-        """A chat request's fields, its model found (:func:`_resolve_chat_artifact`: called off
-        the event loop)."""
-        artifact = _resolve_chat_artifact(body.get("artifact"), body.get("job_id"))
+        """A chat request's fields, its model or external backend resolved."""
+        artifact = _resolve_chat_artifact(
+            body.get("artifact"),
+            body.get("job_id"),
+            body.get("backend"),
+        )
         messages = body.get("messages")
         if not messages:
             raise ActuatorRefusal(
                 "give messages, the conversation so far, oldest first, ending with the user's turn"
             )
-        for flag_key in ("compare", "thinking"):
+        for flag_key in ("compare", "thinking", "allow_unisolated_cli", "mask_pii"):
             if body.get(flag_key) not in (None, True, False):
                 raise ActuatorRefusal(f"{flag_key} is true or false, not {body[flag_key]!r}")
         steering = validate_chat_steering(body.get("steering"), allowed_root=store.root)
@@ -4033,6 +5925,8 @@ def create_app(
             "max_tokens": body.get("max_tokens"),
             "thinking": None if body.get("thinking") is None else bool(body["thinking"]),
             "steering": steering,
+            "allow_unisolated_cli": bool(body.get("allow_unisolated_cli")),
+            "mask_pii": bool(body.get("mask_pii")),
         }
 
     def _iter_to_sse(
@@ -4149,6 +6043,7 @@ def create_app(
             max_tokens=body["max_tokens"],
             thinking=body["thinking"],
             steering=body["steering"],
+            allow_unisolated_cli=body["allow_unisolated_cli"],
         )
         cancel_event = threading.Event()
         stream = chat.stream_reply(
@@ -4158,6 +6053,8 @@ def create_app(
             max_tokens=body["max_tokens"],
             thinking=body["thinking"],
             steering=body["steering"],
+            allow_unisolated_cli=body["allow_unisolated_cli"],
+            mask_pii=body["mask_pii"],
             cancel_event=cancel_event,
         )
         return StreamingResponse(
@@ -4233,7 +6130,10 @@ def create_app(
         ``vllm-export``, and ``speculative`` each install in an environment of their own beside this
         one (heretic's Optuna below 5 cannot share the engine's search; llm-compressor's pins cannot
         share Actuator's; SpecForge installs in its own Linux CUDA environment without pinning host
-        torch)."""
+        torch). Catalog add-ons include ``documents``, ``merge``, ``heretic``, ``vllm-export``,
+        ``vllm``, ``speculative``, ``unsloth``, ``rl``, ``science``, ``harbor``, ``safeagents``,
+        ``optimize``, ``harness`` (umbrella installing ``harbor``, ``safeagents``, and ``optimize``
+        together), and ``track``."""
         return _finite_response({"addons": await asyncio.to_thread(addons.list_addons)})
 
     @app.post("/v0/addons/{name}/install", tags=["Add-ons"], response_model=None)
@@ -4241,7 +6141,9 @@ def create_app(
         """Install an add-on in the background: ``{"addon", "status", "already_installed",
         "install_id"}``. ``engine`` installs this machine's engine (with uv where it is found, else pip)
         and llama.cpp's GGUF converter and ``llama-quantize`` at the pinned release, checksums checked.
-        ``heretic`` is refused (code ``addon_locked``) while ``allow_abliteration`` is disabled."""
+        ``heretic`` is refused (code ``addon_locked``) while ``allow_abliteration`` is disabled.
+        Mutually incompatible shared-environment add-ons (``unsloth`` vs ``safeagents`` /
+        ``harness``) are refused with code ``addon_unavailable``."""
         return _finite_response(await asyncio.to_thread(addons.start_install, name))
 
     @app.get("/v0/addons/{name}/stream", tags=["Add-ons"], response_model=None)
@@ -4296,6 +6198,7 @@ class JobAPIServer:
         *,
         token: str | None = None,
         allow_remote: bool = False,
+        enable_mcp: bool = False,
         chat_manager: ChatSessionManager | None = None,
         addon_manager: AddonManager | None = None,
     ) -> None:
@@ -4317,6 +6220,7 @@ class JobAPIServer:
         self.cookie_name = f"actuator-token-{self.server_address[1]}"
         self.store = store
         self.allow_remote = allow_remote
+        self.enable_mcp = bool(enable_mcp)
         self.daemon_threads = True
 
         self.app = create_app(
@@ -4324,6 +6228,7 @@ class JobAPIServer:
             token=self.token,
             port=self.server_address[1],
             allow_remote=allow_remote,
+            enable_mcp=self.enable_mcp,
             chat_manager=chat_manager,
             addon_manager=addon_manager,
         )

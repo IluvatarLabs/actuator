@@ -39,7 +39,7 @@ If the install fails, choose **Try Again**. You can also install it from **Libra
 3. Leave everything else as it is. **Run Preview** shows what will run: the engine, its planned length, how many examples it holds back, and the memory it needs here.
 4. Choose **Start Training** (⌘↵ on a Mac, Ctrl+Enter on Windows and Linux).
 
-The **Training** stage shows progress, each phase and the loss as it is logged (**Smooth** and **Heavy** even out a noisy loss curve). A run that learns by trying also shows the latest answers it tried and what each scored. **Stop and Keep** stops training and keeps what it has learned so far; that is judged as a finished run is, and the run says the step it stopped at. **Cancel Training** stops it now and no model is made from it. Any progress it saved stays in its folder, so **Resume** can carry on from it. From the menus or the keyboard, both act on the run on screen; on any other run they name it and ask first.
+The **Training** stage shows progress, each phase and the loss as it is logged (**Smooth** and **Heavy** even out a noisy loss curve). A run that learns by trying also shows **Latest Answers It Tried** and what each scored, and a run that trains an external agent program shows the loopback address (`Your agent talks to:`) with a **Copy** button. **Stop and Keep** stops training and keeps what it has learned so far; that is judged as a finished run is, and the run says the step it stopped at. **Cancel Training** stops it now and no model is made from it. Any progress it saved stays in its folder, so **Resume** can carry on from it. From the menus or the keyboard, both act on the run on screen; on any other run they name it and ask first.
 
 ### Your own examples
 
@@ -48,11 +48,38 @@ Drop a file anywhere on the window, or use the **Choose…** menu on Setup:
 - **Choose File…**: JSONL, JSON, CSV, Parquet or text.
 - **Type Examples**: a question and the answer the model should give, one pair at a time.
 - **Paste a File's Text**: JSON Lines, CSV or plain text.
-- **From Hugging Face…**: a dataset by its name.
-- **From a Built-in Environment…**: tasks a checker scores, for learning by trying.
+- **From Hugging Face…**: a dataset by its name (you can also enter a Verifiers `vf:` or Harbor `harbor:` environment spec here, or start from a catalog recipe file).
+- **From an Environment…**: choose one of the built-in environments, or pick **Your own environment server** (`openenv:`) and paste a Hugging Face Space URL, a local server address (`http://127.0.0.1:8000`), or a Docker image (`docker://image`). Click **Check Environment** before training to test the checker against reference, empty, and cheating answers — it reports **Passed**, **Partly checked**, **Can be gamed**, or **Broken** in plain words.
 - **Write Examples from Documents…**: PDF, Word, Markdown or text. A model on this computer (from Ollama, or one already downloaded) writes questions and answers from them.
+- **Agent Tasks…**: tasks for an agent, such as Pi or OpenCode, to work through (see below).
 
 Each training run belongs to a project, named after its examples. The sidebar lists your projects; open one to see its runs and its examples.
+
+### What It Learns & Pre-Run Compatibility Checks
+
+Under **What It Learns**, leave **Chosen from your examples (default)** for automatic method detection, or choose a goal directly — including **Learning from hints in your examples** (`--goal self-distill`, single-GPU on-policy self-distillation from a hint or reference answer in each row).
+
+As you adjust settings, **Run Preview** runs Actuator's pre-load compatibility checks before anything downloads:
+
+- Automatic adjustments Actuator makes for you (such as keeping expert routing fixed on an MoE model or turning off fused LoRA for merge-aware training) appear as plain-English plan notes.
+- Choices that can degrade training appear as warning cards with one-click fix buttons.
+- Conflicting combinations (such as 4-bit weights with merge-aware training, or a veto rubric without an exact checker) mark the run **Won't start** and offer one-click fix buttons that update the conflicting setting in place.
+
+### Agent tasks
+
+To make an agent better at its tasks, choose the **Agent Tasks** tab beside **Examples & Files** on Setup.
+
+> **Linux + Docker 28+ required for agent-task containers:** In this release, agent-task container runs (task screening, rollouts, harness refinement, co-optimization, and harness evaluation) run only on **Linux with Docker Engine 28.0 or newer**. On macOS and Windows, Setup and **Judge on Another Test** show a plain notice and keep **Start** disabled; regular **Examples & Files** training and Mac MLX are unchanged, and you can connect the Desktop App on macOS or Windows to a Linux host via **Train on Another Computer** (section 5).
+
+- **Start from a recipe** lists the five ready-made recipes and whether each runs on this computer; **Use** fills in the form, and **Open Recipe…** opens one the form cannot hold as it is.
+- **Tasks**: a Harbor task set by its name, or **Choose Folder…** for your own.
+- **Agent harness**: Pi, OpenCode, Hermes or Codex (all four offered with pinned releases).
+- **What to improve**: **The Model** (train an adapter while the agent works through tasks; needs an NVIDIA card), **The Harness** (rewrite the agent's instructions with **Rewrite Instructions**, or give it skills with **Teach Skills**, while the model stays as it is), or **Both**, in turns (which also trains the model alone on the same number of tries so the Verdict can say whether improving both beat training the model alone). On a Linux computer without an NVIDIA card, Setup starts on **The Harness**.
+- **Reflection model**: the model that proposes changes to the harness, with its server's address if it is not the usual one.
+
+**Before This Can Run Here** lists anything still missing, each with its fix: an add-on (**Install All Agent Add-ons…** installs the **Agent Harness Suite (All-in-One)**), Docker installed and running (**Check Again**), the reflection model's key, or a model server. **Start Training** waits until the list is empty. Each task runs in Docker on an isolated offline network with no internet or host access (reaching only the model through Actuator's relay).
+
+The Verdict shows the agent's success rate on held-back tasks before and after, its cost per task, a behavior check, and for **Both** what each change did on its own and against equal-budget model training. **Export** offers the trained adapter, the harness changes (**Copy Changes**), or both together. The [Agent Harnesses guide](harness.md) explains every part.
 
 ### More settings
 
@@ -62,6 +89,7 @@ In **Settings › For Experts**:
 - **Show Every Setting** adds each setting's command-line flag, the command under each button that starts something, and detailed comparison metrics (KLD, perplexity delta, and tool timing) beside finished GGUF exports.
 - **Allow Refusal Removal (Abliteration)** is locked off by default in Studio and must be explicitly enabled there (with confirmation) before refusal removal or its add-on can be used in the app (explicit CLI `actuator abliterate` remains available directly to CLI users).
 - **Allow Vocabulary Trimming** is locked off by default in Studio and enforced by the server across every job kind (exports, recipes, pipelines, search, training, and resume) because trimming drops unused words so the model can no longer output removed words on unrelated topics; enabling it (with confirmation) takes effect immediately without restarting the server.
+- **Allow AI Coding Assistants on This Computer (MCP)** is also off by default there (see section 6).
 
 ---
 
@@ -71,7 +99,8 @@ When a run ends, the **Verdict** stage says whether your model is better than th
 
 - **Held-Back Examples** lists them, one row each, with both answers for the first few. Open a row to read the expected answer and the two replies side by side; **Raw** shows the exact text. Filter them by Better, Same or Worse.
 - **Ask Both in Chat** asks the original and your model the same question.
-- **The numbers behind it** shows the average change, which direction is better, and how likely the result is to be chance.
+- **The numbers behind it** shows the average change, which direction is better, how likely the result is to be chance, **Bits per byte (lower is better)** (tokenizer-invariant compression on the held-back text), the **Shortcut check** result (if an integrity audit ran; any detected shortcut or cheating also appears as a warning banner at the top of the Verdict), and a **By group** table whenever examples carry subgroup labels (`eval_name`).
+- **Re-score with Another Checker…** (shown at the bottom of the Verdict on reward-scored runs): scores the held-back answers this run already saved using a different verifier (`env:math-verify`, `judge:<model>`, or `file.py:function`) with no model loaded and no GPU needed, reporting overall and per-group results immediately.
 
 A verdict needs examples held back from training. Once you have 30 or more different examples, Actuator holds back a tenth of them on its own (at least 5, at most 200); with fewer, the run trains without a verdict, and Setup says so before you start.
 
@@ -83,7 +112,7 @@ If a run was refused or failed, the Verdict says why and, where there is one, of
 
 - **Train Again** starts a new run from this run's examples and settings.
 - **Compare Runs** (⌘D on a Mac, Ctrl+D on Windows and Linux) shows the settings that differ, how training went, and the examples that came out differently.
-- A project's **New Run** menu also offers **Search**, **Judge on Another Test**, **Merge Models**, **Run a Recipe File** (with the 55-recipe catalog organized into 8 grouped categories), and (once unlocked in **Settings › For Experts**) **Remove Refusals**. Where one needs an add-on, Actuator offers to install it.
+- A project's **New Run** menu also offers **Search**, **Judge on Another Test**, **Merge Models**, **Run a Recipe File** (with the 66-recipe catalog organized into 9 grouped categories), and (once unlocked in **Settings › For Experts**) **Remove Refusals**. Where one needs an add-on, Actuator offers to install it.
 
 ---
 
@@ -149,14 +178,21 @@ Models you export there stay on that computer; **Download**, beside each finishe
 
 ---
 
-## 6. Settings and Storage
+## 6. Settings, Storage, and AI Coding Assistants (MCP)
 
 Open **Settings** in the sidebar's Library (⌘, on a Mac, Ctrl+, on Windows and Linux).
 
 - **Hugging Face:** sign in with an access token, for models that need access and for pushing.
 - **Offline:** nothing is downloaded; only models and examples already on this computer are used.
 - **Storage:** where downloaded models are kept, and where projects and runs are kept. **Choose…** picks another folder; a folder for projects must be empty or one Actuator kept projects in before. Nothing is moved: a folder you leave keeps what it holds. A new folder is used once Actuator's server restarts; **Restart Now** does that when no run is going.
-- **About:** the versions of Actuator and the app.
+- **For Experts:**
+  - **Show Every Setting:** adds each setting's command-line flag and the command under each action button.
+  - **Allow Refusal Removal (Abliteration):** locked by default; requires explicit confirmation before unlocking refusal removal or its add-on.
+  - **Allow Vocabulary Trimming:** locked by default and enforced server-side across all job kinds; requires explicit confirmation before unlocking GGUF vocabulary trimming.
+  - **Allow AI Coding Assistants on This Computer (MCP):** off by default; takes effect immediately (or for a single server run via `actuator serve --mcp`). Once enabled, Settings shows ready-to-copy `claude mcp add` and `codex mcp add` commands that run the restart-proof `actuator mcp` stdio bridge — no port or bearer token is stored in your assistant's config, and the bridge automatically finds the running Actuator server again after restarts.
+    - **What an AI assistant can do:** inspect hardware/models/recipes/options, validate recipes and preview runs, check an RL environment (`POST /v0/env/check`), start/stop/cancel jobs, read logs/metrics/verdicts/receipts, re-score a run's saved answers, and install the Training Engine.
+    - **What an AI assistant cannot do:** it cannot change any Setting (including unlocking Refusal Removal), sign in or out of Hugging Face, delete runs/files/downloaded models, rename projects, or open Chat — every request outside the explicit route allowlist is refused.
+- **About:** the versions of Actuator and the app, plus **Check for Updates**.
 
 If a run is still training in the folder Actuator used before (you chose a new folder while it ran, or a drive that was missing came back), Actuator opens on that run first, and uses the new folder once its server restarts.
 

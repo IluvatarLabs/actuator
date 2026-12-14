@@ -236,6 +236,14 @@ def install(model: Any) -> dict[str, Any]:
     adapter across all architectures for :class:`FusedLoraLinear`. Also attaches separated dense
     expert adapters via :func:`mxfp4.install_dense`."""
     global _LORA_LINEAR, _LORA_CLASSES, _LINEAR4BIT
+    if getattr(model, "_actuator_merge_aware_ctx", None) is not None or (
+        callable(getattr(model, "modules", None))
+        and any(getattr(m, "_actuator_merge_aware_bf16", False) for m in model.modules())
+    ):
+        return _inactive(
+            "lora_merge_aware: bf16 simulates BF16-merged weights in forward, so fused_lora "
+            "stands aside on adapted layers"
+        )
     get_base_model = getattr(model, "get_base_model", None)
     if get_base_model is None:
         return _inactive("The model carries no LoRA adapter, so there is no LoRA layer to fuse.")
@@ -284,6 +292,12 @@ def install(model: Any) -> dict[str, Any]:
             f"No eligible LoRA MLP or linear layer was found in this {key!r} model."
         )
     if not mlps and not projections and not experts:
+        if any(getattr(m, "_actuator_merge_aware_bf16", False) for m in base.modules()):
+            return _inactive(
+                "lora_merge_aware: bf16 simulates BF16-merged weights in forward, so fused_lora "
+                "stands aside on adapted layers",
+                not_fused=dict(not_fused),
+            )
         reason, count = not_fused.most_common(1)[0]
         return _inactive(
             f"No LoRA layer meets the fused path's conditions (most often {reason}, in {count} of "
@@ -402,6 +416,12 @@ def _projection_problem(projection: Any) -> tuple[str | None, str | None]:
     """
     if projection is None or type(projection) not in _LORA_CLASSES:
         return "no PEFT LoRA adapter", None
+    if getattr(projection, "_actuator_merge_aware_bf16", False):
+        return (
+            "lora_merge_aware: bf16 simulates BF16-merged weights in forward, so fused_lora "
+            "stands aside on adapted layers",
+            None,
+        )
     base = projection.base_layer
     if type(base) is not torch.nn.Linear and _packed(base) is None:
         return "a base layer that is neither a plain nor a 4-bit linear", None
@@ -643,6 +663,8 @@ def _call_problem(projection: Any, name: str, dtype: torch.dtype) -> str | None:
     (``merge_and_unload``, another adapter, a merged or disabled one) gets its own forward.
     """
     if type(projection) not in _LORA_CLASSES:
+        return "other"
+    if getattr(projection, "_actuator_merge_aware_bf16", False):
         return "other"
     if projection.disable_adapters or projection.merged or projection.active_adapters != [name]:
         return "other"

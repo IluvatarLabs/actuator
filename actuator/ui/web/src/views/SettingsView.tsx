@@ -3,11 +3,12 @@
 
 import { useEffect, useState } from "react";
 import { useApp } from "../context";
+import { CopyButton } from "../chat/Markdown";
 import { PathAction } from "../components/PathAction";
 import { canInvoke, chooseFolder, desktop, invoke, onShellEvent, openExternal } from "../desktop";
 import { Failure } from "../components/Refusal";
 import { errorText, formatBytes, plural } from "../strings";
-import type { CacheReport, ProvidersClisResponse, SettingState, UpdateCheck } from "../types";
+import type { CacheReport, McpConfigResponse, ProvidersClisResponse, SettingState, UpdateCheck } from "../types";
 
 const LATEST_RELEASE_API = "https://api.github.com/repos/IluvatarLabs/actuator/releases/latest";
 const LATEST_RELEASE_PAGE = "https://github.com/IluvatarLabs/actuator/releases/latest";
@@ -103,6 +104,7 @@ type Folder = "models_folder" | "runs_folder";
 
 function setByWords(setBy: string): string {
   if (setBy === "--root") return "Chosen when Actuator was started, so it can't be changed here.";
+  if (setBy === "--mcp") return "Turned on when Actuator was started, so it can't be changed here.";
   return "Set in the environment where Actuator was started, so it can't be changed here.";
 }
 
@@ -121,6 +123,9 @@ export function SettingsView({ everySetting, onEverySetting, remote }: SettingsV
   const [offlineError, setOfflineError] = useState<unknown>(null);
   const [abliterationError, setAbliterationError] = useState<unknown>(null);
   const [vocabTrimError, setVocabTrimError] = useState<unknown>(null);
+  const [mcpError, setMcpError] = useState<unknown>(null);
+  const [mcpConfig, setMcpConfig] = useState<McpConfigResponse | null>(null);
+  const [mcpConfigError, setMcpConfigError] = useState<unknown>(null);
   const [restarting, setRestarting] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateCheck, setUpdateCheck] = useState<UpdateCheck | null>(null);
@@ -235,6 +240,28 @@ export function SettingsView({ everySetting, onEverySetting, remote }: SettingsV
       run: () => saveVocabTrim(true),
     });
   };
+
+  const allowMcp = settings?.allow_mcp ?? null;
+  const mcpChecked = allowMcp ? (allowMcp.set_by ? allowMcp.value : (allowMcp.saved ?? allowMcp.value)) : false;
+  const saveMcp = (on: boolean) => {
+    setMcpError(null);
+    client.saveSettings({ allow_mcp: on }).then(
+      () => refreshSettings(),
+      (err) => setMcpError(err),
+    );
+  };
+  // How an assistant connects (`actuator mcp`, which finds this server itself), asked again when
+  // the switch changes; it holds no key and no port.
+  useEffect(() => {
+    let live = true;
+    client.request<McpConfigResponse>("/v0/mcp/config").then(
+      (cfg) => live && (setMcpConfig(cfg), setMcpConfigError(null)),
+      (err) => live && (setMcpConfig(null), setMcpConfigError(err)),
+    );
+    return () => {
+      live = false;
+    };
+  }, [client, allowMcp?.value, mcpChecked]);
 
   const isOffline = Boolean(offline?.value ?? doctor?.hub?.offline);
   const currentVersion = desktop?.version ?? version?.actuator ?? doctor?.actuator ?? "";
@@ -616,9 +643,65 @@ export function SettingsView({ everySetting, onEverySetting, remote }: SettingsV
             </div>
           </div>
         </div>
+        <div className="g-row is-top">
+          <label className="g-label" htmlFor="allow-mcp">
+            Allow AI Coding Assistants on This Computer (MCP)
+          </label>
+          <div className="stack-sm">
+            {allowMcp ? (
+              <input
+                id="allow-mcp"
+                type="checkbox"
+                role="switch"
+                className="switch"
+                checked={mcpChecked}
+                disabled={Boolean(allowMcp.set_by)}
+                onChange={(e) => saveMcp(e.target.checked)}
+              />
+            ) : (
+              <span className="g-val">Not reported by this version of Actuator</span>
+            )}
+            <div className="g-meta">
+              {allowMcp?.set_by ? (
+                <>
+                  {setByWords(allowMcp.set_by)}
+                  {everySetting && <code className="flag">{allowMcp.set_by}</code>}
+                </>
+              ) : (
+                "Lets an AI coding assistant on this computer, such as Claude Code or Codex, check setups, start and stop runs, and read their results here. It can't change settings, sign in or out, or delete anything. Takes effect immediately."
+              )}
+            </div>
+            {mcpConfig && mcpConfig.enabled && (
+              <div className="stack-sm">
+                <div className="g-meta">
+                  {remote
+                    ? "To connect one, run its line on the computer Actuator runs on, in a terminal. It keeps working when Actuator restarts."
+                    : "To connect one, run its line in a terminal once. It keeps working when Actuator restarts."}
+                </div>
+                {(
+                  [
+                    ["Claude Code", mcpConfig.setup.claude_code],
+                    ["Codex", mcpConfig.setup.codex],
+                  ] as const
+                ).map(([name, line]) => (
+                  <div key={name} className="stack-sm">
+                    <div className="row-actions">
+                      <span className="g-meta">{name}</span>
+                      <span className="spacer" />
+                      <CopyButton text={line} label="Copy" className="btn btn-sm" />
+                    </div>
+                    <pre className="code">{line}</pre>
+                  </div>
+                ))}
+              </div>
+            )}
+            {mcpConfigError !== null && <Failure error={mcpConfigError} where={{ failed: "Can't show how to connect an assistant" }} />}
+          </div>
+        </div>
       </div>
       {abliterationError !== null && <Failure error={abliterationError} where={{ failed: "Can't change Allow Refusal Removal" }} />}
       {vocabTrimError !== null && <Failure error={vocabTrimError} where={{ failed: "Can't change Allow Vocabulary Trimming" }} />}
+      {mcpError !== null && <Failure error={mcpError} where={{ failed: "Can't change Allow AI Coding Assistants on This Computer" }} />}
 
       <h2 className="settings-title">About</h2>
       <div className="group">

@@ -309,8 +309,10 @@ step uv tool run --from "$WHEEL" actuator --help
 # the seam publishes it only as a valid GGUF. Then the engine extra it adds imports: mlx_lm on
 # Apple Silicon; unsloth on x86_64 Linux with an NVIDIA driver (nvidia-smi on PATH or in WSL 2's
 # /usr/lib/wsl/lib, the installer's test), the one place it installs, asked for with
-# --with-unsloth; none otherwise. A wheel carries no uv.lock, so the versions to install are
-# exported from the repository's.
+# --with-unsloth, in Unsloth's own environment ($INSTALLED/unsloth), which holds the same
+# Actuator version as the environment beside it and leaves no Unsloth in that one; none
+# otherwise. A wheel carries no uv.lock, so the versions to install are exported from the
+# repository's: Actuator's side, and Unsloth's side for its environment.
 INSTALLED="$TMP/env"
 UNSLOTH=""
 if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] \
@@ -318,16 +320,27 @@ if [ "$(uname -s)-$(uname -m)" = Linux-x86_64 ] \
   UNSLOTH=--with-unsloth
 fi
 step uv export --frozen --project "$REPO" --no-hashes --no-emit-workspace \
-  --all-extras --no-extra vllm-export --quiet \
+  --all-extras --no-extra vllm-export --no-extra unsloth --quiet \
   -o "$TMP/constraints.txt"
+if [ -n "$UNSLOTH" ]; then
+  step uv export --frozen --project "$REPO" --no-hashes --no-emit-workspace \
+    --extra unsloth --quiet -o "$TMP/unsloth-constraints.txt"
+  set -- --with-unsloth --unsloth-constraints "$TMP/unsloth-constraints.txt"
+else
+  set --
+fi
 step sh "$REPO/scripts/install.sh" --source "$WHEEL" --constraints "$TMP/constraints.txt" \
-  --dir "$INSTALLED" ${UNSLOTH:+"$UNSLOTH"}
+  --dir "$INSTALLED" "$@"
 step "$INSTALLED/bin/actuator" export "$TMP/train/export-native" --gguf --out "$TMP/gguf"
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64) step "$INSTALLED/bin/python" -c "import mlx_lm" ;;
 esac
 if [ -n "$UNSLOTH" ]; then
-  step "$INSTALLED/bin/python" -c "import unsloth"
+  step "$INSTALLED/unsloth/bin/python" -c "import unsloth"
+  # The engine's own check of that environment (its Actuator version is this one's), then no
+  # Unsloth left in Actuator's own.
+  step "$INSTALLED/bin/python" -I -c "import sys; from actuator.adapters.trl import unsloth; why = unsloth.environment_problem(); print(why or 'ready'); sys.exit(why is not None)"
+  step "$INSTALLED/bin/python" -I -c "import importlib.util, sys; sys.exit(importlib.util.find_spec('unsloth') is not None)"
 fi
 
 finish

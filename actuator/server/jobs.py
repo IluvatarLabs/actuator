@@ -56,7 +56,7 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from contextlib import suppress
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -278,7 +278,7 @@ logger = logging.getLogger(__name__)
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    return datetime.now(UTC).isoformat(timespec="microseconds")
 
 
 def project_name(raw: Any, *, what: str = "project") -> str | None:
@@ -360,6 +360,137 @@ def _refuse(message: str) -> None:
     raise _Refused(message)
 
 
+def _ensure_passthrough_options(parser: argparse.ArgumentParser) -> None:
+    """Register modular harness/co-opt and adapter-composition flags on the cached CLI parser if
+    the underlying CLI module has not registered them yet; when already present in
+    ``build_parser()``, defer strictly to the CLI's own definitions."""
+    subparsers = next(
+        (a for a in parser._actions if isinstance(a, argparse._SubParsersAction)), None
+    )
+    if subparsers is None:
+        return
+
+    train_p = subparsers.choices.get("train")
+    if train_p is not None:
+        existing = {opt for a in train_p._actions for opt in a.option_strings}
+        missing = [
+            flag
+            for flag in (
+                "--harness",
+                "--coopt",
+                "--harness-opt",
+                "--guard",
+                "--efficiency-shaping",
+                "--reflection-model",
+            )
+            if flag not in existing
+        ]
+        if missing:
+            grp = next(
+                (
+                    group
+                    for group in train_p._action_groups
+                    if group.title and group.title.startswith("agent harness & co-optimization")
+                ),
+                None,
+            ) or train_p.add_argument_group("agent harness & co-optimization")
+            if "--harness" in missing:
+                grp.add_argument(
+                    "--harness",
+                    default=None,
+                    metavar="NAME",
+                    help="external agent harness to train or optimize against (e.g. pi, opencode, hermes, codex)",
+                )
+            if "--coopt" in missing:
+                grp.add_argument(
+                    "--coopt",
+                    choices=("off", "alternating"),
+                    default="off",
+                    help="co-optimization schedule: off (default) or alternating (interleave harness refinement and adapter training)",
+                )
+            if "--harness-opt" in missing:
+                grp.add_argument(
+                    "--harness-opt",
+                    choices=("gepa", "skillopt"),
+                    default=None,
+                    help="harness prompt and skill optimizer engine (gepa or skillopt)",
+                )
+            if "--guard" in missing:
+                grp.add_argument(
+                    "--guard",
+                    action="store_true",
+                    default=False,
+                    help="route harness tool calls through the local tool-call safety guard proxy",
+                )
+            if "--efficiency-shaping" in missing:
+                grp.add_argument(
+                    "--efficiency-shaping",
+                    dest="efficiency_shaping",
+                    action="store_true",
+                    default=False,
+                    help="enable success-gated tool-call efficiency shaping for GRPO harness runs",
+                )
+            if "--reflection-model" in missing:
+                grp.add_argument(
+                    "--reflection-model",
+                    dest="reflection_model",
+                    default=None,
+                    metavar="MODEL",
+                    help="model used by GEPA or SkillOpt to reflect on failed harness trajectories (defaults to --model)",
+                )
+
+    merge_p = subparsers.choices.get("merge")
+    if merge_p is not None:
+        existing = {opt for a in merge_p._actions for opt in a.option_strings}
+        if "--lora-soup" not in existing or "--super-adapter" not in existing:
+            for action in merge_p._actions:
+                if not action.option_strings and action.dest == "config":
+                    action.nargs = "?"
+                    action.default = None
+                    break
+            grp = merge_p.add_argument_group("adapter composition")
+            if "--lora-soup" not in existing:
+                grp.add_argument(
+                    "--lora-soup",
+                    nargs="+",
+                    default=None,
+                    metavar="ADAPTER",
+                    help="combine LoRA adapter directories via exact rank concatenation or SVD",
+                )
+            if "--super-adapter" not in existing:
+                grp.add_argument(
+                    "--super-adapter",
+                    nargs="+",
+                    default=None,
+                    metavar="ADAPTER",
+                    help="combine multi-harness LoRA adapter directories via rank concatenation",
+                )
+            if "--weights" not in existing:
+                grp.add_argument(
+                    "--weights",
+                    type=float,
+                    nargs="+",
+                    default=None,
+                    metavar="FLOAT",
+                    help="with --lora-soup: one scalar weight per adapter (default: equal weights)",
+                )
+            if "--weight" not in existing:
+                grp.add_argument(
+                    "--weight",
+                    type=float,
+                    default=None,
+                    metavar="FLOAT",
+                    help="scaling weight for --super-adapter (default: 0.5)",
+                )
+            if "--method" not in existing:
+                grp.add_argument(
+                    "--method",
+                    choices=("cat", "svd"),
+                    default=None,
+                    help="adapter soup composition method (cat or svd)",
+                )
+
+
 @functools.cache
 def _parser() -> argparse.ArgumentParser:
     """``actuator``'s own parser, built once, every parser in it raising its error instead of
@@ -367,6 +498,7 @@ def _parser() -> argparse.ArgumentParser:
     from actuator.cli._main import build_parser
 
     parser = build_parser()
+    _ensure_passthrough_options(parser)
     stack = [parser]
     while stack:
         each = stack.pop()
@@ -426,7 +558,7 @@ def _plain_default(value: Any) -> Any:
     return value
 
 
-_ES_GOAL_WORDS = "Evolution Strategies (backprop-free RL)"
+_ES_GOAL_WORDS = "Evolution Strategies (ES)"
 _ES_FALLBACK_OPTIONS: tuple[dict[str, Any], ...] = (
     {
         "name": "es_population",
@@ -812,14 +944,12 @@ def _options(kind: str) -> dict[str, tuple[argparse.Action | None, dict[str, Any
         )
     if kind == "train":
         if "goal" in found:
-            from actuator.recipes.train import GOAL_WORDS
-
-            choice_words = dict(GOAL_WORDS)
             choices = found["goal"][1].get("choices")
             if isinstance(choices, list) and "es" not in choices:
                 found["goal"][1]["choices"] = [*choices, "es"]
-            choice_words.setdefault("es", _ES_GOAL_WORDS)
-            found["goal"][1]["choice_words"] = choice_words
+            # Hide the redundant CLI alias `--method` from Studio's option list while keeping
+            # `method` accepted as an alias in `option_argv("train", ...)`.
+            found.pop("method", None)
         if "es_no_antithetic" in found and "es_antithetic" not in found:
             anti_action, anti_entry = found.pop("es_no_antithetic")
             found["es_antithetic"] = (
@@ -836,6 +966,16 @@ def _options(kind: str) -> dict[str, tuple[argparse.Action | None, dict[str, Any
         for fallback in _ES_FALLBACK_OPTIONS:
             if fallback["name"] not in found:
                 found[fallback["name"]] = (None, dict(fallback))
+    for name, (_action, entry) in found.items():
+        said = _choice_words(kind, name)
+        if said is None or not entry["choices"]:
+            continue
+        # Each choice in words; a choice the command takes that has none is another name for one
+        # listed (a paper's name for a method), still taken in a request but not offered.
+        matched = [c for c in entry["choices"] if str(c) in said]
+        if matched:
+            entry["choices"] = matched
+            entry["choice_words"] = {str(c): said[str(c)] for c in matched}
     if kind == "convert" and "preset" in found:
         from actuator.doors.convert import PRESETS
 
@@ -845,6 +985,91 @@ def _options(kind: str) -> dict[str, tuple[argparse.Action | None, dict[str, Any
             for name, preset in PRESETS.items()
         }
     return found
+
+
+_METHOD_WORDS = {
+    "sft": "learning from examples",
+    "dpo": "learning from preference pairs",
+    "orpo": "learning from preference pairs, in one step",
+    "simpo": "learning from preference pairs without a reference model",
+    "kto": "learning from answers marked good or bad",
+    "grpo": "learning by trying, with a score",
+    "distill": "learning from a teacher model",
+    "self_distill": "learning from hints in your examples",
+    "reward": "learning to score answers (a reward model)",
+    "es": _ES_GOAL_WORDS,
+    "circuit_breaker": "hardening safety guardrails (circuit breaker)",
+}
+
+CHOICE_WORDS: dict[str, dict[str, str]] = {
+    "recipe": {
+        "balanced": "balanced (the default length)",
+        "best": "thorough",
+        "fast": "quick try",
+        "low-memory": "low memory",
+    },
+    "method": _METHOD_WORDS,
+    "export": {"adapter": "the adapter alone", "merged": "one whole model, the adapter merged in"},
+    "quant": {
+        "nf4": "4-bit, for NVIDIA graphics cards",
+        "affine4": "4-bit, for Macs with Apple silicon",
+    },
+    "q_bits": {
+        "2": "2 bits per weight",
+        "3": "3 bits per weight",
+        "4": "4 bits per weight",
+        "5": "5 bits per weight",
+        "6": "6 bits per weight",
+        "8": "8 bits per weight",
+    },
+    "device": {
+        "cpu": "the processor",
+        "mps": "the Mac's graphics",
+        "cuda": "an NVIDIA graphics card",
+    },
+    "dtype": {
+        "float32": "32-bit (float32)",
+        "float16": "16-bit (float16)",
+        "bfloat16": "16-bit (bfloat16)",
+        "fp32": "32-bit (fp32)",
+        "fp16": "16-bit (fp16)",
+        "bf16": "16-bit (bf16)",
+    },
+    "vllm_mode": {
+        "colocate": "sharing the training graphics card",
+        "server": "on another graphics card",
+        "async": "on another graphics card, while training goes on",
+    },
+    "teacher_model_kind": {
+        "base": "the starting model",
+        "ema": "a slow-moving copy of the model",
+        "live": "the model as it trains",
+    },
+    "rubric_mode": {"veto": "can only take points away", "score": "adds to the score"},
+    "reward_normalization": {
+        "group": "within each group of answers",
+        "batch": "across the whole batch",
+        "none": "as scored, not rescaled",
+        "per_reward": "each reward balanced on its own",
+    },
+    "moe_router": {"freeze": "keep fixed", "train": "let it train"},
+    "lora_merge_aware": {"bf16": "match the merged 16-bit model"},
+}
+"""Each choice of a choice option in plain words, as the app lists it (``GET /v0/train/options``,
+``GET /v0/jobs/options``): by the option's name, the same words for the same name on every kind.
+The training engine's choices are product names the app writes itself."""
+
+
+def _choice_words(kind: str, name: str) -> dict[str, str] | None:
+    if kind == "train" and name in ("goal", "method"):
+        from actuator.recipes.train import GOAL_WORDS
+
+        words = dict(GOAL_WORDS)
+        words.setdefault("es", _ES_GOAL_WORDS)
+        return words
+    if name == "method" and kind.startswith("compress-"):
+        return None
+    return CHOICE_WORDS.get(name)
 
 
 def _tokens_words(count: int) -> str:
@@ -914,7 +1139,12 @@ def option_argv(kind: str, body: dict[str, Any]) -> list[str]:
     source field and, for documents to examples, :data:`SPEC_FIELDS`) are not options; any other
     field is refused by name, so a setting the request meant is never dropped in silence."""
     known = _options(kind)
-    aliases = {"es_no_antithetic"} if kind == "train" and "es_antithetic" in known else set()
+    aliases: set[str] = set()
+    if kind == "train":
+        if "es_antithetic" in known:
+            aliases.add("es_no_antithetic")
+        if "goal" in known:
+            aliases.add("method")
     own = (
         RESERVED
         | RESERVED_BY_KIND.get(kind, frozenset())
@@ -957,11 +1187,36 @@ def option_argv(kind: str, body: dict[str, Any]) -> list[str]:
                 anti_action, anti_entry = known["es_antithetic"]
                 argv += _option_argv(anti_action, anti_entry, "es_antithetic", False)
             continue
+        if name == "method" and name in aliases:
+            if isinstance(value, (bool, dict, list)):
+                raise ActuatorRefusal(f"method takes one value, not {value!r}")
+            argv.append(f"--method={value}")
+            continue
         action, entry = known[name]
         if name == "columns" and isinstance(value, dict):
             argv.append(columns_flag(value))
         elif kind == "train" and name == "mix_weights" and isinstance(value, list):
             continue  # _train_options
+        elif kind == "merge" and name == "weights" and isinstance(value, list):
+            if not value or not all(
+                isinstance(w, (int, float)) and not isinstance(w, bool) for w in value
+            ):
+                raise ActuatorRefusal(
+                    "weights lists one number per adapter, for example [0.6, 0.4]"
+                )
+            if action.nargs in ("*", "+"):
+                argv += [entry["flag"], *(str(w) for w in value)]
+            else:
+                argv.append("--weights=" + ",".join(str(w) for w in value))
+        elif (
+            kind == "merge"
+            and name == "weights"
+            and isinstance(value, str)
+            and action.nargs in ("*", "+")
+            and "," in value
+        ):
+            parts = [part.strip() for part in value.split(",") if part.strip()]
+            argv += [entry["flag"], *(parts or [value])]
         else:
             argv += _option_argv(action, entry, name, value)
     return argv
@@ -1149,6 +1404,32 @@ def job_request(
             raise ActuatorRefusal(f"documents {body['documents']!r} is not a path this server can read")
         text = _generation_spec(body)
         source = str(folder / "source.yaml")
+    elif kind == "merge" and (
+        body.get("lora_soup") is not None
+        or body.get("super_adapter") is not None
+        or body.get("mode") is not None
+    ):
+        merge_mode = body.get("mode")
+        if merge_mode is not None and merge_mode not in ("lora_soup", "super_adapter"):
+            raise ActuatorRefusal(
+                f"merge mode {merge_mode!r} is not one of ['lora_soup', 'super_adapter']"
+            )
+        has_soup = body.get("lora_soup") is not None
+        has_super = body.get("super_adapter") is not None
+        if has_soup and has_super:
+            raise ActuatorRefusal("choose either lora_soup or super_adapter, not both")
+        if merge_mode == "lora_soup" and not has_soup:
+            raise ActuatorRefusal("mode 'lora_soup' requires lora_soup adapter directory paths")
+        if merge_mode == "super_adapter" and not has_super:
+            raise ActuatorRefusal(
+                "mode 'super_adapter' requires super_adapter adapter directory paths"
+            )
+        if body.get("source_path") is not None or body.get("source_text") is not None:
+            raise ActuatorRefusal(
+                "adapter composition (lora_soup / super_adapter) takes adapter directories directly, "
+                "not source_path or source_text"
+            )
+        source, text = None, None
     else:
         path = body.get("source_path")
         text = body.get("source_text")
@@ -1160,8 +1441,23 @@ def job_request(
                 else "source_path and source_text"
             )
             raise ActuatorRefusal(f"give exactly one of {sources}")
-        if path is not None and not Path(path).is_file():
-            raise ActuatorRefusal(f"source_path {path!r} is not a file this server can read")
+        is_local_harbor_dir = False
+        if path is not None:
+            candidate = Path(path).expanduser()
+            if (
+                kind == "train"
+                and candidate.is_dir()
+                and (
+                    body.get("harness")
+                    or body.get("harness_opt")
+                    or body.get("coopt")
+                    or (candidate / "tasks").is_dir()
+                    or any(candidate.glob("*/task.toml"))
+                )
+            ):
+                is_local_harbor_dir = True
+            if not is_local_harbor_dir and not candidate.is_file():
+                raise ActuatorRefusal(f"source_path {path!r} is not a file this server can read")
         suffix = train_suffix(body.get("source_name")) if is_rows else ".yaml"
         pasted = folder / f"source{suffix}"
         source = (
@@ -1169,7 +1465,9 @@ def job_request(
             if text is not None
             else str(hub)
             if hub is not None
-            else str(Path(path).resolve())
+            else f"harbor:{Path(path).expanduser().resolve()}"
+            if is_local_harbor_dir
+            else str(Path(path).expanduser().resolve())
         )
 
     options: list[str] = []
@@ -1186,6 +1484,32 @@ def job_request(
     return source, text, options
 
 
+def is_frozen_harness_opt(body: dict[str, Any]) -> bool:
+    """Whether a train request runs frozen-weight harness optimization (GEPA or SkillOpt without
+    weight co-optimization), which needs no local PyTorch/TRL/MLX engine."""
+    return body.get("harness_opt") in ("gepa", "skillopt") and body.get("coopt") in (None, "off")
+
+
+def _frozen_recipe(body: dict[str, Any], text: str | None) -> bool:
+    """Whether a recipe file's run is a ``steps:`` pipeline that changes no model weights
+    (``readiness.frozen_pipeline``: harness refinement with weights frozen, its checks and its
+    bundle), which runs without the training engine."""
+    if text is None and body.get("source_path"):
+        with suppress(OSError, UnicodeDecodeError):
+            text = Path(str(body["source_path"])).expanduser().read_text(encoding="utf-8")
+    if not text:
+        return False
+    import yaml
+
+    from actuator.server.readiness import frozen_pipeline
+
+    try:
+        doc = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return False
+    return isinstance(doc, dict) and isinstance(doc.get("steps"), list) and frozen_pipeline(doc)
+
+
 def engine_needed(kind: str, body: dict[str, Any], text: str | None) -> tuple[bool, str | None]:
     """Whether a ``kind`` job needs the training engine, and which (``None``: the one the run's
     recipe or ``actuator train`` chooses): every run, and every command that loads a model with
@@ -1193,15 +1517,26 @@ def engine_needed(kind: str, body: dict[str, Any], text: str | None) -> tuple[bo
     checks the model it rebuilds; a filter and a
     transformers generation answer with the model; a validation with a model reads its
     tokenizer; an export converts, quantizes or merges it, ``merged`` included, which the app
-    offers only for a LoRA adapter kept alone). An adapter's copy, a GGUF export of a whole
+    offers only for a LoRA adapter kept alone). Frozen-weight harness optimization (``harness_opt``
+    without weight co-optimization, or a recipe file whose ``steps:`` change no weights), judging
+    in an agent harness (an eval with ``harness``), an adapter's copy, a GGUF export of a whole
     model with a converter of the person's own (``converter``), a push, a split, an Ollama
-    generation, and isolated ``llm-compressor`` transforms (``compress-rotate``,
-    ``compress-prune``) do not require the base training engine."""
+    generation, and isolated ``llm-compressor`` / SpecForge transforms (``compress-rotate``,
+    ``compress-prune``, ``compress-recover``, ``compress-draft-head``) do not require the base
+    training engine."""
     if kind == "train":
+        if is_frozen_harness_opt(body):
+            return False, None
         typed = (body.get("overrides") or {}).get("training.engine")
         return True, body.get("engine") or (typed if isinstance(typed, str) else None)
+    if kind == "recipe" and _frozen_recipe(body, text):
+        return False, None
     if kind in ("recipe", "pipeline", "resume", "search", "compress-search"):
         return True, None
+    if kind == "eval" and str(body.get("harness") or "").strip():
+        # Judging in an agent harness scores both models through a model server and task
+        # containers (eval/cli._eval_harness): no model is loaded with torch here.
+        return False, None
     if kind == "eval" and _judges_mlx(body):
         return True, "mlx"
     if kind in ("eval", "merge", "abliterate", "convert", "steer", "diff", "data-filter"):
@@ -1260,19 +1595,72 @@ def _judges_mlx(body: dict[str, Any]) -> bool:
         return False
 
 
+def _refuse_agent_tasks_here(kind: str, body: dict[str, Any], text: str | None) -> None:
+    """Refuse a job that runs agent tasks where Actuator cannot run their containers."""
+    if kind == "eval":
+        runs = bool(str(body.get("harness") or "").strip())
+    elif kind == "train":
+        from actuator.server.readiness import request_needs
+
+        runs = request_needs(body) is not None
+    elif kind == "recipe":
+        raw_text = text
+        if not raw_text and body.get("source_path"):
+            with suppress(OSError, UnicodeDecodeError):
+                raw_text = Path(str(body["source_path"])).expanduser().read_text(encoding="utf-8")
+        if not raw_text:
+            runs = False
+        else:
+            import yaml
+
+            from actuator.recipes.stages import runs_agent_tasks
+
+            try:
+                doc = yaml.safe_load(raw_text)
+            except yaml.YAMLError:
+                return  # the run's own parse says what is wrong with it
+            runs = isinstance(doc, dict) and runs_agent_tasks(doc)
+    else:
+        runs = False
+    if not runs:
+        return
+    from actuator.harness.contracts import (
+        DOCKER_UNAVAILABLE_CODE,
+        container_runs_refusal,
+        container_runtime_refusal,
+    )
+    from actuator.recipes.stages import AGENT_TASKS_PLATFORM_CODE
+
+    platform_reason = container_runs_refusal()
+    if platform_reason is not None:
+        raise ActuatorRefusal(
+            f"{platform_reason} Nothing was started.", code=AGENT_TASKS_PLATFORM_CODE
+        )
+    runtime_reason = container_runtime_refusal()
+    if runtime_reason is not None:
+        raise ActuatorRefusal(
+            f"{runtime_reason} Nothing was started.", code=DOCKER_UNAVAILABLE_CODE
+        )
+
+
 def refuse_unequipped(kind: str, body: dict[str, Any], text: str | None) -> None:
     """Refuse, before any process starts, a job this computer cannot run for want of the
-    training engine (``engine.refusal``), naming that add-on as the remedy; ``compress-rotate``
-    and ``compress-prune`` for want of the isolated ``vllm-export`` (``llm-compressor``) add-on;
-    a GGUF export for want of llama.cpp's tools where the export cannot fetch them itself
-    because offline mode is on (``_gguf_tools.offline``; online, the export downloads them the
-    first time, ``_gguf_tools.ensure_tools``), by ``quantize.tools_refusal``; adding a model to
-    Ollama where Ollama is not installed (``quantize.refuse_without_ollama``), or under a name
-    Ollama already has without ``ollama_replace: true`` (``quantize.refuse_taken_ollama``), and
-    an MLX export of a model mlx-lm cannot load, a converted one among them
-    (``quantize.mlx_ready``)."""
+    training engine (``engine.refusal``), naming that add-on as the remedy; ``compress-rotate``,
+    ``compress-prune``, ``compress-recover`` and ``vllm`` exports for want of the isolated
+    ``vllm-export`` (``llm-compressor``) add-on; ``compress-draft-head`` for want of the isolated
+    ``speculative`` add-on; a GGUF export for want of llama.cpp's tools where the export cannot
+    fetch them itself because offline mode is on (``_gguf_tools.offline``; online, the export
+    downloads them the first time, ``_gguf_tools.ensure_tools``), by ``quantize.tools_refusal``;
+    adding a model to Ollama where Ollama is not installed (``quantize.refuse_without_ollama``),
+    or under a name Ollama already has without ``ollama_replace: true``
+    (``quantize.refuse_taken_ollama``); an MLX export of a model mlx-lm cannot load, a converted
+    one among them (``quantize.mlx_ready``); and agent tasks (a harness train request, a recipe
+    that runs them, judging in a harness) on a computer where Actuator does not run their
+    containers (``harness.contracts.container_runs_refusal``), the refusal the command itself
+    would make before any download."""
     from actuator import engine
 
+    _refuse_agent_tasks_here(kind, body, text)
     if kind in ("compress-rotate", "compress-prune", "compress-recover"):
         what = (
             "Offline weight rotation"
@@ -1288,7 +1676,6 @@ def refuse_unequipped(kind: str, body: dict[str, Any], text: str | None) -> None
         refuse_missing_speculative("Speculative draft-head training")
     elif kind == "export" and export_form(body) == "vllm":
         refuse_missing_llmcompressor("vLLM quantization export")
-
     needed, which = engine_needed(kind, body, text)
     if needed:
         refused = engine.unavailable(which)
@@ -1629,8 +2016,10 @@ def _command_line(pid: int) -> str | None:
                     "-NoProfile",
                     "-NonInteractive",
                     "-Command",
-                    "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
-                    f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine",
+                    (
+                        "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); "
+                        f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine"
+                    ),
                 ],
                 capture_output=True,
                 text=True,
@@ -1748,7 +2137,7 @@ def _ours(job: Job) -> bool:
 def _grace() -> float:
     try:
         from actuator.cli.launch import STOP_GRACE
-    except Exception:
+    except Exception:  # noqa: BLE001
         return 10.0
     return float(STOP_GRACE)
 
@@ -2590,7 +2979,7 @@ class JobStore:
         """Move a corrupt job directory into ``<root>/corrupt/`` instead of crashing boot."""
         quarantine_root = self.root / QUARANTINE_DIR
         quarantine_root.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
         dest = quarantine_root / f"{job_dir.name}-{stamp}"
         counter = 1
         while dest.exists():
@@ -3314,7 +3703,14 @@ class JobStore:
                             "can read"
                         )
                 elif resolved_body.get("source_path") is not None and source is not None:
-                    if not Path(source).is_file():
+                    if source.startswith("harbor:"):
+                        harbor_dir = Path(source.removeprefix("harbor:"))
+                        if not harbor_dir.is_dir():
+                            raise ActuatorRefusal(
+                                f"source_path {resolved_body['source_path']!r} is not a folder "
+                                "this server can read"
+                            )
+                    elif not Path(source).is_file():
                         raise ActuatorRefusal(
                             f"source_path {resolved_body['source_path']!r} is not a file this "
                             "server can read"
@@ -3526,12 +3922,19 @@ class JobStore:
 
     def stop(self, job_id: str) -> dict[str, Any] | None:
         """Stop and Keep: ask the running run to stop at the end of its step and keep its model
-        (``launch.request_stop``). Refused until the run has logged its first training step (the
-        summary's ``progress.step``), since before that there is nothing worth keeping. Once its
+        (``launch.request_stop``). For multi-step pipeline jobs, stops cleanly at the active step
+        boundary while preserving already-completed step receipts under ``steps/``. Refused until
+        the run has logged its first training step (the summary's ``progress.step``) or sealed at
+        least one earlier pipeline step, since before that there is nothing worth keeping. Once its
         training has ended (it is judging or saving its model) a stop changes nothing: nothing is
         asked of the run, ``stop_requested`` stays false, and the job's log says so."""
         from actuator.cli.launch import request_stop
-        from actuator.server.summary import progress, training_ended
+        from actuator.server.summary import (
+            PIPELINE_STEPS_FILE,
+            completed_pipeline_steps,
+            progress,
+            training_ended,
+        )
 
         with self._lock:
             job = self._jobs.get(job_id)
@@ -3559,7 +3962,9 @@ class JobStore:
                     f"{job.status}. To drop a waiting job, cancel it."
                 )
             report = Path(job.report)
-            if not report.is_dir() or progress(report)["step"] is None:
+            has_step = report.is_dir() and progress(report)["step"] is not None
+            sealed_steps = completed_pipeline_steps(report) if report.is_dir() else []
+            if not report.is_dir() or (not has_step and not sealed_steps):
                 raise ActuatorRefusal(
                     "This run has not finished its first training steps yet, so there is nothing "
                     "to keep: cancel it to end it now, or stop and keep it once its progress shows."
@@ -3580,6 +3985,24 @@ class JobStore:
                         self._note(job, note)
                 return self._shown(job)
             request_stop(job.report)
+            is_multi = (report / "steps").is_dir() or (report / PIPELINE_STEPS_FILE).is_file()
+            if is_multi:
+                steps_dir = report / "steps"
+                if steps_dir.is_dir():
+                    for step_dir in sorted(steps_dir.iterdir()):
+                        if (
+                            step_dir.is_dir()
+                            and not step_dir.name.startswith(".")
+                            and not (step_dir / "receipt.json").is_file()
+                        ):
+                            with suppress(OSError):
+                                request_stop(step_dir)
+                if not job.stop_requested:
+                    self._note(
+                        job,
+                        "Stop and Keep requested at step boundary: finishing the active step "
+                        "cleanly and preserving completed step receipts.",
+                    )
             job.stop_requested = True
             self._mirror(job)
             shown = self._shown(job)
@@ -3959,7 +4382,7 @@ class JobStore:
     def _run(self, job: Job) -> None:
         try:
             from actuator.cli.launch import TASKS_PARENT_ENV
-        except Exception:
+        except Exception:  # noqa: BLE001
             TASKS_PARENT_ENV = "ACTUATOR_TASKS_PARENT"
 
         note = self.before_start() if self.before_start is not None else None

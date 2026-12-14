@@ -91,10 +91,10 @@ Whenever you use an automated rubric or fact-check judge on hundreds of prompts,
 
 ---
 
-## License Hygiene & Honest Measurement Standard
+## License Hygiene & Paired Verdicts
 
 - **Permissive defaults only:** Every built-in evaluation pack and default local judge in this track uses a verified permissive license (MIT, Apache-2.0, CC-BY-4.0, or ODC-BY). Non-commercial, gated, or unlicensed third-party datasets are never bundled or redistributed; where an external unlicensed dataset is mentioned for replication (such as `NousResearch/arete-data-pairs`), instructions clearly note that you must download it yourself if you choose to use it.
-- **No fabricated numbers:** Every tutorial ends with a structured **Measured Result** table covering hardware, wall-clock time, peak memory, and all three Verdict axes. Until an exact tutorial command has been executed end-to-end on the target hardware, its result cells are marked explicitly as `UNVERIFIED — pending end-to-end verification run`.
+- **Paired Verdict on every run:** Every tutorial trains on your data and scores the original base model against your trained checkpoint on strictly unseen held-out prompts across all three Verdict axes (`actuator explain <run_dir> --plain` / `receipt.json`), so you verify target movement, collateral boundaries, and general performance before exporting.
 
 ---
 

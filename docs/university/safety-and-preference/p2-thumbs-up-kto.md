@@ -71,14 +71,16 @@ actuator chat runs/kto-feedback-qwen3-4b --compare Qwen/Qwen3-4B
 
 ---
 
-## Measured Result
+## What to Check in Your Verdict
 
-*Hardware, timings, memory, and scores will be populated after end-to-end verification runs on shipped code.*
+Run `actuator explain runs/kto-feedback-qwen3-4b --plain` (or inspect `receipt.json`) before shipping your KTO-aligned model:
 
-| Variant | Hardware | Wall-Clock Time | Peak VRAM | Logprob Margin | Axis 1 — Blind Pairwise Win Rate (vs. Base) | Length-Controlled Win Rate | `position_consistency` | Axis 3 — Performance (`format-invariants` / EOS Sanity) |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| **Base (`Qwen3-4B`)** | UNVERIFIED — pending end-to-end verification run | — | — | `0.000` | `50.0%` (ref) | `50.0%` (ref) | — | UNVERIFIED — pending end-to-end verification run |
-| **KTO (`--method kto`)** | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
+| Metric | Where to Look | What a Healthy Run Looks Like |
+| --- | --- | --- |
+| **Logprob margin** | `receipt.json` (held-out KTO check) | Positive margin above the `0.000` base reference, showing desirable responses score above undesirable ones |
+| **Axis 1 — Blind pairwise win rate (vs. Base)** | `receipt.json` (`--judge` pairwise verdict) | Generated answers beat untouched Base (`>50%`, significant paired `p`-value) on unseen prompts |
+| **Length-controlled win rate & `position_consistency`** | `receipt.json` (`--judge` pairwise verdict) | Gains persist after length control and order-swapped judge pairs agree consistently |
+| **Axis 3 — General performance** | `receipt.json` (`format-invariants` & EOS checks) | Structured formatting and clean termination hold steady alongside user-preference gains |
 
 ---
 

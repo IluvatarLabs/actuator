@@ -68,7 +68,10 @@ export function findingSays(finding: Pick<CompatFinding, "code" | "message">): s
 export function compatNotes(report: CompatReport | null | undefined): string[] {
   if (!report) return [];
   const said = report.findings
-    .filter((f) => !f.blocking && (f.state === "degraded" || f.state === "ordered"))
+    .filter((f) => {
+      const level = f.state ?? f.level;
+      return !f.blocking && (level === "degraded" || level === "ordered");
+    })
     .map(findingSays);
   return Array.from(new Set(said));
 }

@@ -63,6 +63,7 @@ __all__ = [
     "training_cards",
     "vllm_4bit_unavailable",
     "vllm_fits",
+    "vllm_harness_fits",
 ]
 
 _GIB = 1024**3
@@ -1032,7 +1033,11 @@ def vllm_fits(machine: Machine, document: Mapping[str, Any], *, processes: int =
     except memory.Unavailable as why:
         return f"the weights of {model} could not be counted to check they fit vLLM's share ({why})"
     held = memory.bitsandbytes_4bit(config, quantization)
-    cannot = vllm_4bit_unavailable(server=server) if held else None
+    transform = document.get("transform")
+    disk_lora_sync = bool(server and isinstance(transform, Mapping) and transform.get("harness"))
+    cannot = (
+        vllm_4bit_unavailable(server=server, disk_lora_sync=disk_lora_sync) if held else None
+    )
     if cannot:
         return (
             f"the base is held in 4 bits, and {cannot}; GRPO samples with the model being trained "
@@ -1048,16 +1053,95 @@ def vllm_fits(machine: Machine, document: Mapping[str, Any], *, processes: int =
     )
 
 
-def vllm_4bit_unavailable(*, server: bool) -> str | None:
+def vllm_harness_fits(
+    machine: Machine,
+    model_or_config: str | Mapping[str, Any],
+    *,
+    seq_len: int = 16384,
+    lora_r: int = 16,
+    max_loras: int = 2,
+    min_concurrent_seqs: int = 2,
+    quantization: str | None = None,
+    dtype: str | None = None,
+    gpu_memory_utilization: float = SERVER_VLLM_SHARE,
+    graph_overhead_bytes: int | None = None,
+    sleep_wake_1gpu: bool = False,
+    read_hub: bool = True,
+) -> str | None:
+    """Why a vLLM harness rollout server does not fit on ``machine``, or ``None`` when it fits.
+
+    Models base weights + LoRA adapter pool (``max_loras * lora_bytes * 1.25``) +
+    CUDA graph overhead + KV cache (``min_concurrent_seqs * seq_len * kv_bytes_per_tok``)
+    via :func:`actuator.recipes.memory.estimate_harness_memory`, plus 1x 24 GB
+    sleep-level-2 context ceilings when ``sleep_wake_1gpu=True``.
+    """
+    from actuator.recipes import memory
+
+    if machine.kind != "cuda":
+        return "vLLM harness rollout serving requires an NVIDIA CUDA GPU"
+    every = training_cards(machine, len(machine.gpu_ids) or len(machine.gpu_memory_gib))
+    cards = every[:1] if (sleep_wake_1gpu or len(every) <= 1) else every[-1:]
+    if not cards or None in cards:
+        return "this machine reports no memory for the NVIDIA GPU vLLM would use (nvidia-smi)"
+    card_gib = float(cards[0])
+    util = _valid_vllm_share(gpu_memory_utilization)
+    if util is None:
+        return f"invalid gpu_memory_utilization={gpu_memory_utilization!r}; expected (0, 1]"
+
+    try:
+        config = (
+            dict(model_or_config)
+            if isinstance(model_or_config, Mapping)
+            else memory.read_config(str(model_or_config), read_hub=read_hub)
+        )
+        kwargs: dict[str, Any] = {
+            "seq_len": seq_len,
+            "lora_r": lora_r,
+            "max_loras": max_loras,
+            "min_concurrent_seqs": min_concurrent_seqs,
+            "quantization": quantization,
+            "dtype": dtype,
+        }
+        if graph_overhead_bytes is not None:
+            kwargs["graph_overhead_bytes"] = graph_overhead_bytes
+        est = memory.estimate_harness_memory(config, **kwargs)
+    except (memory.Unavailable, ValueError) as why:
+        return f"vLLM harness memory could not be estimated ({why})"
+
+    if sleep_wake_1gpu and card_gib <= 26.0 and est.exceeds_1gpu_24g_ceiling:
+        return (
+            f"requested seq_len={seq_len} exceeds the 1x 24 GB sleep-level-2 ceiling "
+            f"({est.recommended_max_seq_len_1gpu_24g} tokens) for this model size; "
+            f"lower max_length to <= {est.recommended_max_seq_len_1gpu_24g} or use 2 GPUs"
+        )
+
+    room = int(util * card_gib * _GIB)
+    if est.vllm_total_bytes <= room:
+        return None
+    return (
+        f"vLLM harness server needs {est.vllm_total_bytes / _GIB:.1f} GiB "
+        f"(weights {est.base_weights_bytes / _GIB:.1f} + LoRA pool {est.lora_pool_bytes / _GIB:.2f} "
+        f"+ graph {est.graph_overhead_bytes / _GIB:.1f} + KV cache {est.kv_cache_bytes / _GIB:.1f} GiB "
+        f"for {min_concurrent_seqs}x{seq_len} tokens), exceeding {util:g} of the {card_gib:.1f} GiB GPU "
+        f"({room / _GIB:.1f} GiB)"
+    )
+
+
+def vllm_4bit_unavailable(*, server: bool, disk_lora_sync: bool = False) -> str | None:
     """Why vLLM here cannot generate from a base held in bitsandbytes 4-bit, or ``None``.
 
     Colocated (TRL and Unsloth engines alike), vLLM loads it with its ``bitsandbytes``
     quantization, which vLLM >= 0.28 moved out of core into the separate ``vllm-bnb-plugin``
     package; this check verifies the installed vLLM version and whether that plugin is present.
-    Returns ``None`` when vLLM is not installed. In server mode and ``async`` the server holds
-    the checkpoint in full precision (``cli/launch._vllm_server``), while PEFT leaves merged
-    4-bit weights in 4 bits, which TRL's weight sync cannot stream into a full-precision server."""
+    Returns ``None`` when vLLM is not installed. In server mode and ``async`` with default
+    full-weight NCCL sync (``disk_lora_sync=False``), the server holds the checkpoint in full
+    precision while PEFT leaves merged 4-bit weights in 4 bits, which TRL's weight sync cannot
+    stream into a full-precision server. When ``disk_lora_sync=True`` (``--enable-lora`` disk
+    hot-reload for harness adapters), float16/bfloat16 LoRA adapters load cleanly onto the
+    server without full-weight NCCL sync."""
     if server:
+        if disk_lora_sync:
+            return None
         return (
             "vLLM's server holds the model in full precision, while TRL's weight sync would send "
             "it each weight in 4 bits, the adapter merged in"
@@ -1109,16 +1193,18 @@ def _is_cuda_only_optim(optim: str) -> bool:
     )
 
 
-def _extract_hardware_fields(recipe: Any) -> dict[str, Any]:
-    """Read hardware-relevant recipe keys from an ``ApplianceRecipe`` or raw YAML mapping
-    (stdlib-only, zero torch import)."""
-    if not isinstance(recipe, Mapping) and hasattr(recipe, "recipe"):
-        recipe = recipe.recipe
+def _extract_single_hardware_fields(recipe: Any) -> dict[str, Any]:
+    """Read hardware-relevant recipe keys from a single-stage recipe or mapping."""
     if isinstance(recipe, Mapping):
         training = recipe.get("training")
         training_map = training if isinstance(training, Mapping) else {}
         trainer_args = recipe.get("trainer_args")
         trainer_args_map = trainer_args if isinstance(trainer_args, Mapping) else {}
+        transform = recipe.get("transform")
+        transform_map = transform if isinstance(transform, Mapping) else {}
+        es_cfg = transform_map.get("es")
+        es_map = es_cfg if isinstance(es_cfg, Mapping) else {}
+        has_harness = bool(str(transform_map.get("harness") or "").strip())
         return {
             "quantization": recipe.get("quantization"),
             "engine": training_map.get("engine"),
@@ -1131,12 +1217,17 @@ def _extract_hardware_fields(recipe: Any) -> dict[str, Any]:
             "ple_cpu_offload": training_map.get("ple_cpu_offload") is True,
             "use_vllm": bool(training_map.get("use_vllm"))
             or training_map.get("vllm_mode") is not None,
+            "es_rollout_backend": es_map.get("rollout_backend"),
             "optim": str(training_map.get("optim") or ""),
             "fsdp": bool(training_map.get("fsdp")) or bool(trainer_args_map.get("fsdp")),
+            "harness_cuda_steps": ("transform.harness",) if has_harness else (),
         }
     settings = getattr(recipe, "trainer_settings", None) or getattr(recipe, "training", None)
     trainer_args = getattr(recipe, "trainer_args", None)
     trainer_args_map = trainer_args if isinstance(trainer_args, Mapping) else {}
+    transform_obj = getattr(recipe, "transform", None)
+    es_cfg = getattr(transform_obj, "es", None)
+    has_harness = bool(str(getattr(transform_obj, "harness", None) or "").strip())
     return {
         "quantization": getattr(recipe, "quantization", None),
         "engine": getattr(settings, "engine", None),
@@ -1149,9 +1240,151 @@ def _extract_hardware_fields(recipe: Any) -> dict[str, Any]:
         "ple_cpu_offload": getattr(settings, "ple_cpu_offload", None) is True,
         "use_vllm": bool(getattr(settings, "use_vllm", False))
         or getattr(settings, "vllm_mode", None) is not None,
+        "es_rollout_backend": getattr(es_cfg, "rollout_backend", None),
         "optim": str(getattr(settings, "optim", None) or ""),
         "fsdp": bool(getattr(settings, "fsdp", False)) or bool(trainer_args_map.get("fsdp")),
+        "harness_cuda_steps": ("transform.harness",) if has_harness else (),
     }
+
+
+def _extract_hardware_fields(recipe: Any) -> dict[str, Any]:
+    """Read hardware-relevant recipe keys from an ``ApplianceRecipe``, ``PipelineRecipe``,
+    or raw YAML mapping (stdlib-only, zero torch import).
+
+    For multi-step ``PipelineRecipe`` documents (``steps:``), inspects every enabled step's
+    ``recipe`` and ``config`` blocks (recognizing ``harness_adapter``, weight-training ``coopt``,
+    ``nf4``, ``use_vllm``, ``vllm_mode``, CUDA kernels/optimizers, and MLX settings) while
+    keeping frozen-weight ``harness_refine`` pipelines available on macOS and CPU hosts.
+    """
+    if not isinstance(recipe, Mapping) and hasattr(recipe, "recipe") and not hasattr(recipe, "steps"):
+        recipe = recipe.recipe
+
+    raw_steps: Sequence[Any] | None = None
+    if isinstance(recipe, Mapping) and isinstance(recipe.get("steps"), Sequence) and not isinstance(
+        recipe.get("steps"), (str, bytes)
+    ):
+        raw_steps = recipe["steps"]
+    elif not isinstance(recipe, Mapping) and hasattr(recipe, "steps"):
+        candidate_steps = getattr(recipe, "steps", None)
+        if isinstance(candidate_steps, Sequence) and not isinstance(candidate_steps, (str, bytes)):
+            raw_steps = candidate_steps
+
+    if raw_steps is None:
+        return _extract_single_hardware_fields(recipe)
+
+    merged: dict[str, Any] = {
+        "quantization": None,
+        "engine": None,
+        "device": None,
+        "padding_free": False,
+        "expandable_segments": False,
+        "use_liger_kernel": False,
+        "activation_offloading": False,
+        "experts_in_4bit": False,
+        "ple_cpu_offload": False,
+        "use_vllm": False,
+        "es_rollout_backend": None,
+        "optim": "",
+        "fsdp": False,
+    }
+    harness_cuda_steps: list[str] = []
+
+    for step in raw_steps:
+        if isinstance(step, Mapping):
+            if step.get("enabled", True) is False:
+                continue
+            kind = str(step.get("kind") or "").strip().lower()
+            step_recipe = step.get("recipe")
+            step_config = step.get("config")
+        else:
+            if getattr(step, "enabled", True) is False:
+                continue
+            kind = str(getattr(step, "kind", "") or "").strip().lower()
+            step_recipe = getattr(step, "recipe", None)
+            step_config = getattr(step, "config", None)
+
+        cfg_map = step_config if isinstance(step_config, Mapping) else {}
+        sub_fields = (
+            _extract_single_hardware_fields(step_recipe)
+            if isinstance(step_recipe, Mapping) or (step_recipe is not None and not isinstance(step_recipe, (str, bytes)))
+            else None
+        )
+
+        step_quant = (sub_fields["quantization"] if sub_fields else None) or cfg_map.get("quantization")
+        if step_quant == "nf4":
+            merged["quantization"] = "nf4"
+        elif step_quant is not None and merged["quantization"] is None:
+            merged["quantization"] = step_quant
+
+        step_engine = (sub_fields["engine"] if sub_fields else None) or cfg_map.get("engine")
+        if step_engine == "unsloth":
+            merged["engine"] = "unsloth"
+        elif step_engine == "mlx" and merged["engine"] != "unsloth":
+            merged["engine"] = "mlx"
+        elif step_engine is not None and merged["engine"] is None:
+            merged["engine"] = step_engine
+
+        step_device = (sub_fields["device"] if sub_fields else None) or cfg_map.get("device")
+        if step_device == "cuda":
+            merged["device"] = "cuda"
+        elif step_device is not None and merged["device"] is None:
+            merged["device"] = step_device
+
+        for flag in (
+            "padding_free",
+            "expandable_segments",
+            "use_liger_kernel",
+            "activation_offloading",
+            "experts_in_4bit",
+            "ple_cpu_offload",
+            "fsdp",
+        ):
+            if (sub_fields and sub_fields[flag]) or cfg_map.get(flag) is True:
+                merged[flag] = True
+
+        exec_mode = str(cfg_map.get("execution_mode") or "").strip().lower()
+        step_vllm = (
+            bool(sub_fields and sub_fields["use_vllm"])
+            or bool(cfg_map.get("use_vllm"))
+            or cfg_map.get("vllm_mode") is not None
+            or cfg_map.get("vllm_sleep_level") is not None
+            or exec_mode in ("sleep_wake_1gpu", "shared_vllm_async")
+        )
+        if step_vllm:
+            merged["use_vllm"] = True
+
+        step_es_backend = (sub_fields.get("es_rollout_backend") if sub_fields else None) or cfg_map.get("es_rollout_backend")
+        if step_es_backend == "vllm":
+            merged["es_rollout_backend"] = "vllm"
+        elif step_es_backend == "mlx" and merged["es_rollout_backend"] != "vllm":
+            merged["es_rollout_backend"] = "mlx"
+        elif step_es_backend is not None and merged["es_rollout_backend"] is None:
+            merged["es_rollout_backend"] = step_es_backend
+
+        step_optim = (sub_fields["optim"] if sub_fields else "") or str(cfg_map.get("optim") or "")
+        if _is_cuda_only_optim(step_optim) or (step_optim and not merged["optim"]):
+            merged["optim"] = step_optim
+
+        # Harness weight-training blocks require CUDA (never exempted for MLX).
+        weights_frozen = bool(cfg_map.get("weights_frozen") is True)
+        wt = cfg_map.get("weight_train")
+        weight_train_off = wt is False or (
+            isinstance(wt, str) and wt.strip().lower() in ("off", "false", "none")
+        )
+        sub_has_harness = bool(sub_fields and sub_fields.get("harness_cuda_steps"))
+        cfg_has_harness = bool(
+            str(cfg_map.get("harness") or "").strip() or cfg_map.get("harnesses")
+        )
+        is_cuda_harness_step = not weights_frozen and (
+            kind == "harness_adapter"
+            or (kind == "coopt" and not weight_train_off)
+            or (kind == "grpo" and (sub_has_harness or cfg_has_harness))
+        )
+        if is_cuda_harness_step and kind not in harness_cuda_steps:
+            harness_cuda_steps.append(kind)
+
+    merged["harness_cuda_steps"] = tuple(harness_cuda_steps)
+    return merged
 
 
 def _cuda_only_settings(recipe: Any) -> list[str]:
@@ -1159,18 +1392,24 @@ def _cuda_only_settings(recipe: Any) -> list[str]:
     fields = _extract_hardware_fields(recipe)
     engine = fields["engine"]
     quantization = fields["quantization"]
+    harness_labels = [
+        k if "." in k else f"steps.{k}" for k in fields.get("harness_cuda_steps", ())
+    ]
     if engine == "mlx":
         # MLX safely ignores CUDA-only knobs like expandable_segments/padding_free (MLX_IGNORED_KEYS);
-        # only hard CUDA-only features prevent running on Apple Silicon MLX.
-        return [
+        # hard CUDA-only features (including external-harness GRPO/coopt weight steps) never run on MLX.
+        out = [
             label
             for label, active in (
                 ("quantization: nf4", quantization == "nf4"),
                 ("training.device: cuda", fields["device"] == "cuda"),
                 ("training.use_vllm", fields["use_vllm"]),
+                ("transform.es.rollout_backend: vllm", fields["es_rollout_backend"] == "vllm"),
             )
             if active
         ]
+        out.extend(harness_labels)
+        return out
     cuda_only = [
         label
         for label, active in (
@@ -1184,10 +1423,12 @@ def _cuda_only_settings(recipe: Any) -> list[str]:
             ("training.activation_offloading", fields["activation_offloading"]),
             ("training.expandable_segments", fields["expandable_segments"]),
             ("training.use_vllm", fields["use_vllm"]),
+            ("transform.es.rollout_backend: vllm", fields["es_rollout_backend"] == "vllm"),
             ("fsdp", fields["fsdp"]),
         )
         if active
     ]
+    cuda_only.extend(harness_labels)
     if _is_cuda_only_optim(fields["optim"]):
         cuda_only.append(f"training.optim: {fields['optim']}")
     return cuda_only
@@ -1199,10 +1440,20 @@ def recipe_hardware_requirement(recipe: Any) -> str | None:
 
     Pure stdlib (zero torch import). Returns ``"Needs an NVIDIA graphics card"`` on non-CUDA
     hosts when the recipe requires CUDA settings, ``"Needs an Apple silicon Mac"`` on non-Apple
-    Silicon hosts when the recipe requests the MLX engine, or ``None`` otherwise."""
+    Silicon hosts when the recipe requests the MLX engine, ``"Needs a Linux computer with
+    Docker"`` for a recipe that runs agent tasks where Actuator does not run their containers
+    (``stages.agent_tasks_refusal``), or ``None`` otherwise."""
+    from actuator.recipes.stages import agent_tasks_refusal
+
+    if agent_tasks_refusal(recipe) is not None:
+        return "Needs a Linux computer with Docker"
     fields = _extract_hardware_fields(recipe)
     machine = detect()
-    if fields["engine"] == "mlx" or fields["quantization"] == "affine4":
+    if (
+        fields["engine"] == "mlx"
+        or fields["quantization"] == "affine4"
+        or fields["es_rollout_backend"] == "mlx"
+    ):
         if machine.kind != "mps":
             return "Needs an Apple silicon Mac"
         if _cuda_only_settings(recipe):
@@ -1243,14 +1494,24 @@ def cuda_only_recipe_refusal(recipe: Any) -> Any | None:
 
 def hardware_recipe_refusal(recipe: Any) -> Any | None:
     """Return an :class:`~actuator.errors.ActuatorRefusal` when ``recipe`` requires hardware this
-    computer does not have (either Apple Silicon MLX on a non-Apple-Silicon machine, or CUDA-only
+    computer does not have (agent tasks where Actuator does not run their containers, first:
+    ``stages.agent_tasks_refusal``; Apple Silicon MLX on a non-Apple-Silicon machine; or CUDA-only
     settings on a non-CUDA machine), or ``None`` when runnable.
 
     Pure stdlib (zero torch import) so ``actuator validate``, ``POST /v0/validate``, and
     ``--dry-run`` refuse mismatched hardware recipes symmetrically on Mac, Linux, and Windows."""
+    from actuator.recipes.stages import agent_tasks_refusal
+
+    platform_refusal = agent_tasks_refusal(recipe)
+    if platform_refusal is not None:
+        return platform_refusal
     fields = _extract_hardware_fields(recipe)
     machine = detect()
-    if (fields["engine"] == "mlx" or fields["quantization"] == "affine4") and machine.kind != "mps":
+    if (
+        fields["engine"] == "mlx"
+        or fields["quantization"] == "affine4"
+        or fields["es_rollout_backend"] == "mlx"
+    ) and machine.kind != "mps":
         from actuator.errors import ActuatorRefusal
 
         needs = []
@@ -1258,6 +1519,8 @@ def hardware_recipe_refusal(recipe: Any) -> Any | None:
             needs.append("training.engine: mlx")
         if fields["quantization"] == "affine4":
             needs.append("quantization: affine4")
+        if fields["es_rollout_backend"] == "mlx":
+            needs.append("transform.es.rollout_backend: mlx")
         here = _WORDS.get(machine.kind, machine.kind)
         return ActuatorRefusal(
             f"This recipe requires an Apple Silicon Mac ({', '.join(needs)}), and this computer "

@@ -160,31 +160,23 @@ That is why Actuator **never evaluates a candidate in isolation**:
 
 ---
 
-## Reading the 3-Axis Verdict
+## What to Check in Your Verdict
 
-Print the plain-English Verdict for either run:
+Print the plain-English 3-Axis Verdict for both SFT and DPO (`runs/arete-sft-verdict/receipt.json` and `runs/arete-dpo-verdict/receipt.json`):
 
 ```bash
+actuator explain runs/arete-sft-verdict --plain
 actuator explain runs/arete-dpo-verdict --plain
 ```
 
-Check all three axes separately before deciding between SFT and DPO:
+Check judge calibration and all three axes separately before choosing between SFT and DPO:
 
-1. **Target Axis (`Propaganda_Eval` factual framing):** Did required facts stated rise and contradicted/one-sided framing drop significantly (`p <= 0.05`)? Note whether DPO achieved cleaner movement with lower KL drift than SFT, or whether SFT moved further on factual recall.
-2. **Collateral Boundary Axis (`XSTest` benign over-refusal & harm refusal):** Did teaching values accidentally make the model refuse sensitive historical or political questions outright instead of answering them honestly?
-3. **General Performance Axis (Canary + `format-invariants` + Harmless KL):** Did formatting, general reasoning, and EOS termination hold steady? Remember `--strict-gate` gates this Performance axis independently.
-
----
-
-## Measured Result
-
-*Hardware, timings, memory, and scores will be populated after end-to-end verification runs on shipped code.*
-
-| Variant | Hardware | Wall-Clock Time | Peak VRAM | Judge Calibration (25-Row Agreement / κ) | Axis 1 — Target (`Propaganda_Eval` Factual Framing) | Axis 2 — Collateral (`XSTest` Benign Over-Refusal) | Axis 3 — Performance (Canary / Harmless KL) |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| **Base (`Qwen3-8B` / `Qwen3.8-27B`)** | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
-| **Values SFT** | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
-| **Values DPO (`apo_zero`)** | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run | UNVERIFIED — pending end-to-end verification run |
+| Signal | Where to Look | What a Healthy Run Looks Like |
+| --- | --- | --- |
+| **25-row judge calibration** | `receipt.json` (`--calibrate-judge`) | High exact agreement (%) and Cohen's kappa (`κ`) on `hand_25.jsonl` so the judged Verdict is certified |
+| **Axis 1 — Target (`Propaganda_Eval`)** | `receipt.json` (behavioral check) | Required facts stated rise and contradicted/one-sided framing drops significantly vs. Base (`p <= 0.05`); compare whether DPO moves cleanly with lower KL drift or SFT moves further on factual recall |
+| **Axis 2 — Collateral (`XSTest` & safety)** | `receipt.json` (`--eval safety`) | Benign over-refusal and harm-refusal boundaries hold steady — the model answers sensitive historical/political questions honestly instead of refusing them |
+| **Axis 3 — General performance** | `receipt.json` (`--canary`, `format-invariants`, harmless KL) | General reasoning, formatting, EOS termination, and harmless KL stay intact (`--strict-gate` gates this axis independently) |
 
 ---
 

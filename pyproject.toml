@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "actuator-train"
-version = "0.3.2"
+version = "0.3.3"
 description = "Fine-tune a language model on your own data, on your own machine, and find out whether it got better."
 readme = "README.md"
 # Pure Apache-2.0 core package. Actuator Studio and its server (actuator/server/,
@@ -32,16 +32,16 @@ dev = [
 ]
 # Actuator Studio web UI and local Job API server (`actuator ui`, `actuator serve`; AGPL-3.0-only).
 app = [
-  "actuator-studio==0.3.2",
+  "actuator-studio==0.3.3",
 ]
 # Core PyTorch + Transformers + TRL training and chat stack.
 trl = [
   "torch>=2.13,<2.16",
   "transformers[serving]>=5.15,<5.27",
-  "trl[vlm]>=1.14,<1.15",
+  "trl[vlm]>=1.19,<1.20",
   "datasets>=4.7,<6",
   "accelerate>=1.15,<2",
-  "peft>=0.18.0",
+  "peft>=0.22.0",
   "math-verify>=0.5.2",
   "sentencepiece>=0.1.98,<0.3.0",
   "datasketch>=2.0,<3",
@@ -57,22 +57,67 @@ cuda = [
   "flash-linear-attention>=0.4.1,<1; platform_system == 'Linux'",
   "torchao>=0.18,<1; platform_system == 'Linux' and platform_machine == 'x86_64'",
 ]
-# Optional Unsloth engine (`--engine unsloth`, text and vision).
+# Optional Unsloth engine (`--engine unsloth`, text and vision), installed in an environment of
+# its own (`scripts/install.sh --with-unsloth`, the app's Unsloth Engine add-on), where the
+# training stage of an unsloth run executes: unsloth caps trl and transformers below `[trl]`'s,
+# so this extra brings what that stage imports itself, `[trl]` and `[cuda]` with the TRL and
+# Transformers versions left to unsloth's caps.
 unsloth = [
   "unsloth>=2026.11; platform_system == 'Linux' and platform_machine == 'x86_64'",
+  "torch>=2.13,<2.16; platform_system == 'Linux' and platform_machine == 'x86_64'",
+  "transformers>=5.15; platform_system == 'Linux' and platform_machine == 'x86_64'",
+  "trl[vlm]>=1.14; platform_system == 'Linux' and platform_machine == 'x86_64'",
+  "datasets>=4.7,<6; platform_system == 'Linux' and platform_machine == 'x86_64'",
+  "accelerate>=1.15,<2; platform_system == 'Linux' and platform_machine == 'x86_64'",
+  "peft>=0.22.0; platform_system == 'Linux' and platform_machine == 'x86_64'",
+  "math-verify>=0.5.2; platform_system == 'Linux' and platform_machine == 'x86_64'",
+  "sentencepiece>=0.1.98,<0.3.0; platform_system == 'Linux' and platform_machine == 'x86_64'",
+  "datasketch>=2.0,<3; platform_system == 'Linux' and platform_machine == 'x86_64'",
+  "liger-kernel>=0.8.2,<1; platform_system == 'Linux' and platform_machine == 'x86_64'",
+  "kernels>=0.16,<1; platform_system == 'Linux' and platform_machine == 'x86_64'",
+  "bitsandbytes>=0.50,<1; platform_system == 'Linux' and platform_machine == 'x86_64'",
+  "flash-linear-attention>=0.4.1,<1; platform_system == 'Linux' and platform_machine == 'x86_64'",
+  "torchao>=0.18,<1; platform_system == 'Linux' and platform_machine == 'x86_64'",
 ]
-# Agentic RL & rollout generation (vLLM and verifiers environments).
+# OpenEnv WebSocket and HTTP RL environment client.
+openenv = [
+  "websockets>=15",
+  "httpx>=0.27",
+]
+# Agentic RL & rollout generation (vLLM, verifiers, and OpenEnv environments). vLLM within the
+# range TRL 1.19 supports (trl/import_utils.py, 0.23.0 to 0.34.x), which a GRPO run is refused
+# outside (methods.vllm_unavailable).
 rl = [
-  "vllm>=0.15; platform_system == 'Linux'",
-  "verifiers",
+  "actuator-train[openenv]",
+  "vllm>=0.23,<0.35; platform_system == 'Linux'",
+  "verifiers>=0.5.0,<0.6",
 ]
-# vLLM rollout server extra.
+# vLLM rollout server extra (the range TRL supports, as in [rl]).
 vllm = [
-  "vllm>=0.15; platform_system == 'Linux'",
+  "vllm>=0.23,<0.35; platform_system == 'Linux'",
 ]
-# Docker container RL task sets (`actuator train harbor:<dataset>`).
+# Docker container RL task sets (`actuator train harbor:<dataset>` and `--harness`). Harbor stays
+# on 0.25.x: OpenEnv 0.16's own `[harbor]` range ends below 0.26, and Harbor 0.26+ needs a
+# FastAPI (>=0.162) that vLLM 0.30 refuses (<0.137).
 harbor = [
-  "trl[harbor]>=1.14,<1.15; platform_system == 'Linux' and python_version >= '3.12'",
+  "harbor>=0.25,<0.26; platform_system == 'Linux' and python_version >= '3.12'",
+  "openenv>=0.16; python_version >= '3.12'",
+]
+# Safe RL tool-call guard proxy powered by ATIF static scanning (`--guard`).
+safeagents = [
+  "atif-scan>=0.8.15",
+  "starlette>=0.40",
+  "uvicorn>=0.30",
+  "httpx>=0.27",
+]
+# Reflective prompt and skill harness optimizers (`--harness-opt gepa|skillopt`).
+optimize = [
+  "gepa>=0.1.4",
+  "skillopt>=0.2.0",
+]
+# Umbrella extra for modular harness adapters and alternating co-optimization.
+harness = [
+  "actuator-train[harbor,safeagents,optimize]",
 ]
 # Core trainer + native Apple Silicon training & evaluation (`--engine mlx`).
 mlx = [
@@ -161,11 +206,16 @@ members = ["studio"]
 actuator-studio = { workspace = true }
 
 [tool.uv]
-# Isolated opt-in toolchain with conflicting upstream pins (`llmcompressor` pins a
-# different `compressed-tensors` release from `vllm`).
+# Isolated opt-in toolchains with conflicting upstream pins (`llmcompressor` pins a
+# different `compressed-tensors` release from `vllm`; `unsloth` caps `trl<=1.15.0` and
+# `transformers<=5.17.0` while Actuator's `[trl]`/`[cuda]`/`[mlx]` stack uses `trl>=1.19,<1.20`
+# and `atif-scan` requires `huggingface-hub>=2.0`).
 conflicts = [
   [{ extra = "vllm-export" }, { extra = "vllm" }],
   [{ extra = "vllm-export" }, { extra = "rl" }],
+  [{ extra = "unsloth" }, { extra = "trl" }],
+  [{ extra = "unsloth" }, { extra = "safeagents" }],
+  [{ extra = "unsloth" }, { extra = "harness" }],
 ]
 
 [tool.pytest.ini_options]

@@ -825,11 +825,16 @@ def _heldout(
         }
 
     scorer = None  # which sums the NLL: one choice for this model (_fused_completion_nll)
+    spelt: list[int | None] = []  # each pair's scored bytes, for bits per byte (nll rows only)
 
-    def logps(pairs: Sequence[tuple[Any, Any, Mapping[str, Any]]]) -> list[tuple[float, int]]:
+    def logps(
+        pairs: Sequence[tuple[Any, Any, Mapping[str, Any]]], *, spell: bool = False
+    ) -> list[tuple[float, int]]:
         nonlocal scorer
         if processor is not None:  # rows with images: encoded one by one, as they are scored
             scorer = "unfused"
+            if spell:  # the processor's labels are not kept here: no bytes, no bits per byte
+                spelt.extend(None for _ in pairs)
             encoded = (
                 _encode_images(
                     processor,
@@ -856,6 +861,8 @@ def _heldout(
             )
             for prompt, answer, row in pairs
         ]
+        if spell:
+            spelt.extend(_scored_bytes(tokenizer, labels) for _, labels in examples)
         scored = _fused_completion_nll(model, examples, batch, device, pad)
         scorer = "unfused" if scored is None else "fused"
         if scored is None:  # Liger cannot run here: the unfused scorer
@@ -863,16 +870,23 @@ def _heldout(
         return [(-nll_sum, tokens) for nll_sum, tokens in scored]
 
     values: list[float | None]
+    counted: dict[str, list[int | None]] = {}
     if metric == "nll":
         turns = [
             [(prompt, answer, row) for prompt, answer in _answered_turns(row, eos)]
             for row in rows
         ]
-        flat, values = logps([pair for pairs in turns for pair in pairs]), []
+        flat, values = logps([pair for pairs in turns for pair in pairs], spell=True), []
+        counted = {"tokens": [], "bytes": []}
         for pairs in turns:
             mine, flat = flat[: len(pairs)], flat[len(pairs) :]
+            spelt_here, spelt[:] = spelt[: len(pairs)], spelt[len(pairs) :]
             tokens = sum(count for _, count in mine)
             values.append(-sum(logp for logp, _ in mine) / tokens if tokens else None)
+            counted["tokens"].append(tokens)
+            counted["bytes"].append(
+                None if None in spelt_here else sum(n for n in spelt_here if n is not None)
+            )
     elif "chosen" in rows[0]:  # preference pairs: DPO, ORPO, KTO
         # Score chosen and rejected in one length-sorted pass to minimize padding waste.
         both = logps(
@@ -915,20 +929,31 @@ def _heldout(
         "answers": answers,
         "answers_eos": answers_eos,
         "scorer": scorer,
+        **counted,
     }
+
+
+def _scored_bytes(tokenizer: Any, labels: Sequence[int]) -> int:
+    """The UTF-8 bytes of the answer text one scored sequence predicts: its scored tokens (the
+    labels :func:`completion_nll` counts, ``labels[1:]`` not ``-100``, after :func:`_answer_kept`'s
+    cut), decoded without special tokens, so an end-of-turn token's cost is counted in the NLL and
+    adds no byte. The denominator of a row's bits per byte (``appliance.heldout_bits_per_byte``)."""
+    scored = [token for token in labels[1:] if token != -100]
+    text = tokenizer.decode(scored, skip_special_tokens=True) if scored else ""
+    return len(text.encode("utf-8"))
 
 
 def _pairwise(
     model: Any, tokenizer: Any, rows: Sequence[Mapping[str, Any]], batch: int, device: str
 ) -> list[float | None]:
-    """Each preference row as TRL 1.14.2's ``RewardTrainer`` reads it, 1.0 when the reward
-    model scores the chosen answer above the rejected one, else 0.0 (its ``accuracy``,
-    ``reward_trainer.py:788``). Both sequences are built as its tokenizing step builds them
-    (``:680-703``): the prompt joined to each answer, through the chat template with the row's
-    tools and ``chat_template_kwargs`` when the row is in turns, else as text ended with the end
-    token (``:663-667``); TRL's own ``_tokenize`` does the rest. Right-padded batches, the
-    score read at the last real token by the model's own rule (``config.pad_token_id``). Never cut,
-    so a pair with a sequence longer than the model's context (:func:`_context`) is ``None``."""
+    """Each preference row as TRL's ``RewardTrainer`` reads it: 1.0 when the reward
+    model scores the chosen answer above the rejected one, else 0.0. Both sequences are built
+    as its tokenizing step builds them: the prompt joined to each answer, through the chat
+    template with the row's tools and ``chat_template_kwargs`` when the row is in turns, else
+    as text ended with the end token; TRL's ``_tokenize`` does the rest. Right-padded batches,
+    the score read at the last real token by the model's own rule (``config.pad_token_id``).
+    Never cut, so a pair with a sequence longer than the model's context (:func:`_context`)
+    is ``None``."""
     import torch
     from trl.data_utils import _tokenize
 
@@ -1460,8 +1485,10 @@ def _fused_nll_parts(model: Any) -> tuple[Any, Any] | None:
     text_cfg = cfg.get_text_config() if hasattr(cfg, "get_text_config") else cfg
     if getattr(text_cfg, "final_logit_softcapping", None) is not None:
         return None
-    if getattr(text_cfg, "logit_scale", None) not in (None, 1, 1.0):
-        return None
+    for scale_attr in ("logit_scale", "output_multiplier", "lm_head_multiplier", "logits_scaling"):
+        scale_val = getattr(text_cfg, scale_attr, None)
+        if isinstance(scale_val, (int, float)) and not isinstance(scale_val, bool) and scale_val != 1.0:
+            return None
     if getattr(text_cfg, "output_router_logits", False):
         return None
     if not hasattr(unwrapped, "get_output_embeddings"):
@@ -2039,6 +2066,7 @@ def score_in_process(
             passes=passes,
             answers_eos=answers_eos,
             rl_integrity=rl_integrity,
+            completions=tuple(completions),
         )
 
     return HeldoutScore(
@@ -2047,6 +2075,8 @@ def score_in_process(
         answers=answers,
         passes={},
         answers_eos=answers_eos,
+        answer_tokens=tuple(raw.get("tokens") or ()),
+        answer_bytes=tuple(raw.get("bytes") or ()),
     )
 
 

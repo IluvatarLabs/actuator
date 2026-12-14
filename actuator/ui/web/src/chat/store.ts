@@ -191,21 +191,61 @@ export function markWarm(key: string | null) {
   emit();
 }
 
-// A model folder chosen in the switcher, for the run that was open when it was chosen.
+// A model folder or external backend chosen in the switcher, for the run that was open when it was chosen.
 const folders = new Map<string, string>();
+const externalBackends = new Map<string, string>();
 
 export function folderFor(jobId: string | null): string | null {
   return folders.get(jobId ?? "") ?? null;
 }
 
 export function setFolderFor(jobId: string | null, path: string | null) {
-  if (path) folders.set(jobId ?? "", path);
-  else folders.delete(jobId ?? "");
+  if (path) {
+    folders.set(jobId ?? "", path);
+    externalBackends.delete(jobId ?? "");
+  } else {
+    folders.delete(jobId ?? "");
+  }
   emit();
 }
 
 export function useFolder(jobId: string | null): string | null {
   return useSyncExternalStore(subscribe, () => folderFor(jobId));
+}
+
+export function backendFor(jobId: string | null): string | null {
+  return externalBackends.get(jobId ?? "") ?? null;
+}
+
+export function setBackendFor(jobId: string | null, spec: string | null) {
+  if (spec && spec.trim()) {
+    externalBackends.set(jobId ?? "", spec.trim());
+    folders.delete(jobId ?? "");
+  } else {
+    externalBackends.delete(jobId ?? "");
+  }
+  emit();
+}
+
+export function useExternalBackend(jobId: string | null): string | null {
+  return useSyncExternalStore(subscribe, () => backendFor(jobId));
+}
+
+export function replaceConversation(
+  key: string,
+  turns: Turn[],
+  settings?: Partial<ChatSettings>,
+) {
+  stop(key);
+  controllers.delete(key);
+  const current = getConversation(key);
+  conversations.set(key, {
+    ...current,
+    turns,
+    settings: settings ? { ...DEFAULT_SETTINGS, ...settings } : current.settings,
+    busy: false,
+  });
+  emit();
 }
 
 // ------------------------------------------------------------------ thinking

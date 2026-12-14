@@ -442,7 +442,9 @@ if __name__ == "__main__":
 def _run_eval_child(spec: Mapping[str, Any]) -> dict[str, Any]:
     """Execute :data:`_EVAL_CHILD` in a fresh Python child process and return parsed JSON."""
     env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
-    with tempfile.TemporaryDirectory(prefix="actuator-mlx-eval-") as tmp:
+    with tempfile.TemporaryDirectory(
+        prefix="actuator-mlx-eval-", ignore_cleanup_errors=True
+    ) as tmp:
         work = Path(tmp)
         spec_file = work / "spec.json"
         out_file = work / "out.json"
@@ -1255,7 +1257,9 @@ def judge_quantized_mlx(
     ref_resolved = _resolve_mlx_model(reference_path)
     quant_resolved = _resolve_mlx_model(quantized_path)
 
-    with tempfile.TemporaryDirectory(prefix="actuator-mlx-quant-") as tmp:
+    with tempfile.TemporaryDirectory(
+        prefix="actuator-mlx-quant-", ignore_cleanup_errors=True
+    ) as tmp:
         work = Path(tmp)
         _preflight_mlx_logit_cache(work, ref_resolved, text_list, capped_tokens)
         ref_out = _run_quant_child(
@@ -1590,7 +1594,9 @@ def _validate_mlx_runtime_and_kv(kv_bits: int | None) -> int | None:
 
 def _run_serve_child(spec: Mapping[str, Any]) -> dict[str, Any]:
     env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
-    with tempfile.TemporaryDirectory(prefix="actuator-mlx-serve-") as tmp:
+    with tempfile.TemporaryDirectory(
+        prefix="actuator-mlx-serve-", ignore_cleanup_errors=True
+    ) as tmp:
         work = Path(tmp)
         spec_file = work / "spec.json"
         out_file = work / "out.json"

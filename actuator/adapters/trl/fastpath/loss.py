@@ -1,133 +1,37 @@
-"""SFT's cross-entropy with the hidden states' gradient computed in the forward (the ``fused_loss`` part).
+"""SFT and DPO fused cross-entropy with hidden-state gradients computed in the forward pass (``fused_loss``).
 
-TRL 1.14.2's ``SFTTrainer`` computes SFT's default loss, ``loss_type="chunked_nll"``, in a forward
-it puts on the causal LM when the trainer is built (``trl/trainer/sft_trainer.py:236-388``,
-``:1340-1361``): it runs the decoder stack, gathers the positions whose label is not -100, and
-projects them through the output head 256 at a time, each chunk under gradient checkpointing, so
-the backward computes every chunk's logits again before the head's backward product
-(``:122-233``). :func:`install` replaces that forward, on the same object, with one that runs the
-decoder stack the same way and computes the same loss with the gradient with respect to the hidden
-states made in the forward; the backward only scales that gradient. The head is read twice per
-chunk, once for the logits and once for the gradient, with no recompute, and no chunk's logits are
-kept for the backward.
+TRL 1.19's ``SFTTrainer`` and ``DPOTrainer`` patch the causal LM with ``add_fused_lm_head``
+(``trl.trainer.utils``): ``model(..., labels=labels, fused_lm_head=True)`` runs the decoder
+stack and projects through the output head in tiles via TRL's ``ChunkedLogProbFunction``,
+whose backward pass recomputes every chunk's logits before the head's backward product.
+:func:`install` replaces that ``_fused_forward`` method on the same object with one that runs
+the decoder stack the same way and computes the same :class:`FusedCausalLMOutput` with the
+hidden-state gradient made in the forward pass; the backward only scales that gradient. The
+head is read twice per chunk (once for logits and once for ``dL/dh``) with no recompute, and
+no full-vocabulary logits tensor is retained for backward.
 
-**The arithmetic.** With hidden states ``h_t``, the head ``W`` (V x H, frozen), target ``y_t``
-(the label of the next position) and ``N`` the labelled targets of the whole optimizer step,
+**The arithmetic.** With hidden states ``h_t``, the head ``W`` (V x H, frozen), and target
+``y_t`` (the next-token label, or ``-100`` when ignored):
 
-    z_t = h_t W^T,   L = (1 / N) sum_{t : y_t != -100} (logsumexp(z_t) - z_t[y_t]),
-    dL/dz_t = (softmax(z_t) - onehot(y_t)) / N for a labelled t, 0 otherwise,   dL/dh_t = (dL/dz_t) W.
+    z_t = h_t W^T,   nll_t = logsumexp(z_t) - z_t[y_t]   (0 when y_t == -100),
+    d(nll_t)/dz_t = softmax(z_t) - onehot(y_t)   (0 when y_t == -100),
+    d(nll_t)/dh_t = (d(nll_t)/dz_t) W.
 
-Every position goes through both products, a position with no target getting a zero gradient,
-so no shape depends on the labels and nothing is read on the host. The part's work is therefore
-the same whatever share of the positions is labelled, while TRL's, which projects the labelled
-positions rounded up to a whole chunk (``sft_trainer.py:205``), falls with that share: on a long
-micro-batch of which few positions are labelled, TRL's loss takes less time than this part. The
-positions are taken in chunks of equal size, each at most :data:`_ROW_BYTES` bytes per vocabulary
-entry: 512 positions of 16-bit logits or 256 of float32 logits. For each chunk one product
-writes the logits into one buffer; one Triton kernel reads each row that has a target twice, overwrites it with ``dL/dz_t``
-in the logits' dtype and writes its loss, its entropy and whether its largest logit is the
-target's, and overwrites each row without a target with zeros; one product turns the buffer into
-the chunk's rows of ``dL/dh``. So the loss holds at most ``_ROW_BYTES * V`` bytes of logits at
-once, besides ``dL/dh`` (the hidden states' size), which is kept until the backward multiplies it
-by the incoming gradient.
+On SFT, every shifted position goes through both products (ignored positions getting zero
+gradient) so no shape depends on the labels and nothing synchronizes to the host. On DPO,
+training forwards compact the active completion positions (where ``labels != -100``) and
+compute ``log_probs``, ``entropy``, ``mean_logits``, and ``is_top1`` in the forward pass,
+while ``torch.no_grad()`` reference forwards take the single-pass :func:`fused_token_nll`
+kernel with zero gradient buffer and zero metric overhead.
 
-**What equals what.** Each line holds against TRL's ``chunked_nll`` route on the same batch:
-
-- *The products.* Both are ``h @ W.to(h.dtype).t()`` and its gradient's product with ``W``, under
-  the autocast state TRL's run under, so they run in the dtype TRL's run in
-  (``sft_trainer.py:106``); the kernel works in float32 on those logits, as TRL's ``.float()``
-  does.
-- *The shift.* The targets are the labels moved one position to the left with -100 after each
-  row's last position, as transformers' own causal-LM loss shifts them (transformers 5.15.1
-  ``loss/loss_utils.py:63-64``). They pair each position with the label TRL pairs it with
-  (``hidden[..., :-1, :]`` with ``labels[..., 1:]``, ``sft_trainer.py:186-188``); the one extra
-  position per row has no target. Pre-shifted labels (``shift_labels``) are taken as they are, as
-  TRL takes them (``:183-185``).
-- *The ignored labels.* -100 is every label TRL leaves out of the loss: a prompt under
-  completion-only or assistant-only training, padding, and the first token of every example of a
-  padding-free row (``sft_trainer.py:510-517``, ``:1641-1664``). A position whose target is -100
-  adds no loss, no gradient, no entropy and no correct token, as TRL's ``ignore_index`` and its
-  ``valid`` mask leave it (``:113-118``). So no position predicts the next example's first token
-  in a padding-free row.
-- *The divisor.* ``N`` is ``num_items_in_batch``, a tensor on the device, which transformers
-  5.15.1 counts once per optimizer step over the labels of all its micro-batches and hands to the
-  model's forward (``trainer.py:2141-2201``, ``:2000-2005``), or this micro-batch's labelled
-  targets where it is absent, at least 1 (``sft_trainer.py:226-232``). transformers does not
-  divide the loss by the accumulation steps when it passes the count (``trainer.py:1951-1954``),
-  so a step's accumulated gradient is the one TRL's loss gives, up to the order of rounding.
-- *The metrics.* The forward returns TRL's own output type with the three counts TRL's
-  ``compute_loss`` logs from: the correct tokens (the first largest logit equals the target, the
-  rule of ``torch.argmax``), the summed entropy ``-sum p log p`` of each labelled position and the
-  labelled positions (``sft_trainer.py:113-119``, ``:1847-1856``, ``:1907-1910``). So ``entropy``
-  and ``mean_token_accuracy`` are logged with TRL's definitions, by TRL's ``compute_loss`` or by
-  ``lean_step``'s, which reads them at each log row; ``num_tokens`` is counted from the inputs, as
-  without this part.
-
-**Where TRL's forward runs.** Every call that is not a training forward with labels (evaluation,
-generation, a forward without labels) is TRL's forward, unchanged. :func:`install` leaves TRL's
-loss in place, and says why, on any trainer but TRL's ``SFTTrainer`` and ``DPOTrainer``, for any
-``loss_type`` outside unscaled NLL (``chunked_nll``, or ``nll`` only when TRL uses the same
-chunked unscaled NLL forward without Liger or a custom ``compute_loss_func``), for a model without
-an eligible frozen head on CUDA (see :func:`_head_problem`), under float16 mixed precision, and
-where Triton or the kernel cannot run. Under float16 mixed precision accelerate multiplies the loss
-by a scale before the backward,
-so that small gradients stay inside float16's range, and the scale reaches TRL's ``dL/dz`` before
-it is rounded to float16; this part rounds ``dL/dz`` in the forward, before the scale. bfloat16
-has float32's exponent range and is not scaled.
-
-**DPO.** TRL 1.14.2's ``DPOTrainer`` takes, where its arguments' ``use_liger_kernel`` is on, a
-route that never builds the full-vocabulary logits, set up when the trainer is built
-(``trl/trainer/dpo_trainer.py:811-857``): its loss reads each completion token's log-probability
-and entropy from one method, ``_get_per_token_logps_and_entropies`` (``:1229-1279``; called at
-``:1314``, ``:1362``, ``:1403`` and ``:1424``), which runs the decoder stack, keeps the completion
-positions and projects them through the head with TRL's own chunked function
-(``trl/trainer/utils.py:1460-1664``), whose backward computes every chunk's logits again. That one
-method is the seam: :func:`install` puts a subclass on the trainer that overrides it
-(:class:`_FusedDPO`), the way ``lean_step`` attaches (``fastpath.step``), and supplies the same
-three values through the kernel above, run per position: each completion position's loss
-``lse(z_t) - z_t[y_t]`` and entropy, with the gradient of that loss with respect to the hidden
-state, ``(softmax(z_t) - onehot(y_t)) W``, made in the forward. The log-probability is the loss's
-negative; the backward multiplies each position's gradient by the gradient its log-probability
-receives, which TRL's objective decides, so no chunk's logits are kept and none is computed
-again. Everything else is TRL's: its objective for every ``loss_type`` and ``ld_alpha`` reads the
-per-token values and sums or weights them itself (``dpo_trainer.py:1371-1383``, ``:1435-1441``,
-``:1480-1632``), and the switch stays the recipe's, so where this part stands aside TRL's own
-chunked route runs. The reason for the kernel: with Liger's kernels on the model (which the
-switch also applies) the layers do not compile, and TRL's full-logits loss, beside which they do,
-holds every position's logits at once.
-
-*What equals what on DPO.* The positions are TRL's: the hidden states without the last position,
-the labels moved one to the left, and the completion mask moved likewise, each completion position
-kept in row order and the results scattered back into zeros of the mask's shape
-(``dpo_trainer.py:1240-1244``, ``:1277-1278``). The product is ``h @ W.to(h.dtype).t()`` under the
-autocast state TRL computes its own in (``:1238``, ``:1265``), so in the dtype TRL's function
-computes it in (``utils.py:1486-1488``, ``:1518-1519``), then float32 on those logits, as TRL's.
-The log-probability ``z_t[y_t] - lse(z_t)`` and the entropy ``-sum p log p`` are TRL's
-(``utils.py:1547-1550``) up to float32 summation order and Triton's exp and log. The gradient with
-respect to each hidden state is TRL's up to the rounding of ``dL/dz`` to the logits' dtype, once,
-which TRL's float32 backward does not round (``utils.py:1622-1657``), and of the product with the
-head: the bound the SFT oracle states. No full-vocabulary logits tensor is held for the policy or
-for the reference model: the reference forward runs without gradients, and there the gradient's
-product is not computed at all.
-
-*Which models it is handed.* TRL hands the method the trainer's model (the policy, and the same
-model with its adapter disabled for the reference of a LoRA run) and, where there is one, the
-reference model, each unwrapped from any distributed wrapper. :func:`install` checks each of them
-(a family of ``DENSE_UNSCALED_MODEL_TYPES``, a frozen head on a CUDA device) before the subclass
-goes on. Under DDP TRL calls its loss inside the wrapper's forward (``dpo_trainer.py:1783-1795``),
-and the override is called from that same loss: it reads the unwrapped model's modules as TRL's
-method does, and its backward reaches the same parameters through the same decoder stack, so the
-wrapper's gradient reduction sees what it sees with TRL's method. A launch that shards the model
-installs no part of the fast path.
-
-On ``ActuatorDPOTrainer`` (the anchored DPO trainer the control demonstration runs on) the part
-always stands aside: its recipe may not switch TRL's chunked route on (the trainer refuses the
-switch when it is built) and it trains full weights, whose head trains.
-
-On ``ActuatorSFTTrainer`` (the anchored SFT trainer, which trains a LoRA adapter) the part runs as
-on TRL's ``SFTTrainer``: the anchor's probe forwards are evaluation-mode forwards without labels,
-which take TRL's forward, and the anchor's term is added to the loss outside this part, whose
-backward multiplies its gradient by the one the loss receives.
+**Where TRL's forward runs.** Every call with ``fused_lm_head=False`` (generation, evaluation
+with logits, distillation, preservation KL), every non-training call on a policy model, and
+any call passing ``support_ids`` or ``score_ids`` delegates straight to TRL's ``_fused_forward``.
+:func:`install` stands aside cleanly (and says why) for trainers other than ``SFTTrainer`` and
+``DPOTrainer``, non-NLL SFT ``loss_type``, custom ``compute_loss_func``, label smoothing,
+WPO ``use_weighting``, models without an eligible frozen CUDA output head (:func:`_head_problem`),
+float16 mixed precision (where loss scaling applies after forward rounding), or where Triton
+cannot run.
 """
 
 from __future__ import annotations
@@ -148,10 +52,7 @@ __all__ = ["fused_chunked_kl_loss", "fused_token_nll", "install"]
 
 _ROW_BYTES = 1024
 """Bytes of logits per vocabulary entry one chunk may hold: 512 positions of 16-bit logits or 256
-of float32 ones. The size sets the loss's peak memory and its time, not what it computes: each
-position's loss and gradient come from its own row of logits, whatever the chunk. The bounds it is
-held to are the same at any size; a product of 16-bit numbers may round a row otherwise when it
-runs with another number of rows."""
+of float32 ones."""
 
 _BLOCK = 4096
 """Vocabulary entries one step of the kernel reads."""
@@ -162,9 +63,9 @@ _KERNEL: Any = None
 _KL_KERNEL: Any = None
 """The Triton fused CE+KL kernel, built lazily on the first fused preservation KL call."""
 
-_DONE = "TRL's chunked cross-entropy runs"
+_DONE = "TRL's fused LM head runs"
 
-_DPO_DONE = "TRL's chunked DPO log-probabilities run"
+_DPO_DONE = "TRL's fused DPO LM head runs"
 
 
 @contextlib.contextmanager
@@ -205,148 +106,142 @@ def _softcap_of(target: Any) -> float:
     return float(cap) if isinstance(cap, (int, float)) and cap > 0 else 0.0
 
 
-def install(trainer: Any) -> dict[str, Any]:
-    """Put the fused loss on ``trainer`` once it is built, and return the report: ``active``,
-    ``modules`` (1, the causal LM whose forward is replaced on SFT or the trainer whose method is
-    overridden on DPO, or 0) and ``why_not``.
-
-    Discovers compatibility structurally (``hasattr(target, "lm_head")`` or
-    ``get_output_embeddings()`` without bias, frozen head on CUDA, no unsupported logit scale)
-    across all architectures, with native ``final_logit_softcapping`` support (Gemma 2/3/4) and
-    MoE router ``aux_loss`` weighting."""
-    from trl import DPOTrainer, SFTTrainer
-
-    if isinstance(trainer, DPOTrainer):
-        return _install_dpo(trainer)
-    if not isinstance(trainer, SFTTrainer):
-        return _inactive(
-            f"fused_loss replaces SFT's and DPO's losses, and {type(trainer).__name__} trains "
-            f"another method with its own loss"
-        )
-    args = trainer.args
-    # Accept TRL's unscaled NLL routes: `"chunked_nll"` (TRL 1.14 default) and `"nll"` ONLY when
-    # TRL computes the same unscaled chunked NLL loss (no Liger kernel, no custom compute_loss_func,
-    # and TRL's chunked forward is installed on the model). When `loss_type="nll"` uses the
-    # standard full-logits forward (e.g. TRL 1.14 explicit `nll` for KL preservation, distillation,
-    # FSDP CPU offload, or TRL `compute_loss` reading `outputs.logits`), stand aside cleanly so
-    # logits consumers are never broken.
-    if args.loss_type not in ("chunked_nll", "nll"):
-        return _inactive(
-            f"fused_loss stands in for TRL's unscaled chunked cross-entropy (loss_type "
-            f"'chunked_nll' or chunked 'nll'), and this trainer's loss_type is {args.loss_type!r}, "
-            f"which runs as it is"
-        )
-    if getattr(args, "use_liger_kernel", False):
-        return _inactive(
-            "use_liger_kernel is active on this SFT trainer, so Liger owns the fused loss"
-        )
-    if getattr(trainer, "compute_loss_func", None) is not None:
-        return _inactive(
-            "this trainer defines a custom compute_loss_func that reads model logits, so "
-            "fused_loss leaves TRL's loss in place"
-        )
-    if getattr(trainer, "label_smoother", None) is not None:
-        return _inactive(
-            "this trainer uses a label_smoother that reads model logits, so "
-            "fused_loss leaves TRL's loss in place"
-        )
-    target = _causal(trainer.model)
-    problem = _head_problem(target, _DONE)
-    if problem is not None:
-        return _inactive(problem)
-    head = _output_head(target)
+def _has_fused_forward(target: Any) -> bool:
+    """Whether TRL 1.19's ``add_fused_lm_head`` patched ``target.forward``."""
     previous = vars(target).get("forward")
-    has_chunked_forward = (
-        getattr(getattr(previous, "__func__", None), "__name__", None) == "_chunked_ce_forward"
+    code = getattr(getattr(previous, "__func__", None), "__code__", None)
+    return code is not None and (
+        code.co_name == "_fused_forward"
+        or "fused_lm_head" in code.co_varnames[: code.co_argcount + code.co_kwonlyargcount]
     )
-    if not has_chunked_forward:
-        if args.loss_type == "chunked_nll":
-            raise ActuatorDefect(
-                "the trainer's loss_type is chunked_nll, but TRL's chunked forward is not on the "
-                "model, so fused_loss has nothing to stand in for"
-            )
-        return _inactive(
-            "loss_type is 'nll' without TRL's chunked forward on the model (full-logits NLL "
-            "path used by TRL compute_loss, distillation, KL preservation, or FSDP CPU offload), "
-            "so fused_loss leaves TRL's forward in place"
-        )
-    softcap = _softcap_of(target)
-    dtype, problem = _logits_dtype(args, head.weight, _DONE, softcap=softcap)
-    if problem is not None:
-        return _inactive(problem)
-    rows = max(1, _ROW_BYTES // dtype.itemsize)
-    kl_rows = max(1, (_ROW_BYTES // 2) // dtype.itemsize)
+
+
+def _divisor(mask: Any, num_items_in_batch: Any) -> Any:
+    """Safe denominator matching TRL 1.19's ``add_fused_lm_head`` without host sync."""
+    if num_items_in_batch is None:
+        return mask.sum().clamp(min=1)
+    if isinstance(num_items_in_batch, torch.Tensor):
+        return num_items_in_batch.clamp(min=1)
+    return max(1, num_items_in_batch)
+
+
+def _moe_aux_loss(
+    backbone_outputs: Any,
+    text_config: Any,
+    attention_mask: Any,
+    router_aux_loss_coef: Any,
+    loss: Any,
+) -> tuple[Any, Any]:
+    """Compute MoE load-balancing auxiliary loss identically to TRL 1.19's ``add_fused_lm_head``."""
+    aux_loss = None
+    router_logits = getattr(backbone_outputs, "router_logits", None)
+    if router_logits is not None:
+        if isinstance(router_logits, torch.Tensor):
+            valid: tuple[Any, ...] = (router_logits,)
+        else:
+            valid = tuple(x for x in router_logits if isinstance(x, torch.Tensor))
+        if valid:
+            from transformers.models.mixtral.modeling_mixtral import load_balancing_loss_func
+
+            num_experts = valid[0].shape[-1]
+            top_k = getattr(text_config, "num_experts_per_tok", None)
+            if num_experts and top_k:
+                aux_loss = load_balancing_loss_func(
+                    valid, num_experts, top_k, attention_mask
+                )
+    if aux_loss is None:
+        aux_loss = loss.new_zeros(())
+    coef = (
+        (getattr(text_config, "router_aux_loss_coef", 0.0) or 0.0)
+        if router_aux_loss_coef is None
+        else router_aux_loss_coef
+    )
+    if isinstance(aux_loss, torch.Tensor):
+        loss = loss + coef * aux_loss.to(loss.device)
+    return loss, aux_loss
+
+
+def _install_fused_forward(
+    target: Any,
+    *,
+    softcap: float,
+    compact_dpo: bool,
+    ref_only: bool = False,
+    trainer_ref: Any = None,
+) -> None:
+    """Replace TRL 1.19's ``_fused_forward`` on ``target`` with Actuator's Triton fused head."""
+    from trl.trainer.utils import FusedCausalLMOutput
+
+    previous = vars(target).get("forward")
     config = getattr(target, "config", None)
     text_config = (
-        config.get_text_config() if config is not None and hasattr(config, "get_text_config") else config
+        config.get_text_config()
+        if config is not None and hasattr(config, "get_text_config")
+        else config
     )
-    original_forward = None
-    try:
-        original_forward = inspect.getclosurevars(previous.__func__).nonlocals.get(
-            "original_forward"
-        )
-    except Exception:  # noqa: BLE001 - best-effort closure lookup
-        original_forward = None
-    trainer_ref = weakref.ref(trainer)
-    from trl.trainer.sft_trainer import _ChunkedCELMHeadOutput
 
-    def _actuator_fused_ce_forward(
+    def forward(
         self: Any,
-        input_ids: Any = None,
-        attention_mask: Any = None,
+        *args: Any,
+        fused_lm_head: bool = False,
         labels: Any = None,
-        num_items_in_batch: Any = None,
         shift_labels: Any = None,
-        output_router_logits: Any = None,
+        num_items_in_batch: Any = None,
+        support_ids: Any = None,
+        score_ids: Any = None,
+        router_aux_loss_coef: Any = None,
         **kwargs: Any,
     ) -> Any:
         if (
-            not self.training
-            or not torch.is_grad_enabled()
-            or head.weight.requires_grad
+            not fused_lm_head
+            or (not ref_only and not self.training)
             or (labels is None and shift_labels is None)
+            or support_ids is not None
+            or score_ids is not None
         ):
             return previous(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
+                *args,
+                fused_lm_head=fused_lm_head,
                 labels=labels,
-                num_items_in_batch=num_items_in_batch,
                 shift_labels=shift_labels,
-                output_router_logits=output_router_logits,
+                num_items_in_batch=num_items_in_batch,
+                support_ids=support_ids,
+                score_ids=score_ids,
+                router_aux_loss_coef=router_aux_loss_coef,
                 **kwargs,
             )
-        # The decoder stack as TRL's forward runs it, with router logits requested and weighted
-        # identically for mixture-of-experts models.
-        kwargs.pop("use_cache", None)
-        if output_router_logits is None:
-            output_router_logits = getattr(text_config, "output_router_logits", False)
-        decoder_kwargs = dict(kwargs)
-        decoder_kwargs["input_ids"] = input_ids
-        decoder_kwargs["attention_mask"] = attention_mask
-        decoder_kwargs["use_cache"] = False
-        decoder_kwargs["return_dict"] = True
-        if output_router_logits:
-            decoder_kwargs["output_router_logits"] = True
-        outputs = self.base_model(**decoder_kwargs)
 
-        tr = trainer_ref()
+        kwargs["use_cache"] = False
+        if getattr(text_config, "output_router_logits", False):
+            kwargs.setdefault("output_router_logits", True)
+        backbone_outputs = self.base_model(*args, **kwargs)
+        head = _output_head(self)
+        weight = head.weight
+
+        tr = trainer_ref() if trainer_ref is not None else None
+        kl_ctx = getattr(tr, "_actuator_fused_kl_context", None) if tr is not None else None
         anchor = getattr(tr, "_actuator_preserve_anchor", None) if tr is not None else None
-        step = int(getattr(getattr(tr, "state", None), "global_step", 0)) if tr is not None else 0
         use_fused_kl = (
-            self.training
+            not compact_dpo
+            and not ref_only
+            and self.training
             and torch.is_grad_enabled()
-            and not head.weight.requires_grad
+            and not weight.requires_grad
+            and kl_ctx is not None
             and tr is not None
             and bool(getattr(tr, "_actuator_fused_kl_active", False))
             and anchor is not None
             and anchor.config.fused
-            and anchor.should_apply(step)
         )
 
         if use_fused_kl:
+            kl_step, kl_num_items = kl_ctx
+            effective_num_items = (
+                num_items_in_batch if num_items_in_batch is not None else kl_num_items
+            )
             ref_decoder_kwargs = {
                 k: v
-                for k, v in decoder_kwargs.items()
+                for k, v in kwargs.items()
                 if k
                 not in (
                     "past_key_values",
@@ -373,7 +268,7 @@ def install(trainer: Any) -> dict[str, Any]:
                 ref_causal = _causal(ref_unwrapped)
                 ref_head_weight = _output_head(ref_causal).weight
                 with _eval_mode(ref_causal), torch.no_grad():
-                    ref_out = ref_causal.base_model(**ref_decoder_kwargs)
+                    ref_out = ref_causal.base_model(*args, **ref_decoder_kwargs)
             else:
                 live_model = getattr(tr, "_actuator_live_model", None)
                 pol_model = live_model if live_model is not None else tr.model
@@ -394,9 +289,9 @@ def install(trainer: Any) -> dict[str, Any]:
                     else self
                 )
                 with adapter_ctx, _eval_mode(eval_target, walks=walks), torch.no_grad():
-                    ref_out = self.base_model(**ref_decoder_kwargs)
+                    ref_out = self.base_model(*args, **ref_decoder_kwargs)
 
-            h_pol = outputs.last_hidden_state
+            h_pol = backbone_outputs.last_hidden_state
             h_ref = ref_out.last_hidden_state
             try:
                 if h_ref.shape != h_pol.shape:
@@ -404,18 +299,29 @@ def install(trainer: Any) -> dict[str, Any]:
                         f"fused preservation KL received mismatched hidden-state shapes: "
                         f"policy {tuple(h_pol.shape)} vs reference {tuple(h_ref.shape)}"
                     )
+                full_w = weight.full_tensor() if hasattr(weight, "full_tensor") else weight
+                if h_pol.device != full_w.device:
+                    h_pol = h_pol.to(full_w.device)
                 if h_ref.device != h_pol.device:
                     h_ref = h_ref.to(h_pol.device)
                 if ref_head_weight is not None and ref_head_weight.device != h_pol.device:
                     ref_head_weight = ref_head_weight.to(h_pol.device)
-                loss, correct, entropy, counted, kl_sum_scaled, kl_counted = _loss_with_kl(
-                    h_pol,
-                    h_ref,
-                    head.weight,
-                    labels,
-                    shift_labels,
-                    attention_mask,
-                    num_items_in_batch,
+                dev_type = h_pol.device.type
+                kl_dtype = (
+                    torch.get_autocast_dtype(dev_type)
+                    if torch.is_autocast_enabled(dev_type)
+                    else h_pol.dtype
+                )
+                kl_rows = max(1, (_ROW_BYTES // 2) // max(1, kl_dtype.itemsize))
+                attn_mask = kwargs.get("attention_mask")
+                loss, correct, entropy_sum, counted, kl_sum_scaled, kl_counted = _loss_with_kl(
+                    h_pol if h_pol.dtype == kl_dtype else h_pol.to(kl_dtype),
+                    h_ref if h_ref.dtype == kl_dtype else h_ref.to(kl_dtype),
+                    full_w,
+                    labels.to(h_pol.device) if labels is not None else None,
+                    shift_labels.to(h_pol.device) if shift_labels is not None else None,
+                    attn_mask.to(h_pol.device) if attn_mask is not None else None,
+                    effective_num_items,
                     kl_rows,
                     kl_coef=anchor.kl_coef,
                     temperature=anchor.config.temperature,
@@ -429,57 +335,202 @@ def install(trainer: Any) -> dict[str, Any]:
             anchor.record_fused_kl(
                 kl_sum_scaled,
                 kl_counted,
-                step=step,
+                step=kl_step,
                 kl_coef=anchor.kl_coef,
             )
-        else:
-            loss, correct, entropy, counted = _loss(
-                outputs.last_hidden_state,
-                head.weight,
-                labels,
-                shift_labels,
-                num_items_in_batch,
-                rows,
-                softcap=softcap,
-            )
-
-        aux_loss = None
-        if output_router_logits and getattr(outputs, "router_logits", None) is not None:
-            from transformers.models.mixtral.modeling_mixtral import load_balancing_loss_func
-
-            num_experts = (
-                getattr(self, "num_experts", None)
-                or getattr(text_config, "num_experts", None)
-                or getattr(text_config, "num_local_experts", None)
-                or getattr(text_config, "n_routed_experts", None)
-            )
-            top_k = getattr(text_config, "num_experts_per_tok", None)
-            coef = getattr(text_config, "router_aux_loss_coef", 0.0)
-            if num_experts and top_k:
-                aux_loss = load_balancing_loss_func(
-                    outputs.router_logits,
-                    num_experts,
-                    top_k,
-                    attention_mask,
+            aux_loss = None
+            if kwargs.get("output_router_logits"):
+                _, aux_loss = _moe_aux_loss(
+                    backbone_outputs,
+                    text_config,
+                    kwargs.get("attention_mask"),
+                    0.0,
+                    loss,
                 )
-                if isinstance(aux_loss, torch.Tensor):
-                    loss = loss + coef * aux_loss.to(loss.device)
-        return _ChunkedCELMHeadOutput(
+            fused_out = FusedCausalLMOutput(
+                loss=loss,
+                log_probs=None,
+                entropy=entropy_sum,
+                log_sum_sq_probs=None,
+                mean_logits=None,
+                is_top1=correct,
+                score_log_probs=None,
+                label_mask=counted,
+                aux_loss=aux_loss,
+            )
+            fused_out._actuator_fused_kl_stats = (correct, entropy_sum, counted)
+            return fused_out
+
+        if shift_labels is None:
+            hidden_states = backbone_outputs.last_hidden_state[:, :-1]
+            targets_2d = labels[:, 1:]
+        else:
+            hidden_states = backbone_outputs.last_hidden_state
+            targets_2d = shift_labels
+
+        weight = weight.full_tensor() if hasattr(weight, "full_tensor") else weight
+        hidden_states = hidden_states.to(weight.device)
+        targets_2d = targets_2d.to(weight.device)
+        mask = targets_2d != -100
+
+        if compact_dpo:
+            if (not ref_only) and torch.is_grad_enabled():
+                hidden_kept = hidden_states[mask]
+                targets_kept = targets_2d[mask]
+                need = hidden_kept.requires_grad
+                losses, entropies, top1, means = _FusedCrossEntropy.apply(
+                    hidden_kept,
+                    weight,
+                    targets_kept.contiguous(),
+                    torch.ones((), dtype=torch.float32, device=hidden_kept.device),
+                    True,
+                    need,
+                    float(softcap),
+                    True,
+                    True,
+                )
+                neg_losses = -losses
+                log_probs = neg_losses.new_zeros(mask.shape).masked_scatter(mask, neg_losses)
+                entropy = entropies.new_zeros(mask.shape).masked_scatter(mask, entropies)
+                is_top1 = top1.new_zeros(mask.shape, dtype=torch.bool).masked_scatter(mask, top1)
+                mean_logits = means.new_zeros(mask.shape).masked_scatter(mask, means)
+            else:
+                flat_kept = mask.reshape(-1)
+                idx = torch.nonzero(flat_kept, as_tuple=False).squeeze(1)
+                dev_type = hidden_states.device.type
+                compute_dtype = (
+                    torch.get_autocast_dtype(dev_type)
+                    if torch.is_autocast_enabled(dev_type)
+                    else hidden_states.dtype
+                )
+                hidden_kept = (
+                    hidden_states.reshape(-1, hidden_states.size(-1))
+                    .index_select(0, idx)
+                    .to(compute_dtype)
+                )
+                targets_kept = targets_2d.reshape(-1).index_select(0, idx)
+                nll = fused_token_nll(hidden_kept, weight, targets_kept, softcap=softcap)
+                log_probs = (
+                    nll.new_zeros(flat_kept.shape).index_copy_(0, idx, -nll).view(mask.shape)
+                )
+                entropy = None
+                is_top1 = None
+                mean_logits = None
+        else:
+            flat_hidden = hidden_states.reshape(-1, hidden_states.size(-1))
+            flat_targets = targets_2d.reshape(-1).contiguous()
+            need = torch.is_grad_enabled() and flat_hidden.requires_grad
+            losses, entropies, top1, _ = _FusedCrossEntropy.apply(
+                flat_hidden,
+                weight,
+                flat_targets,
+                torch.ones((), dtype=torch.float32, device=flat_hidden.device),
+                True,
+                need,
+                float(softcap),
+                True,
+                False,
+            )
+            log_probs = (-losses).view(mask.shape)
+            entropy = entropies.view(mask.shape)
+            is_top1 = top1.view(mask.shape)
+            mean_logits = None
+
+        loss = -log_probs.sum() / _divisor(mask, num_items_in_batch)
+        aux_loss = None
+        if kwargs.get("output_router_logits"):
+            loss, aux_loss = _moe_aux_loss(
+                backbone_outputs,
+                text_config,
+                kwargs.get("attention_mask"),
+                router_aux_loss_coef,
+                loss,
+            )
+        return FusedCausalLMOutput(
             loss=loss,
-            logits=None,
-            hidden_states=outputs.hidden_states,
-            past_key_values=None,
-            attentions=None,
-            num_correct_tokens=correct,
-            entropy_sum=entropy,
-            num_valid_tokens=counted,
+            log_probs=log_probs,
+            entropy=entropy,
+            log_sum_sq_probs=None,
+            mean_logits=mean_logits,
+            is_top1=is_top1,
+            score_log_probs=None,
+            label_mask=mask,
             aux_loss=aux_loss,
         )
 
-    # TRL's forward carries the model's own signature for generate's checks.
-    _actuator_fused_ce_forward.__signature__ = inspect.signature(previous.__func__)
-    _actuator_fused_ce_forward._actuator_original_forward = original_forward
-    target.forward = types.MethodType(_actuator_fused_ce_forward, target)
+    # TRL's forward carries the model's own signature for generate()'s checks.
+    forward.__signature__ = inspect.signature(previous.__func__)
+    target.forward = types.MethodType(forward, target)
+
+
+def install(trainer: Any) -> dict[str, Any]:
+    """Put the fused loss on ``trainer`` once it is built, and return the report: ``active``,
+    ``modules`` (number of causal LM forwards replaced, or 0) and ``why_not``.
+
+    Discovers compatibility structurally (``hasattr(target, "lm_head")`` or
+    ``get_output_embeddings()`` without bias, frozen head on CUDA, no unsupported logit scale)
+    across all architectures, with native ``final_logit_softcapping`` support (Gemma 2/3/4) and
+    MoE router ``aux_loss`` weighting."""
+    from trl import DPOTrainer, SFTTrainer
+
+    if isinstance(trainer, DPOTrainer):
+        return _install_dpo(trainer)
+    if not isinstance(trainer, SFTTrainer):
+        return _inactive(
+            f"fused_loss replaces SFT's and DPO's losses, and {type(trainer).__name__} trains "
+            f"another method with its own loss"
+        )
+    cls_compute = getattr(type(trainer), "compute_loss", None)
+    if cls_compute is not SFTTrainer.compute_loss and getattr(trainer, "_actuator_lean_step", None) is None:
+        return _inactive(
+            f"fused_loss replaces standard SFT's loss, and {type(trainer).__name__} defines "
+            f"its own compute_loss"
+        )
+    args = trainer.args
+    if args.loss_type != "nll":
+        return _inactive(
+            f"fused_loss stands in for TRL's unscaled NLL loss (loss_type='nll'), and this "
+            f"trainer's loss_type is {args.loss_type!r}, which runs as it is"
+        )
+    if getattr(args, "use_liger_kernel", False):
+        return _inactive(
+            "use_liger_kernel is active on this SFT trainer, so Liger owns the layer kernels"
+        )
+    if getattr(trainer, "compute_loss_func", None) is not None:
+        return _inactive(
+            "this trainer defines a custom compute_loss_func that reads model logits, so "
+            "fused_loss leaves TRL's loss in place"
+        )
+    if getattr(trainer, "label_smoother", None) is not None:
+        return _inactive(
+            "this trainer uses a label_smoother that reads model logits, so "
+            "fused_loss leaves TRL's loss in place"
+        )
+    if getattr(args, "label_smoothing_factor", 0.0) > 0:
+        return _inactive(
+            "label_smoothing_factor > 0 requires full logits, so fused_loss leaves TRL's forward "
+            "in place"
+        )
+    target = _causal(trainer.model)
+    problem = _head_problem(target, _DONE)
+    if problem is not None:
+        return _inactive(problem)
+    if not _has_fused_forward(target):
+        return _inactive(
+            "TRL's fused LM head forward is not installed on the model, so fused_loss leaves "
+            "the model's forward in place"
+        )
+    head = _output_head(target)
+    softcap = _softcap_of(target)
+    _, problem = _logits_dtype(args, head.weight, _DONE, softcap=softcap)
+    if problem is not None:
+        return _inactive(problem)
+    _install_fused_forward(
+        target,
+        softcap=softcap,
+        compact_dpo=False,
+        trainer_ref=weakref.ref(trainer),
+    )
     trainer._actuator_fused_loss_active = True
     existing_anchor = getattr(trainer, "_actuator_preserve_anchor", None)
     if existing_anchor is not None:
@@ -524,7 +575,7 @@ def _head_problem(target: Any, done: str) -> str | None:
     text = (
         config.get_text_config() if config is not None and hasattr(config, "get_text_config") else config
     )
-    for scale_attr in ("logit_scale", "logits_scaling", "output_multiplier"):
+    for scale_attr in ("logit_scale", "output_multiplier", "lm_head_multiplier", "logits_scaling"):
         scale_val = getattr(text, scale_attr, None)
         if (
             not isinstance(scale_val, bool)
@@ -536,6 +587,8 @@ def _head_problem(target: Any, done: str) -> str | None:
                 f"{done}"
             )
     weight = head.weight
+    if hasattr(head, "quant_state") or hasattr(weight, "quant_state") or not weight.is_floating_point():
+        return f"the output head weight is quantized or not floating-point; {done}"
     if weight.dim() != 2:
         return f"the output head weight is not 2-dimensional; {done}"
     if weight.requires_grad:
@@ -572,129 +625,38 @@ def _logits_dtype(
 
 
 def _install_dpo(trainer: Any) -> dict[str, Any]:
-    """Put :class:`_FusedDPO` on ``trainer``, a ``DPOTrainer``, where TRL's chunked route exists on
-    it, structurally checking policy and reference heads (with ``final_logit_softcapping``)."""
-    from trl import DPOTrainer
-
-    from actuator.adapters.trl.fastpath.step import _subclass
-
-    use_liger = getattr(
-        trainer,
-        "use_liger_kernel",
-        getattr(getattr(trainer, "args", None), "use_liger_kernel", False),
-    )
-    if not use_liger:
+    """Replace TRL 1.19's ``_fused_forward`` on ``trainer``'s DPO policy (and reference model,
+    when present), structurally checking policy and reference heads."""
+    if getattr(trainer, "use_weighting", False):
         return _inactive(
-            "the recipe switched TRL's chunked DPO log-probabilities off "
-            "(training.use_liger_kernel: false), the route this part stands in for; TRL's "
-            "full-logits DPO loss runs as the recipe asks"
-        )
-    method = "_get_per_token_logps_and_entropies"
-    if getattr(DPOTrainer, method, None) is None or getattr(type(trainer), method, None) is not getattr(DPOTrainer, method, None):
-        return _inactive(
-            f"{type(trainer).__name__} computes its own per-token log-probabilities in place of "
-            f"TRL's chunked method, which this part stands in for; {_DPO_DONE}"
+            f"WPO weighting requires log_sum_sq_probs from TRL's fused head; {_DPO_DONE}"
         )
     models = [trainer.model] if trainer.ref_model is None else [trainer.model, trainer.ref_model]
-    for model in models:
-        problem = _head_problem(_causal(trainer.accelerator.unwrap_model(model)), _DPO_DONE)
+    targets: list[tuple[Any, bool]] = []
+    for index, model in enumerate(models):
+        target = _causal(trainer.accelerator.unwrap_model(model))
+        problem = _head_problem(target, _DPO_DONE)
         if problem is not None:
             return _inactive(problem)
-    policy = _causal(trainer.accelerator.unwrap_model(trainer.model))
+        if not _has_fused_forward(target):
+            return _inactive(
+                f"TRL's fused LM head forward is not installed on the DPO model; {_DPO_DONE}"
+            )
+        targets.append((target, index > 0))
+    policy = targets[0][0]
     head = _output_head(policy)
     softcap = _softcap_of(policy)
     _, problem = _logits_dtype(trainer.args, head.weight, _DPO_DONE, softcap=softcap)
     if problem is not None:
         return _inactive(problem)
-    trainer.__class__ = _subclass(type(trainer), _FusedDPO)
-    return {"active": True, "modules": 1, "why_not": None, "softcap": softcap or None}
-
-
-class _FusedDPO:
-    """The override :func:`_install_dpo` puts in front of a ``DPOTrainer``'s class."""
-
-    _actuator_fused_dpo = True
-
-    def _get_per_token_logps_and_entropies(
-        self: Any,
-        model: Any,
-        model_kwargs: Any,
-        input_ids: Any,
-        completion_mask: Any,
-        *,
-        compute_entropy: bool = True,
-    ) -> tuple[Any, Any, Any]:
-        causal = _causal(self.accelerator.unwrap_model(model))
-        with self.accelerator.autocast():
-            outputs = causal.base_model(**model_kwargs)
-        kept = completion_mask[:, 1:].bool()
-        softcap = _softcap_of(causal)
-        if torch.is_grad_enabled():
-            hidden = outputs.last_hidden_state[:, :-1][kept]
-            targets = input_ids[:, 1:][kept]
-            with self.accelerator.autocast():
-                logps, entropies = _token_logps(
-                    hidden,
-                    _output_head(causal).weight,
-                    targets,
-                    softcap=softcap,
-                    compute_entropy=compute_entropy,
-                )
-            per_token_logps = logps.new_zeros(kept.shape).masked_scatter(kept, logps)
-            per_token_entropies = (
-                None
-                if entropies is None
-                else entropies.new_zeros(kept.shape).masked_scatter(kept, entropies)
-            )
-            return per_token_logps, per_token_entropies, outputs
-        flat_kept = kept.reshape(-1)
-        idx = torch.nonzero(flat_kept, as_tuple=False).squeeze(1)
-        last_hidden = outputs.last_hidden_state[:, :-1]
-        hidden = last_hidden.reshape(-1, last_hidden.size(-1)).index_select(0, idx)
-        targets = input_ids[:, 1:].reshape(-1).index_select(0, idx)
-        with self.accelerator.autocast():
-            logps, entropies = _token_logps(
-                hidden,
-                _output_head(causal).weight,
-                targets,
-                softcap=softcap,
-                compute_entropy=compute_entropy,
-            )
-        per_token_logps = logps.new_zeros(flat_kept.shape).index_copy_(0, idx, logps).view(kept.shape)
-        if entropies is None:
-            per_token_entropies = None
-        else:
-            per_token_entropies = (
-                entropies.new_zeros(flat_kept.shape).index_copy_(0, idx, entropies).view(kept.shape)
-            )
-        return per_token_logps, per_token_entropies, outputs
-
-
-def _token_logps(
-    hidden: Any,
-    weight: Any,
-    targets: Any,
-    *,
-    softcap: float = 0.0,
-    compute_entropy: bool = True,
-) -> tuple[Any, Any]:
-    """Per-token log-probabilities and (optionally) entropies through the chunked Triton kernel."""
-    device = hidden.device.type
-    on = torch.is_autocast_enabled(device)
-    dtype = torch.get_autocast_dtype(device) if on else hidden.dtype
-    need = torch.is_grad_enabled() and hidden.requires_grad
-    losses, entropies = _FusedCrossEntropy.apply(
-        hidden,
-        weight,
-        targets.contiguous(),
-        torch.ones((), dtype=torch.float32, device=hidden.device),
-        _ROW_BYTES // dtype.itemsize,
-        True,
-        need,
-        float(softcap),
-        bool(compute_entropy),
-    )
-    return -losses, entropies
+    for target, is_ref in targets:
+        _install_fused_forward(
+            target,
+            softcap=_softcap_of(target),
+            compact_dpo=True,
+            ref_only=is_ref,
+        )
+    return {"active": True, "modules": len(targets), "why_not": None, "softcap": softcap or None}
 
 
 def fused_token_nll(
@@ -745,43 +707,12 @@ def fused_token_nll(
                 DO_SOFTCAP=do_softcap,
                 COMPUTE_GRAD=False,
                 COMPUTE_ENTROPY=False,
+                COMPUTE_MEAN_LOGIT=False,
                 BLOCK=_BLOCK,
                 num_warps=8,
             )
             del logits
     return per_row[0]
-
-
-def _loss(
-    hidden: Any,
-    weight: Any,
-    labels: Any,
-    shift_labels: Any,
-    num_items: Any,
-    rows: int,
-    *,
-    softcap: float = 0.0,
-) -> tuple[Any, Any, Any, Any]:
-    """The loss and TRL's three counts (correct tokens, summed entropy, labelled targets)."""
-    if shift_labels is None:
-        targets = torch.nn.functional.pad(labels, (0, 1), value=-100)[..., 1:]
-    else:
-        targets = shift_labels
-    targets = targets.reshape(-1).contiguous()
-    counted = (targets != -100).sum()
-    divisor = counted.clamp(min=1) if num_items is None else num_items
-    loss, sums = _FusedCrossEntropy.apply(
-        hidden.reshape(-1, hidden.size(-1)),
-        weight,
-        targets,
-        divisor,
-        rows,
-        False,
-        True,
-        float(softcap),
-        True,
-    )
-    return loss, sums[2], sums[1], counted
 
 
 class _FusedCrossEntropy(torch.autograd.Function):
@@ -795,20 +726,27 @@ class _FusedCrossEntropy(torch.autograd.Function):
         weight: Any,
         targets: Any,
         divisor: Any,
-        rows: int,
         per_token: bool,
         need: bool,
         softcap: float = 0.0,
         compute_entropy: bool = True,
+        compute_mean_logit: bool = False,
     ) -> Any:
         full_weight = weight.full_tensor() if hasattr(weight, "full_tensor") else weight
         positions, vocab = hidden.size(0), full_weight.size(0)
-        w = full_weight.to(hidden.dtype)
-        gradient = torch.empty_like(hidden) if need else None
-        nll_only = per_token and not need and not compute_entropy
-        per_row = torch.empty(
-            (1 if nll_only else 3, positions), dtype=torch.float32, device=hidden.device
+        dev_type = hidden.device.type
+        compute_dtype = (
+            torch.get_autocast_dtype(dev_type)
+            if torch.is_autocast_enabled(dev_type)
+            else hidden.dtype
         )
+        h = hidden if hidden.dtype == compute_dtype else hidden.to(compute_dtype)
+        w = full_weight if full_weight.dtype == compute_dtype else full_weight.to(compute_dtype)
+        rows = max(1, _ROW_BYTES // compute_dtype.itemsize)
+        gradient = torch.empty_like(h) if need else None
+        nll_only = per_token and not need and not compute_entropy and not compute_mean_logit
+        num_rows = 1 if nll_only else (4 if compute_mean_logit else 3)
+        per_row = torch.empty((num_rows, positions), dtype=torch.float32, device=hidden.device)
         inverse = divisor.to(torch.float32).reciprocal()
         chunks = -(-positions // rows)
         size = -(-positions // chunks) if chunks else 1
@@ -818,7 +756,7 @@ class _FusedCrossEntropy(torch.autograd.Function):
         with torch.cuda.device(hidden.device):
             for start in range(0, positions, size):
                 end = min(start + size, positions)
-                logits = torch.mm(hidden[start:end], w.t())
+                logits = torch.mm(h[start:end], w.t())
                 kernel[(end - start,)](
                     logits,
                     targets,
@@ -832,6 +770,7 @@ class _FusedCrossEntropy(torch.autograd.Function):
                     DO_SOFTCAP=do_softcap,
                     COMPUTE_GRAD=need,
                     COMPUTE_ENTROPY=compute_entropy,
+                    COMPUTE_MEAN_LOGIT=compute_mean_logit,
                     BLOCK=_BLOCK,
                     num_warps=8,
                 )
@@ -839,25 +778,29 @@ class _FusedCrossEntropy(torch.autograd.Function):
                     gradient[start:end] = torch.mm(logits, w)
                 del logits
         ctx.per_token = per_token
+        ctx.hidden_dtype = hidden.dtype
         if need:
             ctx.save_for_backward(gradient)
         if per_token:
-            if not compute_entropy:
-                return (per_row[0] if nll_only else per_row[0].clone()), None
-            losses, entropies = per_row[0].clone(), per_row[1].clone()
-            ctx.mark_non_differentiable(entropies)
-            return losses, entropies
+            losses = per_row[0] if nll_only else per_row[0].clone()
+            entropies = per_row[1].clone() if compute_entropy else None
+            is_top1 = per_row[2].ne(0.0) if (need or compute_entropy) else None
+            mean_logits = per_row[3].clone() if compute_mean_logit else None
+            non_diff = tuple(x for x in (entropies, is_top1, mean_logits) if x is not None)
+            if non_diff:
+                ctx.mark_non_differentiable(*non_diff)
+            return losses, entropies, is_top1, mean_logits
         sums = per_row.sum(dim=1)
         ctx.mark_non_differentiable(sums)
         return sums[0] / divisor, sums
 
     @staticmethod
-    def backward(ctx: Any, grad: Any, _: Any) -> Any:
+    def backward(ctx: Any, grad: Any, *_: Any) -> Any:
         (gradient,) = ctx.saved_tensors
         if ctx.per_token:
-            scaled = (gradient * grad.unsqueeze(1)).to(gradient.dtype)
+            scaled = (gradient * grad.unsqueeze(1)).to(ctx.hidden_dtype)
         else:
-            scaled = gradient * grad
+            scaled = (gradient * grad).to(ctx.hidden_dtype)
         return scaled, None, None, None, None, None, None, None, None
 
 
@@ -871,7 +814,7 @@ def _trial(dtype: Any, vocab: int, device: Any, *, softcap: float = 0.0) -> str 
             _KERNEL = _build_kernel()
         with torch.cuda.device(device):
             logits = torch.zeros((1, vocab), dtype=dtype, device=device)
-            per_row = torch.empty((3, 1), dtype=torch.float32, device=device)
+            per_row = torch.empty((4, 1), dtype=torch.float32, device=device)
             _KERNEL[(1,)](
                 logits,
                 torch.zeros(1, dtype=torch.int64, device=device),
@@ -885,6 +828,7 @@ def _trial(dtype: Any, vocab: int, device: Any, *, softcap: float = 0.0) -> str 
                 DO_SOFTCAP=do_softcap,
                 COMPUTE_GRAD=True,
                 COMPUTE_ENTROPY=True,
+                COMPUTE_MEAN_LOGIT=True,
                 BLOCK=_BLOCK,
                 num_warps=8,
             )
@@ -896,8 +840,8 @@ def _trial(dtype: Any, vocab: int, device: Any, *, softcap: float = 0.0) -> str 
 
 
 def _build_kernel() -> Any:
-    """The Triton row kernel with optional compile-time ``final_logit_softcapping`` and
-    single-pass no-grad / no-entropy fast path."""
+    """The Triton row kernel with optional compile-time ``final_logit_softcapping``,
+    per-row ``mean_logits``, and single-pass no-grad / no-entropy fast path."""
     import triton
     import triton.language as tl
     from triton.language.extra import libdevice
@@ -916,6 +860,7 @@ def _build_kernel() -> Any:
         DO_SOFTCAP: tl.constexpr,
         COMPUTE_GRAD: tl.constexpr,
         COMPUTE_ENTROPY: tl.constexpr,
+        COMPUTE_MEAN_LOGIT: tl.constexpr,
         BLOCK: tl.constexpr,
     ):
         row = tl.program_id(0).to(tl.int64)
@@ -934,18 +879,24 @@ def _build_kernel() -> Any:
             if COMPUTE_GRAD or COMPUTE_ENTROPY:
                 tl.store(out + count + position, 0.0)
                 tl.store(out + 2 * count + position, 0.0)
+            if COMPUTE_MEAN_LOGIT:
+                tl.store(out + 3 * count + position, 0.0)
         else:
             largest = float("-inf")
             total = 0.0
             best = 0
+            z_sum = 0.0
             for start in range(0, vocab, BLOCK):
                 at = start + columns
                 inside = at < vocab
                 raw = tl.load(base + at, mask=inside, other=0.0).to(tl.float32)
                 if DO_SOFTCAP:
-                    z = tl.where(inside, softcap * libdevice.tanh(raw / softcap), float("-inf"))
+                    z_val = softcap * libdevice.tanh(raw / softcap)
                 else:
-                    z = tl.where(inside, raw, float("-inf"))
+                    z_val = raw
+                if COMPUTE_MEAN_LOGIT:
+                    z_sum += tl.sum(tl.where(inside, z_val, 0.0), 0)
+                z = tl.where(inside, z_val, float("-inf"))
                 if COMPUTE_GRAD or COMPUTE_ENTROPY:
                     block_largest, block_best = tl.max(z, 0, return_indices=True)
                     best = tl.where(block_largest > largest, start + block_best, best)
@@ -959,6 +910,8 @@ def _build_kernel() -> Any:
             if DO_SOFTCAP:
                 picked = softcap * libdevice.tanh(picked / softcap)
             tl.store(out + position, lse - picked)
+            if COMPUTE_MEAN_LOGIT:
+                tl.store(out + 3 * count + position, z_sum / vocab)
             if COMPUTE_GRAD or COMPUTE_ENTROPY:
                 scale = tl.load(inverse)
                 entropy = 0.0
@@ -976,7 +929,7 @@ def _build_kernel() -> Any:
                     log_p = z - lse
                     p = tl.exp(log_p)
                     if COMPUTE_ENTROPY:
-                        entropy += tl.sum(tl.where(inside, p * log_p, 0.0), 0)
+                        entropy += tl.sum(tl.where(inside & (p > 0.0), p * log_p, 0.0), 0)
                     if COMPUTE_GRAD:
                         g = tl.where(at == target, p - 1.0, p) * d_cap * scale
                         tl.store(base + at, g.to(logits.dtype.element_ty), mask=inside)

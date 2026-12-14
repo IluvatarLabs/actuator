@@ -33,9 +33,12 @@ from typing import Any
 
 __all__ = [
     "ControlConfig",
+    "EpisodicChatSession",
+    "EpisodicMemory",
     "ExportResult",
     "LongContextClient",
     "LongContextConfig",
+    "MemoryRecord",
     "RunResult",
     "Verdict",
     "__version__",
@@ -55,6 +58,7 @@ __all__ = [
     "evaluate",
     "export",
     "merge",
+    "parse_pipeline_recipe",
     "patch_chunked_moe_mlp",
     "run",
     "run_pipeline",
@@ -238,6 +242,9 @@ class RunResult:
         mlx: bool = False,
         q_bits: int | None = None,
         adapter: bool = False,
+        bundle: bool = False,
+        harness_patch: bool = False,
+        acl_scope: str | None = None,
         no_judge: bool = False,
         export_anyway: bool = False,
         converter: str | None = None,
@@ -269,7 +276,7 @@ class RunResult:
         dwq_cache_targets: bool | None = None,
         verbose: bool = False,
     ) -> ExportResult:
-        """Export this run's trained model to GGUF/Ollama, merged 16-bit, vLLM, MLX, torchao, or adapter."""
+        """Export this run's trained model, bundle, or harness patch."""
         artifact = self.artifact or _find_artifact(self.out_dir, self.receipt)
         if artifact is None:
             from actuator.errors import ActuatorRefusal
@@ -291,6 +298,9 @@ class RunResult:
             mlx=mlx,
             q_bits=q_bits,
             adapter=adapter,
+            bundle=bundle,
+            harness_patch=harness_patch,
+            acl_scope=acl_scope,
             no_judge=no_judge,
             export_anyway=export_anyway,
             converter=converter,
@@ -360,6 +370,8 @@ def _find_artifact(out_dir: Path, receipt: Mapping[str, Any] | None = None) -> P
             if exported.exists():
                 return exported
     for candidate in (
+        out_dir / "bundle",
+        out_dir / "harness_patch",
         out_dir / "export-adapter",
         out_dir / "export-native",
         out_dir / "adapter",
@@ -452,6 +464,7 @@ def _result_from_pipeline(
         getattr(result, "artifact", None)
         or getattr(result, "artifact_path", None)
         or getattr(result, "export_path", None)
+        or (result.get("final_artifact") if isinstance(result, Mapping) else None)
     )
     artifact_path = Path(artifact) if artifact is not None else _find_artifact(out_dir, receipt)
     if receipt is None and isinstance(result, Mapping):
@@ -494,6 +507,13 @@ def train(
     adaptive_kl_factor: float | None = None,
     agem: bool = False,
     early_stop: bool = False,
+    harness: str | None = None,
+    coopt: str = "off",
+    harness_opt: str | None = None,
+    reflection_model: str | None = None,
+    reflection_api_base: str | None = None,
+    guard: bool = False,
+    efficiency_shaping: bool = False,
     out: str | Path | None = None,
     overwrite: bool = False,
     dry_run: bool = False,
@@ -644,6 +664,20 @@ def train(
         argv += ["--es-reward-shaping", str(es_reward_shaping)]
     if es_max_tokens is not None:
         argv += ["--es-max-tokens", str(es_max_tokens)]
+    if harness is not None:
+        argv += ["--harness", str(harness)]
+    if coopt and str(coopt).strip().lower() != "off":
+        argv += ["--coopt", str(coopt)]
+    if harness_opt is not None:
+        argv += ["--harness-opt", str(harness_opt)]
+    if reflection_model is not None:
+        argv += ["--reflection-model", str(reflection_model)]
+    if reflection_api_base is not None:
+        argv += ["--reflection-api-base", str(reflection_api_base)]
+    if guard:
+        argv.append("--guard")
+    if efficiency_shaping:
+        argv.append("--efficiency-shaping")
     if verbose:
         argv.append("--verbose")
 
@@ -719,8 +753,40 @@ def run(
         _split_eval_mode_and_judge(eval_mode, judge) if eval_mode is not None else (None, judge)
     )
 
-    # Direct in-process fast path when passed a recipe object and single-GPU non-strict run
+    # Direct in-process fast path when passed a recipe/pipeline object and single-GPU non-strict run
     if not isinstance(recipe, (str, Path, Mapping)):
+        from actuator.recipes import sequence
+        from actuator.recipes.stages import PipelineRecipe
+
+        if isinstance(recipe, sequence.PipelineRecipe):
+            target_out = Path(out) if out is not None else Path("runs") / (recipe.name or "pipeline")
+            res = sequence.run_pipeline_recipe(
+                recipe,
+                out=target_out,
+                overwrite=overwrite,
+                dry_run=dry_run,
+                allow_hub=not dry_run,
+            )
+            if dry_run:
+                return RunResult(
+                    out_dir=target_out,
+                    exit_code=0,
+                    verdict=Verdict(status="dry_run", summary="Read-only dry run; nothing was trained."),
+                    receipt=res if isinstance(res, dict) else None,
+                )
+            return _result_from_pipeline(res, out_dir=target_out)
+        if isinstance(recipe, PipelineRecipe):
+            from actuator.recipes.pipeline import run_pipeline_recipe
+
+            target_out = Path(out) if out is not None else Path(recipe.report)
+            res = run_pipeline_recipe(
+                recipe,
+                out_dir=target_out,
+                overwrite=overwrite,
+                dry_run=dry_run,
+                verbose=verbose,
+            )
+            return _result_from_pipeline(res, out_dir=target_out)
         runner = launch._pipeline_runner()
         if runner is not None and gpus == 1 and resolved_eval != "strict":
             active_recipe = recipe
@@ -861,8 +927,79 @@ def evaluate(
     device: str | None = None,
     dtype: str | None = None,
     batch_size: int | None = None,
+    harness: str | None = None,
+    effort_frontier: str | bool | Mapping[str, Sequence[Any]] | None = "off",
+    k_attempts: int = 3,
+    base_rollouts: Sequence[Any] | None = None,
+    candidate_rollouts: Sequence[Any] | None = None,
+    effort_frontier_arms: Mapping[str, Sequence[Any]] | None = None,
+    rollout_runner: Any = None,
+    llm_url: str | None = None,
+    harness_patch: str | Path | None = None,
+    reasoning_effort: str | None = None,
 ) -> Verdict | dict[str, Any]:
-    """Evaluate a saved model, or judge it ``against`` a reference model for a paired Verdict."""
+    """Evaluate a saved model, or judge it ``against`` a reference model for a paired Verdict.
+
+    With ``harness``, ``model`` is judged ``against`` its original inside that agent harness on
+    the Harbor tasks ``data`` names (``harbor:<owner/repo>`` or a local task folder),
+    ``k_attempts`` each, by ``actuator eval --harness``'s own path
+    (:func:`actuator.eval.cli.judge_in_harness`): a run folder or bundle is judged as what it
+    kept (its adapter loaded into the model server Actuator starts on an NVIDIA graphics card,
+    or into the one ``llm_url`` names; its harness patch), ``effort_frontier`` is ``off`` or
+    ``full``, and the verdict is written into ``out`` (a new or empty folder; a temporary one
+    when none is given). Both models are judged at ``reasoning_effort`` (``off``, ``on``,
+    ``low``, ``medium``, ``high`` or ``xhigh``), by default the setting the adapter was trained
+    at when Actuator recorded it; the Verdict warns when the two differ. ``rollout_runner``
+    replaces Actuator's rollout runner (no server is started and no adapter loaded for it).
+    ``base_rollouts`` and ``candidate_rollouts`` (with ``effort_frontier_arms``) judge rollouts
+    already made, and nothing is run.
+    """
+    if harness is not None:
+        unread = [
+            name
+            for name, value in (
+                ("evals", evals),
+                ("device", device),
+                ("dtype", dtype),
+                ("batch_size", batch_size),
+            )
+            if value is not None
+        ]
+        if unread:
+            from actuator.errors import ActuatorRefusal
+
+            raise ActuatorRefusal(
+                f"{', '.join(unread)} {'is' if len(unread) == 1 else 'are'} not read with "
+                "harness=NAME: the tasks are data=harbor:<owner/repo> (or a local task folder), "
+                "and the models are served to the harness. Leave "
+                f"{'it' if len(unread) == 1 else 'them'} out. Nothing was judged."
+            )
+        return _evaluate_harness_sdk(
+            model=model,
+            data=data,
+            against=against,
+            out=out,
+            strict_gate=strict_gate,
+            harness=harness,
+            effort_frontier=effort_frontier,
+            k_attempts=k_attempts,
+            base_rollouts=base_rollouts,
+            candidate_rollouts=candidate_rollouts,
+            effort_frontier_arms=effort_frontier_arms,
+            rollout_runner=rollout_runner,
+            llm_url=llm_url,
+            harness_patch=harness_patch,
+            reasoning_effort=reasoning_effort,
+        )
+
+    if reasoning_effort is not None:
+        from actuator.errors import ActuatorRefusal
+
+        raise ActuatorRefusal(
+            "reasoning_effort goes with harness=NAME: it sets the reasoning setting harness "
+            "rollouts are judged at. Leave it out, or pass harness=NAME. Nothing was judged."
+        )
+
     from actuator.eval.judge import judge_model, measure_model
 
     if evals is None:
@@ -933,6 +1070,170 @@ def evaluate(
     )
 
 
+def _evaluate_harness_sdk(
+    *,
+    model: str | Path,
+    data: str | Path | None,
+    against: str | Path | None,
+    out: str | Path | None,
+    strict_gate: bool,
+    harness: str,
+    effort_frontier: str | bool | Mapping[str, Sequence[Any]] | None,
+    k_attempts: int,
+    base_rollouts: Sequence[Any] | None,
+    candidate_rollouts: Sequence[Any] | None,
+    effort_frontier_arms: Mapping[str, Sequence[Any]] | None,
+    rollout_runner: Any,
+    llm_url: str | None,
+    harness_patch: str | Path | None,
+    reasoning_effort: str | None = None,
+) -> Verdict:
+    from actuator.audit.shipgate import evaluate_harness_ship_gate
+    from actuator.errors import ActuatorRefusal
+    from actuator.eval.harness_verdict import evaluate_harness_verdict, read_trained_reasoning
+    from actuator.harness.contracts import reasoning_control, reasoning_setting
+
+    try:
+        asked_effort = reasoning_control(reasoning_effort)
+    except ValueError as exc:
+        raise ActuatorRefusal(f"reasoning_effort: {exc}. Nothing was judged.") from None
+    k = int(k_attempts)
+    if k < 1:
+        raise ActuatorRefusal(f"k_attempts must be 1 or more, got {k_attempts}. Nothing was judged.")
+    out_dir = Path(out).expanduser() if out is not None else None
+    if out_dir is not None and out_dir.exists() and (
+        not out_dir.is_dir() or any(out_dir.iterdir())
+    ):
+        raise ActuatorRefusal(
+            f"{out_dir} already holds files; harness evaluation writes into a new or empty "
+            "folder and never replaces an existing one. Pass a new out=. Nothing was judged."
+        )
+
+    if base_rollouts is not None or candidate_rollouts is not None:
+        # Rollouts already made: judged as handed in, nothing is run or served.
+        if base_rollouts is None or candidate_rollouts is None:
+            raise ActuatorRefusal(
+                "Judging rollouts already made needs both base_rollouts and candidate_rollouts. "
+                "Nothing was judged."
+            )
+        given = [
+            name
+            for name, value in (
+                ("rollout_runner", rollout_runner),
+                ("llm_url", llm_url),
+                ("data", data),
+                ("harness_patch", harness_patch),
+            )
+            if value is not None
+        ]
+        if given:
+            raise ActuatorRefusal(
+                f"{', '.join(given)} {'is' if len(given) == 1 else 'are'} not read when the "
+                "rollouts are handed in (base_rollouts and candidate_rollouts): nothing is run. "
+                "Leave them out, or leave the rollouts out to have Actuator run them. Nothing "
+                "was judged."
+            )
+        arms = dict(effort_frontier) if isinstance(effort_frontier, Mapping) else None
+        if effort_frontier_arms is not None:
+            arms = dict(effort_frontier_arms)
+        if arms is None and effort_frontier not in (None, False, "off"):
+            raise ActuatorRefusal(
+                f"effort_frontier={effort_frontier!r} with rollouts handed in needs the effort "
+                "arms' rollouts too: pass effort_frontier_arms={'base_low': [...], ...}. "
+                "Nothing was judged."
+            )
+        trained_reasoning = read_trained_reasoning(model) if Path(str(model)).exists() else None
+        report = evaluate_harness_verdict(
+            list(base_rollouts),
+            list(candidate_rollouts),
+            k_attempts=k,
+            effort_frontier_arms=arms,
+            trained_reasoning=trained_reasoning,
+            # Rollouts handed in were judged at a setting only the caller knows: the one it names.
+            evaluated_reasoning=reasoning_setting(asked_effort),
+        )
+        gate = evaluate_harness_ship_gate(report, strict=bool(strict_gate))
+        if out_dir is not None:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "harness_verdict.json").write_text(
+                json.dumps(report.to_dict(), indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+    else:
+        # Actuator runs the rollouts: the command line's path, which loads a run's adapter into
+        # the model server and refuses before spending what it cannot judge.
+        if effort_frontier_arms is not None or isinstance(effort_frontier, Mapping):
+            raise ActuatorRefusal(
+                "Effort arms' rollouts go with rollouts handed in (base_rollouts and "
+                "candidate_rollouts). To have Actuator run the effort comparison, pass "
+                "effort_frontier='full'. Nothing was judged."
+            )
+        if effort_frontier is None or effort_frontier is False:
+            frontier = "off"
+        elif effort_frontier is True:
+            frontier = "full"
+        else:
+            frontier = str(effort_frontier).strip().lower()
+        if frontier not in ("off", "full"):
+            raise ActuatorRefusal(
+                f"effort_frontier={effort_frontier!r} is not supported; pass 'off' or 'full' "
+                "(also judge both models at low and at high reasoning effort). Nothing was judged."
+            )
+        if data is None or not str(data).strip():
+            raise ActuatorRefusal(
+                "evaluate(..., harness=NAME) needs the tasks: data=harbor:<owner/repo> or a "
+                "local Harbor task folder. Nothing was judged."
+            )
+        if against is None or not str(against).strip():
+            raise ActuatorRefusal(
+                "evaluate(..., harness=NAME) judges the model against its original: pass "
+                "against=<the original model (a model folder or owner/name)>. Nothing was judged."
+            )
+        from actuator.eval.cli import judge_in_harness
+
+        created_tmp = out_dir is None
+        target = (
+            Path(tempfile.mkdtemp(prefix="actuator-harness-eval-"))
+            if created_tmp
+            else out_dir
+        )
+        try:
+            report, gate, _verdict_path, _label = judge_in_harness(
+                str(model),
+                against=str(against),
+                dataset=str(data),
+                harness=str(harness),
+                out=target,
+                k_attempts=k,
+                effort_frontier=frontier,
+                reasoning_effort=asked_effort,
+                llm_url=llm_url,
+                harness_patch=harness_patch,
+                strict_gate=bool(strict_gate),
+                bridge=rollout_runner,
+            )
+        except BaseException:
+            if created_tmp:
+                with contextlib.suppress(OSError):
+                    target.rmdir()
+            raise
+    payload = report.to_dict()
+    p_text = f"p={report.p_value:.4g}" if report.p_value is not None else "p=n/a"
+    summary = (
+        f"Harness ({harness}) {report.verdict}: avg@{report.k_attempts} "
+        f"{report.base_avg_at_k:.3f} -> {report.candidate_avg_at_k:.3f} "
+        f"(delta {report.delta_avg_at_k:+.3f}, {p_text})"
+        + (f". Warning: {report.reasoning_warning}" if report.reasoning_warning else "")
+    )
+    return Verdict(
+        status=report.verdict,
+        certified=bool(gate.certified),
+        blocks_export=bool(gate.blocks_export),
+        summary=summary,
+        raw={**payload, "ship_gate": gate.as_dict()},
+    )
+
+
 def export(
     artifact: str | Path,
     *,
@@ -948,6 +1249,9 @@ def export(
     mlx: bool = False,
     q_bits: int | None = None,
     adapter: bool = False,
+    bundle: bool = False,
+    harness_patch: bool = False,
+    acl_scope: str | None = None,
     no_judge: bool = False,
     export_anyway: bool = False,
     converter: str | None = None,
@@ -979,7 +1283,7 @@ def export(
     dwq_cache_targets: bool | None = None,
     verbose: bool = False,
 ) -> ExportResult:
-    """Export a trained model directory (or Hub ID) to GGUF/Ollama, merged 16-bit, vLLM, MLX, torchao, or LoRA adapter."""
+    """Export a trained model directory (or Hub ID) to GGUF/Ollama, merged 16-bit, vLLM, MLX, torchao, LoRA adapter, coupled delivery bundle, or harness patch."""
     from actuator.cli import artifact as artifact_cli
 
     gguf_enabled = bool(gguf)
@@ -994,7 +1298,11 @@ def export(
         torchao_arg = torchao
 
     fmt = (
-        "gguf"
+        "harness_patch"
+        if harness_patch
+        else "bundle"
+        if bundle
+        else "gguf"
         if gguf_enabled
         else "merged"
         if merged
@@ -1008,7 +1316,9 @@ def export(
         if adapter
         else "gguf"
     )
-    if not any((gguf_enabled, merged, torchao_arg is not None, bool(vllm), mlx, adapter)):
+    if not any(
+        (gguf_enabled, merged, torchao_arg is not None, bool(vllm), mlx, adapter, bundle, harness_patch)
+    ):
         gguf_enabled = True
 
     ns = argparse.Namespace(
@@ -1019,6 +1329,9 @@ def export(
         vllm=vllm,
         mlx=mlx,
         adapter=adapter,
+        bundle=bundle,
+        harness_patch=harness_patch,
+        acl_scope=acl_scope,
         quant=effective_quant,
         imatrix=imatrix,
         ollama=ollama,
@@ -1240,11 +1553,39 @@ def run_pipeline(
     eval_data: str | Path | None = None,
     export_anyway: bool = False,
     dry_run: bool = False,
+    overwrite: bool = False,
     resume: bool = False,
     allow_hub: bool | None = None,
-) -> dict[str, Any]:
-    """Validate and execute a strictly linear ``PipelineRecipe`` (path, catalog ID, or mapping)."""
-    from actuator.recipes import sequence
+    verbose: bool = False,
+) -> Any:
+    """Validate and execute a linear ``stages:`` or multi-step ``steps:`` pipeline recipe."""
+    from actuator.recipes import pipeline as pipeline_mod
+    from actuator.recipes import sequence, stages
+
+    if isinstance(recipe, stages.PipelineRecipe):
+        target_recipe = (
+            recipe.model_copy(update={"model": str(model)}) if model is not None else recipe
+        )
+        return pipeline_mod.run_pipeline(
+            target_recipe,
+            out_dir=out,
+            overwrite=overwrite,
+            dry_run=dry_run,
+            verbose=verbose,
+        )
+
+    if isinstance(recipe, Mapping) and stages.is_pipeline_document(recipe):
+        payload = dict(recipe)
+        if model is not None:
+            payload["model"] = str(model)
+        parsed_steps = stages.parse_pipeline_recipe(payload)
+        return pipeline_mod.run_pipeline(
+            parsed_steps,
+            out_dir=out,
+            overwrite=overwrite,
+            dry_run=dry_run,
+            verbose=verbose,
+        )
 
     resolved_recipe: Any = recipe
     if isinstance(recipe, (str, Path)):
@@ -1253,6 +1594,44 @@ def run_pipeline(
             from actuator.recipes.catalog import fetch_catalog
 
             resolved_recipe = fetch_catalog(str(recipe))
+        else:
+            resolved_recipe = candidate
+
+        if isinstance(resolved_recipe, Path) and resolved_recipe.is_file():
+            import tomllib
+
+            import yaml
+
+            doc: Any = None
+            try:
+                raw_text = resolved_recipe.read_text(encoding="utf-8")
+                doc = (
+                    tomllib.loads(raw_text)
+                    if resolved_recipe.suffix.lower() == ".toml"
+                    else yaml.safe_load(raw_text)
+                )
+            except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError):
+                doc = None
+            if isinstance(doc, Mapping) and stages.is_pipeline_document(doc):
+                if model is not None:
+                    parsed_steps = stages.parse_pipeline_recipe(
+                        {**dict(doc), "model": str(model)},
+                        source=str(resolved_recipe),
+                    )
+                    return pipeline_mod.run_pipeline(
+                        parsed_steps,
+                        out_dir=out,
+                        overwrite=overwrite,
+                        dry_run=dry_run,
+                        verbose=verbose,
+                    )
+                return pipeline_mod.run_pipeline(
+                    resolved_recipe,
+                    out_dir=out,
+                    overwrite=overwrite,
+                    dry_run=dry_run,
+                    verbose=verbose,
+                )
 
     return sequence.run_pipeline_recipe(
         resolved_recipe,
@@ -1262,18 +1641,111 @@ def run_pipeline(
         eval_override=str(eval_data) if eval_data is not None else None,
         export_anyway=export_anyway,
         dry_run=dry_run,
+        overwrite=overwrite,
         resume=resume,
         allow_hub=(not dry_run) if allow_hub is None else allow_hub,
     )
 
 
 def merge(
-    config: str | Path,
+    config: str | Path | None = None,
     *,
     out: str | Path,
     data: str | Path | None = None,
+    mode: str | None = None,
+    adapters: Sequence[str | Path] | None = None,
+    weights: Sequence[float] | float | None = None,
+    method: str = "cat",
+    svd_rank: int | None = None,
+    target_acl_scope: str | None = None,
+    max_lora_rank: int | None = None,
+    allow_rslora_rescale: bool = False,
 ) -> RunResult:
-    """Merge checkpoints using a mergekit YAML config and judge against every parent."""
+    """Merge checkpoints via mergekit YAML, or compose LoRA adapters (``lora_soup`` / ``super_adapter``)."""
+    out_path = Path(out)
+    resolved_mode = (mode.strip().lower() if isinstance(mode, str) and mode.strip() else None)
+    if resolved_mode is None and adapters is not None:
+        resolved_mode = "lora_soup"
+
+    if resolved_mode in ("lora_soup", "super_adapter"):
+        from actuator.doors.adapters import compose_lora_soup, compose_super_adapter
+        from actuator.errors import ActuatorRefusal
+
+        if not adapters:
+            raise ActuatorRefusal(
+                f"merge(mode={resolved_mode!r}) requires a non-empty sequence of adapter paths."
+            )
+        adapter_list = [Path(a) for a in adapters]
+        if resolved_mode == "lora_soup":
+            if weights is None:
+                weight_list = [1.0 / len(adapter_list)] * len(adapter_list)
+            elif isinstance(weights, (int, float)):
+                weight_list = [float(weights)] * len(adapter_list)
+            else:
+                weight_list = [float(w) for w in weights]
+            if method not in ("cat", "svd"):
+                raise ActuatorRefusal(
+                    f"merge(mode='lora_soup') method must be 'cat' or 'svd', got {method!r}."
+                )
+            manifest = compose_lora_soup(
+                adapter_list,
+                weights=weight_list,
+                out_dir=out_path,
+                method=method,  # type: ignore[arg-type]
+                svd_rank=svd_rank,
+                target_acl_scope=target_acl_scope,
+                max_lora_rank=max_lora_rank,
+                allow_rslora_rescale=allow_rslora_rescale,
+            )
+        else:
+            if weights is None:
+                uniform_weight = 0.5
+            elif isinstance(weights, (int, float)):
+                uniform_weight = float(weights)
+            else:
+                seq = [float(w) for w in weights]
+                if not seq:
+                    uniform_weight = 0.5
+                elif all(abs(w - seq[0]) <= 1e-9 for w in seq):
+                    uniform_weight = seq[0]
+                else:
+                    raise ActuatorRefusal(
+                        "merge(mode='super_adapter') applies one uniform weight across adapters; "
+                        "pass a single float weight or use mode='lora_soup' for per-adapter weights."
+                    )
+            manifest = compose_super_adapter(
+                adapter_list,
+                weight=uniform_weight,
+                out_dir=out_path,
+                target_acl_scope=target_acl_scope,
+                max_lora_rank=max_lora_rank,
+                allow_rslora_rescale=allow_rslora_rescale,
+            )
+        summary = (
+            f"Composed {len(adapter_list)} adapters via {resolved_mode} "
+            f"(effective_rank={manifest.get('effective_rank')}, acl_scope={manifest.get('acl_scope')})."
+        )
+        return RunResult(
+            out_dir=out_path,
+            exit_code=0,
+            verdict=Verdict(status="not_evaluated", summary=summary, raw=manifest),
+            artifact=out_path,
+            receipt=manifest,
+        )
+
+    if resolved_mode not in (None, "mergekit"):
+        from actuator.errors import ActuatorRefusal
+
+        raise ActuatorRefusal(
+            f"merge(mode={mode!r}) is not supported; use None/'mergekit', 'lora_soup', or 'super_adapter'."
+        )
+    if config is None:
+        from actuator.errors import ActuatorRefusal
+
+        raise ActuatorRefusal(
+            "merge() requires a mergekit YAML config path, or mode='lora_soup'|'super_adapter' with adapters=[...]."
+        )
+
     from actuator.doors import merge_cli
 
     ns = argparse.Namespace(
@@ -1282,7 +1754,6 @@ def merge(
         data=str(data) if data is not None else None,
     )
     code = merge_cli.run(ns)
-    out_path = Path(out)
     receipt = _read_receipt_safe(out_path / "against-1") or _read_receipt_safe(out_path)
     return RunResult(
         out_dir=out_path,
@@ -1474,6 +1945,46 @@ def _traits_from_model_arg(model_arg: Any, *, allow_hub: bool, compat: Any) -> d
 
 
 _CHAIN_KWARGS = frozenset({"model_traits", "host_kind", "allow_custom_runtime", "context"})
+_HARNESS_COMPAT_KWARGS = frozenset(
+    {"hardware", "strict_unshipped", "has_reflection_lm", "check_task_sets"}
+)
+
+
+def _validate_sequence_kwargs(kwargs: Mapping[str, Any]) -> dict[str, Any]:
+    """Translate harness-style ``hardware=...`` kwargs into ``validate_sequence`` kwargs."""
+    call_kw = dict(kwargs)
+    hw = call_kw.pop("hardware", None)
+    for harness_only in ("strict_unshipped", "has_reflection_lm", "check_task_sets"):
+        call_kw.pop(harness_only, None)
+    if hw is not None and "machine" not in call_kw:
+        from actuator.recipes.hardware import Machine
+
+        if isinstance(hw, Machine):
+            call_kw["machine"] = hw
+        elif isinstance(hw, Mapping):
+            kind = str(hw.get("kind") or hw.get("device") or "cpu").strip().lower()
+            if kind == "gpu":
+                kind = "cuda"
+            raw_cc = (
+                hw.get("compute_capability")
+                if hw.get("compute_capability") is not None
+                else hw.get("sm")
+            )
+            cc: tuple[int, int] | None = None
+            if isinstance(raw_cc, (tuple, list)) and len(raw_cc) == 2:
+                cc = (int(raw_cc[0]), int(raw_cc[1]))
+            elif isinstance(raw_cc, int) and not isinstance(raw_cc, bool):
+                cc = (raw_cc // 10, raw_cc % 10) if raw_cc >= 10 else (raw_cc, 0)
+            gpu_count = int(
+                hw.get("gpu_count")
+                or hw.get("gpus")
+                or hw.get("num_gpus")
+                or (1 if kind == "cuda" else 0)
+            )
+            gpu_ids = tuple(f"GPU-{i}" for i in range(gpu_count)) if kind == "cuda" else ()
+            caps = tuple(cc for _ in range(gpu_count)) if kind == "cuda" else ()
+            call_kw["machine"] = Machine(kind=kind, gpu_ids=gpu_ids, card_compute_cap=caps)
+    return call_kw
 
 
 def check_compatibility(
@@ -1482,7 +1993,7 @@ def check_compatibility(
 ) -> Any:
     """Validate a transform chain, block name, catalog/file recipe, pipeline, or export request."""
     from actuator.errors import ActuatorRefusal
-    from actuator.recipes import compat, sequence
+    from actuator.recipes import compat, sequence, stages
 
     if target is None and "format" in kwargs:
         fn = getattr(compat, "validate_export_compatibility", None)
@@ -1491,6 +2002,23 @@ def check_compatibility(
             call_kw.pop("allow_hub", None)
             return fn(**call_kw)
         raise TypeError("validate_export_compatibility is unavailable on this compat module.")
+    if isinstance(target, stages.PipelineRecipe) or (
+        isinstance(target, Mapping) and stages.is_pipeline_document(target)
+    ):
+        return compat.check_compatibility(target, **kwargs)
+    if isinstance(target, sequence.PipelineRecipe) or (
+        isinstance(target, Mapping) and sequence.is_pipeline_document(target)
+    ):
+        return compat.validate_sequence(
+            sequence.load_pipeline_recipe(target),
+            **_validate_sequence_kwargs(kwargs),
+        )
+    if (
+        target is not None
+        and not isinstance(target, (str, Path))
+        and any(k in kwargs for k in _HARNESS_COMPAT_KWARGS)
+    ):
+        return compat.check_compatibility(target, **kwargs)
     if isinstance(target, Sequence) and not isinstance(target, (str, bytes)):
         fn = getattr(compat, "validate_transform_chain", None)
         if fn is not None:
@@ -1573,16 +2101,17 @@ def check_compatibility(
                 f"Recipe file {recipe_path} did not parse to a YAML/TOML mapping."
             )
         if sequence.is_pipeline_document(doc):
-            return compat.validate_sequence(sequence.load_pipeline_recipe(doc), **kwargs)
+            return compat.validate_sequence(
+                sequence.load_pipeline_recipe(doc),
+                **_validate_sequence_kwargs(kwargs),
+            )
+        if stages.is_pipeline_document(doc) or any(k in kwargs for k in _HARNESS_COMPAT_KWARGS):
+            return compat.check_compatibility(doc, **kwargs)
         call_kw = dict(kwargs)
         call_kw.pop("allow_hub", None)
         return compat.validate_recipe_compatibility(doc, **call_kw)
 
     if target is not None:
-        if isinstance(target, sequence.PipelineRecipe) or (
-            isinstance(target, Mapping) and sequence.is_pipeline_document(target)
-        ):
-            return compat.validate_sequence(sequence.load_pipeline_recipe(target), **kwargs)
         fn = getattr(compat, "validate_recipe_compatibility", None)
         if fn is not None:
             call_kw = dict(kwargs)
@@ -1608,6 +2137,10 @@ def __getattr__(name: str) -> Any:
         from actuator.adapters.inference import long_context
 
         return getattr(long_context, name)
+    if name in ("EpisodicChatSession", "EpisodicMemory", "MemoryRecord"):
+        from actuator.adapters.inference import episodic_memory
+
+        return getattr(episodic_memory, name)
     if name in ("patch_chunked_moe_mlp", "unpatch_chunked_moe_mlp"):
         from actuator.adapters.trl.fastpath import moe
 
@@ -1616,6 +2149,10 @@ def __getattr__(name: str) -> Any:
         from actuator.eval.providers import detect_local_clis
 
         return detect_local_clis
+    if name == "parse_pipeline_recipe":
+        from actuator.recipes.stages import parse_pipeline_recipe
+
+        return parse_pipeline_recipe
     if name == "eval":
         return evaluate
     if name == "__version__":

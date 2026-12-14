@@ -8,7 +8,7 @@
 
 import { pipelineRoot } from "./compress";
 import { formatBytes, lastPart } from "./strings";
-import type { ConvertKernels, ConvertWhere, Counts, Ended, JobSummary, Progress, RefusalRecord } from "./types";
+import type { ArtifactKind, ConvertKernels, ConvertWhere, Counts, Ended, JobSummary, Progress, RefusalRecord } from "./types";
 
 export type Tone = "good" | "warn" | "bad" | "neutral" | "live";
 
@@ -31,6 +31,10 @@ export interface RunReading {
   hasModel: boolean;
   /** Its model may be exported: kept, and not a conversion its checks held back. */
   canExport: boolean;
+  /** A verified harness patch or co-optimized bundle was kept and can be inspected in Export. */
+  hasHarnessArtifact: boolean;
+  /** Deliverable kind kept by this run (`model`, `harness_patch`, or `bundle`). */
+  artifactKind: ArtifactKind | null;
   /** Stop and Keep applies: a training run that is running, has trained its first step (before
    * then there is nothing to keep, and the server refuses it) and has not been asked to stop. */
   canStop: boolean;
@@ -170,6 +174,14 @@ export function convertWhereWords(at: ConvertWhere | null | undefined): string |
   return `in stage ${at.stage_index}${of}${at.fraction != null ? `, ${Math.floor(at.fraction * 100)}% of the way` : ""}`;
 }
 
+/** An agent-harness run's verdict (its record's `harness_verdict`, which the server reads as
+ * `better`, `same`, `worse` or `indeterminate`), said of the agent on its held-back tasks. */
+const HARNESS_OUTCOMES: Record<string, { headline: string; word: string; tone: Tone }> = {
+  better: { headline: "The agent got better at your tasks", word: "Better", tone: "good" },
+  same: { headline: "The same as before on your tasks", word: "Same", tone: "neutral" },
+  worse: { headline: "The agent got worse at your tasks", word: "Worse", tone: "bad" },
+  indeterminate: { headline: "Can't tell yet whether it helped", word: "Can't tell", tone: "neutral" },
+};
 /** The phases a run goes through (the server's `phases.jsonl` names), in plain words. */
 export const PHASE_WORDS: Record<string, string> = {
   download: "Getting the model",
@@ -180,6 +192,25 @@ export const PHASE_WORDS: Record<string, string> = {
   export: "Exporting",
   // A refusal removal's tries (the server derives it from the tries the run logged).
   search: "Trying settings",
+  verifier_hygiene: "Checking each task's checker",
+  qualify: "Choosing practice and held-back tasks",
+  qualify_tasks: "Choosing practice and held-back tasks",
+  optimize_harness: "Improving the harness",
+  harness_refine: "Improving the harness",
+  harness_adapter: "Training the model in the harness",
+  coopt: "Improving the harness and the model in turns, then the model alone to compare",
+  lora_soup: "Combining adapters",
+  super_adapter: "Combining adapters for each harness",
+  eval_harness: "Scoring on held-back tasks",
+  evaluate: "Scoring on held-back tasks",
+  bundle: "Saving the result",
+  export_bundle: "Saving the result",
+  sft: "Supervised training",
+  dpo: "Preference training",
+  grpo: "Task reinforcement training",
+  kto: "Feedback training",
+  orpo: "Preference training",
+  distill: "Distilling from teacher",
 };
 
 /** A pipeline's stage (`01-export`, its `phases.jsonl` name) as the step it is. */
@@ -245,8 +276,13 @@ function plainWords(raw: string): string {
   return text ? text[0].toUpperCase() + text.slice(1) : raw;
 }
 
-export function outcomeWords(outcome: string): { headline: string; word: string; tone: Tone } {
-  return OUTCOMES[outcome] ?? { headline: plainWords(outcome), word: plainWords(outcome), tone: "neutral" };
+export function outcomeWords(outcome: string, harness = false): { headline: string; word: string; tone: Tone } {
+  return (harness ? HARNESS_OUTCOMES[outcome] : undefined) ?? OUTCOMES[outcome] ?? { headline: plainWords(outcome), word: plainWords(outcome), tone: "neutral" };
+}
+
+/** A run that is a pipeline of steps (an agent-harness run): its steps as the server lists them. */
+export function pipelineSteps(job: JobSummary): NonNullable<JobSummary["pipeline_steps"]> {
+  return Array.isArray(job.pipeline_steps) ? job.pipeline_steps : [];
 }
 
 export function readRun(job: JobSummary): RunReading {
@@ -260,6 +296,8 @@ export function readRun(job: JobSummary): RunReading {
     canResume: job.resumable === true && job.status === "finished",
     canPause: false,
     canExport: false,
+    hasHarnessArtifact: false,
+    artifactKind: null as ArtifactKind | null,
     stop: null,
     cancelling: false,
     stopping: null,
@@ -277,6 +315,8 @@ export function readRun(job: JobSummary): RunReading {
       tone: "live",
       progress: null,
       hasModel: false,
+      hasHarnessArtifact: false,
+      artifactKind: null,
       canStop: false,
       canResume: false,
       cancelling: true,
@@ -292,6 +332,8 @@ export function readRun(job: JobSummary): RunReading {
       tone: "live",
       progress: null,
       hasModel: false,
+      hasHarnessArtifact: false,
+      artifactKind: null,
       canStop: false,
       canResume: false,
     };
@@ -323,23 +365,33 @@ export function readRun(job: JobSummary): RunReading {
   }
   if (job.status === "running") {
     const { fraction, step, total_steps: total } = job.progress ?? {};
-    // A stop that came once every step was trained changes nothing: the run is judged and saved as usual.
+    const steps = pipelineSteps(job);
+    const hasCompletedStep = steps.some((s) => s.status === "ok" || Boolean(s.receipt_path));
+    // A pipeline (an agent-harness run) stops when the step it is on ends: the steps done are kept,
+    // and the ones after it do not run.
     const stopping = !job.stop_requested
       ? null
-      : typeof step === "number" && typeof total === "number" && step >= total
-        ? "finishing as usual: it had already trained every step"
-        : "stopping and keeping what it learned";
+      : steps.length > 0
+        ? "stopping when this step ends, keeping the steps done"
+        : typeof step === "number" && typeof total === "number" && step >= total
+          ? "finishing as usual: it had already trained every step"
+          : "stopping and keeping what it learned";
+    // A pipeline says the step it is on; a run that trains one model, that it is training.
+    const current = steps.find((s) => s.status === "running");
+    const doing = current ? PHASE_WORDS[current.kind] ?? plainWords(current.kind) : steps.length > 0 ? "Running" : "Training";
     return {
       ...base,
       phase: "running",
       ended: null,
       word: typeof fraction === "number" ? `${Math.floor(fraction * 100)}%` : "Running",
-      headline: stopping ? `${stopping[0].toUpperCase()}${stopping.slice(1)}` : "Training",
+      headline: stopping ? `${stopping[0].toUpperCase()}${stopping.slice(1)}` : doing,
       tone: "live",
       progress: job.progress ?? null,
       hasModel: false,
-      // Before its first step (getting the model, scoring the original) there is nothing to keep.
-      canStop: KEEP_KINDS.has(job.kind) && !job.stop_requested && !job.trains_to_end && typeof step === "number" && step >= 1,
+      hasHarnessArtifact: false,
+      artifactKind: null,
+      // Before its first step (or first completed pipeline step) there is nothing to keep.
+      canStop: KEEP_KINDS.has(job.kind) && !job.stop_requested && !job.trains_to_end && ((typeof step === "number" && step >= 1) || hasCompletedStep),
       canResume: false,
       stopping,
     };
@@ -349,11 +401,14 @@ export function readRun(job: JobSummary): RunReading {
   const kept = ended === "completed" || ended === "stopped";
   const hasModel = kept && job.model === true && !unverified;
   if (job.kind === "convert") return convertEnded(job, base, ended, hasModel);
-  const stop = ended === "stopped" ? stoppedEarly(job.stopped_at) : null;
+  const artifactKind: ArtifactKind | null = kept && !unverified ? (job.artifact_kind ?? (hasModel ? "model" : null)) : null;
+  const hasHarnessArtifact = kept && !unverified && (artifactKind === "harness_patch" || artifactKind === "bundle");
+  const steps = pipelineSteps(job);
+  const stop = ended === "stopped" ? (steps.length > 0 ? stoppedAfterSteps(steps) : stoppedEarly(job.stopped_at)) : null;
   // A verdict speaks for a run that kept a model; an ending that kept nothing speaks for itself;
   // a run that began and then failed says where it stopped.
   const words = outcome && (kept || unverified)
-    ? outcomeWords(outcome)
+    ? outcomeWords(outcome, Boolean(job.harness_verdict))
     : ended === "failed" && job.stopped_at
       ? { ...ENDINGS.failed, headline: failedWhere(job.stopped_at) }
       : ended === "stopped" && !stop
@@ -374,6 +429,8 @@ export function readRun(job: JobSummary): RunReading {
     progress: null,
     hasModel,
     canExport: hasModel,
+    hasHarnessArtifact,
+    artifactKind,
     canStop: false,
     stop,
     reason: ended === "failed" && job.exit_code === KILLED ? "The system ended it, most often because the computer ran out of memory." : null,
@@ -456,6 +513,12 @@ function stoppedEarly(at: JobSummary["stopped_at"] | undefined): string | null {
   if (!at || typeof at.step !== "number") return "stopped before its last step";
   if (typeof at.total_steps !== "number") return `stopped at step ${at.step}`;
   return at.step < at.total_steps ? `stopped at step ${at.step} of ${at.total_steps}` : null;
+}
+
+/** "stopped after 3 of 5 steps" for a pipeline stopped at a step's end; null where every step ran. */
+function stoppedAfterSteps(steps: NonNullable<JobSummary["pipeline_steps"]>): string | null {
+  const done = steps.filter((s) => s.status === "ok").length;
+  return done < steps.length ? `stopped after ${done} of ${steps.length} steps` : null;
 }
 
 /** "Failed at step 30 of 100", or the phase it was in where it logged no step. */

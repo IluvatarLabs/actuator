@@ -1,0 +1,139 @@
+# Train the Model in the Harness on One 24 GB NVIDIA Card (Pi, 4-bit)
+# Trains an adapter for Qwen3-4B, loaded in 4 bits, by letting it work through tasks inside the Pi
+# harness. One 24 GB NVIDIA card takes turns serving the model and training it, and the run ends
+# with a Verdict on tasks held back from training.
+#
+# Tasks: harness-hub/termgrade-train-harbor (Apache-2.0), pinned to one revision: 904 terminal
+# tasks on one public image, each with a reference solution and each declaring no internet
+# access. Some still try to download packages while they start; verifier hygiene finds those
+# and sets them aside before any model runs. The dataset card asks that the repository (it
+# holds the hidden tests and reference solutions) be kept private, so it may become
+# unavailable; if it does, point the dataset lines at another Harbor task set that runs offline.
+#
+# Install extras:
+#   pip install "actuator-train[cuda,rl,harness]"
+# Run:
+#   actuator run recipes/catalog/harness/harness-adapter-local-1gpu.yaml
+
+run:
+  id: harness-adapter-local-1gpu
+  seed: 42
+
+model: Qwen/Qwen3-4B
+harness: pi
+# Exact harness releases installed into the task image before rollouts.
+harness_versions:
+  pi: "0.85.1"
+acl_scope: org
+
+steps:
+  - id: hygiene
+    kind: verifier_hygiene
+    config:
+      dataset: harbor:harness-hub/termgrade-train-harbor@151205e3714d8d1cec6b7d5770d344853e11d7aa
+      sandbox: docker
+      timeout_sec: 120
+
+  - id: qualify
+    kind: qualify
+    inputs:
+      quarantine:
+        from_step: hygiene
+        artifact: quarantine_report
+    config:
+      dataset: harbor:harness-hub/termgrade-train-harbor@151205e3714d8d1cec6b7d5770d344853e11d7aa
+      harness: pi
+      k_attempts: 4
+      train_fraction: 0.6
+      dev_fraction: 0.2
+      test_fraction: 0.2
+      sandbox: docker
+
+  - id: train_adapter
+    kind: harness_adapter
+    inputs:
+      split:
+        from_step: qualify
+        artifact: qualified_split
+    config:
+      harness: pi
+      sandbox: docker
+      execution_mode: sleep_wake_1gpu
+      vllm_sleep_level: 1
+      max_concurrent_containers: 4
+      efficiency_weight: 0.1
+      token_weight_mode: uniform
+      guard: true
+    recipe:
+      quantization: nf4
+      lora:
+        r: 16
+        alpha: 16
+        dropout: 0.0
+        targets: all-linear
+      transform:
+        kind: grpo
+        environment: harbor:harness-hub/termgrade-train-harbor@151205e3714d8d1cec6b7d5770d344853e11d7aa
+      budget:
+        steps: 100
+      training:
+        engine: actuator
+        learning_rate: 5e-6
+        beta: 0.02
+        lr_scheduler_type: cosine
+        warmup_ratio: 0.05
+        weight_decay: 0.01
+        max_length: 16384
+        enable_thinking: false
+        per_device_train_batch_size: 1
+        gradient_accumulation_steps: 4
+        optim: paged_adamw_8bit
+        gradient_checkpointing: true
+        use_liger_kernel: true
+        use_vllm: true
+        vllm_mode: server
+        expandable_segments: true
+        save_steps: 25
+        save_total_limit: 2
+      trainer_args:
+        num_generations: 4
+      eval:
+        mode: none
+        strict_gate: false
+      control:
+        safety:
+          nan_guard: true
+          zclip: true
+      export:
+        format: adapter
+
+  - id: eval_harness
+    kind: eval_harness
+    inputs:
+      split:
+        from_step: qualify
+        artifact: qualified_split
+      adapter:
+        from_step: train_adapter
+        artifact: adapter
+    config:
+      harness: pi
+      k_attempts: 3
+      sandbox: docker
+      effort_frontier: off
+
+  - id: bundle
+    kind: bundle
+    inputs:
+      adapter:
+        from_step: train_adapter
+        artifact: adapter
+      verdict:
+        from_step: eval_harness
+        artifact: verdict
+    config:
+      format: bundle
+      include_verifiers_manifest: true
+
+deliver: bundle
+report: runs/harness-adapter-local-1gpu/

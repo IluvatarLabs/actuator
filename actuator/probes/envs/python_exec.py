@@ -53,7 +53,8 @@ value nested more than :data:`_MAX_DEPTH` deep fails its test. As root the child
 to the unprivileged account 65534 (``nobody``), because the process limit does not bind root. If
 any of this cannot be had, the run is refused before anything is spent, not scored. On Windows
 only the wall-clock limit applies. Everywhere: an empty temporary folder, and no environment
-variables but ``PATH`` and :data:`_ONE_THREAD`.
+variables but ``PATH``, :data:`_ONE_THREAD`, ``PYTHONDONTWRITEBYTECODE`` and ``PYTHONNOUSERSITE``
+(:func:`actuator.probes.integrity.isolated_python_env`).
 
 **Docker isolation by default when available (``isolation="auto"``).** By default,
 ``env:python-exec`` probes once whether the ``docker`` binary, a reachable Docker daemon, and the
@@ -108,7 +109,9 @@ from actuator.probes.envs.base import (
     RolloutEnvironment,
     completion_text,
     extract_fenced_block,
+    given_reference,
     strip_think_block,
+    task_row,
 )
 
 __all__ = [
@@ -1513,6 +1516,8 @@ def _docker_command(
 ) -> list[str]:
     """Isolated ``docker run`` invocation: no network, read-only rootfs, no host mounts, dropped
     capabilities, unprivileged UID/GID, bounded PIDs/memory/tmpfs."""
+    from actuator.probes.integrity import isolated_python_argv
+
     mem = f"{max(64, int(memory_mb))}m"
     return [
         docker_bin,
@@ -1541,12 +1546,11 @@ def _docker_command(
         "HOME=/tmp",
         "--env",
         "TMPDIR=/tmp",
+        "--env=PYTHONDONTWRITEBYTECODE=1",
+        "--env=PYTHONNOUSERSITE=1",
         *(f"--env={key}={value}" for key, value in _ONE_THREAD.items()),
         image,
-        "python3",
-        "-I",
-        "-c",
-        _RUNNER,
+        *isolated_python_argv("python3", "-c", _RUNNER),
     ]
 
 
@@ -1772,6 +1776,8 @@ def run_python_tests(
         }
     ).encode("utf-8")
 
+    from actuator.probes.integrity import isolated_python_argv, isolated_python_env
+
     posix = os.name == "posix"
     if mode == "docker":
         container_name = f"actuator-pyexec-{uuid.uuid4().hex[:16]}"
@@ -1781,6 +1787,7 @@ def run_python_tests(
             job_bytes,
             timeout=row_timeout + _DOCKER_TIMEOUT_SLACK,
             max_stdout_bytes=_RESULT_BYTES + 4096,
+            env=isolated_python_env(),
             posix=posix,
             docker_cleanup=(docker_bin, container_name),
         )
@@ -1810,13 +1817,14 @@ def run_python_tests(
                     os.chown(workdir, _ACCOUNT, _ACCOUNT)
                 except OSError as exc:
                     raise _refusal(f"REFUSE root {exc}") from None
+            child_env = isolated_python_env({"PATH": os.environ.get("PATH", ""), **_ONE_THREAD})
             raw_out, raw_err, timed_out, overflow, returncode = _run_bounded(
-                [sys.executable, "-I", "-c", _RUNNER],
+                isolated_python_argv(sys.executable, "-c", _RUNNER),
                 job_bytes,
                 timeout=row_timeout + _LOCAL_TIMEOUT_SLACK,
                 max_stdout_bytes=64 * 1024,
                 cwd=workdir,
-                env={"PATH": os.environ.get("PATH", ""), **_ONE_THREAD},
+                env=child_env,
                 posix=posix,
             )
             if timed_out:
@@ -2792,3 +2800,11 @@ class PythonExecEnvironment(RolloutEnvironment):
             docker_image=image or None,
         )
         return max(0.0, min(1.0, outcome.pass_rate))
+
+    def reference(self, task: EnvironmentTask | Mapping[str, Any]) -> str | None:
+        """Only a complete solution the task carries (:func:`given_reference`), in the fenced
+        ``python`` block this environment asks for: its ``answer`` holds its tests."""
+        given = given_reference(task_row(task))
+        if given is None or "```" in given:
+            return given
+        return f"```python\n{given.strip()}\n```"

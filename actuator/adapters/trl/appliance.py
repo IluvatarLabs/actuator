@@ -26,15 +26,19 @@ processes is unverified.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import functools
 import importlib.util
 import json
 import logging
+import math
 import os
 import re
 import shutil
 import tempfile
 import traceback
+import types
+import typing
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
@@ -50,9 +54,11 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "CHECKPOINTS_DIR",
     "QAT_SCHEMES",
+    "VLM_SUPPORTED_KINDS",
     "as_written",
     "beginning_of_text",
     "build_trainer",
+    "coerce_dataclass_scalars",
     "discard_scratch",
     "experts_held",
     "frames_as_chat",
@@ -60,9 +66,13 @@ __all__ = [
     "gather_sharded",
     "generate_with",
     "has_chat_template",
+    "has_image_columns",
+    "heldout_bits_per_byte",
+    "is_vlm_config",
     "load_dataset_for",
     "passthrough_problem",
     "reads_thinking",
+    "resolve_vlm_loaders",
     "run_single_process",
     "saved_dir",
     "template_frame",
@@ -77,6 +87,9 @@ __all__ = [
 CHECKPOINTS_DIR = "checkpoints"
 """Where a run with ``training.save_steps`` keeps its checkpoints, inside its run directory;
 ``actuator resume`` reads the last one there."""
+
+VLM_SUPPORTED_KINDS = frozenset({"sft", "dpo", "kto", "grpo"})
+"""Training kinds supported on multimodal image-carrying datasets via TRL's vision trainers."""
 
 MAX_NEW_TOKENS = 24
 """Decoding length for probe scoring. Part of the reference cache key, because scores are
@@ -119,6 +132,151 @@ model when training starts (5.15.1 ``trainer.py:1391-1392``, ``integrations/lige
 same way, so the forward it patches is kept (its ``dpo_trainer.py:913-928``); Axolotl, on TRL
 1.14.1, passes ``dpo_use_liger_kernel`` straight to ``DPOConfig.use_liger_kernel``
 (``core/trainers/dpo/__init__.py:41-42``)."""
+
+
+_SCI_FLOAT_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)[eE][+-]?\d+$")
+_PLAIN_FLOAT_RE = re.compile(r"^[+-]?(?:\d+\.\d*|\.\d+)$")
+_PLAIN_INT_RE = re.compile(r"^[+-]?\d+$")
+
+
+def _split_top_level(text: str, sep: str) -> list[str]:
+    """Split ``text`` on ``sep`` outside bracketed generic arguments."""
+    parts: list[str] = []
+    depth = 0
+    start = 0
+    for idx, ch in enumerate(text):
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth = max(0, depth - 1)
+        elif ch == sep and depth == 0:
+            parts.append(text[start:idx].strip())
+            start = idx + 1
+    parts.append(text[start:].strip())
+    return parts
+
+
+def _parse_scalar_annotation_str(raw: str) -> tuple[bool, bool]:
+    """Parse a stringified scalar type annotation into ``(allows_float, allows_int)``."""
+    text = raw.strip()
+    if not text:
+        return False, False
+    if "|" in text:
+        parts = _split_top_level(text, "|")
+        if len(parts) > 1:
+            allows_float = False
+            allows_int = False
+            for part in parts:
+                f, i = _parse_scalar_annotation_str(part)
+                allows_float = allows_float or f
+                allows_int = allows_int or i
+            return allows_float, allows_int
+    for prefix in ("Annotated[", "typing.Annotated["):
+        if text.startswith(prefix) and text.endswith("]"):
+            inner = text[len(prefix) : -1]
+            return _parse_scalar_annotation_str(_split_top_level(inner, ",")[0])
+    for prefix in ("Optional[", "typing.Optional["):
+        if text.startswith(prefix) and text.endswith("]"):
+            return _parse_scalar_annotation_str(text[len(prefix) : -1])
+    for prefix in ("Union[", "typing.Union["):
+        if text.startswith(prefix) and text.endswith("]"):
+            allows_float = False
+            allows_int = False
+            for part in _split_top_level(text[len(prefix) : -1], ","):
+                f, i = _parse_scalar_annotation_str(part)
+                allows_float = allows_float or f
+                allows_int = allows_int or i
+            return allows_float, allows_int
+    if text == "float":
+        return True, False
+    if text == "int":
+        return False, True
+    return False, False
+
+
+def _allowed_numeric_types(annotation: Any) -> tuple[bool, bool]:
+    """Return ``(allows_float, allows_int)`` for a field type annotation.
+
+    Never treats ``bool`` (a subclass of ``int``) or ``Any`` as numeric.
+    """
+    if annotation is None or annotation is Any or annotation is bool:
+        return False, False
+    if isinstance(annotation, str):
+        return _parse_scalar_annotation_str(annotation)
+    if annotation is float:
+        return True, False
+    if annotation is int:
+        return False, True
+    origin = typing.get_origin(annotation)
+    if origin is typing.Annotated:
+        args = typing.get_args(annotation)
+        return _allowed_numeric_types(args[0]) if args else (False, False)
+    if origin in (typing.Union, types.UnionType):
+        allows_float = False
+        allows_int = False
+        for arg in typing.get_args(annotation):
+            f, i = _allowed_numeric_types(arg)
+            allows_float = allows_float or f
+            allows_int = allows_int or i
+        return allows_float, allows_int
+    return False, False
+
+
+def _resolve_field_hints(config_cls: type) -> dict[str, Any]:
+    """Resolve field type hints for ``config_cls`` with safe per-field fallback."""
+    try:
+        return typing.get_type_hints(config_cls)
+    except Exception:  # noqa: BLE001 - unrelated forward refs fall back to raw annotations
+        pass
+    hints: dict[str, Any] = {}
+    if dataclasses.is_dataclass(config_cls):
+        for field in dataclasses.fields(config_cls):
+            hints[field.name] = field.type
+    for base in reversed(config_cls.__mro__):
+        for name, ann in getattr(base, "__annotations__", {}).items():
+            hints.setdefault(name, ann)
+    return hints
+
+
+def coerce_dataclass_scalars(values: Mapping[str, Any], config_cls: type) -> dict[str, Any]:
+    """Coerce YAML-stringified numeric scalars (such as ``"1e-15"``) in ``values`` using
+    ``config_cls``'s declared field types.
+
+    PyYAML 1.1 parses bare scientific notation without a decimal point or plus sign (e.g.
+    ``adam_epsilon: 1e-15``) as ``str``. This helper converts numeric strings only when the
+    target field's resolved type allows ``float`` or ``int``, never touching ``str``-only or
+    ``bool`` fields (so e.g. ``run_name: "9021e5"`` stays ``str``).
+    """
+    if not values:
+        return {}
+    hints = _resolve_field_hints(config_cls)
+    coerced: dict[str, Any] = {}
+    for key, value in values.items():
+        if not isinstance(value, str) or key not in hints:
+            coerced[key] = value
+            continue
+        allows_float, allows_int = _allowed_numeric_types(hints[key])
+        if not (allows_float or allows_int):
+            coerced[key] = value
+            continue
+        stripped = value.strip()
+        converted: Any = value
+        if allows_float:
+            if _SCI_FLOAT_RE.match(stripped) or _PLAIN_FLOAT_RE.match(stripped):
+                parsed = float(stripped)
+                if math.isfinite(parsed):
+                    converted = parsed
+            elif _PLAIN_INT_RE.match(stripped):
+                converted = int(stripped) if allows_int else float(stripped)
+        elif allows_int:
+            if _PLAIN_INT_RE.match(stripped):
+                converted = int(stripped)
+            elif _SCI_FLOAT_RE.match(stripped):
+                parsed = float(stripped)
+                if math.isfinite(parsed) and parsed.is_integer():
+                    converted = int(parsed)
+        coerced[key] = converted
+    return coerced
 
 
 def _replay_spec(recipe: ApplianceRecipe | None) -> tuple[str, float, int] | None:
@@ -357,6 +515,11 @@ def _normalize_hub_dataset(recipe: ApplianceRecipe, dataset: Any) -> Any:
             dataset = dataset.rename_column("question", "prompt")
         return dataset
 
+    if kind == "self_distill":
+        if "prompt" not in cols and "question" in cols:
+            dataset = dataset.rename_column("question", "prompt")
+        return dataset
+
     return dataset
 
 
@@ -386,7 +549,8 @@ def load_dataset_for(recipe: ApplianceRecipe) -> Any:
     path = local_dataset_path(recipe.transform.dataset)
     if path is not None:
         rows = list(_read_file(recipe, path)[0])  # refuses a file with no rows
-        return _decoded(_thinking(recipe, _as_chat(recipe, _dataset(rows, recipe=recipe))))
+        ds = _thinking(recipe, _as_chat(recipe, _dataset(rows, recipe=recipe)))
+        return _decoded(_normalize_vlm_image_columns(ds, kind=recipe.transform.kind))
     from actuator.data.rows import load_hub
 
     ds = _as_chat(recipe, _normalize_hub_dataset(recipe, load_hub(recipe.transform.dataset)))
@@ -405,7 +569,7 @@ def load_dataset_for(recipe: ApplianceRecipe) -> Any:
                 ds = _dataset(mix_replay_dataset(list(ds), list(replay_src), ratio, seed=seed))
         else:
             ds = _dataset(mix_replay_dataset(list(ds), replay_src, ratio, seed=seed))
-    return _decoded(_thinking(recipe, ds))
+    return _decoded(_normalize_vlm_image_columns(_thinking(recipe, ds), kind=recipe.transform.kind))
 
 
 def _dataset(rows: list[Any], *, recipe: ApplianceRecipe | None = None) -> Any:
@@ -585,7 +749,7 @@ def trains_at_default(tokenizer: Any, template: Any, asked: bool) -> bool:
     )
 
 
-_FRAMED_KINDS = ("sft", "distill", "dpo", "kto", "orpo", "simpo", "grpo", "reward")
+_FRAMED_KINDS = ("sft", "distill", "dpo", "kto", "orpo", "simpo", "grpo", "reward", "self_distill")
 """Every training kind whose text-prompt rows :func:`frames_as_chat` frames as chat turns when the
 model has a chat template (and most prompts do not already carry that template's markup)."""
 
@@ -629,7 +793,9 @@ def _template(recipe: ApplianceRecipe, *, read_hub: bool = True) -> Any:
             if read_hub
             else _tokenizer(recipe, images=images, read_hub=False)
         )
-        _TEMPLATES[key] = tok.chat_template
+        _TEMPLATES[key] = getattr(tok, "chat_template", None) or getattr(
+            getattr(tok, "tokenizer", None), "chat_template", None
+        )
     return _TEMPLATES[key]
 
 
@@ -1308,7 +1474,8 @@ def dev_dataset_for(recipe: ApplianceRecipe) -> Any:
             f"training.select_best reached the trainer with no development rows beside "
             f"{recipe.transform.dataset}; flows.refuse_before_spending refuses that first"
         )
-    return _decoded(_thinking(recipe, _as_chat(recipe, _dataset(rows))))
+    ds = _thinking(recipe, _as_chat(recipe, _dataset(rows)))
+    return _decoded(_normalize_vlm_image_columns(ds, kind=recipe.transform.kind))
 
 
 def appliance_device(recipe: ApplianceRecipe) -> str:
@@ -1373,10 +1540,15 @@ def launched_processes(recipe: ApplianceRecipe) -> tuple[int, int]:
     from actuator.recipes.pipeline import FlowError
 
     try:
+        coerced_args = (
+            coerce_dataclass_scalars(recipe.trainer_args, TrainingArguments)
+            if recipe.trainer_args
+            else {}
+        )
         state = PartialState(
             cpu=appliance_device(recipe) == "cpu",
             timeout=timedelta(
-                seconds=recipe.trainer_args.get("ddp_timeout", TrainingArguments.ddp_timeout)
+                seconds=coerced_args.get("ddp_timeout", TrainingArguments.ddp_timeout)
             ),
         )
     except (ValueError, RuntimeError) as exc:  # torch's store timeout is a RuntimeError
@@ -1441,6 +1613,14 @@ def launch_read_back(trainer: Any) -> dict[str, Any]:
     plugin = getattr(accelerator.state, "fsdp_plugin", None)
     if plugin is not None:
         out["fsdp_version"] = int(plugin.fsdp_version)
+    health_monitor = getattr(trainer, "health_monitor", None)
+    if health_monitor is not None and callable(getattr(health_monitor, "summary", None)):
+        out["grpo_health"] = health_monitor.summary()
+    guard_stats_fn = getattr(trainer, "guard_proxy_stats", None)
+    if callable(guard_stats_fn):
+        stats = guard_stats_fn()
+        if stats is not None:
+            out["guard_proxy"] = stats
     return out
 
 
@@ -1629,14 +1809,22 @@ def refuse_unavailable(recipe: ApplianceRecipe, *, read_hub: bool = True) -> Non
         from actuator import engine
 
         raise engine.refusal("trl") from None
+    if recipe.trainer_settings.engine == "unsloth":
+        from actuator.adapters.trl.unsloth import checked_elsewhere
+
+        # Unsloth's own environment trains with its own TRL: these checks ran there.
+        if checked_elsewhere(recipe, read_hub=read_hub):
+            return
 
     from actuator.adapters.inference.transformers import model_config
     from actuator.adapters.loading import loaders
     from actuator.adapters.trl.environments import task_set_unavailable, tools_unavailable
     from actuator.adapters.trl.methods import template_tokens_problem, vllm_weights_unavailable
     from actuator.probes.reward import _entries
-    from actuator.recipes.pipeline import FlowError
+    from actuator.recipes.pipeline import FlowError, refuse_incompatible
     from actuator.recipes.schema import hub_source
+
+    refuse_incompatible(recipe)  # the context every caller computes (compat.compat_context_for)
 
     if read_hub and recipe.trainer_settings.expandable_segments is not None:
         _set_expandable_segments(recipe.trainer_settings.expandable_segments)
@@ -1739,16 +1927,18 @@ def _refuse_image_rows(recipe: ApplianceRecipe, *, read_hub: bool = True) -> Non
     from actuator.recipes.pipeline import FlowError
 
     try:
-        _classes(recipe, images=True, read_hub=read_hub)  # loaders' refusals: not SFT, or no image-text class
+        _classes(recipe, images=True, read_hub=read_hub)  # loaders' refusals: unsupported kind, or no image-text class
     except OSError:
         if read_hub:
             raise
-        if recipe.transform.kind != "sft":
+        if recipe.transform.kind not in VLM_SUPPORTED_KINDS:
+            supported = ", ".join(sorted(VLM_SUPPORTED_KINDS))
             raise FlowError(
-                f"transform.kind: {recipe.transform.kind}: rows with images train by SFT only "
-                f"(transform.kind: sft), through TRL's vision path, and {recipe.model} was asked "
-                f"to train on them by {recipe.transform.kind}. Train them with transform.kind: "
-                f"sft, or train {recipe.transform.kind} on rows without images. Nothing was run."
+                f"transform.kind: {recipe.transform.kind}: rows with images train with "
+                f"{supported} through TRL's vision path, and {recipe.model} was asked to train "
+                f"on them by {recipe.transform.kind}. Switch transform.kind to one of "
+                f"{supported}, or train {recipe.transform.kind} on rows without images. Nothing "
+                f"was run."
             ) from None
     settings = recipe.trainer_settings
     if settings.chat_template is not None:
@@ -1915,6 +2105,12 @@ def _refuse_quantized_base(recipe: ApplianceRecipe, *, read_hub: bool = True) ->
                 f"is stored in 4 bits. Train the original, unquantized model, or remove "
                 f"training.fp8_training"
             )
+        elif recipe.trainer_settings.lora_merge_aware == "bf16":
+            problem = (
+                "training.lora_merge_aware: bf16 requires 16-bit base weights, and this "
+                "checkpoint is stored in 4-bit; disable lora_merge_aware or use a 16-bit base "
+                "model"
+            )
         else:
             devices = {appliance_device(recipe), getattr(recipe.evaluation, "device", None)}
             elsewhere = sorted(device for device in devices - {None, "cuda"})
@@ -2074,7 +2270,11 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe, *, read_hub: bool = True
 
     settings = recipe.trainer_settings
     if settings.engine == "unsloth":
-        from actuator.adapters.trl.unsloth import INSTALL, unsloth_unavailable
+        from actuator.adapters.trl.unsloth import (
+            REMEDIES,
+            environment_problem,
+            unsloth_unavailable,
+        )
 
         why_not = (
             unsloth_unavailable(recipe)
@@ -2088,13 +2288,16 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe, *, read_hub: bool = True
             # Actuator's own engine is the way on.
             if engine.machine() != "cuda":
                 raise engine.unrunnable("unsloth")
-            # Not installed: the add-on of the same name installs it (server.addons).
-            missing = importlib.util.find_spec("unsloth") is None
+            # No environment to train in (not installed, or left beside a TRL newer than it
+            # takes): the add-on of the same name makes one (server.addons).
+            missing = environment_problem() is not None
+            again = missing and importlib.util.find_spec("unsloth") is not None
             raise FlowError(
                 f"training.engine: unsloth: {why_not} Nothing was run.",
                 code="addon_missing" if missing else None,
-                facts={"addon": "unsloth"} if missing else {},
-                remedies=({"addon": "unsloth"}, {"command": INSTALL}) if missing else (),
+                facts=({"addon": "unsloth", **({"again": True} if again else {})}
+                       if missing else {}),
+                remedies=REMEDIES if missing else (),
             )
     if settings.use_vllm:
         from actuator.adapters.trl.methods import vllm_unavailable
@@ -2120,13 +2323,34 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe, *, read_hub: bool = True
 
         # Validate passthrough keys against the installed TRL config and owned recipe keys.
         config = _config_class(recipe)
-        problem = trainer_args_problem(
-            recipe, {f.name for f in fields(config)}, config=config.__name__
+        coerced_trainer = coerce_dataclass_scalars(recipe.trainer_args, config)
+        checked_trainer = (
+            recipe.model_copy(update={"trainer_args": coerced_trainer})
+            if coerced_trainer != recipe.trainer_args
+            else recipe
         )
+        allowed_fields = {f.name for f in fields(config)}
+        config_label = config.__name__
+        if recipe.transform.kind == "grpo":
+            from actuator.adapters.trl.environments import trains_on_harness
+
+            if trains_on_harness(recipe):
+                from trl.experimental.async_grpo import AsyncGRPOConfig
+
+                allowed_fields |= {f.name for f in fields(AsyncGRPOConfig)}
+                config_label = f"{config.__name__}/AsyncGRPOConfig"
+        problem = trainer_args_problem(checked_trainer, allowed_fields, config=config_label)
         if problem:
             raise FlowError(f"{problem}. Nothing was run.")
+    checked_lora = recipe
+    if recipe.lora_args:
+        from peft import LoraConfig
+
+        coerced_lora = coerce_dataclass_scalars(recipe.lora_args, LoraConfig)
+        if coerced_lora != recipe.lora_args:
+            checked_lora = recipe.model_copy(update={"lora_args": coerced_lora})
     for problem in (
-        lora_args_problem(recipe),
+        lora_args_problem(checked_lora),
         passthrough_problem(recipe),
         _qat_problem(recipe),
         _fp8_training_problem(recipe),
@@ -2240,6 +2464,7 @@ def _refuse_unavailable_levers(recipe: ApplianceRecipe, *, read_hub: bool = True
 _CONFIGS = {
     "sft": ("trl", "SFTConfig"),
     "distill": ("trl", "SFTConfig"),
+    "self_distill": ("trl.experimental.sdft", "SDFTConfig"),
     "dpo": ("trl", "DPOConfig"),
     "kto": ("trl", "KTOConfig"),
     "orpo": ("trl.experimental.orpo", "ORPOConfig"),
@@ -3289,29 +3514,52 @@ def build_trainer(
     from peft import PeftModel, get_peft_model
     from transformers import EarlyStoppingCallback, PrinterCallback, set_seed
 
-    from actuator.adapters.trl.environments import trains_on_managed_env, trains_on_tasks
+    from actuator.adapters.trl.environments import (
+        trains_on_harness,
+        trains_on_managed_env,
+        trains_on_tasks,
+    )
+    from actuator.adapters.trl.methods import uses_harness_sleep_wake
     from actuator.adapters.trl.progress import (
         COMPLETIONS_FILE,
         STOP_FILE,
         CompletionsCallback,
+        ShortcutsCallback,
         StopFileCallback,
     )
 
     set_seed(recipe.run.seed)
+    if recipe.lora_args:
+        from peft import LoraConfig
+
+        coerced_lora = coerce_dataclass_scalars(recipe.lora_args, LoraConfig)
+        if coerced_lora != recipe.lora_args:
+            recipe = recipe.model_copy(update={"lora_args": coerced_lora})
     settings = recipe.trainer_settings
     engine = settings.engine or "trl"
     kind = recipe.transform.kind
     images = _images(recipe)
     tokenizer = _tokenizer(recipe, images=images)
-    if engine == "unsloth":
+    harness = kind == "grpo" and trains_on_harness(recipe)
+    defer_model_load = harness and not uses_harness_sleep_wake(recipe)
+    if defer_model_load:
+        # 2+ GPU HarnessAsyncGRPOTrainer loads its model from path inside TRL's constructor.
+        model = None
+
+        def _noop_keep_router(_trainer: Any) -> None:
+            return None
+
+        keep_router: Callable[[Any], None] = _noop_keep_router
+    elif engine == "unsloth":
         from actuator.adapters.trl.unsloth import load
 
         model = load(recipe, tokenizer, images=images)
+        keep_router = _loaded_router_config(model)
     else:
         model = _load_model(recipe, tokenizer, images=images)
-    keep_router = _loaded_router_config(model)
+        keep_router = _loaded_router_config(model)
     tasks = trains_on_tasks(recipe)
-    managed_env = trains_on_managed_env(recipe) and recipe.transform.dataset is None
+    managed_env = (trains_on_managed_env(recipe) or harness) and recipe.transform.dataset is None
     dataset = None if (tasks or managed_env) else load_dataset_for(recipe)
     workdir = tempfile.TemporaryDirectory(
         prefix=f"actuator-{recipe.run.id}-", ignore_cleanup_errors=True
@@ -3333,11 +3581,11 @@ def build_trainer(
 
         on_policy = kind == "distill" and bool(settings.distill_on_policy)
         if kind == "dpo":
-            trainer = _dpo(recipe, model, tokenizer, dataset, output_dir, budget)
-        elif kind in ("kto", "orpo", "simpo", "grpo", "reward") or on_policy:
+            trainer = _dpo(recipe, model, tokenizer, dataset, output_dir, budget, images=images)
+        elif kind in ("kto", "orpo", "simpo", "grpo", "reward", "self_distill") or on_policy:
             from actuator.adapters.trl.methods import build_method_trainer
 
-            select = settings.select_best and not tasks
+            select = settings.select_best and not tasks and not harness
             trainer = build_method_trainer(
                 recipe,
                 model,
@@ -3346,6 +3594,7 @@ def build_trainer(
                 output_dir,
                 budget,
                 eval_dataset=dev_dataset_for(recipe) if select else None,
+                images=images,
             )
         elif kind == "distill":
             trainer = _distill(recipe, model, tokenizer, dataset, output_dir, budget)
@@ -3392,6 +3641,11 @@ def build_trainer(
             trainer.add_callback(StopFileCallback(stop, trainer.accelerator))
         if run_dir is not None:
             trainer.add_callback(CompletionsCallback(trainer, Path(run_dir) / COMPLETIONS_FILE))
+            if hasattr(trainer, "run_dir"):  # async GRPO writes an external agent's episodes there
+                trainer.run_dir = Path(run_dir)
+        if recipe.transform.kind == "grpo" and getattr(trainer, "actuator_shortcuts", None) is None:
+            # The watch for answers passing by a shortcut (async GRPO keeps its own).
+            trainer.add_callback(ShortcutsCallback(trainer))
         qat_state: dict[str, Any] | None = None
         if settings.qat_scheme is not None:
             warmup_steps = int(settings.qat_warmup_steps or 0)
@@ -3687,7 +3941,7 @@ def _tokenizer(recipe: ApplianceRecipe, *, images: bool, read_hub: bool = True) 
     local_only = {"local_files_only": True} if not read_hub else {}
     _, encoder = _classes(recipe, images=images, read_hub=read_hub)
     tokenizer = encoder.from_pretrained(source, revision=revision, **local_only, **shared)
-    text = tokenizer.tokenizer if images else tokenizer
+    text = getattr(tokenizer, "tokenizer", tokenizer) if images else tokenizer
     if text.pad_token is None:
         text.pad_token = text.eos_token
     template = template_source(recipe) if read_hub else template_source(recipe, read_hub=False)
@@ -3718,6 +3972,134 @@ def synced_to_vllm(recipe: ApplianceRecipe) -> bool:
     return samples and bool(settings.use_vllm) and settings.engine != "unsloth"
 
 
+def has_image_columns(dataset: Any) -> bool:
+    """Structurally detect whether ``dataset`` (HF Dataset, DatasetDict, Mapping, or row sequence)
+    carries multimodal image columns (``image`` or ``images``)."""
+    if dataset is None:
+        return False
+    col_names = getattr(dataset, "column_names", None)
+    if isinstance(col_names, Mapping):
+        return any(bool(_IMAGE_COLUMNS & set(cols)) for cols in col_names.values())
+    if col_names is not None and not isinstance(col_names, (str, bytes)):
+        return bool(_IMAGE_COLUMNS & set(col_names))
+    if isinstance(dataset, Mapping):
+        return any(dataset.get(col) not in (None, "", []) for col in _IMAGE_COLUMNS)
+    if isinstance(dataset, Sequence) and not isinstance(dataset, (str, bytes, bytearray)):
+        for row in dataset[:16]:
+            if isinstance(row, Mapping) and any(
+                row.get(col) not in (None, "", []) for col in _IMAGE_COLUMNS
+            ):
+                return True
+    return False
+
+
+def is_vlm_config(config: Any) -> bool:
+    """Structurally detect whether a Hugging Face config object or ``config.json`` dict describes
+    an image-text (VLM) architecture, with zero hardcoded model-family whitelists."""
+    import sys
+
+    if config is None:
+        return False
+
+    def _get(name: str) -> Any:
+        return config.get(name) if isinstance(config, Mapping) else getattr(config, name, None)
+
+    for attr in (
+        "vision_config",
+        "visual",
+        "vision_tower",
+        "mm_projector_type",
+        "image_token_id",
+        "image_token_index",
+    ):
+        if _get(attr) is not None:
+            return True
+    auto_map = _get("auto_map")
+    if isinstance(auto_map, Mapping) and "AutoModelForImageTextToText" in auto_map:
+        return True
+    architectures = _get("architectures") or ()
+    if any(
+        isinstance(arch, str)
+        and arch.endswith(("ForImageTextToText", "ForVision2Seq", "VLForConditionalGeneration"))
+        for arch in architectures
+    ):
+        return True
+    model_type = _get("model_type")
+    if isinstance(config, Mapping) and "transformers" not in sys.modules:
+        return False
+    try:
+        from transformers.models.auto.modeling_auto import (
+            MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING,
+            MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES,
+        )
+    except ImportError:
+        return False
+    if not isinstance(config, Mapping) and type(config) in MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING:
+        return True
+    return isinstance(model_type, str) and model_type in MODEL_FOR_IMAGE_TEXT_TO_TEXT_MAPPING_NAMES
+
+
+def resolve_vlm_loaders(
+    kind: str | None, config: Any, *, images: bool = False, declared: bool = False
+) -> tuple[type, type]:
+    """Resolve ``(model_loader_cls, processing_loader_cls)`` with multimodal VLM support across
+    :data:`VLM_SUPPORTED_KINDS` (``sft``, ``dpo``, ``kto``, ``grpo``).
+
+    When ``images=True``, returns ``(AutoModelForImageTextToText, AutoProcessor)`` for all
+    supported vision methods while refusing unsupported methods and text-only architectures
+    before loading weights.
+    """
+    from actuator.adapters.loading import loaders
+
+    if not images:
+        return loaders(kind, config, images=False, declared=declared)
+    if kind is not None and kind not in VLM_SUPPORTED_KINDS:
+        from actuator.errors import ActuatorRefusal
+
+        model_name = (
+            getattr(config, "name_or_path", "")
+            or (config.get("name_or_path", "") if isinstance(config, Mapping) else "")
+            or "this model"
+        )
+        supported = ", ".join(sorted(VLM_SUPPORTED_KINDS))
+        raise ActuatorRefusal(
+            f"transform.kind: {kind}: rows with images train with {supported} through TRL's "
+            f"vision path, and {model_name} was asked to train on them by {kind}. Switch "
+            f"transform.kind to one of {supported}, or train {kind} on rows without images. "
+            f"Nothing was loaded."
+        )
+    return loaders(None, config, images=True, declared=declared)
+
+
+def _normalize_vlm_image_columns(dataset: Any, *, kind: str) -> Any:
+    """Normalize singular ``image`` columns into list-valued ``images`` columns for TRL's VLM
+    preference and RL trainers (``dpo``, ``kto``, ``grpo``) while leaving ``sft`` and already
+    list-valued ``images`` datasets untouched."""
+    if dataset is None or kind not in ("dpo", "kto", "grpo"):
+        return dataset
+    col_names = getattr(dataset, "column_names", None)
+    if col_names is not None and not isinstance(col_names, (str, bytes)):
+        cols = set(col_names)
+        if "images" in cols or "image" not in cols:
+            return dataset
+        return dataset.map(
+            lambda img: {"images": [img] if img is not None else []},
+            input_columns=["image"],
+            remove_columns=["image"],
+        )
+    if isinstance(dataset, list) and dataset and isinstance(dataset[0], Mapping):
+        if "images" in dataset[0] or "image" not in dataset[0]:
+            return dataset
+        normalized: list[dict[str, Any]] = []
+        for row in dataset:
+            item = dict(row)
+            img = item.pop("image", None)
+            item["images"] = [img] if img is not None else []
+            normalized.append(item)
+        return normalized
+    return dataset
+
+
 def _classes(
     recipe: ApplianceRecipe, *, images: bool, read_hub: bool = True
 ) -> tuple[type, type]:
@@ -3726,8 +4108,6 @@ def _classes(
     it) only where ``images`` asks for the image-text class or the model is synced to vLLM
     (:func:`synced_to_vllm`), the two cases ``loaders`` reads it; every other run's load reads no
     configuration here."""
-    from actuator.adapters.loading import loaders
-
     config = None
     declared = synced_to_vllm(recipe)
     if images or declared:
@@ -3739,7 +4119,7 @@ def _classes(
         shared = {k: v for k, v in recipe.model_args.items() if k == "trust_remote_code"}
         local_only = {"local_files_only": True} if not read_hub else {}
         config = AutoConfig.from_pretrained(source, revision=revision, **local_only, **shared)
-    return loaders(recipe.transform.kind, config, images=images, declared=declared)
+    return resolve_vlm_loaders(recipe.transform.kind, config, images=images, declared=declared)
 
 
 _IMAGE_COLUMNS = frozenset({"image", "images"})
@@ -3828,10 +4208,11 @@ def has_chat_template(recipe: ApplianceRecipe, *, read_hub: bool = True) -> bool
     decides alike; with ``training.chat_template``, the template it
     clones; on rows with images, the processor's, which lays out the run's rows. Asked by the
     TRL engine's and the mlx engine's checks before anything is spent."""
-    return (
-        _tokenizer(recipe, images=_images(recipe, read_hub=read_hub), read_hub=read_hub).chat_template
-        is not None
+    tok = _tokenizer(recipe, images=_images(recipe, read_hub=read_hub), read_hub=read_hub)
+    tpl = getattr(tok, "chat_template", None) or getattr(
+        getattr(tok, "tokenizer", None), "chat_template", None
     )
+    return tpl is not None
 
 
 def _saving(recipe: ApplianceRecipe) -> dict[str, Any]:
@@ -3970,8 +4351,13 @@ def trainer_arguments(recipe: ApplianceRecipe, output_dir: str, budget: int) -> 
     )
     # WORLD_SIZE: the process count accelerate's launcher and torchrun export.
     lora_ddp = recipe.lora is not None and int(os.environ.get("WORLD_SIZE", "1")) > 1
+    coerced_trainer_args = (
+        coerce_dataclass_scalars(recipe.trainer_args, _config_class(recipe))
+        if recipe.trainer_args
+        else {}
+    )
     cuda = device == "cuda"
-    accelerate = recipe.trainer_args.get("accelerator_config")
+    accelerate = coerced_trainer_args.get("accelerator_config")
     if cuda and isinstance(accelerate, str):  # a JSON file, read as transformers reads it
         from transformers.trainer_pt_utils import AcceleratorConfig
 
@@ -4005,7 +4391,7 @@ def trainer_arguments(recipe: ApplianceRecipe, output_dir: str, budget: int) -> 
         ),
         **({"ddp_find_unused_parameters": False} if lora_ddp else {}),
         **lean,
-        **recipe.trainer_args,
+        **coerced_trainer_args,
         **({"accelerator_config": {**(accelerate or {}), "non_blocking": True}} if cuda else {}),
     }
 
@@ -4137,7 +4523,7 @@ def _sft(
     if fsdp_offloaded() and arguments.get("loss_type") is None:
         arguments["loss_type"] = "nll"
     if _needs_preservation_logits(recipe):
-        if arguments.get("loss_type") in (None, "chunked_nll"):
+        if arguments.get("loss_type") is None:
             arguments["loss_type"] = "nll"
         if not own and arguments.get("use_liger_kernel"):
             arguments["use_liger_kernel"] = False
@@ -4248,8 +4634,11 @@ def _dpo(
     dataset: Any,
     output_dir: str,
     budget: int,
+    *,
+    images: bool = False,
 ) -> Any:
-    """Build stock TRL ``DPOTrainer`` with safe LoRA or full-weight reference handling."""
+    """Build stock TRL ``DPOTrainer`` with safe LoRA or full-weight reference handling, including
+    multimodal VLM datasets via ``AutoModelForImageTextToText`` and ``AutoProcessor``."""
     from trl import DPOConfig, DPOTrainer
 
     from actuator.adapters.loading import loaders
@@ -4257,6 +4646,9 @@ def _dpo(
     from actuator.recipes.schema import hub_source
 
     settings = recipe.trainer_settings
+    is_vlm = bool(images or has_image_columns(dataset) or hasattr(tokenizer, "image_processor"))
+    if is_vlm:
+        dataset = _normalize_vlm_image_columns(dataset, kind="dpo")
     beta = DEFAULT_DPO_BETA if settings.beta is None else settings.beta
     dpo_args = {**trainer_arguments(recipe, output_dir, budget), **dpo_loss_type_kwargs(recipe)}
     args = DPOConfig(
@@ -4266,10 +4658,13 @@ def _dpo(
     )
     peft_config = peft_config_for(recipe, model)
     eval_dataset = dev_dataset_for(recipe) if settings.select_best else None
+    if is_vlm and eval_dataset is not None:
+        eval_dataset = _normalize_vlm_image_columns(eval_dataset, kind="dpo")
     reference = None
     if recipe.lora is None:
         reference_source, reference_revision = hub_source(recipe.model)
-        reference = loaders("dpo", None)[0].from_pretrained(
+        ref_loader = _classes(recipe, images=True)[0] if is_vlm else loaders("dpo", None)[0]
+        reference = ref_loader.from_pretrained(
             reference_source,
             revision=reference_revision,
             **_model_options(recipe),
@@ -4344,6 +4739,14 @@ def discard_scratch(trainer: Any) -> None:
 
         with contextlib.suppress(Exception):
             unpatch_chunked_moe_mlp(model)
+    rollout_worker = getattr(trainer, "rollout_worker", None)
+    if rollout_worker is not None and callable(getattr(rollout_worker, "stop", None)):
+        with contextlib.suppress(Exception):
+            rollout_worker.stop()
+    close_fn = getattr(trainer, "close", None)
+    if callable(close_fn):
+        with contextlib.suppress(Exception):
+            close_fn()
     try:
         trainer.actuator_scratch_finalizer()
     finally:
@@ -4857,6 +5260,15 @@ def run_single_process(
     epistemic_report = None
     safety_audit_result = None
     judge_verdict = None
+    bits_per_byte: dict[str, Any] | None = None
+    integrity_audit: dict[str, Any] | None = None
+
+    heldout_reward = effective_reward or (
+        recipe.transform.environment.strip()
+        if isinstance(recipe.transform.environment, str)
+        and recipe.transform.environment.strip().startswith("env:")
+        else None
+    )
 
     try:
         if eval_mode == "fast":
@@ -4869,7 +5281,7 @@ def run_single_process(
                         text_tok,
                         heldout_plan,
                         batch_size=eval_batch,
-                        reward=effective_reward,
+                        reward=heldout_reward,
                         processor=processor,
                         seed=recipe.run.seed,
                     )
@@ -5024,7 +5436,7 @@ def run_single_process(
                         text_tok,
                         heldout_plan,
                         batch_size=eval_batch,
-                        reward=effective_reward,
+                        reward=heldout_reward,
                         processor=processor,
                         seed=recipe.run.seed,
                     )
@@ -5144,6 +5556,15 @@ def run_single_process(
                     heldout_plan["rows"], baseline_heldout, trained_heldout
                 )
                 judge_verdict = evaluate_pairwise(shown, judge)
+            bits_per_byte = heldout_bits_per_byte(baseline_heldout, trained_heldout)
+            wants_audit = bool(
+                recipe.integrity_audit
+                or (recipe.eval is not None and recipe.eval.integrity_audit)
+            )
+            if wants_audit and recipe.transform.kind == "grpo":
+                integrity_audit = _run_trajectory_integrity_audit(
+                    heldout_plan, trained_heldout, run_dir
+                )
         else:
             gate = GateVerdict(
                 status="not_applicable",
@@ -5198,12 +5619,108 @@ def run_single_process(
         "epistemic": epistemic_report,
         "judge_verdict": judge_verdict,
         "control_summary": control_summary,
+        "bits_per_byte": bits_per_byte,
+        "integrity_audit": integrity_audit,
         "training": training,
         "gate": gate,
         "export": export_block,
         "numerics": numerics,
         "stages": stages,
     }
+
+
+def heldout_bits_per_byte(original: Any, trained: Any) -> dict[str, Any] | None:
+    """Each model's bits per byte on the held-out answers, from the scorer's exact sums: per row
+    its summed NLL in nats (its value, the mean per scored token, times
+    ``HeldoutScore.answer_tokens``) over the UTF-8 bytes those tokens spell
+    (``HeldoutScore.answer_bytes``, ``measure._scored_bytes``), totalled over the rows both
+    models were scored on, ``sum(NLL) / ln 2 / sum(bytes)``. Comparable across tokenizers, unlike
+    the per-token NLL the verdict tests. ``None`` on any other check, or where the scorer kept no
+    byte counts (rows with images, the Mac engine's scorer): never estimated."""
+    if (
+        original is None
+        or trained is None
+        or getattr(original, "metric", None) != "nll"
+        or getattr(trained, "metric", None) != "nll"
+    ):
+        return None
+    from actuator.audit.receipt import compute_bits_per_byte
+
+    sides = (original, trained)
+    if any(
+        len(side.answer_tokens) != side.n or len(side.answer_bytes) != side.n for side in sides
+    ):
+        return None
+    nats, spelt = [0.0, 0.0], [0, 0]
+    for index in range(original.n):
+        rows = [
+            (side.values[index], side.answer_tokens[index], side.answer_bytes[index])
+            for side in sides
+        ]
+        if any(
+            value is None or not math.isfinite(value) or not tokens or not count
+            for value, tokens, count in rows
+        ):
+            continue
+        for at, (value, tokens, count) in enumerate(rows):
+            nats[at] += float(value) * int(tokens)
+            spelt[at] += int(count)
+    if not spelt[0] or not spelt[1]:
+        return None
+    before = compute_bits_per_byte(nats[0], spelt[0])
+    after = compute_bits_per_byte(nats[1], spelt[1])
+    if before is None or after is None:
+        return None
+    return {"original": before, "trained": after, "delta": after - before, "utf8_bytes": spelt[1]}
+
+
+def _run_trajectory_integrity_audit(
+    heldout_plan: Mapping[str, Any] | None,
+    trained_heldout: Any,
+    run_dir: Path,
+) -> dict[str, Any] | None:
+    """Audit the trained model's answers for shortcuts around their checker
+    (:func:`~actuator.probes.integrity.audit_eval_trajectories`): every answer it wrote to the
+    held-out examples (``HeldoutScore.completions``, each with its example's value), else the
+    greedy answers the check kept (``answers``), else the answers it gave during training
+    (``completions.jsonl``), named in the result's ``source``. An unscored answer stays
+    unscored. ``None`` when there is no answer to audit."""
+    from actuator.cli.launch import COMPLETIONS_FILE  # progress's name for it, without torch
+    from actuator.probes.integrity import audit_eval_trajectories
+
+    episodes: list[dict[str, Any]] = []
+    source = "held-out answers"
+    if trained_heldout is not None:
+        values = list(getattr(trained_heldout, "values", None) or ())
+        written = list(getattr(trained_heldout, "completions", None) or ())
+        if values and written and len(written) % len(values) == 0:
+            per_row = len(written) // len(values)  # evaluation.samples answers per example
+            answers = [(str(text or ""), values[i // per_row]) for i, text in enumerate(written)]
+        else:
+            shown = list(getattr(trained_heldout, "answers", None) or ())
+            answers = [
+                (str(text or ""), values[i] if i < len(values) else None)
+                for i, text in enumerate(shown)
+            ]
+        for answer, raw in answers:
+            reward = float(raw) if isinstance(raw, (int, float)) and math.isfinite(raw) else None
+            episodes.append({"completion": answer, "reward": reward})
+    completions_path = run_dir / COMPLETIONS_FILE
+    if not episodes and completions_path.is_file():
+        source = "training answers"
+        with contextlib.suppress(OSError), completions_path.open(encoding="utf-8") as handle:
+            for line in handle:
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue  # a line cut off while the run was writing it
+                if isinstance(row, Mapping):
+                    episodes.append(dict(row))
+    if not episodes:
+        return None
+    return audit_eval_trajectories(episodes, source=source)
 
 
 def _save_single_process_artifact(

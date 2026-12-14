@@ -8,4 +8,9 @@ the checked replies included. It is the app's Try the Sample and the data the RE
 line in ``pyproject.toml`` ships every file under the package, the mechanism the probe packs already
 use, and ``importlib.resources.files("actuator.examples") / "tiny-sft.jsonl"`` locates it in any
 install.
+
+``agent-tasks/`` holds three tiny BenchFlow ``task.md`` tasks (``transform.external_agent.tasks:
+example:agent-tasks``) and ``simple_agent.py`` the smallest real agent that plays them
+(``python -m actuator.examples.simple_agent``), so ``rl/grpo-external-agent-proxy.yaml`` runs as
+written.
 """

@@ -33,7 +33,7 @@ from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
-from actuator.server.gguf_size import SAFETENSORS_BITS, gguf_bytes, tensors
+from actuator.server.gguf_size import load_layout, tensors, weight_totals
 
 __all__ = ["export_command", "export_options", "export_quality", "parameters"]
 
@@ -84,13 +84,7 @@ def _dynamic_vram_target() -> str:
 def parameters(model: Path) -> tuple[int, int] | None:
     """``(parameters, bytes)`` of the weights in ``model``'s safetensors files, read from their
     headers (``gguf_size.tensors``); ``None`` where there are none or one cannot be read."""
-    found = tensors(model)
-    if found is None:
-        return None
-    sizes = [(math.prod(shape), SAFETENSORS_BITS.get(dtype)) for _, shape, dtype in found]
-    if any(bits is None for _, bits in sizes):
-        return None
-    return sum(n for n, _ in sizes), sum(n * bits // 8 for n, bits in sizes)
+    return weight_totals(tensors(model))
 
 
 def _bytes(count: int | None, bits: float) -> int | None:
@@ -391,6 +385,11 @@ def _base_folder(adapter: Path) -> Path | None:
     return Path(cached).parent if isinstance(cached, str) else None
 
 
+def _public_harness_artifact(info: dict[str, Any]) -> dict[str, Any]:
+    """Strip internal verification flags before sending harness/bundle metadata to clients."""
+    return {k: v for k, v in info.items() if k not in ("verified", "integrity_problems")}
+
+
 def export_options(
     job: dict[str, Any],
     *,
@@ -400,7 +399,9 @@ def export_options(
     """``GET /v0/jobs/{id}/export/options`` for ``job`` (its summary, ``server.summary``):
     ``kept`` is the model it kept and whether its gate held it back (``JobStore.run_model``),
     ``verified`` the check of the record beside that model (its run's), ``None`` where it has
-    none. The name Add to Ollama offers carries the run's number in its project (its summary's
+    none. Also recognizes frozen-weight ``harness_patch`` and co-optimization ``bundle``
+    artifacts so Studio displays their diff and bundle export cleanly instead of ``no_model``.
+    The name Add to Ollama offers carries the run's number in its project (its summary's
     ``run_number``, :func:`_ollama_name`). ``ollama`` says whether Ollama is installed here and the
     models it already has (``quantize.ollama_listed``; none where it is not installed or does
     not answer). A LoRA adapter kept alone is offered as itself and, where the training engine is
@@ -408,10 +409,14 @@ def export_options(
     ``quantize.merged``), as every other way out, the merged 16-bit Hugging Face model
     (``--merged``) among them."""
     from actuator.actuators.quantize import is_adapter, merges_here, ollama_listed
+    from actuator.server.summary import harness_artifact_info
 
     ollama = shutil.which("ollama") is not None
     listed = {"installed": ollama, "names": (ollama_listed() or []) if ollama else []}
+    report = Path(job["report"])
     state, reason, model = "ready", None, None
+    artifact_kind: str | None = None
+    harness_artifact: dict[str, Any] | None = None
     ended = job.get("ended")
     if ended not in ("completed", "stopped"):
         state = "no_model"
@@ -420,15 +425,13 @@ def export_options(
             if ended is None
             else f"This run ended without a model to export ({ended})."
         )
-    elif kept is None:
-        state, reason = "no_model", "This run kept no model to export."
-    elif job.get("kind") == "convert" and job.get("outcome") == "unverified":
+    elif kept is not None and job.get("kind") == "convert" and job.get("outcome") == "unverified":
         state = "unverified"
         reason = (
             "This conversion's record does not verify: files it rests on changed after the run "
             "wrote them, so it is not exported."
         )
-    elif job.get("kind") == "convert" and job.get("outcome") != "passed":
+    elif kept is not None and job.get("kind") == "convert" and job.get("outcome") != "passed":
         # A conversion's checks are the gate, and none can be passed over here. Its checks are
         # named as its result page names them (the app's words for `blocked_by`).
         names = {
@@ -447,22 +450,76 @@ def export_options(
             else "This conversion's checks did not all pass, so its model is not exported."
         )
     else:
-        model, held = kept
-        receipt_path = model.parent / "receipt.json"
-        if receipt_path.is_file() and (verified is None or not verified.get("ok")):
+        receipt_path = (
+            kept[0].parent / "receipt.json"
+            if kept is not None and (kept[0].parent / "receipt.json").is_file()
+            else report / "receipt.json"
+        )
+        receipt_unverified = receipt_path.is_file() and (
+            verified is None or not verified.get("ok")
+        )
+        h_info = harness_artifact_info(
+            report,
+            verified_ok=False if receipt_unverified else (verified.get("ok") if verified else None),
+            has_model=kept is not None,
+            receipt_artifact_kind=job.get("artifact_kind"),
+        )
+        if receipt_unverified:
             state, model = "unverified", None
             reason = (
                 "This run's record does not verify: files it rests on changed after the run "
                 "wrote them, so it is not exported."
             )
-        elif held:
-            from actuator.audit.narrate import plain_gate_reason
+        elif h_info is not None and h_info.get("verified") is False:
+            state, model = "unverified", None
+            reason = (
+                "This run's bundle manifest does not verify: files it rests on changed after "
+                "the run wrote them, so it is not exported."
+            )
+        elif kept is None and h_info is not None:
+            harness_artifact = _public_harness_artifact(h_info)
+            artifact_kind = h_info["kind"]
+            held_patch = False
+            if receipt_path.is_file():
+                with contextlib.suppress(OSError, ValueError):
+                    rec_doc = json.loads(receipt_path.read_text(encoding="utf-8"))
+                    if isinstance(rec_doc, dict) and (
+                        (rec_doc.get("ship_gate") or {}).get("blocks_export")
+                        or (rec_doc.get("export") or {}).get("blocked")
+                    ):
+                        held_patch = True
+            if held_patch:
+                from actuator.audit.narrate import plain_gate_reason
 
-            state = "held"
-            reason = "This run's check held its export back; Export Anyway exports the model it scored."
-            with contextlib.suppress(OSError, ValueError, AttributeError):
-                # What the check found and what it means for exporting, in plain words.
-                reason = plain_gate_reason(json.loads(receipt_path.read_text(encoding="utf-8")))
+                state = "held"
+                reason = "This run's check held its harness patch back."
+                with contextlib.suppress(OSError, ValueError, AttributeError):
+                    reason = plain_gate_reason(json.loads(receipt_path.read_text(encoding="utf-8")))
+            else:
+                state = "ready"
+                reason = (
+                    "This run refined the agent harness while keeping model weights frozen. "
+                    "Inspect the patch diff below or open its folder."
+                    if artifact_kind == "harness_patch"
+                    else "This run produced a verified harness bundle ready to inspect or copy."
+                )
+        elif kept is None:
+            state, reason = "no_model", "This run kept no model to export."
+        else:
+            model, held = kept
+            if h_info is not None:
+                harness_artifact = _public_harness_artifact(h_info)
+                artifact_kind = h_info["kind"]
+            else:
+                artifact_kind = "model"
+            if held:
+                from actuator.audit.narrate import plain_gate_reason
+
+                state = "held"
+                reason = "This run's check held its export back; Export Anyway exports the model it scored."
+                with contextlib.suppress(OSError, ValueError, AttributeError):
+                    # What the check found and what it means for exporting, in plain words.
+                    reason = plain_gate_reason(json.loads(receipt_path.read_text(encoding="utf-8")))
 
     main: list[dict[str, Any]] = []
     more: list[dict[str, Any]] = []
@@ -471,11 +528,9 @@ def export_options(
         # The weights the export writes: the model's own, or an adapter's original's, onto which
         # it is merged (with the run's tokenizer, which the adapter's folder holds).
         folder = _base_folder(model) if adapter_alone else model
-        found = parameters(folder) if folder is not None else None
+        layout = load_layout(folder) if folder is not None else None
+        found = None if layout is None else layout.parameters
         count, weights = (None, None) if found is None else found
-
-        def gguf_size(kind: str) -> int | None:
-            return None if folder is None else gguf_bytes(folder, kind, tokenizer=model)
         base = {"kind": "export", "artifact": str(model), "project": job.get("project")}
 
         def entry(ident: str, label: str, size: int | None, **fields: Any) -> dict[str, Any]:
@@ -492,7 +547,9 @@ def export_options(
             }
 
         adapter = model if adapter_alone else model.parent / "adapter"
-        if adapter.is_dir() and (model.parent / "receipt.json").is_file():
+        if adapter.is_dir() and (
+            (model.parent / "receipt.json").is_file() or (report / "receipt.json").is_file()
+        ):
             kept_bytes = sum(path.stat().st_size for path in adapter.rglob("*") if path.is_file())
         else:
             kept_bytes = None
@@ -502,7 +559,15 @@ def export_options(
         if mergeable and _gguf_here():
             from actuator.actuators.quantize import GGUF_DEFAULT, GGUF_DIRECT, GGUF_TYPES
 
-            small = gguf_size(GGUF_DEFAULT)
+            other_kinds = [
+                kind for kind in GGUF_TYPES if kind not in (GGUF_DEFAULT, GGUF_DIRECT, *_ALIASES)
+            ]
+            gguf_sizes_map = (
+                layout.gguf_sizes((GGUF_DEFAULT, GGUF_DIRECT, *other_kinds), tokenizer=model)
+                if layout is not None
+                else {}
+            )
+            small = gguf_sizes_map.get(GGUF_DEFAULT)
             # Adding to Ollama is offered only where Ollama is installed (the reason says so).
             main += [
                 entry("ollama", "Add to Ollama", small, gguf=True, quant=GGUF_DEFAULT,
@@ -512,8 +577,8 @@ def export_options(
             main += [
                 entry(f"gguf-{GGUF_DEFAULT}", "Save the File, small", small, gguf=True,
                       quant=GGUF_DEFAULT),
-                entry(f"gguf-{GGUF_DIRECT}", "Save the File, full", gguf_size(GGUF_DIRECT),
-                      gguf=True, quant=GGUF_DIRECT),
+                entry(f"gguf-{GGUF_DIRECT}", "Save the File, full",
+                      gguf_sizes_map.get(GGUF_DIRECT), gguf=True, quant=GGUF_DIRECT),
             ]
             target_vram = _dynamic_vram_target()
             more.append(
@@ -528,10 +593,9 @@ def export_options(
                 )
             )
             more += [
-                entry(f"gguf-{kind}", f"GGUF {kind.upper()}", gguf_size(kind), gguf=True,
+                entry(f"gguf-{kind}", f"GGUF {kind.upper()}", gguf_sizes_map.get(kind), gguf=True,
                       quant=kind)
-                for kind in GGUF_TYPES
-                if kind not in (GGUF_DEFAULT, GGUF_DIRECT, *_ALIASES)
+                for kind in other_kinds
             ]
         mlx_here = mergeable and platform.system() == "Darwin" and platform.machine() == "arm64"
         if mlx_here and _not_mlx(folder):
@@ -614,4 +678,12 @@ def export_options(
                 else _tools_not_fetched()
             )
             reason = why if reason is None else f"{reason} {why}"
-    return {"state": state, "reason": reason, "main": main, "more": more, "ollama": listed}
+    return {
+        "state": state,
+        "reason": reason,
+        "main": main,
+        "more": more,
+        "ollama": listed,
+        "artifact_kind": artifact_kind,
+        "harness_artifact": harness_artifact,
+    }

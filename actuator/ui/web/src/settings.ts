@@ -5,6 +5,7 @@
 // only names that list holds. The simple path binds a handful of those names to its own
 // controls below; each control shows only when the server lists its name.
 
+import { productName, words } from "./strings";
 import type { DoctorReport, ModelsResponse, TrainOption } from "./types";
 
 /** Names the simple path's controls bind to (each shown only when the server lists it). */
@@ -23,6 +24,13 @@ export const BIND = {
   fp8Training: "fp8_training",
   qatScheme: "qat_scheme",
   qatWarmupSteps: "qat_warmup_steps",
+  harness: "harness",
+  coopt: "coopt",
+  harnessOpt: "harness_opt",
+  guard: "guard",
+  efficiencyShaping: "efficiency_shaping",
+  reflectionModel: "reflection_model",
+  reflectionBase: "reflection_api_base",
 } as const;
 
 /** Evolution Strategies option names bound in Advanced settings. */
@@ -102,6 +110,23 @@ const WORDS: Record<string, string> = {
   es_batch_size: "Rollout batch size",
   es_reward_shaping: "Reward shaping",
   es_max_tokens: "Max rollout tokens",
+  moe_router: "Expert routing",
+  lora_merge_aware: "Match the merged model",
+  teacher_weight: "How much the teacher counts",
+  teacher_model_kind: "Teacher, when learning from hints",
+  allow_high_lr: "Allow a high learning rate",
+  rubric_mode: "What a judge's rubric can do",
+  reward_normalization: "How rewards are balanced",
+  vllm_mode: "Where answers are written",
+  device: "Train on",
+  dtype: "Number format",
+  harness: "Agent harness",
+  coopt: "Improve both in turns",
+  harness_opt: "How the harness improves",
+  guard: "Safety guard",
+  efficiency_shaping: "Reward shorter solutions",
+  reflection_model: "Reflection model",
+  reflection_api_base: "Reflection model's server",
   // The other kinds of run, on their setup pages. A name written as `<kind>.<name>` is that flag's
   // word where it means something else than it does in training.
   "abliterate.engine": "Method",
@@ -135,6 +160,47 @@ const WORDS: Record<string, string> = {
   against: "Compared with",
 };
 
+/** Where another kind of job's option means something other than training's option of the same
+ * name, its own words (the Filter, Check and Split sheets). */
+const KIND_WORDS: Record<string, Record<string, string>> = {
+  "data-filter": {
+    model: "Model that answers",
+    env: "Environment that scores",
+    samples: "Answers per prompt",
+    min_pass: "Fewest passes to keep",
+    max_pass: "Most passes to keep",
+    enable_thinking: "Thinking",
+    max_new_tokens: "Longest answer (tokens)",
+    use_vllm: "Write answers with vLLM",
+    vllm_url: "vLLM server address",
+    batch_size: "Prompts at once",
+  },
+  "data-validate": { model: "Show tokens for a model" },
+  "data-split": { eval: "Leave out a test's questions" },
+};
+
+const KIND_HELP: Record<string, Record<string, string>> = {
+  "data-filter": {
+    model: "The model that answers each prompt several times, to see which prompts it gets right sometimes but not always.",
+    reward: "What scores each answer: a built-in scorer, a judge model, or your own function (file.py:function). Can be left empty when an environment scores them.",
+    env: "An environment whose checker scores each answer (env:NAME, or your own environment server).",
+    samples: "How many times the model answers each prompt. Default 8, the group size learning by trying uses.",
+    min_pass: "Keeps a prompt only if at least this share of its answers pass, from 0 to 1 (0.125 is 1 of 8). Left empty, it keeps prompts answered right at least once.",
+    max_pass: "Keeps a prompt only if at most this share of its answers pass, from 0 to 1 (0.875 is 7 of 8). Left empty, it leaves out prompts answered right every time.",
+    enable_thinking: "For models that think before they answer: whether that thinking is on while it answers. Left alone, the model's own default.",
+    max_new_tokens: "The longest answer it writes, in tokens. Default 512.",
+    use_vllm: "Writes the answers through a vLLM server, which is much faster for many prompts.",
+    vllm_url: "The vLLM server's address, when it is not on this computer's port 8000.",
+    batch_size: "How many prompts it answers at once. Halves by itself if graphics memory runs short.",
+  },
+  "data-validate": {
+    model: "Also shows the first example's tokens as this model reads them for training, each part marked trained or not.",
+  },
+  "data-split": {
+    eval: "A test (a probe pack, or lm-eval:TASK) whose questions must not be among the examples it trains on: an example that mostly repeats one is left out.",
+  },
+};
+
 function entry(table: Record<string, string>, opt: TrainOption, kind?: string): string | undefined {
   return (kind && table[`${kind}.${opt.name}`]) || table[opt.name];
 }
@@ -144,8 +210,8 @@ export function settingWords(name: string): string {
   return WORDS[name] ?? name.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
 }
 
-export function optionLabel(opt: TrainOption, kind?: string): string {
-  const word = entry(WORDS, opt, kind);
+export function optionLabel(opt: TrainOption, kind = "train"): string {
+  const word = KIND_WORDS[kind]?.[opt.name] ?? entry(WORDS, opt, kind);
   if (word) return word;
   const text = opt.name.replace(/_/g, " ");
   return text[0].toUpperCase() + text.slice(1);
@@ -158,7 +224,7 @@ const HELP: Record<string, string> = {
   model: "The model training starts from: a name on Hugging Face (owner/name) or a folder on this computer. Left empty, one that fits this computer is picked.",
   goal: "What it learns to do. Auto works it out from your examples: questions with answers are learned directly, pairs of better and worse answers teach which is better, answers marked good or bad teach from the marks, and prompts alone are practised with a score.",
   reward: "How its answers are scored when it learns by trying: a built-in scorer, a judge model, or your own function (file.py:function). Several can be given, separated by commas.",
-  teacher: "The larger model it learns to imitate, when what it learns is to copy a teacher.",
+  teacher: "A larger model to learn from: it copies the teacher's answers when what it learns is to copy a teacher, and when it learns by trying (with How much the teacher counts set), the teacher's liking for an answer adds to its score.",
   unseen: "The share of your examples kept out of training to judge the result on. Default 0.1, a tenth.",
   dev: "The share of your examples held back to watch training as it goes. Default 0.1 when the best point is kept, else none.",
   recipe: "A named setup: balanced (the default), best, fast or low-memory. A length and low-memory can be combined.",
@@ -196,6 +262,16 @@ const HELP: Record<string, string> = {
   enable_thinking: "For models that think before they answer: whether that thinking is on while it trains (off by default when it learns by trying).",
   gpus: "How many graphics cards to train on.",
   fsdp_offload: "With two or more graphics cards: keeps part of the model in the computer's memory, to fit a larger one.",
+  moe_router: "For mixture-of-experts models learning by trying: whether the part that picks which experts answer stays fixed (the default, which keeps training steady) or trains too.",
+  lora_merge_aware: "While it learns by trying, works out the adapter's effect as the merged 16-bit model will, so the answers it learns from match the saved model's. Needs the model in 16-bit, not 4-bit.",
+  teacher_weight: "Learning by trying with a teacher model: how much the teacher's liking for an answer adds to its score. Needed with a teacher there, above 0 (for example 0.1); no other way of learning takes it.",
+  teacher_model_kind: "Learning from hints in your examples: which model reads the hint and shows the way. A slow-moving copy of the model (the default), the starting model, or the model as it trains.",
+  allow_high_lr: "Runs anyway where the learning-rate safety checks refuse: a 4-bit run that learns by trying at a learning rate above the limit Actuator sets for it, where training often collapses, or a very small Adam epsilon with an 8-bit optimizer. Use with care.",
+  rubric_mode: "With a judge's rubric and an exact checker together: whether the judge can only take points away from what the checker gave (so a wrong answer never earns points from the judge), or adds its score to the checker's.",
+  reward_normalization: "Learning by trying with several rewards: how their scores are put on one scale. Each reward balanced on its own keeps a reward with large numbers from drowning out the others.",
+  vllm_mode: "Learning by trying: where vLLM writes the answers it learns from. Sharing the training graphics card, on another one, or on another one while training carries on without waiting.",
+  device: "The device to train on, given together with Number format. Left empty, the best one here.",
+  dtype: "The number format of the model's weights, given together with Train on. Left empty, the one chosen for the device.",
   verbose: "Prints every detail of the run in its console, instead of the short account.",
   fp8_training: "Uses FP8 linear layers during training for faster throughput on Ada, Hopper, and Blackwell NVIDIA GPUs (tensorwise or rowwise scaling).",
   qat_scheme: "Simulates low-bit quantization during training so a quantized export keeps higher accuracy on supported NVIDIA GPUs.",
@@ -210,6 +286,13 @@ const HELP: Record<string, string> = {
   es_batch_size: "How many prompts are scored per rollout batch.",
   es_reward_shaping: "How candidate rewards are normalized across the population before updating weights.",
   es_max_tokens: "Maximum tokens generated per candidate answer during Evolution Strategies.",
+  harness: "The agent program that works through each task, running its commands and tools (for example Pi, OpenCode, Hermes or Codex).",
+  coopt: "Alternating: improves the harness and trains the model in turns, and also trains the model alone on the same number of tries (one more training run), then scores them all on held-back tasks.",
+  harness_opt: "Rewrites the agent's instructions (GEPA), or teaches it reusable skills (SkillOpt). Either keeps a change only if it scores better.",
+  guard: "Checks every command the agent is about to run, on this computer, and blocks unsafe ones.",
+  efficiency_shaping: "On tasks the agent already solves, rewards solving them in fewer steps; failed attempts are not penalized.",
+  reflection_model: "Required to improve the harness: a second model that reads what went wrong on practice tasks and suggests changes. A Claude or OpenAI model needs its API key set where Actuator starts; a model served on this computer, through Ollama (ollama/<name>) or any OpenAI-compatible server, needs none.",
+  reflection_api_base: "The address of the OpenAI-compatible server the reflection model runs on (for example http://localhost:8000/v1). Leave it empty for Claude, OpenAI or Ollama.",
   // Refusal removal.
   "abliterate.engine": "Actuator's own refusal removal, or Heretic, a separate tool. Actuator's is the default and tries a range of settings to change the model's other answers as little as possible.",
   mode: "Over-refusal calibration (default without For Experts) removes false refusals on benign requests while keeping harmful refusals intact. Full refusal removal and user-defined topic surgery require Allow Refusal Removal in Settings -> For Experts.",
@@ -245,8 +328,22 @@ const HELP: Record<string, string> = {
   "eval.strict_gate": "Marks the run as failed when the model came out worse than the one it is compared with, instead of only reporting it.",
 };
 
-export function optionHelp(opt: TrainOption, kind?: string): string {
-  return entry(HELP, opt, kind) ?? opt.help;
+/** What a setting does, in words: another kind's own where its option means something else,
+ * else training's where the option is training's own, else the command line's help. */
+export function optionHelp(opt: TrainOption, kind = "train"): string {
+  return KIND_HELP[kind]?.[opt.name] ?? entry(HELP, opt, kind) ?? opt.help;
+}
+
+/** A choice of a choice setting in plain words (ES/goal/engine labels or server `choice_words`). */
+export function choiceLabel(opt: TrainOption, choice: unknown): string {
+  const value = String(choice);
+  if (opt.name === BIND.engine) return productName(value);
+  if (opt.name === BIND.goal) return goalWords(opt, value);
+  if (opt.name === "es_master_weights") return ES_MASTER_WEIGHT_LABELS[value] ?? value;
+  if (opt.name === "es_backend") return ES_BACKEND_LABELS[value] ?? productName(value);
+  if (opt.name === "es_reward_shaping") return ES_REWARD_SHAPING_LABELS[value] ?? words(value);
+  const said = opt.choice_words?.[value];
+  return said ? said[0].toUpperCase() + said.slice(1) : value;
 }
 
 /** Request fields that are not settings: the source, the project, the run's lineage. */
@@ -349,17 +446,64 @@ export function groupOptions(options: TrainOption[]): [string, TrainOption[]][] 
   return Array.from(groups.entries());
 }
 
+/** Plain-English labels for Evolution Strategies enum settings shown in Inspector & Setup. */
+const ES_MASTER_WEIGHT_LABELS: Record<string, string> = {
+  fp32_cpu: "FP32 in RAM (zero drift)",
+  bf16_cpu_sr: "BF16 in RAM (stochastic rounding)",
+  native_inplace: "In-place GPU (fast, lowest RAM)",
+};
+
+const ES_BACKEND_LABELS: Record<string, string> = {
+  auto: "Auto",
+  vllm: "vLLM",
+  torch: "PyTorch",
+  mlx: "MLX",
+};
+
+const ES_REWARD_SHAPING_LABELS: Record<string, string> = {
+  z_score: "Z-score",
+  centered_rank: "Centered rank",
+};
+
+/** A goal in the server's own words (its option's `choice_words`), first letter capital. */
+export function goalWords(goal: TrainOption | undefined, value: string): string {
+  if (value === "es") return "Evolution Strategies (ES)";
+  if (value === "simpo") return "SimPO (reference-free preference)";
+  const said = goal?.choice_words?.[value];
+  if (said) return said[0].toUpperCase() + said.slice(1);
+  if (value === "circuit-breaker" || value === "circuit_breaker") return "Circuit breaker (safety guardrails)";
+  return words(value);
+}
+
+/** Format a recorded setting value for RunSettings / RunPlan display. */
+export function formatSettingValue(name: string, value: unknown, opt?: TrainOption): string {
+  if (typeof value === "string") {
+    if (name === BIND.goal) return goalWords(opt, value);
+    if (name === ES_BIND.masterWeights) return ES_MASTER_WEIGHT_LABELS[value] ?? value;
+    if (name === ES_BIND.backend) return ES_BACKEND_LABELS[value] ?? productName(value);
+    if (name === ES_BIND.rewardShaping) return ES_REWARD_SHAPING_LABELS[value] ?? words(value);
+    if (name === BIND.engine) return productName(value);
+  }
+  return showValue(value);
+}
+
 /** The command line's sections of `actuator train --help`, in the words the screens use. */
 const GROUP_WORDS: Record<string, string> = {
   options: "The run",
   "evaluation & export": "Judging and saving",
   "optional ML-native control (omitted when not passed; zero calibration passes)": "Steering training",
   "evolution strategies": "Evolution Strategies",
+  "evolution strategies (--goal es / --method es)": "Evolution Strategies",
+  "agent harness & co-optimization": "Agent tasks and harness",
+  "agent harness & co-optimization (opt-in; requires GRPO or Harbor task environment)": "Agent tasks and harness",
   "recipe keys": "Training details",
 };
 
 export function groupTitle(group: string): string {
   if (GROUP_WORDS[group]) return GROUP_WORDS[group];
-  const text = group.replace(/[_-]+/g, " ").trim();
+  const lower = group.trim().toLowerCase();
+  if (GROUP_WORDS[lower]) return GROUP_WORDS[lower];
+  // Strip parenthetical CLI flag annotations (e.g. "(--goal es / --method es)") before humanizing.
+  const text = group.replace(/\s*\([^)]*--[^)]*\)/g, "").replace(/[_-]+/g, " ").trim();
   return text ? text[0].toUpperCase() + text.slice(1) : "Other";
 }

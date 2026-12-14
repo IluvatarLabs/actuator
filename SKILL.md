@@ -39,10 +39,30 @@ actuator train data.jsonl --dry-run --json   # the exact recipe train would run;
 
 - `doctor --json`: read `device`, `gpus`, `packages` and `models` (each with its `fit`).
 - `train --dry-run --json`: `refused` is `null` when the run can start; otherwise it holds the
-  refusal record (section 7) and the command exits 2. `recipe` is the runnable YAML.
+  refusal record (section 8) and the command exits 2. `recipe` is the runnable YAML.
 - `validate --json`: `{"ok", "valid", "errors", "warnings", "summary", "refused"}`.
 
-## 3. Train
+## 3. Prepare or build data (`--json`)
+
+Build or curate training data before spending GPU time; every command emits structured JSON with `--json`:
+
+```bash
+actuator data plan concept.yaml --out plan.json --json          # deterministic variety plan; spends 0 tokens
+actuator data preview concept.yaml --count 5 --json             # inspect 5 sample rows before full build
+actuator data build concept.yaml --out data/run --json          # held-out first, disjoint train, SHA-256 manifest
+actuator data distill-prompt --system-prompt @sys.txt \
+  --prompts prompts.jsonl --teacher ollama/qwen3:8b \
+  --out data/distill --mask-pii --json                          # strips system prompt into train_no_sysprompt.jsonl
+actuator data traces agent-logs.jsonl --out data/passing_traces.jsonl [--min-reward 1.0] [--drop-leaked] [--json]  # keep passing runs in a single JSONL file, redact/drop leakage
+actuator data search "math reasoning" --json                                              # Hub search with license, size and recipe fit
+actuator data push data/run OWNER/NAME [--public] [--dry-run] [--json]                    # validate, write dataset card and push to your Hub account
+```
+
+- `build` writes `heldout.jsonl` first so held-out prompts never leak into `train.jsonl`; for GRPO with a verifier, RL tasks are kept only when the reference answer scores `>= 1.0` and an empty answer scores `<= 0.0`.
+- `distill-prompt` runs the teacher with your system prompt, strips the system prompt from `train_no_sysprompt.jsonl` (`[user, assistant]` turns only), and writes `heldout_prompts.jsonl`, `distill_recipe.yaml`, and `eval_plan.json` (unprompted trained model vs. prompted base model).
+- Teacher/judge providers: local servers (`ollama/<model>`, `vllm/<model>`), local subscription CLIs (`cli:claude`, `cli:codex`, `cli:agy`, `cli:gemini`, `cli:opencode`; `cli:claude` runs in isolated zero-tool mode), or BYO API keys (`openai/<model>`, `anthropic/<model>`, `openrouter/<model>`). Pass `--mask-pii` to redact secrets and personal data before egress.
+
+## 4. Train
 
 ```bash
 actuator train data.jsonl --out runs/my-run                                  # model and settings fit to this machine
@@ -60,7 +80,7 @@ actuator run recipe.yaml                                                     # a
   wait for it to exit; the run folder holds `receipt.json` once the run has ended. An existing
   `--out` is refused unless you pass `--overwrite`.
 
-## 4. Inspect the result
+## 5. Inspect the result
 
 ```bash
 actuator explain runs/my-run --json
@@ -74,7 +94,7 @@ and `evidence` lists integrity problems; `explain` exits 2 when either is so. Pa
 `--strict-gate` to `train` or `run` to make a significant regression or a generation warning
 exit 2 and block export.
 
-## 5. Stop and resume
+## 6. Stop and resume
 
 ```bash
 actuator stop runs/my-run      # stops after the current step, keeps the model and judges it
@@ -91,7 +111,7 @@ it again (`actuator resume runs/my-run --fsdp-offload`). `stop` is for a run sti
 a run that ended early it may still exit 0 (it cannot always tell one from a live run, and the
 stop it leaves there is never read), so its exit code does not say a run was training.
 
-## 6. Export
+## 7. Export
 
 ```bash
 actuator export runs/my-run --gguf --out runs/my-run-gguf                   # q4_k_m GGUF for llama.cpp, Ollama, LM Studio
@@ -103,7 +123,7 @@ actuator export runs/my-run --mlx --out runs/my-run-mlx                     # ML
 `--out` must be a new or empty directory. A GGUF is judged against the 16-bit model on the
 run's held-back examples unless you pass `--no-judge`.
 
-## 7. Exit codes and refusal records
+## 8. Exit codes and refusal records
 
 | Code | Meaning |
 | --- | --- |

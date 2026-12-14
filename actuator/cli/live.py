@@ -15,7 +15,13 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, TextIO
 
-__all__ = ["ProgressView", "progress"]
+__all__ = ["AGENT_ADDRESS_FILE", "ProgressView", "progress"]
+
+AGENT_ADDRESS_FILE = "agent-address.txt"
+"""``<run>/agent-address.txt``: the address of a run's agent proxy (``transform.external_agent``),
+one line, which the training process writes while the proxy runs
+(``adapters/trl/async_grpo.AsyncAgenticGRPOTrainer``) and the view shows as ``Agent address:
+<url>``, since the training's own output goes to ``training.log`` without ``-v``."""
 
 UNSCORED_SHARE = "frac_answers_unscored"
 """The key a container task set's run logs the share of its answers not scored under
@@ -55,6 +61,8 @@ class ProgressView:
         # (`environments.UNSCORED_SHARE`).
         self.unscored: tuple[int | None, float] = (None, 0.0)
         self.shared_at: int | None = None  # the step of the last row that carried it
+        self.agent_file = self.path.with_name(AGENT_ADDRESS_FILE)
+        self.agent_shown = self._agent_address()  # one an earlier run left is not shown
 
     def starting(self) -> None:
         """The plain view's first line, :data:`STARTING`: on a terminal the row the step will
@@ -66,7 +74,12 @@ class ProgressView:
         self.out.flush()
 
     def poll(self) -> None:
-        """Read what landed since the last poll and redraw the line."""
+        """Read what landed since the last poll and redraw the line; say the agent proxy's
+        address once the training process has written it."""
+        address = self._agent_address()
+        if address and address != self.agent_shown:
+            self.agent_shown = address
+            self._say(f"Agent address: {address}")
         try:
             with self.path.open("rb") as stream:
                 stream.seek(self.offset)
@@ -87,6 +100,21 @@ class ProgressView:
                     self.unscored, self.shared_at = (self.shared_at, float(share)), row.get("step")
         if lines and not self.ended:
             self._draw()
+
+    def _agent_address(self) -> str | None:
+        try:
+            return self.agent_file.read_text(encoding="utf-8").strip() or None
+        except OSError:
+            return None
+
+    def _say(self, text: str) -> None:
+        """``text`` as a line of its own, above the plain row a terminal rewrites in place."""
+        if self.tty and self.plain and self.drawn and not self.ended:
+            self.out.write("\r\x1b[K" + text + "\n")
+            self._row(self.status() if self.latest else self.STARTING)
+        else:
+            self.out.write(text + "\n")
+        self.out.flush()
 
     def finish(self) -> None:
         """End the line, so whatever is printed next starts its own."""

@@ -60,6 +60,7 @@ _DOING = {
     "kto": ("learning from your answers marked good or bad", "KTO"),
     "grpo": ("practising on your prompts, scored by a reward", "GRPO"),
     "distill": ("learning from a teacher model", "distillation"),
+    "self_distill": ("learning from the hints in your examples", "self-distillation"),
     "reward": ("learning to score answers", "a reward model"),
 }
 """Each ``transform.kind`` in words, then the method's own name for a reader who knows it."""

@@ -25,46 +25,64 @@ import importlib.util
 import json
 import math
 import os
+import re
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import types
+import urllib.error
+import urllib.parse
 import urllib.request
-from collections.abc import Callable, Iterator
+import uuid
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from typing import IO, Any
 
+from actuator.adapters.trl.unsloth import REPAIR as UNSLOTH_REPAIR
 from actuator.cli._render import labelled, render_refusal
 from actuator.errors import ActuatorRefusal, install_command, stalled_collective, write_refusal
 
 __all__ = [
     "CHECKPOINTS_DIR",
     "COMPLETIONS_FILE",
+    "RUN_ID_ENV",
+    "SLEEP_MODE_ENV",
     "STOP_FILE",
     "TRAINING_LOG",
     "UNSLOTH_FIRST",
     "VLLM_URL",
     "LoggedRefusal",
+    "allocate_ephemeral_loopback_port",
+    "build_vllm_server_command",
     "check",
     "check_before_download",
     "check_gpus",
     "first_on_sigterm",
     "inside_launch",
+    "managed_vllm_server",
     "needs_subprocess",
     "pin_one_card",
+    "register_lora_adapter",
     "relaunch",
+    "remove_task_containers",
     "report_dir",
     "request_stop",
+    "run_training_step_with_launch",
     "saying",
+    "serialize_step_recipe_yaml",
     "stops_on_sigterm",
     "trains_to_end",
+    "unload_lora_adapter",
     "visible_gpus",
+    "wake_vllm_server",
     "writes_to",
 ]
 
-UNSLOTH_FIRST = """\
+UNSLOTH_FIRST = f"""\
 import sys
 try:
     import unsloth
@@ -73,9 +91,9 @@ except Exception:
     traceback.print_exc()
     print(
         "actuator: Unsloth failed to import (the error above), so the unsloth engine cannot "
-        "train here; nothing was trained and this run's verdict is unknown. Install or repair "
-        f"Unsloth with: {install_command('unsloth')}, or train on Actuator's own engine "
-        "(training.engine: actuator).",
+        "train here; nothing was trained and this run's verdict is unknown. To repair it, "
+        + {UNSLOTH_REPAIR!r}
+        + "; or train on Actuator's own engine (training.engine: actuator).",
         file=sys.stderr,
     )
     sys.exit(3)
@@ -83,10 +101,12 @@ from actuator.cli import main
 sys.exit(main())
 """
 """The program of the unsloth engine's training stage (``python -c``, a child of the stock CLI
-process): ``unsloth`` before anything else, then the CLI, with the same ``run`` command line. The
-parent's pre-spend checks refuse an Unsloth that is not installed or has no GPU (exit 2); one that
-is installed and still fails to import is a crash under the CLI's contract, exit 3
-(``_main.EXIT_CRASH``), not Python's 1."""
+process, run by the Python of Unsloth's environment, ``unsloth.interpreter``): ``unsloth`` before
+anything else, then the CLI, with the same ``run`` command line. The parent's pre-spend checks
+refuse an Unsloth that is not installed or has no GPU (exit 2); one that is installed and still
+fails to import is a crash under the CLI's contract, exit 3 (``_main.EXIT_CRASH``), not Python's
+1. What to do then is written into the program by this process (``unsloth.REPAIR``): the program
+imports nothing of Actuator's before ``unsloth``."""
 
 VLLM_HOST, VLLM_PORT = "127.0.0.1", 8000
 """Loopback only, as ``actuator serve`` binds: dev mode exposes
@@ -151,8 +171,23 @@ hand); with the recorder off, the same stall ended in 2.5 minutes, the watchdog 
 process as it is made to, and the run's refusal said why (``errors.stalled_collective``)."""
 
 SERVER_ENV = "ACTUATOR_VLLM_SERVER"
-"""Set, to :data:`VLLM_URL`, in the environment of the training a server-mode launch starts:
+"""Set, to the active loopback vLLM URL (default :data:`VLLM_URL`, or an ephemeral loopback port
+for multi-LoRA / harness runs), in the environment of the training a server-mode launch starts:
 that process runs the same recipe and must train against this server, not start another."""
+
+RUN_ID_ENV = "ACTUATOR_RUN_ID"
+"""Sanitized run identifier exported to child processes so external-harness Docker containers and
+``--internal`` networks carry a consistent ``actuator.run_id`` label for cleanup."""
+
+SLEEP_MODE_ENV = "ACTUATOR_VLLM_SLEEP_MODE"
+"""Set to ``"1"`` when the launcher starts a loopback ``--enable-sleep-mode`` vLLM server on the
+training GPU (1-GPU sleep/wake harness mode)."""
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_VLLM_LORA_RANKS = (8, 16, 32, 64, 128, 256, 320, 512)
+_SAFE_DOCKER_IDENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_RUN_ID_MARKER = ".actuator-run-id"
 
 TASKS_PARENT_ENV = "ACTUATOR_TASKS_PARENT"
 """Where set, the folder a run that plays a container task set makes its task folder in
@@ -165,14 +200,153 @@ COMPOSE_FILES_LABEL = "com.docker.compose.project.config_files"
 """The label Docker Compose puts on every container it makes: the compose files it was made from,
 by their absolute paths, comma-separated (Compose's ``api.ConfigFilesLabel``)."""
 
+OPENENV_RUN_ENV = "ACTUATOR_RUN_ID"
+"""Environment variable tagging Docker containers launched for ``openenv:docker://`` runs."""
+
+OPENENV_RUN_LABEL = "actuator.openenv.run"
+"""Docker label placed on ``openenv:docker://`` containers so teardown can reap orphans."""
+
+RUN_ID_LABEL = "actuator.run_id"
+"""The label Actuator puts on every external-harness Docker container so killed/interrupted runs
+never leak containers or ``--internal`` networks (:func:`remove_task_containers`)."""
+
 _TASKS: list[Path] = []
 """The task folder of the run this process launches (:func:`task_folder`), while it runs."""
+_RUN_IDS: list[str] = []
+"""Sanitized run identifiers paired with :data:`_TASKS` for container/network cleanup."""
+
+
+def _sanitize_run_id(raw: str | None) -> str:
+    """Normalize a run identifier to match ``TrajectoryAuthManager`` and Docker label rules."""
+    import secrets
+
+    text = re.sub(r"[^A-Za-z0-9_-]", "-", str(raw or "").strip()).strip("-_")
+    if not text or not text[0].isalnum():
+        return f"run-{secrets.token_hex(8)}"
+    return text[:64]
+
+
+def _harness_list(recipe: Any) -> tuple[str, ...]:
+    """Return configured external harness name(s) on ``recipe`` defensively (empty when unset)."""
+    transform = getattr(recipe, "transform", None)
+    names: list[str] = []
+    for raw in (
+        getattr(transform, "harnesses", None),
+        getattr(transform, "harness", None),
+        getattr(recipe, "harness", None),
+    ):
+        if isinstance(raw, str):
+            item = raw.strip()
+            if item and item not in names:
+                names.append(item)
+        elif isinstance(raw, (list, tuple, set)):
+            for entry in raw:
+                item = str(entry).strip()
+                if item and item not in names:
+                    names.append(item)
+    return tuple(names)
+
+
+def _has_harness(recipe: Any) -> bool:
+    """Whether ``recipe`` opts into loop-owning external harness mode (``transform.harness``)."""
+    return bool(_harness_list(recipe))
+
+
+def _uses_sleep_wake_1gpu(
+    recipe: Any, cards: list[tuple[str, int | None]], gpus: int
+) -> bool:
+    """Whether an external-harness vLLM run shares one GPU via HTTP sleep/wake coordination."""
+    if not (_has_harness(recipe) and _generates_with_vllm(recipe)):
+        return False
+    trainer_args = getattr(recipe, "trainer_args", None) or {}
+    if trainer_args.get("vllm_server_base_url"):
+        return False
+    transform = getattr(recipe, "transform", None)
+    exec_mode = str(
+        getattr(transform, "execution_mode", None)
+        or getattr(recipe, "execution_mode", None)
+        or ""
+    ).strip().lower()
+    if exec_mode == "sleep_wake_1gpu":
+        return True
+    if exec_mode == "shared_vllm_async":
+        return False
+    return gpus == 1 and len(cards) <= 1
+
+
+def allocate_ephemeral_loopback_port() -> int:
+    """Allocate an ephemeral free TCP port bound strictly to loopback ``127.0.0.1``."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind((VLLM_HOST, 0))
+        return int(sock.getsockname()[1])
+
+
+def _round_vllm_lora_rank(rank: int) -> int:
+    """Round an adapter rank up to the smallest ``max_lora_rank`` accepted by vLLM."""
+    target = max(1, int(rank))
+    for candidate in _VLLM_LORA_RANKS:
+        if candidate >= target:
+            return candidate
+    return _VLLM_LORA_RANKS[-1]
+
+
+def _resolve_vllm_port(
+    recipe: Any,
+    vllm_port: int | str | None = None,
+    *,
+    enable_lora: bool = False,
+    enable_sleep_mode: bool = False,
+) -> int:
+    """Resolve the vLLM loopback port: ephemeral for ``0``/``"auto"`` or LoRA/harness/sleep modes,
+    preserving default :data:`VLLM_PORT` (8000) for existing non-harness callers."""
+    trainer_args = getattr(recipe, "trainer_args", None) or {}
+    settings = getattr(recipe, "trainer_settings", None)
+    raw = vllm_port
+    if raw is None:
+        raw = trainer_args.get("vllm_port")
+    if raw is None:
+        raw = trainer_args.get("vllm_server_port")
+    if raw is None and settings is not None:
+        raw = getattr(settings, "vllm_port", None)
+
+    if isinstance(raw, bool):
+        raise ActuatorRefusal(
+            f"vLLM port must be an integer (0..65535) or 'auto', got {raw!r}. Nothing was run."
+        )
+    if raw is None:
+        if enable_lora or enable_sleep_mode or _has_harness(recipe):
+            return allocate_ephemeral_loopback_port()
+        return VLLM_PORT
+    if isinstance(raw, str):
+        cleaned = raw.strip().lower()
+        if cleaned in ("", "auto", "0"):
+            return allocate_ephemeral_loopback_port()
+        try:
+            parsed = int(cleaned)
+        except ValueError as exc:
+            raise ActuatorRefusal(
+                f"vLLM port must be an integer (0..65535) or 'auto', got {raw!r}. Nothing was run."
+            ) from exc
+    else:
+        parsed = int(raw)
+    if parsed == 0:
+        return allocate_ephemeral_loopback_port()
+    if not (1 <= parsed <= 65535):
+        raise ActuatorRefusal(
+            f"vLLM port must be between 1 and 65535 (or 0/'auto'), got {parsed}. Nothing was run."
+        )
+    return parsed
+
+_OPENENV_RUNS: list[str] = []
+"""Active ``ACTUATOR_RUN_ID`` tags for OpenEnv runs launched by this process."""
 
 
 @contextlib.contextmanager
 def task_folder(recipe: Any) -> Iterator[Path | None]:
     """A temporary folder the run owns, for a recipe that plays a container task set
-    (``transform.environment: harbor:...``), else ``None``; removed on the way out.
+    (``transform.environment: harbor:...`` or external ``transform.harness``), else ``None``;
+    removed on the way out. Also scopes OpenEnv run container cleanup (``actuator.openenv.run``)
+    when ``transform.environment`` is ``openenv:...`` or ``ACTUATOR_RUN_ID`` is set.
 
     The processes that play the run's tasks, the training stage (:func:`relaunch`) and each
     measurement of the task set (``flows.run_measurement``), get it as their ``TMPDIR``
@@ -180,102 +354,313 @@ def task_folder(recipe: Any) -> Iterator[Path | None]:
     (:func:`after_playing`). Harbor writes a task's compose files into the temporary folder of
     the process that plays it (0.25.0 ``environments/docker/docker.py``,
     ``TemporaryDirectory()`` at ``:509``, ``:521``, ``:528-531``, ``:573``), the mounts' and the
-    environment's on every start before any compose command (``:1040-1041``; TRL's trial folder
-    too, ``trl/experimental/harbor/_env.py:109``), and Docker records those paths on every
-    container made from them (:data:`COMPOSE_FILES_LABEL`), so Docker's own record tells this
-    run's containers from another's: the compose project's name is drawn at random for each play
-    (``_env.py:114``) and its other labels are shared. A short name in the temporary folder, not
-    a folder inside the run's: Python's ``multiprocessing`` puts its sockets in ``TMPDIR``
-    (``multiprocessing.util.get_temp_dir``), and a socket's path is held to 108 bytes on Linux
-    (``unix(7)``). What else keeps a cache there starts afresh on such a run (torch inductor's,
-    ``<tmp>/torchinductor_<user>``)."""
+    environment's on every start before any compose command (``:1040-1041``; Actuator's native
+    Harbor trial folder too, ``actuator/adapters/trl/harbor_native.py``), and Docker records those
+    paths on every container made from them (:data:`COMPOSE_FILES_LABEL`), so Docker's own record
+    tells this run's containers from another's: the compose project's name is drawn at random for
+    each play (``harbor_native.py``) and its other labels are shared. A short name in the temporary
+    folder, not a folder inside the run's: Python's ``multiprocessing`` puts its sockets in
+    ``TMPDIR`` (``multiprocessing.util.get_temp_dir``), and a socket's path is held to 108 bytes on
+    Linux (``unix(7)``). What else keeps a cache there starts afresh on such a run (torch
+    inductor's, ``<tmp>/torchinductor_<user>``)."""
     try:
-        from actuator.recipes.schema import HARBOR
+        from actuator.recipes.schema import HARBOR, OPENENV
     except ImportError:
-        HARBOR = "harbor:"
+        HARBOR, OPENENV = "harbor:", "openenv:"
 
-    if not str(recipe.transform.environment or "").startswith(HARBOR):
-        yield None
-        return
-    parent = os.environ.get(TASKS_PARENT_ENV)
-    if parent:
-        Path(parent).mkdir(parents=True, exist_ok=True)
-    folder = Path(tempfile.mkdtemp(prefix="actuator-tasks-", dir=parent or None))
-    _TASKS.append(folder)
+    env_spec = str(getattr(getattr(recipe, "transform", None), "environment", None) or "")
+    is_harbor = env_spec.startswith(HARBOR) or _has_harness(recipe)
+    is_openenv = env_spec.startswith(OPENENV)
+    preset_run_id = os.environ.get(OPENENV_RUN_ENV)
+    openenv_tag: str | None = None
+    set_env = False
+    if is_openenv or preset_run_id:
+        openenv_tag = preset_run_id or f"actuator-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        _OPENENV_RUNS.append(openenv_tag)
+        if not preset_run_id:
+            os.environ[OPENENV_RUN_ENV] = openenv_tag
+            set_env = True
+
+    folder: Path | None = None
+    run_id: str | None = None
+    if is_harbor:
+        parent = os.environ.get(TASKS_PARENT_ENV)
+        if parent:
+            Path(parent).mkdir(parents=True, exist_ok=True)
+        folder = Path(tempfile.mkdtemp(prefix="actuator-tasks-", dir=parent or None))
+        run_id = _sanitize_run_id(
+            os.environ.get(RUN_ID_ENV) or getattr(getattr(recipe, "run", None), "id", None)
+        )
+        marker = folder / _RUN_ID_MARKER
+        with contextlib.suppress(OSError):
+            marker.write_text(run_id + "\n", encoding="utf-8")
+            os.chmod(marker, 0o600)
+        _TASKS.append(folder)
+        _RUN_IDS.append(run_id)
     try:
+        if is_harbor:
+            parent = os.environ.get(TASKS_PARENT_ENV)
+            if parent:
+                Path(parent).mkdir(parents=True, exist_ok=True)
+            folder = Path(tempfile.mkdtemp(prefix="actuator-tasks-", dir=parent or None))
+            _TASKS.append(folder)
         yield folder
     finally:
-        _TASKS.remove(folder)
-        _discard_scored(folder)
+        if folder is not None:
+            _TASKS.remove(folder)
+            if run_id is not None:
+                _RUN_IDS.remove(run_id)
+            _discard_scored(folder)
+        if openenv_tag is not None:
+            _OPENENV_RUNS.remove(openenv_tag)
+            if set_env and os.environ.get(OPENENV_RUN_ENV) == openenv_tag:
+                os.environ.pop(OPENENV_RUN_ENV, None)
+            remove_openenv_containers(openenv_tag)
 
 
 def playing() -> dict[str, str]:
     """What a process that plays the run's tasks takes beside this process's environment:
-    ``TMPDIR``, the run's task folder (:func:`task_folder`); nothing where this process launches
-    no run that plays them."""
-    return {"TMPDIR": str(_TASKS[-1])} if _TASKS else {}
+    ``TMPDIR``, the run's task folder (:func:`task_folder`), and ``ACTUATOR_RUN_ID`` when a
+    Harbor/harness or OpenEnv run is active; nothing where this process launches no run that plays
+    them."""
+    extra: dict[str, str] = {}
+    if _TASKS:
+        extra["TMPDIR"] = str(_TASKS[-1])
+    if _RUN_IDS:
+        extra[RUN_ID_ENV] = _RUN_IDS[-1]
+    elif _OPENENV_RUNS:
+        extra[OPENENV_RUN_ENV] = _OPENENV_RUNS[-1]
+    return extra
 
 
 def after_playing() -> None:
     """Once a process that played the run's tasks has ended, however it ended, remove the task
-    containers it left (:func:`remove_task_containers` on the run's task folder); nothing where
-    this process launches no run that plays them."""
+    containers it left (:func:`remove_task_containers` on the run's task folder and
+    :func:`remove_openenv_containers` for any labeled ``actuator.openenv.run`` containers);
+    nothing where this process launches no run that plays them."""
     if _TASKS:
-        remove_task_containers(_TASKS[-1])
+        remove_task_containers(_TASKS[-1], run_id=_RUN_IDS[-1] if _RUN_IDS else None)
+    if _OPENENV_RUNS:
+        remove_openenv_containers(_OPENENV_RUNS[-1])
+    elif os.environ.get(OPENENV_RUN_ENV):
+        remove_openenv_containers(os.environ[OPENENV_RUN_ENV])
 
 
-def remove_task_containers(folder: Path) -> None:
+def remove_openenv_containers(run_tag: str) -> None:
+    """Forcibly remove any Docker containers labeled ``actuator.openenv.run=<run_tag>``."""
+    import shutil
+
+    if not run_tag:
+        return
+    docker = shutil.which("docker")
+    if docker is None:
+        return
+    interrupted: list[BaseException] = []
+    listing = [
+        docker,
+        "ps",
+        "-aq",
+        "--filter",
+        f"label={OPENENV_RUN_LABEL}={run_tag}",
+    ]
+    ((code, listed, said),) = _ended([listing], interrupted)
+    if code != 0:
+        print(
+            f"actuator: OpenEnv containers for run {run_tag} could not be listed (docker ps "
+            f"{said}); docker ps -a lists any that are left.",
+            file=sys.stderr,
+        )
+    else:
+        cids = [cid.strip() for cid in listed.splitlines() if cid.strip()]
+        if cids:
+            ((rm_code, _, rm_said),) = _ended([[docker, "rm", "-f", *cids]], interrupted)
+            if rm_code != 0:
+                print(
+                    f"actuator: OpenEnv containers for run {run_tag} could not be removed "
+                    f"(docker rm -f {rm_said}); docker ps -a lists them.",
+                    file=sys.stderr,
+                )
+    if interrupted:
+        raise interrupted[0]
+
+
+def _discover_run_labels_and_networks(
+    folder: Path | None, explicit_run_id: str | None
+) -> tuple[list[str], list[str]]:
+    """Collect safe ``actuator.run_id`` values and the Docker networks their trials share."""
+    run_ids: set[str] = set()
+    networks: set[str] = set()
+    if explicit_run_id and _SAFE_DOCKER_IDENT_RE.fullmatch(explicit_run_id.strip()):
+        run_ids.add(explicit_run_id.strip())
+    if folder is None or not folder.is_dir():
+        return sorted(run_ids), sorted(networks)
+
+    marker = folder / _RUN_ID_MARKER
+    if marker.is_file():
+        with contextlib.suppress(OSError):
+            for line in marker.read_text(encoding="utf-8").splitlines():
+                cand = line.strip()
+                if cand and _SAFE_DOCKER_IDENT_RE.fullmatch(cand):
+                    run_ids.add(cand)
+
+    with contextlib.suppress(OSError):
+        for overlay in folder.rglob("actuator-hardening-*.json"):
+            if not overlay.is_file() or overlay.is_symlink():
+                continue
+            try:
+                doc = json.loads(overlay.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(doc, dict):
+                continue
+            services = doc.get("services")
+            if isinstance(services, dict):
+                for svc in services.values():
+                    if not isinstance(svc, dict):
+                        continue
+                    labels = svc.get("labels")
+                    if isinstance(labels, dict):
+                        cand = str(labels.get(RUN_ID_LABEL) or "").strip()
+                        if cand and _SAFE_DOCKER_IDENT_RE.fullmatch(cand):
+                            run_ids.add(cand)
+            nets = doc.get("networks")
+            if isinstance(nets, dict):
+                for net_cfg in nets.values():
+                    if isinstance(net_cfg, dict):
+                        net_name = str(net_cfg.get("name") or "").strip()
+                        if net_name and _SAFE_DOCKER_IDENT_RE.fullmatch(net_name):
+                            networks.add(net_name)
+    return sorted(run_ids), sorted(networks)
+
+
+def remove_task_containers(folder: Path | None = None, *, run_id: str | None = None) -> None:
     """Remove every Docker Compose project with a container whose compose files lie in
-    ``folder`` (:data:`COMPOSE_FILES_LABEL`, read with ``docker ps``), as Harbor removes a task's
-    environment it stops with ``delete`` (0.25.0 ``environments/docker/docker.py:1187-1215``),
-    but by Compose from the project's own labels, so no compose file is needed:
-    ``docker compose --project-name NAME down --rmi local --volumes --remove-orphans`` takes the
-    project's containers, its networks and volumes, and the images it built (Compose rebuilds
-    the project from its containers and the engine's labelled volumes and networks,
-    ``pkg/compose/down.go``, ``projectOrFromResources``; with ``--project-name`` and no compose
-    file named, by ``--file`` or ``COMPOSE_FILE``, Compose loads none, ``cmd/compose/compose.go``,
-    ``projectOrName``). A label's path is compared resolved, as the folder is (macOS's ``/var``
-    is ``/private/var``). The projects are removed at once, each command in a session of its
-    own, so the terminal's Ctrl-C does not reach them, and a Ctrl-C or SIGTERM
-    (:func:`stops_on_sigterm`) raised while they run is raised once they have all ended. Nothing
-    without ``docker``. A project that cannot be removed is said on stderr and never raised over
-    the reason the run ended."""
+    ``folder`` (:data:`COMPOSE_FILES_LABEL`, read with ``docker ps``), AND every container and
+    Docker network labelled with ``actuator.run_id=<id>`` for ``run_id`` and every id the
+    trials' Compose overlays in ``folder`` carry (``actuator-hardening-*.json``, written by
+    ``harbor_openenv.build_hardened_compose_overlay``), plus the networks those overlays name, so
+    killed or interrupted external-harness runs never leak containers or networks.
+
+    Compose projects are removed via ``docker compose --project-name NAME down --rmi local
+    --volumes --remove-orphans``; run-ID labelled containers are force-removed with their
+    volumes via ``docker rm --force --volumes``; and those networks are removed via ``docker
+    network rm``. All commands run in sessions of their own so Ctrl-C or
+    SIGTERM raised while they run is raised once cleanup finishes. Nothing without ``docker``."""
     import shutil
 
     docker = shutil.which("docker")
     if docker is None:
         return
     interrupted: list[BaseException] = []
-    shown = '{{.Label "com.docker.compose.project"}}\t{{.Label "' + COMPOSE_FILES_LABEL + '"}}'
-    listing = [docker, "ps", "--all", "--filter", "label=com.docker.compose.project"]
-    ((code, listed, said),) = _ended([[*listing, "--format", shown]], interrupted)
-    if code != 0:
-        print(
-            f"actuator: the task containers made in {folder} could not be listed (docker ps "
-            f"{said}); docker ps -a lists any that are left.",
-            file=sys.stderr,
-        )
-    root = folder.resolve()
-    projects = sorted(
-        {
-            project
-            for project, _, files in (line.partition("\t") for line in listed.splitlines())
-            if project
-            and any(Path(name).resolve().is_relative_to(root) for name in files.split(",") if name)
-        }
-    )
-    downs = [
-        [docker, "compose", "--project-name", project, "down", "--rmi", "local", "--volumes",
-         "--remove-orphans"]
-        for project in projects
-    ]
-    for project, (code, _, said) in zip(projects, _ended(downs, interrupted)):
+
+    if folder is not None:
+        shown = '{{.Label "com.docker.compose.project"}}\t{{.Label "' + COMPOSE_FILES_LABEL + '"}}'
+        listing = [docker, "ps", "--all", "--filter", "label=com.docker.compose.project"]
+        ((code, listed, said),) = _ended([[*listing, "--format", shown]], interrupted)
         if code != 0:
             print(
-                f"actuator: the task containers of compose project {project} could not be "
-                f"removed (docker compose down {said}); docker ps -a lists them.",
+                f"actuator: the task containers made in {folder} could not be listed (docker ps "
+                f"{said}); docker ps -a lists any that are left.",
                 file=sys.stderr,
             )
+        root = folder.resolve()
+        projects = sorted(
+            {
+                project
+                for project, _, files in (line.partition("\t") for line in listed.splitlines())
+                if project
+                and any(
+                    Path(name).resolve().is_relative_to(root)
+                    for name in files.split(",")
+                    if name
+                )
+            }
+        )
+        downs = [
+            [
+                docker,
+                "compose",
+                "--project-name",
+                project,
+                "down",
+                "--rmi",
+                "local",
+                "--volumes",
+                "--remove-orphans",
+            ]
+            for project in projects
+        ]
+        for project, (code, _, said) in zip(projects, _ended(downs, interrupted)):
+            if code != 0:
+                print(
+                    f"actuator: the task containers of compose project {project} could not be "
+                    f"removed (docker compose down {said}); docker ps -a lists them.",
+                    file=sys.stderr,
+                )
+
+    run_ids, candidate_networks = _discover_run_labels_and_networks(folder, run_id)
+    if run_ids:
+        ps_cmds = [
+            [docker, "ps", "--all", "--quiet", "--filter", f"label={RUN_ID_LABEL}={rid}"]
+            for rid in run_ids
+        ]
+        container_ids: list[str] = []
+        seen_cids: set[str] = set()
+        for rid, (code, out, said) in zip(run_ids, _ended(ps_cmds, interrupted)):
+            if code != 0:
+                print(
+                    f"actuator: task containers labelled {RUN_ID_LABEL}={rid} could not be "
+                    f"listed (docker ps {said}); docker ps -a lists any that are left.",
+                    file=sys.stderr,
+                )
+                continue
+            for line in out.splitlines():
+                cid = line.strip()
+                if cid and cid not in seen_cids:
+                    seen_cids.add(cid)
+                    container_ids.append(cid)
+        if container_ids:
+            ((code, _, said),) = _ended(
+                [[docker, "rm", "--force", "--volumes", *container_ids]],
+                interrupted,
+            )
+            if code != 0:
+                print(
+                    f"actuator: task containers ({', '.join(container_ids[:5])}) could not be "
+                    f"removed (docker rm {said}); docker ps -a lists any that are left.",
+                    file=sys.stderr,
+                )
+
+        # Remove the networks these run IDs' trials shared.
+        net_list_cmds: list[list[str]] = []
+        for rid in run_ids:
+            net_list_cmds.append(
+                [docker, "network", "ls", "--quiet", "--filter", f"label={RUN_ID_LABEL}={rid}"]
+            )
+        for net_name in candidate_networks:
+            net_list_cmds.append(
+                [docker, "network", "ls", "--quiet", "--filter", f"name=^{re.escape(net_name)}$"]
+            )
+        net_ids: list[str] = []
+        seen_nets: set[str] = set()
+        for code, out, _said in _ended(net_list_cmds, interrupted):
+            if code != 0:
+                continue
+            for line in out.splitlines():
+                nid = line.strip()
+                if nid and nid not in seen_nets:
+                    seen_nets.add(nid)
+                    net_ids.append(nid)
+        if net_ids:
+            rm_cmds = [[docker, "network", "rm", nid] for nid in net_ids]
+            for nid, (code, _, said) in zip(net_ids, _ended(rm_cmds, interrupted)):
+                if code != 0 and "not found" not in said.lower():
+                    print(
+                        f"actuator: task Docker network {nid} could not be removed "
+                        f"(docker network rm {said}); docker network ls lists any that are left.",
+                        file=sys.stderr,
+                    )
+
     if interrupted:
         raise interrupted[0]
 
@@ -320,7 +705,15 @@ def _ended(
 def report_dir(args: Any, recipe: Any) -> Path:
     """The run's directory, as ``flows.claim_run_dir`` names it: ``--out`` (else the recipe's
     ``report:``), then ``--new-run-id``."""
-    return Path(args.out or recipe.report) / (getattr(args, "new_run_id", None) or "")
+    new_run_id = getattr(args, "new_run_id", None)
+    if new_run_id is not None:
+        if new_run_id in ("", ".", "..") or "/" in new_run_id or "\\" in new_run_id:
+            raise ActuatorRefusal(
+                f"--new-run-id {new_run_id!r} must be a single directory name with no path "
+                f"separators or parent references."
+            )
+        return Path(args.out or recipe.report) / new_run_id
+    return Path(args.out or recipe.report)
 
 
 def _mlx_run_kind(run_dir: str | Path) -> str | None:
@@ -377,15 +770,24 @@ def request_stop(run_dir: str | Path) -> Path:
             f"train` or `actuator run` (train prints it as it starts). Nothing was stopped."
         )
     receipt, refused = run / "receipt.json", run / REFUSED_FILE
-    if receipt.is_file() or refused.is_file():
-        record, then = (
-            ("its receipt is written", f"`actuator explain {run} --plain` says how it did")
-            if receipt.is_file()
-            else (f"the refusal that ended it is in {refused}", "that file says why")
-        )
+    if receipt.is_file():
         raise ActuatorRefusal(
-            f"The run in {run} has already ended ({record}), so there is nothing to stop: "
-            f"{then}. Nothing was stopped."
+            f"The run in {run} has already ended (its receipt is written), so there is nothing "
+            f"to stop: `actuator explain {run} --plain` says how it did. Nothing was stopped."
+        )
+    if refused.is_file():
+        try:
+            reason = refused.read_text(encoding="utf-8").strip()
+        except OSError:
+            reason = ""
+        if reason:
+            raise ActuatorRefusal(
+                f"The run in {run} has already ended (the refusal that ended it is in "
+                f"{refused}): {reason} Nothing was stopped."
+            )
+        raise ActuatorRefusal(
+            f"The run in {run} has already ended (the refusal that ended it is in {refused}), "
+            f"so there is nothing to stop: that file says why. Nothing was stopped."
         )
     if trains_to_end(run):
         kind = _mlx_run_kind(run) or ""
@@ -513,11 +915,18 @@ def check(
             raise ActuatorRefusal(problem)
         cards = visible_gpus()
         if server:
-            asked = (
-                f"{count} to train on and 1 for the vLLM server that writes the model's answers "
-                f"(training.vllm_mode: {recipe.trainer_settings.vllm_mode})"
-            )
-            _refuse_count(count + 1, asked, cards)
+            if _uses_sleep_wake_1gpu(recipe, cards, count):
+                _refuse_count(
+                    count,
+                    "1 GPU shared by the trainer and sleep-mode vLLM (sleep/wake harness mode)",
+                    cards,
+                )
+            else:
+                asked = (
+                    f"{count} to train on and 1 for the vLLM server that writes the model's answers "
+                    f"(training.vllm_mode: {recipe.trainer_settings.vllm_mode})"
+                )
+                _refuse_count(count + 1, asked, cards)
     if check_fit:
         # Skip fit only if a caller mocked implausible sub-1 MiB stub byte counts for GPU counting.
         plausible = all(size is None or size >= 1024 * 1024 for _, size in cards)
@@ -559,6 +968,14 @@ def _offload_problem(recipe: Any, count: int) -> str | None:
             "runs, and training.use_liger_kernel reads that weight without calling the head, so "
             "the first step would fail. Switch it off, or leave out --fsdp-offload. Nothing was "
             "run."
+        )
+    optim = str(recipe.trainer_settings.optim or "").strip().lower()
+    if optim and ("bnb" in optim or "8bit" in optim or optim.startswith("paged_")):
+        return (
+            f"--fsdp-offload shares the model between the GPUs as PyTorch DTensors (FSDP2), "
+            f"and training.optim: {recipe.trainer_settings.optim} is a bitsandbytes optimizer "
+            f"that fails on DTensors on the first step. Set training.optim: adamw_torch, or "
+            f"leave out --fsdp-offload. Nothing was run."
         )
     return None
 
@@ -706,7 +1123,11 @@ def _run_single_process(args: Any, recipe: Any) -> int:
         canary = True if canary_suites == ("general",) else ",".join(canary_suites)
     judge = getattr(args, "judge", None) or getattr(recipe, "judge", None)
 
-    args.claimed = run_dir
+    if not bool(getattr(args, "dry_run", False)):
+        from actuator.recipes.pipeline import refuse_claimed
+
+        refuse_claimed(run_dir, overwrite=overwrite)
+        args.claimed = run_dir
     runner = _pipeline_runner()
     if runner is not None:
         result = runner(
@@ -739,10 +1160,47 @@ def _plan_run(args: Any) -> None:
 
 def relaunch(args: Any, recipe: Any) -> int:
     """Execute ``args`` via the 1-process fast path or isolated subprocess when needed."""
-    with task_folder(recipe):
+    with task_folder(recipe) as folder:
         if not needs_subprocess(recipe, args):
-            return _run_single_process(args, recipe)
+            extra_env = playing()
+            prev_env = {k: os.environ.get(k) for k in extra_env}
+            os.environ.update(extra_env)
+            try:
+                with _playing_here(folder):
+                    return _run_single_process(args, recipe)
+            finally:
+                for key, old in prev_env.items():
+                    if old is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = old
+                if folder is None:
+                    after_playing()
         return _relaunch(args, recipe)
+
+
+@contextlib.contextmanager
+def _playing_here(folder: Path | None) -> Iterator[None]:
+    """For a run that plays its tasks in this process: what :func:`playing` gives a child, the
+    run's task folder as the temporary folder (``TMPDIR`` and :data:`tempfile.tempdir`, where
+    Harbor writes each task's compose files), and on the way out, however the run ended (Ctrl-C
+    and SIGTERM included, which end the process without exit handlers), the task containers it
+    left removed (:func:`after_playing`). Seen without it: a run stopped by Ctrl-C left 7
+    containers running."""
+    if folder is None:
+        yield
+        return
+    saved_env, saved_dir = os.environ.get("TMPDIR"), tempfile.tempdir
+    os.environ["TMPDIR"] = tempfile.tempdir = str(folder)
+    try:
+        yield
+    finally:
+        if saved_env is None:
+            os.environ.pop("TMPDIR", None)
+        else:
+            os.environ["TMPDIR"] = saved_env
+        tempfile.tempdir = saved_dir
+        after_playing()
 
 
 def _relaunch(args: Any, recipe: Any) -> int:
@@ -787,9 +1245,21 @@ def _relaunch(args: Any, recipe: Any) -> int:
     with writes_to(Path(os.devnull) if plain else None):
         _refuse_before_spending(recipe, args)
     _plan_run(args)
+    sleep_mode = server and _uses_sleep_wake_1gpu(recipe, cards, gpus)
+    use_lora_server = server and _has_harness(recipe)
+    server_port = (
+        _resolve_vllm_port(
+            recipe,
+            enable_lora=use_lora_server,
+            enable_sleep_mode=sleep_mode,
+        )
+        if server
+        else VLLM_PORT
+    )
+    server_url = f"http://{VLLM_HOST}:{server_port}"
     if server:
-        _refuse_taken_port()
-    train_on = (cards[:-1] if server else cards)[:gpus]
+        _refuse_taken_port(server_url)
+    train_on = (cards[:gpus] if sleep_mode else (cards[:-1] if server else cards))[:gpus]
     if train_on and (len(train_on) < len(cards) or is_es):
         os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(card for card, _ in train_on)
 
@@ -847,19 +1317,25 @@ def _relaunch(args: Any, recipe: Any) -> int:
             pipeline.download_phase(recipe, run_dir)
     argv = _run_argv(args, recipe)
     unsloth = recipe.trainer_settings.engine == "unsloth"
+    unsloth_py = sys.executable
+    if unsloth:
+        from actuator.adapters.trl.unsloth import interpreter as unsloth_interpreter
+
+        unsloth_py = unsloth_interpreter() or sys.executable
     if gpus > 1 and not is_es:
-        command = [sys.executable, "-m", "accelerate.commands.launch", "--num_processes"]
+        launcher_py = unsloth_py if unsloth else sys.executable
+        command = [launcher_py, "-m", "accelerate.commands.launch", "--num_processes"]
         command += [str(gpus), "--config_file", str(config)]
         if recipe.trainer_settings.dtype is not None:
             command += ["--mixed_precision", "no"]
         if offload:
             command += ["--fsdp_offload_params", "true"]
         if unsloth:
-            command += ["--no_python", sys.executable, "-c", UNSLOTH_FIRST, *argv]
+            command += ["--no_python", unsloth_py, "-c", UNSLOTH_FIRST, *argv]
         else:
             command += ["-m", "actuator.cli", *argv]
     elif unsloth:
-        command = [sys.executable, "-c", UNSLOTH_FIRST, *argv]
+        command = [unsloth_py, "-c", UNSLOTH_FIRST, *argv]
     else:
         command = [sys.executable, "-m", "actuator.cli", *argv]
     original_sources = getattr(recipe, "original_sources", None)
@@ -897,9 +1373,24 @@ def _relaunch(args: Any, recipe: Any) -> int:
         if standby(recipe):
             env.setdefault("UNSLOTH_VLLM_STANDBY", "1")
     if server:
-        env[SERVER_ENV] = VLLM_URL
+        env[SERVER_ENV] = server_url
         env["VLLM_HOST_IP"] = VLLM_HOST
-    around = _vllm_server(recipe, cards[-1][0], plain=plain, log=log) if server else None
+        if sleep_mode:
+            env[SLEEP_MODE_ENV] = "1"
+    vllm_card = (cards[0][0] if sleep_mode else cards[-1][0]) if server else ""
+    around = (
+        _vllm_server(
+            recipe,
+            vllm_card,
+            plain=plain,
+            log=log,
+            vllm_port=server_port,
+            enable_lora=use_lora_server,
+            enable_sleep_mode=sleep_mode,
+        )
+        if server
+        else None
+    )
     progress_file = getattr(pipeline, "PROGRESS_FILE", "metrics.jsonl")
     shown = progress(
         run_dir / progress_file, out=sys.stdout, tty=sys.stdout.isatty(), plain=plain
@@ -1180,6 +1671,19 @@ def _refuse_unsloth_fsdp2(recipe: Any, count: int, name: str, line: str) -> None
         )
 
 
+def _resumes_fsdp(recipe: Any) -> Path | None:
+    """Return the checkpoint path when ``recipe.trainer_settings.resume_from_checkpoint``
+    points to an FSDP checkpoint, else ``None``."""
+    settings = getattr(recipe, "trainer_settings", None)
+    ckpt = getattr(settings, "resume_from_checkpoint", None)
+    if not ckpt:
+        return None
+    from actuator.recipes.pipeline import is_fsdp_checkpoint
+
+    path = Path(str(ckpt))
+    return path if is_fsdp_checkpoint(path) else None
+
+
 def check_before_download(
     recipe: Any,
     cards: list[tuple[str, int | None]],
@@ -1192,7 +1696,15 @@ def check_before_download(
     """Pre-download memory fit and whole-load checks on the cards the run trains on (on an Apple
     Silicon Mac, its unified memory); returns the fit's verdict (:func:`_check_fit`), which the
     plan preview shows."""
-    train_on = (cards[:-1] if _serves(recipe) else cards)[:gpus]
+    fsdp_ckpt = _resumes_fsdp(recipe)
+    if fsdp_ckpt is not None and gpus < 2:
+        raise ActuatorRefusal(
+            f"training.resume_from_checkpoint: {fsdp_ckpt} is an FSDP checkpoint, which can "
+            f"only resume under FSDP on 2 or more GPUs (--gpus 2 or more). Pass --gpus 2 "
+            f"(or more), or remove resume_from_checkpoint to start fresh. Nothing was run."
+        )
+    dedicated_server = _serves(recipe) and not _uses_sleep_wake_1gpu(recipe, cards, gpus)
+    train_on = (cards[:-1] if dedicated_server else cards)[:gpus]
     used = train_on or visible_gpus()[:1]  # one process: the card `pin_one_card` left it
     route = (
         _shared_or_whole(recipe, train_on, read_hub=read_hub) if gpus > 1 and not offload else None
@@ -1222,6 +1734,13 @@ def _shared_or_whole(
     share. Where the estimate has no activation term (a layer it does not inventory), the
     training with no activations decides it, and the reason says so."""
     from actuator.recipes import memory
+
+    fsdp_ckpt = _resumes_fsdp(recipe)
+    if fsdp_ckpt is not None:
+        return (
+            "fsdp2",
+            f"resuming FSDP checkpoint {fsdp_ckpt.name}, so the GPUs share the model with FSDP2",
+        )
 
     sizes = [size for _, size in cards]
     smallest = min(sizes) if sizes and None not in sizes else None
@@ -1845,7 +2364,7 @@ def _exit_code(
     (``_render.render_refusal``); any other end is :func:`_crashed`'s, with the log's last lines
     as ``tail`` read them, when given."""
     from actuator.cli._main import EXIT_CRASH, EXIT_REFUSED
-    from actuator.recipes.pipeline import REFUSED_FILE
+    from actuator.recipes.pipeline import REFUSED_FILE, write_run_refused
 
     if log is not None and code != 0:
         try:
@@ -1862,6 +2381,7 @@ def _exit_code(
             for line in render_refusal(refusal):
                 print(line, file=sys.stderr)
             write_refusal(refusal)
+            write_run_refused(run_dir, str(refusal))
             return EXIT_REFUSED
         if code < 0:
             what = f"the training process was stopped from outside it (signal {-code})"
@@ -1892,6 +2412,7 @@ def _exit_code(
         for line in render_refusal(refusal):
             print(line, file=sys.stderr)
         write_refusal(refusal)
+        write_run_refused(run_dir, str(refusal))
         return EXIT_REFUSED
     print(
         f"actuator: the run on {gpus} GPUs ended with an error in one of its processes, so its "
@@ -1901,44 +2422,207 @@ def _exit_code(
     return EXIT_CRASH
 
 
-@contextlib.contextmanager
-def _vllm_server(
-    recipe: Any, card: str, *, plain: bool, log: Path | None = None
-) -> Iterator[None]:
-    """vLLM's server for the recipe's model at its pinned revision on GPU ``card``, up (its
-    health route answers) for the block and stopped after it: terminate, wait up to 30 s, kill.
-    Its output is appended to ``log`` (the run's :data:`TRAINING_LOG`, without ``-v``), else held
-    in a temporary file. When it stops before it is ready its last lines are shown, with the log's
-    path without ``-v`` (:func:`_wait_until_up`); when it stops on its own during the run, its last
-    lines, where without ``-v`` the log's path is named instead: the training stage writes to that
-    file too, and its own end shows the file's last lines. When Ctrl-C stopped it (it is in this
-    terminal's process group, so the Ctrl-C reached it too) nothing more is said of it, but a line
-    that it is stopping while that takes. ``plain``: its two lines without the card's id and the
-    server's address.
+def _extract_chat_template_text(raw: Any) -> str:
+    """Extract concatenated chat template text from a tokenizer config value."""
+    if isinstance(raw, str):
+        return raw
+    if isinstance(raw, list):
+        parts: list[str] = []
+        for item in raw:
+            if isinstance(item, Mapping) and isinstance(item.get("template"), str):
+                parts.append(item["template"])
+        return "\n".join(parts)
+    return ""
 
-    The command is the one TRL v1.14.2 documents (its docs, ``vllm_integration.md:32-35``) with
-    the settings it lists as required (``:135-144``), run as ``trl vllm-serve`` runs it, through
-    this interpreter (``scripts/vllm_serve.py:224-262``), which is deprecated and runs nothing
-    else (``:279-297``). ``--enable-scale-out`` is left out: the docs require it for multimodal
-    prompts only."""
+
+def _read_cached_chat_template(repo: str, revision: str | None) -> str:
+    """Read a model's locally cached chat template with zero network I/O."""
+    local_dir = Path(repo).expanduser()
+    if local_dir.is_dir():
+        jinja_path = local_dir / "chat_template.jinja"
+        if jinja_path.is_file():
+            with contextlib.suppress(OSError, UnicodeDecodeError):
+                text = jinja_path.read_text(encoding="utf-8")
+                if text.strip():
+                    return text
+        tok_cfg = local_dir / "tokenizer_config.json"
+        if tok_cfg.is_file():
+            with contextlib.suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
+                loaded = json.loads(tok_cfg.read_text(encoding="utf-8"))
+                if isinstance(loaded, Mapping):
+                    extracted = _extract_chat_template_text(loaded.get("chat_template"))
+                    if extracted.strip():
+                        return extracted
+        return ""
+
+    with contextlib.suppress(Exception):
+        from huggingface_hub import try_to_load_from_cache
+
+        cached_jinja = try_to_load_from_cache(repo, "chat_template.jinja", revision=revision)
+        if isinstance(cached_jinja, (str, Path)):
+            jinja_file = Path(cached_jinja)
+            if jinja_file.is_file():
+                text = jinja_file.read_text(encoding="utf-8")
+                if text.strip():
+                    return text
+
+        cached_tok = try_to_load_from_cache(repo, "tokenizer_config.json", revision=revision)
+        if isinstance(cached_tok, (str, Path)):
+            tok_file = Path(cached_tok)
+            if tok_file.is_file():
+                loaded = json.loads(tok_file.read_text(encoding="utf-8"))
+                if isinstance(loaded, Mapping):
+                    extracted = _extract_chat_template_text(loaded.get("chat_template"))
+                    if extracted.strip():
+                        return extracted
+    return ""
+
+
+def _resolve_vllm_tool_call_parser(
+    repo: str,
+    revision: str | None,
+    trainer_args: Mapping[str, Any],
+    *,
+    enable_auto_tool_choice: bool,
+) -> str | None:
+    """Resolve the vLLM ``--tool-call-parser`` name from explicit overrides or local chat template.
+
+    Returns ``None`` when tool calling is not enabled or explicitly opted out via
+    ``trainer_args["vllm_tool_call_parser"]`` set to ``False``, ``""``, ``"none"``, or ``"off"``.
+    Performs zero network I/O, inspecting only local files or the local Hugging Face cache.
+    """
+    explicit = trainer_args.get("vllm_tool_call_parser")
+    if explicit is not None:
+        if explicit is False:
+            return None
+        if not isinstance(explicit, bool):
+            cleaned = str(explicit).strip()
+            if cleaned.lower() in ("", "none", "off", "false"):
+                return None
+            return cleaned
+    elif not enable_auto_tool_choice:
+        return None
+
+    template = _read_cached_chat_template(repo, revision)
+    if "<function=" in template and "<parameter=" in template:
+        return "qwen3_xml" if "<tool_call>" in template else "qwen3_coder"
+    if "<tool_call>" in template and "</tool_call>" in template:
+        return "hermes"
+    if "<|python_tag|>" in template:
+        return "llama3_json"
+    if "[TOOL_CALLS]" in template:
+        return "mistral"
+    if "<\uff5ctool\u2581calls\u2581begin\uff5c>" in template:
+        return "deepseek_v3"
+    return "hermes"
+
+
+def build_vllm_server_command(
+    recipe: Any,
+    *,
+    vllm_port: int | str | None = None,
+    enable_lora: bool | None = None,
+    max_loras: int | None = None,
+    max_lora_rank: int | None = None,
+    enable_sleep_mode: bool = False,
+    enable_auto_tool_choice: bool | None = None,
+    host: str = VLLM_HOST,
+) -> tuple[list[str], dict[str, str], str]:
+    """Build the loopback-only ``vllm serve`` command, env overrides, and base URL.
+
+    Never binds ``0.0.0.0``: refuses any non-loopback ``host``. When ``enable_lora`` is active
+    (or ``recipe.transform.harness`` is set), passes ``--enable-lora --max-loras <N>
+    --max-lora-rank <R>``, sets ``VLLM_ALLOW_RUNTIME_LORA_UPDATING=1``, and omits
+    ``--weight-transfer-config {"backend": "nccl"}`` because versioned LoRA hot-reload uses
+    ``/v1/load_lora_adapter`` from disk rather than NCCL full-weight sync. When
+    ``enable_sleep_mode`` is true (1-GPU sleep/wake harness mode), passes ``--enable-sleep-mode``.
+    """
     from actuator.recipes.hardware import SERVER_VLLM_SHARE
     from actuator.recipes.schema import hub_source
 
+    bind_host = str(host).strip()
+    if bind_host.lower() not in _LOOPBACK_HOSTS:
+        raise ActuatorRefusal(
+            f"vLLM server must bind strictly to loopback ({VLLM_HOST}), refused host "
+            f"{host!r}. Nothing was run."
+        )
+    if bind_host.lower() == "localhost":
+        bind_host = VLLM_HOST
+
     gpu_util = _validate_vllm_gpu_memory_utilization(recipe)
-    _refuse_taken_port()  # again as the server starts: the download (and reference) took time
+    use_lora = bool(enable_lora) if enable_lora is not None else _has_harness(recipe)
+    resolved_port = _resolve_vllm_port(
+        recipe,
+        vllm_port,
+        enable_lora=use_lora,
+        enable_sleep_mode=enable_sleep_mode,
+    )
+    trainer_args = getattr(recipe, "trainer_args", None) or {}
     repo, revision = hub_source(recipe.model)
     command = [sys.executable, "-m", "vllm.entrypoints.cli.main", "serve", repo]
-    command += ["--host", VLLM_HOST, "--port", str(VLLM_PORT)]
+    command += ["--host", bind_host, "--port", str(resolved_port)]
     if revision is not None:
         command += ["--revision", revision]
-    command += ["--weight-transfer-config", json.dumps({"backend": "nccl"})]
+
+    env_overrides: dict[str, str] = {"VLLM_SERVER_DEV_MODE": "1"}
+    if use_lora:
+        # Disk-based versioned LoRA hot-reload uses /v1/load_lora_adapter instead of NCCL sync.
+        raw_rank = max_lora_rank if max_lora_rank is not None else trainer_args.get("max_lora_rank")
+        if raw_rank is None:
+            lora_cfg = getattr(recipe, "lora", None)
+            lora_args = getattr(recipe, "lora_args", None) or {}
+            rank_pattern = lora_args.get("rank_pattern") if isinstance(lora_args, dict) else None
+            pattern_ranks = (
+                [int(v) for v in rank_pattern.values()]
+                if isinstance(rank_pattern, dict) and rank_pattern
+                else []
+            )
+            adapter_rank = max(
+                [int(getattr(lora_cfg, "r", 16) or 16), *pattern_ranks]
+                if lora_cfg is not None
+                else [32]
+            )
+            resolved_rank = _round_vllm_lora_rank(max(32, adapter_rank))
+        else:
+            resolved_rank = _round_vllm_lora_rank(int(raw_rank))
+
+        raw_max_loras = max_loras if max_loras is not None else trainer_args.get("max_loras")
+        if raw_max_loras is None:
+            max_staleness = int(trainer_args.get("max_staleness", 4) or 4)
+            n_harnesses = max(1, len(_harness_list(recipe)))
+            resolved_max_loras = max(6, (max_staleness + 2) * n_harnesses)
+        else:
+            resolved_max_loras = max(1, int(raw_max_loras))
+
+        command += [
+            "--enable-lora",
+            "--max-loras",
+            str(resolved_max_loras),
+            "--max-lora-rank",
+            str(resolved_rank),
+        ]
+        env_overrides["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = "1"
+    else:
+        command += ["--weight-transfer-config", json.dumps({"backend": "nccl"})]
+
+    if enable_sleep_mode:
+        command += ["--enable-sleep-mode"]
+
     command += ["--logprobs-mode", "processed_logprobs", "--max-logprobs", "-1"]
+    if getattr(recipe.trainer_settings, "vllm_sync", None) == "adapter":
+        # training.vllm_sync: adapter: each update loads the LoRA as a runtime adapter
+        # (async_grpo.AsyncAgenticGRPOTrainer._sync_adapter), as TRL 1.19 asks its server to start.
+        from actuator.recipes.schema import VLLM_ADAPTER_SLOTS, vllm_lora_rank
+
+        if "--enable-lora" not in command:
+            command += ["--enable-lora", "--max-lora-rank", str(vllm_lora_rank(recipe.lora.r))]
+            command += ["--max-loras", str(VLLM_ADAPTER_SLOTS)]
+        env_overrides["VLLM_ALLOW_RUNTIME_LORA_UPDATING"] = "1"
     # The context the server holds a KV cache for: TRL's own key when the recipe sets it
     # (`trainer_args.vllm_max_model_length`, grpo_config.py:659-664), else vLLM's auto-fit, -1,
     # the longest context the card's memory holds (vLLM 0.30.0 utils/argparse_utils.py:75-91,
     # config/model.py:2497-2512, v1/core/kv_cache_utils.py:2730-2731), so a long-context model
     # starts within its card rather than refusing at its config's full length.
-    trainer_args = getattr(recipe, "trainer_args", None) or {}
     length = trainer_args.get("vllm_max_model_length")
     command += ["--max-model-len", "-1" if length is None else str(length)]
     # Cap vLLM concurrency to a multiple of the trainer's rollout batch instead of vLLM's
@@ -1952,13 +2636,78 @@ def _vllm_server(
     per_dev_bs = max(1, int(raw_bs or 1))
     max_num_seqs = min(128, max(32, per_dev_bs * num_gens * 4))
     command += ["--max-num-seqs", str(max_num_seqs)]
-    # Leave headroom below vLLM's 0.90 default so NCCL weight updates can materialize large-vocab
+    # Leave headroom below vLLM's 0.90 default so weight updates can materialize large-vocab
     # embedding/lm_head tensors (~1.2 GiB on 248K-vocab models) without OOMing on 24 GB GPUs.
     command += [
         "--gpu-memory-utilization",
         str(SERVER_VLLM_SHARE if gpu_util is None else gpu_util),
     ]
-    where = "a GPU of its own" if plain else f"GPU {card}"
+    use_auto_tool_choice = (
+        bool(enable_auto_tool_choice)
+        if enable_auto_tool_choice is not None
+        else bool(_harness_list(recipe))
+    )
+    tool_call_parser = _resolve_vllm_tool_call_parser(
+        repo,
+        revision,
+        trainer_args,
+        enable_auto_tool_choice=use_auto_tool_choice,
+    )
+    if tool_call_parser is not None:
+        command += ["--enable-auto-tool-choice", "--tool-call-parser", tool_call_parser]
+    url_host = f"[{bind_host}]" if ":" in bind_host else bind_host
+    return command, env_overrides, f"http://{url_host}:{resolved_port}"
+
+
+@contextlib.contextmanager
+def _vllm_server(
+    recipe: Any,
+    card: str,
+    *,
+    plain: bool,
+    log: Path | None = None,
+    vllm_port: int | str | None = None,
+    enable_lora: bool | None = None,
+    max_loras: int | None = None,
+    max_lora_rank: int | None = None,
+    enable_sleep_mode: bool = False,
+    start_awake: bool = False,
+    enable_auto_tool_choice: bool | None = None,
+) -> Iterator[str]:
+    """vLLM's server for the recipe's model at its pinned revision on GPU ``card``, up (its
+    health route answers) for the block and stopped after it: terminate, wait up to 30 s, kill.
+    Yields the server's loopback URL.
+
+    Its output is appended to ``log`` (the run's :data:`TRAINING_LOG`, without ``-v``), else held
+    in a temporary file. When it stops before it is ready its last lines are shown, with the log's
+    path without ``-v`` (:func:`_wait_until_up`); when it stops on its own during the run, its last
+    lines, where without ``-v`` the log's path is named instead: the training stage writes to that
+    file too, and its own end shows the file's last lines. When Ctrl-C stopped it (it is in this
+    terminal's process group, so the Ctrl-C reached it too) nothing more is said of it, but a line
+    that it is stopping while that takes. ``plain``: its two lines without the card's id and the
+    server's address.
+
+    The command is built by :func:`build_vllm_server_command`, keeping loopback-only binding,
+    default port 8000 + NCCL transfer for existing callers, and ephemeral loopback port +
+    ``--enable-lora`` (without NCCL) / ``--enable-sleep-mode`` for opt-in harness runs."""
+    from actuator.recipes.schema import hub_source
+
+    command, env_overrides, server_url = build_vllm_server_command(
+        recipe,
+        vllm_port=vllm_port,
+        enable_lora=enable_lora,
+        max_loras=max_loras,
+        max_lora_rank=max_lora_rank,
+        enable_sleep_mode=enable_sleep_mode,
+        enable_auto_tool_choice=enable_auto_tool_choice,
+    )
+    _refuse_taken_port(server_url)  # again as the server starts: download/reference took time
+    repo, _ = hub_source(recipe.model)
+    where = (
+        ("this GPU (sleep/wake mode)" if enable_sleep_mode else "a GPU of its own")
+        if plain
+        else (f"GPU {card} (sleep/wake mode)" if enable_sleep_mode else f"GPU {card}")
+    )
     print(
         f"Starting the vLLM server that writes the model's answers, on {where}; it loads "
         f"{repo} first.",
@@ -1969,20 +2718,31 @@ def _vllm_server(
             command,
             stdout=output,
             stderr=subprocess.STDOUT,
-            # Dev mode exposes the weight-transfer routes the trainer pushes its weights into.
-            env={**os.environ, "CUDA_VISIBLE_DEVICES": card, "VLLM_SERVER_DEV_MODE": "1"},
+            # Dev mode exposes the control/weight-transfer routes on loopback only.
+            env={**os.environ, "CUDA_VISIBLE_DEVICES": card, **env_overrides},
         )
         up = interrupted = False
         try:
-            _wait_until_up(server, output, log)
+            _wait_until_up(server, output, log, url=server_url)
             up = True
-            print(
-                "The vLLM server is up on a GPU of its own; training on the others."
-                if plain
-                else f"vLLM server is up at {VLLM_URL} on GPU {card}; training on the others.",
-                flush=True,
-            )
-            yield
+            if enable_sleep_mode:
+                if not start_awake:
+                    # Release GPU weights/KV pages before the training child loads its model on GPU 0;
+                    # SingleGpuSleepWakeCoordinator wakes the server at the start of each rollout cycle.
+                    _put_vllm_to_sleep(server_url)
+                ready_msg = (
+                    "The sleep-mode vLLM server is up; sharing this GPU for rollouts and training."
+                    if plain
+                    else f"Sleep-mode vLLM server is up at {server_url} on GPU {card}."
+                )
+            else:
+                ready_msg = (
+                    "The vLLM server is up on a GPU of its own; training on the others."
+                    if plain
+                    else f"vLLM server is up at {server_url} on GPU {card}; training on the others."
+                )
+            print(ready_msg, flush=True)
+            yield server_url
         except KeyboardInterrupt:
             interrupted = True
             raise
@@ -2002,7 +2762,11 @@ def _vllm_server(
 
 
 def _wait_until_up(
-    server: subprocess.Popen, output: IO[bytes], log: Path | None = None
+    server: subprocess.Popen,
+    output: IO[bytes],
+    log: Path | None = None,
+    *,
+    url: str = VLLM_URL,
 ) -> None:
     """Until ``GET /health`` answers 200, the route TRL's own client polls before generating
     (``generation/vllm_client.py:272-305``), every 2 s as it does; refused if the server
@@ -2023,25 +2787,25 @@ def _wait_until_up(
                 f"The vLLM server that writes the model's answers stopped before it was ready "
                 f"(exit code {code}). Its last lines:\n{_tail(output)}\nNothing was trained."
             )
-        if _healthy():
+        if _healthy(url):
             return
         time.sleep(2)
 
 
-def _refuse_taken_port() -> None:
-    """Refused when a server already answers at :data:`VLLM_URL`: ours could not bind the port,
+def _refuse_taken_port(url: str = VLLM_URL) -> None:
+    """Refused when a server already answers at ``url``: ours could not bind the port,
     and the health check would pass on that one instead."""
-    if _healthy():
+    if _healthy(url):
         raise ActuatorRefusal(
-            f"A server already answers at {VLLM_URL}, where the vLLM server this run starts "
-            f"listens (TRL's default port). Stop it (an earlier run's server, or one started by "
+            f"A server already answers at {url}, where the vLLM server this run starts "
+            f"listens. Stop it (an earlier run's server, or one started by "
             f"hand) and run again. Nothing was trained."
         )
 
 
-def _healthy() -> bool:
+def _healthy(url: str = VLLM_URL) -> bool:
     try:
-        with urllib.request.urlopen(f"{VLLM_URL}/health", timeout=5) as response:
+        with urllib.request.urlopen(f"{url.rstrip('/')}/health", timeout=5) as response:
             return response.status == 200
     except OSError:  # nothing listening, or still loading
         return False
@@ -2120,6 +2884,359 @@ def _passed_through(said: bytearray) -> Iterator[int]:
         copying.join(timeout=5)
         if not copying.is_alive():  # else a process the child started holds it open still
             os.close(reading)
+
+
+def _put_vllm_to_sleep(url: str, *, level: int = 1) -> None:
+    """Put a newly started loopback sleep-mode vLLM server to sleep before training loads."""
+    req = urllib.request.Request(
+        f"{url.rstrip('/')}/sleep?level={int(level)}",
+        data=b"",
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as response:
+            response.read()
+    except OSError:
+        # Leave startup non-fatal if the server does not accept early sleep; coordinator retries.
+        pass
+
+
+def wake_vllm_server(
+    vllm_base_url: str,
+    *,
+    sleep_level: int = 1,
+    timeout: float = 60.0,
+) -> None:
+    """Best-effort wake of a sleep-mode vLLM server via ``POST /wake_up``.
+
+    When ``sleep_level >= 2``, also posts ``/collective_rpc {"method": "reload_weights"}``
+    immediately after ``/wake_up`` so discarded base weights are reloaded before rollouts
+    or LoRA registration. Safely acts as a no-op if the server does not expose sleep routes.
+    """
+    try:
+        base = _normalize_vllm_root_url(vllm_base_url)
+    except ValueError:
+        return
+    wake_req = urllib.request.Request(
+        f"{base}/wake_up",
+        data=b"",
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(wake_req, timeout=float(timeout)) as resp:
+            resp.read()
+            status = int(resp.status)
+    except (urllib.error.HTTPError, OSError):
+        return
+    if status < 200 or status >= 300:
+        return
+    if int(sleep_level) >= 2:
+        reload_req = urllib.request.Request(
+            f"{base}/collective_rpc",
+            data=json.dumps({"method": "reload_weights"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with (
+            contextlib.suppress(urllib.error.HTTPError, OSError),
+            urllib.request.urlopen(reload_req, timeout=float(timeout)) as resp,
+        ):
+            resp.read()
+
+
+def _normalize_vllm_root_url(vllm_base_url: str) -> str:
+    """Normalize a vLLM base URL by stripping trailing slashes and any trailing ``/v1``."""
+    cleaned = str(vllm_base_url or "").strip().rstrip("/")
+    if cleaned.endswith("/v1"):
+        cleaned = cleaned[:-3].rstrip("/")
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(
+            f"invalid vllm_base_url {vllm_base_url!r}; expected http:// or https:// URL"
+        )
+    return cleaned
+
+
+def register_lora_adapter(
+    vllm_base_url: str,
+    lora_name: str,
+    lora_path: Path | str,
+    *,
+    timeout: float = 60.0,
+) -> str:
+    """Register a LoRA adapter directory on a running vLLM server via ``/v1/load_lora_adapter``."""
+    base = _normalize_vllm_root_url(vllm_base_url)
+    cleaned_name = str(lora_name or "").strip()
+    if not cleaned_name:
+        raise ValueError("lora_name must be a non-empty string")
+    resolved_path = Path(lora_path).expanduser().resolve()
+    if not resolved_path.is_dir():
+        raise RuntimeError(
+            f"LoRA adapter directory does not exist for {cleaned_name!r}: {resolved_path}"
+        )
+
+    payload = json.dumps(
+        {
+            "lora_name": cleaned_name,
+            "lora_path": str(resolved_path),
+            "load_inplace": False,
+        }
+    ).encode("utf-8")
+
+    def _post_load() -> tuple[int, str]:
+        req = urllib.request.Request(
+            f"{base}/v1/load_lora_adapter",
+            data=payload,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
+                return int(resp.status), resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as err:
+            return int(err.code), err.read().decode("utf-8", errors="replace")
+        except OSError as exc:
+            raise RuntimeError(
+                f"vLLM POST /v1/load_lora_adapter for {cleaned_name!r} failed: {exc}"
+            ) from exc
+
+    status, body = _post_load()
+    if status == 400 and (
+        "already been loaded" in body.lower() or "already loaded" in body.lower()
+    ):
+        unload_lora_adapter(base, cleaned_name, timeout=min(30.0, float(timeout)))
+        status, body = _post_load()
+    if status < 200 or status >= 300:
+        raise RuntimeError(
+            f"vLLM POST /v1/load_lora_adapter for {cleaned_name!r} failed with HTTP "
+            f"{status}: {body[:400]}"
+        )
+    return cleaned_name
+
+
+def unload_lora_adapter(
+    vllm_base_url: str,
+    lora_name: str,
+    *,
+    timeout: float = 30.0,
+) -> None:
+    """Best-effort unload of a registered LoRA adapter via ``/v1/unload_lora_adapter``."""
+    cleaned_name = str(lora_name or "").strip()
+    if not cleaned_name:
+        return
+    try:
+        base = _normalize_vllm_root_url(vllm_base_url)
+    except ValueError:
+        return
+    payload = json.dumps({"lora_name": cleaned_name}).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base}/v1/unload_lora_adapter",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with (
+        contextlib.suppress(urllib.error.HTTPError, OSError),
+        urllib.request.urlopen(req, timeout=float(timeout)) as resp,
+    ):
+        resp.read()
+
+
+@contextlib.contextmanager
+def managed_vllm_server(
+    model: str,
+    *,
+    enable_lora: bool = True,
+    max_loras: int = 6,
+    max_lora_rank: int = 64,
+    enable_sleep_mode: bool = False,
+    start_awake: bool = True,
+    gpu_index: int | None = None,
+    port: int = 0,
+    gpu_memory_utilization: float | None = None,
+    max_model_len: int | None = None,
+    tool_call_parser: str | None = None,
+    enable_auto_tool_choice: bool = True,
+) -> Iterator[str]:
+    """Start a loopback vLLM server on an ephemeral port, yield its URL, and stop it on exit."""
+    raw_gpu_util: Any = gpu_memory_utilization
+    if raw_gpu_util is None:
+        env_gpu_util = os.environ.get("ACTUATOR_VLLM_GPU_MEMORY_UTILIZATION")
+        if env_gpu_util is not None and env_gpu_util.strip():
+            try:
+                raw_gpu_util = float(env_gpu_util.strip())
+            except ValueError as exc:
+                raise ActuatorRefusal(
+                    "ACTUATOR_VLLM_GPU_MEMORY_UTILIZATION must be a finite number in (0, 0.98], "
+                    f"got {env_gpu_util!r}. Nothing was run."
+                ) from exc
+    if raw_gpu_util is not None and (
+        isinstance(raw_gpu_util, bool)
+        or not isinstance(raw_gpu_util, (int, float))
+        or not math.isfinite(float(raw_gpu_util))
+        or not (0.0 < float(raw_gpu_util) <= 0.98)
+    ):
+        raise ActuatorRefusal(
+            "gpu_memory_utilization must be a finite number in (0, 0.98], "
+            f"got {raw_gpu_util!r}. Nothing was run."
+        )
+    if max_model_len is not None and (
+        isinstance(max_model_len, bool)
+        or not isinstance(max_model_len, int)
+        or max_model_len <= 0
+    ):
+        raise ActuatorRefusal(
+            f"max_model_len must be a positive integer, got {max_model_len!r}. Nothing was run."
+        )
+
+    if gpu_index is not None:
+        card = str(gpu_index)
+    else:
+        cards = visible_gpus()
+        if not cards:
+            raise ActuatorRefusal(
+                "Starting a managed local vLLM server requires at least one visible CUDA GPU, "
+                "and none is visible here. Nothing was run."
+            )
+        card = cards[-1][0]
+
+    trainer_args: dict[str, Any] = {}
+    if raw_gpu_util is not None:
+        trainer_args["vllm_gpu_memory_utilization"] = float(raw_gpu_util)
+    if max_model_len is not None:
+        trainer_args["vllm_max_model_length"] = int(max_model_len)
+    if tool_call_parser is not None:
+        trainer_args["vllm_tool_call_parser"] = tool_call_parser
+
+    stub_recipe = types.SimpleNamespace(
+        model=str(model),
+        trainer_args=trainer_args,
+        trainer_settings=None,
+        training=None,
+        transform=None,
+        lora=None,
+        lora_args={},
+    )
+    resolved_port = int(port) if int(port) > 0 else allocate_ephemeral_loopback_port()
+    with _vllm_server(
+        stub_recipe,
+        card,
+        plain=False,
+        log=None,
+        vllm_port=resolved_port,
+        enable_lora=bool(enable_lora),
+        max_loras=max(1, int(max_loras)),
+        max_lora_rank=max(8, int(max_lora_rank)),
+        enable_sleep_mode=bool(enable_sleep_mode),
+        start_awake=bool(start_awake),
+        enable_auto_tool_choice=bool(enable_auto_tool_choice),
+    ) as server_url:
+        yield server_url
+
+
+def serialize_step_recipe_yaml(recipe: Any, *, source: str = "<step-recipe>") -> str:
+    """Dump a compiled ``ApplianceRecipe`` to YAML preserving unset-field semantics and round-trip validate."""
+    import yaml
+
+    from actuator.recipes.schema import parse_recipe
+
+    dumped = recipe.model_dump(mode="json", exclude_none=True, exclude_unset=True)
+    dumped.pop("source", None)
+    if "model" not in dumped and getattr(recipe, "model", None) is not None:
+        dumped["model"] = recipe.model
+    if "report" not in dumped and getattr(recipe, "report", None) is not None:
+        dumped["report"] = recipe.report
+    if "run" not in dumped and getattr(recipe, "run", None) is not None:
+        run_obj = recipe.run
+        dumped["run"] = (
+            run_obj.model_dump(mode="json", exclude_none=True)
+            if hasattr(run_obj, "model_dump")
+            else dict(run_obj)
+        )
+    if "transform" not in dumped and getattr(recipe, "transform", None) is not None:
+        tr_obj = recipe.transform
+        dumped["transform"] = (
+            tr_obj.model_dump(mode="json", exclude_none=True, exclude_unset=True)
+            if hasattr(tr_obj, "model_dump")
+            else dict(tr_obj)
+        )
+    rendered = yaml.safe_dump(dumped, sort_keys=False)
+    reloaded = yaml.safe_load(rendered)
+    parse_recipe(reloaded, source=source)
+    return rendered
+
+
+def run_training_step_with_launch(
+    recipe: Any,
+    out_dir: Path,
+    *,
+    gpus: int | None = None,
+    shared_vllm_url: str | None = None,
+) -> int:
+    """Run one compiled training step through ``launch``'s GPU-split, vLLM, and container cleanup.
+
+    Reuses ``shared_vllm_url`` via ``ACTUATOR_VLLM_SERVER`` when a shared vLLM server is
+    already running; otherwise starts ``_vllm_server`` (with ``--enable-lora`` for harness
+    recipes) and partitions ``CUDA_VISIBLE_DEVICES`` when ``vllm_mode`` is ``"async"`` or
+    ``"server"``. Always runs inside :func:`task_folder` and restores parent env vars on exit.
+    """
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    recipe_file = out_path / "step-recipe.yaml"
+
+    if hasattr(recipe, "model_dump"):
+        rendered = serialize_step_recipe_yaml(recipe, source=str(recipe_file))
+        recipe_file.write_text(rendered, encoding="utf-8")
+
+    step_args = types.SimpleNamespace(
+        recipe=str(recipe_file),
+        out=str(out_path),
+        gpus=gpus,
+        fsdp_offload=False,
+        overwrite=True,
+        dry_run=False,
+        verbose=False,
+        eval_mode=getattr(recipe, "eval_mode", "fast"),
+        no_eval=False,
+        verify_export=False,
+        strict_gate=bool(getattr(recipe, "strict_gate", False)),
+        export_mode=getattr(recipe, "export_mode", "adapter"),
+        canary=bool(getattr(recipe, "canary", False)),
+        judge=getattr(recipe, "judge", None),
+        new_run_id=None,
+        no_cache=False,
+    )
+
+    watched_keys = (SERVER_ENV, "CUDA_VISIBLE_DEVICES", SLEEP_MODE_ENV, "VLLM_HOST_IP")
+    prev_env = {k: os.environ.get(k) for k in watched_keys}
+    try:
+        if shared_vllm_url:
+            vllm_root = _normalize_vllm_root_url(shared_vllm_url)
+            os.environ[SERVER_ENV] = vllm_root
+            os.environ["VLLM_HOST_IP"] = VLLM_HOST
+            if getattr(getattr(recipe, "transform", None), "execution_mode", None) == "sleep_wake_1gpu":
+                os.environ[SLEEP_MODE_ENV] = "1"
+            # When sharing an external/pipeline vLLM server hosted on the last visible GPU,
+            # partition training onto the remaining GPU(s) so training does not collide with vLLM.
+            cards = visible_gpus()
+            if len(cards) >= 2:
+                requested = 1 if gpus is None else max(1, int(gpus))
+                train_cards = cards[:-1][:requested]
+                if train_cards:
+                    os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(c for c, _ in train_cards)
+
+        with task_folder(recipe) as folder:
+            try:
+                return int(relaunch(step_args, recipe))
+            finally:
+                if folder is not None:
+                    remove_task_containers(folder, run_id=_RUN_IDS[-1] if _RUN_IDS else None)
+    finally:
+        for key, old in prev_env.items():
+            if old is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = old
 
 
 def _tail(log: IO[bytes], lines: int = 30) -> str:

@@ -99,6 +99,11 @@ export function formatWhen(iso: string | null | undefined): string {
   return date.toLocaleDateString([], { month: "short", day: "numeric", year: date.getFullYear() === now.getFullYear() ? undefined : "numeric" });
 }
 
+/** Items as a sentence lists them: "a", "a or b", "a, b or c" (`word` the last joiner). */
+export function wordList(items: string[], word = "or"): string {
+  return items.length <= 1 ? items.join("") : `${items.slice(0, -1).join(", ")} ${word} ${items[items.length - 1]}`;
+}
+
 export function formatNumber(value: number): string {
   if (value === 0) return "0";
   const abs = Math.abs(value);

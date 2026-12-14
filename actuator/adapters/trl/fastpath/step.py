@@ -1,91 +1,45 @@
 """``lean_step``: inside a micro-batch, only the work the gradient needs.
 
-transformers 5.15.1 and TRL 1.14.2 do work in every micro-batch of an ``SFTTrainer`` or a
-``DPOTrainer`` that the gradient does not depend on, and some of it stops the host until the device
-has finished everything queued before it, so the next kernels are issued late:
+transformers 5 and TRL 1.19 do work in every micro-batch of an ``SFTTrainer`` or a
+``DPOTrainer`` that the gradient does not depend on, and some of it stops the host until the
+device has finished everything queued before it, so the next kernels are issued late:
 
-- ``Trainer.training_step`` calls ``model.train()`` (``trainer.py:1921``), a recursive call into
-  every module of the model that sets a flag already set.
-- After it, the floating-point-operations estimate (``trainer.py:1775``) asks the model for its
-  parameter count (``trainer.py:3941-3944``), and ``num_parameters`` walks the module tree twice
-  (``modeling_utils.py:1042-1052``) for a number that does not change while it trains.
-- TRL's ``SFTTrainer.compute_loss`` reads its metrics back to the host as it computes them
-  (``sft_trainer.py:1847-1925``). On its default loss, ``chunked_nll``, that is the entropy
-  (``:1855``), the token count (``:1898``, or ``:1900-1901`` on a padding-free batch, which first
-  copies the count to the device with a blocking ``torch.tensor(..., device=...)``) and the token
-  accuracy (``:1909``); its other loss routes read at ``:1887``, ``:1890`` and ``:1913``.
-- Once per optimizer step, clipping and the gradient norm (``trainer.py:2535-2550``) and
-  ``model.zero_grad()`` (``trainer.py:1796``) reach the parameters through ``model.parameters()``,
-  one more walk of every module each.
+- ``Trainer.training_step`` calls ``model.train()``, a recursive walk into every module of the
+  model that sets a flag already set.
+- After it, the floating-point-operations estimate asks the model for its parameter count, and
+  ``num_parameters`` walks the module tree twice for a number that does not change while it
+  trains.
+- TRL's ``SFTTrainer.compute_loss`` and ``DPOTrainer._compute_loss`` read their metrics back
+  to the host with ``.item()`` in every micro-batch (entropy, token count, token accuracy,
+  rewards, log-probabilities, mean logits).
+- Once per optimizer step, clipping, the gradient norm, and ``model.zero_grad()`` walk the
+  module tree via ``model.parameters()``.
 
 :func:`install` changes the trainer it is given so that:
 
-- ``SFTTrainer``'s metrics are computed on the device by the same operations and kept there until
-  something reads them: TRL's ``log``, and its ``compute_loss`` in evaluation, which reads the running
-  token total. Each value TRL logs is the one it logs without this part
-  (:meth:`_LeanSFT.compute_loss` says so key by key).
-- ``train()`` and ``eval()`` on the model the trainer steps skip the walk when every module already
-  has the mode asked for, which is read from a flat tuple of the modules; otherwise they walk as
-  torch's ``Module.train`` does. Reading every module's flag, not the outermost one's, is what keeps
-  this exact under DDP: evaluation calls ``eval()`` on the model inside the DDP wrapper
-  (``trainer.py:2674``, ``:2713-2714``), which leaves the wrapper's own flag set.
-- Clipping, the gradient norm and ``model.zero_grad()`` go through a flat tuple of the parameters in
-  ``model.parameters()``' order. torch clips and zeroes only the parameters that hold a gradient,
-  the ones that train (torch 2.13.0 ``nn/utils/clip_grad.py:229``, ``nn/modules/module.py:2966-2975``),
-  in the order it is given them, so the norm, the scaling and the zeroing are the same as through
-  ``model.parameters()``, bit for bit.
-- The floating-point-operations estimate uses the parameter count, computed once.
-- Python's cyclic garbage collector leaves alone every object alive when the training loop takes its
-  first step: the heap is collected and then frozen (``gc.collect``, ``gc.freeze``), and it is
-  unfrozen when ``train()`` returns or raises. The model, the modules and the libraries live
-  through the whole run, and a full collection walks every container of them each time it runs,
-  so a collection that skips them is the same collection, of the objects the step itself makes.
+- ``SFTTrainer``'s and ``DPOTrainer``'s metrics are computed on the device by the same
+  operations over TRL 1.19's :class:`FusedCausalLMOutput` and kept there until something reads
+  them (``log`` or evaluation), then transferred in one batched device-to-host read.
+- ``train()`` and ``eval()`` on the model the trainer steps skip the walk when every module
+  already has the mode asked for, which is read from a flat tuple of the modules.
+- Clipping, the gradient norm, and ``model.zero_grad()`` iterate over a flat tuple of the
+  parameters in ``model.parameters()`` order.
+- The floating-point-operations estimate uses the parameter count computed once.
+- On DPO, reference-model passes skip redundant module-tree walks via cached adapter toggles
+  (:meth:`_Walks.fast_disable_adapters`) and gradient-checkpointing bypass checks
+  (:func:`_checkpoint_bypasses_no_grad`).
+- Python's cyclic garbage collector leaves alone every object alive when the training loop
+  takes its first step (``gc.collect`` + ``gc.freeze``), and thaws in ``finally``.
 
-The tuples and the count belong to the model they were built from and are rebuilt at their next use
-whenever a module or a parameter has been registered on any module of the process since (torch's
-global registration hooks), so a module added to the model is never missed.
-
-What it leaves as it is: DPO's metrics, the ``.item()`` calls inside TRL's DPO loss function
-between its loss terms (``dpo_trainer.py:1637-1711``), since reading them later means replacing
-that function; the loss itself, so where ``fused_loss`` (:mod:`.loss`, which reads nothing on the
-host) does not stand in for it, ``chunked_nll`` still reads its number of chunks on the host
-inside the model's forward (``sft_trainer.py:205-209``); the anchor of the anchored trainers,
-which measures inside each micro-batch what its controller reads at the control point, and on
-``ActuatorSFTTrainer`` TRL's SFT metrics too, since :meth:`_LeanSFT.compute_loss` calls
-transformers' loss past ``SFTTrainer``'s and so past the anchor's term; the token
-count of ``include_num_input_tokens_seen``
-(``trainer.py:1776``, off unless a recipe turns it on), which Actuator's ``tokens`` counter reads at
-every control point. The NaN test on each micro-batch's loss is a trainer argument
-(``fastpath.lean_step_arguments``).
-
-How the heap is frozen and thawed. ``gc.freeze`` moves every object the collector tracks to a
-permanent generation it never visits (Python's ``gc`` module), so objects made from then on are
-collected as before. It runs once per ``train()``, at its first training step, when the model, the
-optimizer, the dataloader and everything the run built exist; ``train()`` unfreezes in its
-``finally``, so a run that fails, is stopped or is refused leaves nothing frozen, and the collection
-``main`` makes before it exits can free the trainer. Unfreezing is global: it also takes back what
-was frozen before (Python has a few objects frozen once it has started), and a ``train()`` running
-inside another ``train()`` thaws the outer one's heap when it ends (the outer one then runs with
-Python's ordinary collections); trainings that follow one another freeze again each.
-
-How it attaches. The trainer's class is replaced by a subclass made for it, the way torch's
-``nn.utils.parametrize`` gives a module a class with one more property; it keeps the class's name,
-so ``type(trainer).__name__`` reads as before. transformers and TRL call ``training_step``,
-``compute_loss``, ``log``, ``floating_point_ops``, ``_clip_grad_norm`` and ``_get_grad_norm`` by
-name on the trainer, so these overrides run, each calling TRL's and transformers' own through
-``super()``. ``model.zero_grad()`` is called on the model inside the training loop rather than
-through a trainer method, so ``train`` and ``zero_grad`` are also set as attributes of the one model
-object ``training_step`` is handed (the PEFT model on one process, the DDP wrapper accelerate builds
-inside ``train()`` on several), and removed when ``train()`` returns or raises. Nothing on a
-model's class changes. A checkpoint holds state dicts and ``trainer_state.json``, neither of which
-carries any of this, and a resumed run is built and installed afresh.
+The tuples and the count belong to the model they were built from and are rebuilt at their next
+use whenever a module or a parameter has been registered on any module of the process since
+(torch's global registration hooks), so a module added to the model is never missed.
 """
 
 from __future__ import annotations
 
 import contextlib
 import gc
-import warnings
 from collections.abc import Iterator, Sequence
 from typing import Any
 
@@ -366,7 +320,7 @@ class _LeanStep:
             and values_raw[0].device.type == "cuda"
         )
         if can_batch:
-            # float64 represents exact integers up to 2**53 alongside float32 metrics in one D2H sync.
+            # float64 represents exact integers up to 2**53 alongside float32 metrics in one transfer.
             numbers = torch.stack([v.detach().to(torch.float64) for v in values_raw]).tolist()
         else:
             numbers = [v.item() if hasattr(v, "item") else v for v in values_raw]
@@ -399,129 +353,84 @@ class _LeanSFT(_LeanStep):
         return_outputs: bool = False,
         num_items_in_batch: Any = None,
     ) -> Any:
-        """In training, the loss transformers' ``compute_loss`` returns for the inputs TRL's would
-        give it (``sft_trainer.py:1797-1832``), and TRL's metrics recorded on the device; in
-        evaluation, TRL's own ``compute_loss``, once the metrics recorded in training are read.
-
-        What each key TRL's SFT trainer logs holds, without this part and with it:
-
-        - ``loss``: the mean of the losses ``training_step`` returned since the last log row
-          (``trainer.py:2092-2097``); ``training_step`` and the loss tensor are transformers' and
-          the same. (``logging_nan_inf_filter`` decides whether a non-finite micro-batch loss is
-          replaced in that sum; see ``fastpath.lean_step_arguments``.)
-        - ``grad_norm``, ``learning_rate``, ``epoch``: transformers', over the same gradients.
-        - ``entropy`` and ``mean_token_accuracy``: the mean, over the micro-batches since the last
-          log row, of each micro-batch's mean token entropy and next-token accuracy, summed over the
-          processes and 0 where no token counted (``sft_trainer.py:1847-1920``); on
-          ``chunked_nll`` from the counts the model's forward returns, TRL's chunked forward's or
-          ``fused_loss``'s in its place (:mod:`.loss`), which counts them alike. The same quotients
-          of the same tensors, now divided on the device and read at the log, which averages them
-          in the same order (``sft_trainer.py:1939-1950``).
-        - ``num_tokens``: the running total of the tokens trained, the attention mask's sum or the
-          length of a padding-free row, summed over the processes. The same counts, added to
-          TRL's total in the same order when read; the padding-free count is made on the device
-          by ``torch.full`` instead of a blocking copy from the host.
-        - ``aux_loss`` (mixture-of-experts models): the same mean, read at the log.
-        - The ``eval_`` keys: TRL's own ``compute_loss`` computes them, unchanged.
-        """
-        if not self.model.training:
+        """In training, computes TRL 1.19's fused LM head loss (NLL or DFT) with deferred GPU
+        metrics; falls back cleanly to ``SFTTrainer.compute_loss`` in eval, when ``return_outputs``
+        is requested, under DeepSpeed sequence parallelism, or with a custom ``compute_loss_func``
+        or ``label_smoother``."""
+        pc = getattr(self.accelerator, "parallelism_config", None)
+        ds_sp = pc is not None and pc.sp_backend == "deepspeed" and pc.sp_enabled
+        if (
+            not self.model.training
+            or return_outputs
+            or ds_sp
+            or self.compute_loss_func is not None
+            or (self.label_smoother is not None and self.args.loss_type == "nll")
+        ):
             self._actuator_read_metrics()
             return super().compute_loss(
                 model, inputs, return_outputs=return_outputs, num_items_in_batch=num_items_in_batch
             )
-        from trl import SFTTrainer
 
-        args = self.args
-        inputs.pop("_prediction_loss_only", None)
-        # Kept here: transformers' compute_loss takes "labels" out of the inputs when a loss
-        # function is set (the dft loss).
-        labels = None if "shift_labels" in inputs else inputs["labels"]
+        import torch
+
         inputs["use_cache"] = False
-        if self.aux_loss_enabled:
+        if getattr(self, "aux_loss_enabled", False):
             inputs["output_router_logits"] = True
-        if args.use_liger_kernel:
-            inputs["skip_logits"] = True
-            inputs["return_token_accuracy"] = True
-            inputs["use_token_scaling"] = args.loss_type == "dft"
-        loss, outputs = super(SFTTrainer, self).compute_loss(
-            model, inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
-        )
-        aux = getattr(outputs, "aux_loss", None)
-        if (
-            self.aux_loss_enabled
-            and aux is not None
-            and num_items_in_batch is not None
-            and self.model_accepts_loss_kwargs
-            and self.label_smoother is None
-            and self.compute_loss_func is None
-        ):
-            # Weight MoE router aux loss by this micro-batch's share of scored tokens across the
-            # gradient accumulation step: model forward adds coef * aux (a per-micro-batch mean)
-            # to a cross-entropy loss already normalized by num_items_in_batch, so without
-            # weighting a step of G micro-batches would over-weight the router loss by Gx.
-            # With one micro-batch on one process the weight is 1 (unchanged).
-            import torch
 
-            counted = inputs.get("shift_labels")
-            if counted is None:
-                counted = labels[..., 1:] if self._loss_shifts_labels else labels
-            local = counted.ne(-100).sum().float()
-            total = torch.as_tensor(num_items_in_batch, device=local.device).reshape(-1)[0].float()
-            share = torch.where(total > 0, local / total.clamp_min(1), torch.ones_like(local))
-            scale = 1
-            if args.average_tokens_across_devices:
-                scale = self.accelerator.num_processes
-                if (pc := getattr(self.accelerator, "parallelism_config", None)) is not None:
-                    scale //= pc.tp_size
-                scale = scale if args.n_gpu <= 1 else args.n_gpu
-            unweighted = scale * self.router_aux_loss_coef * aux.float() * (1 - share)
-            loss = loss - unweighted.to(loss.dtype)
-        self._actuator_lean_step.pending.append(self._actuator_metrics(inputs, labels, outputs))
-        return (loss, outputs) if return_outputs else loss
+        try:
+            outputs = model(**inputs, fused_lm_head=True)
+            per_token_loss = -outputs.log_probs  # zero on ignored positions
+            if self.args.loss_type == "dft":
+                per_token_loss = per_token_loss * outputs.log_probs.exp().detach()
+            num_tokens = (
+                outputs.label_mask.sum() if num_items_in_batch is None else num_items_in_batch
+            )
+            divisor = num_tokens.clamp(min=1) if isinstance(num_tokens, torch.Tensor) else max(1, num_tokens)
+            loss = per_token_loss.sum() / divisor
+            weighted_aux_loss = (
+                self.router_aux_loss_coef * outputs.aux_loss if self.aux_loss_enabled else None
+            )
+            if self.args.average_tokens_across_devices and num_items_in_batch is not None:
+                loss = loss * (self.accelerator.num_processes // self.get_tp_size())
+            if weighted_aux_loss is not None:
+                steps = (
+                    self.current_gradient_accumulation_steps
+                    if num_items_in_batch is not None
+                    else 1
+                )
+                loss = loss + weighted_aux_loss / steps
+        except ValueError as e:
+            if (
+                "Image features and image tokens do not match" in str(e)
+                and self.args.max_length is not None
+            ):
+                raise ValueError(
+                    f"The current `max_length` ({self.args.max_length}) is too short and causes "
+                    f"image placeholder tokens in `input_ids` to be truncated, while the "
+                    f"corresponding image features remain intact. Please increase `max_length` "
+                    f"or set it to `None` to disable truncation."
+                ) from e
+            raise
 
-    def _actuator_metrics(self, inputs: Any, labels: Any, outputs: Any) -> list[tuple[str, Any]]:
-        """One micro-batch's metrics as ``(key, tensor)`` in the order TRL records them, each a
-        scalar tensor on the device that holds no autograd graph."""
+        self._actuator_lean_step.pending.append(self._actuator_metrics(inputs, outputs))
+        return loss
+
+    def _actuator_metrics(self, inputs: Any, outputs: Any) -> list[tuple[str, Any]]:
+        """One micro-batch's metrics as ``(key, tensor)`` in TRL 1.19's order, each a scalar
+        tensor on the device holding no autograd graph."""
         import torch
 
         gather = self.accelerator.gather_for_metrics
-        chunked = self.args.loss_type == "chunked_nll"
-        kernel_loss = self.args.use_liger_kernel
         found: list[tuple[str, Any]] = []
         with torch.no_grad():
-            if chunked:
-                # The chunked loss counts the entropy, the correct tokens and the tokens itself.
-                counted = gather(outputs.num_valid_tokens).sum()
-                found.append(("entropy", _ratio(gather(outputs.entropy_sum).sum(), counted)))
-            elif not kernel_loss:
-                from trl.trainer.utils import entropy_from_logits
-
-                if "shift_labels" in inputs:
-                    logits, target = outputs.logits, inputs["shift_labels"]
-                else:
-                    logits, target = outputs.logits[..., :-1, :], labels[..., 1:]
-                scored = target != -100
-                entropy = (entropy_from_logits(logits) * scored).sum()
-                right = ((logits.argmax(dim=-1) == target) & scored).sum()
-                total = gather(scored.sum()).sum()
-                found.append(("entropy", _ratio(gather(entropy).sum(), total)))
-                found.append(("mean_token_accuracy", _ratio(gather(right).sum(), total)))
+            num_valid = gather(outputs.label_mask.sum()).sum()
+            entropy_sum = gather(outputs.entropy.detach().sum()).sum()
+            num_correct = gather(outputs.is_top1.sum()).sum()
+            found.append(("entropy", _ratio(entropy_sum, num_valid)))
+            found.append(("mean_token_accuracy", _ratio(num_correct, num_valid)))
             found.append(("num_tokens", self._actuator_token_count(inputs)))
-            if chunked:
-                right = gather(outputs.num_correct_tokens).sum()
-                found.append(("mean_token_accuracy", _ratio(right, counted)))
-            elif kernel_loss:
-                accuracy = getattr(outputs, "token_accuracy", None)
-                if accuracy is None:
-                    warnings.warn(
-                        "use_liger_kernel is on but the model's loss returned no token accuracy, "
-                        "so mean_token_accuracy is not logged",
-                        stacklevel=2,
-                    )
-                else:
-                    found.append(("mean_token_accuracy", gather(accuracy).mean()))
-            if self.aux_loss_enabled:
-                found.append(("aux_loss", gather(outputs.aux_loss).mean()))
+            if getattr(self, "aux_loss_enabled", False):
+                found.append(("aux_loss", gather(outputs.aux_loss.detach()).mean()))
         return found
 
     def _actuator_token_count(self, inputs: Any) -> Any:
@@ -532,7 +441,7 @@ class _LeanSFT(_LeanStep):
         elif "position_ids" in inputs:
             ids = inputs["position_ids"]
             # A fill on the device: torch.tensor(..., device=...) copies from the host and waits.
-            local = torch.full((), ids.size(1), dtype=torch.int64, device=ids.device)
+            local = torch.full((), ids.numel(), dtype=torch.int64, device=ids.device)
         else:
             raise ValueError(
                 "a training batch has neither attention_mask nor position_ids, so its tokens "
@@ -632,7 +541,7 @@ def _checkpoint_bypasses_no_grad(trainer: Any) -> bool:
 
 
 class _LeanDPO(_LeanStep):
-    """``DPOTrainer`` without per-micro-batch metric syncs or redundant 2,333-module walks."""
+    """``DPOTrainer`` without per-micro-batch metric syncs or redundant module-tree walks."""
 
     def _compute_loss(
         self, model: Any, inputs: Any, return_outputs: bool = False
@@ -640,12 +549,6 @@ class _LeanDPO(_LeanStep):
         if (
             not self.model.training
             or return_outputs
-            or not getattr(
-                self,
-                "use_liger_kernel",
-                getattr(getattr(self, "args", None), "use_liger_kernel", False),
-            )
-            or not hasattr(self, "_get_per_token_logps_and_entropies")
             or self.use_weighting
             or self.f_divergence_type != "reverse_kl"
             or self.precompute_ref_logps
@@ -666,16 +569,15 @@ class _LeanDPO(_LeanStep):
         _non_model_keys = {"completion_mask", "ref_chosen_logps", "ref_rejected_logps"}
         model_kwargs = {k: v for k, v in inputs.items() if k not in _non_model_keys}
         model_kwargs["use_cache"] = False
-        if self.aux_loss_enabled:
+        if getattr(self, "aux_loss_enabled", False):
             model_kwargs["output_router_logits"] = True
 
-        input_ids = inputs["input_ids"]
         completion_mask = inputs["completion_mask"]
         shift_completion_mask = completion_mask[..., 1:]
-
-        per_token_logps, per_token_entropies, outputs = self._get_per_token_logps_and_entropies(
-            model, model_kwargs, input_ids, completion_mask
-        )
+        labels = inputs["input_ids"].masked_fill(completion_mask == 0, -100)
+        outputs = model(**model_kwargs, labels=labels, fused_lm_head=True)
+        seq_len = shift_completion_mask.size(1)
+        per_token_logps = outputs.log_probs[:, -seq_len:]
         if self.ld_alpha is None:
             logps = per_token_logps.sum(dim=1)
         else:
@@ -697,37 +599,20 @@ class _LeanDPO(_LeanStep):
             if _checkpoint_bypasses_no_grad(self)
             else disable_gradient_checkpointing(self.model, self.args.gradient_checkpointing_kwargs)
         )
-        ref_extra = {"compute_entropy": False} if getattr(self, "_actuator_fused_dpo", False) else {}
         walks = self._actuator_lean_step
         with torch.no_grad(), gc_ctx:
             if is_peft_model(self.model) and self.ref_model is None:
-                unwrapped = self.accelerator.unwrap_model(model)
+                unwrapped = self.accelerator.unwrap_model(self.model)
                 adapter_name = "ref" if "ref" in unwrapped.peft_config else None
                 if adapter_name is None and walks.can_fast_disable_adapters(unwrapped):
                     adapter_ctx = walks.fast_disable_adapters(unwrapped)
                 else:
                     adapter_ctx = use_adapter(unwrapped, adapter_name=adapter_name)
                 with adapter_ctx:
-                    ref_per_token_logps, _, _ = self._get_per_token_logps_and_entropies(
-                        self.model, ref_model_kwargs, input_ids, completion_mask, **ref_extra
-                    )
+                    ref_outputs = self.model(**ref_model_kwargs, labels=labels, fused_lm_head=True)
             else:
-                ref_model_unwrapped = self.accelerator.unwrap_model(self.ref_model)
-                if self.is_fsdp_enabled:
-                    ref_per_token_logps, _, _ = self._forward_redirection(
-                        self.ref_model,
-                        ref_model_unwrapped,
-                        self._get_per_token_logps_and_entropies,
-                        ref_model_unwrapped,
-                        ref_model_kwargs,
-                        input_ids,
-                        completion_mask,
-                        **ref_extra,
-                    )
-                else:
-                    ref_per_token_logps, _, _ = self._get_per_token_logps_and_entropies(
-                        self.ref_model, ref_model_kwargs, input_ids, completion_mask, **ref_extra
-                    )
+                ref_outputs = self.ref_model(**ref_model_kwargs, labels=labels, fused_lm_head=True)
+        ref_per_token_logps = ref_outputs.log_probs[:, -seq_len:]
 
         if self.ld_alpha is None:
             ref_logps = ref_per_token_logps.sum(dim=1)
@@ -801,7 +686,7 @@ class _LeanDPO(_LeanStep):
                 per_sequence_loss = -F.logsigmoid(self.beta * (chosen_avg_score - rejected_avg_score))
             loss = loss + per_sequence_loss.mean() * loss_weight
 
-        if self.aux_loss_enabled:
+        if getattr(self, "aux_loss_enabled", False):
             aux_loss = outputs.aux_loss
             loss = loss + self.router_aux_loss_coef * aux_loss
 
@@ -809,12 +694,47 @@ class _LeanDPO(_LeanStep):
         gather = self.accelerator.gather
         with torch.no_grad():
             found: list[tuple[str, Any]] = []
-            if self.aux_loss_enabled:
+            if getattr(self, "aux_loss_enabled", False):
                 found.append(("aux_loss", gather_m(outputs.aux_loss.detach()).mean()))
-            entropy_sum = gather_m((per_token_entropies.detach() * shift_completion_mask).sum()).sum()
+            per_token_entropy = outputs.entropy[:, -seq_len:].detach()
+            entropy_sum = gather_m((per_token_entropy * shift_completion_mask).sum()).sum()
             total_tokens = gather_m(shift_completion_mask.sum()).sum()
             found.append(("entropy", _ratio(entropy_sum, total_tokens)))
             found.append(("num_tokens", gather_m(inputs["attention_mask"].sum()).sum()))
+            chosen_mask, rejected_mask = shift_completion_mask.chunk(2, dim=0)
+            if outputs.mean_logits is not None:
+                chosen_mean_logits, rejected_mean_logits = (
+                    outputs.mean_logits[:, -seq_len:].detach().chunk(2, dim=0)
+                )
+                found.append(
+                    (
+                        "logits/chosen",
+                        _ratio(
+                            gather_m((chosen_mean_logits * chosen_mask).sum()).sum(),
+                            gather_m(chosen_mask.sum()).sum(),
+                        ),
+                    )
+                )
+                found.append(
+                    (
+                        "logits/rejected",
+                        _ratio(
+                            gather_m((rejected_mean_logits * rejected_mask).sum()).sum(),
+                            gather_m(rejected_mask.sum()).sum(),
+                        ),
+                    )
+                )
+            if outputs.is_top1 is not None:
+                chosen_is_top1, _ = outputs.is_top1[:, -seq_len:].chunk(2, dim=0)
+                found.append(
+                    (
+                        "mean_token_accuracy",
+                        _ratio(
+                            gather_m((chosen_is_top1 & chosen_mask.bool()).sum()).sum(),
+                            gather_m(chosen_mask.sum()).sum(),
+                        ),
+                    )
+                )
             chosen_rewards = self.beta * chosen_logratios.detach()
             rejected_rewards = self.beta * rejected_logratios.detach()
             agg_chosen_rewards = gather(chosen_rewards)
@@ -875,7 +795,7 @@ def install(trainer: Any) -> dict[str, Any]:
 
     cls = type(trainer)
     if cls is SFTTrainer:
-        if trainer.num_virtual_tokens:
+        if getattr(trainer, "num_virtual_tokens", 0):
             return _not_installed(
                 trainer,
                 "the model's adapter is a prompt-learning one, whose metrics TRL computes on a "

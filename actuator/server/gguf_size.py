@@ -30,10 +30,22 @@ import math
 import re
 import struct
 import threading
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-__all__ = ["BLOCKS", "MOSTLY", "SAFETENSORS_BITS", "gguf_bytes", "tensors"]
+__all__ = [
+    "BLOCKS",
+    "MOSTLY",
+    "SAFETENSORS_BITS",
+    "ModelLayout",
+    "gguf_bytes",
+    "gguf_sizes",
+    "load_layout",
+    "tensors",
+    "weight_totals",
+]
 
 BLOCKS = {
     "f32": (1, 4), "f16": (1, 2), "bf16": (1, 2),
@@ -128,8 +140,30 @@ def tensors(folder: Path) -> list[tuple[str, tuple[int, ...], str]] | None:
     return found
 
 
+_ROLE_PATTERNS = tuple((role, re.compile(pattern)) for role, pattern in _ROLES)
+
+
 def _role(name: str) -> str:
-    return next((role for role, pattern in _ROLES if re.search(pattern, name)), "other")
+    return next((role for role, pattern in _ROLE_PATTERNS if pattern.search(name)), "other")
+
+
+def weight_totals(
+    found: Sequence[tuple[str, tuple[int, ...], str]] | None,
+) -> tuple[int, int] | None:
+    """``(parameters, bytes)`` from parsed safetensors headers, or ``None`` where absent or an
+    unknown dtype appears."""
+    if found is None:
+        return None
+    total_params = 0
+    total_bytes = 0
+    for _, shape, dtype in found:
+        bits = SAFETENSORS_BITS.get(dtype)
+        if bits is None:
+            return None
+        n = math.prod(shape)
+        total_params += n
+        total_bytes += n * bits // 8
+    return total_params, total_bytes
 
 
 def _more_bits(i: int, n: int) -> bool:
@@ -351,6 +385,131 @@ def _metadata_bytes(folders: list[Path], vocab_size: int, listed: list[str]) -> 
     return 0
 
 
+@dataclass(frozen=True)
+class ModelLayout:
+    """Parsed safetensors header layout for one model directory, reused to compute parameter
+    totals and all GGUF quant-type byte estimates in a single pass."""
+
+    folder: Path
+    tensors: tuple[tuple[str, tuple[int, ...], str], ...]
+    parameters: tuple[int, int] | None
+
+    def gguf_sizes(
+        self, kinds: Sequence[str], *, tokenizer: Path | None = None
+    ) -> dict[str, int]:
+        """Byte sizes of the GGUF files for every type in ``kinds`` in a single pass: reads
+        ``config.json`` once, classifies each tensor once, and reads/stats tokenizer metadata
+        once."""
+        if not kinds:
+            return {}
+        kept = self.tensors
+        config = _config(self.folder)
+        heads = config.get("num_attention_heads") or 0
+        gqa = heads // (config.get("num_key_value_heads") or heads) if heads else 1
+        experts = next(
+            (
+                int(config[key])
+                for key in ("num_local_experts", "num_experts", "n_routed_experts")
+                if isinstance(config.get(key), int)
+            ),
+            0,
+        )
+        layer_by_name: dict[str, int] = {}
+        roles: dict[str, str] = {}
+        for name, *_ in kept:
+            if name not in roles:
+                roles[name] = _role(name)
+                match = _LAYER.search(name)
+                if match is not None:
+                    layer_by_name[name] = int(match.group(1))
+        layers = set(layer_by_name.values())
+        n_layers = int(config.get("num_hidden_layers") or (max(layers) + 1 if layers else 1))
+        tied = not any(role == "output" for role in roles.values())
+        v_names = sorted(
+            (name for name, role in roles.items() if role in _ATTN_V),
+            key=lambda name: (layer_by_name.get(name, -1), name),
+        )
+        v_index = {name: index for index, name in enumerate(v_names)}
+        n_vs = len(v_names)
+
+        fixed_bytes = 0
+        variable_elements = 0
+        variable: list[tuple[int, str, int, dict[str, Any]]] = []
+        for name, shape, dtype in kept:
+            elements = math.prod(shape)
+            if len(shape) < 2 or name.endswith("norm.weight") or _FULL_PRECISION.search(name):
+                fixed_bytes += elements * 4  # f32: (1, 4)
+            elif _KEPT.search(name) or not name.endswith("weight"):
+                fixed_bytes += elements * 2  # bf16/f16: (1, 2)
+            else:
+                variable_elements += elements
+                cols = shape[-1]
+                variable.append(
+                    (
+                        elements,
+                        roles[name],
+                        cols,
+                        {
+                            "layer": layer_by_name.get(name, 0),
+                            "layers": n_layers,
+                            "v": v_index.get(name, 0),
+                            "vs": n_vs,
+                            "cols": cols,
+                            "tied": tied,
+                            "gqa": gqa,
+                            "experts": experts,
+                            "expert": ".experts." in name or name.endswith(".experts.down_proj"),
+                        },
+                    )
+                )
+
+        folders = [tokenizer, self.folder] if tokenizer is not None else [self.folder]
+        vocab = config.get("vocab_size") if isinstance(config.get("vocab_size"), int) else 0
+        meta_bytes = _metadata(folders, vocab, [name for name, *_ in kept])
+
+        computed: dict[str, int] = {}
+        result: dict[str, int] = {}
+        for raw_kind in kinds:
+            kind = _ALIAS.get(raw_kind, raw_kind)
+            total_with_meta = computed.get(kind)
+            if total_with_meta is None:
+                mostly = MOSTLY[kind]
+                mostly_block, mostly_size = BLOCKS[mostly]
+                if mostly_block == 1:
+                    total = fixed_bytes + variable_elements * mostly_size
+                else:
+                    total = fixed_bytes
+                    for elements, role, cols, at in variable:
+                        t = _fallback(_picked(kind, role, at), cols)
+                        block, size = BLOCKS[t]
+                        total += math.ceil(elements / block) * size
+                total_with_meta = total + meta_bytes
+                computed[kind] = total_with_meta
+            result[raw_kind] = total_with_meta
+        return result
+
+
+def load_layout(weights: Path) -> ModelLayout | None:
+    """Read ``weights``'s safetensors headers once into a reusable :class:`ModelLayout`, or
+    ``None`` where there are none or one cannot be read."""
+    found = tensors(weights)
+    if found is None:
+        return None
+    return ModelLayout(folder=weights, tensors=tuple(found), parameters=weight_totals(found))
+
+
+def gguf_sizes(
+    weights: Path, kinds: Sequence[str], *, tokenizer: Path | None = None
+) -> dict[str, int] | None:
+    """The bytes of each GGUF file in ``kinds`` for ``weights``, worked out in a single pass
+    over its safetensors headers, ``config.json``, and tokenizer metadata; ``None`` where its
+    headers cannot be read."""
+    layout = load_layout(weights)
+    if layout is None:
+        return None
+    return layout.gguf_sizes(kinds, tokenizer=tokenizer)
+
+
 def gguf_bytes(
     weights: Path, kind: str, *, tokenizer: Path | None = None
 ) -> int | None:
@@ -358,54 +517,5 @@ def gguf_bytes(
     whose weights are in ``weights`` (its safetensors files and ``config.json``), with the
     tokenizer in ``tokenizer`` (a run's adapter folder holds the run's own) else in ``weights``;
     ``None`` where its headers cannot be read."""
-    found = tensors(weights)
-    if found is None:
-        return None
-    kind = _ALIAS.get(kind, kind)
-    config = _config(weights)
-    heads = config.get("num_attention_heads") or 0
-    gqa = heads // (config.get("num_key_value_heads") or heads) if heads else 1
-    experts = next(
-        (int(config[key]) for key in ("num_local_experts", "num_experts", "n_routed_experts")
-         if isinstance(config.get(key), int)),
-        0,
-    )
-    kept = found
-    layers = {int(m.group(1)) for name, *_ in kept if (m := _LAYER.search(name))}
-    n_layers = int(config.get("num_hidden_layers") or (max(layers) + 1 if layers else 1))
-    roles = {name: _role(name) for name, *_ in kept}
-    tied = not any(role == "output" for role in roles.values())
-    v_names = sorted(
-        (name for name, role in roles.items() if role in _ATTN_V),
-        key=lambda name: (int(m.group(1)) if (m := _LAYER.search(name)) else -1, name),
-    )
-    v_index = {name: index for index, name in enumerate(v_names)}
-    quantized = BLOCKS[MOSTLY[kind]][0] > 1
-    total = 0
-    for name, shape, dtype in kept:
-        elements = math.prod(shape)
-        if len(shape) < 2 or name.endswith("norm.weight") or _FULL_PRECISION.search(name):
-            t = "f32"  # as the converter writes it, and kept so
-        elif _KEPT.search(name) or not name.endswith("weight"):
-            t = "bf16" if dtype == "BF16" else "f16"  # the converter's 16 bits, kept so
-        elif not quantized:
-            t = MOSTLY[kind]
-        else:
-            layer = _LAYER.search(name)
-            at = {
-                "layer": int(layer.group(1)) if layer else 0,
-                "layers": n_layers,
-                "v": v_index.get(name, 0),
-                "vs": len(v_names),
-                "cols": shape[-1],
-                "tied": tied,
-                "gqa": gqa,
-                "experts": experts,
-                "expert": ".experts." in name or name.endswith(".experts.down_proj"),
-            }
-            t = _fallback(_picked(kind, roles[name], at), shape[-1])
-        block, size = BLOCKS[t]
-        total += math.ceil(elements / block) * size
-    folders = [tokenizer, weights] if tokenizer is not None else [weights]
-    vocab = config.get("vocab_size") if isinstance(config.get("vocab_size"), int) else 0
-    return total + _metadata(folders, vocab, [name for name, *_ in kept])
+    sizes = gguf_sizes(weights, (kind,), tokenizer=tokenizer)
+    return None if sizes is None else sizes[kind]

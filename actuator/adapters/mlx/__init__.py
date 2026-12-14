@@ -131,8 +131,14 @@ MLX_IGNORED_KEYS: dict[str, str] = {
 }
 """Recipe ``training:`` keys safely ignored on MLX with a transparent note in the receipt."""
 
-MLX_HARD_UNSUPPORTED: tuple[str, ...] = ("use_vllm", "vllm_mode", "qat_scheme")
-"""Keys that genuinely cannot execute on Apple Silicon MLX (CUDA-only vLLM / torchao QAT)."""
+MLX_HARD_UNSUPPORTED: tuple[str, ...] = (
+    "use_vllm",
+    "vllm_mode",
+    "qat_scheme",
+    "moe_router",
+    "lora_merge_aware",
+)
+"""Keys that genuinely cannot execute on Apple Silicon MLX (CUDA-only vLLM / QAT / MoE RL stability)."""
 
 MLX_CANNOT: dict[str, str] = {
     "canary": "run the general-skills check",
@@ -223,8 +229,13 @@ def mlx_key_notes(recipe: ApplianceRecipe) -> list[str]:
         notes.append("training.lr_scheduler_type='cosine_with_restarts' mapped to MLX 'cosine'")
     for key, note in MLX_IGNORED_KEYS.items():
         val = getattr(settings, key, None)
-        if val not in (None, False, "", "none"):
-            notes.append(f"training.{key}: {note}")
+        if val in (None, False, "", "none", (), []):
+            continue
+        if key == "report_to" and isinstance(val, (tuple, list)) and all(
+            str(item).strip().lower() in ("", "none") for item in val
+        ):
+            continue
+        notes.append(f"training.{key}: {note}")
     return notes
 
 REPORT_EVERY = 10

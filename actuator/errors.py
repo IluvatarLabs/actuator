@@ -94,6 +94,7 @@ CODES = (
     "runtime_failed",
     "service_unavailable",
     "in_use",
+    "incompatible",
     "refused",
 )
 """Every code a refusal's record carries, one per cause: the GPU or this Mac out of memory, a
@@ -108,7 +109,8 @@ model alone; and chat's own: a job running (chat waits for it), no model to chat
 or the run unfinished), a picture for a model that reads text only, a picture in a side-by-side
 compare, a picture that cannot be read, no original model recorded to compare with, a thinking
 switch the template lacks, a conversation that fills the model's context; a job request holding a
-setting its kind does not take; ``refused`` for any other."""
+setting its kind does not take; settings that cannot work together (``incompatible``, whose
+``plain`` fact is the sentence); ``refused`` for any other."""
 
 REPOSITORY = "https://github.com/IluvatarLabs/actuator"
 """Actuator's public source; its installer (``scripts/install.sh``) installs from a clone."""
@@ -205,6 +207,15 @@ _APPLE_OUT_OF_MEMORY = (
     # mlx's command-buffer failure (backend/metal/device.cpp:566) with Metal's out-of-memory
     # description, as mlx-lm users report it (ml-explore/mlx-lm issues 854, 1047, 1390).
     "kIOGPUCommandBufferCallbackErrorOutOfMemory",
+)
+
+_VLLM_OUT_OF_MEMORY = (
+    # vllm 0.30.0+ v1/worker/utils.py:544 (request_memory): free VRAM < gpu_memory_utilization
+    "is less than desired GPU memory utilization",
+    # vllm 0.30.0+ v1/core/kv_cache_planning.py:57 (_check_enough_kv_cache_memory)
+    "No available memory for the cache blocks",
+    # vllm 0.33.0+ v1/worker/gpu_worker.py:732 (determine_available_memory): shared-GPU race
+    "Error in memory profiling.",
 )
 
 
@@ -485,6 +496,9 @@ def plain(code: str, facts: Mapping[str, Any]) -> str | None:
             f"Ollama already has {named}, so nothing was added to it. Choose another name, or "
             f"choose to replace {'that model' if one else 'those models'}."
         )
+    if code == "incompatible":
+        said = facts.get("plain")
+        return said if isinstance(said, str) and said else None
     if code == "setting_unknown":
         names = [str(name) for name in facts.get("settings") or ()]
         named = (
@@ -561,6 +575,8 @@ def plain(code: str, facts: Mapping[str, Any]) -> str | None:
                 "yet."
             )
         doing = _NEEDS.get(str(facts.get("addon")), "This")
+        if facts.get("again"):
+            return f"{doing} needs its add-on installed again for this version of Actuator."
         return f"{doing} needs an add-on that is not installed on this computer yet."
     if code == "model_unsupported":
         said = _UNSUPPORTED.get(str(facts.get("cause")), "Actuator cannot use this model here.")
@@ -639,6 +655,16 @@ def plain(code: str, facts: Mapping[str, Any]) -> str | None:
             "so each stage receives the artifact format it expects."
         )
     if code == "hardware_unsupported":
+        if facts.get("backend") == "vllm":
+            return (
+                "The vLLM rollout backend requires an NVIDIA graphics card, which this computer "
+                "does not have. Switch Rollout backend to Auto, MLX, or PyTorch."
+            )
+        if facts.get("backend") == "mlx":
+            return (
+                "The MLX rollout backend requires an Apple Silicon Mac. Switch Rollout backend "
+                "to Auto, vLLM, or PyTorch."
+            )
         return "This computer's hardware does not support the requested format or precision."
     if code == "eval_data_missing":
         return (
@@ -762,7 +788,14 @@ def _diagnosis(
     a remedy object (the module docstring's closed set) can express."""
     chain = _causes(exc)
     cuda = _loaded("torch", "OutOfMemoryError")  # CUDA's; torch 2.13 cuda/__init__.py:484
-    if any(isinstance(e, cuda) for e in chain):
+    if any(
+        isinstance(e, cuda)
+        or (
+            isinstance(e, (ValueError, AssertionError))
+            and any(text in str(e) for text in _VLLM_OUT_OF_MEMORY)
+        )
+        for e in chain
+    ):
         return (
             "out_of_memory",
             OUT_OF_MEMORY[0],

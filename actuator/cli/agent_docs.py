@@ -27,7 +27,7 @@ distillation, merging, and refusal removal with paired before/after Verdict.
 - `actuator ui [--host 127.0.0.1 --port 8765]` — Launch FastAPI + SSE server and open Web UI.
 - `actuator train DATA [flags]` — Auto-fit hardware, build recipe, train, and compute Verdict.
 - `actuator run RECIPE.yaml [flags]` — Run a YAML recipe end-to-end (`--dry-run` is read-only).
-- `actuator chat MODEL [--compare [BASE]] [--image FILE] [--thinking|--no-thinking] [--json]`
+- `actuator chat MODEL [--compare [BASE]] [--image FILE] [--thinking|--no-thinking] [--memory PATH] [--memory-window N] [--json]`
 - `actuator export MODEL --out DIR (--gguf [--quant q4_k_m] [--imatrix] [--target-vram SIZE | --max-kld FLOAT | --allocation MASK.json] [--alloc-mode {imatrix,kl-surrogate}] [--calibration-mode {full,assistant-dense,assistant-masked,assistant-only}] [--calibration-mix FLOAT] [--context INT] [--kv-quant {f16,q8_0,q4_0}] [--prune-experts K] [--trim-vocab VAL] [--allow-unverified] [--allow-custom-runtime] [--ollama NAME [--replace]] | --merged | --vllm SCHEME | --mlx [--q-bits 4|8] | --torchao [SCHEME] | --adapter)`
 - `actuator eval MODEL --eval SPEC [--data FILE] [--against BASE --out DIR] [--strict-gate]`
 - `actuator push ARTIFACT --repo OWNER/NAME [--public] [--export-anyway]`
@@ -38,10 +38,12 @@ distillation, merging, and refusal removal with paired before/after Verdict.
 ## More Commands
 
 - `actuator abliterate MODEL --out DIR [--data FILE]` — Directional refusal removal with Verdict.
-- `actuator compress {rotate|prune|prune-gguf|slice-mlp|trim-vocab} MODEL --out PATH [flags]` — Weight rotation (SpinQuant), REAP MoE pruning (16-bit HF), and pure-GGUF structural compression (`prune-gguf --experts K`, `slice-mlp --width W`, `trim-vocab --vocab K|auto`).
+- `actuator compress {rotate|prune|prune-gguf|slice-mlp|trim-vocab|recover|draft-head|search} MODEL --out PATH [flags]` — Weight rotation (SpinQuant), REAP MoE pruning (16-bit HF), pure-GGUF structural compression (`prune-gguf --experts K`, `slice-mlp --width W`, `trim-vocab --vocab K|auto`), EoRA recovery (`recover`), EAGLE-3/MTP draft heads (`draft-head`), and Pareto quant search (`search`).
 - `actuator convert MODEL --out DIR [--preset standard|thorough] [--data FILE] [--dry-run]` — Rebuild a dense model with linear-attention layers (a 4x smaller conversation cache), then check its chat, long-text recall and Verdict; nothing is exported unless every check passes.
-- `actuator data {validate|split|generate|filter}` — Schema validation, deduplication, PDF/DOCX QA synthesis, RL prompt filtering.
-- `actuator serve [--host 127.0.0.1 --port 8765]` — Headless FastAPI + SSE HTTP server.
+- `actuator data {validate|split|generate|filter|plan|preview|build|distill-prompt|traces|push|search}` — Schema/quality validation, deduplication, document Q&A, RL prompt pass-rate filtering (`actuator data filter --min-pass 0.1 --max-pass 0.9 --env ENV`), concept-to-dataset (`plan -> preview -> build`), prompt distillation, agent trace import, and Hub dataset push/search (`--json` supported).
+- `actuator env check ENV [--data FILE] [--eval-data FILE] [--probes|--no-probes] [--max-tasks 8] [--json]` — Checks that the environment scores correct answers in full, gives nothing for empty or cheating answers, and (with both files) that no held-back row copies a training row; `--data` rows are the tasks checked. Prints Passed / Partly checked (exit `0`) or Can be gamed / Broken (exit `2`).
+- `actuator serve [--host 127.0.0.1 --port 8765] [--mcp]` — Headless FastAPI + SSE HTTP server (with optional allowlisted Model Context Protocol tools via `--mcp`).
+- `actuator mcp` — Restart-proof stdio MCP bridge connecting local AI coding assistants to the running Actuator server.
 - `actuator stop RUN` — Stop training gracefully at end of current step and keep model.
 - `actuator resume RUN [--out DIR] [--fsdp-offload]` — Continue from the latest rolling checkpoint saved whole (a newer one a save left torn is skipped, and named); give `--fsdp-offload` again for a run trained with it.
 - `actuator explain RUN [--plain|--md|--json]` — Deterministic Verdict and receipt rendering.
@@ -71,6 +73,8 @@ distillation, merging, and refusal removal with paired before/after Verdict.
   - `--export {adapter,merged}` (default `adapter`, `<1s`; `merged` writes full 16-bit weights).
   - `--out DIR` and `--overwrite` (reuse/replace existing `--out`).
   - `--dry-run` (strictly read-only; zero disk writes; emits immediately runnable YAML; add `--json` for machine preview).
+- Goals (`train`): `--goal {auto,sft,preference,distill,self-distill,sdft,opsd,reward}` (`self-distill` / `sdft` / `opsd` learn from a hint or reference answer in each row (`hint`, `reference`, `demonstration`, `solution`, else `completion`/`answer`, or a conversation's answer) on one GPU, TRL's SDFT trainer, with `--teacher-model-kind {ema,base,live}` (default `ema`); `--teacher MODEL --teacher-weight FLOAT` add a frozen teacher's guidance to GRPO).
+- RL & safety guards: `--allow-high-lr` (override QLoRA GRPO learning-rate ceiling), `--rubric-mode {veto,score}`, `--reward-normalization {group,batch,none,per_reward}`.
 - Hardware: `--gpus N` (1-GPU single-process fast path; 2+ GPUs DDP/FSDP2 via accelerate), `--fsdp-offload`, `--full-finetuning`.
 - Optional ML-native closed-loop control (strictly opt-in, zero calibration passes):
   - `--preserve-kl BETA`: Live-batch KL preservation anchor via LoRA `disable_adapter()`.
@@ -79,16 +83,36 @@ distillation, merging, and refusal removal with paired before/after Verdict.
   - `--agem`: Project conflicting task gradients orthogonal to the active KL/retain anchor (A-GEM).
   - `--early-stop`: Stop early on dev-loss plateau via TRL `EarlyStoppingCallback` (`select_best`, `patience=3`).
 
+## Data Curation & Vibe Post-Training (`--json`)
+
+Drive synthetic datasets, prompt distillation, agent trace curation, and Hub publishing cleanly via JSON:
+
+- Concept-to-dataset (zero-token plan -> small preview -> held-out-first build):
+  - `actuator data plan concept.yaml [--out plan.json] --json` — Deterministic variety-axis plan, counts, estimated calls, and egress notice.
+  - `actuator data preview concept.yaml [--count 5] --json` — Generate a small sample to inspect before full build.
+  - `actuator data build concept.yaml --out data/run --json` — Builds `heldout.jsonl` first (disjoint seeds & deduplication), applies RL task sanity filter for GRPO (`reference >= 1.0` and `empty <= 0.0`), writes `train.jsonl` and SHA-256 `manifest.json` atomically.
+- Prompt distillation (turn a system prompt into model weights):
+  - `actuator data distill-prompt --system-prompt TEXT|@FILE --prompts prompts.jsonl --teacher SPEC --out data/distill [--judge SPEC] [--rubric TEXT|@FILE] [--mask-pii] --json` — Generates replies with the system prompt active, strips the system prompt from `train_no_sysprompt.jsonl` (`[user, assistant]` only), and writes `heldout_prompts.jsonl`, `distill_recipe.yaml`, and `eval_plan.json`.
+- Agent traces & dataset Hub artifacts:
+  - `actuator data traces LOGS --out FILE [--min-reward 1.0] [--drop-leaked] [--json]` — Import passing agent logs into a single JSONL file; redacts secrets/PII by default (pass `--drop-leaked` to drop instead).
+  - `actuator data push DATASET OWNER/NAME [--public] [--dry-run] [--json]` — Validate a dataset, generate a dataset card, and push to Hugging Face Hub.
+  - `actuator data search QUERY [--json]` — Search Hub datasets with license, size, and recipe fit.
+- Teacher & judge providers (all accept `--mask-pii` to redact secrets/PII before egress):
+  - Local servers: `ollama/<model>`, `vllm/<model>`, `vllm://http://host:port/model`, `local:<model>`.
+  - Local subscription CLIs: `cli:claude` (zero-tool isolated), `cli:codex`, `cli:agy`, `cli:gemini`, `cli:opencode`.
+  - BYO API keys: `openai/<model>`, `anthropic/<model>`, `openrouter/<model>`.
+
 ## RL Environments & Rewards (prompt-only rows or an environment as `DATA`)
 
 `--goal auto` (the default) trains GRPO on prompt rows without a completion and on environments;
-`--goal` takes `auto`, `sft`, `preference`, `distill` or `reward`, and has no `grpo` choice.
+`--goal` takes `auto`, `sft`, `preference`, `distill`, `self-distill` (aliases `sdft`, `opsd`), or `reward`, and has no `grpo` choice.
 
 - Built-in zero-config environments (`env:`):
   `env:math-verify`, `env:python-exec`, `env:json-schema`, `env:tool-call`, `env:sql-exec`, `env:format-follow`.
 - External environments:
   - `vf:<name>`: Prime Intellect `verifiers`-compatible single/multi-turn environments.
   - `harbor:<dataset>`: Docker-sandboxed Harbor coding-agent task sets (`HARBOR_INSTALL`).
+  - `openenv:<url|hf-space|docker://image>`: OpenEnv protocol WebSocket/HTTP/MCP/Docker environments (`OPENENV_INSTALL`).
 - Rewards (`--reward`, composable via `name1=0.7,name2=0.3`):
   - `env:<name>` (built-in deterministic RL environment verifiers)
   - `trl:accuracy_reward` (`math-verify`), `format-invariants`
@@ -103,9 +127,16 @@ model: Qwen/Qwen3-4B
 quantization: nf4                  # omit for bf16 LoRA; affine4 on Apple Silicon MLX
 lora: {r: 16, alpha: 16, dropout: 0.0, targets: all-linear}
 transform:
-  kind: sft                        # sft | dpo | kto | orpo | grpo | distill | reward
+  kind: sft                        # sft | dpo | kto | orpo | grpo | distill | self_distill | reward
   dataset: my-data.jsonl           # local JSONL/JSON/CSV/Parquet/TXT or HF dataset ID
-  # environment: env:python-exec   # or vf:<env> / harbor:<dataset> for agentic RL
+  # environment: env:python-exec   # or vf:<env> / harbor:<dataset> / openenv:<url> for agentic RL
+  # teacher_model_kind: ema        # ema (default) | base | live (for self_distill)
+  # rubric_mode: veto              # veto | score (for GRPO with reward_combinator)
+  # reward_normalization: per_reward # group | batch | none | per_reward
+pre_flight: null                   # optional: {check_env, filter_pass_rate, filter_samples, allow_high_lr}
+                                   #   before training: check_env: true refuses an environment that can
+                                   #   be gamed or is broken; filter_pass_rate: [0.1, 0.9] (GRPO) keeps the prompts the model
+                                   #   solves 10-90% of filter_samples: 8 tries; allow_high_lr: true skips the LR check
 budget: {epochs: 1}                # or {steps: 500}
 training:
   engine: actuator                 # actuator | unsloth | trl | mlx
@@ -194,6 +225,7 @@ def agent_docs_data() -> dict[str, Any]:
             "compress",
             "convert",
             "data",
+            "env",
             "serve",
             "stop",
             "resume",
@@ -214,6 +246,24 @@ def agent_docs_data() -> dict[str, Any]:
             "--agem",
             "--early-stop",
         ],
+        "data_commands": [
+            "validate",
+            "split",
+            "generate",
+            "filter",
+            "plan",
+            "preview",
+            "build",
+            "distill-prompt",
+            "traces",
+            "push",
+            "search",
+        ],
+        "providers": {
+            "local": ["ollama/<model>", "vllm/<model>", "local:<model>"],
+            "cli": ["cli:claude", "cli:codex", "cli:agy", "cli:gemini", "cli:opencode"],
+            "api": ["openai/<model>", "anthropic/<model>", "openrouter/<model>"],
+        },
         "rl_environments": {
             "builtin": [
                 "env:math-verify",
@@ -223,7 +273,7 @@ def agent_docs_data() -> dict[str, Any]:
                 "env:sql-exec",
                 "env:format-follow",
             ],
-            "external_prefixes": ["vf:", "harbor:"],
+            "external_prefixes": ["vf:", "harbor:", "openenv:"],
             "rewards": [
                 "env:<name>",
                 "trl:accuracy_reward",
@@ -251,6 +301,9 @@ def agent_docs_data() -> dict[str, Any]:
             "actuator.attach_control",
             "actuator.LongContextClient",
             "actuator.LongContextConfig",
+            "actuator.EpisodicMemory",
+            "actuator.EpisodicChatSession",
+            "actuator.MemoryRecord",
             "actuator.patch_chunked_moe_mlp",
             "actuator.unpatch_chunked_moe_mlp",
         ],
@@ -262,7 +315,11 @@ def render_agent_docs() -> str:
     the one Actuator prints everywhere (``errors.install_command``)."""
     from actuator.errors import install_command
 
-    return _DOCS_MARKDOWN.replace("HARBOR_INSTALL", install_command("harbor"))
+    return (
+        _DOCS_MARKDOWN.replace("HARBOR_INSTALL", install_command("harbor")).replace(
+            "OPENENV_INSTALL", install_command("openenv")
+        )
+    )
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:

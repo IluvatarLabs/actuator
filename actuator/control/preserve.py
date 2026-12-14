@@ -160,7 +160,7 @@ def _softcap_of(target: Any) -> float:
     return float(cap) if isinstance(cap, (int, float)) and cap > 0 else 0.0
 
 
-_LOGIT_SCALE_ATTRS = ("logit_scale", "logits_scaling", "output_multiplier")
+_LOGIT_SCALE_ATTRS = ("logit_scale", "output_multiplier", "lm_head_multiplier", "logits_scaling")
 
 
 def _has_non_unit_logit_scale(target: Any) -> bool:
@@ -184,7 +184,14 @@ def can_use_fused_kl(
     """Whether ``trainer`` can evaluate ``anchor`` through the chunked Triton fused CE+KL path."""
     if not bool(getattr(trainer, "_actuator_fused_loss_active", False)):
         return False
+    if not _uses_fused_sft_loss(trainer):
+        return False
     if not anchor.config.fused or anchor.config.project_conflicts:
+        return False
+    args = getattr(trainer, "args", None)
+    if getattr(args, "loss_type", "nll") != "nll":
+        return False
+    if float(getattr(args, "label_smoothing_factor", 0.0) or 0.0) > 0.0:
         return False
     if getattr(trainer, "compute_loss_func", None) is not None:
         return False
@@ -415,6 +422,220 @@ def apply_agem_step(
     return conflicted
 
 
+def _uses_fused_sft_loss(trainer: Any) -> bool:
+    """Whether ``trainer.compute_loss`` runs TRL's fused LM head (no differentiable logits)."""
+    try:
+        from trl import SFTTrainer
+    except ImportError:
+        return False
+    if not isinstance(trainer, SFTTrainer):
+        return False
+    # Custom subclasses (e.g. ActuatorDistillTrainer) already override compute_loss to return
+    # differentiable logits alongside their own loss terms; do not bypass them.
+    cls_compute = getattr(type(trainer), "compute_loss", None)
+    if cls_compute is SFTTrainer.compute_loss:
+        return True
+    return getattr(trainer, "_actuator_lean_step", None) is not None
+
+
+def _fused_head_model(model: Any, accelerator: Any = None) -> Any | None:
+    """The causal LM whose forward TRL 1.19's ``add_fused_lm_head`` patched, else ``None``:
+    DPO and KTO patch the policy and ask it only for per-token log-probabilities (their
+    ``return_outputs=True`` recomputes the logits under ``torch.no_grad()``, detached; TRL 1.19
+    ``dpo_trainer.py`` ``_compute_loss``). SFT has its own route (:func:`_uses_fused_sft_loss`)."""
+    unwrapped = _unwrap_model(model, accelerator)
+    base = unwrapped.get_base_model() if hasattr(unwrapped, "get_base_model") else unwrapped
+    forward = getattr(base, "forward", None)
+    code = getattr(getattr(forward, "__func__", forward), "__code__", None)
+    if code is None:
+        return None
+    named = code.co_varnames[: code.co_argcount + code.co_kwonlyargcount]
+    return base if "fused_lm_head" in named else None
+
+
+def _logit_transform(config: Any) -> tuple[float, float | None]:
+    """``(scale, softcap)``: what a model's own forward does to ``lm_head``'s output, read from its
+    config by TRL 1.19's rule (``trl.trainer.utils.add_fused_lm_head``): a multiplier under one of
+    five names (``1.0`` where none is set), then ``softcap * tanh(z / softcap)``
+    (``trl.kernels.chunked_logprob._torch_transform``)."""
+    text = config.get_text_config() if hasattr(config, "get_text_config") else config
+    scale = getattr(text, "logit_scale", None)
+    if scale is None:
+        scale = getattr(text, "output_multiplier", None)
+    if scale is None:
+        scale = getattr(text, "lm_head_multiplier", None)
+    if scale is None and getattr(text, "logits_scaling", None) is not None:
+        scaling = text.logits_scaling
+        scale = scaling if getattr(text, "model_type", None) == "hyperclovax" else 1 / scaling
+    return (1.0 if scale is None else float(scale)), getattr(text, "final_logit_softcapping", None)
+
+
+# Logits per tile of the chunked KL (32M: 128 MiB in float32), so a full-vocabulary KL over a
+# batch never holds the (tokens, vocabulary) matrices whole: at 4 x 2048 tokens and a 152k
+# vocabulary each one is 5 GB in float32, and the KL needs several.
+_KL_TILE_ELEMENTS = 1 << 25
+
+
+def _backbone_of(lm: Any) -> Any:
+    """The decoder a causal LM's head reads, found as TRL 1.19's ``add_fused_lm_head`` finds it."""
+    config = lm.config
+    text = config.get_text_config() if hasattr(config, "get_text_config") else config
+    backbone_attr = "base_model"
+    if text is not config:
+        import transformers
+        from packaging.version import Version
+
+        if Version(transformers.__version__) < Version("5.0.0"):
+            backbone_attr = "model"
+    return getattr(lm, backbone_attr)
+
+
+def _head_of(lm: Any) -> tuple[Any, Any, float, float | None]:
+    """``(weight, bias, scale, softcap)`` of a causal LM's output layer, the weight and bias
+    gathered where FSDP2 shards them, as the fused head gathers them."""
+    head = lm.get_output_embeddings()
+    weight, bias = head.weight, head.bias
+    with contextlib.suppress(ImportError):
+        from torch.distributed.tensor import DTensor
+
+        if isinstance(weight, DTensor):
+            weight = weight.full_tensor()
+            bias = bias.full_tensor() if bias is not None else None
+    scale, softcap = _logit_transform(lm.config)
+    return weight, bias, scale, softcap
+
+
+def _project(hidden: Any, head: tuple[Any, Any, float, float | None]) -> Any:
+    """Logits from final hidden states, as the model's own forward makes them."""
+    import torch
+    import torch.nn.functional as F
+
+    weight, bias, scale, softcap = head
+    logits = F.linear(hidden.to(weight.device), weight, bias)
+    if scale != 1.0:
+        logits = logits * scale
+    if softcap:
+        logits = softcap * torch.tanh(logits / softcap)
+    return logits
+
+
+def _caught_forward(backbone: Any, run: Any, *, grad: bool) -> tuple[Any, Any, tuple, dict]:
+    """``(what run() returns, hidden states, args, kwargs)`` of the first forward of ``backbone``
+    that ``run`` makes (with gradients on where ``grad``), caught by a forward hook."""
+    import torch
+
+    caught: list[Any] = []
+
+    def catch(_module: Any, args: Any, kwargs: Any, output: Any) -> None:
+        if not caught and (torch.is_grad_enabled() or not grad):
+            hidden = getattr(output, "last_hidden_state", None)
+            caught.append((hidden if hidden is not None else output[0], args, kwargs))
+
+    handle = backbone.register_forward_hook(catch, with_kwargs=True)
+    try:
+        result = run()
+    finally:
+        handle.remove()
+    if not caught:
+        raise RuntimeError(
+            "PreservationAnchor found no "
+            + ("differentiable policy" if grad else "reference")
+            + " forward in this training step; cannot compute the KL penalty."
+        )
+    hidden, args, kwargs = caught[0]
+    return result, hidden, tuple(args), dict(kwargs)
+
+
+def _takes_logits_to_keep(lm: Any) -> bool:
+    with contextlib.suppress(TypeError, ValueError):
+        return "logits_to_keep" in inspect.signature(type(lm).forward).parameters
+    return False
+
+
+def _record_sft_tokens(trainer: Any, inputs: Mapping[str, Any]) -> None:
+    """Keep TRL's running ``num_tokens`` metric accurate on direct base-Trainer forwards."""
+    walks = getattr(trainer, "_actuator_lean_step", None)
+    if walks is not None and hasattr(trainer, "_actuator_token_count"):
+        walks.pending.append([("num_tokens", trainer._actuator_token_count(inputs))])
+        return
+    metrics_by_mode = getattr(trainer, "_metrics", None)
+    if not isinstance(metrics_by_mode, Mapping) or "train" not in metrics_by_mode:
+        return
+    accelerator = getattr(trainer, "accelerator", None)
+    if accelerator is not None and "attention_mask" in inputs:
+        num_tokens = accelerator.gather_for_metrics(inputs["attention_mask"].sum()).sum().item()
+        trainer._total_train_tokens = getattr(trainer, "_total_train_tokens", 0) + (
+            num_tokens // getattr(trainer, "_tp_size", 1)
+        )
+    elif accelerator is not None and "position_ids" in inputs:
+        import torch
+
+        ids = inputs["position_ids"]
+        local_tokens = torch.full((), ids.numel(), dtype=torch.int64, device=ids.device)
+        num_tokens = accelerator.gather_for_metrics(local_tokens).sum().item()
+        trainer._total_train_tokens = getattr(trainer, "_total_train_tokens", 0) + (
+            num_tokens // getattr(trainer, "_tp_size", 1)
+        )
+    metrics_by_mode["train"]["num_tokens"] = [getattr(trainer, "_total_train_tokens", 0)]
+
+
+def _record_fused_kl_sft_metrics(trainer: Any, inputs: Mapping[str, Any], outputs: Any) -> None:
+    """Record SFT entropy, accuracy, token count, and aux_loss after a fused CE+KL forward."""
+    import torch
+
+    stats = getattr(outputs, "_actuator_fused_kl_stats", None)
+    walks = getattr(trainer, "_actuator_lean_step", None)
+    accelerator = getattr(trainer, "accelerator", None)
+    if (
+        stats is not None
+        and walks is not None
+        and accelerator is not None
+        and hasattr(trainer, "_actuator_token_count")
+    ):
+        correct, entropy_sum, counted = stats
+        gather = accelerator.gather_for_metrics
+        with torch.no_grad():
+            num_valid = gather(counted.detach()).sum()
+            ent = gather(entropy_sum.detach()).sum()
+            corr = gather(correct.detach()).sum()
+            found: list[tuple[str, Any]] = [
+                ("entropy", torch.where(num_valid > 0, ent / num_valid, 0.0)),
+                ("mean_token_accuracy", torch.where(num_valid > 0, corr / num_valid, 0.0)),
+                ("num_tokens", trainer._actuator_token_count(inputs)),
+            ]
+            if getattr(trainer, "aux_loss_enabled", False) and getattr(outputs, "aux_loss", None) is not None:
+                found.append(("aux_loss", gather(outputs.aux_loss.detach()).mean()))
+        walks.pending.append(found)
+        return
+
+    _record_sft_tokens(trainer, inputs)
+    metrics_by_mode = getattr(trainer, "_metrics", None)
+    if stats is None or not isinstance(metrics_by_mode, Mapping) or "train" not in metrics_by_mode:
+        return
+    correct, entropy_sum, counted = stats
+    train_metrics = metrics_by_mode["train"]
+    with torch.no_grad():
+        if accelerator is not None:
+            num_valid = accelerator.gather_for_metrics(counted.detach()).sum().item()
+            ent_val = accelerator.gather_for_metrics(entropy_sum.detach()).sum().item()
+            corr_val = accelerator.gather_for_metrics(correct.detach()).sum().item()
+        else:
+            num_valid = counted.detach().item()
+            ent_val = entropy_sum.detach().item()
+            corr_val = correct.detach().item()
+    if num_valid > 0:
+        train_metrics.setdefault("entropy", []).append(float(ent_val / num_valid))
+        train_metrics.setdefault("mean_token_accuracy", []).append(float(corr_val / num_valid))
+    if getattr(trainer, "aux_loss_enabled", False) and getattr(outputs, "aux_loss", None) is not None:
+        aux_t = outputs.aux_loss.detach()
+        aux_val = (
+            accelerator.gather_for_metrics(aux_t).mean().item()
+            if accelerator is not None
+            else aux_t.mean().item()
+        )
+        train_metrics.setdefault("aux_loss", []).append(float(aux_val))
+
+
 class PreservationAnchor:
     """KL-to-reference penalty using LoRA ``disable_adapter()`` on the live batch."""
 
@@ -631,11 +852,7 @@ class PreservationAnchor:
         inv_t = 1.0 / temp
         log_p = F.log_softmax(p_sel.float() * inv_t, dim=-1)
         log_r = F.log_softmax(r_sel.float() * inv_t, dim=-1)
-
-        if self.config.direction == "forward":
-            per_tok = (log_r.exp() * (log_r - log_p)).sum(dim=-1)
-        else:
-            per_tok = (log_p.exp() * (log_p - log_r)).sum(dim=-1)
+        per_tok = self._token_kl(log_p, log_r)
 
         scale_t2 = temp * temp if temp != 1.0 else 1.0
         kl_sum = per_tok.sum() * scale_t2
@@ -671,6 +888,100 @@ class PreservationAnchor:
             attention_mask=attention_mask,
         )
         return kl_sum if n_tok == 0 else kl_sum / float(n_tok)
+
+    def _token_kl(self, log_p: Any, log_r: Any) -> Any:
+        """Per-token KL from policy and reference log-probabilities over the vocabulary."""
+        if self.config.direction == "forward":
+            return (log_r.exp() * (log_r - log_p)).sum(dim=-1)
+        return (log_p.exp() * (log_p - log_r)).sum(dim=-1)
+
+    def _tile_kl_sum(self, hp: Any, hr: Any, policy_head: Any, ref_head: Any) -> Any:
+        import torch
+        import torch.nn.functional as F
+
+        inv_t = 1.0 / self.config.temperature
+        log_p = F.log_softmax(_project(hp, policy_head).float() * inv_t, dim=-1)
+        with torch.no_grad():
+            log_r = F.log_softmax(_project(hr, ref_head).float() * inv_t, dim=-1)
+        return self._token_kl(log_p, log_r).sum()
+
+    def compute_kl_from_hidden(
+        self,
+        policy_hidden: Any,
+        ref_hidden: Any,
+        policy_head: tuple[Any, Any, float, float | None],
+        ref_head: tuple[Any, Any, float, float | None],
+        *,
+        labels: Any = None,
+        attention_mask: Any = None,
+    ) -> Any:
+        """:meth:`compute_kl` from final hidden states: the same masked next-token KL, the
+        logits made and dropped one tile of tokens at a time (``_KL_TILE_ELEMENTS``), each tile
+        recomputed in the backward pass (``torch.utils.checkpoint``), so only the hidden states
+        are kept between the passes."""
+        from torch.utils.checkpoint import checkpoint
+
+        if labels is not None or attention_mask is not None:
+            mask = None
+            if labels is not None:
+                mask = labels[..., 1:] != self.config.ignore_index
+            if attention_mask is not None:
+                attended = attention_mask[..., 1:].bool()
+                mask = attended if mask is None else mask & attended
+            expected = (*policy_hidden.shape[:-2], policy_hidden.shape[-2] - 1)
+            if tuple(mask.shape) != expected or tuple(ref_hidden.shape) != tuple(
+                policy_hidden.shape
+            ):
+                raise RuntimeError(
+                    "PreservationAnchor: the batch's mask "
+                    f"{tuple(mask.shape)} does not line up with the policy's hidden states "
+                    f"{tuple(policy_hidden.shape)} and the reference's "
+                    f"{tuple(ref_hidden.shape)}; cannot compute the KL penalty."
+                )
+            mask = mask.to(policy_hidden.device)
+            if int(mask.sum().item()) == 0:
+                if not self.config.step_mean:
+                    self._step_kl_sum = 0.0
+                    self._step_token_count = 0
+                    self._step_kl_sum_tensor = None
+                    self._step_token_count_tensor = None
+                self._step_microbatches += 1
+                self.last_kl = float("nan")
+                return policy_hidden.sum() * 0.0
+            hp = policy_hidden[..., :-1, :][mask]
+            hr = ref_hidden.to(policy_hidden.device)[..., :-1, :][mask]
+        else:
+            hp = policy_hidden.reshape(-1, policy_hidden.shape[-1])
+            hr = ref_hidden.to(policy_hidden.device).reshape(-1, ref_hidden.shape[-1])
+
+        tokens = int(hp.shape[0])
+        tile = max(1, _KL_TILE_ELEMENTS // int(policy_head[0].shape[0]))
+        total = None
+        for start in range(0, tokens, tile):
+            part = checkpoint(
+                self._tile_kl_sum,
+                hp[start : start + tile],
+                hr[start : start + tile],
+                policy_head,
+                ref_head,
+                use_reentrant=False,
+            )
+            total = part if total is None else total + part
+        temp = self.config.temperature
+        kl_sum_scaled = total * (temp * temp if temp != 1.0 else 1.0)
+        kl_sum_val = float(kl_sum_scaled.detach().item())
+        if self.config.step_mean:
+            self._step_kl_sum += kl_sum_val
+            self._step_token_count += tokens
+        else:
+            self._step_kl_sum = kl_sum_val
+            self._step_token_count = tokens
+            self._step_kl_sum_tensor = None
+            self._step_token_count_tensor = None
+        self._step_microbatches += 1
+        kl = kl_sum_scaled / tokens
+        self.last_kl = kl_sum_val / float(tokens)
+        return kl
 
     def _reference_logits(
         self,
@@ -745,11 +1056,24 @@ class PreservationAnchor:
             else:
                 denom = float(max(divisor, 1))
             term = (kl_sum / denom) * self.kl_coef
-        else:
-            kl = kl_sum if n_tok == 0 else kl_sum / float(n_tok)
-            term = kl * self.kl_coef
+            self._last_recorded_kl_coef = float(self.kl_coef)
+            self.last_penalty = (
+                float(self.kl_coef * self.last_kl) if math.isfinite(self.last_kl) else 0.0
+            )
+            self.last_step = int(step)
+            self.steps_applied += 1
+            return term
+        kl = kl_sum if n_tok == 0 else kl_sum / float(n_tok)
+        return self._term(kl, step)
+
+    def _term(self, kl: Any, step: int) -> Any:
+        term = kl * self.kl_coef
         self._last_recorded_kl_coef = float(self.kl_coef)
-        self.last_penalty = float(self.kl_coef * self.last_kl) if math.isfinite(self.last_kl) else 0.0
+        self.last_penalty = (
+            float(self.kl_coef * self.last_kl)
+            if math.isfinite(self.last_kl)
+            else float(term.detach().item())
+        )
         self.last_step = int(step)
         self.steps_applied += 1
         return term
@@ -830,8 +1154,89 @@ class PreservationAnchor:
 
         return conflicted
 
+    def _reference_hidden(
+        self,
+        model: Any,
+        head_model: Any,
+        args: tuple,
+        kwargs: dict,
+        *,
+        ref_model: Any = None,
+        accelerator: Any = None,
+    ) -> tuple[Any, Any]:
+        """``(hidden states, output layer or None for the policy's own)`` of the reference on
+        the inputs the policy's backbone just took: ``ref_model``, or the model with its adapter
+        off, called whole (so FSDP2 gathers its layers as in training) with logits kept at one
+        position where its forward allows it, its backbone's output caught."""
+        import torch
+
+        kwargs = {k: v for k, v in kwargs.items() if k != "output_router_logits"}
+        kwargs["use_cache"] = False
+        if ref_model is not None:
+            ref_lm = _unwrap_model(ref_model, accelerator)
+            if hasattr(ref_lm, "get_base_model"):
+                ref_lm = ref_lm.get_base_model()
+            if _takes_logits_to_keep(ref_lm):
+                kwargs["logits_to_keep"] = 1
+            with _eval_mode(ref_model), torch.no_grad():
+                _, hidden, _, _ = _caught_forward(
+                    _backbone_of(ref_lm), lambda: ref_model(*args, **kwargs), grad=False
+                )
+            return hidden, _head_of(ref_lm)
+        unwrapped = _unwrap_model(model, accelerator)
+        if not hasattr(unwrapped, "disable_adapter"):
+            raise ValueError(
+                "PreservationAnchor requires a LoRA/PEFT model with disable_adapter() "
+                "or an explicit ref_model="
+            )
+        if _takes_logits_to_keep(head_model):
+            kwargs["logits_to_keep"] = 1
+        with unwrapped.disable_adapter(), _eval_mode(model), torch.no_grad():
+            _, hidden, _, _ = _caught_forward(
+                _backbone_of(head_model), lambda: model(*args, **kwargs), grad=False
+            )
+        return hidden, None
+
+    def penalty_from_hidden(
+        self,
+        model: Any,
+        head_model: Any,
+        inputs: Mapping[str, Any],
+        policy: tuple[Any, tuple, dict],
+        *,
+        step: int = 0,
+        ref_model: Any = None,
+        accelerator: Any = None,
+    ) -> Any | None:
+        """:meth:`penalty` for a fused-head trainer: ``policy`` is ``(hidden states, args,
+        kwargs)`` of the policy backbone's forward in this step (:func:`_caught_forward`)."""
+        if not self.should_apply(step):
+            self.last_penalty = 0.0
+            return None
+        if self.last_step is not None and int(step) != self.last_step:
+            self._step_kl_sum = 0.0
+            self._step_token_count = 0
+        hidden, args, kwargs = policy
+        ref_hidden, ref_head = self._reference_hidden(
+            model, head_model, args, kwargs, ref_model=ref_model, accelerator=accelerator
+        )
+        policy_head = _head_of(head_model)
+        kl = self.compute_kl_from_hidden(
+            hidden, ref_hidden, policy_head, policy_head if ref_head is None else ref_head,
+            labels=inputs.get("labels"), attention_mask=inputs.get("attention_mask"),
+        )
+        return self._term(kl, step)
+
     def wrap_compute_loss(self, trainer: Any, *, ref_model: Any = None) -> None:
         """Wrap ``trainer.compute_loss`` in place to fold in the live KL penalty."""
+        if (
+            _uses_fused_sft_loss(trainer)
+            and getattr(getattr(trainer, "args", None), "loss_type", "nll") == "dft"
+        ):
+            raise ValueError(
+                "PreservationAnchor cannot run with SFT loss_type='dft' under TRL's fused LM "
+                "head; use loss_type='nll'."
+            )
         orig = trainer.compute_loss
         anchor = self
         trainer._actuator_preserve_anchor = anchor
@@ -871,58 +1276,100 @@ class PreservationAnchor:
             pol_head_frozen = not bool(
                 getattr(getattr(pol_head, "weight", None), "requires_grad", False)
             )
+            args = getattr(trainer, "args", None)
             if (
                 bool(getattr(trainer, "_actuator_fused_kl_active", False))
                 and anchor.config.fused
                 and not anchor.config.project_conflicts
                 and has_labels
                 and pol_head_frozen
+                and not return_outputs
+                and getattr(args, "loss_type", "nll") == "nll"
             ):
+                call_inputs = dict(inputs)
+                call_inputs["use_cache"] = False
+                if getattr(trainer, "aux_loss_enabled", False):
+                    call_inputs["output_router_logits"] = True
                 prev_live = getattr(trainer, "_actuator_live_model", None)
+                prev_ctx = getattr(trainer, "_actuator_fused_kl_context", None)
                 trainer._actuator_live_model = model
+                trainer._actuator_fused_kl_context = (step, num_items_in_batch)
                 try:
-                    return orig(
-                        model,
-                        inputs,
-                        return_outputs=return_outputs,
-                        num_items_in_batch=num_items_in_batch,
-                    )
+                    fused_outputs = model(**call_inputs, fused_lm_head=True)
                 finally:
                     trainer._actuator_live_model = prev_live
+                    trainer._actuator_fused_kl_context = prev_ctx
+                loss = fused_outputs.loss
+                if (
+                    bool(getattr(args, "average_tokens_across_devices", False))
+                    and num_items_in_batch is not None
+                    and accelerator is not None
+                ):
+                    tp_size = (
+                        int(trainer.get_tp_size())
+                        if hasattr(trainer, "get_tp_size")
+                        else int(getattr(trainer, "_tp_size", 1) or 1)
+                    )
+                    loss = loss * (int(accelerator.num_processes) // max(1, tp_size))
+                if (
+                    getattr(trainer, "aux_loss_enabled", False)
+                    and getattr(fused_outputs, "aux_loss", None) is not None
+                ):
+                    aux_coef = float(getattr(trainer, "router_aux_loss_coef", 0.0) or 0.0)
+                    if aux_coef != 0.0:
+                        gas = (
+                            int(getattr(trainer, "current_gradient_accumulation_steps", 1) or 1)
+                            if num_items_in_batch is not None
+                            else 1
+                        )
+                        loss = loss + (aux_coef * fused_outputs.aux_loss.to(loss.device)) / max(1, gas)
+                _record_fused_kl_sft_metrics(trainer, inputs, fused_outputs)
+                return loss
 
             orig_labels = inputs.get("labels")
             orig_shift_labels = inputs.get("shift_labels")
             orig_attn = inputs.get("attention_mask")
             target = _causal_model(_unwrap_model(model, accelerator))
-
+            uses_fused_sft = _uses_fused_sft_loss(trainer)
+            head_model = None if uses_fused_sft else _fused_head_model(model, accelerator)
+            policy = None
             with _restore_logits_forward(target) as restored:
-                sft_cls: type[Any] | None = None
-                if (
-                    restored
-                    or getattr(getattr(trainer, "args", None), "loss_type", None) == "chunked_nll"
-                    or getattr(getattr(trainer, "args", None), "use_liger_kernel", False)
-                ):
-                    try:
-                        from trl import SFTTrainer as _SFTTrainer
+                if head_model is not None:
+                    # DPO, KTO: the trainer's own loss, from its fused head, and the policy
+                    # backbone's hidden states from the same forward, which the KL projects tile
+                    # by tile (penalty_from_hidden) rather than through whole-batch logits.
+                    out, hidden, call_args, call_kwargs = _caught_forward(
+                        _backbone_of(head_model),
+                        lambda: orig(
+                            model,
+                            inputs,
+                            return_outputs=return_outputs,
+                            num_items_in_batch=num_items_in_batch,
+                        ),
+                        grad=True,
+                    )
+                    policy = (hidden, call_args, call_kwargs)
+                elif uses_fused_sft or restored:
+                    # TRL 1.19's SFTTrainer patches the base model with add_fused_lm_head and
+                    # recomputes logits inside torch.no_grad() when return_outputs=True, which
+                    # detaches gradients. Invoke base HF Trainer.compute_loss directly so a
+                    # single forward pass (fused_lm_head=False) yields both loss and full
+                    # differentiable logits.
+                    from trl import SFTTrainer
 
-                        if isinstance(trainer, _SFTTrainer):
-                            sft_cls = _SFTTrainer
-                    except ImportError:
-                        sft_cls = None
-
-                if sft_cls is not None:
-                    call_inputs = dict(inputs)
-                    call_inputs.pop("_prediction_loss_only", None)
-                    call_inputs.pop("skip_logits", None)
-                    call_inputs["use_cache"] = False
+                    fwd_inputs = dict(inputs)
+                    fwd_inputs.pop("_prediction_loss_only", None)
+                    fwd_inputs.pop("skip_logits", None)
+                    fwd_inputs["use_cache"] = False
                     if getattr(trainer, "aux_loss_enabled", False):
-                        call_inputs["output_router_logits"] = True
-                    out = super(sft_cls, trainer).compute_loss(
+                        fwd_inputs["output_router_logits"] = True
+                    out = super(SFTTrainer, trainer).compute_loss(
                         model,
-                        call_inputs,
+                        fwd_inputs,
                         return_outputs=True,
                         num_items_in_batch=num_items_in_batch,
                     )
+                    _record_sft_tokens(trainer, inputs)
                 else:
                     try:
                         out = orig(
@@ -942,14 +1389,20 @@ class PreservationAnchor:
                                 code="compat_conflict",
                             ) from exc
                         raise
-
             loss, outputs = (out[0], out[1]) if isinstance(out, tuple) else (out, None)
-            logits = getattr(outputs, "logits", None)
-            if logits is None:
-                if not anchor._warned_missing_logits:
-                    logger.warning("PreservationAnchor: no logits in model output; skipping KL")
-                    anchor._warned_missing_logits = True
-                return (loss, outputs) if return_outputs else loss
+            policy_tensor = policy[0] if policy is not None else getattr(outputs, "logits", None)
+            if policy_tensor is None:
+                raise RuntimeError(
+                    "PreservationAnchor requires full policy logits from compute_loss(), "
+                    f"got {type(outputs).__name__} without logits; cannot compute KL penalty."
+                )
+            import torch
+
+            if torch.is_grad_enabled() and not getattr(policy_tensor, "requires_grad", False):
+                raise RuntimeError(
+                    "PreservationAnchor received a detached policy forward (requires_grad=False) "
+                    "during training; gradients would not flow through the KL penalty."
+                )
 
             kl_inputs: Mapping[str, Any] = inputs
             if (
@@ -968,7 +1421,6 @@ class PreservationAnchor:
             resolved_ref = (
                 ref_model if ref_model is not None else getattr(trainer, "ref_model", None)
             )
-            args = getattr(trainer, "args", None)
             model_accepts_loss_kwargs = bool(getattr(trainer, "model_accepts_loss_kwargs", False))
             compute_loss_func = getattr(trainer, "compute_loss_func", None)
             grad_accum = int(getattr(trainer, "current_gradient_accumulation_steps", 1) or 1)
@@ -980,20 +1432,32 @@ class PreservationAnchor:
                 if (not trainer_divides and num_items_in_batch is not None)
                 else None
             )
-            term = anchor.penalty(
-                model,
-                kl_inputs,
-                logits,
-                step=step,
-                ref_model=resolved_ref,
-                accelerator=accelerator,
-                divisor=kl_divisor,
-            )
+            if policy is not None:
+                term = anchor.penalty_from_hidden(
+                    model,
+                    head_model,
+                    kl_inputs,
+                    policy,
+                    step=step,
+                    ref_model=resolved_ref,
+                    accelerator=accelerator,
+                )
+            else:
+                term = anchor.penalty(
+                    model,
+                    kl_inputs,
+                    policy_tensor,
+                    step=step,
+                    ref_model=resolved_ref,
+                    accelerator=accelerator,
+                    divisor=kl_divisor,
+                )
             if term is not None:
-                if not trainer_divides and kl_divisor is None and grad_accum > 1:
+                used_divisor = policy is None and kl_divisor is not None
+                if not trainer_divides and not used_divisor and grad_accum > 1:
                     term = term / grad_accum
                 elif (
-                    kl_divisor is not None
+                    used_divisor
                     and bool(getattr(args, "average_tokens_across_devices", False))
                     and (model_accepts_loss_kwargs or compute_loss_func is not None)
                 ):

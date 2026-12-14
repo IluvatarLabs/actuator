@@ -1290,7 +1290,10 @@ class _VllmServerSession:
                 )
                 > 0
             ):
-                msg_fn = lambda msgs: self.count_message_tokens(msgs, template_kwargs=template_kwargs)
+                def _count_msgs(msgs: Any) -> int:
+                    return self.count_message_tokens(msgs, template_kwargs=template_kwargs)
+
+                msg_fn = _count_msgs
         except (urllib.error.URLError, OSError, ValueError):
             pass
         return txt_fn, msg_fn
@@ -1731,7 +1734,9 @@ def evaluate_long_context_recall(
         )
         ref_outcomes: list[dict[str, Any]] | None = None
         quant_outcomes: list[dict[str, Any]] = []
-        with tempfile.TemporaryDirectory(prefix=".actuator-longctx-", dir=out_dir) as tmp:
+        with tempfile.TemporaryDirectory(
+            prefix=".actuator-longctx-", dir=out_dir, ignore_cleanup_errors=True
+        ) as tmp:
             started = Path(tmp) / "tools"
             started.mkdir()
             cases: list[NeedleCase] | None = None
@@ -1946,7 +1951,9 @@ def evaluate_long_context_recall(
         )
         ref_outcomes = None
         quant_outcomes = []
-        with tempfile.TemporaryDirectory(prefix=".actuator-vllm-longctx-", dir=out_dir) as tmp:
+        with tempfile.TemporaryDirectory(
+            prefix=".actuator-vllm-longctx-", dir=out_dir, ignore_cleanup_errors=True
+        ) as tmp:
             work = Path(tmp)
             if ref_path is not None and vllm_base_url is None:
                 if verbose:
@@ -2818,7 +2825,9 @@ def evaluate_agent_verdict(
                 f"GGUF paired agent evaluation requires a 16-bit reference GGUF file, got {ref_path}.",
                 code="compat_conflict",
             )
-        with tempfile.TemporaryDirectory(prefix=".actuator-agent-", dir=out_dir) as tmp:
+        with tempfile.TemporaryDirectory(
+            prefix=".actuator-agent-", dir=out_dir, ignore_cleanup_errors=True
+        ) as tmp:
             started = Path(tmp) / "tools"
             started.mkdir()
             if verbose:
@@ -2930,7 +2939,9 @@ def evaluate_agent_verdict(
                     and _int8_activations(q_path)
                 ):
                     disabled_kernels = (_CUTLASS_INT8,)
-            with tempfile.TemporaryDirectory(prefix=".actuator-vllm-agent-", dir=out_dir) as tmp:
+            with tempfile.TemporaryDirectory(
+                prefix=".actuator-vllm-agent-", dir=out_dir, ignore_cleanup_errors=True
+            ) as tmp:
                 work = Path(tmp)
                 if verbose:
                     print(

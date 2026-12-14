@@ -43,6 +43,7 @@ __all__ = [
     "CompletionsCallback",
     "ProgressCallback",
     "RowsCallback",
+    "ShortcutsCallback",
     "StopFileCallback",
     "TimeLeft",
 ]
@@ -248,6 +249,53 @@ class CompletionsCallback(RowsCallback):
             # `default=str`: a reward function's own logged column may hold any object.
             lines.append(json.dumps(row, default=str) + "\n")
         ROWS.put(self.path, "".join(lines))
+
+
+class ShortcutsCallback(TrainerCallback):
+    """Hands each new batch of answers GRPO scored to the run's watch for shortcuts
+    (``probes.integrity.OnlineShortcutMonitor``, stamped on the trainer as
+    ``actuator_shortcuts``, whose summary ``readback.read_back`` writes in the receipt), and
+    prints each warning as a plain line in the run's log.
+
+    The batch is the buffer :class:`CompletionsCallback` reads (TRL's ``_logs``: the latest
+    generation batch, gathered over the processes, refilled whole at each generation), read at
+    every optimizer step's end rather than at each log event, so the watch sees every batch, not
+    one in ``logging_steps``; a batch still in the buffer (several steps per generation) is seen
+    once. Each answer's reward is TRL's total, the reward functions' weighted sum where any
+    scored it (``GRPOTrainer._generate_and_score_completions``), unscored where none did. Only the
+    main process watches. The asynchronous trainer watches its own episodes instead
+    (``async_grpo.AsyncAgenticGRPOTrainer._watch_shortcuts``)."""
+
+    def __init__(self, trainer: Any) -> None:
+        from actuator.probes.integrity import OnlineShortcutMonitor
+
+        self.trainer = trainer
+        self.monitor = trainer.actuator_shortcuts = OnlineShortcutMonitor()
+        self.seen: tuple[int, ...] = ()  # the answers of the batch last watched, by identity
+
+    def on_step_end(self, args: Any, state: Any, control: Any, **kwargs: Any) -> None:
+        if not state.is_world_process_zero:
+            return
+        buffer = getattr(self.trainer, "_logs", None)
+        if not isinstance(buffer, dict) or not buffer.get("completion"):
+            return
+        completions = list(buffer["completion"])
+        batch = tuple(map(id, completions))
+        if batch == self.seen:
+            return
+        self.seen = batch
+        scores = dict(buffer.get("rewards", {}))
+        names = list(getattr(self.trainer, "reward_func_names", None) or scores)
+        weights = getattr(self.trainer, "reward_weights", None)
+        weights = [float(w) for w in weights.tolist()] if weights is not None else [1.0] * len(names)
+        columns = [(list(scores.get(name) or ()), weight) for name, weight in zip(names, weights)]
+        rewards: list[float | None] = []
+        for i in range(len(completions)):
+            given = [(_finite(_at(column, i)), weight) for column, weight in columns]
+            given = [(value, weight) for value, weight in given if value is not None]
+            rewards.append(sum(value * weight for value, weight in given) if given else None)
+        for alert in self.monitor.observe(rewards, step=state.global_step, completions=completions):
+            print(alert.line(), flush=True)
 
 
 class StopFileCallback(TrainerCallback):

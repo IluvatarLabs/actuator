@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 Iluvatar Labs
 
+import { CopyButton } from "../chat/Markdown";
 import { useKindOptions } from "../components/KindOptions";
 import { IconChevronRight } from "../components/Icons";
 import { listedValues, optionMap } from "../settings";
@@ -12,7 +13,7 @@ import { belongsTo, busyForRemoval, countsSentence, readRun, runName } from "../
 import { formatBytes, formatWhen, productName, stripPaths } from "../strings";
 import { Failure, type Where } from "../components/Refusal";
 import { ApiError } from "../api";
-import type { AddonInfo, ExportEntry, ExportOptions, JobSummary, TrainOption } from "../types";
+import type { AddonInfo, ExportEntry, ExportOptions, HarnessArtifactInfo, HarnessVerdictSummary, JobSummary, TrainOption } from "../types";
 import {
   addonReady,
   defaultTarget,
@@ -40,6 +41,7 @@ import {
 } from "../compress";
 import { installLabel } from "../components/AddonSheet";
 import { QualityText, RunFileRow, useQuality } from "../components/ExportQuality";
+import { reasoningRows, reasoningWords, ReasoningWarning } from "../components/Reasoning";
 import { CheckResult, useJobDocuments, usePipelineCheck } from "../components/Shrink";
 import { SettingControl } from "../components/SettingControl";
 import { words } from "../strings";
@@ -147,6 +149,166 @@ function ExportQualityLine({ job }: { job: JobSummary }) {
   // Sized to a memory asked (its name says which), or to a quality floor alone.
   const sizedTo = typeof job.request?.target_vram === "string" && job.request.target_vram.trim() !== "";
   return <QualityText quality={useQuality(fullSize ? null : job)} sizedTo={sizedTo} />;
+}
+
+/** Who a bundle is marked for (`acl_scope`: public, org, tenant:<id>, group:<id>), in words. */
+function accessWords(scope: string): string {
+  if (scope === "public") return "Anyone";
+  if (scope === "org") return "Your organization";
+  const [kind, id] = scope.split(":", 2);
+  if (kind === "tenant" && id) return `Tenant ${id}`;
+  if (kind === "group" && id) return `Group ${id}`;
+  return scope;
+}
+
+function sharePct(value: number): string {
+  const p = Math.round(value * 1000) / 10;
+  return `${Number.isInteger(p) ? p.toFixed(0) : p.toFixed(1)}%`;
+}
+
+/** An agent-harness run's result: the improved harness (its changed files and their diff), or the
+ * bundle of the trained adapter, those changes and the verdict; what the verdict said of it, its
+ * reasoning setting, and how to use it. */
+function HarnessArtifactPanel({
+  artifact,
+  verdict,
+  outcome,
+  onPathError,
+}: {
+  artifact: HarnessArtifactInfo;
+  verdict: HarnessVerdictSummary | null;
+  outcome: string | null;
+  onPathError: (msg: string) => void;
+}) {
+  const adapter = artifact.kind === "bundle" && artifact.has_adapter;
+  const patch = artifact.kind === "harness_patch" || artifact.has_harness_patch;
+  const title = adapter && patch ? "Trained Model + Improved Harness" : adapter ? "Trained Model for the Harness" : "Improved Agent Harness";
+  const what =
+    artifact.kind === "bundle"
+      ? `${[adapter ? "the trained adapter" : null, patch ? "the harness changes" : null, artifact.has_verdict ? "the verdict" : null].filter(Boolean).join(", ").replace(/, ([^,]*)$/, " and $1")} in one folder, checked against its record`
+      : artifact.engine === "skillopt"
+        ? "The agent's new skills, checked against its record"
+        : "The agent's new instructions, checked against its record";
+  const diffLines = artifact.diff_text ? artifact.diff_text.split("\n") : [];
+  const warning = artifact.reasoning_warning ?? verdict?.reasoning_warning ?? null;
+  const trained = artifact.trained_reasoning ?? verdict?.trained_reasoning ?? null;
+  const trainedWords = reasoningWords(trained);
+  const files = artifact.changed_files;
+  const use = [
+    patch && files.length > 0
+      ? `Replace your agent's ${files.join(", ")} with the ${files.length === 1 ? "copy" : "copies"} in ${/[\\/]harness_patch$/.test(artifact.path) ? "this folder" : "its harness_patch folder"}; the changes are shown below.`
+      : null,
+    adapter ? `Load the adapter folder onto the same starting model${trainedWords ? `, and run it with ${trainedWords}` : ""}.` : null,
+  ].filter(Boolean);
+
+  return (
+    <section className="panel" aria-label={title}>
+      <div className="panel-head">
+        <div>
+          <h2>{title}</h2>
+          <p className="muted">{[what[0].toUpperCase() + what.slice(1), artifact.size_bytes != null ? formatBytes(artifact.size_bytes) : null].filter(Boolean).join(" · ")}</p>
+        </div>
+        <div className="head-actions">
+          <PathAction path={artifact.path} onError={onPathError} />
+          {artifact.diff_text && <CopyButton text={artifact.diff_text} label="Copy Changes" className="btn btn-sm" />}
+        </div>
+      </div>
+
+      <ReasoningWarning warning={warning} trained={trained} />
+      {verdict && outcome !== "better" && (
+        <div className={`banner ${outcome === "worse" ? "banner-bad" : "banner-note"}`} role="note">
+          {outcome === "worse"
+            ? "The verdict found this made the agent worse on the held-back tasks, so do not use it."
+            : outcome === "same"
+              ? "The verdict found no change on the held-back tasks."
+              : verdict.infra_errors > 0
+                ? `The verdict could not tell whether this helps: ${verdict.infra_errors === 1 ? "one try" : `${verdict.infra_errors} tries`} hit a setup error rather than a real pass or fail. Fix the setup and judge it again before you rely on it.`
+                : "The verdict could not tell whether this helps: too few held-back tasks, or too small a difference. Run it on more tasks before you rely on it."}
+        </div>
+      )}
+
+      <dl className="facts">
+        {verdict && (
+          <div className="facts-row">
+            <dt>On held-back tasks</dt>
+            <dd>
+              {sharePct(verdict.candidate_avg_at_k)} of tries passed, against {sharePct(verdict.base_avg_at_k)} before
+            </dd>
+          </div>
+        )}
+        {files.length > 0 && (
+          <div className="facts-row">
+            <dt>Changed files</dt>
+            <dd className="mono">{files.join(", ")}</dd>
+          </div>
+        )}
+        {reasoningRows(trained, verdict?.evaluated_reasoning).map(([label, value]) => (
+          <div key={label} className="facts-row">
+            <dt>{label}</dt>
+            <dd>{value}</dd>
+          </div>
+        ))}
+        {use.length > 0 && (
+          <div className="facts-row">
+            <dt>How to use it</dt>
+            <dd>{use.join(" ")}</dd>
+          </div>
+        )}
+        {typeof artifact.dev_score_before === "number" && typeof artifact.dev_score_after === "number" && (
+          <div className="facts-row">
+            <dt>On tuning tasks</dt>
+            <dd>
+              {sharePct(artifact.dev_score_before)} → <strong>{sharePct(artifact.dev_score_after)}</strong>
+              <p className="facts-prose">The separate tasks each change was checked on before it was kept, which is why this can differ from the verdict.</p>
+            </dd>
+          </div>
+        )}
+        {artifact.acl_scope && (
+          <div className="facts-row">
+            <dt>Marked for</dt>
+            <dd>{accessWords(artifact.acl_scope)}</dd>
+          </div>
+        )}
+        {artifact.bundle_sha256 && (
+          <div className="facts-row">
+            <dt>Fingerprint</dt>
+            <dd className="mono" title={artifact.bundle_sha256}>
+              {artifact.bundle_sha256.slice(0, 16)}…
+            </dd>
+          </div>
+        )}
+      </dl>
+
+      {diffLines.length > 0 && (
+        <div className="diff-wrap">
+          <div className="diff-head">
+            <span>The changes</span>
+          </div>
+          <pre className="diff-view" aria-label="The harness changes">
+            <span className="diff-body">
+              {diffLines.map((line, i) => {
+                const cls = line.startsWith("+++") || line.startsWith("---")
+                  ? "diff-meta"
+                  : line.startsWith("+")
+                    ? "diff-add"
+                    : line.startsWith("-")
+                      ? "diff-del"
+                      : line.startsWith("@@")
+                        ? "diff-hunk"
+                        : "";
+                return (
+                  <span key={i} className={`diff-line ${cls}`}>
+                    {line}
+                    {"\n"}
+                  </span>
+                );
+              })}
+            </span>
+          </pre>
+        </div>
+      )}
+    </section>
+  );
 }
 
 export function ExportView({ job, focus, onFocused }: ExportViewProps) {
@@ -298,6 +460,9 @@ export function ExportView({ job, focus, onFocused }: ExportViewProps) {
   const first = canExport && opts?.main[0] ? opts.main[0] : null;
   usePrimary(first ? first.label : null, () => first && choose(first), busy ? "Starting…" : first && addsToOllama(first) && !nameOk ? "Choose a name Ollama takes" : null);
 
+  const harnessArt = opts?.harness_artifact ?? null;
+  const hasModelWays = Boolean(opts && (opts.main.length > 0 || opts.more.length > 0));
+  const hasModelForPush = Boolean(opts && (hasModelWays || !harnessArt));
   const stateWords = opts ? STATE_WORDS[opts.state] : null;
   const counts = reading.counts;
   // The GGUF file a recipe's run exported itself (its `export.format: gguf`), listed with its exports.
@@ -328,7 +493,16 @@ export function ExportView({ job, focus, onFocused }: ExportViewProps) {
       )}
       {error !== null && <Failure error={error.error} where={error.where} />}
 
-      {opts && canExport && (
+      {opts && canExport && harnessArt && (
+        <HarnessArtifactPanel
+          artifact={harnessArt}
+          verdict={reading.unverified ? null : job.harness_verdict ?? null}
+          outcome={reading.outcome}
+          onPathError={(text) => setError({ error: new Error(text), where: { failed: "Can't open the folder" } })}
+        />
+      )}
+
+      {opts && canExport && hasModelWays && (
         <>
           <div className="section-head">
             <h2>Ways Out</h2>
@@ -399,8 +573,15 @@ export function ExportView({ job, focus, onFocused }: ExportViewProps) {
               </div>
             </details>
           )}
+        </>
+      )}
 
-          <section ref={pushRef} id="push" className="panel">
+      {opts && canExport && !hasModelWays && !harnessArt && opts.reason && opts.state === "ready" && (
+        <div className="banner banner-note">{stripPaths(opts.reason)}</div>
+      )}
+
+      {opts && canExport && hasModelForPush && (
+        <section ref={pushRef} id="push" className="panel">
             <div className="panel-head">
               <h2>Push to Hugging Face</h2>
             </div>
@@ -466,7 +647,6 @@ export function ExportView({ job, focus, onFocused }: ExportViewProps) {
               </div>
             )}
           </section>
-        </>
       )}
 
       {copies.length > 0 && (

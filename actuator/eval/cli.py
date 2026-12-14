@@ -26,6 +26,9 @@ at the receipt's ``numerics.batch_size``, the batch the run's measurements used:
 ``evaluation.batch_size``, else ``actuator.eval.runtime.DEFAULT_BATCH_SIZE``, or 1 where its
 placement put part of the model in this computer's memory, ``adapters.trl.measure``).
 Numerics matter: bf16-trained weights scored in float32 can give other greedy completions.
+
+``actuator eval RUN --regrade [--verifier SPEC] [--group-col COL]`` scores the answers a run
+saved on its held-out check again, with no model loaded (:mod:`actuator.eval.regrade`).
 """
 
 from __future__ import annotations
@@ -33,19 +36,23 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import os
 import sys
 from importlib.metadata import version
 from pathlib import Path
+from typing import Any
 
 from actuator.errors import ActuatorRefusal, install_command
 
-__all__ = ["COMMAND", "HELP", "add_arguments", "run"]
+__all__ = ["COMMAND", "HELP", "add_arguments", "judge_in_harness", "regrade", "run"]
 
 COMMAND = "eval"
 HELP = "score a saved model, or judge it against another, the way a run judges its own"
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
+    from actuator.harness.contracts import OFFERED_HARNESSES
+
     parser.add_argument(
         "artifact",
         help=(
@@ -63,8 +70,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
             "what to judge it on: quantized (cross-runtime quantized verdict against --against; "
             "combine with long-context and/or agent-env, e.g. quantized,long-context,agent-env), "
             "heldout (your rows, with --data), safety (paired 2x2 refusal + over-refusal audit), "
-            "epistemic (abstention + MCQ calibration), a probe pack (format-invariants, refusals, ...) "
-            "or lm-eval:<task>; repeat or comma-separate for several"
+            "epistemic (abstention + MCQ calibration), a probe pack (format-invariants, refusals, ...), "
+            "lm-eval:<task>, or (with --harness) harbor:<owner/repo> or a local Harbor task "
+            "directory; repeat or comma-separate for several"
         ),
     )
     parser.add_argument(
@@ -216,6 +224,50 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         ),
     )
     parser.add_argument(
+        "--harness",
+        default=None,
+        metavar="NAME",
+        help=(
+            f"an agent harness that works through each task ({', '.join(OFFERED_HARNESSES)}), "
+            "for paired evaluation with --eval harbor:<owner/repo> --against BASE --out DIR"
+        ),
+    )
+    parser.add_argument(
+        "--effort-frontier",
+        choices=["off", "full"],
+        default="off",
+        help="with --harness: effort-frontier comparison mode (off or full; default: off)",
+    )
+    parser.add_argument(
+        "--reasoning-effort",
+        choices=["off", "on", "low", "medium", "high", "xhigh"],
+        default=None,
+        help=(
+            "with --harness: the reasoning setting both models are judged at: thinking off or "
+            "on, or an effort level (default: the setting the adapter was trained at, when "
+            "Actuator recorded it; else the server's default)"
+        ),
+    )
+    parser.add_argument(
+        "--k-attempts",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "with --harness: rollout attempts per task for avg@k and unbiased pass@k "
+            "(default: 3 when --harness is set)"
+        ),
+    )
+    parser.add_argument(
+        "--llm-url",
+        default=None,
+        metavar="URL",
+        help=(
+            "with --harness: OpenAI-compatible model endpoint URL for rollouts "
+            "(default: ACTUATOR_LLM_URL, OPENAI_BASE_URL, or http://127.0.0.1:8000/v1)"
+        ),
+    )
+    parser.add_argument(
         "--strict-gate",
         action="store_true",
         help="with --against: exit 2 and block export when a regression or generation warning occurs",
@@ -336,7 +388,6 @@ def _flatten_evals(raw_evals: list[str]) -> list[str]:
             if cleaned:
                 out.append(cleaned)
     return out
-
 
 _QUANTIZED_EXTRAS = frozenset({"long-context", "agent-env"})
 
@@ -492,7 +543,9 @@ def _judge_quantized(
                 found = quantize.run_adapter(ref_path, export_anyway=True)
                 beside = Path(args.out).expanduser().absolute().parent
                 beside.mkdir(parents=True, exist_ok=True)
-                merging = tempfile.TemporaryDirectory(prefix=".actuator-full-", dir=beside)
+                merging = tempfile.TemporaryDirectory(
+                    prefix=".actuator-full-", dir=beside, ignore_cleanup_errors=True
+                )
                 ref_path = quantize.merged(
                     found[0] if found else None, ref_path, Path(merging.name) / "merged"
                 )
@@ -631,6 +684,50 @@ def _judge_quantized(
     return EXIT_OK
 
 
+def regrade(args: argparse.Namespace) -> int:
+    """``--regrade``: the answers the run in ``artifact`` saved, scored again with no model
+    loaded (:func:`actuator.eval.regrade.regrade_run`), printed in plain lines (``--json``: the
+    whole report). The flags that choose how a model is loaded and scored are refused, not
+    ignored."""
+    from actuator.cli._main import EXIT_OK
+    from actuator.eval.regrade import regrade_run, render_regrade_report
+
+    given = [
+        flag
+        for flag, value in (
+            ("--eval/--pack", getattr(args, "evals", None)),
+            ("--data", getattr(args, "data", None)),
+            ("--against", getattr(args, "against", None)),
+            ("--out", getattr(args, "out", None)),
+            ("--tokenizer", getattr(args, "tokenizer", None)),
+            ("--device", getattr(args, "device", None)),
+            ("--dtype", getattr(args, "dtype", None)),
+            ("--batch-size", getattr(args, "batch_size", None) is not None),
+            ("--chat-template", getattr(args, "chat_template", False)),
+            ("--strict-gate", getattr(args, "strict_gate", False)),
+            ("--max-new-tokens", getattr(args, "max_new_tokens", 24) != 24),
+        )
+        if value
+    ]
+    if given:
+        raise ActuatorRefusal(
+            f"--regrade scores the answers the run saved, with no model loaded, so "
+            f"{', '.join(given)} {'is' if len(given) == 1 else 'are'} not read. Drop "
+            f"{'it' if len(given) == 1 else 'them'}. Nothing was scored."
+        )
+    report = regrade_run(
+        args.artifact,
+        verifier=getattr(args, "verifier", None),
+        group_col=getattr(args, "group_col", None) or "eval_name",
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=1, ensure_ascii=False))
+    else:
+        for line in render_regrade_report(report):
+            print(line)
+    return EXIT_OK
+
+
 def run(args: argparse.Namespace) -> int:
     from actuator.cli import launch
 
@@ -641,6 +738,18 @@ def run(args: argparse.Namespace) -> int:
 def _run_eval(args: argparse.Namespace) -> int:
     from actuator.cli._main import EXIT_BLOCKED, EXIT_OK
     from actuator.eval.spec import EPISTEMIC, SAFETY, is_pack
+
+    if getattr(args, "regrade", False):  # before the artifact is read as a model
+        return regrade(args)
+    if getattr(args, "verifier", None) is not None or getattr(args, "group_col", None) not in (
+        None,
+        "eval_name",
+    ):
+        raise ActuatorRefusal(
+            "--verifier and --group-col choose how --regrade scores the answers a run saved: add "
+            "--regrade (actuator eval RUN --regrade --verifier env:math-verify). Nothing was "
+            "scored."
+        )
 
     args.evals = _flatten_evals(list(args.evals or ()))
 
@@ -656,6 +765,33 @@ def _run_eval(args: argparse.Namespace) -> int:
         )
         or bool(getattr(args, "gate_behavior", False))
     )
+    harness = getattr(args, "harness", None)
+    effort_frontier = getattr(args, "effort_frontier", "off") or "off"
+    k_attempts = getattr(args, "k_attempts", None)
+    llm_url = getattr(args, "llm_url", None)
+    reasoning_effort = getattr(args, "reasoning_effort", None)
+
+    if harness is not None and str(harness).strip():
+        return _eval_harness(args)
+
+    harness_only = [
+        flag
+        for flag, active in (
+            ("--effort-frontier", effort_frontier != "off"),
+            ("--k-attempts", k_attempts is not None),
+            ("--llm-url", llm_url is not None),
+            ("--reasoning-effort", reasoning_effort is not None),
+        )
+        if active
+    ]
+    if harness_only:
+        one = len(harness_only) == 1
+        raise ActuatorRefusal(
+            f"{', '.join(harness_only)} {'goes' if one else 'go'} with --harness NAME. Leave "
+            f"{'it' if one else 'them'} out, or pass --harness NAME with --eval "
+            "harbor:<owner/repo> --against BASE --out DIR. Nothing was scored."
+        )
+
     if not args.evals and not want_redteam and not want_behavioral:
         if args.data:
             args.evals = ["heldout"]
@@ -1452,3 +1588,624 @@ def _paired_audit(
         if out_dir is not None:
             print(f"  the whole record: actuator explain {out_dir}")
     return EXIT_BLOCKED if (export_blocked or document["ship_gate"]["blocks_export"] or behavior_blocked) else EXIT_OK
+
+
+def _resolve_harbor_dataset(spec: str) -> tuple[str, Path, list[Path]]:
+    """Resolve ``harbor:<owner/repo>`` or a local Harbor task directory into ``(label, root, tasks)``.
+
+    A Hub task set is fetched by the loader every harness route shares (real files, served from
+    the local cache when the Hub cannot be reached). Tasks that declare they need the internet are
+    left out with a note, since every trial runs with no network; none left is a refusal."""
+    from actuator.adapters.trl.harbor_openenv import discover_harbor_tasks
+
+    raw = spec.strip()
+    is_harbor_prefixed = raw.startswith("harbor:")
+    target = raw[len("harbor:") :].strip() if is_harbor_prefixed else raw
+    if not target:
+        raise ActuatorRefusal(
+            "--eval harbor:<owner/repo> requires a dataset name or local directory after 'harbor:'. "
+            "Nothing was judged."
+        )
+
+    local = Path(target).expanduser()
+    if local.is_dir():
+        folder = local.resolve()
+        label = f"harbor:{folder}"
+    elif is_harbor_prefixed:
+        from actuator.recipes.pipeline import looks_like_local_dataset_path
+        from actuator.recipes.schema import hub_source
+
+        if looks_like_local_dataset_path(target):
+            raise ActuatorRefusal(
+                f"{spec}: local Harbor task directory {local} does not exist. Nothing was judged."
+            )
+        name, revision = hub_source(target)
+        if len(name.split("/")) != 2 or not all(name.split("/")):
+            raise ActuatorRefusal(
+                f"{spec}: expected harbor:<owner/repo>[@revision] or a local Harbor task directory. "
+                "Nothing was judged."
+            )
+        from actuator.data.rows import _fetch_tasks
+
+        folder, _verified = _fetch_tasks(spec, name, revision)
+        label = f"harbor:{name}@{folder.name}"
+    else:
+        raise ActuatorRefusal(
+            f"{spec}: --harness evaluation requires --eval harbor:<owner/repo> or a local Harbor "
+            "task directory containing task.toml folders. Nothing was judged."
+        )
+
+    try:
+        tasks = discover_harbor_tasks(folder)
+    except OSError as exc:
+        raise ActuatorRefusal(f"{spec}: could not inspect Harbor tasks in {folder}: {exc}") from exc
+    if not tasks:
+        raise ActuatorRefusal(
+            f"{spec}: no Harbor tasks (directories containing task.toml) found under {folder}. "
+            "Nothing was judged."
+        )
+    from actuator.harness.task_sets import split_internet_tasks
+
+    offline, internet = split_internet_tasks(tasks)
+    if not offline:
+        raise ActuatorRefusal(
+            f"{spec}: every one of its {len(tasks)} tasks declares that it needs the internet "
+            f"(for example {internet[0][0]}: {internet[0][1]}), and harness trials run with no "
+            "network. Nothing was judged."
+        )
+    if internet:
+        name, reason = internet[0]
+        print(
+            f"Left out {len(internet)} of {len(tasks)} tasks that declare they need the internet "
+            f"(for example {name}: {reason}): harness trials run with no network. Judging the "
+            f"other {len(offline)}.",
+            file=sys.stderr,
+        )
+    return label, folder, offline
+
+
+def _resolve_harness_candidate(artifact: str, *, base_model: str) -> tuple[str, Path | None]:
+    """Resolve candidate model/adapter path and optional ``harness_patch`` directory."""
+    raw_path = Path(artifact).expanduser()
+    if raw_path.is_dir():
+        if (raw_path / "bundle_manifest.json").is_file():
+            adapter_dir = raw_path / "adapter"
+            patch_dir = raw_path / "harness_patch"
+            model_ref = str(adapter_dir) if adapter_dir.is_dir() else base_model
+            return model_ref, (patch_dir if patch_dir.is_dir() else None)
+        bundle_subdir = raw_path / "bundle"
+        if (bundle_subdir / "bundle_manifest.json").is_file():
+            adapter_dir = bundle_subdir / "adapter"
+            patch_dir = bundle_subdir / "harness_patch"
+            model_ref = str(adapter_dir) if adapter_dir.is_dir() else base_model
+            return model_ref, (patch_dir if patch_dir.is_dir() else None)
+        if (
+            (raw_path / "patch_metadata.json").is_file() or (raw_path / "patch.diff").is_file()
+        ) and not (
+            (raw_path / "config.json").is_file() or (raw_path / "adapter_config.json").is_file()
+        ):
+            return base_model, raw_path
+        patch_candidate = (
+            raw_path / "harness_patch"
+            if (raw_path / "harness_patch").is_dir()
+            else (
+                raw_path / "bundle" / "harness_patch"
+                if (raw_path / "bundle" / "harness_patch").is_dir()
+                else None
+            )
+        )
+        return _resolve_artifact(artifact), patch_candidate
+    return _resolve_artifact(artifact), None
+
+
+def _build_harness_requests(
+    task_dirs: list[Path],
+    *,
+    target: Any,
+    model_name: str,
+    llm_url: str,
+    k_attempts: int,
+    arm_prefix: str,
+    harness_patch_dir: Path | None = None,
+) -> list[Any]:
+    from actuator.harness.contracts import RolloutRequest
+
+    requests: list[Any] = []
+    for task_dir in task_dirs:
+        task_id = task_dir.name
+        group_id = f"{arm_prefix}-{task_id}"
+        for attempt_idx in range(k_attempts):
+            requests.append(
+                RolloutRequest(
+                    task_id=task_id,
+                    task_dir=task_dir,
+                    harness=target,
+                    llm_url=llm_url,
+                    model_name=model_name,
+                    group_id=group_id,
+                    attempt_idx=attempt_idx,
+                    harness_patch_dir=harness_patch_dir,
+                    seed=attempt_idx,
+                    capture_tokens=False,
+                )
+            )
+    return requests
+
+
+def _eval_harness(args: argparse.Namespace, *, bridge: Any | None = None) -> int:
+    """``actuator eval MODEL --harness NAME --eval harbor:<owner/repo> --against BASE --out DIR``:
+    the paired verdict of :func:`judge_in_harness`, printed; exit 2 when the gate blocks."""
+    from actuator.audit.narrate import plain_harness_verdict
+    from actuator.cli._main import EXIT_BLOCKED, EXIT_OK
+
+    evals = list(getattr(args, "evals", None) or ())
+    if len(evals) > 1:
+        raise ActuatorRefusal(
+            "With --harness, pass one --eval harbor:<owner/repo> (or local Harbor task directory) "
+            "per invocation. Nothing was judged."
+        )
+    k_raw = getattr(args, "k_attempts", None)
+    report, gate, verdict_path, dataset_label = judge_in_harness(
+        str(args.artifact),
+        against=getattr(args, "against", None),
+        dataset=evals[0] if evals else None,
+        harness=str(getattr(args, "harness", "") or ""),
+        out=getattr(args, "out", None),
+        k_attempts=3 if k_raw is None else int(k_raw),
+        effort_frontier=str(getattr(args, "effort_frontier", "off") or "off"),
+        reasoning_effort=getattr(args, "reasoning_effort", None),
+        llm_url=getattr(args, "llm_url", None),
+        strict_gate=bool(getattr(args, "strict_gate", False)),
+        bridge=bridge,
+    )
+    if getattr(args, "json", False):
+        print(
+            json.dumps(
+                {
+                    "harness_verdict": report.to_dict(),
+                    "ship_gate": gate.as_dict(),
+                    "verdict_path": str(verdict_path),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+    else:
+        print(
+            f"  harness evaluation: {getattr(args, 'harness', '')} on {dataset_label} "
+            f"({report.n_test} task(s), k={report.k_attempts})"
+        )
+        for line in plain_harness_verdict(report):
+            print(f"  {line}")
+        print(f"  ship-gate: {gate.status.upper()} — {gate.reason}")
+        print(f"  saved: {verdict_path}")
+    return EXIT_BLOCKED if gate.blocks_export else EXIT_OK
+
+
+@contextlib.contextmanager
+def _stops_cleanly() -> Any:
+    """For the block, a SIGTERM (the app's Cancel of a judging job, ``server/jobs.py``) is raised
+    here as Ctrl-C is (``cli/launch.stops_on_sigterm``, as ``actuator run`` does), so every
+    ``finally`` on the way out runs: the task containers and their network
+    (``harbor_openenv.stop_cleanly_on_sigterm`` leaves the stop to this handler), the adapter
+    loaded into the model server, and the vLLM server Actuator started, booting or serving; then
+    the process ends by SIGTERM. Off the main thread, or when an outer handler already owns
+    SIGTERM, the block runs as it is."""
+    import signal
+    import threading
+
+    if (
+        threading.current_thread() is not threading.main_thread()
+        or signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL
+    ):
+        yield
+        return
+    from actuator.cli.launch import stops_on_sigterm
+
+    with stops_on_sigterm():
+        yield
+
+
+def judge_in_harness(
+    artifact: str,
+    *,
+    against: str | None,
+    dataset: str | None,
+    harness: str,
+    out: str | Path | None,
+    k_attempts: int = 3,
+    effort_frontier: str = "off",
+    reasoning_effort: str | None = None,
+    llm_url: str | None = None,
+    harness_patch: str | Path | None = None,
+    strict_gate: bool = False,
+    bridge: Any | None = None,
+) -> tuple[Any, Any, Path, str]:
+    """Judge ``artifact`` (a model, an adapter, a run folder, a bundle or a harness patch)
+    against ``against`` inside the ``harness`` agent harness on ``dataset``'s held-back Harbor
+    tasks, ``k_attempts`` each, and write ``harness_verdict.json`` into the new or empty folder
+    ``out``: the one path ``actuator eval --harness`` and ``actuator.evaluate(..., harness=)``
+    take. Returns ``(report, ship gate, verdict path, the task set as resolved)``.
+
+    A run folder or bundle is judged as what it kept: its adapter, loaded into the model server
+    (vLLM that Actuator starts on an NVIDIA graphics card, or the server ``llm_url`` names), and
+    its harness patch; ``harness_patch`` names a patch for a model that carries none. Everything
+    knowable before spending is refused first: this computer not running agent-task containers
+    (``harness.contracts.container_runs_refusal``) and a harness with no release to install
+    (``pipeline.harness_runnable_refusal``), before any task set is fetched or server started.
+    ``bridge`` replaces Actuator's own rollout runner (``HarborOpenEnvBridge``); with one, no
+    server is started and no adapter is loaded, and the two checks are the bridge's own."""
+    with _stops_cleanly():
+        return _judge_in_harness(
+            artifact,
+            against=against,
+            dataset=dataset,
+            harness=harness,
+            out=out,
+            k_attempts=k_attempts,
+            effort_frontier=effort_frontier,
+            reasoning_effort=reasoning_effort,
+            llm_url=llm_url,
+            harness_patch=harness_patch,
+            strict_gate=strict_gate,
+            bridge=bridge,
+        )
+
+
+def _judge_in_harness(
+    artifact: str,
+    *,
+    against: str | None,
+    dataset: str | None,
+    harness: str,
+    out: str | Path | None,
+    k_attempts: int,
+    effort_frontier: str,
+    reasoning_effort: str | None,
+    llm_url: str | None,
+    harness_patch: str | Path | None,
+    strict_gate: bool,
+    bridge: Any | None,
+) -> tuple[Any, Any, Path, str]:
+    from actuator.audit.shipgate import evaluate_harness_ship_gate
+    from actuator.eval.harness_verdict import evaluate_harness_verdict, read_trained_reasoning
+    from actuator.harness.contracts import (
+        DOCKER_UNAVAILABLE_CODE,
+        HarnessTarget,
+        container_runs_refusal,
+        container_runtime_refusal,
+        reasoning_control,
+        reasoning_effort_for,
+        reasoning_setting,
+    )
+    from actuator.recipes.stages import AGENT_TASKS_PLATFORM_CODE
+
+    harness_name = str(harness or "").strip()
+    if not harness_name:
+        raise ActuatorRefusal(
+            "Name the agent harness to judge in (for example pi). Nothing was judged."
+        )
+    if bridge is None:
+        # Known before anything is fetched or started: where task containers do not run here,
+        # Docker >= 28 is missing/unavailable, or a harness has no release to install, nothing
+        # could be judged.
+        platform_reason = container_runs_refusal()
+        if platform_reason is not None:
+            raise ActuatorRefusal(
+                f"{platform_reason} Nothing was judged.", code=AGENT_TASKS_PLATFORM_CODE
+            )
+        runtime_reason = container_runtime_refusal()
+        if runtime_reason is not None:
+            raise ActuatorRefusal(
+                f"{runtime_reason} Nothing was judged.", code=DOCKER_UNAVAILABLE_CODE
+            )
+        from actuator.recipes.pipeline import harness_runnable_refusal
+
+        not_runnable = harness_runnable_refusal(harness_name)
+        if not_runnable is not None:
+            raise ActuatorRefusal(
+                f"{not_runnable} Nothing was judged.",
+                code="refused",
+                facts={"harness": harness_name},
+            )
+    if not dataset or not str(dataset).strip():
+        raise ActuatorRefusal(
+            "With --harness, pass --eval harbor:<owner/repo> (or a local Harbor task directory), "
+            "--against BASE, and --out DIR. Nothing was judged."
+        )
+    if not against or not str(against).strip():
+        raise ActuatorRefusal(
+            "With --harness, paired evaluation requires --against BASE (the baseline model to "
+            "compare against). Nothing was judged."
+        )
+    if out is None or not str(out).strip():
+        raise ActuatorRefusal(
+            "With --harness, pass --out DIR to write harness_verdict.json. Nothing was judged."
+        )
+    out_dir = Path(str(out)).expanduser()
+    if out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir())):
+        raise ActuatorRefusal(
+            f"{out_dir} already holds files; harness evaluation writes into a new or empty "
+            "directory and never replaces an existing one. Pass a new --out DIR. Nothing was judged."
+        )
+    if k_attempts < 1:
+        raise ActuatorRefusal(
+            f"--k-attempts must be >= 1, got {k_attempts}. Nothing was judged."
+        )
+    effort_mode = str(effort_frontier or "off").strip().lower()
+    if effort_mode not in ("off", "full"):
+        raise ActuatorRefusal(
+            f"--effort-frontier must be 'off' or 'full', got {effort_mode!r}. Nothing was judged."
+        )
+    try:
+        asked_effort = reasoning_control(reasoning_effort)
+    except ValueError as exc:
+        raise ActuatorRefusal(f"--reasoning-effort: {exc}. Nothing was judged.") from None
+
+    base_model = str(against).strip()
+    explicit_url = (
+        llm_url or os.environ.get("ACTUATOR_LLM_URL") or os.environ.get("OPENAI_BASE_URL") or ""
+    ).strip()
+    from actuator.recipes.pipeline import (
+        _is_llm_endpoint_reachable,
+        _is_local_lora_adapter_dir,
+        _listed_model_ids,
+        _normalize_vllm_base_url,
+        _refuse_wrong_served_model,
+        _registered_model_name,
+        _served_models,
+        _serves_model,
+    )
+
+    candidate_model, harness_patch_dir = _resolve_harness_candidate(
+        str(artifact), base_model=base_model
+    )
+    # An adapter is loaded into the model server; any other model than the original is asked
+    # for by its name, so the server must serve it under that name, or the verdict would be on
+    # whatever the server answers with instead of what was named.
+    by_name = (
+        _is_local_lora_adapter_dir(candidate_model) is None and candidate_model != base_model
+    )
+    if bridge is None and explicit_url:
+        # Known without the tasks, so refused before the task set is fetched.
+        if not _is_llm_endpoint_reachable(explicit_url):
+            raise ActuatorRefusal(
+                f"Configured LLM endpoint {explicit_url!r} is not reachable. "
+                "Start your OpenAI-compatible inference server (vLLM, Ollama, llama-server, "
+                "or MLX server) before running `actuator eval --harness`. Nothing was judged."
+            )
+        _refuse_wrong_served_model(
+            explicit_url, [base_model, *([candidate_model] if by_name else [])]
+        )
+    elif bridge is None and by_name:
+        # The vLLM server Actuator starts serves the original and adapters only, so a whole
+        # model is judged only on a server already here that serves both by name.
+        default_url = "http://127.0.0.1:8000"
+        entries = _served_models(default_url)
+        if entries is None or not all(_serves_model(entries, n) for n in (base_model, candidate_model)):
+            listed = (
+                f"The model server at {default_url} serves {_listed_model_ids(entries)}. "
+                if entries is not None
+                else ""
+            )
+            raise ActuatorRefusal(
+                f"{listed}{candidate_model} is a whole model, not an adapter, so the vLLM server "
+                f"Actuator starts (serving {base_model}) cannot serve it too. Start a server that "
+                "serves both models under those names and pass --llm-url or set "
+                "ACTUATOR_LLM_URL. Nothing was judged."
+            )
+    if harness_patch is not None:
+        given_patch = Path(str(harness_patch)).expanduser()
+        if not given_patch.is_dir():
+            raise ActuatorRefusal(
+                f"harness_patch {given_patch} is not a folder; give the harness patch folder a "
+                "run or bundle kept. Nothing was judged."
+            )
+        if harness_patch_dir is not None and harness_patch_dir.resolve() != given_patch.resolve():
+            raise ActuatorRefusal(
+                f"{artifact} already carries the harness patch {harness_patch_dir}, and another "
+                f"({given_patch}) was given: judge one of them. Nothing was judged."
+            )
+        harness_patch_dir = given_patch
+    dataset_label, _dataset_root, task_dirs = _resolve_harbor_dataset(str(dataset))
+    # Both models are judged at the reasoning setting the adapter was trained at unless one is
+    # asked for: an adapter used at a lower setting than it was trained at can do worse than the
+    # original model, and the verdict says so when the two differ.
+    trained_reasoning = read_trained_reasoning(str(artifact))
+    eval_effort = asked_effort or reasoning_effort_for(trained_reasoning)
+    with contextlib.ExitStack() as stack:
+        managed_base: str | None = None
+        if bridge is None:
+            if explicit_url:
+                llm_url = explicit_url  # answered and serves the base model (checked above)
+            else:
+                default_url = "http://127.0.0.1:8000"
+                # A server already on :8000 is used only when it serves the base model and the
+                # candidate needs no adapter loaded into it; else Actuator starts its own.
+                default_entries = _served_models(default_url)
+                loads_adapter = _is_local_lora_adapter_dir(candidate_model) is not None
+                default_unusable = ""
+                if default_entries is not None and not _serves_model(default_entries, base_model):
+                    default_unusable = (
+                        f"A model server answers at {default_url}, but it serves "
+                        f"{_listed_model_ids(default_entries)}, not {base_model}. "
+                    )
+                elif default_entries is not None and loads_adapter:
+                    default_unusable = (
+                        f"The model server at {default_url} serves {base_model}, but the adapter "
+                        "being judged must be loaded into the server, which needs a vLLM server "
+                        "Actuator starts itself (with adapters enabled), or one named with --llm-url. "
+                    )
+                if default_entries is not None and not default_unusable:
+                    llm_url = f"{default_url}/v1"
+                    print(
+                        f"  Using the model server already running at {default_url}: it serves "
+                        f"{base_model}.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                else:
+                    from actuator.cli import launch
+                    from actuator.recipes.hardware import detect
+
+                    managed_ctx = getattr(launch, "managed_vllm_server", None)
+                    hw = detect()
+                    if callable(managed_ctx) and hw.kind == "cuda":
+                        try:
+                            managed_base = _normalize_vllm_base_url(
+                                stack.enter_context(
+                                    managed_ctx(
+                                        base_model,
+                                        enable_lora=True,
+                                        max_loras=4,
+                                        max_lora_rank=64,
+                                        enable_sleep_mode=False,
+                                        port=0,
+                                    )
+                                )
+                            )
+                            llm_url = f"{managed_base}/v1"
+                        except Exception as exc:
+                            raise ActuatorRefusal(
+                                f"{default_unusable}Starting a vLLM server to judge on failed: "
+                                f"{exc}. Free the graphics card, or start an OpenAI-compatible "
+                                "server that serves the model and pass --llm-url / set "
+                                "ACTUATOR_LLM_URL. Nothing was judged."
+                            ) from exc
+                    else:
+                        raise ActuatorRefusal(
+                            (
+                                default_unusable
+                                or f"No OpenAI-compatible model server answers at {default_url}/v1. "
+                            )
+                            + "Actuator starts its own vLLM server only on an NVIDIA graphics "
+                            f"card. Start a server here that serves {base_model} under that name "
+                            "and pass --llm-url or set ACTUATOR_LLM_URL. Nothing was judged."
+                        )
+        else:
+            llm_url = explicit_url or "http://127.0.0.1:8000/v1"
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        if bridge is None:
+            from actuator.adapters.trl.harbor_openenv import HarborOpenEnvBridge
+
+            # As many task containers at once as the machine holds when vLLM serves (it batches
+            # requests); one at a time for a server that answers one request at a time.
+            served = _served_models(llm_url) or []
+            at_once = 1
+            if any(str(e.get("owned_by") or "") == "vllm" for e in served):
+                from actuator.harness.hygiene import default_max_concurrent_containers
+
+                at_once = default_max_concurrent_containers(list(task_dirs))
+            runner: Any = HarborOpenEnvBridge(
+                trials_dir=out_dir / "trials",
+                trace_dir=out_dir / "traces",
+                max_concurrent_containers=at_once,
+            )
+        else:
+            runner = bridge
+
+        register_live = bridge is None or managed_base is not None
+        try:
+            with _registered_model_name(
+                llm_url,
+                candidate_model,
+                register_live=register_live,
+                prefix="eval-cand",
+            ) as served_candidate:
+                base_target = HarnessTarget(
+                    name=harness_name,
+                    dataset=dataset_label,
+                    model=base_model,
+                    reasoning_effort=eval_effort,
+                )
+                cand_target = HarnessTarget(
+                    name=harness_name,
+                    dataset=dataset_label,
+                    model=served_candidate,
+                    reasoning_effort=eval_effort,
+                )
+                base_rollouts = runner.run_rollouts(
+                    _build_harness_requests(
+                        task_dirs,
+                        target=base_target,
+                        model_name=base_model,
+                        llm_url=llm_url,
+                        k_attempts=k_attempts,
+                        arm_prefix="base",
+                    )
+                )
+                candidate_rollouts = runner.run_rollouts(
+                    _build_harness_requests(
+                        task_dirs,
+                        target=cand_target,
+                        model_name=served_candidate,
+                        llm_url=llm_url,
+                        k_attempts=k_attempts,
+                        arm_prefix="candidate",
+                        harness_patch_dir=harness_patch_dir,
+                    )
+                )
+                effort_arms: dict[str, list[Any]] | None = None
+                if effort_mode == "full":
+                    effort_arms = {}
+                    for effort in ("low", "high"):
+                        b_arm_target = HarnessTarget(
+                            name=harness_name,
+                            dataset=dataset_label,
+                            model=base_model,
+                            reasoning_effort=effort,
+                        )
+                        c_arm_target = HarnessTarget(
+                            name=harness_name,
+                            dataset=dataset_label,
+                            model=served_candidate,
+                            reasoning_effort=effort,
+                        )
+                        effort_arms[f"base_{effort}"] = list(
+                            runner.run_rollouts(
+                                _build_harness_requests(
+                                    task_dirs,
+                                    target=b_arm_target,
+                                    model_name=base_model,
+                                    llm_url=llm_url,
+                                    k_attempts=k_attempts,
+                                    arm_prefix=f"base-{effort}",
+                                )
+                            )
+                        )
+                        effort_arms[f"candidate_{effort}"] = list(
+                            runner.run_rollouts(
+                                _build_harness_requests(
+                                    task_dirs,
+                                    target=c_arm_target,
+                                    model_name=served_candidate,
+                                    llm_url=llm_url,
+                                    k_attempts=k_attempts,
+                                    arm_prefix=f"cand-{effort}",
+                                    harness_patch_dir=harness_patch_dir,
+                                )
+                            )
+                        )
+        except ModuleNotFoundError as exc:
+            raise ActuatorRefusal(
+                f"Harness evaluation requires the OpenEnv + Harbor runtime ({exc.name} is missing). "
+                f"Install the [harness] extra ({install_command('harness')}), then retry."
+            ) from exc
+
+    report = evaluate_harness_verdict(
+        base_rollouts,
+        candidate_rollouts,
+        k_attempts=k_attempts,
+        expected_n=len(task_dirs),
+        effort_frontier_arms=effort_arms,
+        trained_reasoning=trained_reasoning,
+        evaluated_reasoning=reasoning_setting(eval_effort),
+    )
+    verdict_path = out_dir / "harness_verdict.json"
+    verdict_path.write_text(
+        json.dumps(report.to_dict(), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    gate = evaluate_harness_ship_gate(report, strict=bool(strict_gate))
+    return report, gate, verdict_path, dataset_label
