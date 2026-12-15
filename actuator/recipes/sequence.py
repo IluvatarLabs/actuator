@@ -1,8 +1,8 @@
 """Strictly linear multi-stage ``PipelineRecipe`` schema and runner.
 
-Composes Actuator's modular blocks (``train``, ``merge``, ``surgery``, ``rotate``,
-``prune``, ``export``, ``recover``, ``draft_head``, ``eval``) in a fixed linear
-sequence with zero YAML conditionals and zero DAG engine complexity.
+Composes Actuator's modular blocks (``train``, ``merge``, ``surgery``, ``convert``,
+``rotate``, ``prune``, ``export``, ``recover``, ``draft_head``, ``eval``) in a fixed
+linear sequence with zero YAML conditionals and zero DAG engine complexity.
 
 Every run validates compatibility and stage ordering through
 :func:`actuator.recipes.compat.validate_sequence` before touching disk or
@@ -54,6 +54,7 @@ __all__ = [
     "PIPELINE_RECIPE_FILE",
     "PIPELINE_SCHEMA",
     "STAGE_RECEIPT_SCHEMA",
+    "ConvertStage",
     "DraftHeadStage",
     "EvalStage",
     "ExportStage",
@@ -209,6 +210,77 @@ class SurgeryStage(_StrictStage):
                     remaining[k] = v
             data["params"] = remaining
         return data
+
+
+class ConvertStage(_StrictStage):
+    """Dense-to-hybrid Gated DeltaNet architecture conversion emitting 16-bit Qwen3_5ForCausalLM."""
+
+    kind: Literal["convert"] = "convert"
+    preset: Literal["standard", "thorough"] = "standard"
+    full_attn_ratio: float | None = Field(default=None, gt=0.0, le=1.0)
+    full_attn_layers: tuple[int, ...] | None = None
+    stage2_mode: Literal["full", "linear_only"] = "full"
+    dtype: Literal["auto", "bf16", "fp16", "fp32"] = "auto"
+    device: str = "auto"
+    stage1_tokens: int | None = Field(default=None, ge=0)
+    stage2_tokens: int | None = Field(default=None, ge=0)
+    chat_tokens: int | None = Field(default=None, ge=0)
+    web_data: str | None = None
+    chat_data: str | None = None
+    eval_data: str | None = None
+    skip_chat_check: bool = False
+    skip_niah: bool = False
+    skip_judge: bool = False
+
+    @field_validator("full_attn_layers", mode="before")
+    @classmethod
+    def _coerce_full_attn_layers(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            parts = [p.strip() for p in value.split(",") if p.strip()]
+            if not parts:
+                raise ValueError("full_attn_layers must contain at least one non-negative integer")
+            parsed = tuple(int(p) for p in parts)
+        elif isinstance(value, (list, tuple)):
+            if not value:
+                raise ValueError("full_attn_layers must contain at least one non-negative integer")
+            parsed_list: list[int] = []
+            for item in value:
+                if isinstance(item, bool):
+                    raise ValueError("full_attn_layers entries must be non-negative integers")
+                parsed_list.append(int(item))
+            parsed = tuple(parsed_list)
+        else:
+            raise ValueError("full_attn_layers must be a list of non-negative integers or CSV string")
+        if any(idx < 0 for idx in parsed):
+            raise ValueError("every entry in full_attn_layers must be >= 0")
+        return parsed
+
+    @field_validator("stage1_tokens", "stage2_tokens", "chat_tokens", mode="before")
+    @classmethod
+    def _coerce_token_counts(cls, value: Any) -> Any:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            raise ValueError("token counts must be non-negative integers (not booleans)")
+        if isinstance(value, str):
+            from actuator.doors.convert import parse_tokens
+
+            try:
+                return parse_tokens(value, "tokens")
+            except ActuatorRefusal as exc:
+                raise ValueError(str(exc)) from None
+        return value
+
+    @model_validator(mode="after")
+    def _validate_layout(self) -> ConvertStage:
+        if self.full_attn_ratio is not None and self.full_attn_layers is not None:
+            raise ValueError(
+                "convert stage cannot set both `full_attn_ratio` and `full_attn_layers`; "
+                "set either a ratio or explicit layer indices."
+            )
+        return self
 
 
 class RotateStage(_StrictStage):
@@ -472,6 +544,7 @@ StageSpec = Annotated[
         TrainStage,
         MergeStage,
         SurgeryStage,
+        ConvertStage,
         RotateStage,
         PruneStage,
         ExportStage,
@@ -683,6 +756,14 @@ def _stage_effective_data_bindings(
             val = getattr(stage, field_name, None)
             if val:
                 bindings[field_name] = _data_fingerprint(val)
+    elif stage.kind == "convert":
+        if stage.web_data:
+            bindings["web_data"] = _data_fingerprint(stage.web_data)
+        if stage.chat_data:
+            bindings["chat_data"] = _data_fingerprint(stage.chat_data)
+        ev = stage.eval_data or (context.eval_data if context is not None else None)
+        if ev and not stage.skip_judge:
+            bindings["eval_data"] = _data_fingerprint(ev)
     elif stage.kind == "merge":
         if isinstance(stage.config, str) and stage.config:
             bindings["config"] = _data_fingerprint(stage.config)
@@ -787,6 +868,8 @@ def _collect_local_input_paths(
             "dataset",
             "calibration_data",
             "eval_data",
+            "web_data",
+            "chat_data",
             "data",
             "against",
             "base_model",
@@ -864,7 +947,7 @@ def _has_downstream_eval(stages: list[StageSpec], current_idx_1based: int) -> bo
     for later in stages[current_idx_1based:]:
         if later.kind == "eval":
             return True
-        if later.kind in {"train", "merge", "surgery", "rotate", "prune", "export"}:
+        if later.kind in {"train", "merge", "surgery", "convert", "rotate", "prune", "export"}:
             return False
     return False
 
@@ -878,7 +961,7 @@ def _expected_stage_kind(stage: StageSpec, current_kind: ArtifactKind) -> Artifa
         if stage.method == "actuator" and stage.output == "adapter":
             return "peft-adapter"
         return "hf-16bit"
-    if stage.kind in {"merge", "rotate", "prune"}:
+    if stage.kind in {"merge", "convert", "rotate", "prune"}:
         return "hf-16bit"
     if stage.kind == "export":
         return {
@@ -1051,6 +1134,14 @@ def _verify_resumable_stage(
             )
         ):
             return None
+    if expected_kind == "convert":
+        gates_file = stage_dir / "gates.json"
+        if not gates_file.is_file():
+            return None
+        recorded_gates_sha = data.get("gates_sha256")
+        if isinstance(recorded_gates_sha, str) and recorded_gates_sha:
+            if digest_file(gates_file) != recorded_gates_sha:
+                return None
     return data
 
 
@@ -1352,6 +1443,147 @@ def _default_surgery_executor(stage: StageSpec, context: PipelineContext, stage_
     )
 
 
+def _execute_convert_stage(
+    stage: StageSpec, context: PipelineContext, stage_dir: Path
+) -> StageResult:
+    assert isinstance(stage, ConvertStage)
+    import argparse
+
+    from actuator.actuators import quantize
+    from actuator.doors import convert_cli, data_file
+    from actuator.doors.convert import PRESETS, ConvertConfig
+
+    raw_model = str(context.current_artifact).strip()
+    local_candidate = Path(raw_model).expanduser()
+    if local_candidate.exists() or not quantize.is_hub_repo_id(raw_model):
+        model_ref = str(
+            quantize.resolve_model_source(raw_model, export_anyway=context.export_anyway)
+        )
+    else:
+        # Preserve Hub repo ID so convert_model checks config.json and memory fit before downloading.
+        model_ref = raw_model
+
+    eval_raw = stage.eval_data or context.eval_data
+    resolved_eval = data_file(eval_raw)
+    preset_cfg = PRESETS[stage.preset]
+    cfg = ConvertConfig(
+        model=model_ref,
+        out=stage_dir,
+        preset=stage.preset,
+        distill_data=stage.web_data,
+        chat_data=stage.chat_data,
+        data=resolved_eval,
+        full_attn_ratio=0.25 if stage.full_attn_ratio is None else stage.full_attn_ratio,
+        full_attn_layers=stage.full_attn_layers,
+        stage1_tokens=(
+            preset_cfg["stage1_tokens"] if stage.stage1_tokens is None else stage.stage1_tokens
+        ),
+        stage1_seq_len=preset_cfg["stage1_seq_len"],
+        stage1_batch=preset_cfg["stage1_batch"],
+        stage2_tokens=(
+            preset_cfg["stage2_tokens"] if stage.stage2_tokens is None else stage.stage2_tokens
+        ),
+        stage2_seq_len=preset_cfg["stage2_seq_len"],
+        stage2_batch=preset_cfg["stage2_batch"],
+        stage2_mode=stage.stage2_mode,
+        chat_tokens=(
+            preset_cfg["chat_tokens"] if stage.chat_tokens is None else stage.chat_tokens
+        ),
+        chat_seq_len=preset_cfg["chat_seq_len"],
+        chat_batch=preset_cfg["chat_batch"],
+        dtype="bf16" if stage.dtype == "auto" else stage.dtype,
+        device=None if stage.device == "auto" else stage.device,
+    )
+    cfg.validate()
+
+    ns = argparse.Namespace(
+        model=model_ref,
+        distill_data=stage.web_data,
+        chat_data=stage.chat_data,
+        skip_chat_check=stage.skip_chat_check,
+        skip_niah=stage.skip_niah,
+        skip_judge=stage.skip_judge,
+    )
+    convert_cli._leak_check(ns, resolved_eval)
+
+    started_at = datetime.now(UTC).isoformat()
+    with convert_cli._only_run(stage_dir):
+        rc = convert_cli._convert_and_check(ns, stage_dir, cfg, resolved_eval)
+
+    if rc >= 128:
+        raise ActuatorRefusal(
+            f"Conversion stage in {stage_dir} was interrupted; checkpoint saved in "
+            f"{stage_dir / 'checkpoint'}. Run `actuator resume` to continue from it."
+        )
+
+    manifest = convert_cli._read(stage_dir / "convert_manifest.json") or {}
+    gates = convert_cli._read(stage_dir / "gates.json") or {}
+    model_dir = stage_dir / "model"
+    if not (model_dir / "config.json").is_file() and manifest.get("output_model_dir"):
+        model_dir = Path(str(manifest["output_model_dir"]))
+
+    blocked = [str(item) for item in (gates.get("blocked") or ())]
+    is_blocked = bool(blocked) or quantize._conversion_blocked(stage_dir)
+    transfer = manifest.get("transfer") if isinstance(manifest.get("transfer"), Mapping) else {}
+    metadata: dict[str, Any] = {
+        "preset": stage.preset,
+        "output_model_type": str(transfer.get("target_model_type") or "qwen3_5_text"),
+        "kv_cache_reduction_factor": manifest.get("kv_cache_reduction_factor"),
+        "full_attention_interval": transfer.get("full_attention_interval"),
+        "gate_status": "blocked" if is_blocked else "passed",
+        "blocked": blocked,
+        "held": bool(is_blocked),
+        "gates_file": str(stage_dir / "gates.json"),
+        "manifest_file": str(stage_dir / "convert_manifest.json"),
+    }
+
+    if is_blocked and not context.export_anyway:
+        stage_id = stage_dir.name
+        prefix = stage_id.split("-", 1)[0]
+        stage_index = int(prefix) if prefix.isdigit() else 1
+        config_sha = _stage_config_digest(
+            stage, context=context, has_downstream_eval=context.has_downstream_eval
+        )
+        canonical_model = _canonicalize_artifact_str(str(model_dir), stage_dir)
+        gates_file = stage_dir / "gates.json"
+        gates_sha256 = digest_file(gates_file) if gates_file.is_file() else None
+        held_receipt: dict[str, Any] = {
+            "schema": STAGE_RECEIPT_SCHEMA,
+            "stage_id": stage_id,
+            "index": stage_index,
+            "kind": stage.kind,
+            "stage_config_sha256": config_sha,
+            "input_artifact": context.current_artifact,
+            "output_artifact": canonical_model,
+            "artifact_kind": "hf-16bit",
+            "artifact_digest": _compute_artifact_digest(canonical_model, stage_dir),
+            "held": True,
+            "reference_16bit": canonical_model,
+            "behavioral_baseline": context.behavioral_baseline,
+            "behavioral_baseline_digest": context.behavioral_baseline_digest,
+            "started_at": started_at,
+            "finished_at": datetime.now(UTC).isoformat(),
+            "metadata": metadata,
+        }
+        if gates_sha256 is not None:
+            held_receipt["gates_sha256"] = gates_sha256
+        write_with_digest(
+            stage_dir / STAGE_RECEIPT_FILE,
+            (json.dumps(held_receipt, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+        )
+        quantize.refuse_held(stage_dir, model_dir, export_anyway=False)
+
+    context.current_artifact = str(model_dir)
+    context.reference_16bit = str(model_dir)
+    context.current_kind = "hf-16bit"
+    return StageResult(
+        artifact=str(model_dir),
+        artifact_kind="hf-16bit",
+        reference_16bit=str(model_dir),
+        metadata=metadata,
+    )
+
+
 def _default_rotate_executor(stage: StageSpec, context: PipelineContext, stage_dir: Path) -> StageResult:
     assert isinstance(stage, RotateStage)
     if not stage.strip_quantization_config:
@@ -1593,6 +1825,7 @@ def _default_export_executor(stage: StageSpec, context: PipelineContext, stage_d
             calibration_data=cal_file,
             calibration_mode=stage.calibration_mode,
             calibration_mix=stage.calibration_mix,
+            export_anyway=context.export_anyway,
         )
         mlx_stage_meta: dict[str, Any] = {
             "runtime": "mlx",
@@ -2638,6 +2871,7 @@ _DEFAULT_EXECUTORS: dict[str, StageExecutor] = {
     "train": _default_train_executor,
     "merge": _default_merge_executor,
     "surgery": _default_surgery_executor,
+    "convert": _execute_convert_stage,
     "rotate": _default_rotate_executor,
     "prune": _default_prune_executor,
     "export": _default_export_executor,
@@ -2909,6 +3143,8 @@ def run_pipeline_recipe(
                 else:
                     if resume_root.resolve() != out_path.resolve():
                         stage_dir.mkdir(parents=True, exist_ok=True)
+                        if stage.kind == "convert" and (src_stage_dir / "gates.json").is_file():
+                            shutil.copy2(src_stage_dir / "gates.json", stage_dir / "gates.json")
                         mirrored = {**verified, "output_artifact": art_str}
                         if ref_str is not None:
                             mirrored["reference_16bit"] = ref_str
@@ -2946,7 +3182,48 @@ def run_pipeline_recipe(
                     continue
             still_resuming = False
 
-        if resume and stage_dir.exists():
+        preserve_convert_ckpt = False
+        if resume and stage.kind == "convert":
+            from actuator.doors.convert import read_checkpoint_state
+
+            def _has_convert_progress(folder: Path) -> bool:
+                return folder.is_dir() and (
+                    (folder / "checkpoint").exists()
+                    or (folder / "convert_manifest.json").is_file()
+                    or read_checkpoint_state(folder / "checkpoint.tmp") is not None
+                    or read_checkpoint_state(folder / "checkpoint.old") is not None
+                )
+
+            if resume_root.resolve() != out_path.resolve():
+                src_stage_dir = resume_root / stage_id
+                if _has_convert_progress(src_stage_dir):
+                    raise ActuatorRefusal(
+                        f"Cannot resume unfinished convert stage {stage_id!r} into a different "
+                        f"output directory ({out_path}): in-progress conversion state exists in "
+                        f"{src_stage_dir}. Resume in place (`actuator resume {resume_root}`) so "
+                        f"conversion continues from its saved checkpoint instead of restarting "
+                        f"from token 0."
+                    )
+            elif stage_dir.exists() and _has_convert_progress(stage_dir):
+                same_config = True
+                if stage_receipt_path.is_file():
+                    try:
+                        prior_rec = json.loads(stage_receipt_path.read_text(encoding="utf-8"))
+                        same_config = (
+                            isinstance(prior_rec, dict)
+                            and prior_rec.get("stage_config_sha256") == config_sha
+                        )
+                    except (OSError, ValueError):
+                        same_config = True
+                if same_config:
+                    preserve_convert_ckpt = True
+                    for stale in (
+                        stage_receipt_path,
+                        stage_receipt_path.with_name(f"{STAGE_RECEIPT_FILE}.sha256"),
+                    ):
+                        if stale.is_file():
+                            stale.unlink()
+        if resume and stage_dir.exists() and not preserve_convert_ckpt:
             shutil.rmtree(stage_dir)
         stage_dir.mkdir(parents=True, exist_ok=True)
         started_at = datetime.now(UTC).isoformat()
@@ -2999,6 +3276,12 @@ def run_pipeline_recipe(
                         encoding="utf-8",
                     )
 
+        gates_sha256: str | None = None
+        if stage.kind == "convert":
+            gates_file = stage_dir / "gates.json"
+            if gates_file.is_file():
+                gates_sha256 = digest_file(gates_file)
+
         artifact_digest = _compute_artifact_digest(result.artifact, stage_dir)
         stage_receipt_doc: dict[str, Any] = {
             "schema": STAGE_RECEIPT_SCHEMA,
@@ -3020,6 +3303,8 @@ def run_pipeline_recipe(
         }
         if quantized_sha256 is not None:
             stage_receipt_doc["quantized_sha256"] = quantized_sha256
+        if gates_sha256 is not None:
+            stage_receipt_doc["gates_sha256"] = gates_sha256
         write_with_digest(
             stage_receipt_path,
             (json.dumps(stage_receipt_doc, indent=2, sort_keys=True) + "\n").encode("utf-8"),

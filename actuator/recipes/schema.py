@@ -61,6 +61,7 @@ __all__ = [
     "ENGINE_KINDS",
     "ES_DEFAULT_STEPS",
     "EXPORT_FORMATS",
+    "FAST_PATH_OPTIONS",
     "FAST_PATH_PARTS",
     "GRPO_NUM_GENERATIONS",
     "GRPO_NUM_ITERATIONS",
@@ -229,6 +230,21 @@ FAST_PATH_PARTS = (
     "lean_step",
 )
 """Boolean switches accepted in ``engine_args`` when ``training.engine == "actuator"``."""
+
+FAST_PATH_OPTIONS = ("checkpoint_skip_layers",)
+"""Additional non-boolean tuning options accepted in ``engine_args`` when
+``training.engine == "actuator"``: ``checkpoint_skip_layers`` accepts ``"auto"``, ``"max"``,
+``bool``, or an integer ``>= 0``."""
+
+
+def _valid_checkpoint_skip(value: Any) -> bool:
+    if isinstance(value, bool):
+        return True
+    if isinstance(value, int):
+        return value >= 0
+    if isinstance(value, str):
+        return value.strip().lower() in ("auto", "max")
+    return False
 
 ENGINE_KINDS: dict[str, tuple[tuple[str, ...], str]] = {
     "unsloth": (
@@ -2260,15 +2276,20 @@ class ApplianceRecipe(_Strict):
                 f"engine_args is only read by engines 'actuator' and 'unsloth', not {engine!r}"
             )
         if engine == "actuator":
-            wrong = [
-                f"engine_args.{k}: {v!r}"
-                for k, v in self.engine_args.items()
-                if k not in FAST_PATH_PARTS or not isinstance(v, bool)
-            ]
+            wrong = []
+            for k, v in self.engine_args.items():
+                if k in FAST_PATH_PARTS:
+                    if not isinstance(v, bool):
+                        wrong.append(f"engine_args.{k}: {v!r}")
+                elif k == "checkpoint_skip_layers":
+                    if not _valid_checkpoint_skip(v):
+                        wrong.append(f"engine_args.{k}: {v!r}")
+                else:
+                    wrong.append(f"engine_args.{k}: {v!r}")
             if wrong:
                 raise ValueError(
                     f"{', '.join(wrong)}: beside engine 'actuator', engine_args takes booleans "
-                    f"from {FAST_PATH_PARTS}"
+                    f"from {FAST_PATH_PARTS} or checkpoint_skip_layers ('auto', 'max', bool, or int >= 0)"
                 )
         owned_model = dict(OWNED_MODEL_ARGS)
         if engine == "actuator" and self.engine_args.get("fast_attention", True):

@@ -607,6 +607,7 @@ def _inspect_dataset_path(path: str | Path) -> dict[str, Any]:
             "path": target,
             "is_dir": False,
             "files": [target.name],
+            "data_files": [target],
             "rows": len(validated.rows),
             "shape": validated.shape,
             "methods": list(validated.methods),
@@ -651,6 +652,7 @@ def _inspect_dataset_path(path: str | Path) -> dict[str, Any]:
             "path": target,
             "is_dir": True,
             "files": [p.name for p in data_files],
+            "data_files": data_files,
             "rows": total_rows,
             "shape": validated.shape,
             "methods": list(validated.methods),
@@ -732,6 +734,7 @@ def _render_dataset_card_from_info(
     if q:
         struct = q.get("structure") or {}
         pii = q.get("pii") or {}
+        enc = q.get("encrypted_reasoning") or {}
         near = q.get("near_duplicates") or {}
         overlap = q.get("cross_split_overlap")
         lines.extend(
@@ -746,6 +749,12 @@ def _render_dataset_card_from_info(
                     f"- **PII & secrets scan:** {int(pii.get('total_findings', 0))} finding(s) across "
                     f"{int(pii.get('affected_rows', 0))} row(s)"
                     + (" (scrubbed)" if pii.get("scrubbed") else "")
+                ),
+                (
+                    f"- **Encrypted reasoning blocks:** "
+                    f"{int(enc.get('total_blocks', pii.get('encrypted_reasoning_blocks', 0)))} block(s) "
+                    f"across {int(enc.get('affected_rows', pii.get('rows_with_encrypted_reasoning', 0)))} row(s)"
+                    + (" (stripped)" if enc.get("stripped") else "")
                 ),
                 (
                     f"- **Near-duplicates:** {int(near.get('duplicate_count', 0))} detected"
@@ -799,6 +808,103 @@ def render_dataset_card(
     )
 
 
+def _scan_dataset_upload_privacy(
+    info: Mapping[str, Any],
+    card_markdown: str,
+) -> dict[str, Any]:
+    """Scan all dataset files, companion metadata files, and rendered dataset card for
+    PII/secrets and opaque encrypted reasoning blocks before any Hub upload."""
+    from actuator.data.quality import (
+        detect_encrypted_reasoning_blocks,
+        scan_dataset_pii,
+    )
+    from actuator.data.rows import validate
+
+    data_files: list[Path] = list(info.get("data_files") or [info["path"]])
+    total_pii = 0
+    rows_with_pii = 0
+    pii_counts: dict[str, int] = {}
+    total_reasoning_blocks = 0
+    rows_with_reasoning = 0
+    flagged_files: list[str] = []
+
+    def _scan_records(label: str, records: Sequence[Mapping[str, Any]]) -> None:
+        nonlocal total_pii, rows_with_pii, total_reasoning_blocks, rows_with_reasoning
+        pii_res = scan_dataset_pii(records)
+        file_pii = int(pii_res["total_findings"])
+        file_reasoning = 0
+        file_reasoning_rows = 0
+        for rec in records:
+            blocks = detect_encrypted_reasoning_blocks(rec)
+            if blocks:
+                file_reasoning += len(blocks)
+                file_reasoning_rows += 1
+        total_pii += file_pii
+        rows_with_pii += int(pii_res["affected_rows"])
+        for cat, cnt in pii_res["counts"].items():
+            if cnt:
+                pii_counts[cat] = pii_counts.get(cat, 0) + int(cnt)
+        total_reasoning_blocks += file_reasoning
+        rows_with_reasoning += file_reasoning_rows
+        if file_pii or file_reasoning:
+            flagged_files.append(label)
+
+    for data_file in data_files:
+        raw_records: list[Mapping[str, Any]] = []
+        suffix = data_file.suffix.lower()
+        if suffix == ".jsonl":
+            for raw_line in data_file.read_text(encoding="utf-8-sig").splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    parsed = json.loads(line)
+                except ValueError:
+                    raw_records.append({"text": line})
+                else:
+                    raw_records.append(parsed if isinstance(parsed, Mapping) else {"value": parsed})
+        elif suffix == ".json":
+            try:
+                parsed = json.loads(data_file.read_text(encoding="utf-8-sig"))
+            except ValueError:
+                raw_records = []
+            else:
+                if isinstance(parsed, list):
+                    raw_records = [
+                        item if isinstance(item, Mapping) else {"value": item} for item in parsed
+                    ]
+                elif isinstance(parsed, Mapping):
+                    raw_records = [parsed]
+        else:
+            validated_file = validate(data_file, check_quality=False)
+            raw_records = list(validated_file.rows)
+        _scan_records(data_file.name, raw_records)
+
+    target: Path = info["path"]
+    if info.get("is_dir") and target.is_dir():
+        for meta_name in ("split.json", "generation.json", "plan.json", "manifest.json", "eval_plan.json"):
+            meta_path = target / meta_name
+            if not meta_path.is_file():
+                continue
+            try:
+                meta_obj = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            _scan_records(meta_name, [meta_obj if isinstance(meta_obj, Mapping) else {"value": meta_obj}])
+
+    _scan_records("README.md", [{"text": card_markdown}])
+
+    return {
+        "has_findings": bool(total_pii or total_reasoning_blocks),
+        "total_pii_findings": total_pii,
+        "rows_with_pii": rows_with_pii,
+        "pii_counts": pii_counts,
+        "encrypted_reasoning_blocks": total_reasoning_blocks,
+        "rows_with_encrypted_reasoning": rows_with_reasoning,
+        "flagged_files": flagged_files,
+    }
+
+
 def push_dataset_to_hub(
     path: str | Path,
     repo_id: str,
@@ -807,14 +913,17 @@ def push_dataset_to_hub(
     license_id: str = "apache-2.0",
     token: str | None = None,
     dry_run: bool = False,
+    allow_pii: bool = False,
     quality: Mapping[str, Any] | None = None,
     source_info: Mapping[str, Any] | str | None = None,
 ) -> dict[str, Any]:
     """Validate a dataset, render its Hugging Face dataset card, and push it to the Hub.
 
     Defaults to ``private=True`` and refuses to push to an already-public repository unless
-    ``private=False`` is explicitly requested. When ``dry_run=True``, validates locally and
-    renders the card without making any network requests.
+    ``private=False`` is explicitly requested. Refuses upload loudly if PII/secrets or opaque
+    encrypted reasoning blocks remain in any data file, companion metadata, or dataset card
+    unless ``allow_pii=True`` is explicitly passed. When ``dry_run=True``, validates locally
+    and renders the card without making any network requests.
     """
     clean_repo = _validate_dataset_repo_id(repo_id)
     info = _inspect_dataset_path(path)
@@ -827,12 +936,47 @@ def push_dataset_to_hub(
         source_info=source_info,
     )
 
+    privacy_scan = _scan_dataset_upload_privacy(info, card)
+    if privacy_scan["has_findings"] and not allow_pii:
+        details: list[str] = []
+        if privacy_scan["total_pii_findings"]:
+            cats = ", ".join(
+                f"{k}={v}" for k, v in sorted(privacy_scan["pii_counts"].items())
+            )
+            details.append(
+                f"{privacy_scan['total_pii_findings']} PII/secret finding(s) across "
+                f"{privacy_scan['rows_with_pii']} row(s)"
+                + (f" ({cats})" if cats else "")
+            )
+        if privacy_scan["encrypted_reasoning_blocks"]:
+            details.append(
+                f"{privacy_scan['encrypted_reasoning_blocks']} opaque encrypted reasoning block(s) "
+                f"across {privacy_scan['rows_with_encrypted_reasoning']} row(s)"
+            )
+        first_data = (info.get("data_files") or [info["path"]])[0]
+        raise ActuatorRefusal(
+            f"Refusing to push {info['path']} to {clean_repo}: detected {'; '.join(details)} "
+            f"in {', '.join(privacy_scan['flagged_files'])}. "
+            f"Scrub first with: actuator data validate {first_data} --scrub-pii "
+            f"--strip-reasoning-blobs --out <clean_file> "
+            f"(or pass --allow-pii only if publishing intentionally). Nothing was uploaded.",
+            code="refused",
+            facts={
+                "repo_id": clean_repo,
+                "flagged_files": privacy_scan["flagged_files"],
+                "total_pii_findings": privacy_scan["total_pii_findings"],
+                "pii_counts": privacy_scan["pii_counts"],
+                "encrypted_reasoning_blocks": privacy_scan["encrypted_reasoning_blocks"],
+            },
+        )
+
     if dry_run:
         return {
             "dry_run": True,
             "repo_id": clean_repo,
             "repo_type": "dataset",
             "private": bool(private),
+            "allow_pii": bool(allow_pii),
             "license": license_id,
             "rows": int(info["rows"]),
             "shape": str(info["shape"]),
@@ -840,6 +984,7 @@ def push_dataset_to_hub(
             "files": list(info["files"]),
             "card": card,
             "quality": q,
+            "privacy_scan": privacy_scan,
             "url": f"https://huggingface.co/datasets/{clean_repo}",
         }
 

@@ -7,9 +7,13 @@ PyTorch imports at top level.
 
 from __future__ import annotations
 
+import copy
 import hashlib
+import math
 import random
 import re
+import statistics
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -18,14 +22,18 @@ from actuator.eval.providers import mask_pii_and_secrets
 __all__ = [
     "DEFAULT_MAX_CHARS",
     "DEFAULT_NEAR_DUP_THRESHOLD",
+    "ENCRYPTED_REASONING_BLOCK_TYPES",
+    "ENCRYPTED_REASONING_KEYS",
     "PII_CATEGORIES",
     "check_cross_split_overlap",
     "check_structure",
     "curate_dataset",
     "deduplicate_near_duplicates",
+    "detect_encrypted_reasoning_blocks",
     "quality_report",
     "scan_dataset_pii",
     "scrub_dataset_pii",
+    "strip_encrypted_reasoning_blocks",
 ]
 
 DEFAULT_MAX_CHARS = 32_000
@@ -54,6 +62,181 @@ _PROVIDER_KEY_MAP = {
 _SKIP_TEXT_KEYS = frozenset({"role", "type", "provenance"})
 _MERSENNE_61 = (1 << 61) - 1
 _WORD_RE = re.compile(r"\w+")
+
+# Encrypted reasoning block keys and block types observed across OpenAI, Anthropic,
+# Google Gemini, and agent trace logs (arXiv:2608.09867).
+ENCRYPTED_REASONING_KEYS: frozenset[str] = frozenset(
+    {
+        "encrypted_content",
+        "thoughtSignature",
+        "thought_signature",
+        "redacted_thinking",
+        "encrypted_reasoning",
+        "reasoning_signature",
+    }
+)
+ENCRYPTED_REASONING_BLOCK_TYPES: frozenset[str] = frozenset(
+    {
+        "redacted_thinking",
+        "encrypted_reasoning",
+    }
+)
+_REASONING_CONTEXT_TYPES: frozenset[str] = frozenset(
+    {
+        "thinking",
+        "redacted_thinking",
+        "reasoning",
+        "thought",
+        "encrypted_reasoning",
+    }
+)
+_REASONING_CONTEXT_KEYS: frozenset[str] = frozenset(
+    {
+        "thinking",
+        "reasoning",
+        "reasoning_content",
+        "thought",
+        "encrypted_content",
+        "redacted_thinking",
+    }
+)
+_OPAQUE_TOKEN_RE = re.compile(r"^[A-Za-z0-9+/=_\-]{24,}$")
+_INLINE_REDACTED_TAG_RE = re.compile(
+    r"<redacted_thinking\b[^>]*>[\s\S]*?</redacted_thinking>", re.IGNORECASE
+)
+
+
+def _is_signature_encrypted_blob(parent: Mapping[str, Any], value: Any) -> bool:
+    """Return True when a ``signature`` field belongs to a thinking/reasoning block or
+    looks like an opaque provider reasoning signature token."""
+    if not isinstance(value, str) or not value.strip():
+        return False
+    block_type = str(parent.get("type") or "").strip().lower()
+    if block_type in _REASONING_CONTEXT_TYPES:
+        return True
+    if any(k in parent for k in _REASONING_CONTEXT_KEYS):
+        return True
+    cleaned = value.strip()
+    return len(cleaned) >= 32 and bool(_OPAQUE_TOKEN_RE.match(cleaned))
+
+
+def _is_encrypted_reasoning_block_dict(obj: Mapping[str, Any]) -> bool:
+    """Return True when a content block dict itself is an opaque encrypted reasoning block."""
+    block_type = str(obj.get("type") or "").strip().lower()
+    if block_type in ENCRYPTED_REASONING_BLOCK_TYPES:
+        return True
+    return block_type == "reasoning" and obj.get("encrypted_content") not in (None, "", [], {})
+
+
+def detect_encrypted_reasoning_blocks(obj: Any, *, _path: str = "$") -> list[dict[str, Any]]:
+    """Recursively find opaque encrypted reasoning blobs inside a JSON-like record.
+
+    Returns a list of findings ``{"path", "key", "block_type", "length"}`` without
+    including the raw secret or opaque blob content.
+    """
+    findings: list[dict[str, Any]] = []
+    if isinstance(obj, str):
+        for idx, match in enumerate(_INLINE_REDACTED_TAG_RE.finditer(obj)):
+            findings.append(
+                {
+                    "path": f"{_path}[inline:{idx}]",
+                    "key": "redacted_thinking",
+                    "block_type": "inline_tag",
+                    "length": len(match.group(0)),
+                }
+            )
+        return findings
+    if isinstance(obj, (list, tuple)):
+        for idx, item in enumerate(obj):
+            findings.extend(detect_encrypted_reasoning_blocks(item, _path=f"{_path}[{idx}]"))
+        return findings
+    if isinstance(obj, Mapping):
+        if _is_encrypted_reasoning_block_dict(obj):
+            block_type = str(obj.get("type") or "encrypted_reasoning")
+            raw_len = sum(
+                len(str(v))
+                for k, v in obj.items()
+                if k in ENCRYPTED_REASONING_KEYS or k in ("data", "signature", "content")
+            )
+            findings.append(
+                {
+                    "path": _path,
+                    "key": block_type,
+                    "block_type": block_type,
+                    "length": raw_len,
+                }
+            )
+            return findings
+        for key, value in obj.items():
+            key_str = str(key)
+            child_path = f"{_path}.{key_str}"
+            if isinstance(key, str):
+                findings.extend(
+                    detect_encrypted_reasoning_blocks(key, _path=f"{_path}[key:{key_str}]")
+                )
+            if key_str in ENCRYPTED_REASONING_KEYS and value not in (None, "", [], {}):
+                findings.append(
+                    {
+                        "path": child_path,
+                        "key": key_str,
+                        "block_type": str(obj.get("type") or "field"),
+                        "length": len(str(value)),
+                    }
+                )
+                continue
+            if key_str == "signature" and _is_signature_encrypted_blob(obj, value):
+                findings.append(
+                    {
+                        "path": child_path,
+                        "key": "signature",
+                        "block_type": str(obj.get("type") or "signature"),
+                        "length": len(str(value)),
+                    }
+                )
+                continue
+            findings.extend(detect_encrypted_reasoning_blocks(value, _path=child_path))
+    return findings
+
+
+def strip_encrypted_reasoning_blocks(obj: Any) -> tuple[Any, int]:
+    """Return a deep-cleaned copy of ``obj`` with opaque encrypted reasoning blocks and
+    fields stripped, plus the exact count of stripped blocks/fields. Never mutates input."""
+    if isinstance(obj, str):
+        cleaned, count = _INLINE_REDACTED_TAG_RE.subn("", obj)
+        return (cleaned.strip() if count else obj), count
+    if isinstance(obj, (list, tuple)):
+        out_items: list[Any] = []
+        total = 0
+        for item in obj:
+            if isinstance(item, Mapping) and _is_encrypted_reasoning_block_dict(item):
+                total += 1
+                continue
+            cleaned_item, item_count = strip_encrypted_reasoning_blocks(item)
+            total += item_count
+            out_items.append(cleaned_item)
+        return (tuple(out_items) if isinstance(obj, tuple) else out_items), total
+    if isinstance(obj, Mapping):
+        if _is_encrypted_reasoning_block_dict(obj):
+            return {}, 1
+        out_dict: dict[str, Any] = {}
+        total = 0
+        for key, value in obj.items():
+            key_str = str(key)
+            if key_str in ENCRYPTED_REASONING_KEYS and value not in (None, "", [], {}):
+                total += 1
+                continue
+            if key_str == "signature" and _is_signature_encrypted_blob(obj, value):
+                total += 1
+                continue
+            cleaned_key = key
+            if isinstance(key, str):
+                cleaned_key, key_count = strip_encrypted_reasoning_blocks(key)
+                total += key_count
+            cleaned_val, val_count = strip_encrypted_reasoning_blocks(value)
+            total += val_count
+            out_dict[cleaned_key] = cleaned_val
+        return out_dict, total
+    return copy.deepcopy(obj), 0
 
 
 def _extract_strings(value: Any, *, skip_keys: frozenset[str] = _SKIP_TEXT_KEYS) -> list[str]:
@@ -606,22 +789,119 @@ def check_cross_split_overlap(
     }
 
 
+def _scan_encrypted_reasoning(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    sample_limit: int = 10,
+) -> dict[str, Any]:
+    """Scan every row for opaque encrypted reasoning blocks."""
+    total_blocks = 0
+    affected_rows = 0
+    affected_indices: list[int] = []
+    for idx, row in enumerate(rows):
+        findings = detect_encrypted_reasoning_blocks(row)
+        if findings:
+            affected_rows += 1
+            total_blocks += len(findings)
+            if len(affected_indices) < sample_limit:
+                affected_indices.append(idx)
+    return {
+        "total_rows": len(rows),
+        "affected_rows": affected_rows,
+        "total_blocks": total_blocks,
+        "affected_row_indices": affected_indices,
+        "stripped": False,
+    }
+
+
+def _compute_group_stats(
+    rows: Sequence[Mapping[str, Any]],
+    group_by: str,
+) -> tuple[dict[str, int], dict[str, Any]]:
+    """Compute normalized group counts and distribution stats; refuse if column is missing."""
+    from actuator.data.rows import DataRefusal
+
+    all_cols = list(dict.fromkeys(k for r in rows for k in r))
+    if group_by not in all_cols:
+        raise DataRefusal(
+            f"--group-by {group_by!r}: column not found in dataset "
+            f"(available columns: {', '.join(all_cols)})"
+        )
+    counts_by_group: Counter[str] = Counter()
+    missing_rows = 0
+    for r in rows:
+        val = r.get(group_by)
+        if (
+            val is None
+            or (isinstance(val, str) and not val.strip())
+            or (isinstance(val, float) and math.isnan(val))
+        ):
+            missing_rows += 1
+        else:
+            gkey = val.strip() if isinstance(val, str) else str(val)
+            counts_by_group[gkey] += 1
+    sizes = sorted(counts_by_group.values())
+    dist = {
+        "column": group_by,
+        "unique_groups": len(counts_by_group),
+        "missing_rows": missing_rows,
+        "min_rows_per_group": sizes[0] if sizes else 0,
+        "median_rows_per_group": round(statistics.median(sizes)) if sizes else 0,
+        "max_rows_per_group": sizes[-1] if sizes else 0,
+        "top_groups": [{"group": g, "rows": c} for g, c in counts_by_group.most_common(10)],
+    }
+    return dict(counts_by_group), dist
+
+
 def curate_dataset(
     rows: Sequence[Mapping[str, Any]],
     *,
     eval_rows: Sequence[Mapping[str, Any]] | None = None,
     dedupe: bool = False,
     scrub_pii: bool = False,
+    strip_reasoning_blobs: bool = False,
+    group_by: str | None = None,
     near_dup_threshold: float = DEFAULT_NEAR_DUP_THRESHOLD,
     max_chars: int = DEFAULT_MAX_CHARS,
     check_near_duplicates: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Run all quality checks and optionally apply PII scrubbing and near-duplicate removal.
+    """Run all quality checks and optionally apply PII scrubbing, encrypted-reasoning stripping,
+    and near-duplicate removal.
 
     Returns ``(curated_rows, report)`` where ``report`` is fully JSON-serializable and never
     contains raw secret values.
     """
     working: list[dict[str, Any]] = [dict(r) for r in rows]
+
+    group_counts: dict[str, int] | None = None
+    group_dist: dict[str, Any] | None = None
+    if group_by is not None:
+        group_counts, group_dist = _compute_group_stats(working, group_by)
+
+    if strip_reasoning_blobs:
+        stripped_rows: list[dict[str, Any]] = []
+        affected_rows = 0
+        affected_indices: list[int] = []
+        total_blocks = 0
+        for idx, row in enumerate(working):
+            cleaned, n_stripped = strip_encrypted_reasoning_blocks(row)
+            stripped_rows.append(cleaned if isinstance(cleaned, dict) else {"value": cleaned})
+            if n_stripped:
+                affected_rows += 1
+                total_blocks += n_stripped
+                if len(affected_indices) < 10:
+                    affected_indices.append(idx)
+        working = stripped_rows
+        encrypted_reasoning: dict[str, Any] = {
+            "total_rows": len(rows),
+            "affected_rows": affected_rows,
+            "total_blocks": total_blocks,
+            "affected_row_indices": affected_indices,
+            "stripped": True,
+        }
+    else:
+        encrypted_reasoning = _scan_encrypted_reasoning(working)
+
     structure = check_structure(working, max_chars=max_chars)
 
     if scrub_pii:
@@ -629,6 +909,8 @@ def curate_dataset(
     else:
         pii = scan_dataset_pii(working)
         pii["scrubbed"] = False
+    pii["rows_with_encrypted_reasoning"] = encrypted_reasoning["affected_rows"]
+    pii["encrypted_reasoning_blocks"] = encrypted_reasoning["total_blocks"]
 
     if dedupe or check_near_duplicates:
         kept, removed_count, pairs = deduplicate_near_duplicates(
@@ -659,15 +941,33 @@ def curate_dataset(
     )
 
     pii_clean = pii["total_findings"] == 0 or bool(scrub_pii)
+    reasoning_clean = encrypted_reasoning["total_blocks"] == 0 or bool(strip_reasoning_blobs)
     overlap_clean = True if overlap is None else bool(overlap["clean"])
+    group_clean = True if group_dist is None else (group_dist["missing_rows"] == 0)
     report: dict[str, Any] = {
         "total_rows": len(rows),
         "final_rows": len(working),
         "structure": structure,
         "pii": pii,
+        "encrypted_reasoning": encrypted_reasoning,
         "near_duplicates": near_dup_info,
         "cross_split_overlap": overlap,
-        "ok": structure["issue_rows"] == 0 and pii_clean and overlap_clean,
+        **(
+            {
+                "group_by": group_by,
+                "group_counts": group_counts,
+                "group_distribution": group_dist,
+            }
+            if group_by is not None
+            else {}
+        ),
+        "ok": (
+            structure["issue_rows"] == 0
+            and pii_clean
+            and reasoning_clean
+            and overlap_clean
+            and group_clean
+        ),
     }
     return working, report
 
@@ -678,6 +978,8 @@ def quality_report(
     eval_rows: Sequence[Mapping[str, Any]] | None = None,
     dedupe: bool = False,
     scrub_pii: bool = False,
+    strip_reasoning_blobs: bool = False,
+    group_by: str | None = None,
     near_dup_threshold: float = DEFAULT_NEAR_DUP_THRESHOLD,
     max_chars: int = DEFAULT_MAX_CHARS,
     check_near_duplicates: bool = True,
@@ -688,6 +990,8 @@ def quality_report(
         eval_rows=eval_rows,
         dedupe=dedupe,
         scrub_pii=scrub_pii,
+        strip_reasoning_blobs=strip_reasoning_blobs,
+        group_by=group_by,
         near_dup_threshold=near_dup_threshold,
         max_chars=max_chars,
         check_near_duplicates=check_near_duplicates,

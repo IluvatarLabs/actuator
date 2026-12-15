@@ -985,6 +985,32 @@ def _compat_advisory_lines(report: CompatReport) -> list[str]:
     return advisories
 
 
+def _step_uses_task_synth_placeholder(step: StepSpec) -> bool:
+    """Whether ``step`` declares the dynamic ``$task_synth`` dataset placeholder."""
+    if str(step.config.get("dataset") or "").strip() == "$task_synth":
+        return True
+    transform = (step.recipe or {}).get("transform") if isinstance(step.recipe, Mapping) else None
+    if isinstance(transform, Mapping):
+        for key in ("dataset", "environment"):
+            if str(transform.get(key) or "").strip() == "$task_synth":
+                return True
+    return False
+
+
+def _validate_task_synth_placeholders(recipe: PipelineRecipe) -> None:
+    """Refuse ``dataset: '$task_synth'`` when no earlier enabled ``task_synth`` step produces it."""
+    seen_task_synth = False
+    for step in recipe.enabled_steps():
+        if step.kind == "task_synth":
+            seen_task_synth = True
+            continue
+        if _step_uses_task_synth_placeholder(step) and not seen_task_synth:
+            raise FlowError(
+                f"Step {step.id!r} ({step.kind}) references dataset='$task_synth', which requires "
+                "an earlier enabled task_synth step in the pipeline. Nothing was run."
+            )
+
+
 def _check_compat_and_refuse(
     recipe: ApplianceRecipe | PipelineRecipe,
     *,
@@ -1021,6 +1047,7 @@ def _compile_pipeline_step_recipe(
     init_adapter_path: Path | str | None = None,
     run_id_override: str | None = None,
     vllm_lora_name_override: str | None = None,
+    synthesized_tasks_dir: Path | None = None,
 ) -> ApplianceRecipe:
     """Compile one training/co-op step inside ``pipeline`` into a validated ``ApplianceRecipe``."""
     body = pipeline.compile_step_recipe(step, parent_out=parent_out)
@@ -1075,9 +1102,31 @@ def _compile_pipeline_step_recipe(
 
     transform = dict(body.get("transform") or {})
     transform.setdefault("acl_scope", pipeline.effective_acl_scope(step))
+    if synthesized_tasks_dir is not None:
+        resolved_synth = (
+            f"harbor:{synthesized_tasks_dir}"
+            if transform.get("kind") == "grpo"
+            else f"local:{synthesized_tasks_dir}"
+        )
+        if (
+            transform.get("kind") == "grpo"
+            and str(transform.get("dataset") or "").strip() == "$task_synth"
+            and "environment" not in transform
+        ):
+            transform.pop("dataset", None)
+            transform["environment"] = resolved_synth
+        for tr_key in ("dataset", "environment"):
+            if str(transform.get(tr_key) or "").strip() == "$task_synth":
+                transform[tr_key] = resolved_synth
     cfg_dataset = step.config.get("dataset")
     if cfg_dataset and "dataset" not in transform and "environment" not in transform:
         ds_str = str(cfg_dataset).strip()
+        if ds_str == "$task_synth" and synthesized_tasks_dir is not None:
+            ds_str = (
+                f"harbor:{synthesized_tasks_dir}"
+                if transform.get("kind") == "grpo"
+                else f"local:{synthesized_tasks_dir}"
+            )
         if transform.get("kind") == "grpo" and ds_str.startswith(MANAGED_ENV_PREFIXES):
             transform["environment"] = ds_str
         else:
@@ -1263,11 +1312,26 @@ def _refuse_before_spending_with_compat(
             raise hw_refusal
         # Known from the recipe alone, so before the compatibility check reads any task set.
         _refuse_unpinned_harnesses(recipe, list(recipe.enabled_steps()))
+        _validate_task_synth_placeholders(recipe)
         compat_report = _check_compat_and_refuse(recipe, has_reflection_lm=has_reflection_lm)
         parent_out = Path(recipe.report)
+        seen_task_synth = False
         for step in recipe.enabled_steps():
+            if step.kind == "task_synth":
+                seen_task_synth = True
+                continue
             if step.recipe and (step.kind in TRAINING_RECIPE_KINDS or step.kind == "coopt"):
-                step_recipe = _compile_pipeline_step_recipe(recipe, step, parent_out=parent_out)
+                placeholder_synth_dir = (
+                    Path("__task_synth__")
+                    if (seen_task_synth and _step_uses_task_synth_placeholder(step))
+                    else None
+                )
+                step_recipe = _compile_pipeline_step_recipe(
+                    recipe,
+                    step,
+                    parent_out=parent_out,
+                    synthesized_tasks_dir=placeholder_synth_dir,
+                )
                 refuse_before_spending(
                     step_recipe,
                     processes=processes,
@@ -1309,7 +1373,7 @@ def _refuse_before_spending_with_compat(
 
     transform = recipe.transform
     path = None
-    if transform.dataset is not None:
+    if transform.dataset is not None and transform.dataset != "local:__task_synth__":
         path = local_dataset_path(transform.dataset)
         if path is not None and path.is_file():
             _refuse_mismatched_rows(path, transform.dataset, transform.kind)
@@ -6570,20 +6634,20 @@ def _split_artifacts(run_dir: Path, dataset: str | None) -> list[Path]:
 
 
 def _resolve_pipeline_task_dirs(dataset: str) -> dict[str, Path]:
-    """Resolve a ``harbor:<path-or-hub-id>`` or local directory spec to ``{task_id: task_dir}``."""
+    """Resolve a ``harbor:<path-or-hub-id>``, ``local:<path>``, or local directory spec to ``{task_id: task_dir}``."""
     from actuator.adapters.trl.harbor_openenv import discover_harbor_tasks
 
     spec = str(dataset).strip()
     if not spec:
         raise FlowError("Harbor task dataset specification must be non-empty.")
-    raw = spec.removeprefix("harbor:").strip()
+    raw = spec.removeprefix("harbor:").removeprefix("local:").strip()
     local = Path(raw).expanduser()
     if local.is_dir():
         found = discover_harbor_tasks(local)
         if not found:
             raise FlowError(f"No Harbor tasks (containing task.toml) found under {local}.")
         return {p.name: p for p in found}
-    if looks_like_local_dataset_path(raw):
+    if spec.startswith("local:") or looks_like_local_dataset_path(raw):
         raise FlowError(f"Harbor task directory does not exist: {local.resolve()}.")
 
     try:
@@ -7396,6 +7460,9 @@ def _build_pipeline_receipt(
                     bucket.append(path)
 
     for res in step_results:
+        if res.kind == "task_synth" and res.receipt_path is not None:
+            _add_if_inside(baseline_artifacts, res.receipt_path)
+            _add_if_inside(gate_artifacts, res.receipt_path)
         if res.artifact_path is None:
             continue
         if res.kind in ("verifier_hygiene", "qualify"):
@@ -7525,8 +7592,8 @@ def _build_pipeline_receipt(
     dataset_label: str | None = None
     env_label: str | None = None
     for s in pipeline.enabled_steps():
-        if dataset_label is None and s.config.get("dataset"):
-            raw_ds = str(s.config["dataset"]).strip()
+        if dataset_label is None and (s.config.get("dataset") or s.config.get("traces")):
+            raw_ds = str(s.config.get("dataset") or s.config.get("traces")).strip()
             if raw_ds.startswith(("harbor:", "vf:", "env:")):
                 env_label = env_label or raw_ds
             else:
@@ -7681,6 +7748,14 @@ def _execute_coopt_step(
             leg_slug = _LORA_NAME_RE.sub("-", str(step_id or "leg")).strip("-")[:20] or "leg"
             leg_digest = hashlib.sha256(f"{loaded.run.id}:{step_id}".encode()).hexdigest()[:6]
             leg_lora_name = f"actuator-{harness_slug}-{leg_slug}-{leg_digest}"
+            raw_target_ds = str(target.dataset or "").strip()
+            synth_dir_for_leg: Path | None = None
+            if raw_target_ds.startswith("local:"):
+                synth_dir_for_leg = Path(raw_target_ds.removeprefix("local:").strip())
+            elif raw_target_ds.startswith("harbor:"):
+                cand = Path(raw_target_ds.removeprefix("harbor:").strip())
+                if cand.is_dir():
+                    synth_dir_for_leg = cand
             phase_recipe = _compile_pipeline_step_recipe(
                 loaded,
                 step,
@@ -7690,6 +7765,7 @@ def _execute_coopt_step(
                 init_adapter_path=str(init_adapter_dir) if init_adapter_dir is not None else None,
                 run_id_override=f"{loaded.run.id}-{step_id}",
                 vllm_lora_name_override=leg_lora_name,
+                synthesized_tasks_dir=synth_dir_for_leg,
             )
             phase_recipe = phase_recipe.model_copy(
                 update={
@@ -8193,14 +8269,33 @@ def _pipeline_training_effort(
     from actuator.harness.contracts import harness_training_reasoning_effort
 
     found: dict[str, str | None] = {}
+    seen_task_synth = False
     for step in enabled_steps:
+        if step.kind == "task_synth":
+            seen_task_synth = True
+            continue
         # The steps refuse_before_spending already compiled (each with its own recipe).
         if not step.recipe:
             continue
+        placeholder_synth_dir = (
+            Path("__task_synth__")
+            if (seen_task_synth and _step_uses_task_synth_placeholder(step))
+            else None
+        )
         if step.kind == "coopt":
-            compiled = _compile_pipeline_step_recipe(loaded, step, parent_out=run_dir)
+            compiled = _compile_pipeline_step_recipe(
+                loaded,
+                step,
+                parent_out=run_dir,
+                synthesized_tasks_dir=placeholder_synth_dir,
+            )
         elif step.kind in TRAINING_RECIPE_KINDS:
-            compiled = _compile_pipeline_step_recipe(loaded, step, parent_out=run_dir)
+            compiled = _compile_pipeline_step_recipe(
+                loaded,
+                step,
+                parent_out=run_dir,
+                synthesized_tasks_dir=placeholder_synth_dir,
+            )
             if not (
                 compiled.transform.kind == "grpo"
                 and (compiled.transform.harness or compiled.transform.harnesses)
@@ -8278,7 +8373,7 @@ def run_pipeline_recipe(
 ) -> PipelineResult:
     """Execute a multi-step :class:`~actuator.recipes.stages.PipelineRecipe` in order.
 
-    Runs every enabled step (``verifier_hygiene``, ``qualify``, training blocks
+    Runs every enabled step (``task_synth``, ``verifier_hygiene``, ``qualify``, training blocks
     compiled via :meth:`PipelineRecipe.compile_step_recipe`, ``harness_refine``,
     ``coopt``, ``lora_soup``, ``super_adapter``, ``eval_harness``, ``bundle``,
     and standard merge/eval/export steps), promotes ``delivery_step()`` outputs
@@ -8308,6 +8403,11 @@ def run_pipeline_recipe(
     if not dry_run and runs_agent_tasks(loaded) and rollout_runner is None:
         needs_live_containers = any(
             (s.kind == "verifier_hygiene" and hygiene_runner is None)
+            or (
+                s.kind == "task_synth"
+                and str(s.config.get("verify_mode", "static")).strip().lower() == "docker"
+                and hygiene_runner is None
+            )
             or s.kind in ("qualify", "harness_refine", "coopt", "eval_harness")
             or (
                 s.kind in ("lora_soup", "super_adapter")
@@ -8657,6 +8757,7 @@ def run_pipeline_recipe(
             if emit_phase:
                 _phase(run_dir, res.kind, "done")
 
+        synthesized_tasks_dir: Path | None = None
         hygiene_report: Any | None = None
         split_obj: Any | None = None
         latest_adapter_path: Path | None = None
@@ -8679,6 +8780,22 @@ def run_pipeline_recipe(
             if dataset_spec not in task_dirs_cache:
                 task_dirs_cache[dataset_spec] = _resolve_pipeline_task_dirs(dataset_spec)
             return task_dirs_cache[dataset_spec]
+
+        def _resolve_step_dataset_spec(raw_spec: Any, *, fallback: str = "") -> str:
+            text = str(raw_spec or "").strip()
+            if text == "$task_synth":
+                if synthesized_tasks_dir is None:
+                    raise FlowError(
+                        "dataset='$task_synth' requires a prior task_synth step to have completed."
+                    )
+                return f"local:{synthesized_tasks_dir}"
+            if text:
+                return text
+            if fallback:
+                return fallback
+            if synthesized_tasks_dir is not None:
+                return f"local:{synthesized_tasks_dir}"
+            return ""
 
         def _resolve_input(step: StepSpec, key: str, expected_artifact: str | None = None) -> Any:
             ref = step.inputs.get(key)
@@ -8859,10 +8976,121 @@ def run_pipeline_recipe(
             _record_step_running(step_idx, step, step_dir)
             _say(verbose, f"step {step.id} ({step.kind}) starting")
 
+            if step.kind == "task_synth":
+                from actuator.harness.task_synth import synthesize_tasks
+
+                raw_traces = step.config.get("traces") or step.config.get("dataset")
+                traces_spec = str(raw_traces or "").strip()
+                if not traces_spec:
+                    raise FlowError(
+                        f"Step {step.id!r} (task_synth) requires config.traces (or config.dataset)."
+                    )
+                step_out = (
+                    Path(str(step.config["out_dir"])).expanduser()
+                    if step.config.get("out_dir")
+                    else step_dir
+                )
+                raw_families = step.config.get("families")
+                if raw_families is None:
+                    families: tuple[str, ...] = ("repair", "build", "extend")
+                elif isinstance(raw_families, str):
+                    cleaned_fam = raw_families.strip().lower()
+                    families = (
+                        ("repair", "build", "extend")
+                        if cleaned_fam == "all"
+                        else tuple(f.strip() for f in raw_families.split(",") if f.strip())
+                    )
+                elif isinstance(raw_families, Sequence):
+                    families = tuple(str(f).strip() for f in raw_families if str(f).strip())
+                else:
+                    raise FlowError(
+                        f"Step {step.id!r} (task_synth) config.families must be a string or list."
+                    )
+                verify_mode = (
+                    str(step.config.get("verify_mode", "static"))
+                    .strip()
+                    .lower()
+                    .replace("-", "_")
+                )
+                raw_max_tasks = step.config.get("max_tasks")
+                report = synthesize_tasks(
+                    traces_spec,
+                    step_out,
+                    families=families,
+                    verify_mode=verify_mode,
+                    min_mutant_kill_rate=float(step.config.get("min_mutant_kill_rate", 0.5)),
+                    base_image=str(step.config.get("base_image", "python:3.12-slim")),
+                    max_tasks=int(raw_max_tasks) if raw_max_tasks is not None else None,
+                    require_atif_scan=bool(step.config.get("require_atif_scan", False)),
+                    enable_atif_scan=bool(step.config.get("enable_atif_scan", True)),
+                    runner=hygiene_runner if verify_mode == "docker" else None,
+                    allow_task_env=tuple(step.config.get("allow_task_env") or ()),
+                    verifier_timeout_sec=float(step.config.get("verifier_timeout_sec", 60.0)),
+                    agent_timeout_sec=float(step.config.get("agent_timeout_sec", 300.0)),
+                    max_mutants=int(step.config.get("max_mutants", 12)),
+                )
+                synthesized_tasks_dir = Path(report.tasks_dir)
+                manifest_path = Path(report.manifest_path)
+                artifacts[(step.id, "synthesized_tasks")] = synthesized_tasks_dir
+                objects[(step.id, "synthesized_tasks")] = report
+                has_downstream_consumer = any(
+                    _step_uses_task_synth_placeholder(rem)
+                    or (
+                        rem.kind in ("verifier_hygiene", "qualify")
+                        and not str(rem.config.get("dataset") or "").strip()
+                    )
+                    or any(
+                        isinstance(ref, StageArtifactRef) and ref.from_step == step.id
+                        for ref in rem.inputs.values()
+                    )
+                    for rem in enabled_steps[step_idx + 1 :]
+                )
+                if len(report.passed_task_ids) == 0 and has_downstream_consumer:
+                    raise FlowError(
+                        f"Step {step.id!r} (task_synth) produced 0 verified tasks "
+                        f"(traces_read={report.traces_read}, traces_quarantined={report.traces_quarantined}, "
+                        f"candidates_built={report.candidates_built}, "
+                        f"quarantined_tasks={len(report.quarantined_tasks)}); "
+                        f"downstream steps depending on synthesized tasks cannot proceed. "
+                        f"Inspect {manifest_path}."
+                    )
+                elapsed = time.perf_counter() - step_t0
+                _record_step_done(
+                    step_idx,
+                    StepExecutionResult(
+                        step_id=step.id,
+                        kind=step.kind,
+                        status="ok",
+                        artifact_kind="synthesized_tasks",
+                        artifact_path=synthesized_tasks_dir,
+                        receipt_path=manifest_path,
+                        metrics={
+                            "traces_read": report.traces_read,
+                            "traces_quarantined": report.traces_quarantined,
+                            "candidates_built": report.candidates_built,
+                            "passed_count": len(report.passed_task_ids),
+                            "quarantined_count": len(report.quarantined_tasks),
+                            "verify_mode": report.verify_mode,
+                        },
+                        elapsed_s=elapsed,
+                    ),
+                    step_dir,
+                )
+                stage_records.append(
+                    StageRecord(
+                        step.id,
+                        "ok",
+                        elapsed,
+                        f"{len(report.passed_task_ids)} verified of {report.candidates_built} "
+                        f"candidate(s) from {report.traces_read} trace(s) ({report.verify_mode})",
+                    )
+                )
+                continue
+
             if step.kind == "verifier_hygiene":
                 from actuator.harness.hygiene import run_verifier_hygiene
 
-                dataset_spec = str(step.config.get("dataset") or "").strip()
+                dataset_spec = _resolve_step_dataset_spec(step.config.get("dataset"))
                 if not dataset_spec:
                     raise FlowError(f"Step {step.id!r} (verifier_hygiene) requires config.dataset.")
                 tdirs = _get_task_dirs(dataset_spec)
@@ -8876,6 +9104,7 @@ def run_pipeline_recipe(
                     min_timeout_sec=float(step.config.get("min_timeout_sec", 10.0)),
                     max_concurrent_containers=raw_conc,
                     use_cache=step.config.get("cache") is not False,
+                    include_alt_valid=bool(step.config.get("include_alt_valid", False)),
                 )
                 if report.unchecked:
                     # Missing is never zero: tasks this computer could not check are named,
@@ -8939,11 +9168,10 @@ def run_pipeline_recipe(
                 from actuator.harness.qualify import qualify_tasks
 
                 q_in = _resolve_input(step, "quarantine", "quarantine_report") or hygiene_report
-                dataset_spec = str(
-                    step.config.get("dataset")
-                    or (getattr(q_in, "dataset", None) if q_in is not None else "")
-                    or ""
-                ).strip()
+                q_fallback = str(getattr(q_in, "dataset", None) or "").strip() if q_in is not None else ""
+                dataset_spec = _resolve_step_dataset_spec(
+                    step.config.get("dataset"), fallback=q_fallback
+                )
                 if not dataset_spec:
                     raise FlowError(f"Step {step.id!r} (qualify) requires config.dataset.")
                 tdirs = _get_task_dirs(dataset_spec)
@@ -9160,6 +9388,7 @@ def run_pipeline_recipe(
                     task_ids=train_ids_for_step,
                     harness_patch_dir=patch_dir_for_step,
                     init_adapter_path=str(init_adapter_in) if init_adapter_in is not None else None,
+                    synthesized_tasks_dir=synthesized_tasks_dir,
                 )
                 if compiled_recipe.transform.kind == "grpo" and (
                     compiled_recipe.transform.harness or compiled_recipe.transform.harnesses
@@ -9457,9 +9686,23 @@ def run_pipeline_recipe(
                     reasoning_setting,
                 )
 
+                coopt_synth_dir = synthesized_tasks_dir
+                if coopt_synth_dir is None:
+                    raw_split_ds = str(split_in.dataset or "").strip()
+                    if raw_split_ds.startswith("local:"):
+                        coopt_synth_dir = Path(raw_split_ds.removeprefix("local:").strip())
+                    elif raw_split_ds.startswith("harbor:"):
+                        cand = Path(raw_split_ds.removeprefix("harbor:").strip())
+                        if cand.is_dir():
+                            coopt_synth_dir = cand
                 coopt_effort = (
                     harness_training_reasoning_effort(
-                        _compile_pipeline_step_recipe(loaded, step, parent_out=run_dir)
+                        _compile_pipeline_step_recipe(
+                            loaded,
+                            step,
+                            parent_out=run_dir,
+                            synthesized_tasks_dir=coopt_synth_dir,
+                        )
                     )
                     if step.recipe
                     else None
@@ -10208,7 +10451,7 @@ def run_pipeline_recipe(
                     continue
                 raise FlowError(
                     f"Step {step.id!r} (kind={step.kind!r}) requires standalone execution via its CLI command; "
-                    "use verifier_hygiene, qualify, training blocks, harness_refine, coopt, lora_soup, "
+                    "use task_synth, verifier_hygiene, qualify, training blocks, harness_refine, coopt, lora_soup, "
                     "super_adapter, eval_harness, or bundle inside a multi-step pipeline."
                 )
 

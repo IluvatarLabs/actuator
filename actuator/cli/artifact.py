@@ -1061,7 +1061,8 @@ def _export(args: Any) -> int:
             "--bundle / --harness-patch. Nothing was exported."
         )
 
-    candidate = Path(args.artifact)
+    is_hub = quantize.is_hub_repo_id(raw_artifact)
+    candidate = Path(raw_artifact).expanduser() if not is_hub else Path(raw_artifact)
     if want_bundle or want_patch:
         return _export_bundle_or_patch(
             args,
@@ -1069,39 +1070,6 @@ def _export(args: Any) -> int:
             format_name="harness_patch" if want_patch else "bundle",
         )
 
-    if _is_bundle_dir(candidate):
-        bundle_adapter = candidate / "adapter"
-        if (bundle_adapter / "adapter_config.json").is_file():
-            candidate = bundle_adapter
-        else:
-            raise ActuatorRefusal(
-                f"{candidate} is a harness patch bundle without model weights; export it with "
-                "--harness-patch or --bundle. Nothing was exported."
-            )
-    elif _is_harness_patch_dir(candidate):
-        raise ActuatorRefusal(
-            f"{candidate} is a harness_patch artifact (no model weights); export it with "
-            "--harness-patch or --bundle. Nothing was exported."
-        )
-
-    if (candidate / "receipt.json").is_file():  # a run's folder: the model it kept
-        found = quantize.kept_model(candidate)
-        if found is None:
-            info = inspect_run_artifact(candidate)
-            if info["kind"] in ("bundle", "harness_patch"):
-                flag = "--bundle" if info["kind"] == "bundle" else "--harness-patch"
-                raise ActuatorRefusal(
-                    f"The run in {candidate} produced a {info['kind']} artifact rather than "
-                    f"standalone model weights; export it with `actuator export {candidate} "
-                    f"{flag} --out <dir>`. Nothing was exported."
-                )
-            raise ActuatorRefusal(
-                f"The run in {candidate} kept no model to export (`actuator explain {candidate}` "
-                f"says how it ended). Nothing was exported."
-            )
-        candidate = found[0]
-    kept = quantize.run_adapter(candidate, export_anyway=args.export_anyway)
-    model = candidate if kept is not None else _model_dir(str(candidate), "the artifact")
     if args.ollama:
         quantize.refuse_without_ollama()
     out = Path(args.out)
@@ -1111,16 +1079,54 @@ def _export(args: Any) -> int:
             f"new one and never replaces a model. Pass a new --out."
         )
 
-    is_hub = quantize.is_hub_repo_id(raw_artifact)
-    candidate = Path(raw_artifact)
-    if not is_hub and (candidate / "receipt.json").is_file():  # a run's folder: the model it kept
-        found = quantize.kept_model(candidate)
-        if found is None:
+    if not is_hub:
+        if _is_bundle_dir(candidate):
+            bundle_adapter = candidate / "adapter"
+            if (bundle_adapter / "adapter_config.json").is_file():
+                candidate = bundle_adapter
+            else:
+                raise ActuatorRefusal(
+                    f"{candidate} is a harness patch bundle without model weights; export it with "
+                    "--harness-patch or --bundle. Nothing was exported."
+                )
+        elif _is_harness_patch_dir(candidate):
             raise ActuatorRefusal(
-                f"The run in {candidate} kept no model to export (`actuator explain {candidate}` "
-                f"says how it ended). Nothing was exported."
+                f"{candidate} is a harness_patch artifact (no model weights); export it with "
+                "--harness-patch or --bundle. Nothing was exported."
             )
-        candidate = found[0]
+
+        is_convert_dir = (
+            candidate.is_dir()
+            and not (candidate / "config.json").is_file()
+            and not (candidate / "adapter_config.json").is_file()
+            and (
+                (candidate / "convert_manifest.json").is_file()
+                or (candidate / "gates.json").is_file()
+            )
+        )
+        if (candidate / "receipt.json").is_file() or is_convert_dir:
+            found = quantize.kept_model(candidate)
+            if found is None:
+                if is_convert_dir:
+                    raise ActuatorRefusal(
+                        f"The conversion in {candidate} kept no model to export (expected "
+                        f"{candidate / 'model' / 'config.json'}). Nothing was exported."
+                    )
+                info = inspect_run_artifact(candidate)
+                if info["kind"] in ("bundle", "harness_patch"):
+                    flag = "--bundle" if info["kind"] == "bundle" else "--harness-patch"
+                    raise ActuatorRefusal(
+                        f"The run in {candidate} produced a {info['kind']} artifact rather than "
+                        f"standalone model weights; export it with `actuator export {candidate} "
+                        f"{flag} --out <dir>`. Nothing was exported."
+                    )
+                raise ActuatorRefusal(
+                    f"The run in {candidate} kept no model to export (`actuator explain {candidate}` "
+                    f"says how it ended). Nothing was exported."
+                )
+            if is_convert_dir and quantize._conversion_blocked(candidate):
+                quantize.refuse_held(candidate, found[0], export_anyway=args.export_anyway)
+            candidate = found[0]
 
     if is_hub or candidate.exists():
         _precheck_export_compat(args, raw_artifact if is_hub else str(candidate), cpu_moe=cpu_moe)
@@ -1216,7 +1222,7 @@ def _write(
     elif args.vllm:
         quantize.vllm_ready(model)
     elif args.mlx:
-        quantize.mlx_ready(model)
+        quantize.mlx_ready(model, export_anyway=bool(args.export_anyway))
     with _whole(run, kept_as, model, out) as whole:
         if out.exists():  # empty: the checkpoint directory takes its place
             out.rmdir()
@@ -1290,6 +1296,7 @@ def _write(
                 calibration_data=effective_cal_data,
                 calibration_mode=cal_mode,
                 calibration_mix=cal_mix,
+                export_anyway=bool(args.export_anyway),
             )
             bits = f", quantized to {args.q_bits} bits" if args.q_bits is not None else ""
             method_note = f" ({mlx_method})" if mlx_method != "convert" else ""

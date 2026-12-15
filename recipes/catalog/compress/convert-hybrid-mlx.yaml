@@ -1,0 +1,23 @@
+# Dense-to-hybrid Gated DeltaNet conversion (fixed 4-layer full-attention interval,
+# 4x smaller KV cache) -> native Apple Silicon 4-bit affine MLX export -> MLX quantized verdict.
+# Run on Apple Silicon with a held-out evaluation file (for full-budget conversion, convert on
+# a CUDA GPU first and export the converted checkpoint to MLX on your Mac):
+#   actuator run recipes/catalog/compress/convert-hybrid-mlx.yaml \
+#     --eval-data eval.jsonl --out runs/convert-hybrid-mlx
+name: convert-hybrid-mlx
+model: Qwen/Qwen3-1.7B
+calibration_data: null
+eval_data: null
+stages:
+  - kind: convert
+    preset: standard
+    full_attn_ratio: 0.25
+  - kind: export
+    runtime: mlx
+    mlx_method: convert
+    q_bits: 4
+    q_mode: affine
+  - kind: eval
+    eval: quantized
+    runtime: mlx
+    context: 2048

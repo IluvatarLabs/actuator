@@ -157,6 +157,7 @@ actuator export Qwen/Qwen3-4B --mlx --mlx-method awq --q-bits 4 --out runs/qwen3
 - `--q-mode`: `affine` *(default; `--q-bits 2|3|4|5|6|8`)*, `mxfp4` *(group 32, 4-bit)*, `nvfp4` *(group 16, 4-bit)*, `mxfp8` *(group 32, 8-bit)*.
 - `--quant-predicate` (`affine` mode): `mixed_2_6`, `mixed_3_4`, `mixed_3_6`, `mixed_4_6`.
 - `--dwq-cache-targets` *(default on; `--no-dwq-cache-targets` to disable)*: caches teacher logits to disk in Pass 1 and distills a pre-quantized student in Pass 2 so the 16-bit teacher and student never coexist in RAM.
+- **Converted hybrid models (`qwen3_5_text`):** `--mlx` natively exports fixed-interval converted hybrids (such as the default `--full-attn-ratio 0.25` 3:1 layout where every `k`-th layer keeps full attention). Custom non-interval `--full-attn-layers` layouts are refused up front because `mlx-lm` places full-attention layers strictly by `full_attention_interval`; export non-interval hybrids with `--gguf` or `--vllm` instead.
 
 ### Unmerged LoRA Adapter & Merged 16-Bit Checkpoint
 
@@ -317,7 +318,7 @@ actuator explain runs/qwen3-8b-abliterated/against-1 --plain
 
 ## 9. Convert a Model for Long Context (`actuator convert`)
 
-A dense transformer keeps a growing memory of everything it has read in a conversation, so a long one costs more and more memory. `actuator convert` rebuilds such a model with linear-attention layers whose memory stays one fixed size however long the conversation grows. For a 28-layer model such as Qwen3-1.7B, the default layout rebuilds 21 layers and keeps every fourth as it was, so its conversation cache is about 4× smaller. The result is a standard `Qwen3_5ForCausalLM` checkpoint that transformers, vLLM and llama.cpp load without extra code.
+A dense transformer keeps a growing memory of everything it has read in a conversation, so a long one costs more and more memory. `actuator convert` rebuilds such a model with linear-attention layers whose memory stays one fixed size however long the conversation grows. For a 28-layer model such as Qwen3-1.7B, the default layout rebuilds 21 layers and keeps every fourth as it was, so its conversation cache is about 4× smaller. The result is a standard `Qwen3_5ForCausalLM` checkpoint that transformers, vLLM, llama.cpp, and (for fixed-interval layouts) Apple Silicon `mlx-lm` load without extra code.
 
 The conversion follows published recipes rather than a method of our own: the attention-alignment and distillation steps of [RADLADS](https://arxiv.org/abs/2505.03005) with its 10% share of chat data, the frozen attention layers and embeddings that [GenDistill](https://arxiv.org/abs/2603.26556) and ["Stuck on A"](https://arxiv.org/abs/2608.02689) use, and for the larger budget GenDistill's closing chat stage. Two token budgets are built in:
 
@@ -370,15 +371,20 @@ actuator convert Qwen/Qwen3-1.7B --out runs/qwen3-1.7b-long-on-my-examples --dat
 actuator chat runs/qwen3-1.7b-long/model
 ```
 
-### Exporting a converted model
+### Exporting & Composing a Converted Model
 
-A converted model is meant to be trained, quantized and exported after converting, like any other. Once every check passed, export it as any other model (add `--ollama <name>` to add it to Ollama at the same time):
+A converted model is a composable block you can train (on CUDA with `engine: actuator` or `trl`), quantize, and export like any other. Once every check passes, export it to GGUF, vLLM, TorchAO, or Apple Silicon MLX (for fixed-interval layouts):
 
 ```bash
+# Export to GGUF (add --ollama <name> to add it to Ollama at the same time)
 actuator export runs/qwen3-1.7b-long/model --gguf --out runs/qwen3-1.7b-long/gguf
+
+# Export a fixed-interval converted hybrid to Apple Silicon 4-bit MLX
+actuator export runs/qwen3-1.7b-long/model --mlx --q-bits 4 --out runs/qwen3-1.7b-long/mlx
 ```
 
-**MLX is not offered for a converted model:** Apple's MLX cannot load this architecture yet.
+- **Apple Silicon MLX compatibility:** `--mlx` supports converted hybrids whose full-attention layers sit on a fixed interval (`(layer + 1) % k == 0`, including the default `--full-attn-ratio 0.25`). Non-interval custom `--full-attn-layers` layouts are refused cleanly with a remedy to use a fixed interval or export via `--gguf` / `--vllm`. Mac MLX training (`--engine mlx`) does not train `qwen3_5_text` hybrids yet; run post-conversion SFT/LoRA/DPO on CUDA.
+- **Composable pipelines & Python SDK:** Use `kind: convert` inside any linear `stages:` pipeline (see ready-to-run catalog recipes `compress/convert-hybrid-gguf` and `compress/convert-hybrid-mlx` in [Modular Compression & Quantization](compress.md)) or call `actuator.convert(...)` in Python (see [Python SDK](python-sdk.md)).
 
 ### An optional faster kernel
 

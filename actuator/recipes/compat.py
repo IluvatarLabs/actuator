@@ -80,9 +80,6 @@ def _schema_bool(value: Any) -> bool:
         return False
 
 
-if TYPE_CHECKING:
-    from actuator.recipes.sequence import PipelineRecipe, StageSpec
-
 __all__ = [
     "BLOCKS",
     "BLOCK_SPECS",
@@ -127,6 +124,7 @@ __all__ = [
     "resolve_stage_order",
     "validate_block",
     "validate_export_compatibility",
+    "validate_pipeline",
     "validate_recipe_compatibility",
     "validate_sequence",
     "validate_transform_chain",
@@ -273,6 +271,24 @@ _FUSED_QKV_MODEL_TYPES: frozenset[str] = frozenset(
     }
 )
 _MLA_MODEL_TYPES: frozenset[str] = frozenset({"deepseek_v2", "deepseek_v3", "glm4_moe_lite"})
+_HYBRID_MODEL_TYPE_TOKENS: tuple[str, ...] = (
+    "qwen3_5",
+    "qwen3_next",
+    "mamba",
+    "rwkv",
+    "jamba",
+    "zamba",
+    "bamba",
+    "nemotron_h",
+    "hybrid",
+    "falcon_h1",
+    "lfm2",
+    "granitemoehybrid",
+)
+_CONVERT_SUPPORTED_HIDDEN_ACTS: frozenset[str] = frozenset({"silu", "swiglu"})
+_POST_CONVERT_ONLY_STAGES: frozenset[str] = frozenset(
+    {"rotate", "prune", "export", "recover", "draft_head", "eval", "quant_search"}
+)
 _KEPT_MODEL_SUBDIRS: tuple[str, ...] = (
     "export-native",
     "export-adapter",
@@ -335,6 +351,18 @@ BLOCKS: dict[str, BlockContract] = {
         accepts=frozenset({"hf-16bit", "peft-adapter"}),
         emits="hf-16bit",
         invalidates_basis=False,
+        changes_expert_count=False,
+        requires_unblocked_gate=True,
+        allowed_hosts=_ALL_HOSTS,
+        min_sm=None,
+        allowed_kv_dtypes=frozenset(),
+        offline_safe=True,
+    ),
+    "convert": BlockContract(
+        name="convert",
+        accepts=frozenset({"hf-16bit"}),
+        emits="hf-16bit",
+        invalidates_basis=True,
         changes_expert_count=False,
         requires_unblocked_gate=True,
         allowed_hosts=_ALL_HOSTS,
@@ -762,6 +790,12 @@ class ModelTraits:
     offline_missing: bool = False
     offline_reason: str | None = None
     config_loaded: bool = False
+    num_hidden_layers: int | None = None
+    hidden_act: str | None = None
+    is_hybrid: bool = False
+    layer_types: tuple[str, ...] | None = None
+    full_attention_interval: int | None = None
+    non_interval_hybrid: bool = False
 
 
 def _is_offline() -> bool:
@@ -953,6 +987,84 @@ def _traits_from_config(
         any(a in GGUF_DROPS_OUTPUT for a in architectures) and tie_word_embeddings is False
     )
 
+    raw_num_layers = text.get("num_hidden_layers")
+    num_hidden_layers = (
+        int(raw_num_layers)
+        if isinstance(raw_num_layers, int)
+        and not isinstance(raw_num_layers, bool)
+        and raw_num_layers > 0
+        else None
+    )
+    raw_hidden_act = text.get("hidden_act")
+    hidden_act = (
+        str(raw_hidden_act).strip().lower()
+        if isinstance(raw_hidden_act, str) and raw_hidden_act.strip()
+        else None
+    )
+    raw_layer_types = text.get("layer_types")
+    has_layer_types = raw_layer_types is not None
+    layer_types_valid = (
+        isinstance(raw_layer_types, Sequence)
+        and not isinstance(raw_layer_types, (str, bytes))
+        and len(raw_layer_types) > 0
+        and all(isinstance(lt, str) for lt in raw_layer_types)
+    )
+    layer_types: tuple[str, ...] | None = (
+        tuple(raw_layer_types) if layer_types_valid else None
+    )
+    is_hybrid = any(tok in model_type_low for tok in _HYBRID_MODEL_TYPE_TOKENS) or (
+        layer_types is not None and any(lt != "full_attention" for lt in layer_types)
+    )
+    is_qwen_hybrid = model_type_low in {
+        "qwen3_5",
+        "qwen3_5_text",
+        "qwen3_5_moe",
+        "qwen3_5_moe_text",
+        "qwen3_next",
+    }
+    raw_interval = text.get("full_attention_interval")
+    raw_interval_invalid = raw_interval is not None and not (
+        isinstance(raw_interval, int) and not isinstance(raw_interval, bool) and raw_interval >= 1
+    )
+    if raw_interval is None:
+        effective_cfg_interval: int | None = 4 if is_qwen_hybrid else None
+    elif not raw_interval_invalid:
+        effective_cfg_interval = int(raw_interval)
+    else:
+        effective_cfg_interval = None
+    full_attention_interval: int | None = effective_cfg_interval
+    non_interval_hybrid = False
+    if is_hybrid:
+        if raw_interval_invalid:
+            non_interval_hybrid = True
+        elif has_layer_types:
+            if (
+                not layer_types_valid
+                or layer_types is None
+                or (num_hidden_layers is not None and len(layer_types) != num_hidden_layers)
+            ):
+                non_interval_hybrid = True
+            else:
+                from actuator.doors.convert import fixed_interval
+
+                computed_interval = fixed_interval(layer_types)
+                if (
+                    computed_interval is None
+                    or (
+                        effective_cfg_interval is not None
+                        and computed_interval != effective_cfg_interval
+                    )
+                    or (
+                        is_qwen_hybrid
+                        and not all(lt in ("full_attention", "linear_attention") for lt in layer_types)
+                    )
+                ):
+                    non_interval_hybrid = True
+                else:
+                    if full_attention_interval is None:
+                        full_attention_interval = computed_interval
+                    non_interval_hybrid = False
+
     return ModelTraits(
         source=source,
         artifact_kind=artifact_kind,
@@ -974,6 +1086,12 @@ def _traits_from_config(
         blocked_run_dir=blocked_run_dir,
         vocab_size=vocab_size,
         config_loaded=True,
+        num_hidden_layers=num_hidden_layers,
+        hidden_act=hidden_act,
+        is_hybrid=is_hybrid,
+        layer_types=layer_types,
+        full_attention_interval=full_attention_interval,
+        non_interval_hybrid=non_interval_hybrid,
     )
 
 
@@ -1055,6 +1173,12 @@ def inspect_model_traits(source: str | Path, *, allow_hub: bool = False) -> Mode
                 base_model=base_str,
                 adapter_task_type=task_type,
                 config_loaded=bool(base_traits and base_traits.config_loaded),
+                num_hidden_layers=base_traits.num_hidden_layers if base_traits else None,
+                hidden_act=base_traits.hidden_act if base_traits else None,
+                is_hybrid=base_traits.is_hybrid if base_traits else False,
+                layer_types=base_traits.layer_types if base_traits else None,
+                full_attention_interval=base_traits.full_attention_interval if base_traits else None,
+                non_interval_hybrid=base_traits.non_interval_hybrid if base_traits else False,
             )
 
         cfg = _read_json_dict(resolved / "config.json")
@@ -1396,6 +1520,12 @@ def validate_block(
         elif block == "surgery":
             remedy = "Run surgery on 16-bit HF weights before export."
             code = "surgery_on_quantized_weights"
+        elif block == "convert":
+            remedy = (
+                "Architecture conversion requires unquantized 16-bit Hugging Face weights "
+                "(BF16/FP16/FP32). Run `convert` before quantization or export."
+            )
+            code = "compat_conflict"
         elif block == "draft-head":
             remedy = (
                 "Provide a 16-bit Hugging Face model directory (not a .gguf file) as the "
@@ -1431,6 +1561,7 @@ def validate_block(
         "export-vllm",
         "export-mlx",
         "export-torchao",
+        "convert",
         "rotate",
         "prune",
         "draft-head",
@@ -1456,6 +1587,7 @@ def validate_block(
         "export-vllm",
         "export-mlx",
         "export-torchao",
+        "convert",
         "compress-search",
     }:
         issues.append(
@@ -1810,6 +1942,23 @@ def validate_block(
                 )
             )
         if uses_mlx:
+            if (traits.model_type or "").lower() == "qwen3_5_text":
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            "Apple Silicon MLX training (`engine: mlx`) does not yet support "
+                            "converted `qwen3_5_text` hybrid models."
+                        ),
+                        remedy=(
+                            "Train the converted hybrid model on a CUDA GPU with "
+                            "`engine: actuator` or `trl`, or export to MLX for inference instead."
+                        ),
+                        facts={"model_type": traits.model_type, "engine": engine or "mlx"},
+                    )
+                )
             if resolved_machine.kind != "mps" and not (
                 os_name == "darwin" and arch_name == "arm64"
             ):
@@ -2144,6 +2293,148 @@ def validate_block(
                             facts={"mode": "topic"},
                         )
                     )
+
+    elif block == "convert":
+        qcfg = traits.quantization_config
+        if qcfg is not None and traits.artifact_kind == "hf-16bit":
+            q_method = str(qcfg.get("quant_method") or "quantized").strip().lower()
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="compat_conflict",
+                    block=block,
+                    message=(
+                        f"Architecture conversion (`convert`) requires unquantized BF16/FP16/FP32 "
+                        f"weights, but {traits.source} is pre-quantized ({q_method})."
+                    ),
+                    remedy=(
+                        "Provide an unquantized 16-bit Hugging Face checkpoint; run `convert` "
+                        "before quantization or export."
+                    ),
+                    facts={"quant_method": q_method, "source": traits.source},
+                )
+            )
+        model_type_low = (traits.model_type or "").strip().lower()
+        is_hybrid_input = traits.is_hybrid or any(
+            tok in model_type_low for tok in _HYBRID_MODEL_TYPE_TOKENS
+        )
+        if is_hybrid_input:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="compat_conflict",
+                    block=block,
+                    message=(
+                        f"{traits.source} already uses a hybrid/SSM architecture "
+                        f"(model_type={traits.model_type!r}); `convert` applies to dense "
+                        "softmax transformers only."
+                    ),
+                    remedy="Remove the `convert` stage for models that are already hybrid or SSM.",
+                    facts={"model_type": traits.model_type, "is_hybrid": True},
+                )
+            )
+        if traits.is_moe:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="compat_conflict",
+                    block=block,
+                    message=(
+                        f"{traits.source} is a Mixture-of-Experts model; `convert` supports "
+                        "dense MLP transformers only."
+                    ),
+                    remedy="Use a dense transformer as input to `convert`, or omit the `convert` stage.",
+                    facts={"model_type": traits.model_type, "is_moe": True},
+                )
+            )
+        if (
+            traits.hidden_act is not None
+            and traits.hidden_act.lower() not in _CONVERT_SUPPORTED_HIDDEN_ACTS
+        ):
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="compat_conflict",
+                    block=block,
+                    message=(
+                        f"{traits.source} uses hidden_act={traits.hidden_act!r}; `convert` emits "
+                        "Qwen3_5ForCausalLM which requires SwiGLU/SiLU MLP layers."
+                    ),
+                    remedy=(
+                        "Use a SwiGLU/SiLU dense model (such as Qwen3, Qwen2.5, Llama 3, or "
+                        "Mistral) with `convert`."
+                    ),
+                    facts={"hidden_act": traits.hidden_act, "model_type": traits.model_type},
+                )
+            )
+        ratio_opt = opts.get("full_attn_ratio")
+        layers_opt = opts.get("full_attn_layers")
+        if ratio_opt is not None and layers_opt is not None:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="compat_conflict",
+                    block=block,
+                    message=(
+                        "`convert` cannot set both `full_attn_ratio` and `full_attn_layers` "
+                        "at the same time."
+                    ),
+                    remedy="Set either `full_attn_ratio` (default 0.25) or explicit `full_attn_layers`.",
+                    facts={
+                        "full_attn_ratio": ratio_opt,
+                        "full_attn_layers": list(layers_opt)
+                        if isinstance(layers_opt, Sequence) and not isinstance(layers_opt, str)
+                        else layers_opt,
+                    },
+                )
+            )
+        if (
+            layers_opt is not None
+            and traits.num_hidden_layers is not None
+            and isinstance(layers_opt, Sequence)
+            and not isinstance(layers_opt, str)
+        ):
+            bad_layers = [
+                int(idx)
+                for idx in layers_opt
+                if int(idx) < 0 or int(idx) >= traits.num_hidden_layers
+            ]
+            if bad_layers:
+                issues.append(
+                    CompatIssue(
+                        state="incompatible",
+                        code="compat_conflict",
+                        block=block,
+                        message=(
+                            f"`convert.full_attn_layers` contains out-of-range layer indices "
+                            f"{bad_layers} for a {traits.num_hidden_layers}-layer model "
+                            f"(valid: 0..{traits.num_hidden_layers - 1})."
+                        ),
+                        remedy=f"Choose layer indices in 0..{traits.num_hidden_layers - 1}.",
+                        facts={
+                            "bad_layers": bad_layers,
+                            "num_hidden_layers": traits.num_hidden_layers,
+                        },
+                    )
+                )
+        if resolved_machine.kind != "cuda":
+            issues.append(
+                CompatIssue(
+                    state="degraded",
+                    code="convert_non_cuda_host",
+                    block=block,
+                    message=(
+                        f"`convert` runs without CUDA linear-attention kernels on "
+                        f"{os_name}/{resolved_machine.kind}, so full-budget conversion will be "
+                        "substantially slower than on an NVIDIA CUDA GPU."
+                    ),
+                    remedy=(
+                        "Run full-budget conversion on a Linux NVIDIA CUDA GPU (with "
+                        "`actuator-train[cuda]`), or use a small token budget for local testing."
+                    ),
+                    facts={"host_os": os_name, "machine_kind": resolved_machine.kind},
+                )
+            )
 
     elif block == "rotate":
         rotations = tuple(str(r).lower() for r in (opts.get("rotations") or ("r1", "r2")))
@@ -2905,6 +3196,29 @@ def validate_block(
             )
 
     elif block == "export-mlx":
+        if traits.non_interval_hybrid:
+            issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="compat_conflict",
+                    block=block,
+                    message=(
+                        "Apple Silicon MLX (`export-mlx`) requires a fixed full-attention "
+                        "interval (`(layer + 1) % k == 0`), but this hybrid model uses "
+                        "non-interval full-attention layer placement."
+                    ),
+                    remedy=(
+                        "Use a fixed-interval layout in `convert` (default `full_attn_ratio: 0.25` "
+                        "or evenly spaced `full_attn_layers` such as `3,7,11,...`), or export "
+                        "to `gguf` or `vllm` instead."
+                    ),
+                    facts={
+                        "model_type": traits.model_type,
+                        "full_attention_interval": traits.full_attention_interval,
+                        "non_interval_hybrid": True,
+                    },
+                )
+            )
         mlx_method = str(opts.get("mlx_method") or "convert").strip().lower()
         q_mode = str(opts.get("q_mode") or "affine").strip().lower()
         q_bits = opts.get("q_bits")
@@ -3762,6 +4076,57 @@ def _train_emits_kind(stage: StageSpec) -> ArtifactKind:
     return "peft-adapter"
 
 
+def _simulate_convert_layout(
+    *,
+    num_layers: int | None,
+    full_attn_ratio: float | None,
+    full_attn_layers: Sequence[int] | None,
+) -> tuple[int | None, bool, tuple[str, ...] | None]:
+    """Compute simulated ``(full_attention_interval, non_interval_hybrid, layer_types)`` after ``convert``."""
+    from actuator.doors.convert import fixed_interval, select_full_attention_layers
+
+    explicit: tuple[int, ...] | None = None
+    if full_attn_layers is not None:
+        explicit = tuple(sorted({int(i) for i in full_attn_layers}))
+
+    if num_layers is not None and num_layers > 0:
+        if explicit is not None and any(i < 0 or i >= num_layers for i in explicit):
+            return None, True, None
+        ratio = 0.25 if full_attn_ratio is None else float(full_attn_ratio)
+        full_set = set(
+            select_full_attention_layers(
+                num_layers,
+                full_attn_ratio=ratio,
+                explicit_layers=explicit,
+            )
+        )
+        layer_types = tuple(
+            "full_attention" if i in full_set else "linear_attention" for i in range(num_layers)
+        )
+        interval = fixed_interval(layer_types)
+        return interval, interval is None, layer_types
+
+    if explicit is not None:
+        if not explicit:
+            return None, True, None
+        step = explicit[0] + 1
+        if step < 1:
+            return None, True, None
+        expected = tuple(step * (j + 1) - 1 for j in range(len(explicit)))
+        if expected == explicit:
+            return step, False, None
+        return None, True, None
+
+    ratio = 0.25 if full_attn_ratio is None else float(full_attn_ratio)
+    if ratio <= 0.0:
+        return None, True, None
+    inv = 1.0 / ratio
+    nearest = round(inv)
+    if nearest >= 1 and abs(inv - nearest) < 1e-6:
+        return int(nearest), False, None
+    return None, True, None
+
+
 def validate_sequence(
     recipe: PipelineRecipe,
     *,
@@ -3792,6 +4157,11 @@ def validate_sequence(
         s_cal = _canonical_data_ref(getattr(stage, "calibration_data", None))
         if s_cal:
             cal_refs.append((f"stages[{idx - 1}].calibration_data", s_cal))
+        if stage.kind == "convert":
+            for field_name in ("web_data", "chat_data"):
+                s_conv = _canonical_data_ref(getattr(stage, field_name, None))
+                if s_conv:
+                    cal_refs.append((f"stages[{idx - 1}].{field_name}", s_conv))
         s_eval = _canonical_data_ref(
             getattr(stage, "eval_data", None) or (getattr(stage, "data", None) if stage.kind == "eval" else None)
         )
@@ -3823,6 +4193,8 @@ def validate_sequence(
     has_prior_circuit_breaker = False
     has_prior_surgery = False
     has_prior_surgery_heal = False
+    has_prior_convert = False
+    post_convert_only_seen: list[str] = []
     has_initial_unseen = _local_run_has_unseen_split(recipe.model)
     active_calibration_data: str | None = recipe.calibration_data
     basis_rotated = False
@@ -3837,7 +4209,7 @@ def validate_sequence(
     )
     last_export_runtime: str | None = None
     last_export_kv_quant: str | None = None
-    weight_mutating_kinds = {"train", "merge", "surgery", "rotate", "prune", "export"}
+    weight_mutating_kinds = {"train", "merge", "surgery", "convert", "rotate", "prune", "export"}
 
     # Pre-scan for opposing behavioral objectives in one pipeline (advisory `degraded` warning,
     # NOT `incompatible` — reserve `incompatible` strictly for mechanical/artifact constraints).
@@ -3882,6 +4254,28 @@ def validate_sequence(
         opts = _stage_options(stage)
 
         # Enforce ordering invariants after draft_head and recover-eora.
+        if stage.kind == "convert" and post_convert_only_seen:
+            seen_list = ", ".join(dict.fromkeys(post_convert_only_seen))
+            all_issues.append(
+                CompatIssue(
+                    state="incompatible",
+                    code="compat_conflict",
+                    block="convert",
+                    message=(
+                        f"Stage {idx} (`convert`) cannot run after `{seen_list}`; "
+                        "architecture conversion must precede rotate, prune, export, "
+                        "recover, draft_head, eval, and quant_search."
+                    ),
+                    remedy=(
+                        f"Move `convert` before `{post_convert_only_seen[0]}` "
+                        "(only `merge`, `surgery`, or pre-conversion 16-bit `train` may precede `convert`)."
+                    ),
+                    facts={
+                        "stage_index": idx,
+                        "preceded_by": list(dict.fromkeys(post_convert_only_seen)),
+                    },
+                )
+            )
         if has_draft_head and stage.kind in weight_mutating_kinds:
             all_issues.append(
                 CompatIssue(
@@ -4090,6 +4484,19 @@ def validate_sequence(
                     facts={"stage_index": idx},
                 )
             )
+        if stage.kind in {"rotate", "export"} and has_prior_convert:
+            all_issues.append(
+                CompatIssue(
+                    state="ordered",
+                    code=f"ordered_convert_before_{stage.kind}",
+                    block=block,
+                    message=(
+                        f"Architecture conversion runs on 16-bit dense weights before `{stage.kind}`."
+                    ),
+                    remedy=f"Keep `convert` strictly before `{stage.kind}`.",
+                    facts={"stage_index": idx},
+                )
+            )
         if stage.kind == "recover" and current_traits.artifact_kind == "compressed-tensors" and has_reference_16bit:
             all_issues.append(
                 CompatIssue(
@@ -4175,6 +4582,34 @@ def validate_sequence(
             last_quantized_kind = None
             current_traits = ModelTraits(**{**current_traits.__dict__, "artifact_kind": "hf-16bit"})
             has_reference_16bit = True
+        elif stage.kind == "convert":
+            has_prior_convert = True
+            last_quantized_kind = None
+            sim_interval, sim_non_interval, sim_layer_types = _simulate_convert_layout(
+                num_layers=current_traits.num_hidden_layers,
+                full_attn_ratio=opts.get("full_attn_ratio"),
+                full_attn_layers=opts.get("full_attn_layers"),
+            )
+            current_traits = ModelTraits(
+                **{
+                    **current_traits.__dict__,
+                    "artifact_kind": "hf-16bit",
+                    "architectures": ("Qwen3_5ForCausalLM",),
+                    "model_type": "qwen3_5_text",
+                    "quantization_config": None,
+                    "is_moe": False,
+                    "is_mla": False,
+                    "is_fused_qkv": False,
+                    "gguf_drops_output": False,
+                    "num_nextn_predict_layers": 0,
+                    "is_hybrid": True,
+                    "layer_types": sim_layer_types,
+                    "full_attention_interval": sim_interval,
+                    "non_interval_hybrid": sim_non_interval,
+                    "config_loaded": True,
+                }
+            )
+            has_reference_16bit = True
         elif stage.kind == "rotate":
             last_quantized_kind = None
             basis_rotated = True
@@ -4230,7 +4665,13 @@ def validate_sequence(
             # Evaluation does not mutate the active artifact.
             pass
 
+        if stage.kind in _POST_CONVERT_ONLY_STAGES:
+            post_convert_only_seen.append(stage.kind)
+
     return CompatReport(state=_worst_state(all_issues), issues=tuple(all_issues))
+
+
+validate_pipeline = validate_sequence
 
 # ---------------------------------------------------------------------------
 # 8-stage recipe & GGUF structural compatibility validator
@@ -4591,7 +5032,16 @@ BLOCK_SPECS: dict[str, BlockSpec] = {
         True,
         "Merge a LoRA adapter into a standalone 16-bit Hugging Face checkpoint.",
     ),
-    # Stage 4: pre_ptq_structural (4a rotate -> 4b gguf_convert/imatrix -> 4c prune/slice)
+    # Stage 4: pre_ptq_structural (4a convert -> rotate -> 4b gguf_convert/imatrix -> 4c prune/slice)
+    "convert": _spec(
+        "convert",
+        "pre_ptq_structural",
+        "4a",
+        "hf_16bit",
+        "hf_16bit",
+        True,
+        "Dense-to-hybrid Gated DeltaNet architecture conversion (Qwen3_5ForCausalLM).",
+    ),
     "rotate": _spec(
         "rotate",
         "pre_ptq_structural",
@@ -4862,8 +5312,10 @@ _SUB_STAGE_RANK: dict[str, int] = {
     "8": 0,
 }
 
-# Within sub-stage 4c, MoE expert pruning precedes MLP width slicing / sub-block dropping.
+# Within sub-stage 4a, convert precedes rotate; within 4c, MoE expert pruning precedes MLP slicing.
 _FINE_RANK: dict[str, int] = {
+    "convert": -1,
+    "rotate": 0,
     "prune_experts": 0,
     "slice_mlp": 1,
     "drop_subblocks": 2,
@@ -5432,6 +5884,25 @@ def _check_chain_ordering(
                     )
                 )
 
+    for target in ("rotate", "imatrix", "gguf_convert", "prune_experts", "slice_mlp", "drop_subblocks", *sorted(_PTQ_BLOCKS), "trim_vocab", "patch_zero_rows", "draft_head"):
+        if _appears_after("convert", target):
+            specific_hit = True
+            findings.append(
+                CompatibilityFinding(
+                    state="ordered",
+                    blocks=("convert", target),
+                    code="convert_before_compression_and_ptq",
+                    message=(
+                        f"Architecture conversion (`convert`) must run on 16-bit dense weights "
+                        f"before {target}."
+                    ),
+                    remedy=f"Run blocks in canonical order: {' -> '.join(canonical)}.",
+                    stage_order=canonical,
+                    enforced_blocking=True,
+                )
+            )
+            break
+
     for target in ("imatrix", "gguf_convert", "prune_experts", "slice_mlp", "drop_subblocks", *sorted(_PTQ_BLOCKS)):
         if _appears_after("rotate", target):
             specific_hit = True
@@ -5644,11 +6115,11 @@ def validate_transform_chain(
                 )
             )
 
-    # 4. Directional surgery / conditioning / rotation / structural pre-PTQ cuts on pre-quantized input
+    # 4. Directional surgery / conditioning / conversion / rotation / structural pre-PTQ cuts on pre-quantized input
     is_quantized_input = bool(ctx.get("is_quantized_input") or traits.get("is_quantized"))
     if is_quantized_input:
         for blk in sorted(
-            block_set & (_SURGERY_BLOCKS | {"kl_condition", "rotate", "prune_experts", "slice_mlp"})
+            block_set & (_SURGERY_BLOCKS | {"kl_condition", "convert", "rotate", "prune_experts", "slice_mlp"})
         ):
             findings.append(
                 CompatibilityFinding(
@@ -5660,6 +6131,40 @@ def validate_transform_chain(
                         "or GGUF weights without severe distortion."
                     ),
                     remedy=f"Run {blk} on the 16-bit base or merged checkpoint first, then quantize afterward.",
+                )
+            )
+
+    if "convert" in block_set:
+        conv_arch = _arch_of(traits) or ""
+        if traits.get("is_hybrid") or any(tok in conv_arch for tok in _HYBRID_MODEL_TYPE_TOKENS):
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("convert",),
+                    code="convert_already_hybrid",
+                    message="Architecture conversion (`convert`) applies to dense softmax transformers only, not already-hybrid/SSM models.",
+                    remedy="Remove `convert` for models that already use hybrid/linear attention.",
+                )
+            )
+        if traits.get("is_moe"):
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("convert",),
+                    code="convert_requires_dense",
+                    message="Architecture conversion (`convert`) supports dense MLP transformers only, not Mixture-of-Experts models.",
+                    remedy="Use a dense transformer as input to `convert`, or omit `convert`.",
+                )
+            )
+        conv_act = traits.get("hidden_act")
+        if isinstance(conv_act, str) and conv_act.strip().lower() not in _CONVERT_SUPPORTED_HIDDEN_ACTS:
+            findings.append(
+                CompatibilityFinding(
+                    state="incompatible",
+                    blocks=("convert",),
+                    code="convert_requires_swiglu",
+                    message=f"Architecture conversion (`convert`) requires SwiGLU/SiLU MLP layers, got hidden_act={conv_act!r}.",
+                    remedy="Use a SwiGLU/SiLU dense model (such as Qwen3, Qwen2.5, Llama 3, or Mistral).",
                 )
             )
 

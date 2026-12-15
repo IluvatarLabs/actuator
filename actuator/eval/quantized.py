@@ -45,7 +45,12 @@ from pathlib import Path
 from typing import Any
 
 from actuator.actuators.export import inspect_artifact
-from actuator.actuators.quantize import refuse_dropped_output
+from actuator.actuators.quantize import (
+    _needs_no_mtp,
+    _strip_zero_qwen35_output_biases,
+    kept_model,
+    refuse_dropped_output,
+)
 from actuator.audit.evidence import digest_file, write_with_digest
 from actuator.errors import ActuatorRefusal, install_command
 
@@ -1205,6 +1210,20 @@ def _vocab_trim_coverage(
     }
 
 
+def _unwrap_reference_dir(path: Path) -> Path:
+    """Resolve a run, merge, abliterate, or ``actuator convert`` directory to its kept model
+    folder (matching :func:`actuator.eval.cli._resolve_artifact`)."""
+    if (
+        path.is_dir()
+        and not (path / "config.json").is_file()
+        and not (path / "adapter_config.json").is_file()
+    ):
+        found = kept_model(path)
+        if found is not None:
+            return found[0]
+    return path
+
+
 def judge_export(
     run_dir: str | Path | None,
     files: Sequence[str | Path],
@@ -1278,7 +1297,7 @@ def judge_export(
     out = Path(out_dir).absolute() if out_dir is not None else quantized[0].parent
     out.mkdir(parents=True, exist_ok=True)
     if reference_model is not None:
-        model = Path(reference_model).absolute()
+        model = _unwrap_reference_dir(Path(reference_model).expanduser().absolute())
     elif run_path is not None:
         model = run_path / "export-native"
     else:
@@ -1348,23 +1367,31 @@ def judge_export(
         if base is None:
             assert model is not None and converter is not None
             base = Path(work) / "16-bit.gguf"
-            made = f"{converter.name} --outtype auto (deleted after judging)"
+            use_no_mtp = _needs_no_mtp(model)
+            made = (
+                f"{converter.name} --outtype auto"
+                f"{' --no-mtp' if use_no_mtp else ''} (deleted after judging)"
+            )
             if verbose:
                 print(f"  converting {model} to a 16-bit GGUF to judge against", flush=True)
+            convert_cmd = [
+                sys.executable,
+                "-B",
+                str(converter),
+                str(model),
+                "--outfile",
+                str(base),
+                "--outtype",
+                "auto",
+            ]
+            if use_no_mtp:
+                convert_cmd.append("--no-mtp")
             _run(
-                [
-                    sys.executable,
-                    "-B",
-                    str(converter),
-                    str(model),
-                    "--outfile",
-                    str(base),
-                    "--outtype",
-                    "auto",
-                ],
+                convert_cmd,
                 log,
                 started,
             )
+            _strip_zero_qwen35_output_biases(base)
         elif vocab_trim is not None:
             orig_v = vocab_trim.get("original_vocab_size")
             new_v = vocab_trim.get("trimmed_vocab_size")
@@ -3137,6 +3164,7 @@ def judge_artifact(
         raise ActuatorRefusal(f"{_NOT_COMPARED}: quantized artifact not found at {q_path}.")
     if not ref_path.exists():
         raise ActuatorRefusal(f"{_NOT_COMPARED}: reference model not found at {ref_path}.")
+    ref_path = _unwrap_reference_dir(ref_path)
 
     chosen_runtime = str(runtime).strip().lower()
     if chosen_runtime == "auto":

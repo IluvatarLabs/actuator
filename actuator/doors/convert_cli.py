@@ -437,7 +437,7 @@ def _leak_check(args: argparse.Namespace, data: str | None) -> None:
         if (
             spec is not None
             and not spec.startswith("hf:")
-            and Path(spec).resolve() == Path(data).resolve()
+            and Path(spec).expanduser().resolve() == Path(data).expanduser().resolve()
         ):
             raise ActuatorRefusal(
                 f"convert: --data is the paired verdict's held-out rows, and {flag} names the same "

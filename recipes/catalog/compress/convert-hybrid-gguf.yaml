@@ -1,0 +1,25 @@
+# Dense-to-hybrid Gated DeltaNet conversion (4x smaller KV cache) -> dynamic GGUF (max_kld: 0.05)
+# -> long-context quantized verdict.
+# Run on a CUDA GPU with disjoint calibration and held-out evaluation files:
+#   actuator run recipes/catalog/compress/convert-hybrid-gguf.yaml \
+#     --data cal.jsonl --eval-data eval.jsonl --out runs/convert-hybrid-gguf
+name: convert-hybrid-gguf
+model: Qwen/Qwen3-1.7B
+calibration_data: null
+eval_data: null
+stages:
+  - kind: convert
+    preset: standard
+    full_attn_ratio: 0.25
+  - kind: export
+    runtime: gguf
+    max_kld: 0.05
+    context: 32768
+    kv_quant: q8_0
+    imatrix: true
+    calibration_mode: assistant-dense
+  - kind: eval
+    eval: quantized,long-context
+    runtime: gguf
+    kv_quant: q8_0
+    context: 32768

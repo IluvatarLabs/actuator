@@ -195,6 +195,36 @@ actuator compress search Qwen/Qwen3-8B \
 - **FP8 Training Speed (`--fp8-training tensorwise|rowwise`):** Accelerates linear layers on NVIDIA SM89+ GPUs using `torchao` FP8 compute (`tensorwise` for fastest throughput, `rowwise` for higher accuracy). Distinct from QAT and requires 16-bit base weights (cannot combine with `--qat-scheme` or 4-bit quantization).
 - **Self-Distillation (`--goal distill --distill-teacher self`):** Distills from a frozen 16-bit copy of the base model itself, pairing cleanly with recovery QAT (`--qat-scheme ste-1.58` / `ste-2bit` / `nvfp4`).
 
+### Composable Architecture Conversion (`kind: convert`)
+
+Dense-to-hybrid Gated DeltaNet conversion (`actuator convert`) snaps directly into any linear `stages:` pipeline as `kind: convert` (emitting a 16-bit `Qwen3_5ForCausalLM` checkpoint with `model_type: qwen3_5_text` and running all three conversion checks before handing off downstream):
+
+```yaml
+name: convert-hybrid-gguf
+model: Qwen/Qwen3-1.7B
+stages:
+  - kind: convert
+    preset: standard
+    full_attn_ratio: 0.25
+  - kind: export
+    runtime: gguf
+    max_kld: 0.05
+    context: 32768
+    kv_quant: q8_0
+    imatrix: true
+    calibration_mode: assistant-dense
+  - kind: eval
+    eval: quantized,long-context
+    runtime: gguf
+    kv_quant: q8_0
+    context: 32768
+```
+
+- **Pre-load input checks:** `convert` requires an unquantized 16-bit dense SwiGLU/SiLU Hugging Face transformer. Pre-quantized checkpoints, GGUF/MLX/vLLM/TorchAO artifacts, unmerged LoRA adapters (unless preceded by `merge`), MoE models, already-hybrid/SSM models, and non-SwiGLU activations are refused before any GPU spend.
+- **Stage ordering:** `merge` and `surgery` may precede `convert`; `convert` must precede `rotate`, `prune`, `export`, `recover`, `draft_head`, `eval`, and `quant_search`. CUDA `train` (SFT/LoRA/DPO) may follow `convert`; Mac MLX training (`engine: mlx`) is refused on `qwen3_5_text`.
+- **Apple Silicon MLX export compatibility:** Downstream `export` with `runtime: mlx` is compatible when `convert` produces a fixed full-attention interval (`full_attn_ratio: 0.25` or evenly spaced `full_attn_layers`), and is refused up front with a clear remedy when `full_attn_layers` is non-interval.
+- **Checkpoints & resume:** If `convert` is interrupted mid-stage, `actuator resume` continues from the saved conversion checkpoint automatically; if conversion checks hold the model back, downstream export stages are blocked unless `--export-anyway` is passed.
+
 ---
 
 ## 5. Pre-Load Compatibility Checks & Catalog Recipes
@@ -208,7 +238,7 @@ actuator run compress/local-agent-8gb --model Qwen/Qwen3-8B --data cal.jsonl --e
 
 In Python, call `actuator.check_compatibility(...)` on a list of block names, a recipe/pipeline dict, or `format="gguf"` export kwargs.
 
-Nine preconfigured compression recipes ship in `recipes/catalog/compress/` (part of the 60-recipe catalog across 9 categories):
+Eleven preconfigured compression recipes ship in `recipes/catalog/compress/` (part of the 72-recipe catalog across 9 categories):
 
 | Recipe | Target | Summary |
 | --- | --- | --- |
@@ -221,6 +251,8 @@ Nine preconfigured compression recipes ship in `recipes/catalog/compress/` (part
 | `compress/moe-long-context-12gb` | 24 GB+ prune → 12 GB serve | `Qwen3-30B-A3B` REAP 25% MoE prune → 12 GB Dynamic GGUF (`262K` ctx, `q4_0` KV, `cpu_moe: auto`) → Long-Context Verdict (`32K`) |
 | `compress/blackwell-nvfp4-eagle3` | 24 GB+ Blackwell Linux CUDA | `Qwen3-8B` `NVFP4` QAT (`20`-step warmup) → vLLM `NVFP4` (`fp8` KV) → SpecForge EAGLE-3 Draft Head → vLLM Verdict |
 | `compress/speculative-speedup` | 24 GB+ Linux CUDA | `Qwen3-8B` zero-quantization SpecForge EAGLE-3 Draft Head + SGLang/vLLM/`llama-server` launch commands |
+| `compress/convert-hybrid-gguf` | 24 GB+ CUDA convert → 8 GB serve | `Qwen3-1.7B` Dense→Hybrid (`standard`, 4× smaller KV) → Dynamic GGUF (`max_kld: 0.05`, `32K` ctx, `q8_0` KV) → Long-Context Verdict |
+| `compress/convert-hybrid-mlx` | Apple Silicon Mac (CUDA convert recommended) | `Qwen3-1.7B` Dense→Hybrid (`standard`, fixed interval) → Native 4-Bit Affine MLX → Native MLX Verdict |
 
 ---
 

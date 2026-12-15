@@ -52,6 +52,7 @@ __all__ = [
     "compress_recover",
     "compress_rotate",
     "compress_search",
+    "convert",
     "detect_local_clis",
     "diff",
     "eval",
@@ -63,8 +64,10 @@ __all__ = [
     "run",
     "run_pipeline",
     "steer",
+    "synthesize_tasks",
     "train",
     "unpatch_chunked_moe_mlp",
+    "verify_synthesized_task",
 ]
 
 
@@ -1647,6 +1650,167 @@ def run_pipeline(
     )
 
 
+def convert(
+    model: str | Path,
+    *,
+    out: str | Path,
+    preset: str = "standard",
+    full_attn_ratio: float | None = None,
+    full_attn_layers: Sequence[int] | str | None = None,
+    stage2_mode: str = "full",
+    dtype: str = "bf16",
+    device: str | None = None,
+    stage1_tokens: int | str | None = None,
+    stage2_tokens: int | str | None = None,
+    chat_tokens: int | str | None = None,
+    web_data: str | Path | None = None,
+    chat_data: str | Path | None = None,
+    eval_data: str | Path | None = None,
+    chat_share: float = 0.10,
+    seed: int = 42,
+    skip_chat_check: bool = False,
+    skip_niah: bool = False,
+    skip_judge: bool = False,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Convert a dense transformer into a native ``Qwen3_5ForCausalLM`` hybrid (RADLADS).
+
+    Set ``dry_run=True`` to inspect the conversion plan and memory fit without loading weights.
+    """
+    from actuator.doors import convert_cli, data_file
+    from actuator.doors.convert import (
+        PRESETS,
+        ConvertConfig,
+        parse_tokens,
+        plan_conversion,
+    )
+    from actuator.errors import ActuatorRefusal
+
+    if preset not in PRESETS:
+        raise ActuatorRefusal(
+            f"convert: unknown preset {preset!r}; expected one of {sorted(PRESETS)}."
+        )
+    if full_attn_ratio is not None and full_attn_layers is not None:
+        raise ActuatorRefusal(
+            "convert: full_attn_ratio and full_attn_layers are mutually exclusive; pass one or neither."
+        )
+
+    parsed_layers: tuple[int, ...] | None
+    if full_attn_layers is None:
+        parsed_layers = None
+    elif isinstance(full_attn_layers, str):
+        parsed_layers = convert_cli._parse_int_csv(full_attn_layers, "full_attn_layers")
+    else:
+        items = list(full_attn_layers)
+        if not items:
+            raise ActuatorRefusal(
+                "convert: full_attn_layers must contain at least one non-negative integer."
+            )
+        parsed_list: list[int] = []
+        for idx in items:
+            if isinstance(idx, bool) or not isinstance(idx, int):
+                raise ActuatorRefusal(
+                    f"convert: full_attn_layers entries must be non-negative integers, got {idx!r}."
+                )
+            parsed_list.append(int(idx))
+        parsed_layers = tuple(parsed_list)
+    if parsed_layers is not None and any(idx < 0 for idx in parsed_layers):
+        raise ActuatorRefusal(
+            f"convert: every entry in full_attn_layers must be >= 0, got {list(parsed_layers)}."
+        )
+
+    preset_cfg = PRESETS[preset]
+    out_path = Path(out)
+    resolved_eval = data_file(str(eval_data) if eval_data is not None else None)
+    cfg = ConvertConfig(
+        model=str(model),
+        out=out_path,
+        preset=preset,
+        distill_data=str(web_data) if web_data is not None else None,
+        chat_data=str(chat_data) if chat_data is not None else None,
+        chat_share=chat_share,
+        data=resolved_eval,
+        full_attn_ratio=0.25 if full_attn_ratio is None else float(full_attn_ratio),
+        full_attn_layers=parsed_layers,
+        stage1_tokens=(
+            preset_cfg["stage1_tokens"]
+            if stage1_tokens is None
+            else parse_tokens(stage1_tokens, "stage1_tokens")
+        ),
+        stage1_seq_len=preset_cfg["stage1_seq_len"],
+        stage1_batch=preset_cfg["stage1_batch"],
+        stage2_tokens=(
+            preset_cfg["stage2_tokens"]
+            if stage2_tokens is None
+            else parse_tokens(stage2_tokens, "stage2_tokens")
+        ),
+        stage2_seq_len=preset_cfg["stage2_seq_len"],
+        stage2_batch=preset_cfg["stage2_batch"],
+        stage2_mode=stage2_mode,
+        chat_tokens=(
+            preset_cfg["chat_tokens"]
+            if chat_tokens is None
+            else parse_tokens(chat_tokens, "chat_tokens")
+        ),
+        chat_seq_len=preset_cfg["chat_seq_len"],
+        chat_batch=preset_cfg["chat_batch"],
+        dtype="bf16" if dtype == "auto" else dtype,
+        device=None if device in (None, "auto") else device,
+        seed=seed,
+    )
+    cfg.validate()
+
+    ns = argparse.Namespace(
+        model=str(model),
+        out=str(out_path),
+        resume=False,
+        distill_data=cfg.distill_data,
+        chat_data=cfg.chat_data,
+        skip_chat_check=skip_chat_check,
+        skip_niah=skip_niah,
+        skip_judge=skip_judge,
+    )
+    convert_cli._leak_check(ns, resolved_eval)
+
+    if dry_run:
+        return plan_conversion(cfg)
+
+    from actuator.cli._main import EXIT_BLOCKED, EXIT_OK
+
+    out_path, holds = convert_cli._out_dir(ns)
+    cfg.out = out_path
+    if holds == "finished":
+        gates = convert_cli._read(out_path / "gates.json")
+        if gates is not None:
+            manifest = convert_cli._read(out_path / "convert_manifest.json") or {}
+            model_dir = out_path / "model"
+            blocked = list(gates.get("blocked") or [])
+            return {
+                "out": str(out_path),
+                "model_dir": str(model_dir),
+                "exit_code": EXIT_BLOCKED if blocked else EXIT_OK,
+                "blocked": blocked,
+                "gates": gates,
+                "manifest": manifest,
+            }
+
+    with convert_cli._only_run(out_path):
+        if holds == "restart":
+            convert_cli._start_over(out_path)
+        rc = convert_cli._convert_and_check(ns, out_path, cfg, resolved_eval)
+    manifest = convert_cli._read(out_path / "convert_manifest.json") or {}
+    gates = convert_cli._read(out_path / "gates.json") or {}
+    model_dir = out_path / "model"
+    return {
+        "out": str(out_path),
+        "model_dir": str(model_dir),
+        "exit_code": rc,
+        "blocked": list(gates.get("blocked") or []),
+        "gates": gates,
+        "manifest": manifest,
+    }
+
+
 def merge(
     config: str | Path | None = None,
     *,
@@ -2153,6 +2317,10 @@ def __getattr__(name: str) -> Any:
         from actuator.recipes.stages import parse_pipeline_recipe
 
         return parse_pipeline_recipe
+    if name in ("synthesize_tasks", "verify_synthesized_task"):
+        from actuator.harness import task_synth
+
+        return getattr(task_synth, name)
     if name == "eval":
         return evaluate
     if name == "__version__":

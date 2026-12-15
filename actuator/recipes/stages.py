@@ -27,6 +27,7 @@ ArtifactKind = Literal[
     "harness_patch",
     "qualified_split",
     "quarantine_report",
+    "synthesized_tasks",
     "traces",
     "bundle",
     "verdict",
@@ -94,6 +95,7 @@ EXECUTABLE_BLOCK_KINDS: frozenset[str] = frozenset(
     {
         "verifier_hygiene",
         "qualify",
+        "task_synth",
         "sft",
         "dpo",
         "kto",
@@ -153,10 +155,11 @@ def _field(item: Any, key: str, default: Any = None) -> Any:
 
 def runs_agent_tasks(recipe: Any) -> bool:
     """Whether ``recipe`` starts agent-task containers: a pipeline (parsed, or its ``steps:``
-    mapping) with a task step (:data:`AGENT_TASK_STEP_KINDS`), an adapter mix tuned on tuning
-    tasks (``tune_weights_on_dev``) or a GRPO step trained in an agent harness (the step's,
-    its recipe's or the pipeline's ``harness``); a single-stage recipe (parsed or a mapping)
-    whose ``transform`` names a harness. Pure: nothing is imported or read."""
+    mapping) with a task step (:data:`AGENT_TASK_STEP_KINDS`), a ``task_synth`` step with
+    ``verify_mode: docker``, an adapter mix tuned on tuning tasks (``tune_weights_on_dev``) or a
+    GRPO step trained in an agent harness (the step's, its recipe's or the pipeline's
+    ``harness``); a single-stage recipe (parsed or a mapping) whose ``transform`` names a harness.
+    Pure: nothing is imported or read."""
     steps = _field(recipe, "steps")
     if steps is not None:
         top = _field(recipe, "harness")
@@ -170,6 +173,8 @@ def runs_agent_tasks(recipe: Any) -> bool:
             transform = body.get("transform") if isinstance(body, Mapping) else None
             transform = transform if isinstance(transform, Mapping) else {}
             if kind in AGENT_TASK_STEP_KINDS:
+                return True
+            if kind == "task_synth" and str(config.get("verify_mode", "")).strip().lower() == "docker":
                 return True
             if kind in ("lora_soup", "super_adapter") and config.get("tune_weights_on_dev") is True:
                 return True
@@ -257,10 +262,6 @@ UNSHIPPED_BLOCK_KINDS: dict[str, tuple[str, str]] = {
     "company_brain": (
         "upcoming release",
         "Use `documents` or `harbor:` sources with explicit `acl_scope`.",
-    ),
-    "task_synth": (
-        "upcoming release",
-        "Supply local Harbor task directories; automatic trace-to-task synthesis is planned.",
     ),
     "qat": (
         "stages_or_cli",
@@ -652,6 +653,7 @@ ALLOWED_STEP_CONFIG_KEYS: dict[str, frozenset[str]] = {
             "weight_eligible",
             "max_concurrent_containers",
             "cache",
+            "include_alt_valid",
         }
     ),
     "qualify": frozenset(
@@ -705,7 +707,28 @@ ALLOWED_STEP_CONFIG_KEYS: dict[str, frozenset[str]] = {
     ),
     "acl_filter": frozenset({"dataset", "weight_eligible", "source_acl_scope", "target_acl_scope"}),
     "company_brain": frozenset({"dataset", "weight_eligible", "source_acl_scope", "target_acl_scope"}),
-    "task_synth": frozenset({"dataset", "harness", "sandbox", "model", "weight_eligible"}),
+    "task_synth": frozenset(
+        {
+            "traces",
+            "dataset",
+            "out_dir",
+            "families",
+            "verify_mode",
+            "min_mutant_kill_rate",
+            "base_image",
+            "max_tasks",
+            "require_atif_scan",
+            "enable_atif_scan",
+            "allow_task_env",
+            "verifier_timeout_sec",
+            "agent_timeout_sec",
+            "max_mutants",
+            "harness",
+            "sandbox",
+            "model",
+            "weight_eligible",
+        }
+    ),
     "sft": _COMMON_TRAINING_CONFIG_KEYS | frozenset({"harness", "harnesses"}),
     "dpo": _COMMON_TRAINING_CONFIG_KEYS | frozenset({"harness", "harnesses"}),
     "kto": _COMMON_TRAINING_CONFIG_KEYS | frozenset({"harness", "harnesses"}),

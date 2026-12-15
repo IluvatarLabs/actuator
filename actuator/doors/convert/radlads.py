@@ -954,6 +954,9 @@ def build_hybrid_qwen35_from_dense(
 
     geom = _validate_source_config(src_model.config, cfg.model)
     src_layers, src_embed, src_norm, src_lm_head = _discover_dense_modules(src_model, cfg.model)
+    source_has_o_proj_bias = any(
+        getattr(layer.self_attn.o_proj, "bias", None) is not None for layer in src_layers
+    )
     if any(
         getattr(getattr(layer.self_attn, p), "bias", None) is not None
         for layer in src_layers
@@ -1071,6 +1074,7 @@ def build_hybrid_qwen35_from_dense(
         "linear_num_value_heads": int(dst_cfg.linear_num_value_heads),
         "linear_head_dim": int(dst_cfg.linear_key_head_dim),
         "decay_init": "fla GatedDeltaNet reference (fla/layers/gated_deltanet.py:151-168)",
+        "source_has_o_proj_bias": source_has_o_proj_bias,
     }
     return student, info
 
@@ -1116,6 +1120,7 @@ def _stage_scope(
     linear_idx: list[int],
     full_idx: list[int],
     kept_exact: bool = True,
+    freeze_o_proj_bias: bool = False,
 ) -> tuple[list[nn.Parameter], list[nn.Parameter]]:
     """``(mixer, main)`` trainable parameters of ``stage``; every other parameter is frozen.
 
@@ -1160,6 +1165,14 @@ def _stage_scope(
         skip = {id(embed)}
         if kept_exact:
             skip |= {id(p) for i in full_idx for p in layers[i].self_attn.parameters()}
+        elif freeze_o_proj_bias:
+            # Qwen2/Qwen2.5 have q/k/v biases but no o_proj bias. Transformers creates o_proj.bias
+            # whenever attention_bias=True, while llama.cpp's qwen35 loader rejects attn_output.bias.
+            # Keep synthetic o_proj.bias frozen at exact zero so GGUF export can omit it losslessly.
+            for i in full_idx:
+                ob = getattr(layers[i].self_attn.o_proj, "bias", None)
+                if ob is not None:
+                    skip.add(id(ob))
         if stage == "stage2" and not tied:
             skip.discard(id(embed))
         seen = {id(p) for p in mixer}
@@ -1303,6 +1316,7 @@ class _Run:
         self.elapsed: dict[str, float] = {}
         self.done_stages: set[str] = set()
         self.kept_exact = True  # kept attention layers are exact copies of the source's
+        self.freeze_o_proj_bias = False  # keep synthetic o_proj.bias at exact 0.0 for GGUF parity
         self.stage: str | None = None  # the stage being set up or trained
         self.at: tuple[str, int] | None = None  # the last step begun, for a refusal to name
         self.micro: dict[str, int] = {}  # sequences a pass, by stage
@@ -1579,7 +1593,15 @@ def _run_stage(
     accum = plan["batch"] // micro
     index = [p["stage"] for p in plan_all].index(stage)
 
-    mixer, main = _stage_scope(student, stage, cfg, linear_idx, full_idx, run.kept_exact)
+    mixer, main = _stage_scope(
+        student,
+        stage,
+        cfg,
+        linear_idx,
+        full_idx,
+        run.kept_exact,
+        freeze_o_proj_bias=run.freeze_o_proj_bias,
+    )
     if stage == "stage1":
         student.to("cpu")
         _set_dtypes(student, compute if device.type != "cpu" else torch.float32)
@@ -2103,6 +2125,7 @@ def run_radlads_conversion(cfg: ConvertConfig) -> dict[str, Any]:
 
     student, transfer_info = build_hybrid_qwen35_from_dense(teacher, cfg)
     run.kept_exact = bool(transfer_info["exact_step0_full_attn"])
+    run.freeze_o_proj_bias = not bool(transfer_info.get("source_has_o_proj_bias", False))
     run.micro = dict(micro)
     if resume is not None:
         sd = torch.load(run.ckpt_dir / "student.pt", map_location="cpu", weights_only=True)

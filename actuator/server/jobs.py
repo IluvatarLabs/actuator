@@ -1769,7 +1769,7 @@ def refuse_unequipped(kind: str, body: dict[str, Any], text: str | None) -> None
         # (`actuator convert` makes a kind mlx-lm has no model for).
         from actuator.actuators.quantize import mlx_ready
 
-        mlx_ready(body["artifact"])
+        mlx_ready(body["artifact"], export_anyway=bool(body.get("export_anyway")))
 
 
 _CONVERT_CHECK_WORDS = {

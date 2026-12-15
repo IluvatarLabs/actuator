@@ -46,6 +46,7 @@ package imports on a machine with no CUDA, triton or bitsandbytes.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -400,8 +401,41 @@ def _preference(trainer: Any) -> bool:
     return isinstance(trainer, (SFTTrainer, DPOTrainer))
 
 
+def _checkpoint_skip_context(trainer: Any, recipe: Any) -> dict[str, Any]:
+    """Derive safe checkpoint-skip settings and opt-out guards from ``trainer`` and ``recipe``."""
+    engine_args = getattr(recipe, "engine_args", None) or {}
+    skip_setting = engine_args.get("checkpoint_skip_layers", "auto")
+
+    env_ws = 1
+    try:
+        env_ws = max(1, int(os.environ.get("WORLD_SIZE", "1") or "1"))
+    except ValueError:
+        env_ws = 1
+    acc_ws = int(getattr(getattr(trainer, "accelerator", None), "num_processes", 1) or 1)
+    world_size = max(1, env_ws, acc_ws)
+
+    settings = getattr(recipe, "trainer_settings", None)
+    args = getattr(trainer, "args", None)
+    use_vllm = bool(getattr(settings, "use_vllm", False) or getattr(args, "use_vllm", False))
+    vllm_mode = getattr(settings, "vllm_mode", None) or getattr(args, "vllm_mode", None)
+    vllm_colocate = (vllm_mode == "colocate") or (
+        use_vllm and vllm_mode not in ("server", "async")
+    )
+    max_seq_len = (
+        getattr(settings, "max_length", None)
+        or getattr(args, "max_length", None)
+        or getattr(args, "max_seq_length", None)
+    )
+    return {
+        "checkpoint_skip_layers": skip_setting,
+        "world_size": world_size,
+        "vllm_colocate": vllm_colocate,
+        "max_seq_len": max_seq_len,
+    }
+
+
 def _install_part(
-    part: str, trainer: Any, reports: dict[str, dict[str, Any]]
+    part: str, trainer: Any, reports: dict[str, dict[str, Any]], recipe: Any = None
 ) -> dict[str, Any]:
     """One part's own ``install`` on the trainer's model (the PEFT model once TRL has applied the
     adapter, or the base model of a full-weight run), or on the trainer for ``lean_step`` and
@@ -463,11 +497,13 @@ def _install_part(
         from actuator.adapters.trl.fastpath import compile as compiling
 
         attending = reports["fast_attention"]
+        skip_ctx = _checkpoint_skip_context(trainer, recipe)
         return compiling.install(
             model,
             packed_rows=bool(getattr(trainer.data_collator, "padding_free", False)),
             packed_lengths=attending["active"] and attending.get("varlen_why_not") is None,
             liger_rotary=_liger_rotary(trainer) and not _preference(trainer),
+            **skip_ctx,
         )
     if part == "fused_loss":
         from actuator.adapters.trl.fastpath import loss
@@ -569,7 +605,11 @@ def install(trainer: Any, recipe: Any) -> dict[str, dict[str, Any]]:
             from actuator.adapters.trl.fastpath import nf4
 
             trainer.actuator_nf4_counts = dict(nf4.counts())
-        reports[part] = _checked(part, _install_part(part, trainer, reports))
+        elif part == "compile_layers":
+            from actuator.adapters.trl.fastpath import checkpoint
+
+            trainer.actuator_checkpoint_counts = dict(checkpoint.counts())
+        reports[part] = _checked(part, _install_part(part, trainer, reports, recipe))
     off = {}
     if reports["fused_lora"].get("mlp", 0) > 0:
         from actuator.adapters.trl.fastpath import lora

@@ -4,6 +4,26 @@ All notable changes to Actuator (`actuator-train` on PyPI; `import actuator`; `a
 
 ---
 
+## v0.3.4
+
+Actuator `0.3.4` ships the **Cloud & Docker Deploy Kit**, **Composable `actuator convert` Pipelines with Native Apple Silicon MLX Hybrid Export**, the **Operational Trace → Verified Harbor Task Synthesizer**, **Actuator University Scientific Rigor & Prompt-Distillation Upgrades**, and **Fastpath Steady-State Memory Hardening**, expanding the catalog to **72 production recipes across 9 categories**.
+
+### Cloud & Docker Deploy Kit
+- **Container & cloud deployment (`deploy/`, [docs/cloud.md](docs/cloud.md)):** Adds a lean CUDA `deploy/Dockerfile` + `deploy/entrypoint.sh` (Studio server on port `8765` with bearer-token auth + optional `PUBLIC_KEY` `sshd`), a RunPod Hub pod manifest (`deploy/runpod/hub.json` + walkthrough), a standalone Modal GPU runner with persistent `actuator-workspace` volume and Verdict output (`deploy/modal_actuator.py`), and a zero-setup Hugging Face Jobs `uv` script (`deploy/hf_jobs_train.py`).
+
+### Composable Long-Context Conversion (`actuator convert`) & Native MLX Hybrid Export
+- **Native Apple Silicon MLX hybrid export & evaluation:** Fixed-interval converted linear-attention hybrids now export and evaluate natively on Apple Silicon MLX (zero-copy `qwen3_5_text` → `qwen3_5` staging shim with shared interval validation across CLI, Studio, and compatibility checks; non-interval layer layouts remain cleanly refused).
+- **Composable pipeline stage & SDK (`kind: convert`, `actuator.convert`):** Adds `ConvertStage` as a first-class linear `PipelineRecipe` block with `gates_sha256` receipt verification and cross-directory resume protection, pre-load trait propagation, lazy Python SDK `actuator.convert(...)`, cross-architecture GGUF loader parity fixes for Qwen2/Qwen2.5/Llama-3 (`o_proj.bias` zero-freezing and lossless stripping), and two hybrid catalog recipes (`compress/convert-hybrid-gguf.yaml`, `compress/convert-hybrid-mlx.yaml`).
+
+### Operational Trace → Verified Harbor Task Synthesizer
+- **Trace-to-task synthesis (`actuator data synth-tasks`, `actuator.synthesize_tasks`, `kind: task_synth`):** Converts operational agent execution traces (Claude Code, Codex, `pi`, OpenCode, or ATIF `.json`/`.jsonl`) into self-contained single-container Harbor task bundles across `repair`, `build`, and `extend` families with safe `static` default verification (zero host code execution), optional `local_python`, and isolated Linux + Docker >= 28.0 four-control verification (`reference=1, noop=0, wrong=0, alt_valid=1`) with AST mutant and tautology checks. Includes Stage 0 `PipelineRecipe` integration, starter recipe `harness/trace-to-tasks-synth.yaml`, and sample fixture `examples/traces/repair-sample.jsonl`.
+
+### Actuator University, Data Curation & Fastpath Hardening
+- **University & data curation upgrades:** Expands Actuator University with the 3-guide Shrink & Certify compression track, 8 Life-Sciences guides (including the 8-Point Scientific Rigor Checklist), encrypted reasoning-block stripping, `--group-by` group-stratified splits, Verbalized Sampling, and in-memory-verified `chat_template` / `chat_template.jinja` baking for system-prompt distillation.
+- **Fastpath steady-state memory refresh:** Refreshes steady-state memory approval during sequence-spike checks so fastpath checkpoint-skipping stays safe across variable-length batches.
+
+---
+
 ## v0.3.3
 
 Actuator `0.3.3` brings **Modular RL, Self-Distillation, Open Environments & Safe MCP**, **Actuator University, the Data Curation Stack & Vibe Post-Training Studio**, **Modular Agent Harnesses & Alternating Co-Optimization**, and **Opt-In Auto-Retrieve Long-Context Episodic Memory**, expanding the catalog to **66 production recipes across 9 categories**.

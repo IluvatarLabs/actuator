@@ -190,7 +190,7 @@ actuator resume runs/my-first-run --out runs/my-first-run-cont
 
 ## Next Steps
 
-- Browse 60 production YAML configs in the [Recipes & YAML Guide](recipes.md).
+- Browse 72 production YAML configs in the [Recipes & YAML Guide](recipes.md).
 - Train reasoning and tool-using agents in the [Reinforcement Learning Guide](rl.md).
 - Improve an agent in Pi, OpenCode, Hermes or Codex (the model, the harness, or both — Linux + Docker 28+) in the [Agent Harnesses Guide](harness.md).
 - Ship to Ollama, LM Studio, vLLM, or Hugging Face in the [Export & Transform Guide](export.md).

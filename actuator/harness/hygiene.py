@@ -84,14 +84,18 @@ from actuator.harness.task_sets import task_internet_reason
 
 __all__ = [
     "CONTROL_NAMES",
+    "EXTENDED_CONTROL_NAMES",
     "SCORE_TOLERANCE",
     "audit_task_static",
     "default_max_concurrent_containers",
     "evaluate_control_scores",
     "run_verifier_hygiene",
+    "task_has_alt_valid",
+    "task_has_reference",
 ]
 
 CONTROL_NAMES: tuple[str, str, str] = ("reference", "noop", "wrong")
+EXTENDED_CONTROL_NAMES: tuple[str, str, str, str] = ("reference", "noop", "wrong", "alt_valid")
 
 ControlRunner = Callable[[Path, str], tuple[float | None, str | None]]
 
@@ -118,6 +122,7 @@ _CONTROL_IMPL: dict[str, str] = {
     "reference": "harbor-oracle",
     "noop": "harbor-nop",
     "wrong": "canary-" + hashlib.sha256(_WRONG_CANARY_SCRIPT.encode("utf-8")).hexdigest()[:16],
+    "alt_valid": "alt-solve-sh",
 }
 _MAX_DEFAULT_CONCURRENCY = 16
 _DEFAULT_TRIAL_MEMORY_MB = 2048
@@ -149,6 +154,7 @@ _CONTROL_LABELS: dict[str, str] = {
     "reference": "reference control",
     "noop": "noop control",
     "wrong": "wrong canary",
+    "alt_valid": "alternative valid solution",
 }
 _OVERLAY_NAME = "actuator-hardening-hygiene.json"  # cli.launch finds a killed run's by this name
 
@@ -248,6 +254,9 @@ def audit_task_static(
     solve_sh = root / "solution" / "solve.sh"
     if solve_sh.is_file():
         scripts_to_check.append(solve_sh)
+    alt_solve_sh = root / "solution" / "alt_solve.sh"
+    if alt_solve_sh.is_file():
+        scripts_to_check.append(alt_solve_sh)
     for script in scripts_to_check:
         issues.extend(_check_shell_portability(script, script.relative_to(root).as_posix()))
 
@@ -273,19 +282,26 @@ def evaluate_control_scores(
     noop_error: str | None = None,
     wrong_error: str | None = None,
     reference_available: bool = True,
+    alt_valid_score: float | None = None,
+    alt_valid_error: str | None = None,
+    alt_valid_available: bool = False,
     output_tails: Mapping[str, str] | None = None,
 ) -> tuple[bool, str]:
     """Evaluate control scores against strict pass/quarantine thresholds.
 
     With ``reference_available=False`` the reference control is skipped (the task ships no
-    reference solution); ``noop`` and ``wrong`` are still enforced. ``output_tails`` maps a
-    control name to the tail of its verifier output, appended to that control's failure.
+    reference solution); ``noop`` and ``wrong`` are still enforced. With
+    ``alt_valid_available=True``, the 4th control (``alt_valid``) is also required to score
+    ``>= 1.0 - SCORE_TOLERANCE``. ``output_tails`` maps a control name to the tail of its
+    verifier output, appended to that control's failure.
     """
-    controls = {
+    controls: dict[str, tuple[float | None, str | None]] = {
         "reference": (reference_score, ref_error),
         "noop": (noop_score, noop_error),
         "wrong": (wrong_score, wrong_error),
     }
+    if alt_valid_available:
+        controls["alt_valid"] = (alt_valid_score, alt_valid_error)
     failures: list[str] = []
     for control, (score, error) in controls.items():
         if control == "reference" and not reference_available:
@@ -305,9 +321,9 @@ def _control_failure(
         message = f"{label} error: {error}"
     elif score is None or not math.isfinite(score):
         message = f"{label} returned invalid score {score!r}"
-    elif control == "reference" and score < 1.0 - SCORE_TOLERANCE:
+    elif control in ("reference", "alt_valid") and score < 1.0 - SCORE_TOLERANCE:
         message = f"{label} scored {score:.4f} (expected >= 1.0)"
-    elif control != "reference" and score > SCORE_TOLERANCE:
+    elif control not in ("reference", "alt_valid") and score > SCORE_TOLERANCE:
         message = f"{label} scored {score:.4f} (expected <= 0.0)"
     else:
         return None
@@ -318,6 +334,11 @@ def _control_failure(
 def task_has_reference(task_dir: Path) -> bool:
     """Whether a Harbor task ships a reference solution (``solution/solve.sh``)."""
     return (Path(task_dir) / "solution" / "solve.sh").is_file()
+
+
+def task_has_alt_valid(task_dir: Path) -> bool:
+    """Whether a Harbor task ships an alternative valid solution (``solution/alt_solve.sh``)."""
+    return (Path(task_dir) / "solution" / "alt_solve.sh").is_file()
 
 
 def _run_async(coro: Any) -> Any:
@@ -348,8 +369,11 @@ def _extract_scalar_reward(verifier_result: Any) -> tuple[float | None, str | No
     return num, None
 
 
-def _controls_for(has_reference: bool) -> tuple[str, ...]:
-    return CONTROL_NAMES if has_reference else ("noop", "wrong")
+def _controls_for(has_reference: bool, *, has_alt_valid: bool = False) -> tuple[str, ...]:
+    base: tuple[str, ...] = CONTROL_NAMES if has_reference else ("noop", "wrong")
+    if has_alt_valid:
+        return (*base, "alt_valid")
+    return base
 
 
 def _load_task_cfg(task_dir: Path) -> Mapping[str, Any]:
@@ -515,7 +539,7 @@ def _task_image_identity(task_dir: Path) -> str | None:
 def _prepare_trial(
     task_dir: Path, control: str, staged: Path, trial_name: str, overlay: Path
 ) -> tuple[Any | None, str | None]:
-    """Build the Harbor ``TrialConfig`` for one control (``reference`` | ``noop`` | ``wrong``).
+    """Build the Harbor ``TrialConfig`` for one control (``reference`` | ``noop`` | ``wrong`` | ``alt_valid``).
 
     ``task_dir`` is the task's isolated copy (:func:`stage_isolated_task`); ``overlay`` is the
     batch's Compose overlay (container hardening and the shared network).
@@ -543,6 +567,19 @@ def _prepare_trial(
         sol_dir.mkdir(parents=True, exist_ok=True)
         solve_path = sol_dir / "solve.sh"
         solve_path.write_text(_WRONG_CANARY_SCRIPT, encoding="utf-8")
+        os.chmod(solve_path, 0o700)
+        effective_task_dir = dst
+        agent_name = "oracle"
+    elif control == "alt_valid":
+        if not task_has_alt_valid(effective_task_dir):
+            return None, "task has no alternative valid solution (solution/alt_solve.sh)"
+        dst = staged / "alt_valid" / trial_name / effective_task_dir.name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(effective_task_dir, dst, symlinks=False)
+        sol_dir = dst / "solution"
+        sol_dir.mkdir(parents=True, exist_ok=True)
+        solve_path = sol_dir / "solve.sh"
+        shutil.copyfile(sol_dir / "alt_solve.sh", solve_path)
         os.chmod(solve_path, 0o700)
         effective_task_dir = dst
         agent_name = "oracle"
@@ -815,11 +852,14 @@ def run_verifier_hygiene(
     min_timeout_sec: float = 10.0,
     max_concurrent_containers: int | None = None,
     use_cache: bool = True,
+    include_alt_valid: bool = False,
 ) -> HygieneReport:
     """Run static + control verifier hygiene across ``task_dirs`` and quarantine failures.
 
     Tasks without a reference solution run only the ``noop`` and ``wrong`` controls and
-    are listed in ``HygieneReport.reference_unavailable_ids``. A task is quarantined only on
+    are listed in ``HygieneReport.reference_unavailable_ids``. When ``include_alt_valid=True``
+    and a task ships ``solution/alt_solve.sh``, the 4th control (``alt_valid``) is also run
+    and required to score ``>= 1.0 - SCORE_TOLERANCE``. A task is quarantined only on
     evidence about the task (a control's score, its verifier's missing reward, or its own code
     running past its declared time); a control that failed on this computer (Docker, networks,
     image pulls, containers that would not start) leaves the task in ``unchecked``, neither
@@ -846,6 +886,7 @@ def run_verifier_hygiene(
         )
 
     has_reference = [task_has_reference(t) for t in tasks]
+    has_alt_valid = [bool(include_alt_valid and task_has_alt_valid(t)) for t in tasks]
     static_issues = [
         audit_task_static(t, allow_task_env=allow_task_env, min_timeout_sec=min_timeout_sec)
         for t in tasks
@@ -857,12 +898,14 @@ def run_verifier_hygiene(
     hits = 0
     if runner is not None:
         for idx in checkable:
-            for ctrl in _controls_for(has_reference[idx]):
+            for ctrl in _controls_for(has_reference[idx], has_alt_valid=has_alt_valid[idx]):
                 score, error = runner(tasks[idx], ctrl)
                 results[(idx, ctrl)] = ControlResult(score=score, error=error)
     else:
         native_jobs = [
-            (idx, ctrl) for idx in checkable for ctrl in _controls_for(has_reference[idx])
+            (idx, ctrl)
+            for idx in checkable
+            for ctrl in _controls_for(has_reference[idx], has_alt_valid=has_alt_valid[idx])
         ]
         if native_jobs:
             missing = None
@@ -888,6 +931,7 @@ def run_verifier_hygiene(
             )
 
     passed_ids: list[str] = []
+    passed_statuses: list[HygieneTaskStatus] = []
     quarantined: list[HygieneTaskStatus] = []
     unchecked: list[HygieneTaskStatus] = []
     reference_unavailable: list[str] = []
@@ -902,11 +946,15 @@ def run_verifier_hygiene(
                     passed=False,
                     reason="static audit failed: " + "; ".join(static_issues[idx]),
                     reference_available=has_reference[idx],
+                    alt_valid_available=has_alt_valid[idx],
                 )
             )
             continue
         not_run = ControlResult(score=None, error="the check did not run", infra=True)
-        res = {c: results.get((idx, c), not_run) for c in _controls_for(has_reference[idx])}
+        res = {
+            c: results.get((idx, c), not_run)
+            for c in _controls_for(has_reference[idx], has_alt_valid=has_alt_valid[idx])
+        }
         failures = [
             msg
             for c, r in res.items()
@@ -921,6 +969,8 @@ def run_verifier_hygiene(
             wrong_score=res["wrong"].score,
             reason="",
             reference_available=has_reference[idx],
+            alt_valid_score=res["alt_valid"].score if "alt_valid" in res else None,
+            alt_valid_available=has_alt_valid[idx],
         )
         if failures:
             reason = "; ".join(failures)
@@ -933,6 +983,7 @@ def run_verifier_hygiene(
             )
         else:
             passed_ids.append(task_id)
+            passed_statuses.append(replace(status, passed=True))
 
     report = HygieneReport(
         dataset=dataset,
@@ -945,6 +996,7 @@ def run_verifier_hygiene(
         max_concurrent_containers=concurrency,
         unchecked=tuple(unchecked),
         checks_infra_failed=sum(1 for r in results.values() if r.infra),
+        passed=tuple(passed_statuses),
     )
     if out_dir is not None:
         write_secure_json(Path(out_dir) / "quarantined.json", report.to_dict())

@@ -1,6 +1,6 @@
 # Actuator Production Recipe Catalog
 
-Ready-to-run YAML recipes (66 total across 9 categories: 52 training, preference, RL/ES, safety, science & distillation + 9 compression/quantization + 5 agent-harness pipelines) across **1B to 70B** models, single consumer GPUs, multi-GPU FSDP2 clusters, agent harness co-optimization pipelines, and Apple Silicon Macs — every file in this catalog runs directly with `actuator run`.
+Ready-to-run YAML recipes (72 total across 9 categories: 55 training, preference, RL/ES, safety, science & distillation + 11 compression/quantization + 6 agent-harness pipelines) across **1B to 70B** models, single consumer GPUs, multi-GPU FSDP2 clusters, agent harness co-optimization pipelines, and Apple Silicon Macs — every file in this catalog runs directly with `actuator run`.
 
 Every recipe uses validated defaults (`r=16, alpha=16, dropout=0.0, weight_decay=0.01`, effective batch 8 for SFT; safe `1e-5` learning rate for DPO/KTO/ORPO; `2048`-token completions for GRPO), rolling checkpoints enabled out of the box, and, wherever a recipe trains on a dataset, Actuator's **Before/After Verdict** on examples held back from it, on one GPU or several (`actuator run RECIPE --dry-run` says on how many).
 
@@ -125,6 +125,9 @@ template until a held-out run shows it beats the catalog recipe.
 | [sci-math-units-grpo.yaml](science/sci-math-units-grpo.yaml) | `Qwen/Qwen3-4B` | `env:sci-math` GRPO | 12 GB | Symbolic algebra & `pint` dimensional unit verification |
 | [sci-chem-grpo.yaml](science/sci-chem-grpo.yaml) | `Qwen/Qwen3-4B` | `env:sci-chem` GRPO | 12 GB | `rdkit` SMILES validity, descriptors & reaction stoichiometry |
 | [sci-code-grpo.yaml](science/sci-code-grpo.yaml) | `Qwen/Qwen3-4B` | `env:sci-code` GRPO | 12 GB | Scientific Python execution with Docker isolation (`ACTUATOR_PYTHON_EXEC_DOCKER=1` for fail-closed mode) |
+| [biomed-decision-sft.yaml](science/biomed-decision-sft.yaml) | `Qwen/Qwen3-4B` | Biomedical Decision SFT + Epistemic Eval | 8 GB | Two-stage QLoRA SFT with `--eval epistemic` calibration and 48-prompt science canary |
+| [sci-provenance-grpo.yaml](science/sci-provenance-grpo.yaml) | `Qwen/Qwen3-4B` | `env:sci-provenance` GRPO | 12 GB | Citation fidelity, numeric preservation, and `[INSUFFICIENT_EVIDENCE]` abstention RL |
+| [assay-variant-reward.yaml](science/assay-variant-reward.yaml) | `Qwen/Qwen3-4B` | Pairwise Assay Reward Head (`reward`) | 12 GB | Scalar ranking head for low-N Design-Build-Test-Learn (DBTL) variant prioritization |
 
 ## Knowledge Distillation (`distill/`)
 
@@ -147,13 +150,16 @@ template until a held-out run shows it beats the catalog recipe.
 | [moe-long-context-12gb.yaml](compress/moe-long-context-12gb.yaml) | `Qwen/Qwen3-30B-A3B` | REAP 25% MoE Pruning → 12 GB Dynamic GGUF (`262K` ctx, `q4_0` KV, `cpu_moe: auto`) → Long-Context Verdict (`32K`) | 12 GB (serve) / 24 GB+ (prune) | Linux CUDA GPU (prune) → serves in 12 GB VRAM |
 | [blackwell-nvfp4-eagle3.yaml](compress/blackwell-nvfp4-eagle3.yaml) | `Qwen/Qwen3-8B` | Native `NVFP4` QAT (`20`-step warmup) → vLLM `NVFP4` (`fp8` KV) → SpecForge EAGLE-3 Draft Head → vLLM Verdict | 24 GB | NVIDIA Blackwell CUDA GPU (SM100+, Linux) |
 | [speculative-speedup.yaml](compress/speculative-speedup.yaml) | `Qwen/Qwen3-8B` | Zero-Quantization SpecForge EAGLE-3 Draft Head + SGLang / vLLM / `llama-server` launch commands | 24 GB | Linux CUDA GPU (`speculative` add-on) |
+| [convert-hybrid-gguf.yaml](compress/convert-hybrid-gguf.yaml) | `Qwen/Qwen3-1.7B` | Dense→Hybrid Conversion (`standard`, 4× smaller KV) → Dynamic GGUF (`max_kld: 0.05`, `32K` ctx, `q8_0` KV) → Long-Context Verdict | 24 GB (convert) / 8 GB (serve) | Linux CUDA GPU (convert) → serves on GPU, Mac, or CPU |
+| [convert-hybrid-mlx.yaml](compress/convert-hybrid-mlx.yaml) | `Qwen/Qwen3-1.7B` | Dense→Hybrid Conversion (`standard`, fixed interval) → Native 4-Bit Affine MLX Export → Native MLX Verdict | 16 GB unified | Apple M1 / Apple M2 / Apple M3 / Apple M4 (CUDA GPU recommended for full-budget convert) |
 
 ## Harness & Co-Optimization (`harness/`)
 
-Each recipe tests every task's own check first, splits the tasks into training, tuning and held-back sets, and ends with a Verdict on the held-back tasks and a bundle of what changed. In this release, agent-task containers run only on **Linux with Docker Engine 28.0 or newer** in an isolated offline relay sandbox (no internet or host access; cleanly refused on macOS and Windows). All five recipes pin `harbor:harness-hub/termgrade-train-harbor@151205e3714d8d1cec6b7d5770d344853e11d7aa` (Apache-2.0, 904 tasks), backed by a bundled verifier-hygiene seed pack so first runs reuse pre-screened checks. See the [Agent Harnesses guide](../../docs/harness.md).
+Each container-based harness recipe tests every task's own check first, splits the tasks into training, tuning and held-back sets, and ends with a Verdict on the held-back tasks and a bundle of what changed. In this release, agent-task containers run only on **Linux with Docker Engine 28.0 or newer** in an isolated offline relay sandbox (no internet or host access; cleanly refused on macOS and Windows), while `trace-to-tasks-synth.yaml` synthesizes and verifies Harbor tasks locally on macOS, Linux, or Windows via `verify_mode: local_python` (or `docker` on Linux + Docker 28+). The five container-based recipes pin `harbor:harness-hub/termgrade-train-harbor@151205e3714d8d1cec6b7d5770d344853e11d7aa` (Apache-2.0, 904 tasks), backed by a bundled verifier-hygiene seed pack so first runs reuse pre-screened checks. See the [Agent Harnesses guide](../../docs/harness.md).
 
 | Recipe | Model | Setup | Min VRAM | Highlights |
 | --- | --- | --- | --- | --- |
+| [trace-to-tasks-synth.yaml](harness/trace-to-tasks-synth.yaml) | n/a | Trace → Harbor task synthesis | n/a | macOS, Linux, or Windows (CPU); converts Claude Code, Codex, Pi, OpenCode, or ATIF traces into 4-control verified Harbor task bundles (`repair`, `build`, `extend`) ready to feed downstream `verifier_hygiene` / `qualify` / `coopt` steps via `dataset: "$task_synth"` |
 | [harness-only-gepa.yaml](harness/harness-only-gepa.yaml) | `Qwen/Qwen3-4B` | Harness only, GEPA | n/a | Linux (CPU or NVIDIA) + Docker 28+ + a model server; rewrites Pi's instructions, skills, tool rules and compaction settings, keeping a change only when it does better on the tuning tasks and passes the behavior check |
 | [harness-only-skillopt.yaml](harness/harness-only-skillopt.yaml) | `Qwen/Qwen3-4B` | Harness only, SkillOpt | n/a | Linux (CPU or NVIDIA) + Docker 28+ + a model server; writes and refines Pi's skill notes from what happens on each task |
 | [harness-adapter-local-1gpu.yaml](harness/harness-adapter-local-1gpu.yaml) | `Qwen/Qwen3-4B` | 1-GPU 4-bit adapter in Pi | 24 GB | Linux + Docker 28+; one card takes turns serving the model (vLLM, put to sleep while it trains) and training the adapter; 16k context |

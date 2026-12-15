@@ -380,6 +380,27 @@ def _fast_path(trainer: Any) -> dict[str, dict[str, Any]]:
 
         now = nf4.counts()
         reports["fused_nf4"]["calls"] = {key: now[key] - start.get(key, 0) for key in now}
+    if reports.get("compile_layers", {}).get("active"):
+        from actuator.adapters.trl.fastpath import checkpoint
+
+        start_ckpt = getattr(trainer, "actuator_checkpoint_counts", None) or {}
+        now_ckpt = checkpoint.counts()
+        summary = checkpoint.summary_for(getattr(trainer, "model", None))
+        reports["compile_layers"]["checkpoint_skip"] = dict(summary)
+        reports["compile_layers"]["checkpoint"] = {
+            "offloaded": int(now_ckpt["offloaded"]) - int(start_ckpt.get("offloaded", 0)),
+            "replayed": int(now_ckpt["replayed"]) - int(start_ckpt.get("replayed", 0)),
+            "torch_checkpoint": int(now_ckpt["torch_checkpoint"])
+            - int(start_ckpt.get("torch_checkpoint", 0)),
+            "skipped_replays": int(now_ckpt["skipped_replays"])
+            - int(start_ckpt.get("skipped_replays", 0)),
+            "kept_layers": summary["kept_layers"],
+            "total_layers": summary["total_layers"],
+            "budget_mib": summary["budget_mib"],
+            "why_off": summary["why_off"],
+            "mode": summary["mode"],
+            "dynamic_fallbacks": summary["dynamic_fallbacks"],
+        }
     fused_norm = reports.get("fused_norm")
     if (
         fused_norm is not None

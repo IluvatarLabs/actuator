@@ -72,8 +72,8 @@ class ControlResult:
 
 
 def control_failed(control: str, score: float) -> bool:
-    """Whether ``score`` fails ``control``: the reference must score 1.0, noop/wrong 0.0."""
-    if control == "reference":
+    """Whether ``score`` fails ``control``: reference and alt_valid must score 1.0, noop/wrong 0.0."""
+    if control in ("reference", "alt_valid"):
         return score < 1.0 - SCORE_TOLERANCE
     return score > SCORE_TOLERANCE
 

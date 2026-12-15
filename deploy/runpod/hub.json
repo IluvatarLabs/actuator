@@ -1,0 +1,44 @@
+{
+  "title": "Actuator Studio",
+  "description": "Train, verify, compress, chat with, and export language and vision models on NVIDIA GPUs with Actuator Studio and the actuator CLI.",
+  "type": "pod",
+  "category": "training",
+  "config": {
+    "runsOn": "GPU",
+    "containerDiskInGb": 30,
+    "volumeInGb": 50,
+    "volumeMountPath": "/workspace",
+    "ports": [
+      "8765/http",
+      "22/tcp"
+    ],
+    "env": [
+      {
+        "key": "HF_TOKEN",
+        "input": {
+          "name": "Hugging Face Token (optional)",
+          "type": "string",
+          "description": "Needed only for gated models or pushing trained models to Hugging Face Hub.",
+          "default": ""
+        }
+      },
+      {
+        "key": "ACTUATOR_SERVER_TOKEN",
+        "input": {
+          "name": "Studio Access Token (optional)",
+          "type": "string",
+          "description": "Bearer token for opening Actuator Studio on port 8765. Leave blank to auto-generate a random token printed in the pod logs.",
+          "default": ""
+        }
+      },
+      {
+        "key": "HF_HOME",
+        "value": "/workspace/.cache/huggingface"
+      },
+      {
+        "key": "ACTUATOR_HOME",
+        "value": "/workspace/runs"
+      }
+    ]
+  }
+}

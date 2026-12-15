@@ -18,9 +18,11 @@ Zero top-level PyTorch imports.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import inspect
 import json
+import os
 import random
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -35,16 +37,33 @@ from actuator.errors import ActuatorRefusal
 from actuator.recipes.data import PromptDistillSpec
 
 __all__ = [
+    "BAKED_END_MARKER",
+    "BAKED_START_MARKER",
+    "DEFAULT_CHATML_TEMPLATE",
     "PROMPT_DISTILL_EVAL_SCHEMA",
     "PROMPT_DISTILL_SCHEMA",
+    "bake_system_prompt_into_chat_template",
     "distill_system_prompt",
+    "validate_bake_target",
 ]
 
 PROMPT_DISTILL_SCHEMA = "actuator.prompt-distill/v1"
 PROMPT_DISTILL_EVAL_SCHEMA = "actuator.prompt-distill-eval/v1"
+BAKED_START_MARKER = "{# actuator:baked_system_prompt:start #}"
+BAKED_END_MARKER = "{# actuator:baked_system_prompt:end #}"
+DEFAULT_CHATML_TEMPLATE = (
+    "{%- for message in messages -%}"
+    "<|im_start|>{{ message['role'] }}\n{{ message['content'] }}<|im_end|>\n"
+    "{%- endfor -%}"
+    "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}"
+)
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _RUN_ID_CLEAN_RE = re.compile(r"[^a-zA-Z0-9._-]+")
+_BAKED_BLOCK_RE = re.compile(
+    re.escape(BAKED_START_MARKER) + r".*?" + re.escape(BAKED_END_MARKER) + r"\n?",
+    re.DOTALL,
+)
 
 
 def _normalize_prompt(text: str) -> str:
@@ -621,3 +640,260 @@ def distill_system_prompt(
     }
     _write_text_atomic(manifest_file, json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     return manifest
+
+
+# ---------------------------------------------------------------------------
+# Chat-template system prompt baking (zero-flag exports for Ollama/llama.cpp/MLX)
+# ---------------------------------------------------------------------------
+
+
+def _build_baked_preamble(residual_prompt: str) -> str:
+    """Build a Jinja2 + minijinja compatible default-system-prompt preamble."""
+    escaped = json.dumps(residual_prompt, ensure_ascii=False)
+    return (
+        f"{BAKED_START_MARKER}\n"
+        f"{{%- if messages and messages[0]['role'] != 'system' -%}}\n"
+        f"{{%- set messages = [{{'role': 'system', 'content': {escaped}}}] + messages -%}}\n"
+        f"{{%- endif -%}}\n"
+        f"{BAKED_END_MARKER}\n"
+    )
+
+
+def _inject_template_string(template: str, residual_prompt: str) -> str:
+    stripped = _BAKED_BLOCK_RE.sub("", template or "")
+    base = stripped if stripped.strip() else DEFAULT_CHATML_TEMPLATE
+    return _build_baked_preamble(residual_prompt) + base
+
+
+def _extract_special_token(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if isinstance(value, Mapping) and isinstance(value.get("content"), str):
+        return str(value["content"])
+    return ""
+
+
+def _select_list_template_index(entries: Sequence[Any], cfg_path: Path) -> int:
+    """Select the ``default`` template entry (or first valid string template entry) in list-form
+    ``chat_template``."""
+    first_valid: int | None = None
+    for idx, entry in enumerate(entries):
+        if isinstance(entry, dict) and isinstance(entry.get("template"), str):
+            if entry.get("name") == "default":
+                return idx
+            if first_valid is None:
+                first_valid = idx
+    if first_valid is None:
+        raise ActuatorRefusal(
+            f"List-form chat_template in {cfg_path} contains no string template entries."
+        )
+    return first_valid
+
+
+def validate_bake_target(
+    model_dir: str | Path,
+    residual_prompt: str | None,
+) -> tuple[Path, str]:
+    """Validate ``model_dir`` and resolve ``residual_prompt`` (TEXT or ``@FILE``) BEFORE
+    spending paid teacher calls."""
+    resolved = _resolve_text_or_file(residual_prompt, label="--residual-prompt")
+    if not resolved:
+        raise ActuatorRefusal(
+            "--bake-template requires --residual-prompt TEXT (or @FILE) to inject into chat_template."
+        )
+    target_dir = Path(model_dir).expanduser()
+    if not target_dir.is_dir():
+        raise ActuatorRefusal(f"Model directory not found: {target_dir}")
+    cfg_path = target_dir / "tokenizer_config.json"
+    if not cfg_path.is_file():
+        raise ActuatorRefusal(
+            f"{cfg_path} not found. Point --bake-template at an exported Hugging Face or MLX "
+            f"model directory containing tokenizer_config.json."
+        )
+    return target_dir, resolved
+
+
+def bake_system_prompt_into_chat_template(
+    model_dir: str | Path,
+    residual_prompt: str,
+    *,
+    backup: bool = True,
+    resolve_file: bool = True,
+) -> dict[str, Any]:
+    """Inject a default residual system prompt into ``tokenizer_config.json`` or ``chat_template.jinja``.
+
+    Makes exported models behave identically across Ollama, ``llama.cpp``, MLX, and
+    ``transformers`` with zero runtime flags while still allowing an explicit runtime
+    ``system`` turn to override the baked default. When ``tokenizer_config.json`` omits
+    ``chat_template`` and a sibling ``chat_template.jinja`` exists, bakes into
+    ``chat_template.jinja`` cleanly. Verifies the candidate template round-trip IN MEMORY
+    (with Hugging Face ``raise_exception`` and ``strftime_now`` Jinja2 globals and
+    consistent list-form ``"default"`` entry selection) BEFORE creating a ``.bak`` backup
+    or modifying any file on disk.
+    """
+    if resolve_file:
+        cleaned_prompt = (
+            _resolve_text_or_file(residual_prompt, label="--residual-prompt") or ""
+        ).strip()
+    else:
+        cleaned_prompt = str(residual_prompt or "").strip()
+    if not cleaned_prompt:
+        raise ActuatorRefusal("residual_prompt must be a non-empty string.")
+
+    target_dir = Path(model_dir).expanduser()
+    if not target_dir.is_dir():
+        raise ActuatorRefusal(f"Model directory not found: {target_dir}")
+    cfg_path = target_dir / "tokenizer_config.json"
+    if not cfg_path.is_file():
+        raise ActuatorRefusal(
+            f"{cfg_path} not found. Point model_dir at an exported Hugging Face or MLX "
+            f"model directory containing tokenizer_config.json."
+        )
+
+    raw_bytes = cfg_path.read_bytes()
+    try:
+        config = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ActuatorRefusal(f"Could not parse {cfg_path}: {exc}") from None
+    if not isinstance(config, dict):
+        raise ActuatorRefusal(f"{cfg_path} must contain a JSON object.")
+
+    jinja_path = target_dir / "chat_template.jinja"
+    candidate_config = copy.deepcopy(config)
+    existing_template = candidate_config.get("chat_template")
+    use_sibling_jinja = existing_template is None and jinja_path.is_file()
+    raw_jinja_bytes = jinja_path.read_bytes() if use_sibling_jinja else b""
+
+    if use_sibling_jinja:
+        try:
+            existing_jinja = raw_jinja_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ActuatorRefusal(f"Could not decode {jinja_path}: {exc}") from None
+        primary_template = _inject_template_string(existing_jinja, cleaned_prompt)
+    elif isinstance(existing_template, list):
+        selected_idx = _select_list_template_index(existing_template, cfg_path)
+        primary_template = _inject_template_string(
+            existing_template[selected_idx]["template"], cleaned_prompt
+        )
+        candidate_config["chat_template"][selected_idx]["template"] = primary_template
+    elif isinstance(existing_template, str) or existing_template is None:
+        primary_template = _inject_template_string(existing_template or "", cleaned_prompt)
+        candidate_config["chat_template"] = primary_template
+    else:
+        raise ActuatorRefusal(
+            f"Unsupported chat_template type in {cfg_path}: {type(existing_template).__name__}"
+        )
+
+    target_file = jinja_path if use_sibling_jinja else cfg_path
+
+    # Verify markers and Jinja2 round-trip IN MEMORY BEFORE creating .bak or modifying disk
+    marker_ok = (
+        BAKED_START_MARKER in primary_template
+        and BAKED_END_MARKER in primary_template
+        and json.dumps(cleaned_prompt, ensure_ascii=False) in primary_template
+    )
+
+    jinja2_roundtrip: bool | None = None
+    sample_rendered: str | None = None
+    try:
+        from jinja2 import Environment, TemplateError  # type: ignore[import-not-found]
+    except ImportError:
+        jinja2_roundtrip = None
+    else:
+        def _hf_raise_exception(message: str) -> None:
+            raise TemplateError(str(message))
+
+        def _hf_strftime_now(fmt: str) -> str:
+            return datetime.now(UTC).strftime(str(fmt))
+
+        env = Environment(autoescape=False)
+        env.globals["raise_exception"] = _hf_raise_exception
+        env.globals["strftime_now"] = _hf_strftime_now
+
+        bos_tok = _extract_special_token(candidate_config.get("bos_token"))
+        eos_tok = _extract_special_token(candidate_config.get("eos_token"))
+        try:
+            tmpl = env.from_string(primary_template)
+            rendered_default = tmpl.render(
+                messages=[{"role": "user", "content": "Hello"}],
+                add_generation_prompt=True,
+                bos_token=bos_tok,
+                eos_token=eos_tok,
+            )
+            override_text = "__ACTUATOR_OVERRIDE_SYSTEM__"
+            rendered_override = tmpl.render(
+                messages=[
+                    {"role": "system", "content": override_text},
+                    {"role": "user", "content": "Hello"},
+                ],
+                add_generation_prompt=True,
+                bos_token=bos_tok,
+                eos_token=eos_tok,
+            )
+        except (TemplateError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            raise ActuatorRefusal(
+                f"Baked chat_template verification failed for {target_file}: {exc}. "
+                f"Original {target_file.name} was not modified."
+            ) from None
+
+        jinja2_roundtrip = (
+            cleaned_prompt in rendered_default
+            and override_text in rendered_override
+            and cleaned_prompt not in rendered_override
+        )
+        sample_rendered = rendered_default
+
+    verified = marker_ok and (jinja2_roundtrip is not False)
+    if not verified:
+        raise ActuatorRefusal(
+            f"Baked chat_template round-trip verification failed for {target_file}. "
+            f"Original {target_file.name} was not modified."
+        )
+
+    backup_path: Path | None = None
+    if backup:
+        backup_path = target_dir / f"{target_file.name}.bak"
+        if not backup_path.exists():
+            backup_path.write_bytes(raw_jinja_bytes if use_sibling_jinja else raw_bytes)
+
+    staged = target_file.with_name(f".{target_file.name}.{os.getpid()}.tmp")
+    try:
+        if use_sibling_jinja:
+            staged.write_text(primary_template, encoding="utf-8")
+        else:
+            staged.write_text(
+                json.dumps(candidate_config, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+        os.replace(staged, target_file)
+    finally:
+        if staged.exists():
+            staged.unlink(missing_ok=True)
+
+    # Confirm serialized template reloads cleanly with the selected entry intact
+    if use_sibling_jinja:
+        reloaded_str = target_file.read_text(encoding="utf-8")
+    else:
+        reloaded = json.loads(cfg_path.read_text(encoding="utf-8"))
+        reloaded_template = reloaded.get("chat_template")
+        if isinstance(reloaded_template, list):
+            reloaded_idx = _select_list_template_index(reloaded_template, cfg_path)
+            reloaded_str = str(reloaded_template[reloaded_idx]["template"])
+        else:
+            reloaded_str = str(reloaded_template or "")
+    if reloaded_str != primary_template:
+        raise ActuatorRefusal(
+            f"Baked chat_template disk round-trip mismatch for {target_file}."
+            + (f" Original backup preserved at {backup_path}." if backup_path else "")
+        )
+
+    return {
+        "model_dir": str(target_dir),
+        "tokenizer_config_path": str(target_file),
+        "chat_template_file": target_file.name,
+        "backup_path": str(backup_path) if backup_path is not None else None,
+        "residual_prompt": cleaned_prompt,
+        "verified": verified,
+        "jinja2_roundtrip": jinja2_roundtrip,
+        "sample_rendered": sample_rendered,
+    }

@@ -542,8 +542,8 @@ export function ConvertResultsView({ job, onResume }: { job: JobSummary; onResum
 
         {done === "passed" && off.length === 0 && (
           <p className="verdict-prose">
-            It passed every check, on what each of them measured. Chat with it, train it further on your own examples, or export it. Apple's MLX cannot load this kind of model yet: MLX is not offered
-            when exporting it, and training it on a Mac uses Actuator's own engine instead, which is chosen for you.
+            It passed every check, on what each of them measured. Chat with it, train it further on your own examples, or export it — including to Apple's MLX on a Mac when full attention sits at a
+            fixed interval. Training it further on a Mac uses Actuator's own engine, which is chosen for you.
           </p>
         )}
         {done === "passed" && off.length > 0 && (

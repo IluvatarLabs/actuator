@@ -1,0 +1,25 @@
+# Assay Variant Ranking Scoring Head (Design-Build-Test-Learn Loop)
+# Trains a scalar reward/ranking head (transform.kind: reward) on pairwise experimental
+# assay measurements (chosen = stronger variant, rejected = weaker variant) to rank
+# candidate sequences or compounds on held-out experimental splits.
+#
+# Supply your own paired assay measurements JSONL (prompt, chosen, rejected) built from
+# strictly grouped experimental splits (by scaffold, protein family, or assay batch):
+#   actuator run recipes/catalog/science/assay-variant-reward.yaml \
+#     --data my-assay-pairs.jsonl --out runs/assay-variant-reward
+
+name: assay-variant-reward
+model: Qwen/Qwen3-4B
+stages:
+  - kind: train
+    method: reward
+    dataset: null
+    quantization: nf4
+    lora:
+      r: 16
+      alpha: 16
+      dropout: 0.0
+      targets: all-linear
+    epochs: 1
+    export_mode: adapter
+    eval_mode: fast

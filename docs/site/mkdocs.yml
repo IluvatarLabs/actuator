@@ -58,6 +58,7 @@ nav:
           - Biomedical Decision Model: docs/university/life-sciences/l5-biomedical-decision-model.md
           - Pathology Vision Q&A: docs/university/life-sciences/l6-pathology-vision-qa.md
           - Assay Variant Ranking: docs/university/life-sciences/l7-assay-variant-ranking.md
+          - Lab Imaging, Chemistry & Agents: docs/university/life-sciences/l8-lab-imaging-and-chemistry-parsing.md
       - Safety, Values & Preference:
           - Overview: docs/university/safety-and-preference/index.md
           - Values & Arete Spotlight: docs/university/safety-and-preference/s1-values-arete.md
@@ -68,7 +69,14 @@ nav:
           - Choosing a Preference Method: docs/university/safety-and-preference/p1-preference-methods.md
           - Thumbs Up/Down with KTO: docs/university/safety-and-preference/p2-thumbs-up-kto.md
           - Character Training: docs/university/safety-and-preference/p3-character-training.md
+      - Shrink & Certify (Compression):
+          - Overview: docs/university/compression/index.md
+          - Dynamic GGUF & Tool Calling: docs/university/compression/c1-dynamic-gguf-tool-calling.md
+          - Apple Silicon MLX DWQ: docs/university/compression/c2-apple-silicon-mlx-dwq.md
+          - Prune & Recover vs. Train Smaller: docs/university/compression/c3-prune-recover-vs-train-smaller.md
+      - Model Showcases: docs/university/showcases/index.md
   - Desktop & Web UI: docs/desktop.md
+  - Cloud & Docker: docs/cloud.md
   - Python SDK & API: docs/python-sdk.md
   - Reference Hub: docs/usage.md
   - Forgetting Study: docs/forgetting-study.md
@@ -108,6 +116,7 @@ exclude_docs: |
   !/docs/university/life-sciences/l5-biomedical-decision-model.md
   !/docs/university/life-sciences/l6-pathology-vision-qa.md
   !/docs/university/life-sciences/l7-assay-variant-ranking.md
+  !/docs/university/life-sciences/l8-lab-imaging-and-chemistry-parsing.md
   !/docs/university/safety-and-preference/index.md
   !/docs/university/safety-and-preference/s1-values-arete.md
   !/docs/university/safety-and-preference/s2-fine-tune-safety-drift.md
@@ -117,7 +126,13 @@ exclude_docs: |
   !/docs/university/safety-and-preference/p1-preference-methods.md
   !/docs/university/safety-and-preference/p2-thumbs-up-kto.md
   !/docs/university/safety-and-preference/p3-character-training.md
+  !/docs/university/compression/index.md
+  !/docs/university/compression/c1-dynamic-gguf-tool-calling.md
+  !/docs/university/compression/c2-apple-silicon-mlx-dwq.md
+  !/docs/university/compression/c3-prune-recover-vs-train-smaller.md
+  !/docs/university/showcases/index.md
   !/docs/desktop.md
+  !/docs/cloud.md
   !/docs/python-sdk.md
   !/docs/usage.md
   !/docs/forgetting-study.md

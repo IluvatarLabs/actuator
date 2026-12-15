@@ -6,8 +6,10 @@
 #   actuator run recipes/catalog/science/lit-qa-grounded-sft.yaml
 # Swap in your own private literature QA JSONL (messages or prompt/completion):
 #   actuator train my-lit-qa.jsonl --model Qwen/Qwen3-4B --low-memory --canary science
-# Or map a biomedical QA dataset (such as qiaojin/PubMedQA):
-#   actuator train qiaojin/PubMedQA/pqa_labeled/train --columns question+context=prompt,long_answer=completion --model Qwen/Qwen3-4B --low-memory
+# Or flatten qiaojin/PubMedQA's nested `context["contexts"]` list in Python first:
+#   python3 -c 'import json; from datasets import load_dataset; ds=load_dataset("qiaojin/PubMedQA","pqa_labeled",split="train"); open("pubmedqa_sft.jsonl","w").writelines(json.dumps({"prompt":r["question"]+"\n\n"+"\n".join(r["context"]["contexts"]),"completion":r["long_answer"],"pubid":str(r["pubid"])})+"\n" for r in ds)'
+#   actuator data split pubmedqa_sft.jsonl --group-by pubid --out splits/pubmedqa
+#   actuator train splits/pubmedqa/train.jsonl --model Qwen/Qwen3-4B --low-memory --canary science
 
 run:
   id: lit-qa-grounded-sft

@@ -1491,7 +1491,40 @@ def check_adapter_composition(
 # ---------------------------------------------------------------------------
 
 
-def _has_verifiable_reward_in_step(step: _StepView, pipeline: _PipelineView) -> bool:
+_TASK_SYNTH_PLACEHOLDER = "$task_synth"
+_TASK_SYNTH_COMPILED_PLACEHOLDER = "harbor:__task_synth__"
+
+
+def _step_uses_task_synth_placeholder(step: _StepView) -> bool:
+    """Whether ``step`` references the dynamic ``$task_synth`` dataset placeholder."""
+    body = step.recipe_body
+    transform = _as_mapping(body.get("transform"))
+    for src in (step.config, transform, body):
+        for key in ("environment", "dataset", "source", "tasks"):
+            val = src.get(key)
+            if isinstance(val, str) and val.strip() == _TASK_SYNTH_PLACEHOLDER:
+                return True
+    return False
+
+
+def _has_preceding_task_synth(
+    step: _StepView, enabled_steps: Sequence[_StepView]
+) -> bool:
+    """Whether an enabled ``task_synth`` step appears strictly before ``step``."""
+    for other in enabled_steps:
+        if other is step or other.step_id == step.step_id:
+            return False
+        if other.kind == "task_synth":
+            return True
+    return False
+
+
+def _has_verifiable_reward_in_step(
+    step: _StepView,
+    pipeline: _PipelineView,
+    *,
+    enabled_steps: Sequence[_StepView] | None = None,
+) -> bool:
     body = step.recipe_body
     transform = _as_mapping(body.get("transform"))
     sources = (step.config, transform, body)
@@ -1509,12 +1542,25 @@ def _has_verifiable_reward_in_step(step: _StepView, pipeline: _PipelineView) -> 
             return True
         for key in ("environment", "dataset", "source", "tasks"):
             val = src.get(key)
-            if isinstance(val, str) and val.strip().lower().startswith(_MANAGED_VERIFIABLE_PREFIXES):
-                return True
+            if isinstance(val, str):
+                cleaned = val.strip()
+                if (
+                    cleaned.lower().startswith(_MANAGED_VERIFIABLE_PREFIXES)
+                    or cleaned == _TASK_SYNTH_PLACEHOLDER
+                ):
+                    return True
         task_fmt = str(src.get("task_format") or "").strip().lower()
         if task_fmt in ("harbor", "verifiers", "openenv"):
             return True
         if src.get("task_dir") and (step.kind in ("harness_adapter", "coopt") or _step_harnesses(step, pipeline)):
+            return True
+    if step.kind in _VERIFIER_PREP_KINDS and not str(step.config.get("dataset") or "").strip():
+        steps_seq = (
+            enabled_steps
+            if enabled_steps is not None
+            else tuple(s for s in pipeline.steps if s.enabled)
+        )
+        if _has_preceding_task_synth(step, steps_seq):
             return True
     return False
 
@@ -1531,17 +1577,20 @@ def _pipeline_has_deterministic_verifier(
     if found_det and isinstance(det_val, bool):
         return det_val
     for s in enabled_steps:
-        if s.kind == "verifier_hygiene":
+        if s.kind in ("verifier_hygiene", "task_synth"):
             return True
         body = s.recipe_body
         transform = _as_mapping(body.get("transform"))
         for src in (s.config, transform, body):
             for key in ("environment", "dataset", "source", "tasks"):
                 val = src.get(key)
-                if isinstance(val, str) and val.strip().lower().startswith(
-                    _MANAGED_VERIFIABLE_PREFIXES
-                ):
-                    return True
+                if isinstance(val, str):
+                    cleaned = val.strip()
+                    if (
+                        cleaned.lower().startswith(_MANAGED_VERIFIABLE_PREFIXES)
+                        or cleaned == _TASK_SYNTH_PLACEHOLDER
+                    ):
+                        return True
             rew = src.get("reward")
             if isinstance(rew, str) and rew.strip().lower().startswith(
                 ("verifier:", "env:", "harbor:", "vf:")
@@ -2577,17 +2626,23 @@ def _harness_task_set_specs(
     specs: dict[str, list[str]] = {}
     qualified: set[str] = set()
     for step in enabled_steps:
+        if step.kind == "task_synth":
+            continue
         found: list[str] = []
         if step.kind in _VERIFIER_PREP_KINDS:
             raw = str(step.config.get("dataset") or "").strip()
-            if raw and not raw.startswith(("vf:", "env:")):
+            if (
+                raw
+                and raw not in (_TASK_SYNTH_PLACEHOLDER, _TASK_SYNTH_COMPILED_PLACEHOLDER)
+                and not raw.startswith(("vf:", "env:"))
+            ):
                 found.append(raw if raw.startswith("harbor:") else f"harbor:{raw}")
                 if step.kind == "qualify":
                     qualified.add(found[-1])
         transform = _as_mapping(step.recipe_body.get("transform"))
         for key in ("environment", "dataset"):
             raw = str(transform.get(key) or step.config.get(key) or "").strip()
-            if raw.startswith("harbor:"):
+            if raw.startswith("harbor:") and raw != _TASK_SYNTH_COMPILED_PLACEHOLDER:
                 found.append(raw)
         for spec in dict.fromkeys(found):
             specs.setdefault(spec, []).append(step.step_id)
@@ -2781,6 +2836,31 @@ def check_compatibility(
     # Rule 2: Canonical stage ordering (0..7).
     if pipeline.is_multi_step or len(enabled_steps) > 1:
         _check_canonical_ordering(enabled_steps, findings)
+
+    # Rule 2b: "$task_synth" dynamic placeholder requires an earlier enabled task_synth step.
+    seen_task_synth = False
+    for step in enabled_steps:
+        if step.kind == "task_synth":
+            seen_task_synth = True
+            continue
+        if _step_uses_task_synth_placeholder(step) and not seen_task_synth:
+            findings.append(
+                CompatFinding(
+                    level="incompatible",
+                    code="task_synth_order",
+                    block_a=step.kind or "step",
+                    block_b="task_synth",
+                    stage_ids=(step.step_id,),
+                    message=(
+                        f"Step {step.step_id!r} ({step.kind}) references '$task_synth', "
+                        "which requires an earlier enabled task_synth step in the pipeline."
+                    ),
+                    remedy=(
+                        "Add an enabled task_synth step before this step, or point dataset/"
+                        "environment at an existing harbor: task set."
+                    ),
+                )
+            )
 
     if check_task_sets:
         _check_harness_task_sets(enabled_steps, pipeline, findings)

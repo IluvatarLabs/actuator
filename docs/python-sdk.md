@@ -158,6 +158,21 @@ best_quant = actuator.compress_search(
     max_kld=0.05,
 )
 
+# Dense-to-hybrid Gated DeltaNet conversion (4x smaller KV cache; set dry_run=True to plan only)
+plan = actuator.convert(
+    "Qwen/Qwen3-1.7B",
+    out="runs/qwen3-1.7b-hybrid",
+    preset="standard",          # "standard" | "thorough"
+    full_attn_ratio=0.25,       # or explicit full_attn_layers=(3, 7, 11, 15, 19, 23, 27)
+    dry_run=True,
+)
+converted = actuator.convert(
+    "Qwen/Qwen3-1.7B",
+    out="runs/qwen3-1.7b-hybrid",
+    preset="standard",
+    eval_data="eval.jsonl",
+)
+
 # Pre-load compatibility check (zero-torch, before downloading or loading weights)
 compat = actuator.check_compatibility(
     "compress/local-agent-8gb",  # accepts block name list, pipeline/recipe dict, or format="gguf" kwargs

@@ -1396,17 +1396,115 @@ def _needs_no_mtp(model_dir: Path) -> bool:
     return not any(name.startswith(("mtp.", "model.mtp.")) for name in names)
 
 
+def _strip_zero_qwen35_output_biases(gguf_path: Path) -> int:
+    """Drop all-zero ``blk.*.attn_output.bias`` tensors from a ``qwen35`` GGUF.
+
+    ``transformers`` ``Qwen3_5Attention`` allocates ``o_proj.bias`` whenever
+    ``attention_bias=True`` (e.g., Qwen2/Qwen2.5 hybrids that have q/k/v biases but no
+    source ``o_proj.bias``), and ``convert_hf_to_gguf.py`` emits ``blk.*.attn_output.bias``.
+    ``llama.cpp`` b11669's ``qwen35`` loader loads ``attn_q/k/v.bias`` but never loads
+    ``attn_output.bias``, failing with ``done_getting_tensors: wrong number of tensors``.
+    When those output biases are exact zero, omitting them is mathematically lossless; if
+    any output bias is non-zero, refuse loudly rather than silently dropping real weights.
+    """
+    import math
+
+    from actuator.compress import _gguf_io as gio
+
+    hdr = gio.read_gguf_header(gguf_path)
+    if gio.kv_get(hdr, "general.architecture") != "qwen35":
+        return 0
+    targets = [
+        t
+        for t in hdr.tensors
+        if t.name.startswith("blk.") and t.name.endswith(".attn_output.bias")
+    ]
+    if not targets:
+        return 0
+
+    with gguf_path.open("rb") as fh:
+        for tensor in targets:
+            count = 1
+            for dim in tensor.dims:
+                count *= int(dim)
+            fh.seek(hdr.tensor_abs_offset(tensor))
+            raw = fh.read(tensor.nbytes)
+            if len(raw) != tensor.nbytes:
+                raise ActuatorRefusal(
+                    f"Truncated tensor {tensor.name!r} while inspecting {gguf_path}.",
+                    code="runtime_failed",
+                    facts={"tensor": tensor.name, "path": str(gguf_path)},
+                )
+            if tensor.ggml_type == 0:  # f32
+                vals = struct.unpack(f"<{count}f", raw)
+            elif tensor.ggml_type == 1:  # f16
+                vals = struct.unpack(f"<{count}e", raw)
+            elif tensor.ggml_type == 30:  # bf16
+                raw_u16 = struct.unpack(f"<{count}H", raw)
+                vals = tuple(
+                    struct.unpack("<f", struct.pack("<I", u << 16))[0] for u in raw_u16
+                )
+            else:
+                raise ActuatorRefusal(
+                    f"Cannot export {gguf_path} to llama.cpp qwen35 GGUF: unexpected type "
+                    f"{tensor.type_name!r} for {tensor.name!r} (llama.cpp's qwen35 loader "
+                    "does not load attn_output.bias tensors).",
+                    code="compat_conflict",
+                    facts={"tensor": tensor.name, "type": tensor.type_name},
+                )
+            has_nonfinite = any(not math.isfinite(v) for v in vals)
+            max_abs = (
+                None if has_nonfinite else max((abs(v) for v in vals), default=0.0)
+            )
+            if has_nonfinite or (max_abs is not None and max_abs > 1e-6):
+                detail = "non-finite values" if has_nonfinite else f"non-zero values (max |x| = {max_abs:.3e})"
+                raise ActuatorRefusal(
+                    f"Cannot export {gguf_path} to llama.cpp qwen35 GGUF: {tensor.name!r} has "
+                    f"{detail}, and llama.cpp's qwen35 loader "
+                    "does not support attn_output.bias tensors. Refusing to silently drop "
+                    "trained weights.",
+                    code="compat_conflict",
+                    facts={"tensor": tensor.name, "max_abs": max_abs},
+                )
+
+    drop_names = {t.name for t in targets}
+    kept = [
+        (
+            t.name,
+            t.dims,
+            t.ggml_type,
+            gio.TensorSliceSource(
+                path=gguf_path,
+                abs_offset=hdr.tensor_abs_offset(t),
+                nbytes=t.nbytes,
+            ),
+        )
+        for t in hdr.tensors
+        if t.name not in drop_names
+    ]
+    gio.write_gguf_atomic(
+        gguf_path,
+        version=hdr.version,
+        kv_entries=hdr.kv_entries,
+        tensors=kept,
+        alignment=hdr.alignment,
+    )
+    return len(drop_names)
+
+
 def _refuse_mlx_unloadable(model_dir: Path) -> None:
     """Refuse an MLX export that mlx-lm cannot rebuild as the model it is. mlx-lm picks its model
     by ``config.json`` ``model_type`` (0.32.2 ``utils.py:205-226``: ``mlx_lm.models.<type>``
     after ``MODEL_REMAPPING``), and its Qwen3.5 and Qwen3-Next models put full attention every
     ``full_attention_interval`` layers (``models/qwen3_5.py:212``, ``models/qwen3_next.py:352``),
     never where ``layer_types`` puts it. An ``actuator convert`` model is ``qwen3_5_text``, which
-    0.32.2 has no model for. A LoRA adapter kept alone is read by its original's configuration."""
+    Actuator stages to ``qwen3_5`` for ``mlx-lm`` when its ``layer_types`` match
+    ``full_attention_interval`` (:func:`actuator.actuators._mlx_compress.stage_mlx_compatible_source`).
+    A LoRA adapter kept alone is read by its original's configuration."""
     from actuator.adapters.inference.transformers import adapter_base
 
     base = adapter_base(str(model_dir))
-    source = Path(base[0]) if base is not None else model_dir
+    source = Path(base[0]).expanduser() if base is not None else model_dir
     try:
         config = json.loads((source / "config.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -1414,7 +1512,9 @@ def _refuse_mlx_unloadable(model_dir: Path) -> None:
     if not isinstance(config, dict) or not isinstance(config.get("model_type"), str):
         return
     kind = config["model_type"]
-    if not kind.isidentifier() or importlib.util.find_spec(f"mlx_lm.models.{kind}") is None:
+    if kind == "qwen3_5_text" and importlib.util.find_spec("mlx_lm.models.qwen3_5") is not None:
+        pass  # staged to qwen3_5 by _mlx_compress.stage_mlx_compatible_source if interval matches
+    elif not kind.isidentifier() or importlib.util.find_spec(f"mlx_lm.models.{kind}") is None:
         from mlx_lm.utils import MODEL_REMAPPING
 
         mapped = MODEL_REMAPPING.get(kind, kind)
@@ -1428,14 +1528,23 @@ def _refuse_mlx_unloadable(model_dir: Path) -> None:
                 f"cannot convert or load it. Export it with --gguf (Ollama, LM Studio) or --vllm "
                 f"instead. Nothing was exported."
             )
-    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
-    layers = text.get("layer_types")
-    if kind in _MTP_FAMILY and isinstance(layers, list):
-        every = int(text.get("full_attention_interval") or 4)  # mlx-lm's default
-        placed = [
-            "linear_attention" if (i + 1) % every else "full_attention" for i in range(len(layers))
-        ]
-        if layers != placed:
+    if kind in _MTP_FAMILY:
+        from actuator.actuators._mlx_compress import validate_mlx_hybrid_interval
+
+        valid, every = validate_mlx_hybrid_interval(config)
+        if not valid:
+            if every is None:
+                text = (
+                    config.get("text_config")
+                    if isinstance(config.get("text_config"), dict)
+                    else config
+                )
+                bad_interval = text.get("full_attention_interval")
+                raise ActuatorRefusal(
+                    f"{model_dir} has an invalid full_attention_interval ({bad_interval!r}), so "
+                    f"mlx-lm cannot rebuild its hybrid attention layout reliably. Export it with "
+                    f"--gguf (Ollama, LM Studio) or --vllm instead. Nothing was exported."
+                )
             raise ActuatorRefusal(
                 f"{model_dir} keeps full attention in layers that mlx-lm would not put it in "
                 f"(mlx-lm places it every {every} layers), so an MLX copy would answer as another "
@@ -2625,6 +2734,7 @@ def gguf(
             [*command, str(model), "--outfile", str(path), "--outtype", outtype, *extra],
             log,
         )
+        _strip_zero_qwen35_output_biases(path)
 
     try:
         if direct:
@@ -3406,10 +3516,41 @@ def vllm_ready(model_dir: str | Path) -> Path:
     return python
 
 
-def mlx_ready(model_dir: str | Path) -> None:
+def _unwrap_local_model_dir(model_dir: str | Path, *, export_anyway: bool = False) -> Path:
+    """Resolve a local Actuator run or conversion directory to its kept model directory,
+    enforcing export-gate holds unless ``export_anyway`` is True; non-directory paths (such as
+    Hub IDs) are returned unchanged without triggering Hub downloads."""
+    local = Path(model_dir).expanduser()
+    if not local.is_dir():
+        return Path(model_dir)
+    is_convert_dir = (local / "convert_manifest.json").is_file() or (local / "gates.json").is_file()
+    if ((local / "receipt.json").is_file() or is_convert_dir) and not _holds_model(local):
+        found = kept_model(local)
+        if found is None:
+            if is_convert_dir:
+                raise ActuatorRefusal(
+                    f"The conversion in {local} kept no model to export (expected "
+                    f"{local / 'model' / 'config.json'}). Nothing was exported."
+                )
+            raise ActuatorRefusal(
+                f"The run in {local} kept no model to export (`actuator explain {local}` "
+                f"says how it ended). Nothing was exported."
+            )
+        model_path, held = found
+        if held or (is_convert_dir and _conversion_blocked(local)):
+            refuse_held(local, model_path, export_anyway=export_anyway)
+        return model_path
+    blocked = held_back_by(local)
+    if blocked is not None:
+        refuse_held(blocked, local, export_anyway=export_anyway)
+    return local
+
+
+def mlx_ready(model_dir: str | Path, *, export_anyway: bool = False) -> None:
     """The checks of an MLX export (:func:`mlx`) that need none of the model's weights, as
     :func:`torchao_ready`."""
-    _refuse_reward_model(Path(model_dir), "MLX")
+    resolved = _unwrap_local_model_dir(model_dir, export_anyway=export_anyway)
+    _refuse_reward_model(resolved, "MLX")
     if importlib.util.find_spec("mlx_lm") is None:
         raise ActuatorRefusal(
             f"--mlx needs mlx-lm, which Actuator installs on Apple Silicon Macs: "
@@ -3419,11 +3560,11 @@ def mlx_ready(model_dir: str | Path) -> None:
     # mlx-lm's own model of an image-text family drops those parts when it converts (0.32.2
     # models/gemma4.py:60-69, models/qwen3_5.py:432-433).
     _refuse_images(
-        Path(model_dir),
+        resolved,
         "an MLX model of it would answer without seeing them: mlx-lm converts the language model "
         "and leaves the part that reads images behind",
     )
-    _refuse_mlx_unloadable(Path(model_dir))
+    _refuse_mlx_unloadable(resolved)
 
 
 def torchao(
@@ -3768,15 +3909,17 @@ def mlx(
     calibration_data: str | Path | None = None,
     calibration_mode: str = "full",
     calibration_mix: float = 0.3,
+    export_anyway: bool = False,
 ) -> ExportArtifact:
     """``model_dir`` in MLX's format at the new directory ``out``, wrapping all five
     ``mlx-lm 0.32.2`` tools (``convert``, ``dynamic-quant``, ``gptq``, ``dwq``, ``awq``).
     Calling ``mlx(model_dir, out, q_bits=4)`` preserves the classic ``mlx_lm convert`` behavior."""
     from actuator.actuators import _mlx_compress
 
-    mlx_ready(model_dir)
+    resolved_model = _unwrap_local_model_dir(model_dir, export_anyway=export_anyway)
+    mlx_ready(resolved_model, export_anyway=export_anyway)
     effective_calibration = _resolve_backend_calibration(
-        model_dir,
+        resolved_model,
         calibration=calibration,
         calibration_data=calibration_data,
         calibration_mode=calibration_mode,
@@ -3785,7 +3928,7 @@ def mlx(
     )
     offline = _env_offline()
     resolved = _mlx_compress.validate_mlx_options(
-        model_dir,
+        resolved_model,
         method=method,
         q_bits=q_bits,
         q_mode=q_mode,
@@ -3820,7 +3963,7 @@ def mlx(
         or resolved.q_mode != "affine"
         or resolved.quant_predicate is not None
     )
-    artifact = export_mlx(Path(model_dir), out, converter=write, quantized=is_quantized)
+    artifact = export_mlx(resolved_model, out, converter=write, quantized=is_quantized)
     if mlx_meta:
         artifact = replace(artifact, metadata={**artifact.metadata, **mlx_meta})
     return artifact

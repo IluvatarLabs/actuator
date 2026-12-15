@@ -21,6 +21,7 @@ import {
   MLX_SIZES,
   mlxSize,
   newStep,
+  onAppleSilicon,
   OPTION_OF,
   percent,
   pipelineRoot,
@@ -312,7 +313,7 @@ function HarnessArtifactPanel({
 }
 
 export function ExportView({ job, focus, onFocused }: ExportViewProps) {
-  const { client, jobs, go, upsertJob, ask, everySetting, openRun, usable, removeRun } = useApp();
+  const { client, doctor, jobs, go, upsertJob, ask, everySetting, openRun, usable, removeRun } = useApp();
   const reading = readRun(job);
   const [opts, setOpts] = useState<ExportOptions | null>(null);
   const [optsError, setOptsError] = useState<unknown>(null);
@@ -465,6 +466,14 @@ export function ExportView({ job, focus, onFocused }: ExportViewProps) {
   const hasModelForPush = Boolean(opts && (hasModelWays || !harnessArt));
   const stateWords = opts ? STATE_WORDS[opts.state] : null;
   const counts = reading.counts;
+  const hasMlxOption = opts != null && [...opts.main, ...opts.more].some((e) => e.id === "mlx" || e.id.startsWith("mlx-"));
+  const mlxBlocked =
+    opts != null &&
+    onAppleSilicon(doctor) &&
+    !hasMlxOption &&
+    (opts.reason?.includes("MLX is not offered") || (job.kind === "convert" && opts.main.length > 0))
+      ? "Its custom full-attention layer placement is not a fixed interval that Apple's MLX can load."
+      : null;
   // The GGUF file a recipe's run exported itself (its `export.format: gguf`), listed with its exports.
   const runQuality = useQuality(["train", "recipe", "resume"].includes(job.kind) ? job : null);
   const madeByRecipe = Boolean(runQuality && runQuality.state !== "none" && runQuality.files.length > 0);
@@ -548,7 +557,7 @@ export function ExportView({ job, focus, onFocused }: ExportViewProps) {
             ))}
           </div>
 
-          <MakeSmaller job={job} held={held} />
+          <MakeSmaller job={job} held={held} mlxBlocked={mlxBlocked} />
 
           {opts.more.length > 0 && (
             // Folded beside the usual ways out; open where they are the only ones.
@@ -729,13 +738,12 @@ function CloseWord({ job }: { job: JobSummary }) {
  * adapter where the run kept one, the shrink, then the check against this model on the run's
  * held-back examples), so every copy ends with how close it stays. Each setting is the export's
  * own by name under More Settings. */
-function MakeSmaller({ job, held }: { job: JobSummary; held: boolean }) {
+function MakeSmaller({ job, held, mlxBlocked = null }: { job: JobSummary; held: boolean; mlxBlocked?: string | null }) {
   const { client, doctor, addons, requestAddon, everySetting, upsertJob, go, ask, settings, jobs } = useApp();
   const allowVocabTrim = settings?.allow_vocab_trim?.value === true;
   const exportOpts = useKindOptions("export");
   const pipelineOpts = useKindOptions("pipeline");
   const adapter = job.model_adapter === true;
-  const isConvert = job.kind === "convert";
   const hasHeldout =
     job.kind === "train" ||
     job.kind === "recipe" ||
@@ -743,7 +751,7 @@ function MakeSmaller({ job, held }: { job: JobSummary; held: boolean }) {
     (job.kind === "resume" && pipelineRoot(job, jobs) === null);
   const initialTarget = (): Target => {
     const t = defaultTarget(doctor);
-    return isConvert && t === "mlx" ? "gguf" : t;
+    return mlxBlocked && t === "mlx" ? "gguf" : t;
   };
   const [target, setTarget] = useState<Target>(() => initialTarget());
   const [step, setStep] = useState<Step>(() => shrinkStep(initialTarget(), doctor, hasHeldout));
@@ -755,7 +763,7 @@ function MakeSmaller({ job, held }: { job: JobSummary; held: boolean }) {
     const t = initialTarget();
     setTarget(t);
     setStep(shrinkStep(t, doctor, hasHeldout));
-  }, [doctor, touched, isConvert, hasHeldout]);
+  }, [doctor, touched, mlxBlocked, hasHeldout]);
   const pick = (t: Target) => {
     setTouched(true);
     setTarget(t);
@@ -766,7 +774,7 @@ function MakeSmaller({ job, held }: { job: JobSummary; held: boolean }) {
     setStep((s) => ({ ...s, values: { ...s.values, ...values } }));
   };
   const blockedFor = (t: Target): string | null =>
-    isConvert && t === "mlx" ? "Apple's MLX cannot load a converted model yet." : targetBlocked(t, doctor);
+    targetBlocked(t, doctor) ?? (t === "mlx" ? mlxBlocked : null);
   const blocked = blockedFor(target);
   // What it is made in (vLLM Quantization, for vLLM), and what the check after it runs in (vLLM).
   const checkStep = useMemo(() => (hasHeldout ? newStep("check", doctor, true) : null), [doctor, hasHeldout]);

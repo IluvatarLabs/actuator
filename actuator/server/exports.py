@@ -128,9 +128,10 @@ def _tools_not_fetched() -> str:
 
 
 def _not_mlx(folder: Path | None) -> bool:
-    """Whether ``folder`` holds a model of the type ``actuator convert`` makes, which mlx-lm cannot
-    load (the conversion's own compatibility, ``CONVERT_BLOCK_SPEC``: MLX export and the Mac engine
-    are refused after it), so MLX is not offered for it."""
+    """Whether ``folder`` holds a converted ``qwen3_5_text`` model whose custom full-attention
+    layer placement is not a fixed interval that ``mlx-lm`` can load (fixed-interval conversions
+    are staged to ``qwen3_5`` and offered for MLX export)."""
+    from actuator.actuators._mlx_compress import is_mlx_stageable_qwen35_text
     from actuator.doors.convert import CONVERT_BLOCK_SPEC
 
     if folder is None:
@@ -142,6 +143,7 @@ def _not_mlx(folder: Path | None) -> bool:
     return (
         isinstance(config, dict)
         and config.get("model_type") == CONVERT_BLOCK_SPEC["output_model_type"]
+        and not is_mlx_stageable_qwen35_text(config)
     )
 
 
@@ -600,7 +602,8 @@ def export_options(
         mlx_here = mergeable and platform.system() == "Darwin" and platform.machine() == "arm64"
         if mlx_here and _not_mlx(folder):
             why = (
-                "MLX is not offered for this model: Apple's MLX cannot load a converted model yet."
+                "MLX is not offered for this model: its custom full-attention layer placement "
+                "is not a fixed interval that Apple's MLX can load."
             )
             reason = why if reason is None else f"{reason} {why}"
         elif mlx_here:

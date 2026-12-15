@@ -28,7 +28,8 @@ import struct
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -47,8 +48,11 @@ __all__ = [
     "ResolvedMlxOptions",
     "affine_effective_bpw",
     "dynamic_quant_bpw_bounds",
+    "is_mlx_stageable_qwen35_text",
     "measure_mlx_bpw",
     "run_mlx_compress",
+    "stage_mlx_compatible_source",
+    "validate_mlx_hybrid_interval",
     "validate_mlx_options",
     "write_dwq_dataset_dir",
 ]
@@ -296,6 +300,98 @@ class ResolvedMlxOptions:
     q_group_size: int | None
     quant_predicate: str | None
     target_bpw: float | None
+
+
+def validate_mlx_hybrid_interval(config: dict[str, Any]) -> tuple[bool, int | None]:
+    """Strictly validate that a hybrid model's ``full_attention_interval`` and ``layer_types``
+    match ``mlx-lm``'s fixed-interval placement rule ``(i + 1) % every == 0``.
+
+    Returns ``(is_valid, every)``. ``every`` is ``None`` when ``full_attention_interval`` is
+    malformed (anything other than ``None`` or a positive non-boolean ``int``); when ``None`` is
+    supplied in ``config``, ``every`` defaults to ``4`` (``mlx-lm``'s default).
+    """
+    if not isinstance(config, dict):
+        return False, None
+    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else config
+    raw_every = text.get("full_attention_interval")
+    if raw_every is None:
+        every = 4
+    elif isinstance(raw_every, int) and not isinstance(raw_every, bool) and raw_every >= 1:
+        every = raw_every
+    else:
+        return False, None
+
+    layer_types = text.get("layer_types")
+    if layer_types is None:
+        return True, every
+    if not isinstance(layer_types, list) or len(layer_types) == 0:
+        return False, every
+    raw_num_layers = text.get("num_hidden_layers")
+    if (
+        isinstance(raw_num_layers, int)
+        and not isinstance(raw_num_layers, bool)
+        and raw_num_layers > 0
+        and len(layer_types) != raw_num_layers
+    ):
+        return False, every
+    expected = [
+        "linear_attention" if (i + 1) % every else "full_attention"
+        for i in range(len(layer_types))
+    ]
+    return layer_types == expected, every
+
+
+def is_mlx_stageable_qwen35_text(config: dict[str, Any]) -> bool:
+    """Return ``True`` when ``config`` is a ``qwen3_5_text`` checkpoint whose layer layout
+    matches ``mlx-lm``'s fixed ``full_attention_interval`` cadence.
+
+    ``mlx-lm 0.32.2``'s ``mlx_lm.models.qwen3_5`` loads flat ``Qwen3_5ForCausalLM`` weights and
+    config natively when ``model_type == "qwen3_5"``, placing full attention on layer indices
+    where ``(i + 1) % full_attention_interval == 0``. Custom non-interval ``layer_types``
+    layouts cannot be staged because ``mlx-lm`` ignores ``layer_types`` and would instantiate
+    the wrong mixer at mismatched layers.
+    """
+    if not isinstance(config, dict) or config.get("model_type") != "qwen3_5_text":
+        return False
+    valid, _ = validate_mlx_hybrid_interval(config)
+    return valid
+
+
+@contextmanager
+def stage_mlx_compatible_source(source: Path) -> Iterator[Path]:
+    """Yield a temporary symlinked view of ``source`` with ``model_type: "qwen3_5"`` when
+    ``source`` is a fixed-interval ``qwen3_5_text`` checkpoint; otherwise yield ``source``
+    untouched.
+
+    Every top-level entry except ``config.json`` is symlinked so weight files are never copied.
+    """
+    src = Path(source)
+    cfg_path = src / "config.json"
+    if not src.is_dir() or not cfg_path.is_file():
+        yield src
+        return
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        yield src
+        return
+    if not isinstance(cfg, dict) or not is_mlx_stageable_qwen35_text(cfg):
+        yield src
+        return
+    staged_cfg = dict(cfg)
+    staged_cfg["model_type"] = "qwen3_5"
+    with tempfile.TemporaryDirectory(prefix="actuator-mlx-qwen35-") as tmp:
+        staged_dir = Path(tmp)
+        src_resolved = src.resolve()
+        for entry in src_resolved.iterdir():
+            if entry.name == "config.json":
+                continue
+            (staged_dir / entry.name).symlink_to(entry)
+        (staged_dir / "config.json").write_text(
+            json.dumps(staged_cfg, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        yield staged_dir
 
 
 def _read_model_type(model_dir: Path) -> str | None:
@@ -804,125 +900,126 @@ def run_mlx_compress(
     py = str(python) if python is not None else sys.executable
     exec_fn = subprocess.run if runner is None else runner
 
-    if resolved.method == "convert":
-        cmd = _convert_command(
-            py,
-            model_path,
-            out_path,
-            q_bits=resolved.q_bits,
-            q_mode=resolved.q_mode,
-            q_group_size=resolved.q_group_size,
-            quant_predicate=resolved.quant_predicate,
-        )
-        _invoke(cmd, label="convert", cwd=None, runner=exec_fn)
-        return out_path
-
-    if resolved.method == "dynamic-quant":
-        assert resolved.target_bpw is not None
-        with tempfile.TemporaryDirectory(prefix="actuator-mlx-dynq-") as work:
-            cmd = _dynamic_quant_command(
+    with stage_mlx_compatible_source(model_path) as staged_source:
+        if resolved.method == "convert":
+            cmd = _convert_command(
                 py,
-                model_path,
+                staged_source,
                 out_path,
-                target_bpw=resolved.target_bpw,
+                q_bits=resolved.q_bits,
+                q_mode=resolved.q_mode,
+                q_group_size=resolved.q_group_size,
+                quant_predicate=resolved.quant_predicate,
+            )
+            _invoke(cmd, label="convert", cwd=None, runner=exec_fn)
+            return out_path
+
+        if resolved.method == "dynamic-quant":
+            assert resolved.target_bpw is not None
+            with tempfile.TemporaryDirectory(prefix="actuator-mlx-dynq-") as work:
+                cmd = _dynamic_quant_command(
+                    py,
+                    staged_source,
+                    out_path,
+                    target_bpw=resolved.target_bpw,
+                    q_bits=resolved.q_bits,
+                    q_group_size=resolved.q_group_size,
+                    seed=seed,
+                )
+                _invoke(cmd, label="dynamic_quant", cwd=Path(work), runner=exec_fn)
+            bpw_info = measure_mlx_bpw(out_path, original_model_dir=model_path)
+            if bpw_info is not None and result_metadata is not None:
+                result_metadata.update(bpw_info)
+                result_metadata["target_bpw"] = resolved.target_bpw
+            return out_path
+
+        if resolved.method == "gptq":
+            assert resolved.q_bits is not None and resolved.q_group_size is not None
+            cmd = _gptq_command(
+                py,
+                staged_source,
+                out_path,
                 q_bits=resolved.q_bits,
                 q_group_size=resolved.q_group_size,
                 seed=seed,
             )
-            _invoke(cmd, label="dynamic_quant", cwd=Path(work), runner=exec_fn)
-        bpw_info = measure_mlx_bpw(out_path, original_model_dir=model_path)
-        if bpw_info is not None and result_metadata is not None:
-            result_metadata.update(bpw_info)
-            result_metadata["target_bpw"] = resolved.target_bpw
-        return out_path
+            _invoke(cmd, label="gptq", cwd=None, runner=exec_fn)
+            return out_path
 
-    if resolved.method == "gptq":
-        assert resolved.q_bits is not None and resolved.q_group_size is not None
-        cmd = _gptq_command(
-            py,
-            model_path,
-            out_path,
-            q_bits=resolved.q_bits,
-            q_group_size=resolved.q_group_size,
-            seed=seed,
-        )
-        _invoke(cmd, label="gptq", cwd=None, runner=exec_fn)
-        return out_path
-
-    if resolved.method == "awq":
-        assert resolved.q_bits is not None and resolved.q_group_size is not None
-        cmd = _awq_command(
-            py,
-            model_path,
-            out_path,
-            q_bits=resolved.q_bits,
-            q_group_size=resolved.q_group_size,
-            seed=seed,
-        )
-        _invoke(cmd, label="awq", cwd=None, runner=exec_fn)
-        return out_path
-
-    # method == "dwq"
-    assert resolved.q_bits is not None and resolved.q_group_size is not None
-    with tempfile.TemporaryDirectory(prefix="actuator-mlx-dwq-") as work:
-        work_path = Path(work)
-        data_dir: Path | None = None
-        num_samples: int | None = None
-        batch_size: int | None = None
-        if calibration_texts is not None:
-            data_dir, num_samples, batch_size = write_dwq_dataset_dir(
-                calibration_texts, work_path / "dwq-data"
-            )
-
-        student_dir: Path | None = None
-        if resolved.quant_predicate is not None or dwq_cache_targets:
-            # Always pre-quantize the initial student in a separate subprocess when caching
-            # teacher targets so the distillation pass passes --quantized-model alongside
-            # --target-dir and never reloads the 16-bit teacher with the student.
-            student_dir = work_path / "student"
-            prep_cmd = _convert_command(
+        if resolved.method == "awq":
+            assert resolved.q_bits is not None and resolved.q_group_size is not None
+            cmd = _awq_command(
                 py,
-                model_path,
-                student_dir,
+                staged_source,
+                out_path,
                 q_bits=resolved.q_bits,
-                q_mode="affine",
                 q_group_size=resolved.q_group_size,
-                quant_predicate=resolved.quant_predicate,
+                seed=seed,
             )
-            _invoke(prep_cmd, label="convert", cwd=None, runner=exec_fn)
+            _invoke(cmd, label="awq", cwd=None, runner=exec_fn)
+            return out_path
 
-        base_dwq = _dwq_common_args(
-            py,
-            model_path,
-            q_bits=resolved.q_bits,
-            q_group_size=resolved.q_group_size,
-            seed=seed,
-            data_dir=data_dir,
-            num_samples=num_samples,
-            batch_size=batch_size,
-        )
+        # method == "dwq"
+        assert resolved.q_bits is not None and resolved.q_group_size is not None
+        with tempfile.TemporaryDirectory(prefix="actuator-mlx-dwq-") as work:
+            work_path = Path(work)
+            data_dir: Path | None = None
+            num_samples: int | None = None
+            batch_size: int | None = None
+            if calibration_texts is not None:
+                data_dir, num_samples, batch_size = write_dwq_dataset_dir(
+                    calibration_texts, work_path / "dwq-data"
+                )
 
-        if dwq_cache_targets:
-            target_dir = work_path / "targets"
-            # Step 1: compute top-1024 teacher logits to disk and exit, freeing teacher RAM.
-            targets_cmd = base_dwq + ["--target-dir", str(target_dir), "--targets-only"]
-            _invoke(targets_cmd, label="dwq --targets-only", cwd=None, runner=exec_fn)
+            student_dir: Path | None = None
+            if resolved.quant_predicate is not None or dwq_cache_targets:
+                # Always pre-quantize the initial student in a separate subprocess when caching
+                # teacher targets so the distillation pass passes --quantized-model alongside
+                # --target-dir and never reloads the 16-bit teacher with the student.
+                student_dir = work_path / "student"
+                prep_cmd = _convert_command(
+                    py,
+                    staged_source,
+                    student_dir,
+                    q_bits=resolved.q_bits,
+                    q_mode="affine",
+                    q_group_size=resolved.q_group_size,
+                    quant_predicate=resolved.quant_predicate,
+                )
+                _invoke(prep_cmd, label="convert", cwd=None, runner=exec_fn)
 
-            # Step 2: distill the student using the disk-cached teacher targets.
-            student_cmd = base_dwq + [
-                "--target-dir",
-                str(target_dir),
-                "--mlx-path",
-                str(out_path),
-            ]
-            if student_dir is not None:
-                student_cmd += ["--quantized-model", str(student_dir)]
-            _invoke(student_cmd, label="dwq", cwd=None, runner=exec_fn)
-        else:
-            direct_cmd = base_dwq + ["--mlx-path", str(out_path)]
-            if student_dir is not None:
-                direct_cmd += ["--quantized-model", str(student_dir)]
-            _invoke(direct_cmd, label="dwq", cwd=None, runner=exec_fn)
+            base_dwq = _dwq_common_args(
+                py,
+                staged_source,
+                q_bits=resolved.q_bits,
+                q_group_size=resolved.q_group_size,
+                seed=seed,
+                data_dir=data_dir,
+                num_samples=num_samples,
+                batch_size=batch_size,
+            )
+
+            if dwq_cache_targets:
+                target_dir = work_path / "targets"
+                # Step 1: compute top-1024 teacher logits to disk and exit, freeing teacher RAM.
+                targets_cmd = base_dwq + ["--target-dir", str(target_dir), "--targets-only"]
+                _invoke(targets_cmd, label="dwq --targets-only", cwd=None, runner=exec_fn)
+
+                # Step 2: distill the student using the disk-cached teacher targets.
+                student_cmd = base_dwq + [
+                    "--target-dir",
+                    str(target_dir),
+                    "--mlx-path",
+                    str(out_path),
+                ]
+                if student_dir is not None:
+                    student_cmd += ["--quantized-model", str(student_dir)]
+                _invoke(student_cmd, label="dwq", cwd=None, runner=exec_fn)
+            else:
+                direct_cmd = base_dwq + ["--mlx-path", str(out_path)]
+                if student_dir is not None:
+                    direct_cmd += ["--quantized-model", str(student_dir)]
+                _invoke(direct_cmd, label="dwq", cwd=None, runner=exec_fn)
 
     return out_path
 

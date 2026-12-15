@@ -296,7 +296,7 @@ def agent_docs_data() -> dict[str, Any]:
             "actuator.check_compatibility",
             "actuator.merge",
             "actuator.abliterate",
-            "actuator.doors.convert.convert_model",
+            "actuator.convert",
             "actuator.ControlConfig",
             "actuator.attach_control",
             "actuator.LongContextClient",

@@ -470,6 +470,7 @@ export function stageTitle(stage: Pick<PipelineStage, "kind" | "config">): strin
   if (stage.kind === "draft_head") return STEP_WORDS.draft_head.title;
   if (stage.kind === "train") return "Train";
   if (stage.kind === "merge") return STEP_WORDS.merge.title;
+  if (stage.kind === "convert") return "Convert to hybrid long-context";
   if (stage.kind === "surgery") return "Remove refusals";
   return stage.kind.replace(/[_-]+/g, " ").replace(/^./, (x) => x.toUpperCase());
 }
@@ -503,6 +504,11 @@ export function stageDetail(stage: Pick<PipelineStage, "kind" | "config">): stri
     if (c.method === "eagle3") parts.push("EAGLE-3");
     else if (c.method === "mtp") parts.push("MTP");
     else if (typeof c.method === "string") parts.push(c.method.toUpperCase());
+  } else if (stage.kind === "convert") {
+    if (typeof c.preset === "string") parts.push(`${c.preset} preset`);
+    if (typeof c.full_attn_ratio === "number") parts.push(`${Math.round(c.full_attn_ratio * 100)}% full attention`);
+    else if (Array.isArray(c.full_attn_layers) && c.full_attn_layers.length > 0)
+      parts.push(`${c.full_attn_layers.length} full-attention layers`);
   } else if (stage.kind === "train") {
     if (typeof c.qat_scheme === "string") parts.push(`${c.qat_scheme.toUpperCase()} QAT`);
     if (typeof c.qat_warmup_steps === "number" && c.qat_warmup_steps > 0) parts.push(`${c.qat_warmup_steps}-step warmup`);
@@ -646,6 +652,7 @@ const BLOCK_WORDS: Record<string, string> = {
   "eval-quantized": "The check",
   train: "Training",
   merge: "Merging",
+  convert: "Converting to hybrid",
   pipeline: "These steps",
 };
 

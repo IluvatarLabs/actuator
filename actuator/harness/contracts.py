@@ -538,7 +538,7 @@ class RolloutResult:
 
 @dataclass(frozen=True)
 class HygieneTaskStatus:
-    """3-control verifier hygiene status for a single task."""
+    """3-control (or 4-control with ``alt_valid``) verifier hygiene status for a single task."""
 
     task_id: str
     passed: bool
@@ -547,9 +547,11 @@ class HygieneTaskStatus:
     wrong_score: float | None = None
     reason: str = ""
     reference_available: bool = True
+    alt_valid_score: float | None = None
+    alt_valid_available: bool = False
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "task_id": self.task_id,
             "passed": self.passed,
             "reference_score": self.reference_score,
@@ -558,6 +560,10 @@ class HygieneTaskStatus:
             "reason": self.reason,
             "reference_available": self.reference_available,
         }
+        if self.alt_valid_available or self.alt_valid_score is not None:
+            out["alt_valid_score"] = self.alt_valid_score
+            out["alt_valid_available"] = self.alt_valid_available
+        return out
 
 
 @dataclass(frozen=True)
@@ -584,6 +590,7 @@ class HygieneReport:
     max_concurrent_containers: int = 1
     unchecked: tuple[HygieneTaskStatus, ...] = ()
     checks_infra_failed: int = 0
+    passed: tuple[HygieneTaskStatus, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {

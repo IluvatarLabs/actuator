@@ -1,0 +1,49 @@
+# Synthesize Verified Harbor Tasks from Agent Traces
+# Turns operational agent execution traces (Claude Code, Codex, Pi, OpenCode, or ATIF JSON/JSONL)
+# into self-contained Harbor task bundles across repair, build, and extend families.
+#
+# Runs out of the box on macOS, Linux, or Windows against the bundled sample trace
+# (./examples/traces/repair-sample.jsonl) using the safe verify_mode: static default (static +
+# AST anti-cheat checks with zero host code execution; no GPU or Docker required).
+#
+# Verification modes:
+#   - static       (default): static + AST anti-cheat checks, zero host code execution.
+#   - docker       (Linux + Docker Engine 28.0+): isolated 4-control + mutant verification
+#                  (reference passes, noop fails, wrong patch fails, mutants killed >= min_mutant_kill_rate).
+#   - local_python (trusted traces only): unsandboxed local host Python 4-control + mutant verification.
+#
+# Chain synthesized tasks into verifier_hygiene, qualify, harness_adapter, harness_refine, or
+# coopt steps by setting dataset: "$task_synth" (or environment: "$task_synth").
+#
+# Standalone CLI equivalent:
+#   actuator data synth-tasks ./examples/traces --out runs/trace-to-tasks-synth
+# Preview and run this recipe:
+#   actuator run recipes/catalog/harness/trace-to-tasks-synth.yaml --dry-run
+#   actuator run recipes/catalog/harness/trace-to-tasks-synth.yaml
+
+run:
+  id: trace-to-tasks-synth
+  seed: 42
+
+acl_scope: org
+
+steps:
+  - id: synth_tasks
+    kind: task_synth
+    config:
+      traces: ./examples/traces
+      families:
+        - repair
+        - build
+        - extend
+      verify_mode: static  # switch to docker (Linux + Docker 28+) or local_python (trusted traces only)
+      min_mutant_kill_rate: 0.5
+      base_image: python:3.12-slim
+      enable_atif_scan: true
+      require_atif_scan: false
+      verifier_timeout_sec: 60
+      agent_timeout_sec: 300
+      max_mutants: 12
+
+deliver: synth_tasks
+report: runs/trace-to-tasks-synth/

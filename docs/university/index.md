@@ -2,17 +2,19 @@
 
 **Hands-on post-training guides, curated recipes, and honest Before/After Verdicts for your own hardware.**
 
-Actuator University brings together practical, outcome-driven workflows across three tracks: everyday data curation and fine-tuning, scientific AI and life sciences, and safety, values, and preference alignment. Every guide is built around Actuator's **composable Lego-block architecture**: choose the exact data step, training method, verification harness, and export format you need — or start from a ready-to-run catalog recipe — and prove on strictly unseen held-out examples that your model actually improved.
+Actuator University brings together practical, outcome-driven workflows across five tracks: everyday data curation and fine-tuning, scientific AI and life sciences, safety, values, and preference alignment, modular compression ("Shrink & Certify"), and reproducible Model Showcases. Every guide is built around Actuator's **composable Lego-block architecture**: choose the exact data step, training method, verification harness, and export format you need — or start from a ready-to-run catalog recipe — and prove on strictly unseen held-out examples that your model actually improved.
 
 ---
 
-## Three Learning Tracks
+## Five Learning Tracks
 
 | Track | Focus | Guides | Start Here |
 | --- | --- | --- | --- |
 | **[General Post-Training & Data Curation](general/index.md)** | Turn private documents, PDFs, agent logs, human edits, system prompts, and OpenAI JSONL exports into verified, compact open-weight models | 10 guides | [Your Documents to a Private Expert](general/g1-documents-to-private-expert.md) |
-| **[Scientific AI & Life Sciences](life-sciences/index.md)** | Grounded lab protocol assistants, PubMed citation RL (`env:sci-provenance`), statistical code RL (`env:sci-code`), RDKit chemistry (`env:sci-chem`), biomedical calibration (`--eval epistemic`), pathology vision, and assay variant ranking | 7 guides | [Lab Protocols & SOPs to a Private Assistant](life-sciences/l1-lab-protocols-assistant.md) |
+| **[Scientific AI & Life Sciences](life-sciences/index.md)** | Grounded lab protocol assistants, PubMed citation RL (`env:sci-provenance`), statistical code RL (`env:sci-code`), RDKit chemistry (`env:sci-chem`), biomedical calibration (`--eval epistemic`), pathology/lab imaging & schemes, assay variant ranking, and the 8-Point Scientific Rigor Checklist | 8 guides | [Lab Protocols & SOPs to a Private Assistant](life-sciences/l1-lab-protocols-assistant.md) |
 | **[Safety, Values & Preference](safety-and-preference/index.md)** | Arete-style values alignment, fine-tune safety drift (`--preserve-safety`), surgical refusal control (`--mode overrefusal` / `--mode topic`), company policy alignment, RL reward-hacking prevention (GRAFT), and preference methods (`DPO`, `KTO`, `ORPO`, `SimPO`) | 8 guides | [Values & Arete Spotlight](safety-and-preference/s1-values-arete.md) |
+| **[Shrink & Certify (Modular Compression)](compression/index.md)** | Dynamic GGUF tool-calling preservation, Apple Silicon MLX `mixed_4_6` DWQ & wired-memory diagnostics, REAP MoE pruning + EoRA recovery, and Blackwell `NVFP4`/FP8 | 3 guides | [Shrink Without Breaking Tool Calling](compression/c1-dynamic-gguf-tool-calling.md) |
+| **[Model Showcases](showcases/index.md)** | "How We Trained It — And You Can Too": end-to-end reproducible Actuator recipes, receipts, and Verdicts for Iluvatar Labs open-weight releases | Showcase hub | [Model Showcases Overview](showcases/index.md) |
 
 ---
 
@@ -21,7 +23,7 @@ Actuator University brings together practical, outcome-driven workflows across t
 Every tutorial in Actuator University follows the same transparent structure rather than hiding training behind opaque abstractions:
 
 1. **Prepare & inspect data honestly.** Validate schemas and token masks (`actuator data validate --model`), scan for personal data and secrets, deduplicate near-copies, check document grounding coverage, and keep held-out evaluation splits strictly separated from training rows.
-2. **Compose transformations cleanly.** Run a single stage (`actuator train`), fetch a starter YAML from the 66-recipe catalog (`actuator recipes fetch`), or chain stages into a linear `PipelineRecipe` (`stages:`) checked up front by `actuator validate` before any weights download.
+2. **Compose transformations cleanly.** Run a single stage (`actuator train`), fetch a starter YAML from the 72-recipe catalog (`actuator recipes fetch`), or chain stages into a linear `PipelineRecipe` (`stages:`) checked up front by `actuator validate` before any weights download.
 3. **Prove improvement on unseen examples.** Every guide ends in Actuator's **Before/After Verdict** (`actuator explain --plain` / `--json`) with paired statistics, `format-invariants`, optional `--canary` / `--canary science` / `--eval epistemic` / `--eval safety`, and clear separation between task performance and behavioral targets.
 4. **Ship anywhere.** Export verified checkpoints to Dynamic GGUF / Ollama (`--gguf`), Apple Silicon MLX (`--mlx`), vLLM (`--vllm`), or merged Hugging Face weights (`--merged`).
 
@@ -59,6 +61,8 @@ You can follow every guide in three ways:
 ## Quick Links
 
 - **[General Post-Training & Data Curation Track](general/index.md)** — 10 practical guides from PDFs and agent traces to hardware fit
-- **[Scientific AI & Life Sciences Track](life-sciences/index.md)** — 7 domain guides powered by `env:sci-*`, `--eval epistemic`, and assay variant ranking
+- **[Scientific AI & Life Sciences Track](life-sciences/index.md)** — 8 domain guides + 8-Point Scientific Rigor Checklist powered by `env:sci-*`, `--eval epistemic`, and assay variant ranking
 - **[Safety, Values & Preference Track](safety-and-preference/index.md)** — 8 alignment, values, refusal control, and preference guides
-- **[66 Production YAML Recipes](../../recipes/catalog/README.md)** · **[Free Colab Notebooks](../../notebooks/README.md)** · **[Reference Hub](../usage.md)**
+- **[Shrink & Certify (Compression) Track](compression/index.md)** — 3 Dynamic GGUF, Apple Silicon MLX DWQ, and MoE prune + EoRA recovery guides
+- **[Model Showcases](showcases/index.md)** — reproducible open-weight release recipes & Verdicts
+- **[72 Production YAML Recipes](../../recipes/catalog/README.md)** · **[Free Colab Notebooks](../../notebooks/README.md)** · **[Reference Hub](../usage.md)**

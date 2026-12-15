@@ -62,9 +62,62 @@ __all__ = [
 CONCEPT_PLAN_SCHEMA = "actuator.concept-data-plan/v1"
 CONCEPT_PREVIEW_SCHEMA = "actuator.concept-data-preview/v1"
 CONCEPT_MANIFEST_SCHEMA = "actuator.concept-dataset-manifest/v1"
+DEFAULT_KNOWN_WRONG_ANSWER = "__ACTUATOR_KNOWN_WRONG_ANSWER_9f8e7d6c__"
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _MAX_EXACT_CARTESIAN = 50_000
+_VERBALIZED_CANDIDATE_RE = re.compile(
+    r"<candidate(?:\s+prob=['\"]?([0-9.]+)['\"]?)?[^>]*>(.*?)</candidate>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _wrap_verbalized_sampling(prompt: str, k: int) -> str:
+    """Wrap a generation prompt for Verbalized Sampling (arXiv:2510.01171)."""
+    return (
+        f"{prompt}\n\n"
+        f"Generate {k} genuinely distinct, high-quality candidates spanning different valid "
+        f"approaches. Assign each candidate a probability summing to 1.0 and wrap each one as:\n"
+        f'<candidate prob="0.25">...</candidate>'
+    )
+
+
+def _select_verbalized_candidate(raw_text: str, rng: random.Random) -> tuple[str, int]:
+    """Parse ``<candidate prob="...">...</candidate>`` blocks and sample by probability."""
+    matches = _VERBALIZED_CANDIDATE_RE.findall(raw_text or "")
+    candidates: list[tuple[float, str]] = []
+    for raw_prob, body in matches:
+        cleaned = body.strip()
+        if not cleaned:
+            continue
+        try:
+            prob = float(raw_prob) if raw_prob else 1.0
+        except ValueError:
+            prob = 1.0
+        if not math.isfinite(prob) or prob <= 0.0:
+            prob = 1.0
+        candidates.append((prob, cleaned))
+    if not candidates:
+        return (raw_text or "").strip(), 1
+    weights = [w for w, _ in candidates]
+    chosen = rng.choices([text for _, text in candidates], weights=weights, k=1)[0]
+    return chosen, len(candidates)
+
+
+def _derive_known_wrong_answer(
+    row: Mapping[str, Any],
+    reference_answer: str,
+    context: Mapping[str, Any] | None = None,
+) -> str:
+    """Resolve an explicit ``known_wrong`` answer or derive a guaranteed-distinct wrong answer."""
+    for src in (context or {}, row):
+        for key in ("known_wrong", "known_wrong_answer"):
+            raw = src.get(key)
+            if isinstance(raw, str) and raw.strip():
+                return raw.strip()
+    if reference_answer.strip() == DEFAULT_KNOWN_WRONG_ANSWER:
+        return f"{DEFAULT_KNOWN_WRONG_ANSWER}_alt"
+    return DEFAULT_KNOWN_WRONG_ANSWER
 
 
 class _SafeFormatDict(dict[str, Any]):
@@ -545,30 +598,44 @@ def _check_rl_task_sanity(
     prompt_text: str,
     reference_answer: str,
     verify_fn: Callable[..., Any] | None,
+    known_wrong_answer: str | None = None,
 ) -> tuple[bool, dict[str, Any]]:
-    """Prime Recursive-Task-Synthesis sanity check: ref >= 1.0 AND empty <= 0.0."""
+    """HF 3-check RL task verifier sanity gate:
+    1. ``ref_score >= 1.0`` (reference passes)
+    2. ``empty_score <= 0.0`` (empty answer scores <= 0)
+    3. ``known_wrong_score <= 0.0`` (known-wrong answer scores <= 0; catches false-positive verifiers)
+    """
+    wrong_answer = (
+        known_wrong_answer.strip()
+        if isinstance(known_wrong_answer, str) and known_wrong_answer.strip()
+        else _derive_known_wrong_answer(row, reference_answer)
+    )
     try:
         if verify_fn is not None:
             ref_score = _score_with_verify_fn(
                 verify_fn, row, prompt_text, reference_answer, reference_answer
             )
             empty_score = _score_with_verify_fn(verify_fn, row, prompt_text, "", reference_answer)
+            known_wrong_score = _score_with_verify_fn(
+                verify_fn, row, prompt_text, wrong_answer, reference_answer
+            )
         else:
             assert spec.verifier is not None
             ref_score = _score_with_reward_spec(spec.verifier, row, reference_answer)
             empty_score = _score_with_reward_spec(spec.verifier, row, "")
+            known_wrong_score = _score_with_reward_spec(spec.verifier, row, wrong_answer)
     except Exception as exc:  # noqa: BLE001
-        return False, {"error": str(exc), "passed": False}
+        return False, {"error": str(exc), "passed": False, "known_wrong_failed": False}
 
-    passed = (
-        math.isfinite(ref_score)
-        and math.isfinite(empty_score)
-        and ref_score >= 1.0
-        and empty_score <= 0.0
-    )
+    ref_ok = math.isfinite(ref_score) and ref_score >= 1.0
+    empty_ok = math.isfinite(empty_score) and empty_score <= 0.0
+    known_wrong_ok = math.isfinite(known_wrong_score) and known_wrong_score <= 0.0
+    passed = ref_ok and empty_ok and known_wrong_ok
     return passed, {
         "ref_score": ref_score,
         "empty_score": empty_score,
+        "known_wrong_score": known_wrong_score,
+        "known_wrong_failed": not known_wrong_ok,
         "passed": passed,
     }
 
@@ -606,19 +673,26 @@ def _generate_one_slot(
         **variety,
     }
     checks: dict[str, Any] = {}
+    vs_candidates: dict[str, int] = {}
     prompt_col_name: str | None = None
     first_completion_name: str | None = None
+    slot_rng = random.Random(int(slot.get("seed", 0)))
 
     for col in columns:
         rendered = col.template.format_map(_SafeFormatDict(context))
         col_provider = col.provider or spec.provider
 
         if col.kind in ("prompt", "completion"):
+            request_prompt = (
+                _wrap_verbalized_sampling(rendered, col.verbalized_k)
+                if col.verbalized_sampling
+                else rendered
+            )
             try:
-                text = _invoke_complete(
+                raw_text = _invoke_complete(
                     complete_fn,
                     provider_spec=col_provider,
-                    prompt=rendered,
+                    prompt=request_prompt,
                     system_prompt=spec.system_prompt,
                     mask_pii=spec.mask_pii,
                     pii_redactions=pii_redactions,
@@ -630,6 +704,12 @@ def _generate_one_slot(
                 raise
             except Exception as exc:  # noqa: BLE001
                 return None, f"provider_error:{col.name}:{type(exc).__name__}", None
+
+            if col.verbalized_sampling and raw_text:
+                text, k_seen = _select_verbalized_candidate(raw_text, slot_rng)
+                vs_candidates[col.name] = k_seen
+            else:
+                text = raw_text
 
             if not text:
                 if col.required:
@@ -698,6 +778,7 @@ def _generate_one_slot(
         "variety": variety,
         "provider": spec.provider,
         **({"checks": checks} if checks else {}),
+        **({"verbalized_sampling_candidates": vs_candidates} if vs_candidates else {}),
         **({"mask_pii": True} if spec.mask_pii else {}),
     }
 
@@ -752,17 +833,24 @@ def _generate_one_slot(
             "provenance": provenance,
         }
         if spec.verifier is not None or verify_fn is not None:
+            known_wrong = _derive_known_wrong_answer(row, ref_answer, context=context)
             passed, sanity_info = _check_rl_task_sanity(
                 spec=spec,
                 row=row,
                 prompt_text=prompt_text,
                 reference_answer=ref_answer,
                 verify_fn=verify_fn,
+                known_wrong_answer=known_wrong,
             )
             provenance["rl_sanity"] = sanity_info
             rl_sanity_passed = passed
             if not passed:
-                return None, "rl_sanity_failed", False
+                reason = (
+                    "rl_sanity_known_wrong_failed"
+                    if sanity_info.get("known_wrong_failed")
+                    else "rl_sanity_failed"
+                )
+                return None, reason, False
         return row, None, rl_sanity_passed
 
     # Default: sft (canonical TRL prompt-completion conversational format)
@@ -844,6 +932,7 @@ def preview_concept_dataset(
     pii_redactions: dict[str, int] = {}
     rl_sanity_kept = 0
     rl_sanity_dropped = 0
+    known_wrong_rejected = 0
 
     for slot in chosen_slots:
         row, reason, rl_ok = _generate_one_slot(
@@ -858,6 +947,8 @@ def preview_concept_dataset(
             rl_sanity_kept += 1
         elif rl_ok is False:
             rl_sanity_dropped += 1
+            if reason == "rl_sanity_known_wrong_failed":
+                known_wrong_rejected += 1
         if row is not None:
             rows.append(row)
         else:
@@ -877,6 +968,7 @@ def preview_concept_dataset(
         "rejected": len(rejected_rows),
         "rl_sanity_kept": rl_sanity_kept,
         "rl_sanity_dropped": rl_sanity_dropped,
+        "known_wrong_rejected": known_wrong_rejected,
         "rows": rows,
         "rejected_rows": rejected_rows,
         "plan_counts": plan["counts"],
@@ -941,6 +1033,7 @@ def build_concept_dataset(
     duplicate_dropped = 0
     rl_sanity_kept = 0
     rl_sanity_dropped = 0
+    known_wrong_rejected = 0
     rejected_total = 0
 
     def _record_drop(reason: str) -> None:
@@ -962,6 +1055,8 @@ def build_concept_dataset(
             rl_sanity_kept += 1
         elif rl_ok is False:
             rl_sanity_dropped += 1
+            if reason == "rl_sanity_known_wrong_failed":
+                known_wrong_rejected += 1
         if row is None:
             _record_drop(reason or "rejected")
             continue
@@ -987,6 +1082,8 @@ def build_concept_dataset(
             rl_sanity_kept += 1
         elif rl_ok is False:
             rl_sanity_dropped += 1
+            if reason == "rl_sanity_known_wrong_failed":
+                known_wrong_rejected += 1
         if row is None:
             _record_drop(reason or "rejected")
             continue
@@ -1025,6 +1122,7 @@ def build_concept_dataset(
             "duplicate_dropped": duplicate_dropped,
             "rl_sanity_kept": rl_sanity_kept,
             "rl_sanity_dropped": rl_sanity_dropped,
+            "known_wrong_rejected": known_wrong_rejected,
             "rejected_total": rejected_total,
             "rejection_reasons": rejection_reasons,
             "pii_redactions": pii_redactions,
@@ -1073,6 +1171,7 @@ def build_concept_dataset(
         "duplicate_dropped": duplicate_dropped,
         "rl_sanity_kept": rl_sanity_kept,
         "rl_sanity_dropped": rl_sanity_dropped,
+        "known_wrong_rejected": known_wrong_rejected,
         "rejected_total": rejected_total,
         "rejection_reasons": rejection_reasons,
         "pii_redactions": pii_redactions,
@@ -1167,7 +1266,54 @@ def _format_validation_error(exc: Exception, *, label: str) -> DataRefusal:
 def _run_distill_prompt(args: argparse.Namespace) -> int:
     from pydantic import ValidationError
 
-    from actuator.data.distill_prompt import distill_system_prompt
+    from actuator.data.distill_prompt import (
+        bake_system_prompt_into_chat_template,
+        distill_system_prompt,
+        validate_bake_target,
+    )
+
+    bake_template = getattr(args, "bake_template", None)
+    residual_prompt = getattr(args, "residual_prompt", None)
+
+    # Standalone chat-template baking mode when --bake-template is passed without --out
+    if bake_template and not args.out:
+        _, resolved_residual = validate_bake_target(
+            bake_template, residual_prompt or args.system_prompt
+        )
+        baked = bake_system_prompt_into_chat_template(
+            bake_template, resolved_residual, resolve_file=False
+        )
+        if getattr(args, "as_json", False):
+            print(json.dumps(baked, indent=2, sort_keys=True))
+        else:
+            print(
+                f"baked residual system prompt into {baked['tokenizer_config_path']} "
+                f"(verified={baked['verified']}, jinja2_roundtrip={baked['jinja2_roundtrip']})"
+            )
+            if baked.get("backup_path"):
+                print(f"  backup: {baked['backup_path']}")
+        return 0
+
+    missing_flags = [
+        flag
+        for flag, val in (
+            ("--system-prompt", args.system_prompt),
+            ("--prompts", args.prompts),
+            ("--teacher", args.teacher),
+            ("--out", args.out),
+        )
+        if not val
+    ]
+    if missing_flags:
+        raise DataRefusal(
+            f"`actuator data distill-prompt` requires {', '.join(missing_flags)} "
+            f"(or pass --bake-template MODEL_DIR --residual-prompt TEXT|@FILE for standalone baking)."
+        )
+
+    # Validate --bake-template + --residual-prompt BEFORE spending any paid distillation calls!
+    resolved_residual: str | None = None
+    if bake_template:
+        _, resolved_residual = validate_bake_target(bake_template, residual_prompt)
 
     inferred_name = args.name or Path(args.out).name or "prompt-distill"
     try:
@@ -1186,6 +1332,10 @@ def _run_distill_prompt(args: argparse.Namespace) -> int:
     except ValidationError as exc:
         raise _format_validation_error(exc, label="invalid distill-prompt options") from None
     manifest = distill_system_prompt(spec, args.out)
+    if bake_template and resolved_residual is not None:
+        manifest["chat_template_bake"] = bake_system_prompt_into_chat_template(
+            bake_template, resolved_residual, resolve_file=False
+        )
     if getattr(args, "as_json", False):
         print(json.dumps(manifest, indent=2, sort_keys=True))
     else:
@@ -1197,6 +1347,12 @@ def _run_distill_prompt(args: argparse.Namespace) -> int:
         print(f"  train:  {manifest['files']['train_no_sysprompt']}")
         print(f"  recipe: {manifest['files']['distill_recipe']}")
         print(f"  eval:   {manifest['files']['eval_plan']}")
+        if "chat_template_bake" in manifest:
+            baked = manifest["chat_template_bake"]
+            print(
+                f"  baked:  {baked['tokenizer_config_path']} "
+                f"(verified={baked['verified']})"
+            )
     return 0
 
 
@@ -1289,27 +1445,42 @@ def register_concept_and_distill_commands(subparsers: Any) -> None:
     )
     distill_p.add_argument(
         "--system-prompt",
-        required=True,
+        default=None,
         metavar="TEXT_OR_FILE",
         help="system prompt text or @FILE whose behavior will be baked into model weights",
     )
     distill_p.add_argument(
         "--prompts",
-        required=True,
+        default=None,
         metavar="FILE",
         help="prompt file (JSONL, JSON, CSV, or plain text)",
     )
     distill_p.add_argument(
         "--teacher",
-        required=True,
+        default=None,
         metavar="SPEC",
         help="teacher provider (ollama/<model>, vllm/<model>, cli:claude, openai/<model>, etc.)",
     )
     distill_p.add_argument(
         "--out",
-        required=True,
+        default=None,
         metavar="DIR",
         help="output directory for train_no_sysprompt.jsonl, heldout_prompts.jsonl, recipe, and eval plan",
+    )
+    distill_p.add_argument(
+        "--bake-template",
+        default=None,
+        metavar="MODEL_DIR",
+        help=(
+            "exported HF/MLX model directory whose tokenizer_config.json chat_template receives "
+            "a verified default --residual-prompt (validated before any paid distillation)"
+        ),
+    )
+    distill_p.add_argument(
+        "--residual-prompt",
+        default=None,
+        metavar="TEXT_OR_FILE",
+        help="short residual system prompt (TEXT or @FILE) baked into chat_template with --bake-template",
     )
     distill_p.add_argument(
         "--student",

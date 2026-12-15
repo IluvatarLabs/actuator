@@ -356,6 +356,10 @@ def install(
     packed_rows: bool,
     packed_lengths: bool,
     liger_rotary: bool,
+    checkpoint_skip_layers: Any = "auto",
+    world_size: int = 1,
+    vllm_colocate: bool = False,
+    max_seq_len: int | None = None,
 ) -> dict[str, Any]:
     """Give every eligible decoder layer of ``model`` a compiled region for its training forward.
 
@@ -398,7 +402,8 @@ def install(
         if cls_name in _HETEROGENEOUS_BLOCKLIST and _has_heterogeneous_window(by_class[cls]):
             blocked_reasons.append(_HETEROGENEOUS_BLOCKLIST[cls_name])
             del by_class[cls]
-    layers = [layer for group in by_class.values() for layer in group]
+    eligible_ids = {id(layer) for group in by_class.values() for layer in group}
+    layers = [layer for layer in discovered if id(layer) in eligible_ids]
     if not layers:
         reason = blocked_reasons[0] if blocked_reasons else ASIDE.get(key, {}).get("layer")
         return _inactive(reason or f"no eligible decoder layers found for {key!r}")
@@ -500,8 +505,38 @@ def install(
         for layer in group:
             layer.forward = regions.forward_for(layer)
     if not checkpoint.uses_kv_sharing(model) and not checkpoint.uses_kv_sharing(layers):
-        checkpoint.register(layers)
+        planner = checkpoint.register(
+            layers,
+            model=model,
+            skip_layers=checkpoint_skip_layers,
+            world_size=world_size,
+            vllm_colocate=vllm_colocate,
+            max_seq_len=max_seq_len,
+        )
         checkpoint.install()
+        checkpoint_skip = (
+            planner.summary()
+            if planner is not None
+            else {
+                "kept_layers": 0,
+                "total_layers": len(layers),
+                "skipped_replays": 0,
+                "budget_mib": 0.0,
+                "why_off": "cross-layer KV sharing",
+                "mode": "off",
+                "dynamic_fallbacks": 0,
+            }
+        )
+    else:
+        checkpoint_skip = {
+            "kept_layers": 0,
+            "total_layers": len(layers),
+            "skipped_replays": 0,
+            "budget_mib": 0.0,
+            "why_off": "cross-layer KV sharing",
+            "mode": "off",
+            "dynamic_fallbacks": 0,
+        }
     layer_names = [cls.__name__ for cls in by_class]
     return {
         "active": True,
@@ -515,6 +550,7 @@ def install(
             "masks from the same seed."
         ),
         "running": running,
+        "checkpoint_skip": checkpoint_skip,
     }
 
 

@@ -127,6 +127,7 @@ import functools
 import hashlib
 import io
 import json
+import math
 import os
 import random
 import re
@@ -2528,28 +2529,101 @@ def _interleaved(
     return list(picked["i"])
 
 
+def _normalize_group_key(val: Any) -> str:
+    """Normalize a non-missing group value for grouping and counting."""
+    return val.strip() if isinstance(val, str) else str(val)
+
+
+def _is_missing_group(val: Any) -> bool:
+    """Return True when a group-by value is None, blank/whitespace string, or NaN."""
+    if val is None:
+        return True
+    if isinstance(val, str):
+        return not val.strip()
+    if isinstance(val, float):
+        return math.isnan(val)
+    return False
+
+
 def split(
-    rows: list[dict[str, Any]], *, shape: str, seed: int, dev: float, unseen: float
+    rows: list[dict[str, Any]],
+    *,
+    shape: str,
+    seed: int,
+    dev: float,
+    unseen: float,
+    group_by: str | None = None,
 ) -> dict[str, list[int]]:
     """Row indices for train, dev and unseen, by ``seed``: the search's rule
     (``random.Random(seed).shuffle``, sorted index lists), over distinct rows, so the
     copies of a duplicated example land on one side and a held-out row is never also
-    trained on. A row is told apart by what its ``shape`` trains and is judged on
-    (:data:`_TRAINED`: a prompt-only row by its prompt alone), never by the columns that ride
-    along (an ``id``, ``idx``, ``hash``, ``source``, ``score``, a generated row's
-    ``provenance``, a reward's column, a prompt-only row's ``tools``), which would make copies
-    distinct; a row's images count by their bytes (:func:`_content`), and a task by its place in
-    the task set, so no task is in two parts. ``dev`` 0 holds out no development rows, and the
-    result has no ``dev``.
+    trained on. When ``group_by`` is set, union-find over ``(group_by, exact_content)``
+    keeps all rows sharing the same group value (such as a patient, study, repo, scaffold,
+    or document ID) and any exact content duplicates strictly in one split with zero
+    cross-split group leakage.
 
     The unseen part holds each distinct example once, its first copy: the held-out check judges
     every unseen row as one example, so a copy judged again would count one example twice in
     the comparison and in its significance test. The other copies are in no part (set aside:
     neither trained on nor judged); :func:`write_split` records how many."""
-    groups: dict[str, list[int]] = {}
-    for index, row in enumerate(rows):
-        groups.setdefault(_content(row, shape), []).append(index)
-    order = list(groups.values())
+    contents: list[str] = []
+    if group_by is not None:
+        all_cols = list(dict.fromkeys(k for row in rows for k in row))
+        if group_by not in all_cols:
+            raise DataRefusal(
+                f"--group-by {group_by!r}: column not found in dataset "
+                f"(available columns: {', '.join(all_cols)})"
+            )
+        missing = [
+            idx + 1
+            for idx, row in enumerate(rows)
+            if _is_missing_group(row.get(group_by))
+        ]
+        if missing:
+            raise DataRefusal(
+                f"--group-by {group_by!r}: row {missing[0]} has an empty, missing, or NaN group "
+                f"value ({len(missing)} row(s) missing); fill every row's {group_by!r} before "
+                f"splitting"
+            )
+        # Union-find over group_by values AND exact content so neither groups nor exact copies
+        # can leak across train/dev/unseen.
+        parent = list(range(len(rows)))
+
+        def _find_root(x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def _union(a: int, b: int) -> None:
+            ra, rb = _find_root(a), _find_root(b)
+            if ra != rb:
+                parent[rb] = ra
+
+        first_by_group: dict[str, int] = {}
+        first_by_content: dict[str, int] = {}
+        for idx, row in enumerate(rows):
+            gkey = _normalize_group_key(row[group_by])
+            ckey = _content(row, shape)
+            contents.append(ckey)
+            if gkey in first_by_group:
+                _union(first_by_group[gkey], idx)
+            else:
+                first_by_group[gkey] = idx
+            if ckey in first_by_content:
+                _union(first_by_content[ckey], idx)
+            else:
+                first_by_content[ckey] = idx
+
+        grouped: dict[int, list[int]] = {}
+        for idx in range(len(rows)):
+            grouped.setdefault(_find_root(idx), []).append(idx)
+        order = list(grouped.values())
+    else:
+        groups: dict[str, list[int]] = {}
+        for index, row in enumerate(rows):
+            groups.setdefault(_content(row, shape), []).append(index)
+        order = list(groups.values())
     random.Random(seed).shuffle(order)
 
     def fits(n: int) -> bool:
@@ -2561,6 +2635,12 @@ def split(
         held = "training and unseen-test parts" if dev == 0 else (
             "training, development and unseen-test parts"
         )
+        if group_by is not None:
+            raise DataRefusal(
+                f"You gave {len(order)} distinct {group_by!r} groups; at least {need} groups are "
+                f"needed so that the {held} each get one (--dev {dev}, --unseen {unseen}). "
+                f"Add more groups or adjust --dev/--unseen."
+            )
         if shape == "tasks":
             raise DataRefusal(
                 f"The task set has {len(order)} tasks; at least {need} are needed, so that the "
@@ -2572,11 +2652,25 @@ def split(
             f"{held} each get one (--dev {dev}, --unseen {unseen}). Add more examples."
         )
     n_dev, n_unseen = round(len(order) * dev), round(len(order) * unseen)
+    if group_by is not None:
+        # Inside unseen groups, keep every distinct example while still deduplicating exact copies
+        unseen_groups: list[list[int]] = []
+        seen_unseen_content: set[str] = set()
+        for group in order[n_dev : n_dev + n_unseen]:
+            kept_group: list[int] = []
+            for idx in group:
+                ckey = contents[idx]
+                if ckey not in seen_unseen_content:
+                    seen_unseen_content.add(ckey)
+                    kept_group.append(idx)
+            unseen_groups.append(kept_group)
+    else:
+        unseen_groups = [group[:1] for group in order[n_dev : n_dev + n_unseen]]
     parts = {
         "train": order[n_dev + n_unseen :],
         **({"dev": order[:n_dev]} if n_dev else {}),
         # one copy of each distinct example: each is judged once
-        "unseen": [group[:1] for group in order[n_dev : n_dev + n_unseen]],
+        "unseen": unseen_groups,
     }
     return {name: sorted(i for group in groups_ for i in group) for name, groups_ in parts.items()}
 
@@ -2594,6 +2688,7 @@ def write_split(
     mix: Mapping[str, Any] | None = None,
     near_duplicates: Mapping[str, Any] | None = None,
     system_prompt: str | None = None,
+    group_by: str | None = None,
 ) -> dict[str, Any]:
     """Write ``parts`` (:func:`split`) as ``train.jsonl``, ``dev.jsonl`` (when it has rows) and
     ``unseen.jsonl`` under ``out``, check the training rows against each of ``evals``
@@ -2650,6 +2745,17 @@ def write_split(
         **({"mix": dict(mix)} if mix else {}),
         **({"near_duplicates": dict(near_duplicates)} if near_duplicates else {}),
         **({"system_prompt": system_prompt} if system_prompt else {}),
+        **(
+            {
+                "group_by": group_by,
+                "group_counts": {
+                    name: len({_normalize_group_key(rows.rows[i][group_by]) for i in indices})
+                    for name, indices in parts.items()
+                },
+            }
+            if group_by
+            else {}
+        ),
         **({"copies_set_aside": set_aside} if set_aside > 0 else {}),
         **parts,
         "contamination": (

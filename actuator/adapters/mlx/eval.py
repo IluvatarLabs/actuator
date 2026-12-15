@@ -441,14 +441,24 @@ if __name__ == "__main__":
 
 def _run_eval_child(spec: Mapping[str, Any]) -> dict[str, Any]:
     """Execute :data:`_EVAL_CHILD` in a fresh Python child process and return parsed JSON."""
+    from actuator.actuators._mlx_compress import stage_mlx_compatible_source
+
     env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
-    with tempfile.TemporaryDirectory(
-        prefix="actuator-mlx-eval-", ignore_cleanup_errors=True
-    ) as tmp:
+    raw_model = str(spec["model"])
+    src_path = Path(raw_model)
+    with (
+        stage_mlx_compatible_source(src_path) as staged_model,
+        tempfile.TemporaryDirectory(
+            prefix="actuator-mlx-eval-", ignore_cleanup_errors=True
+        ) as tmp,
+    ):
         work = Path(tmp)
         spec_file = work / "spec.json"
         out_file = work / "out.json"
-        spec_file.write_text(json.dumps(spec), encoding="utf-8")
+        run_spec = dict(spec)
+        if staged_model != src_path:
+            run_spec["model"] = str(staged_model)
+        spec_file.write_text(json.dumps(run_spec), encoding="utf-8")
         done = subprocess.run(
             [sys.executable, "-c", _EVAL_CHILD, str(spec_file), str(out_file)],
             capture_output=True,
@@ -1254,18 +1264,28 @@ def judge_quantized_mlx(
     capped_tokens = min(int(max_tokens_per_row), MAX_KLD_CONTEXT)
     tkw = dict(template_kwargs) if template_kwargs is not None else None
 
+    from actuator.actuators._mlx_compress import stage_mlx_compatible_source
+
     ref_resolved = _resolve_mlx_model(reference_path)
     quant_resolved = _resolve_mlx_model(quantized_path)
+    ref_src = Path(ref_resolved)
+    quant_src = Path(quant_resolved)
 
-    with tempfile.TemporaryDirectory(
-        prefix="actuator-mlx-quant-", ignore_cleanup_errors=True
-    ) as tmp:
+    with (
+        stage_mlx_compatible_source(ref_src) as staged_ref,
+        stage_mlx_compatible_source(quant_src) as staged_quant,
+        tempfile.TemporaryDirectory(
+            prefix="actuator-mlx-quant-", ignore_cleanup_errors=True
+        ) as tmp,
+    ):
+        ref_for_mlx = str(staged_ref) if staged_ref != ref_src else ref_resolved
+        quant_for_mlx = str(staged_quant) if staged_quant != quant_src else quant_resolved
         work = Path(tmp)
-        _preflight_mlx_logit_cache(work, ref_resolved, text_list, capped_tokens)
+        _preflight_mlx_logit_cache(work, ref_for_mlx, text_list, capped_tokens)
         ref_out = _run_quant_child(
             {
                 "stage": "reference",
-                "model": ref_resolved,
+                "model": ref_for_mlx,
                 "texts": text_list,
                 "prompts": prompt_list,
                 "max_tokens_per_row": capped_tokens,
@@ -1285,7 +1305,7 @@ def judge_quantized_mlx(
         quant_out = _run_quant_child(
             {
                 "stage": "quantized",
-                "model": quant_resolved,
+                "model": quant_for_mlx,
                 "prompts": prompt_list,
                 "rollout_tokens": int(rollout_tokens),
                 "kv_bits": kv_bits,
@@ -1593,14 +1613,24 @@ def _validate_mlx_runtime_and_kv(kv_bits: int | None) -> int | None:
 
 
 def _run_serve_child(spec: Mapping[str, Any]) -> dict[str, Any]:
+    from actuator.actuators._mlx_compress import stage_mlx_compatible_source
+
     env = {**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"}
-    with tempfile.TemporaryDirectory(
-        prefix="actuator-mlx-serve-", ignore_cleanup_errors=True
-    ) as tmp:
+    raw_model = str(spec["model"])
+    src_path = Path(raw_model)
+    with (
+        stage_mlx_compatible_source(src_path) as staged_model,
+        tempfile.TemporaryDirectory(
+            prefix="actuator-mlx-serve-", ignore_cleanup_errors=True
+        ) as tmp,
+    ):
         work = Path(tmp)
         spec_file = work / "spec.json"
         out_file = work / "out.json"
-        spec_file.write_text(json.dumps(spec), encoding="utf-8")
+        run_spec = dict(spec)
+        if staged_model != src_path:
+            run_spec["model"] = str(staged_model)
+        spec_file.write_text(json.dumps(run_spec), encoding="utf-8")
         done = subprocess.run(
             [sys.executable, "-c", _SERVE_CHILD, str(spec_file), str(out_file)],
             capture_output=True,

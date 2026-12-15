@@ -1,0 +1,56 @@
+# Biomedical Decision Model QLoRA SFT with Epistemic Calibration
+# Trains a 4B biomedical decision assistant on pre-formatted science JSONL (for example
+# flattened from openlifescienceai/medmcqa, Apache-2.0, or BioDecision v2 permissive sources)
+# and evaluates both the 48-prompt science retention canary and paired epistemic calibration
+# (Brier score, ECE, abstention).
+#
+# Supply pre-formatted JSONL (`prompt`/`completion` or `messages`, with grouped splits by
+# topic/source; see docs/university/life-sciences/l5-biomedical-decision-model.md):
+#   actuator run recipes/catalog/science/biomed-decision-sft.yaml \
+#     --data medmcqa_sft.jsonl --out runs/biomed-decision-sft
+
+name: biomed-decision-sft
+model: Qwen/Qwen3-4B
+stages:
+  - kind: train
+    method: sft
+    dataset: null
+    quantization: nf4
+    epochs: 1
+    engine: actuator
+    export_mode: adapter
+    eval_mode: fast
+    lora:
+      r: 16
+      alpha: 16
+      dropout: 0.0
+      targets: all-linear
+    transform:
+      kind: sft
+      system_prompt: >-
+        Answer biomedical decision questions accurately using established evidence. State
+        calibrated confidence clearly and abstain when the provided clinical or experimental
+        information is insufficient to decide safely.
+    training:
+      engine: actuator
+      learning_rate: 2e-4
+      lr_scheduler_type: cosine
+      warmup_ratio: 0.05
+      weight_decay: 0.01
+      max_length: 2048
+      per_device_train_batch_size: 2
+      gradient_accumulation_steps: 4
+      optim: paged_adamw_8bit
+      gradient_checkpointing: true
+      padding_free: true
+      expandable_segments: true
+      save_steps: 100
+      save_total_limit: 2
+    control:
+      safety:
+        nan_guard: true
+        zclip: true
+  - kind: eval
+    eval: epistemic
+    canary: science
+    strict_gate: false

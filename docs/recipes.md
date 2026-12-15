@@ -4,9 +4,9 @@ Start with one command (`actuator train`) or start directly from a reproducible 
 
 ---
 
-## 1. Using the 66-Recipe Production Catalog
+## 1. Using the 72-Recipe Production Catalog
 
-Actuator ships 66 ready-to-run YAML recipes across **9 categories — SFT, Vision, Preference (DPO/KTO/ORPO/SimPO), GRPO/ES/Agentic RL, Safety, Science, Distillation, Modular Compression, and Agent Harnesses** in [recipes/catalog/](../recipes/catalog/README.md) (52 training, preference, RL/ES, safety, science & distillation + 9 compression/quantization + 5 agent-harness pipelines) — every file in the catalog runs directly with `actuator run`. Ready-to-edit `mergekit` configs for `actuator merge` live in [examples/merge/](../examples/README.md#merge-configurations-examplesmerge), while refusal removal (`actuator abliterate`) and quantized export (`actuator export`) take CLI flags directly.
+Actuator ships 72 ready-to-run YAML recipes across **9 categories — SFT, Vision, Preference (DPO/KTO/ORPO/SimPO), GRPO/ES/Agentic RL, Safety, Science, Distillation, Modular Compression, and Agent Harnesses** in [recipes/catalog/](../recipes/catalog/README.md) (55 training, preference, RL/ES, safety, science & distillation + 11 compression/quantization + 6 agent-harness pipelines) — every file in the catalog runs directly with `actuator run`. Ready-to-edit `mergekit` configs for `actuator merge` live in [examples/merge/](../examples/README.md#merge-configurations-examplesmerge), while refusal removal (`actuator abliterate`) and quantized export (`actuator export`) take CLI flags directly.
 
 ```bash
 # List all catalog recipes (or filter by category: sft, vision, preference, rl, safety, science, distill, compress, harness)
@@ -177,7 +177,7 @@ Every recipe runs through Actuator's declarative compatibility checks (`actuator
 
 ### Multi-Step Pipelines (`steps:`)
 
-A recipe can also be a list of steps run in order, each feeding the next by name. The five agent-harness recipes (`actuator recipes list --category harness`) are written this way and run on **Linux with Docker 28 or newer** (cleanly refused on macOS and Windows in this release; regular single-stage recipes and Apple Silicon MLX are unchanged):
+A recipe can also be a list of steps run in order, each feeding the next by name. The six agent-harness recipes (`actuator recipes list --category harness`) are written this way: `harness/trace-to-tasks-synth` runs out of the box on macOS, Linux, or Windows against `./examples/traces/repair-sample.jsonl` with the safe `verify_mode: static` default (static + AST anti-cheat checks with zero host code execution; switch to `verify_mode: docker` on Linux with Docker 28+ for isolated 4-control + mutant verification, or `verify_mode: local_python` for trusted traces only) and can hand off synthesized tasks to downstream steps via `dataset: "$task_synth"`, while the five container-based harness recipes run on **Linux with Docker 28 or newer** (cleanly refused on macOS and Windows in this release; regular single-stage recipes and Apple Silicon MLX are unchanged):
 
 ```yaml
 run:
@@ -300,7 +300,7 @@ actuator train domain-qa.jsonl --model Qwen/Qwen3-4B --preserve-kl 0.05 --agem -
 
 ## 8. Multi-Stage Linear Pipelines (`stages:`) & Compression Recipes
 
-Any YAML file with a top-level `stages:` list runs as a **strictly linear pipeline** through `actuator run`, composing modular blocks (`train`, `merge`, `rotate`, `prune`, `export`, `recover`, `draft_head`, `eval`) from top to bottom with zero conditionals or workflow boilerplate (`actuator compress search` is a standalone command, not a pipeline stage).
+Any YAML file with a top-level `stages:` list runs as a **strictly linear pipeline** through `actuator run`, composing modular blocks (`train`, `merge`, `surgery`, `convert`, `rotate`, `prune`, `export`, `recover`, `draft_head`, `eval`) from top to bottom with zero conditionals or workflow boilerplate (`actuator compress search` is a standalone command, not a pipeline stage).
 
 ### Example Compression Pipeline
 
@@ -347,7 +347,7 @@ actuator explain runs/qwen3-8b-8gb --plain
 
 - **Pre-load compatibility & ordering:** `actuator validate` and `actuator run` check hardware capabilities, runtime KV-cache types, model architecture traits, calibration/eval disjointness, and stage ordering (for example, merging a LoRA adapter before rotating or exporting, running 16-bit transforms before PTQ, and evaluating against the preserved 16-bit reference) before loading weights.
 - **Preserved 16-bit reference:** The runner tracks both the current stage output and the latest 16-bit reference checkpoint across stages so the final `eval` stage compares the compressed copy against the exact 16-bit model without re-downloading.
-- **Compression & quantization recipes in the catalog (`recipes/catalog/compress/` — 9 recipes; see [Modular Compression & Quantization](compress.md)):**
+- **Compression & quantization recipes in the catalog (`recipes/catalog/compress/` — 11 recipes; see [Modular Compression & Quantization](compress.md)):**
   - `compress/local-agent-8gb` — Open Dynamic GGUF targeting `8GB` VRAM + `8192`-token `q8_0` KV cache with `assistant-dense` imatrix calibration + Quantized Verdict.
   - `compress/mac-apple-silicon-dwq` — Apple Silicon MLX `mixed_4_6` 4-bit Distilled Weight Quantization (`dwq`) with disk-cached teacher logits + Native MLX Quantized Verdict.
   - `compress/vllm-autoround-fp8` — vLLM `AutoRound` `W4A16` `compressed-tensors` quantization via `llm-compressor` with `assistant-dense` calibration + vLLM Quantized Verdict.
@@ -357,3 +357,5 @@ actuator explain runs/qwen3-8b-8gb --plain
   - `compress/moe-long-context-12gb` — `Qwen3-30B-A3B` REAP 25% MoE pruning → 12 GB Dynamic GGUF (`262K` ctx, `q4_0` KV, `cpu_moe: auto`, `assistant-dense` imatrix) → Long-Context Verdict (`32K`).
   - `compress/blackwell-nvfp4-eagle3` — `Qwen3-8B` native `NVFP4` QAT (`20`-step warmup) → vLLM `NVFP4` (`fp8` KV) → SpecForge EAGLE-3 draft head → vLLM Verdict.
   - `compress/speculative-speedup` — `Qwen3-8B` zero-quantization SpecForge EAGLE-3 draft head + SGLang / vLLM / `llama-server` speculative launch commands.
+  - `compress/convert-hybrid-gguf` — `Qwen3-1.7B` dense-to-hybrid Gated DeltaNet conversion (`standard`, 4× smaller KV cache) → dynamic GGUF (`max_kld: 0.05`, `32K` ctx, `q8_0` KV) → Long-Context Verdict.
+  - `compress/convert-hybrid-mlx` — `Qwen3-1.7B` dense-to-hybrid Gated DeltaNet conversion (`standard`, fixed interval) → native 4-bit affine Apple Silicon MLX export → Native MLX Verdict.

@@ -191,6 +191,8 @@ class ColumnSpec(BaseModel):
     provider: str | None = None
     rubric: str | None = None
     required: bool = True
+    verbalized_sampling: bool = False
+    verbalized_k: int = Field(default=4, ge=2, le=8)
 
     @field_validator("name")
     @classmethod

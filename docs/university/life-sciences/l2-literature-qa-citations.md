@@ -130,6 +130,12 @@ Compare `actuator explain runs/pubmed-grounded-sft --plain` and `actuator explai
 | **Abstention vs. false abstention** | `receipt.json` (`--eval epistemic`) | High abstention accuracy on `insufficient` / `maybe` abstracts without refusing answerable questions |
 | **Scientific canary retention** | `receipt.json` (`--canary science`) | General scientific competence and formatting remain intact after RL |
 
+### Reference Pilot Run
+
+| Variant | Hardware | Wall-Clock Time | Unseen Held-Out Result | Generation Sanity / Notes |
+| --- | --- | --- | --- | --- |
+| **Stage 1 Pilot: `Qwen/Qwen3-4B` QLoRA SFT (25 steps, 300 rows of `qiaojin/PubMedQA` `pqa_labeled`, `--eval fast`)** | RTX 3090 24 GB | `219.69 s` (`43.65 s` train) | **CERTIFIED:** mean NLL **`4.366 -> 1.612`** (`30/30` improved, `0` worse; `Δ -2.754`, 95% CI `[+2.435, +3.127]`, Wilcoxon `p = 9.13e-07`) | `4/5` greedy replies stopped cleanly (`1/5` looped `'Verdict: yes'`, illustrating why loop sanity + Stage 2 GRPO matter) |
+
 ---
 
 ## Next Steps

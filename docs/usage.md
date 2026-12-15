@@ -9,21 +9,22 @@ Actuator's documentation is organized into crisp, task-focused guides. Pick the 
 | Guide | Covers |
 | --- | --- |
 | **[Quickstart](quickstart.md)** | Install (`pip` / `uv` / script), data formats, first run, reading the Verdict, chat, and resume |
-| **[Recipes & YAML Catalog](recipes.md)** | 66 YAML recipes across 9 categories (52 training, preference, RL/ES, safety, science & distillation + 9 compression/quantization + 5 agent-harness pipelines), presets, pre-run compatibility checks, engines (`actuator` \| `unsloth` \| `trl` \| `mlx`), FSDP2, multi-step pipelines, QAT/FP8 training, and ML-native control |
+| **[Recipes & YAML Catalog](recipes.md)** | 72 YAML recipes across 9 categories (55 training, preference, RL/ES, safety, science & distillation + 11 compression/quantization + 6 agent-harness pipelines), presets, pre-run compatibility checks, engines (`actuator` \| `unsloth` \| `trl` \| `mlx`), FSDP2, multi-step pipelines, QAT/FP8 training, and ML-native control |
 | **[Reinforcement Learning & Agents](rl.md)** | 1-GPU GRPO, multi-GPU Async RL, `--goal self-distill`, built-in environments, `openenv:` / `vf:` / `harbor:` / external agents, `env check`, `data filter`, veto rubrics, `--regrade`, and LLM-as-a-judge |
 | **[Evolution Strategies](es.md)** | Backpropagation-free, inference-memory RLVR (`--goal es`) across vLLM, PyTorch, and Apple Silicon MLX |
 | **[Agent Harnesses](harness.md)** | Train a model inside Pi, OpenCode, Hermes or Codex, improve the harness itself (GEPA, SkillOpt), or both in turns (Linux + Docker 28+); task screening, isolated offline relay sandbox, matched-budget Verdict, combining adapters, and the bundle |
-| **[Modular Compression & Quantization](compress.md)** | Water-filling Dynamic GGUF, pure-GGUF `prune-gguf` / `slice-mlp` / `trim-vocab` + mandatory KLD gate, `rotate` / `prune` / `recover` (EoRA) / `draft-head` (SpecForge) / `search` (Optuna), QAT/FP8 training, compatibility checks, and 9 compression recipes |
+| **[Modular Compression & Quantization](compress.md)** | Water-filling Dynamic GGUF, pure-GGUF `prune-gguf` / `slice-mlp` / `trim-vocab` + mandatory KLD gate, `rotate` / `prune` / `recover` (EoRA) / `draft-head` (SpecForge) / `search` (Optuna), QAT/FP8 training, compatibility checks, and 11 compression recipes |
 | **[Export, Quantize & Transform](export.md)** | Open Dynamic GGUF/Ollama, vLLM `llm-compressor`, Apple Silicon MLX, `actuator compress`, Quantized Verdict (`quantized,long-context,agent-env`), `merge`, `abliterate`, `convert` for long context, and Hub push |
 | **[Safety, Values & Preference Track](university/safety-and-preference/index.md)** | Actuator University: Arete values & propaganda resistance, fine-tune safety drift (`--preserve-safety`), surgical refusal control (`--mode overrefusal` / `--mode topic` / `--mode refusal`), company policy alignment, RL reward-cheating detection & GRAFT, and preference alignment (`DPO`, `KTO`, `ORPO`, `SimPO`) |
 | **[Desktop App & Web UI](desktop.md)** | Cross-platform Tauri 2 Desktop App (Windows/macOS/Linux), Agent Tasks, Shrink a Model, compatibility checks, Verdict re-scoring, Compare Chat, PDF-to-model, remote GPU attach, and safe allowlisted MCP |
+| **[Cloud GPUs & Docker](cloud.md)** | Docker image (`deploy/Dockerfile`), RunPod Hub pod manifest, Modal GPU runner, Hugging Face Jobs UV script, Colab Studio, and SSH GPU boxes |
 | **[Python SDK & Automation](python-sdk.md)** | `actuator.train()`, `actuator.run_pipeline()`, `actuator.export()`, `actuator.compress*()`, `check_compatibility()`, FastAPI + SSE Job API, CI `--strict-gate` exit codes, and `actuator agent-docs` |
 
 Also browse:
 - **[12 Free 1-Click Colab Notebooks](../notebooks/README.md)** — run on a free 15 GB Colab GPU or Kaggle GPU
-- **[66 Production YAML Recipes](../recipes/catalog/README.md)** — 52 training, preference, RL/ES, safety, science, and distillation configs (3B to 70B FSDP2 + Apple Silicon MLX), 9 compression & quantization recipes, and 5 agent-harness pipelines
+- **[72 Production YAML Recipes](../recipes/catalog/README.md)** — 55 training, preference, RL/ES, safety, science, and distillation configs (3B to 70B FSDP2 + Apple Silicon MLX), 11 compression & quantization recipes, and 6 agent-harness pipelines
 - **[Catastrophic Forgetting Study](forgetting-study.md)** — 2-seed `Qwen2.5-7B-Instruct` `ifeval` preservation study
-- **[Changelog](../CHANGELOG.md)** — release history (`v0.2.0` through `v0.3.2`) and verified benchmarks
+- **[Changelog](../CHANGELOG.md)** — release history (`v0.2.0` through `v0.3.4`) and verified benchmarks
 - **[OpenAPI Job Contract](api/job-api-v0.yaml)** — HTTP + SSE schema for custom integrations
 - **[SKILL.md](../SKILL.md)** — load it into Claude Code, Codex, Cursor or another coding agent to drive Actuator
 
@@ -43,7 +44,7 @@ Also browse:
 | `actuator eval MODEL --eval SPEC` | Score a checkpoint, judge it `--against ORIGINAL`, `--regrade` saved held-out answers with no GPU, run `--eval safety` / `--redteam` / `--eval quantized,long-context,agent-env` (`--long-context-lengths`, `--agent-envs`), calibrate a custom rubric/pairwise judge (`--judge` supports local models, CLI subscriptions `cli:claude` / `cli:codex` / `cli:agy`, and BYO API keys), or with `--harness NAME --eval harbor:<owner/name>`, judge an agent on held-out tasks (`--k-attempts`, `--reasoning-effort`, `--effort-frontier`, `--llm-url`) |
 | `actuator push MODEL --repo ID` | Upload a trained model + model card to Hugging Face Hub (private by default) |
 | `actuator merge CONFIG.yml --out DIR` | Merge models via `mergekit` and judge against every parent model; or join LoRA adapters with `--super-adapter A B ...` or `--lora-soup A B ... [--weights ...] [--method cat\|svd]` |
-| `actuator recipes [list \| fetch ID]` | Browse presets and fetch any of the 66 catalog YAML recipes across 9 categories (including `--category compress`, `--category safety`, `--category science`, `--category harness`) |
+| `actuator recipes [list \| fetch ID]` | Browse presets and fetch any of the 72 catalog YAML recipes across 9 categories (including `--category compress`, `--category safety`, `--category science`, `--category harness`) |
 | `actuator doctor` | Inspect GPUs, VRAM, installed extras, and model fit on this machine |
 
 ### Secondary & Utility Commands
@@ -55,7 +56,7 @@ Also browse:
 | `actuator diff ARTIFACT [--against BASE]` | Inspect token KL, layer activation SVD drift, and contrastive concept projection shifts between a transformed model and its base |
 | `actuator compress {rotate\|prune\|prune-gguf\|slice-mlp\|trim-vocab\|recover\|draft-head\|search} MODEL --out DIR` | 16-bit SpinQuant rotation (`rotate`), REAP MoE pruning (`prune`), zero-PyTorch pure-GGUF structural compression (`prune-gguf`, `slice-mlp`, `trim-vocab`) with mandatory KLD gate, clean-room EoRA recovery (`recover`), SpecForge EAGLE-3/MTP draft head (`draft-head`), and Optuna Pareto quant search (`search`) |
 | `actuator convert MODEL --out DIR` | Rebuild a dense model with linear-attention layers for a smaller memory footprint on long conversations, then check its chat, long-context recall and Verdict against the original (`--dry-run` for the plan) |
-| `actuator data {validate\|split\|generate\|filter}` | Validate schemas/token masks, deduplicate/split, synthesize Q&A from PDFs, or difficulty-band filter RL prompts (`--min-pass`, `--max-pass`, `--env`, `--use-vllm`) |
+| `actuator data {validate\|split\|generate\|filter\|traces\|synth-tasks}` | Validate schemas/token masks, deduplicate/split, synthesize Q&A from PDFs, difficulty-band filter RL prompts (`--min-pass`, `--max-pass`, `--env`, `--use-vllm`), import passing agent traces, or synthesize 4-control verified Harbor tasks (`synth-tasks`) |
 | `actuator env check ENV [flags]` | Run pre-flight integrity checks on an RL environment (`--data`, `--eval-data`, `--probes`/`--no-probes`, `--max-tasks`, `--json`) |
 | `actuator serve [--host ... --port ...] [--mcp]` | Run the headless FastAPI + SSE server (opt in to loopback allowlisted MCP tools with `--mcp`) |
 | `actuator mcp` | Restart-proof stdio MCP bridge connecting Claude Code or Codex to the running Actuator server (no port or key in client config) |
@@ -92,6 +93,13 @@ actuator env check env:python-exec --data train.jsonl --eval-data eval.jsonl
 # Keep prompts your base model solves 1 to 7 times out of 8 (writes kept.jsonl + kept.jsonl.filter.json)
 actuator data filter prompts.jsonl --model Qwen/Qwen3-4B --reward env:math-verify \
   --samples 8 --min-pass 0.125 --max-pass 0.875 --out kept.jsonl
+
+# Synthesize Harbor tasks from agent traces (default --verify-mode static: zero host code execution;
+# pass --verify-mode docker on Linux+Docker 28+ for isolated 4-control+mutant verification, or
+# --verify-mode local-python for unsandboxed local host execution on trusted traces only)
+actuator data synth-tasks ./examples/traces --out runs/synth-tasks
+actuator data synth-tasks ./examples/traces --out runs/synth-tasks --verify-mode docker
+actuator data synth-tasks ./examples/traces --out runs/synth-tasks --verify-mode local-python
 
 # Re-score a finished run's saved held-out answers with a new verifier (zero GPU, no model loaded)
 actuator eval runs/my-rl-run --regrade --verifier env:math-verify --group-col eval_name

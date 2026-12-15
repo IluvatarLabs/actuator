@@ -66,14 +66,17 @@ CONVERT_BLOCK_SPEC: dict[str, Any] = {
     "refused_inputs": ("quantized_4bit", "quantized_8bit", "hybrid_hf", "ssm_hf", "moe_hf"),
     "recommended_before": ("merge", "abliterate"),
     "must_precede": ("quantize", "export"),
-    "compatible_after": ("sft", "lora", "dpo", "export_gguf", "export_vllm"),
-    "refused_after": ("export_mlx", "train_mlx"),
+    # Fixed-interval layouts export to MLX via qwen3_5 staging; custom non-interval layouts are
+    # refused by export_mlx because mlx-lm hardcodes full_attention_interval.
+    "compatible_after": ("sft", "lora", "dpo", "export_gguf", "export_vllm", "export_mlx"),
+    "refused_after": ("train_mlx",),
     "verdict_gates": ("chat_behaviour", "long_context_niah", "paired_verdict"),
     "refusal_message": (
         "Architecture conversion requires an unquantized dense Hugging Face transformer "
         "(BF16/FP16/FP32). Run merge or abliterate before convert; run task LoRA/SFT, "
-        "quantization or export after it. mlx-lm cannot load the converted model "
-        "(model_type qwen3_5_text), so the Mac engine and --mlx export refuse it."
+        "quantization or export (GGUF, vLLM, TorchAO, or Apple Silicon MLX for fixed-interval "
+        "layouts) after it. Custom non-interval full-attention layouts cannot export to --mlx, "
+        "and Mac MLX training refuses converted models."
     ),
 }
 
@@ -144,6 +147,10 @@ def read_checkpoint_state(folder: Path) -> dict[str, Any] | None:
 
 def parse_tokens(raw: str | int, flag: str) -> int:
     """``100M``, ``8.2M``, ``50k``, ``1.5B`` or a plain integer, as a whole token count."""
+    if isinstance(raw, bool):
+        raise ActuatorRefusal(
+            f"{flag}: expected a token count like 100M, 8.2M or 50000, got {raw!r}."
+        )
     if isinstance(raw, int):
         return raw
     match = _TOKENS_RE.match(str(raw))

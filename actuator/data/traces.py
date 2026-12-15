@@ -15,7 +15,11 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from actuator.data.quality import PII_CATEGORIES
+from actuator.data.quality import (
+    PII_CATEGORIES,
+    detect_encrypted_reasoning_blocks,
+    strip_encrypted_reasoning_blocks,
+)
 from actuator.data.rows import DataRefusal
 from actuator.eval.providers import mask_pii_and_secrets
 
@@ -494,9 +498,11 @@ def convert_traces(
     redact_secrets: bool = True,
     drop_leaked: bool = False,
     require_pass: bool = True,
+    strip_reasoning_blobs: bool = True,
     source: str = "traces",
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Filter passing agent traces, scrub/drop secret leakage, and return ``(rows, summary)``.
+    """Filter passing agent traces, strip opaque encrypted reasoning blocks by default,
+    scrub/drop secret leakage, and return ``(rows, summary)``.
 
     Emitted rows use TRL's conversational format ``{"messages": [...], "provenance": {...}}``.
     """
@@ -505,6 +511,9 @@ def convert_traces(
     rejected_invalid = 0
     rejected_leaked = 0
     redacted_rows = 0
+    rows_with_encrypted_reasoning = 0
+    encrypted_reasoning_blocks_stripped = 0
+    encrypted_reasoning_blocks_detected = 0
     pii_totals = {cat: 0 for cat in PII_CATEGORIES}
 
     for idx, rec in enumerate(records):
@@ -515,7 +524,22 @@ def convert_traces(
             rejected_failed += 1
             continue
 
-        messages = _extract_messages(rec)
+        stripped_count = 0
+        if strip_reasoning_blobs:
+            cleaned_rec, stripped_count = strip_encrypted_reasoning_blocks(rec)
+            working_rec: Mapping[str, Any] = cleaned_rec if isinstance(cleaned_rec, Mapping) else rec
+            if stripped_count:
+                rows_with_encrypted_reasoning += 1
+                encrypted_reasoning_blocks_stripped += stripped_count
+                encrypted_reasoning_blocks_detected += stripped_count
+        else:
+            working_rec = rec
+            detected = detect_encrypted_reasoning_blocks(rec)
+            if detected:
+                rows_with_encrypted_reasoning += 1
+                encrypted_reasoning_blocks_detected += len(detected)
+
+        messages = _extract_messages(working_rec)
         has_user = any(m.get("role") == "user" for m in messages)
         has_assistant = any(m.get("role") == "assistant" for m in messages)
         if not messages or not has_user or not has_assistant:
@@ -549,6 +573,7 @@ def convert_traces(
             "passed": True,
             **({"reward": reward_val} if reward_val is not None else {}),
             "secrets_redacted": bool(had_leak and redact_secrets),
+            "encrypted_reasoning_stripped": bool(stripped_count > 0),
         }
         kept_rows.append({"messages": messages, "provenance": provenance})
 
@@ -563,6 +588,10 @@ def convert_traces(
         "redacted_rows": redacted_rows,
         "pii_counts": pii_totals,
         "total_pii_findings": sum(pii_totals.values()),
+        "strip_reasoning_blobs": bool(strip_reasoning_blobs),
+        "rows_with_encrypted_reasoning": rows_with_encrypted_reasoning,
+        "encrypted_reasoning_blocks_detected": encrypted_reasoning_blocks_detected,
+        "encrypted_reasoning_blocks_stripped": encrypted_reasoning_blocks_stripped,
         "min_reward": min_reward,
         "redact_secrets": bool(redact_secrets),
         "drop_leaked": bool(drop_leaked),
@@ -578,6 +607,7 @@ def import_traces(
     redact_secrets: bool = True,
     drop_leaked: bool = False,
     require_pass: bool = True,
+    strip_reasoning_blobs: bool = True,
 ) -> dict[str, Any]:
     """Import agent execution logs from ``input_path`` and write passing traces to ``out_path``."""
     target = Path(out_path).expanduser()
@@ -594,6 +624,7 @@ def import_traces(
         redact_secrets=redact_secrets,
         drop_leaked=drop_leaked,
         require_pass=require_pass,
+        strip_reasoning_blobs=strip_reasoning_blobs,
         source=str(input_path),
     )
     if not kept_rows:
